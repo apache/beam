@@ -21,6 +21,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -1441,6 +1442,8 @@ public class WindmillOrderedListCachingTest {
       s.clearRange(Instant.ofEpochMilli(2), Instant.ofEpochMilli(2));
       s.clearRange(Instant.ofEpochMilli(5), Instant.ofEpochMilli(2));
       s.clearRange(BoundedWindow.TIMESTAMP_MIN_VALUE, BoundedWindow.TIMESTAMP_MIN_VALUE);
+      assertThrows(NullPointerException.class, () -> s.clearRange(null, Instant.ofEpochMilli(2)));
+      assertThrows(NullPointerException.class, () -> s.clearRange(Instant.ofEpochMilli(2), null));
       assertEquals(
           "Degenerate ranges must issue 0 RPCs", fetchesStart, fakeBackend.totalSortedListFetches);
 

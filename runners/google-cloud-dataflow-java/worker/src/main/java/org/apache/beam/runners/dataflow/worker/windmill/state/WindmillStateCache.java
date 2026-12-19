@@ -512,11 +512,11 @@ public class WindmillStateCache implements StatusDataProvider {
       if (limit == Long.MAX_VALUE) {
         return segmentCap;
       }
+      // Callers (CachingStateTable.bindOrderedList and WindmillOrderedList.persistDirectly) have
+      // already looked up this namespace via get(), so localCache already holds the namespace's
+      // StateCacheEntry whenever one exists in stateCache — avoiding a duplicate Guava miss lookup.
       StateId id = new StateId(forKey, stateFamily, namespace);
       @Nullable StateCacheEntry entry = localCache.get(id);
-      if (entry == null) {
-        entry = stateCache.getIfPresent(id);
-      }
       long siblingWeight = entry != null ? entry.getWeightWithout(encodedAddress) : 0L;
       long fixedOverhead =
           PER_CACHE_ENTRY_OVERHEAD

@@ -74,8 +74,6 @@ final class OrderedListCache<T> {
   static final long INTERVAL_OVERHEAD_BYTES = 200;
   static final long MIN_USABLE_CACHE_BYTES = BASE_CACHE_OVERHEAD_BYTES + INTERVAL_OVERHEAD_BYTES;
 
-  // Hysteresis target when trimming: trim down to 75% of the byte budget (3/4) to avoid trimming on
-  // every subsequent single-element insert.
   static final int INITIAL_FRONTIER_PROBE_BACKOFF = 8;
   private static final int MAX_FRONTIER_PROBE_BACKOFF = 1024;
 
@@ -158,7 +156,6 @@ final class OrderedListCache<T> {
   private final long minCachedMiddleBytesForMultiRange;
 
   private long accessSeq = 0;
-  private long mutationVersion = 0;
   private long totalEncodedBytes = 0;
   private int totalElementCount = 0;
   private long lastAccessAnchorTs = WindmillOrderedList.MAX_TS_MICROS;
@@ -193,8 +190,10 @@ final class OrderedListCache<T> {
     return maxCachedBytes;
   }
 
-  long getMutationVersion() {
-    return mutationVersion;
+  private boolean coversFullRange() {
+    return hasSingleCachedRange
+        && singleRangeStart == WindmillOrderedList.MIN_TS_MICROS
+        && singleRangeLimit == WindmillOrderedList.MAX_TS_MICROS;
   }
 
   long getWeight() {
@@ -256,9 +255,7 @@ final class OrderedListCache<T> {
         tsMicros = cachedEntries.ceilingKey(nextTs);
       }
     }
-    if (hasSingleCachedRange
-        && singleRangeStart == WindmillOrderedList.MIN_TS_MICROS
-        && singleRangeLimit == WindmillOrderedList.MAX_TS_MICROS) {
+    if (coversFullRange()) {
       return Boolean.TRUE;
     }
     if (pendingDeletes != null && !pendingDeletes.isEmpty()) {
@@ -414,12 +411,7 @@ final class OrderedListCache<T> {
         !plan.fetchRanges.isEmpty()
             && plan.fetchRanges.get(plan.fetchRanges.size() - 1).upperEndpoint()
                 == WindmillOrderedList.MAX_TS_MICROS;
-    if (allFetchedRetained
-        && (plan.frontierExtended
-            || fetchedToFrontier
-            || (hasSingleCachedRange
-                && singleRangeStart == WindmillOrderedList.MIN_TS_MICROS
-                && singleRangeLimit == WindmillOrderedList.MAX_TS_MICROS))) {
+    if (allFetchedRetained && (plan.frontierExtended || fetchedToFrontier || coversFullRange())) {
       recordFrontierProbeResult(true);
     } else if (plan.frontierExtended) {
       recordFrontierProbeResult(false);
@@ -430,26 +422,21 @@ final class OrderedListCache<T> {
 
   void recordFrontierProbeResult(boolean succeededAndRetained) {
     if (succeededAndRetained) {
-      if (sawUncachedAddSinceLastRead || frontierProbeBackoff != 0 || frontierProbeSkipCount != 0) {
-        sawUncachedAddSinceLastRead = false;
-        frontierProbeBackoff = 0;
-        frontierProbeSkipCount = 0;
-        mutationVersion++;
-      }
+      sawUncachedAddSinceLastRead = false;
+      frontierProbeBackoff = 0;
+      frontierProbeSkipCount = 0;
     } else {
       frontierProbeBackoff =
           frontierProbeBackoff == 0
               ? INITIAL_FRONTIER_PROBE_BACKOFF
               : Math.min(frontierProbeBackoff * 2, MAX_FRONTIER_PROBE_BACKOFF);
       frontierProbeSkipCount = frontierProbeBackoff;
-      mutationVersion++;
     }
   }
 
   void recordNormalMiss() {
     if (frontierProbeSkipCount > 0) {
       frontierProbeSkipCount--;
-      mutationVersion++;
     }
   }
 
@@ -626,77 +613,103 @@ final class OrderedListCache<T> {
     boolean trimRight = lastAccessAnchorTs < midpoint(firstTs, lastTs);
     long budgetForData =
         Math.max(0L, targetBytes - BASE_CACHE_OVERHEAD_BYTES - INTERVAL_OVERHEAD_BYTES);
-    long usedDataBytes = 0L;
-
     if (!trimRight) {
-      // Left-trim: keep whole timestamp groups from the right (newest) end until budget is full.
-      int idx = lastInRange;
-      long lastEvictedTs = Long.MIN_VALUE;
-      boolean evictedAny = false;
-      while (idx >= firstInRange) {
-        long groupTs = WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(idx).getTimestamp());
-        int groupStart = idx;
-        long groupWeight = BUCKET_OVERHEAD_BYTES + wl.getElementWeight(idx);
-        while (groupStart > firstInRange
-            && WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(groupStart - 1).getTimestamp())
-                == groupTs) {
-          groupStart--;
-          groupWeight += EXTRA_ELEMENT_OVERHEAD_BYTES + wl.getElementWeight(groupStart);
-        }
-        if (usedDataBytes + groupWeight > budgetForData) {
-          lastEvictedTs = groupTs;
-          evictedAny = true;
-          break;
-        }
-        for (int j = groupStart; j <= idx; j++) {
-          insertCachedEntry(groupTs, wl.get(j), wl.getElementWeight(j));
-        }
-        usedDataBytes += groupWeight;
-        idx = groupStart - 1;
-      }
-      if (!evictedAny) {
-        addCachedRange(range);
-      } else if (lastEvictedTs != Long.MAX_VALUE) {
-        long cutTs = lastEvictedTs + 1L;
-        if (cutTs < limit) {
-          addCachedRange(Range.closedOpen(Math.max(start, cutTs), limit));
-        }
-      }
+      insertNewestGroupsWithinBudget(range, wl, firstInRange, lastInRange, budgetForData);
     } else {
-      // Right-trim: keep whole timestamp groups from the left (oldest) end until budget is full.
-      int idx = firstInRange;
-      long firstEvictedTs = Long.MAX_VALUE;
-      boolean evictedAny = false;
-      while (idx <= lastInRange) {
-        long groupTs = WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(idx).getTimestamp());
-        int groupEnd = idx;
-        long groupWeight = BUCKET_OVERHEAD_BYTES + wl.getElementWeight(idx);
-        while (groupEnd < lastInRange
-            && WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(groupEnd + 1).getTimestamp())
-                == groupTs) {
-          groupEnd++;
-          groupWeight += EXTRA_ELEMENT_OVERHEAD_BYTES + wl.getElementWeight(groupEnd);
-        }
-        if (usedDataBytes + groupWeight > budgetForData) {
-          firstEvictedTs = groupTs;
-          evictedAny = true;
-          break;
-        }
-        for (int j = idx; j <= groupEnd; j++) {
-          insertCachedEntry(groupTs, wl.get(j), wl.getElementWeight(j));
-        }
-        usedDataBytes += groupWeight;
-        idx = groupEnd + 1;
-      }
-      if (!evictedAny) {
-        addCachedRange(range);
-      } else if (firstEvictedTs > start) {
-        addCachedRange(Range.closedOpen(start, Math.min(limit, firstEvictedTs)));
-      }
+      insertOldestGroupsWithinBudget(range, wl, firstInRange, lastInRange, budgetForData);
     }
 
     trimToBudget(effectiveMaxBytes);
     return cachedRanges.encloses(range);
+  }
+
+  /**
+   * Left-trim fast path: inserts whole timestamp groups from the newest end of {@code wl} until
+   * {@code budgetForData} is reached and records the surviving right coverage suffix.
+   */
+  private void insertNewestGroupsWithinBudget(
+      Range<Long> range,
+      WeightedList<TimestampedValue<T>> wl,
+      int firstInRange,
+      int lastInRange,
+      long budgetForData) {
+    long usedDataBytes = 0L;
+    int idx = lastInRange;
+    long lastEvictedTs = Long.MIN_VALUE;
+    boolean evictedAny = false;
+    while (idx >= firstInRange) {
+      long groupTs = WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(idx).getTimestamp());
+      int groupStart = idx;
+      long groupWeight = BUCKET_OVERHEAD_BYTES + wl.getElementWeight(idx);
+      while (groupStart > firstInRange
+          && WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(groupStart - 1).getTimestamp())
+              == groupTs) {
+        groupStart--;
+        groupWeight += EXTRA_ELEMENT_OVERHEAD_BYTES + wl.getElementWeight(groupStart);
+      }
+      if (usedDataBytes + groupWeight > budgetForData) {
+        lastEvictedTs = groupTs;
+        evictedAny = true;
+        break;
+      }
+      for (int j = groupStart; j <= idx; j++) {
+        insertCachedEntry(groupTs, wl.get(j), wl.getElementWeight(j));
+      }
+      usedDataBytes += groupWeight;
+      idx = groupStart - 1;
+    }
+    if (!evictedAny) {
+      addCachedRange(range);
+    } else if (lastEvictedTs != Long.MAX_VALUE) {
+      long cutTs = lastEvictedTs + 1L;
+      if (cutTs < range.upperEndpoint()) {
+        addCachedRange(
+            Range.closedOpen(Math.max(range.lowerEndpoint(), cutTs), range.upperEndpoint()));
+      }
+    }
+  }
+
+  /**
+   * Right-trim fast path: inserts whole timestamp groups from the oldest end of {@code wl} until
+   * {@code budgetForData} is reached and records the surviving left coverage prefix.
+   */
+  private void insertOldestGroupsWithinBudget(
+      Range<Long> range,
+      WeightedList<TimestampedValue<T>> wl,
+      int firstInRange,
+      int lastInRange,
+      long budgetForData) {
+    long usedDataBytes = 0L;
+    int idx = firstInRange;
+    long firstEvictedTs = Long.MAX_VALUE;
+    boolean evictedAny = false;
+    while (idx <= lastInRange) {
+      long groupTs = WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(idx).getTimestamp());
+      int groupEnd = idx;
+      long groupWeight = BUCKET_OVERHEAD_BYTES + wl.getElementWeight(idx);
+      while (groupEnd < lastInRange
+          && WindmillTimeUtils.harnessToWindmillTimestamp(wl.get(groupEnd + 1).getTimestamp())
+              == groupTs) {
+        groupEnd++;
+        groupWeight += EXTRA_ELEMENT_OVERHEAD_BYTES + wl.getElementWeight(groupEnd);
+      }
+      if (usedDataBytes + groupWeight > budgetForData) {
+        firstEvictedTs = groupTs;
+        evictedAny = true;
+        break;
+      }
+      for (int j = idx; j <= groupEnd; j++) {
+        insertCachedEntry(groupTs, wl.get(j), wl.getElementWeight(j));
+      }
+      usedDataBytes += groupWeight;
+      idx = groupEnd + 1;
+    }
+    if (!evictedAny) {
+      addCachedRange(range);
+    } else if (firstEvictedTs > range.lowerEndpoint()) {
+      addCachedRange(
+          Range.closedOpen(range.lowerEndpoint(), Math.min(range.upperEndpoint(), firstEvictedTs)));
+    }
   }
 
   void applyClear() {
@@ -710,9 +723,7 @@ final class OrderedListCache<T> {
     }
     removeEntriesInRange(startMicros, limitMicros);
     addCachedRange(Range.closedOpen(startMicros, limitMicros));
-    if (hasSingleCachedRange
-        && singleRangeStart == WindmillOrderedList.MIN_TS_MICROS
-        && singleRangeLimit == WindmillOrderedList.MAX_TS_MICROS) {
+    if (coversFullRange()) {
       sawUncachedAddSinceLastRead = false;
       frontierProbeBackoff = 0;
       frontierProbeSkipCount = 0;
@@ -733,10 +744,7 @@ final class OrderedListCache<T> {
       insertCachedEntry(tsMicros, tv, elemWeight);
       return true;
     }
-    if (!sawUncachedAddSinceLastRead) {
-      sawUncachedAddSinceLastRead = true;
-      mutationVersion++;
-    }
+    sawUncachedAddSinceLastRead = true;
     return false;
   }
 
@@ -814,7 +822,6 @@ final class OrderedListCache<T> {
       frontierProbeBackoff = 0;
       frontierProbeSkipCount = 0;
     }
-    mutationVersion++;
     return true;
   }
 
@@ -845,9 +852,6 @@ final class OrderedListCache<T> {
       lastEvictedTs = first.getKey();
       trimmed = true;
     }
-    if (trimmed) {
-      mutationVersion++;
-    }
     if (lastEvictedTs == Long.MAX_VALUE) {
       removeCachedRange(onlyRange);
     } else {
@@ -874,9 +878,6 @@ final class OrderedListCache<T> {
       totalElementCount -= bucket.size();
       firstEvictedTs = last.getKey();
       trimmed = true;
-    }
-    if (trimmed) {
-      mutationVersion++;
     }
     if (firstEvictedTs <= onlyRange.lowerEndpoint()) {
       removeCachedRange(onlyRange);
@@ -925,7 +926,6 @@ final class OrderedListCache<T> {
     }
     totalEncodedBytes += elemWeight;
     totalElementCount++;
-    mutationVersion++;
   }
 
   private void removeEntriesInRange(long startMicros, long limitMicros) {
@@ -934,16 +934,11 @@ final class OrderedListCache<T> {
     }
     Iterator<Map.Entry<Long, TimestampBucket<T>>> iter =
         cachedEntries.subMap(startMicros, true, limitMicros, false).entrySet().iterator();
-    boolean removedAny = false;
     while (iter.hasNext()) {
       TimestampBucket<T> bucket = iter.next().getValue();
       totalEncodedBytes -= bucket.encodedBytes();
       totalElementCount -= bucket.size();
       iter.remove();
-      removedAny = true;
-    }
-    if (removedAny) {
-      mutationVersion++;
     }
   }
 
@@ -959,7 +954,6 @@ final class OrderedListCache<T> {
     } else if (intervalLastAccess != null && !intervalLastAccess.isEmpty()) {
       intervalLastAccess.clear();
     }
-    mutationVersion++;
   }
 
   private void removeCachedRange(Range<Long> range) {
@@ -973,7 +967,6 @@ final class OrderedListCache<T> {
     } else if (intervalLastAccess != null && !intervalLastAccess.isEmpty()) {
       intervalLastAccess.clear();
     }
-    mutationVersion++;
   }
 
   private void updateSingleRangeCache() {

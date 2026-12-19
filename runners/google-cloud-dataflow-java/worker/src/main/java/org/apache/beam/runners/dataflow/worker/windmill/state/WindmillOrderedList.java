@@ -363,6 +363,8 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
 
   @Override
   public void clearRange(Instant minTimestamp, Instant limitTimestamp) {
+    Preconditions.checkNotNull(minTimestamp, "minTimestamp must not be null");
+    Preconditions.checkNotNull(limitTimestamp, "limitTimestamp must not be null");
     long startMicros = toStartMicros(minTimestamp);
     long limitMicros = toLimitMicros(limitTimestamp);
     if (startMicros >= limitMicros) {
