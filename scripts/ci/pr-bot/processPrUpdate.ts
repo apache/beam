@@ -21,12 +21,15 @@ const commentStrings = require("./shared/commentStrings");
 const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
+  checkIfCommitter,
+  getActiveApprovedReviewers,
   getGitHubClient,
   hasLabel,
   isBotLogin,
   isBotUser,
   nextActionAuthor,
   nextActionReviewers,
+  removeLabelSafe,
   getPullAuthorFromPayload,
   getPullNumberFromPayload,
   getPrActionFromPayload,
@@ -39,6 +42,7 @@ const {
   BOT_NAME,
   NO_MATCHING_LABEL,
   PATH_TO_CONFIG_FILE,
+  PENDING_REVIEW_QUEUE_LABEL,
   READY_FOR_HUMAN_LABEL,
   REVIEWED_BY_GEMINI_LABEL,
   REPO_OWNER,
@@ -174,6 +178,226 @@ async function setNextActionReviewers(
   let prState = await stateClient.getPrState(pull.number);
   prState.nextAction = REVIEWERS_ACTION;
   await stateClient.writePrState(pull.number, prState);
+}
+
+/*
+ * Clears pending-review-queue label and queue metadata when a PR is manually
+ * assigned a reviewer or converted back to draft so it does not keep stale
+ * queue exemptions.
+ */
+export async function clearPendingQueueState(
+  pull: any,
+  stateClient: typeof PersistentState,
+  removeLabelFn: (
+    pullNumber: number,
+    labelName: string
+  ) => Promise<void> = removeLabelSafe
+) {
+  if (hasLabel(pull, PENDING_REVIEW_QUEUE_LABEL)) {
+    await removeLabelFn(pull.number, PENDING_REVIEW_QUEUE_LABEL);
+    pull.labels = (pull.labels || []).filter(
+      (l: any) =>
+        (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
+        PENDING_REVIEW_QUEUE_LABEL.toLowerCase()
+    );
+  }
+  const prState = await stateClient.getPrState(pull.number);
+  if (
+    prState.queuedAt ||
+    prState.commentedAboutQueue ||
+    prState.bypassGatesForQueue
+  ) {
+    prState.queuedAt = 0;
+    prState.commentedAboutQueue = false;
+    prState.bypassGatesForQueue = false;
+    await stateClient.writePrState(pull.number, prState);
+  }
+}
+
+export interface ReadyForReviewDeps {
+  githubClient?: any;
+  processPullFn?: typeof processPull;
+  setNextActionReviewersFn?: typeof setNextActionReviewers;
+}
+
+export async function handleReadyForReview(
+  payload: any,
+  pull: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  deps: ReadyForReviewDeps = {}
+) {
+  const shiftToReviewers =
+    deps.setNextActionReviewersFn ?? setNextActionReviewers;
+  const runProcessPull = deps.processPullFn ?? processPull;
+  if (await areReviewersAssigned(pull, stateClient)) {
+    await shiftToReviewers(payload, pull, stateClient);
+    return;
+  }
+
+  const client = deps.githubClient || getGitHubClient();
+  let queuedSearch: any;
+  try {
+    queuedSearch = (
+      await client.rest.search.issuesAndPullRequests({
+        q: `repo:${REPO_OWNER}/${REPO} is:pr is:open is:unmerged -is:draft label:"${PENDING_REVIEW_QUEUE_LABEL}"`,
+        per_page: 1,
+      })
+    ).data;
+  } catch (err) {
+    console.log(
+      `PR ${pull.number}: unable to check '${PENDING_REVIEW_QUEUE_LABEL}' via Search API (${err}); deferring assignment to prioritized sweep`
+    );
+    return;
+  }
+  if (
+    (queuedSearch?.total_count || 0) > 0 ||
+    (queuedSearch?.items || []).length > 0
+  ) {
+    console.log(
+      `PR ${pull.number}: PRs are waiting in '${PENDING_REVIEW_QUEUE_LABEL}'; deferring assignment to prioritized sweep`
+    );
+    return;
+  }
+
+  await runProcessPull(pull, reviewerConfig, stateClient);
+}
+
+export interface ReviewRequestedDeps {
+  clearPendingQueueStateFn?: typeof clearPendingQueueState;
+  setNextActionReviewersFn?: typeof setNextActionReviewers;
+  isCommitterFn?: (username: string) => Promise<boolean>;
+  approvedByFn?: (pull: any) => Promise<string[]>;
+  nowMs?: number;
+}
+
+export async function handleReviewRequested(
+  payload: any,
+  pull: any,
+  requestedReviewer: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  deps: ReviewRequestedDeps = {}
+) {
+  const clearQueue = deps.clearPendingQueueStateFn ?? clearPendingQueueState;
+  const shiftToReviewers =
+    deps.setNextActionReviewersFn ?? setNextActionReviewers;
+  const isCommitter = deps.isCommitterFn ?? checkIfCommitter;
+  if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
+    console.log(`Ignoring bot reviewer request for ${requestedReviewer.login}`);
+    return;
+  }
+  if (!requestedReviewer?.login) {
+    console.log(
+      `Ignoring review_requested event on PR ${pull.number} with no resolved human reviewer`
+    );
+    return;
+  }
+  await recordManualReviewRequest(
+    pull,
+    requestedReviewer,
+    reviewerConfig,
+    stateClient,
+    deps.nowMs
+  );
+  const prState = await stateClient.getPrState(pull.number);
+  if (prState.needsCommitter && !prState.committerAssigned) {
+    const candidateLogins = [
+      requestedReviewer.login,
+      ...((pull.requested_reviewers || [])
+        .filter((r: any) => Boolean(r?.login) && !isBotUser(r))
+        .map((r: any) => r.login) as string[]),
+    ];
+    let hasCommitter = false;
+    for (const login of candidateLogins) {
+      if (await isCommitter(login)) {
+        hasCommitter = true;
+        break;
+      }
+    }
+    if (hasCommitter) {
+      let approvers: string[] = [];
+      try {
+        approvers = deps.approvedByFn
+          ? await deps.approvedByFn(pull)
+          : await getActiveApprovedReviewers(pull.number);
+      } catch (err) {
+        console.log(
+          `Unable to list existing approvals for PR ${pull.number} (best effort): ${err}`
+        );
+      }
+      if (
+        (await isCommitter(requestedReviewer.login)) &&
+        !prState.getLabelForReviewer(requestedReviewer.login)
+      ) {
+        const orderedCandidates: { label: string; reviewers: string[] }[] =
+          typeof reviewerConfig.getOrderedReviewersForLabels === "function"
+            ? reviewerConfig.getOrderedReviewersForLabels(pull.labels, [
+                pull.user.login,
+              ])
+            : Object.entries(
+                reviewerConfig.getReviewersForLabels(pull.labels, [
+                  pull.user.login,
+                ])
+              ).map(([label, reviewers]) => ({
+                label,
+                reviewers: reviewers as string[],
+              }));
+        const candidateLabels = orderedCandidates.map((c) => c.label);
+        const preferredLabel = candidateLabels[0] || NO_MATCHING_LABEL;
+        const storageLabel = prState.getCommitterStorageLabel(
+          preferredLabel,
+          candidateLabels,
+          approvers,
+          NO_MATCHING_LABEL
+        );
+        prState.removeApprovedReviewers(approvers);
+        prState.reviewersAssignedForLabels[storageLabel] =
+          requestedReviewer.login;
+      } else {
+        prState.removeApprovedReviewers(approvers);
+      }
+      prState.committerAssigned = true;
+      prState.needsCommitter = false;
+      await stateClient.writePrState(pull.number, prState);
+      await clearQueue(pull, stateClient);
+    }
+  } else {
+    await clearQueue(pull, stateClient);
+  }
+  await shiftToReviewers(payload, pull, stateClient);
+}
+
+export async function recordManualReviewRequest(
+  pull: any,
+  requestedReviewer: any,
+  reviewerConfig: typeof ReviewerConfig,
+  stateClient: typeof PersistentState,
+  nowMs: number = Date.now()
+) {
+  if (!requestedReviewer?.login) {
+    return;
+  }
+  let prState = await stateClient.getPrState(pull.number);
+  const reviewersForLabels = reviewerConfig.getReviewersForLabels(pull.labels, [
+    pull.user.login,
+  ]);
+  const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+  let stateChanged = false;
+  if (
+    !prState.getLabelForReviewer(requestedReviewer.login) &&
+    !prState.reviewersAssignedForLabels[label]
+  ) {
+    prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
+    stateChanged = true;
+  }
+  if (!prState.reviewersAssignedAt) {
+    prState.reviewersAssignedAt = nowMs;
+    stateChanged = true;
+  }
+  if (stateChanged) {
+    await stateClient.writePrState(pull.number, prState);
+  }
 }
 
 /*
@@ -318,41 +542,24 @@ async function processPrUpdate() {
       } else if (action === "review_requested") {
         console.log("Processing review_requested action");
         const requestedReviewer = getRequestedReviewerFromPayload(payload);
-        if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
-          console.log(
-            `Ignoring bot reviewer request for ${requestedReviewer.login}`
-          );
-        } else {
-          if (requestedReviewer?.login) {
-            let prState = await stateClient.getPrState(pull.number);
-            if (Object.keys(prState.reviewersAssignedForLabels).length === 0) {
-              const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-                pull.labels,
-                [pull.user.login]
-              );
-              const label =
-                Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-              prState.reviewersAssignedForLabels[label] =
-                requestedReviewer.login;
-              await stateClient.writePrState(pull.number, prState);
-            }
-          }
-          await setNextActionReviewers(payload, pull, stateClient);
-        }
+        await handleReviewRequested(
+          payload,
+          pull,
+          requestedReviewer,
+          reviewerConfig,
+          stateClient
+        );
       } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
+        await clearPendingQueueState(pull, stateClient);
         await setNextActionAuthor(payload, pull, stateClient);
       } else if (action === "ready_for_review") {
         console.log("Processing ready_for_review action");
         await clearStaleReviewedByGeminiLabel(pull);
         // If reviewers are already assigned, shift attention back to them.
-        // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
-        // PR with passing checks is marked ready for review) instead of waiting for cron.
-        if (await areReviewersAssigned(pull, stateClient)) {
-          await setNextActionReviewers(payload, pull, stateClient);
-        } else {
-          await processPull(pull, reviewerConfig, stateClient);
-        }
+        // Otherwise, try to assign initial reviewers immediately unless PRs are
+        // waiting in pending-review-queue (in which case defer to the prioritized sweep).
+        await handleReadyForReview(payload, pull, reviewerConfig, stateClient);
       }
       // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
       // review requested, assigned, label added, label removed

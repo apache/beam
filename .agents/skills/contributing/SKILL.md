@@ -87,7 +87,7 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 ### 6. Code Review
 - Reviewers are auto-assigned by `pr-bot` once the attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass
 - Do **not** directly tag reviewers (`R: @username`) unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist
-- No response in 3 days? Email dev@beam.apache.org
+- No response in 3 business days after reviewer assignment? Email dev@beam.apache.org
 
 ## Code Review Best Practices
 
