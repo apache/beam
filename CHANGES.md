@@ -141,6 +141,7 @@
 
 ## Bugfixes
 
+* (Python) Fixed batched `RequestResponseIO` and `Enrichment` resetting per-element event-time timestamps to `END_OF_GLOBAL_WINDOW` (`window.max_timestamp()`) ([#41348](https://github.com/apache/beam/issues/41348)).
 * (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).
