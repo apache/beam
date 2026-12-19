@@ -24,8 +24,11 @@ import static org.apache.beam.sdk.io.iceberg.maintenance.CommitRewriteFnTest.loc
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.base.Splitter;
@@ -34,6 +37,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import com.google.common.collect.SetMultimap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -97,6 +101,7 @@ import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -562,6 +567,26 @@ public class RewriteDataFilesActionTest {
           }
         });
     assertEquals(ImmutableSet.of("Plan", "Commit"), hinted);
+  }
+  /** M27's checks on the arguments. Each bad one is refused by the method that takes it. */
+  @Test
+  public void testRefusesBadArguments() {
+    RewriteDataFilesAction rewrite = rewrite("refused", ImmutableMap.of());
+    String reserved = RewriteOptions.RESERVED_PREFIX + "owner";
+    Map<String, ThrowingRunnable> refusals =
+        ImmutableMap.<String, ThrowingRunnable>builder()
+            .put("target-file-size", () -> rewrite.withOptions(options("target-file-size", "1")))
+            .put("'yes'", () -> rewrite.withOptions(options(REWRITE_ALL, "yes")))
+            .put(reserved, () -> rewrite.withSnapshotProperties(ImmutableMap.of(reserved, "me")))
+            .put("'lots'", () -> rewrite.withPlanAndCommitMinRam("lots"))
+            .put("'0 GiB'", () -> rewrite.withPlanAndCommitMinRam("0 GiB"))
+            .build();
+    for (Map.Entry<String, ThrowingRunnable> refusal : refusals.entrySet()) {
+      IllegalArgumentException e =
+          assertThrows(refusal.getKey(), IllegalArgumentException.class, refusal.getValue());
+      assertThat(e.getMessage(), containsString(refusal.getKey()));
+    }
+    rewrite.withOptions(Maps.toMap(RewriteOptions.KEYS, key -> "TRUE"));
   }
 
   /**

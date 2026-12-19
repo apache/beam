@@ -17,11 +17,15 @@
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Sets;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
@@ -131,19 +135,45 @@ abstract class RewriteDataFilesAction extends PTransform<PBegin, PCollection<Row
 
   /** Sets the rewrite's options, under Iceberg's option keys. A second call replaces the first. */
   RewriteDataFilesAction withOptions(Map<String, String> options) {
+    Set<String> unsupported = Sets.difference(options.keySet(), RewriteOptions.KEYS);
+    checkArgument(
+        unsupported.isEmpty(),
+        "Unsupported options %s. The supported ones are %s.",
+        unsupported,
+        RewriteOptions.KEYS);
+    for (String key : RewriteOptions.BOOLEAN_KEYS) {
+      String value = options.getOrDefault(key, "false");
+      checkArgument(
+          value.equalsIgnoreCase("true") || value.equalsIgnoreCase("false"),
+          "Option %s must be true or false, but is '%s'.",
+          key,
+          value);
+    }
     return toBuilder().setOptions(ImmutableMap.copyOf(options)).build();
   }
 
   /**
    * Sets properties to add to the rewrite snapshot's summary. The separate snapshot that {@code
-   * remove-dangling-deletes} commits doesn't get them. A second call replaces the first.
+   * remove-dangling-deletes} commits doesn't get them. A second call replaces the first. Keys under
+   * {@code beam.rewrite-data-files.} are reserved.
    */
   RewriteDataFilesAction withSnapshotProperties(Map<String, String> snapshotProperties) {
+    for (String key : snapshotProperties.keySet()) {
+      checkArgument(
+          !key.startsWith(RewriteOptions.RESERVED_PREFIX),
+          "Snapshot property key '%s' uses the reserved '%s' prefix. Choose a different key.",
+          key,
+          RewriteOptions.RESERVED_PREFIX);
+    }
     return toBuilder().setSnapshotProperties(ImmutableMap.copyOf(snapshotProperties)).build();
   }
 
   /** Sets a {@code min_ram} resource hint on planning and the commit, and on no other step. */
   RewriteDataFilesAction withPlanAndCommitMinRam(String minRam) {
+    checkArgument(
+        !ResourceHints.create().withMinRam(minRam).hints().isEmpty(),
+        "The min_ram must be more than zero, but is '%s'.",
+        minRam);
     return toBuilder().setPlanAndCommitMinRam(minRam).build();
   }
 

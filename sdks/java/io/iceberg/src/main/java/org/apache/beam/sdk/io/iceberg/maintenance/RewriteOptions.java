@@ -52,6 +52,13 @@ final class RewriteOptions {
           BinPackRewriteFilePlanner.MAX_FILES_TO_REWRITE,
           CACHE_DELETE_FILES);
 
+  static final ImmutableSet<String> BOOLEAN_KEYS =
+      ImmutableSet.of(
+          RewriteDataFiles.USE_STARTING_SEQUENCE_NUMBER,
+          RewriteDataFiles.REMOVE_DANGLING_DELETES,
+          SizeBasedFileRewritePlanner.REWRITE_ALL,
+          CACHE_DELETE_FILES);
+
   /** The snapshot summary key that stamps a rewrite's commit with its run id. */
   static final String RUN_ID_PROPERTY = "beam.rewrite-data-files.run-id";
 
