@@ -146,8 +146,8 @@ class WatermarkHold<W extends BoundedWindow> implements Serializable {
    *       window. In other words the input watermark cannot be ahead of the end of the window.
    * </ol>
    *
-   * The hold ensures the pane which incorporates the element is will not be considered late by any
-   * downstream computation when it is eventually emitted.
+   * <p>The hold ensures the pane which incorporates the element will not be considered late by
+   * any downstream computation when it is eventually emitted.
    */
   private @Nullable Instant addElementHold(
       Instant timestamp, ReduceFn<?, ?, ?, W>.Context context) {
