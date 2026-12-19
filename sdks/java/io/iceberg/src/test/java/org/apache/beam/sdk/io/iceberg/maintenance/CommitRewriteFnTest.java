@@ -374,6 +374,7 @@ public class CommitRewriteFnTest {
         new CommitRewriteFn(catalogConfig(), options, ImmutableMap.of("owner", "maintenance"))
             .commit("default.checks", count.getRunId(), results);
     Snapshot landed = assertRewrote(table, row, planned(results), true);
+    assertEquals(Long.valueOf(1), row.getInt64("removed_delete_files_count"));
     assertEquals("maintenance", landed.summary().get("owner"));
     model.check();
   }
@@ -531,8 +532,9 @@ public class CommitRewriteFnTest {
         assertCause(falselyRefused, ValidationException.class).getMessage(),
         containsString("Missing required files to delete"));
     TestCatalog.reset();
-    assertRewrote(
-        sticky, commit("sticky", REWRITE_ALL, stickyResults), planned(stickyResults), true);
+    Row stickyRow = commit("sticky", REWRITE_ALL, stickyResults);
+    assertRewrote(sticky, stickyRow, planned(stickyResults), true);
+    assertEquals(Long.valueOf(1), stickyRow.getInt64("removed_delete_files_count"));
     stickyModel.check();
   }
 
