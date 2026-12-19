@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* File-backed enrichment handler (`FileEnrichmentHandler` for Parquet, CSV/TSV, and JSON/JSONL) added (Python) ([#41356](https://github.com/apache/beam/issues/41356)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 
 ## Improvements
