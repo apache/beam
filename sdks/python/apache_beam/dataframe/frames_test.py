@@ -2226,6 +2226,63 @@ class GroupByTest(_AbstractFrameTest):
         df,
         nonparallel=True)
 
+  def test_groupby_apply_exclude_groups(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(lambda g: g, include_groups=False), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(lambda g: g + 1, include_groups=False),
+        df)
+    self._run_test(
+        lambda d: d.groupby('k')[['k', 'v']].apply(
+            lambda g: g, include_groups=False),
+        df)
+
+  def test_groupby_apply_series_keys(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    for group_keys in (True, False):
+      with self.subTest(group_keys=group_keys):
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys)['v'].apply(
+                lambda s: s * 2),
+            df)
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys)['v'].apply(
+                lambda s: s[s > 1]),
+            df)
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys).apply(
+                lambda g: g.v * 2, include_groups=False),
+            df)
+
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(lambda s: s * 2).to_frame(), df)
+
+  def test_groupby_categorical_series_apply(self):
+    df = pd.DataFrame({'k': pd.Categorical(['a', 'b', 'b']), 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', observed=True)['v'].apply(lambda s: s[s != 2]),
+        df)
+
+  def test_groupby_categorical_row_operations(self):
+    keys = pd.Categorical(['a', 'b', 'b'], categories=list('abc'))
+    df = pd.DataFrame({'k': keys, 'v': [1, 2, 3]})
+    self._run_test(lambda d: d.groupby('k').transform(np.sum), df)
+    self._run_test(lambda d: d.groupby('k').filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_repeated_shuffle_levels(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    deferred, = _get_deferred_args(df)
+    grouped = deferred.groupby(level=[0, 0])
+    for result in (grouped.apply(lambda g: g.v.sum()),
+                   grouped.filter(lambda g: len(g) > 1),
+                   grouped.transform(np.sum)):
+      self.assertEqual(
+          result._expr.requires_partition_by(), partitionings.Index([0]))
+    self._run_test(
+        lambda d: d.groupby(level=[0, 0]).apply(lambda g: g.v.sum()), df)
+
   def test_groupby_apply_missing_key(self):
     df = pd.DataFrame({'k': [1., np.nan, np.nan], 'v': [1, 2, 3]})
     self._run_test(

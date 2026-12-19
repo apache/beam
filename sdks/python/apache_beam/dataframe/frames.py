@@ -4492,7 +4492,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         level = levels[0] if len(levels) == 1 else levels
         return df.groupby(level=level, **options)
 
-      return original, levels, group_by_levels
+      # Keep repeated levels for pandas, but hash each shuffle key only once.
+      return original, list(dict.fromkeys(levels)), group_by_levels
 
     # append_grouping_keys places the original index before the column keys.
     original = self._ungrouped_with_index.args()[0].proxy()
@@ -4524,10 +4525,22 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     # We run user func on a proxy here to detect the return type and generate
     # the proxy.
     fn_input = project(parent_frame)
+    if (kwargs.get('include_groups') is False and
+        self._projection is lib.no_default and self._grouping_columns):
+      fn_input = fn_input.drop(columns=self._grouping_columns)
     result = func(fn_input)
 
     categorical_levels = {}
-    if isinstance(result, pd.DataFrame):
+    frame_to_series = (
+        isinstance(fn_input, pd.DataFrame) and isinstance(result, pd.Series))
+    row_series = frame_to_series and result.index is fn_input.index
+    if frame_to_series and not row_series:
+      # pandas transposes a Series of per-group statistics into a row.
+      proxy = pd.DataFrame(
+          columns=result.index,
+          dtype=result.dtype,
+          index=self._ungrouped.proxy().index)
+    elif isinstance(result, (pd.DataFrame, pd.Series)):
       proxy = result[:0]
       if self._group_keys:
         keys = _index_to_arrays(self._ungrouped.proxy().index)
@@ -4537,29 +4550,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             if isinstance(key.dtype, pd.CategoricalDtype)
         }
         proxy.index = pd.MultiIndex.from_arrays(
-            keys +
-            _index_to_arrays(proxy.index),
+            keys + _index_to_arrays(proxy.index),
             names=self._ungrouped.proxy().index.names + proxy.index.names)
-    elif isinstance(result, pd.Series) and result.index is fn_input.index:
-      proxy = result
-    elif isinstance(result, pd.Series):
-      if isinstance(fn_input, pd.DataFrame):
-        # DataFrameGroupBy
-        # In this case pandas transposes the Series result, s.t. the Series
-        # index values are the columns, and the grouping keys are the new index
-        # values.
-        dtype = pd.Series([result]).dtype
-        proxy = pd.DataFrame(columns=result.index,
-                             dtype=result.dtype,
-                             index=self._ungrouped.proxy().index)
-      elif isinstance(fn_input, pd.Series):
-        # SeriesGroupBy
-        # In this case the output is still a Series, but with an additional
-        # index with the grouping keys.
-        proxy = pd.Series(dtype=result.dtype,
-                          name=result.name,
-                          index=_index_to_arrays(self._ungrouped.proxy().index) +
-                                _index_to_arrays(result[:0].index))
     else:
       # A scalar per group produces a Series indexed by the grouping keys.
       dtype = pd.Series([result]).dtype
@@ -4571,7 +4563,17 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       # Let pandas build the result index. Looking up groups by key fails
       # for NaN. With observed=True, pandas trims categories per partition.
       # Keep a common dtype so concatenating partitions preserves categories.
-      output = project(group_partition(df)).apply(func, *args, **kwargs)
+      grouped = project(group_partition(df))
+      if row_series:
+        # A partition with just one group would transpose a row-indexed
+        # Series into a wide DataFrame. Keep the same shape on every worker.
+        def as_frame(group, *args, **kwargs):
+          return func(group, *args, **kwargs).to_frame()
+
+        output = grouped.apply(as_frame, *args, **kwargs).iloc[:, 0]
+        output.name = proxy.name
+      else:
+        output = grouped.apply(func, *args, **kwargs)
       if categorical_levels and isinstance(output.index, pd.MultiIndex):
         index_levels = list(output.index.levels)
         for i, dtype in categorical_levels.items():
@@ -4579,7 +4581,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         output.index = output.index.set_levels(index_levels)
       return output
 
-    return DeferredDataFrame(
+    return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
             'apply',
             do_partition_apply,
@@ -4638,7 +4640,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             do_transform,
             [self._ungrouped_with_index],
             proxy=proxy,
-            requires_partition_by=self._grouping_partitioning(levels),
+            requires_partition_by=partitionings.Index(levels),
             preserves_partition_by=(partitionings.Singleton() if
                                     self._grouping_columns or
                                     self._grouping_indexes is None else
@@ -4686,7 +4688,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             filter_partition,
             [self._ungrouped_with_index],
             proxy=proxy,
-            requires_partition_by=self._grouping_partitioning(levels),
+            requires_partition_by=partitionings.Index(levels),
             preserves_partition_by=partitionings.Singleton()))
 
   @property  # type: ignore
