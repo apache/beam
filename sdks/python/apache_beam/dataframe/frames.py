@@ -467,12 +467,13 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         def set_index(s, by):
           df = pd.DataFrame(s)
           df, by = df.align(by, axis=0, join='inner')
-          return df.set_index(by).iloc[:, 0]
+          return df.set_index(by).iloc[:, 0].rename(s.name)
 
         def prepend_index(s, by):
           df = pd.DataFrame(s)
           df, by = df.align(by, axis=0, join='inner')
-          return df.set_index([by] + _index_to_arrays(df.index)).iloc[:, 0]
+          indexed = df.set_index([by] + _index_to_arrays(df.index))
+          return indexed.iloc[:, 0].rename(s.name)
 
       else:
 
@@ -4414,6 +4415,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         projection=name, grouping_labels=self._grouping_labels)
 
   def __getitem__(self, name):
+    if isinstance(name, list):
+      name = list(name)
     return DeferredGroupBy(
         expressions.ComputedExpression(
             'groupby_project',
@@ -4528,7 +4531,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if (kwargs.get('include_groups') is False and
         self._projection is lib.no_default and self._grouping_columns):
       fn_input = fn_input.drop(columns=self._grouping_columns)
-    result = func(fn_input)
+    func_kwargs = {k: v for k, v in kwargs.items() if k != 'include_groups'}
+    result = func(fn_input, *args, **func_kwargs)
 
     categorical_levels = {}
     frame_to_series = (
@@ -4603,8 +4607,9 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
   @frame_base.with_docs_from(DataFrameGroupBy)
   def transform(self, fn, *args, **kwargs):
-    """Note that ``func`` will be called once during pipeline construction time
-    with an empty pandas object, so take care if ``func`` has a side effect.
+    """During pipeline construction, Beam calls the function on empty
+    pandas objects and may also use a one-row sample to infer the dtype of
+    a reduction. Take care if the function has side effects.
 
     When called with an empty pandas object, ``func`` is expected to return an
     object of the same type as what will be returned when the pipeline is
@@ -4625,8 +4630,18 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       # A reduction on each column is broadcast back to the input rows.
       proxy = fn_input.copy()
       for i in range(len(proxy.columns)):
-        value = fn(fn_input.iloc[:, i], *args, **kwargs)
-        proxy.isetitem(i, pd.Series(value).iloc[:0])
+        column = fn_input.iloc[:, i]
+        value = fn(column, *args, **kwargs)
+        # Empty reductions such as integer min return NaN or pd.NA. Let
+        # pandas infer the broadcast dtype from a representative group.
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+          sample = _proxy_sample(column)
+          if sample is not None:
+            transformed = sample.to_frame().groupby(level=0).transform(
+                fn, *args, **kwargs)
+            proxy.isetitem(i, transformed.iloc[:0, 0])
+            continue
+        proxy.isetitem(i, pd.Series([value]).iloc[:0])
     elif isinstance(result, pd.core.generic.NDFrame):
       proxy = result[:0]
 

@@ -2324,6 +2324,43 @@ class GroupByTest(_AbstractFrameTest):
         lambda d, k: d.groupby(k).filter(lambda g: len(g) > 1), df, key)
     self._run_test(lambda d, k: d.v.groupby(k).transform(np.sum), df, key)
 
+  def test_groupby_unnamed_series_external_key(self):
+    values = pd.Series([1, 2, 3, 4])
+    key = pd.Series(['a', 'b', 'a', 'b'], name='k')
+    self._run_test(lambda s, k: s.groupby(k).sum(), values, key)
+    self._run_test(lambda s, k: s.groupby(k).transform(np.sum), values, key)
+    self._run_test(
+        lambda s, k: s.groupby(k).apply(lambda g: g.sum()), values, key)
+    self._run_test(
+        lambda s, k: s.groupby(k).filter(lambda g: len(g) > 1), values, key)
+
+  def test_groupby_apply_arguments(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g, scale, offset=0: g * scale + offset, 2, offset=0.5,
+            include_groups=False),
+        df)
+
+  def test_groupby_transform_min_dtype(self):
+    for dtype in ('int64', 'Int64', 'datetime64[ns, UTC]'):
+      with self.subTest(dtype=dtype):
+        df = pd.DataFrame({
+            'k': ['a', 'a', 'b'], 'v': pd.Series([1, 2, 3], dtype=dtype)
+        })
+        self._run_test(
+            lambda d: d.groupby('k').transform(lambda s: s.min()), df)
+
+  def test_groupby_projection_copies_list(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    deferred, = _get_deferred_args(df)
+    columns = ['k', 'v']
+    result = deferred.groupby('k')[columns].count()
+    columns.append('missing')
+    pd.testing.assert_frame_equal(
+        expressions.Session().evaluate(result._expr),
+        df.groupby('k')[['k', 'v']].count())
+
   def test_groupby_apply_missing_key(self):
     df = pd.DataFrame({'k': [1., np.nan, np.nan], 'v': [1, 2, 3]})
     self._run_test(
