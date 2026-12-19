@@ -110,8 +110,8 @@ class PagingIterable<ContinuationT, ResultT> implements Iterable<ResultT> {
                 nextPagePos.getStateFamily(),
                 valuesAndContPosition.getContinuationPosition())
                 .toBuilder();
-        if (secondPagePos.getSortedListRange() != null) {
-          nextPageBuilder.setSortedListRange(secondPagePos.getSortedListRange());
+        if (secondPagePos.getSortedListRanges() != null) {
+          nextPageBuilder.setSortedListRanges(secondPagePos.getSortedListRanges());
         }
         if (secondPagePos.getOmitValues() != null) {
           nextPageBuilder.setOmitValues(secondPagePos.getOmitValues());

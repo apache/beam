@@ -26,7 +26,6 @@ import com.google.common.collect.TreeRangeSet;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.Map;
-import java.util.SortedSet;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiConsumer;
 import org.apache.beam.runners.core.StateNamespace;
@@ -142,8 +141,7 @@ final class IdTracker {
     subRangeDeletionsValue.clear();
   }
 
-  <T> void add(
-      SortedSet<TimestampedValueWithId<T>> elements, BiConsumer<TimestampedValue<T>, Long> output)
+  <T> void add(Iterable<TimestampedValue<T>> elements, BiConsumer<TimestampedValue<T>, Long> output)
       throws ExecutionException, InterruptedException {
     Range<Long> currentIdRange = null;
     long currentId = 0;
@@ -157,11 +155,10 @@ final class IdTracker {
     RangeSet<Long> availableIdsForTsRange = null;
     Iterator<Range<Long>> idRangeIter = null;
     RangeSet<Long> idsUsed = TreeRangeSet.create();
-    for (TimestampedValueWithId<T> pendingAdd : elements) {
+    for (TimestampedValue<T> pendingAdd : elements) {
       // Since elements are in increasing ts order, often we'll be able to reuse the previous
       // iteration's range.
-      if (currentTsRange == null
-          || !currentTsRange.contains(pendingAdd.getValue().getTimestamp())) {
+      if (currentTsRange == null || !currentTsRange.contains(pendingAdd.getTimestamp())) {
         if (availableIdsForTsRange != null) {
           // We're moving onto a new ts range. Remove all used ids
           availableIdsForTsRange.removeAll(idsUsed);
@@ -169,7 +166,7 @@ final class IdTracker {
         }
 
         // Lookup the range for the current timestamp.
-        currentTsRange = getTrackedRange(pendingAdd.getValue().getTimestamp());
+        currentTsRange = getTrackedRange(pendingAdd.getTimestamp());
         // Lookup available ids for this timestamp range. If nothing there, we default to all ids
         // available.
         availableIdsForTsRange =
@@ -192,11 +189,10 @@ final class IdTracker {
       if (currentTsRangeDeletions != null) {
         currentTsRangeDeletions.remove(
             Range.closedOpen(
-                pendingAdd.getValue().getTimestamp(),
-                pendingAdd.getValue().getTimestamp().plus(Duration.millis(1))));
+                pendingAdd.getTimestamp(), pendingAdd.getTimestamp().plus(Duration.millis(1))));
       }
       idsUsed.add(Range.closedOpen(currentId, currentId + 1));
-      output.accept(pendingAdd.getValue(), currentId++);
+      output.accept(pendingAdd, currentId++);
     }
     if (availableIdsForTsRange != null) {
       availableIdsForTsRange.removeAll(idsUsed);

@@ -19,17 +19,32 @@ package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ForwardingList;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.apache.beam.sdk.util.Weighted;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 @VisibleForTesting
 public class WeightedList<T> extends ForwardingList<T> implements Weighted {
   private final List<T> delegate;
   long weight;
+  private long @Nullable [] elementWeights;
+  private int elementWeightCount;
 
   WeightedList(List<T> delegate) {
     this.delegate = delegate;
     this.weight = 0;
+  }
+
+  private WeightedList(List<T> delegate, int initialCapacity) {
+    this.delegate = delegate;
+    this.weight = 0;
+    this.elementWeights = new long[Math.max(initialCapacity, 4)];
+  }
+
+  static <T> WeightedList<T> withElementWeights(int initialCapacity) {
+    return new WeightedList<>(new ArrayList<>(initialCapacity), initialCapacity);
   }
 
   @Override
@@ -47,8 +62,25 @@ public class WeightedList<T> extends ForwardingList<T> implements Weighted {
     return weight;
   }
 
+  public boolean hasElementWeights() {
+    return elementWeights != null && elementWeightCount == delegate.size();
+  }
+
+  public long getElementWeight(int index) {
+    if (elementWeights == null || index < 0 || index >= elementWeightCount) {
+      throw new IndexOutOfBoundsException("No per-element weight at index " + index);
+    }
+    return elementWeights[index];
+  }
+
   public void addWeighted(T elem, long weight) {
     delegate.add(elem);
     this.weight += weight;
+    if (elementWeights != null) {
+      if (elementWeightCount == elementWeights.length) {
+        elementWeights = Arrays.copyOf(elementWeights, Math.max(4, elementWeights.length * 2));
+      }
+      elementWeights[elementWeightCount++] = weight;
+    }
   }
 }

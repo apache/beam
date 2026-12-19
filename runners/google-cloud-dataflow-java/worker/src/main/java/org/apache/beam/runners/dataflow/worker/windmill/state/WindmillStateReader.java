@@ -21,9 +21,11 @@ import com.google.api.client.util.Lists;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 import com.google.common.base.Preconditions;
-import com.google.common.collect.Iterables;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
 import com.google.common.collect.Sets;
+import com.google.common.collect.TreeRangeSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
 import java.io.IOException;
@@ -217,10 +219,34 @@ public class WindmillStateReader {
 
   public <T> Future<Iterable<TimestampedValue<T>>> orderedListFuture(
       Range<Long> range, ByteString encodedTag, String stateFamily, Coder<T> elemCoder) {
+    return orderedListFuture(
+        ImmutableList.of(Preconditions.checkNotNull(range)), encodedTag, stateFamily, elemCoder);
+  }
+
+  public <T> Future<Iterable<TimestampedValue<T>>> orderedListFuture(
+      List<Range<Long>> ranges, ByteString encodedTag, String stateFamily, Coder<T> elemCoder) {
+    Preconditions.checkArgument(!ranges.isEmpty(), "ranges must be non-empty");
+    ImmutableList<Range<Long>> canonicalRanges;
+    if (ranges.size() == 1) {
+      Range<Long> only = Preconditions.checkNotNull(ranges.get(0));
+      Preconditions.checkArgument(!only.isEmpty(), "range must be non-empty: %s", only);
+      canonicalRanges = ImmutableList.of(only);
+    } else {
+      RangeSet<Long> rangeSet = TreeRangeSet.create();
+      for (Range<Long> r : ranges) {
+        Preconditions.checkNotNull(r);
+        if (!r.isEmpty()) {
+          rangeSet.add(r);
+        }
+      }
+      canonicalRanges = ImmutableList.copyOf(rangeSet.asRanges());
+      Preconditions.checkArgument(
+          !canonicalRanges.isEmpty(), "ranges must contain a non-empty range");
+    }
     // First request has no continuation position.
     StateTag<ByteString> stateTag =
         StateTag.<ByteString>of(StateTag.Kind.ORDERED_LIST, encodedTag, stateFamily).toBuilder()
-            .setSortedListRange(Preconditions.checkNotNull(range))
+            .setSortedListRanges(canonicalRanges)
             .build();
     return valuesToPagingIterableFuture(stateTag, elemCoder, this.stateFuture(stateTag, elemCoder));
   }
@@ -553,21 +579,24 @@ public class WindmillStateReader {
     }
 
     orderedListsToFetch.sort(
-        Comparator.<StateTag<?>>comparingLong(s -> s.getSortedListRange().lowerEndpoint())
-            .thenComparingLong(s -> s.getSortedListRange().upperEndpoint()));
+        Comparator.<StateTag<?>>comparingLong(s -> s.getSortedListRanges().get(0).lowerEndpoint())
+            .thenComparingLong(s -> s.getSortedListRanges().get(0).upperEndpoint()));
     for (StateTag<?> stateTag : orderedListsToFetch) {
-      Range<Long> range = Preconditions.checkNotNull(stateTag.getSortedListRange());
+      ImmutableList<Range<Long>> ranges =
+          Preconditions.checkNotNull(stateTag.getSortedListRanges());
       TagSortedListFetchRequest.Builder sorted_list =
           keyedDataBuilder
               .addSortedListsToFetchBuilder()
               .setTag(stateTag.getTag())
               .setStateFamily(stateTag.getStateFamily())
               .setFetchMaxBytes(MAX_ORDERED_LIST_BYTES);
-      sorted_list.addFetchRanges(
-          SortedListRange.newBuilder()
-              .setStart(range.lowerEndpoint())
-              .setLimit(range.upperEndpoint())
-              .build());
+      for (Range<Long> range : ranges) {
+        sorted_list.addFetchRanges(
+            SortedListRange.newBuilder()
+                .setStart(range.lowerEndpoint())
+                .setLimit(range.upperEndpoint())
+                .build());
+      }
       if (stateTag.getRequestPosition() != null) {
         // We're asking for the next page.
         sorted_list.setRequestPosition((ByteString) stateTag.getRequestPosition());
@@ -640,8 +669,11 @@ public class WindmillStateReader {
       consumeTagPrefixResponse(prefix_response, stateTag);
     }
     for (Windmill.TagSortedListFetchResponse sorted_list : response.getTagSortedListsList()) {
-      SortedListRange sortedListRange = Iterables.getOnlyElement(sorted_list.getFetchRangesList());
-      Range<Long> range = Range.closedOpen(sortedListRange.getStart(), sortedListRange.getLimit());
+      ImmutableList.Builder<Range<Long>> rangesBuilder =
+          ImmutableList.builderWithExpectedSize(sorted_list.getFetchRangesCount());
+      for (SortedListRange sortedListRange : sorted_list.getFetchRangesList()) {
+        rangesBuilder.add(Range.closedOpen(sortedListRange.getStart(), sortedListRange.getLimit()));
+      }
       StateTag<ByteString> stateTag =
           StateTag.of(
                   StateTag.Kind.ORDERED_LIST,
@@ -649,7 +681,7 @@ public class WindmillStateReader {
                   sorted_list.getStateFamily(),
                   sorted_list.hasRequestPosition() ? sorted_list.getRequestPosition() : null)
               .toBuilder()
-              .setSortedListRange(range)
+              .setSortedListRanges(rangesBuilder.build())
               .build();
       if (!toFetch.remove(stateTag)) {
         throw new IllegalStateException(
@@ -728,7 +760,7 @@ public class WindmillStateReader {
     }
 
     WeightedList<TimestampedValue<T>> entryList =
-        new WeightedList<>(new ArrayList<>(sortedListFetchResponse.getEntriesCount()));
+        WeightedList.withElementWeights(sortedListFetchResponse.getEntriesCount());
     for (SortedListEntry entry : sortedListFetchResponse.getEntriesList()) {
       try {
         T value = elemCoder.decode(entry.getValue().newInput(), Coder.Context.OUTER);

@@ -183,16 +183,20 @@ final class CachingStateTable {
         if (result == null) {
           result =
               new WindmillOrderedList<>(
-                  Optional.ofNullable(derivedStateTable).orElse(CachingStateTable.this),
                   namespace,
                   encodedKey,
                   specOrInternalTag,
                   stateFamily,
                   elemCoder,
-                  isNewKey);
+                  isNewKey,
+                  cache.getMaxCachedEntryBytesLimit());
         }
 
-        result.initializeForWorkItem(reader, scopedReadStateSupplier);
+        result.initializeForWorkItem(
+            Optional.ofNullable(derivedStateTable).orElse(CachingStateTable.this),
+            reader,
+            scopedReadStateSupplier,
+            cache.getMaxCachedEntryBytesLimit());
         return result;
       }
 

@@ -457,6 +457,10 @@ public class WindmillStateCache implements StatusDataProvider {
       return supportMapViaMultimap;
     }
 
+    long getMaxCachedEntryBytesLimit() {
+      return WindmillStateCache.this.getMaxCachedEntryBytesLimit();
+    }
+
     public @Nullable State get(StateNamespace namespace, InternedByteString encodedAddress) {
       @Nullable
       @SuppressWarnings("nullness") // stateCache::getIfPresent returns null

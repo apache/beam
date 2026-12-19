@@ -2685,7 +2685,8 @@ public class WindmillStateInternalsTest {
 
     SettableFuture<Iterable<TimestampedValue<String>>> fromStorage = SettableFuture.create();
 
-    Range<Long> readSubrange = Range.closedOpen(1 * 1000000L, 8 * 1000000L);
+    // [1s, 4s) is cleared locally, so only the uncached remaining subrange [4s, 8s) is fetched.
+    Range<Long> readSubrange = Range.closedOpen(4 * 1000000L, 8 * 1000000L);
     when(mockReader.orderedListFuture(
             readSubrange, key(NAMESPACE, "orderedList"), STATE_FAMILY, StringUtf8Coder.of()))
         .thenReturn(fromStorage);

@@ -64,8 +64,8 @@ public class ToIterableFunction<ContinuationT, ResultT>
               stateTag.getStateFamily(),
               valuesAndContPosition.getContinuationPosition())
               .toBuilder();
-      if (stateTag.getSortedListRange() != null) {
-        continuationTBuilder.setSortedListRange(stateTag.getSortedListRange());
+      if (stateTag.getSortedListRanges() != null) {
+        continuationTBuilder.setSortedListRanges(stateTag.getSortedListRanges());
       }
       if (stateTag.getMultimapKey() != null) {
         continuationTBuilder.setMultimapKey(stateTag.getMultimapKey());
