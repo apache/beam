@@ -1396,6 +1396,66 @@ class YamlFileErrorHandlingTest(unittest.TestCase):
               path: {path}
             ''')
 
+  def test_read_csv_with_error_handling_in_batches(self):
+    path = self.write_file(
+        'input.csv',
+        b'name,count\n'
+        b'a,1\n'
+        b'b,2\n'
+        b'c,not_a_number\n'
+        b'd,4\n'
+        b'e,5,extra\n'
+        b'f,6\n'
+        b'g,7')
+    # Parse four records at a time. The first batch (a to d) fails because
+    # of 'c', so it is split until only 'c' goes to the error output.
+    # The last batch (f and g) ends in a line with no newline.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1), \
+        mock.patch.object(yaml_io, '_BATCH_SIZE', 4):
+      p, result = self.read_with_errors('ReadFromCsv', path)
+      with p:
+        assert_that(
+            result['good'],
+            equal_to([
+                beam.Row(name='a', count=1),
+                beam.Row(name='b', count=2),
+                beam.Row(name='d', count=4),
+                beam.Row(name='f', count=6),
+                beam.Row(name='g', count=7),
+            ]),
+            label='CheckGood')
+        assert_that(
+            result['errors'] | beam.Map(lambda e: e.element.record),
+            equal_to(['c,not_a_number\n', 'e,5,extra\n']),
+            label='CheckErrors')
+
+  def test_read_json_with_error_handling_in_batches(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "count": 1}\n'
+        b'{"count": 2, "name": "b"}\n'
+        b'{"name": "c", "count": "3"}\n'
+        b'{"name": "d"}\n'
+        b'{"name": "e", "count": 5}')
+    # Parse two records at a time, so that there are three batches and the
+    # last one ends in a line with no newline.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1), \
+        mock.patch.object(yaml_io, '_BATCH_SIZE', 2):
+      p, result = self.read_with_errors('ReadFromJson', path)
+      with p:
+        assert_that(
+            result['good'],
+            equal_to([
+                beam.Row(name='a', count=1),
+                beam.Row(name='b', count=2),
+                beam.Row(name='e', count=5),
+            ]),
+            label='CheckGood')
+        assert_that(
+            result['errors'] | beam.Map(lambda e: e.element.record),
+            equal_to(['{"name": "c", "count": "3"}\n', '{"name": "d"}\n']),
+            label='CheckErrors')
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)

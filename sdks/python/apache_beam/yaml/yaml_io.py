@@ -170,15 +170,20 @@ def read_from_csv(
         comment=comment,
         on_bad_lines='skip')
 
-  def parse_record(header, record, dtypes):
+  def check_record(header, record, dtypes):
+    num_fields = _count_csv_fields(record, sep, comment)
+    if num_fields != len(dtypes):
+      raise ValueError(f'Expected {len(dtypes)} fields, got {num_fields}.')
+    return header, record, dtypes
+
+  def parse_records(items):
+    header, _, dtypes = items[0]
     columns = list(dtypes)
-    fields = pd.read_csv(
-        io.StringIO(record), header=None, sep=sep, comment=comment, dtype=str)
-    if len(fields.columns) != len(columns):
-      raise ValueError(
-          f'Expected {len(columns)} fields, got {len(fields.columns)}.')
     df = pd.read_csv(
-        io.StringIO(header + record), sep=sep, comment=comment, dtype=dtypes)
+        io.StringIO(header + ''.join(item[1] for item in items)),
+        sep=sep,
+        comment=comment,
+        dtype=dtypes)
     if list(df.columns) != columns:
       raise ValueError(
           f'The file header {list(df.columns)} does not match {columns}.')
@@ -209,10 +214,10 @@ def read_from_csv(
         if filename_column not in header_columns(header):
           dtypes.pop(filename_column, None)
       else:
-        yield record, functools.partial(parse_record, header, record, dtypes)
+        yield record, functools.partial(check_record, header, record, dtypes)
 
   return _ReadFilesWithErrors(
-      path, sample, parse_file, filename_column, error_handling)
+      path, sample, parse_file, parse_records, filename_column, error_handling)
 
 
 def read_from_json(
@@ -260,7 +265,7 @@ def read_from_json(
           'so the column types are unknown.')
     return read_json(''.join(good_lines))
 
-  def parse_record(line, proxy):
+  def check_record(line, proxy):
     value = json.loads(line)
     if not isinstance(value, dict):
       raise ValueError('Expected a JSON object.')
@@ -268,16 +273,22 @@ def read_from_json(
     if unknown_fields:
       raise ValueError(f'Unknown fields {sorted(unknown_fields)}.')
     _check_json_types(value, proxy.dtypes)
-    return read_json(line).reindex(columns=proxy.columns)
+    return line, proxy.columns
+
+  def parse_records(items):
+    columns = items[0][1]
+    return read_json(''.join(line
+                             for line, _ in items)).reindex(columns=columns)
 
   def parse_file(lines, proxy):
     for line in lines:
       if isinstance(line, _UndecodableLine):
         yield line.record, line.parse
       elif line.strip():
-        yield line, functools.partial(parse_record, line, proxy)
+        yield line, functools.partial(check_record, line, proxy)
 
-  return _ReadFilesWithErrors(path, sample, parse_file, None, error_handling)
+  return _ReadFilesWithErrors(
+      path, sample, parse_file, parse_records, None, error_handling)
 
 
 def _check_json_types(record, dtypes):
@@ -332,6 +343,22 @@ def _read_lines(handle):
 # The number of records used to infer column types when error_handling is set.
 _SAMPLE_SIZE = 100
 
+# The number of good records parsed together when error_handling is set.
+_BATCH_SIZE = 1000
+
+
+def _count_csv_fields(text, sep=',', comment=None):
+  """Returns the number of fields in one csv record."""
+  # A comment after the last field is not a field, but csv counts it.
+  if comment and comment in text:
+    try:
+      return len(
+          pd.read_csv(io.StringIO(text), header=None, sep=sep,
+                      comment=comment).columns)
+    except Exception:  # pylint: disable=broad-except
+      pass
+  return len(next(csv.reader(io.StringIO(text), delimiter=sep), []))
+
 
 def _split_csv_records(lines, sep=',', comment=None):
   """Splits csv lines into records, so a quoted field with newlines stays
@@ -365,15 +392,8 @@ def _split_csv_records(lines, sep=',', comment=None):
     at_end.append(True)
 
   def count_fields(row, text):
-    # A comment after the last field is not a field, but csv counts it.
     if comment and comment in text:
-      try:
-        return len(
-            pd.read_csv(
-                io.StringIO(text), header=None, sep=sep,
-                comment=comment).columns)
-      except Exception:  # pylint: disable=broad-except
-        pass
+      return _count_csv_fields(text, sep, comment)
     return len(row)
 
   lines = iter(lines)
@@ -424,15 +444,28 @@ class _ReadFilesWithErrors(beam.PTransform):
     sample: A function that takes a binary file handle and returns a
       pandas DataFrame. Its column types are the output column types.
     parse_file: A function that takes the lines of one file and the sample.
-      It yields (record, parse) pairs. Calling parse() returns a DataFrame
-      with zero or one rows, or raises an exception for a bad record.
+      It yields (record, check) pairs. Calling check() raises an exception
+      for a bad record, or returns an item for parse_records.
+    parse_records: A function that takes a list of items from one file
+      and returns a DataFrame with one row per item, or raises an exception.
+      Good records are parsed in batches of up to _BATCH_SIZE. If a batch
+      fails, it is split in half until the bad records are found, so that
+      only they go to the error output.
     filename_column: If set, a column to add with the source file path.
     error_handling: The error_handling config.
   """
-  def __init__(self, path, sample, parse_file, filename_column, error_handling):
+  def __init__(
+      self,
+      path,
+      sample,
+      parse_file,
+      parse_records,
+      filename_column,
+      error_handling):
     self._path = path
     self._sample = sample
     self._parse_file = parse_file
+    self._parse_records = parse_records
     self._filename_column = filename_column
     error_handling = yaml_utils.SafeLineLoader.strip_metadata(error_handling)
     if 'output' not in error_handling:
@@ -495,16 +528,38 @@ class _ReadFilesWithErrors(beam.PTransform):
           except UnicodeDecodeError as exn:
             yield _UndecodableLine(line, exn)
 
-    for record, parse in self._parse_file(decoded_lines(), proxy):
+    def parse(items):
+      df = self._parse_records(items)
+      if self._filename_column:
+        df[self._filename_column] = path
+      return df.astype(proxy.dtypes)
+
+    def parse_batch(batch):
+      # If a batch fails, parse each half on its own, until the bad
+      # records are found. So one bad record costs a few parses, not one
+      # parse for each record in the batch.
       try:
-        df = parse()
-        if self._filename_column:
-          df[self._filename_column] = path
-        df = df.astype(proxy.dtypes)
+        yield parse([item for _, item in batch])
+      except Exception as exn:  # pylint: disable=broad-except
+        if len(batch) == 1:
+          yield error(batch[0][0], exn)
+        else:
+          middle = len(batch) // 2
+          yield from parse_batch(batch[:middle])
+          yield from parse_batch(batch[middle:])
+
+    batch = []
+    for record, check in self._parse_file(decoded_lines(), proxy):
+      try:
+        batch.append((record, check()))
       except Exception as exn:  # pylint: disable=broad-except
         yield error(record, exn)
         continue
-      yield df
+      if len(batch) >= _BATCH_SIZE:
+        yield from parse_batch(batch)
+        batch = []
+    if batch:
+      yield from parse_batch(batch)
 
 
 def read_from_bigquery(
