@@ -131,12 +131,12 @@ class FileBasedSink(iobase.Sink):
       file_name_suffix = os.fspath(file_name_suffix)
     if not isinstance(file_path_prefix, (str, ValueProvider)):
       raise TypeError(
-          'file_path_prefix must be a string, os.PathLike or ValueProvider; '
-          'got %r instead' % file_path_prefix)
+          'file_path_prefix must be a string, os.PathLike[str] or '
+          'ValueProvider; got %r instead' % file_path_prefix)
     if not isinstance(file_name_suffix, (str, ValueProvider)):
       raise TypeError(
-          'file_name_suffix must be a string, os.PathLike or ValueProvider; '
-          'got %r instead' % file_name_suffix)
+          'file_name_suffix must be a string, os.PathLike[str] or '
+          'ValueProvider; got %r instead' % file_name_suffix)
 
     if not CompressionTypes.is_valid_compression_type(compression_type):
       raise TypeError(

@@ -858,7 +858,7 @@ class WriteToText(PTransform):
     r"""Initialize a :class:`WriteToText` transform.
 
     Args:
-      file_path_prefix (str): The file path to write to, as a string, an
+      file_path_prefix: The file path to write to, as a string, an
         :class:`os.PathLike` object such as :class:`pathlib.Path` (local
         paths only), or a
         :class:`~apache_beam.options.value_provider.ValueProvider`. The files

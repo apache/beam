@@ -160,8 +160,8 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
     shard1 = temp_path + '-00000-of-00002.output'
     shard2 = temp_path + '-00001-of-00002.output'
     self.assertEqual(finalize_res, [shard1, shard2])
-    self.assertEqual(open(shard1).read(), '[start][a][b][end]')
-    self.assertEqual(open(shard2).read(), '[start][x][y][z][end]')
+    self.assertEqual(pathlib.Path(shard1).read_text(), '[start][a][b][end]')
+    self.assertEqual(pathlib.Path(shard2).read_text(), '[start][x][y][z][end]')
 
   def test_file_sink_invalid_path_type(self):
     with self.assertRaises(TypeError):

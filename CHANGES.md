@@ -90,7 +90,7 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
-* (Python) Transforms built on `FileBasedSource` and `FileBasedSink`, such as `ReadFromText`, `WriteToText`, `ReadFromAvro` and `WriteToParquet`, now accept `os.PathLike` objects such as `pathlib.Path` for local file paths. The pandas-based `ReadFromCsv`, `WriteToCsv`, `ReadFromJson` and `WriteToJson` still need strings ([#20580](https://github.com/apache/beam/issues/20580)).
+* (Python) Transforms built on `FileBasedSource` and `FileBasedSink`, such as `ReadFromText`, `WriteToText`, `ReadFromAvro` and `WriteToParquet`, now accept `os.PathLike` objects such as `pathlib.Path` for local file paths. The pandas-based `ReadFromCsv`, `WriteToCsv`, `ReadFromJson` and `WriteToJson`, and the `ReadAllFrom*` and `ReadAllFrom*Continuously` transforms, still need strings ([#20580](https://github.com/apache/beam/issues/20580)).
 
 ## Improvements
 
