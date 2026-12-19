@@ -72,7 +72,7 @@ class FileBasedSource(iobase.BoundedSource):
     """Initializes :class:`FileBasedSource`.
 
     Args:
-      file_pattern (str): the file glob to read a string, an
+      file_pattern: the file glob to read, as a string, an
         :class:`os.PathLike` object such as :class:`pathlib.Path` (local
         paths only), or a
         :class:`~apache_beam.options.value_provider.ValueProvider`
@@ -112,7 +112,7 @@ class FileBasedSource(iobase.BoundedSource):
     if not isinstance(file_pattern, (str, ValueProvider)):
       raise TypeError(
           '%s: file_pattern must be of type string,'
-          ' os.PathLike or ValueProvider; got %r instead' %
+          ' os.PathLike[str] or ValueProvider; got %r instead' %
           (self.__class__.__name__, file_pattern))
 
     if isinstance(file_pattern, str):
