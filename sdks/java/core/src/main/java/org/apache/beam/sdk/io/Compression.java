@@ -20,8 +20,10 @@ package org.apache.beam.sdk.io;
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.ByteStreams;
 import com.google.common.primitives.Ints;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PushbackInputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
@@ -225,22 +227,22 @@ public enum Compression {
     }
   },
 
-  /** Google Snappy compression. */
+  /**
+   * Google Snappy compression, using the raw (unframed) Snappy format.
+   *
+   * <p>The raw format stores the total uncompressed length at the start of the stream, so when
+   * writing, the uncompressed bytes are buffered in memory and compressed when the channel is
+   * closed.
+   */
   SNAPPY(".snappy", ".snappy") {
-    private int uncompressedSize;
-
     @Override
     public ReadableByteChannel readDecompressed(ReadableByteChannel channel) throws IOException {
-      SnappyCompressorInputStream is =
-          new SnappyCompressorInputStream(Channels.newInputStream(channel));
-      uncompressedSize = is.getSize();
-      return Channels.newChannel(is);
+      return Channels.newChannel(new SnappyCompressorInputStream(Channels.newInputStream(channel)));
     }
 
     @Override
     public WritableByteChannel writeCompressed(WritableByteChannel channel) throws IOException {
-      return Channels.newChannel(
-          new SnappyCompressorOutputStream(Channels.newOutputStream(channel), uncompressedSize));
+      return Channels.newChannel(new BufferedSnappyOutputStream(Channels.newOutputStream(channel)));
     }
   };
 
@@ -287,6 +289,51 @@ public enum Compression {
 
   public abstract WritableByteChannel writeCompressed(WritableByteChannel channel)
       throws IOException;
+
+  /**
+   * Buffers all written bytes and, on {@link #close()}, writes them as a raw Snappy stream whose
+   * header carries the actual uncompressed length.
+   */
+  private static final class BufferedSnappyOutputStream extends OutputStream {
+    private final OutputStream out;
+    private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    private boolean closed = false;
+
+    BufferedSnappyOutputStream(OutputStream out) {
+      this.out = out;
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      ensureOpen();
+      buffer.write(b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      ensureOpen();
+      buffer.write(b, off, len);
+    }
+
+    private void ensureOpen() throws IOException {
+      if (closed) {
+        throw new IOException("Stream is closed");
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      try (OutputStream o = out;
+          SnappyCompressorOutputStream snappy =
+              new SnappyCompressorOutputStream(o, buffer.size())) {
+        buffer.writeTo(snappy);
+      }
+    }
+  }
 
   /** Concatenates all {@link ZipInputStream}s contained within the zip file. */
   private static final class FullZipInputStream extends InputStream {
