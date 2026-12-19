@@ -582,25 +582,22 @@ class Sessions(WindowFn):
     return coders.IntervalWindowCoder()
 
   def merge(self, merge_context: WindowFn.MergeContext) -> None:
-    to_merge: list[BoundedWindow] = []
-    end = MIN_TIMESTAMP
-    for w in sorted(merge_context.windows, key=lambda w: w.start):
-      if to_merge:
-        if end > w.start:
-          to_merge.append(w)
-          if w.end > end:
-            end = w.end
-        else:
-          if len(to_merge) > 1:
-            merge_context.merge(
-                to_merge, IntervalWindow(to_merge[0].start, end))
-          to_merge = [w]
-          end = w.end
+    to_merge: list[IntervalWindow] = []
+    union: Optional[IntervalWindow] = None
+    # Sort on the same coordinates that intersects() and union() compare.
+    windows = sorted(
+        merge_context.windows, key=lambda w: (w._start_micros, w._end_micros))
+    for w in windows:
+      if union is not None and union.intersects(w):
+        to_merge.append(w)
+        union = union.union(w)
       else:
+        if union is not None and len(to_merge) > 1:
+          merge_context.merge(to_merge, union)
         to_merge = [w]
-        end = w.end
-    if len(to_merge) > 1:
-      merge_context.merge(to_merge, IntervalWindow(to_merge[0].start, end))
+        union = w
+    if union is not None and len(to_merge) > 1:
+      merge_context.merge(to_merge, union)
 
   def __eq__(self, other):
     if type(self) == type(other) == Sessions:

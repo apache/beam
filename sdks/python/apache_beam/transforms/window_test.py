@@ -195,6 +195,49 @@ class WindowTest(unittest.TestCase):
         pipeline | 'start' >> Create(timestamps)
         | Map(lambda x: WindowedValue((key, x), x, [GlobalWindow()])))
 
+  def test_sessions_merging_interval_windows(self):
+    def merge(*bounds):
+      results = []
+
+      class TestMergeContext(WindowFn.MergeContext):
+        def merge(self, to_be_merged, merge_result):
+          results.append((set(to_be_merged), merge_result))
+
+      windows = [IntervalWindow(start, end) for start, end in bounds]
+      Sessions(10).merge(TestMergeContext(windows))
+      return results
+
+    def merged(*bounds):
+      windows = {IntervalWindow(start, end) for start, end in bounds}
+      start = min(w.start for w in windows)
+      end = max(w.end for w in windows)
+      return windows, IntervalWindow(start, end)
+
+    # Windows are half-open, so adjacent windows do not overlap.
+    self.assertEqual([], merge((0, 10), (10, 20)))
+
+    expected = [merged((0, 30), (5, 15))]
+    self.assertEqual(expected, merge((0, 30), (5, 15)))
+
+    # Same start, longer window first.
+    expected = [merged((0, 10), (0, 25))]
+    self.assertEqual(expected, merge((0, 25), (0, 10)))
+
+    # The last window overlaps the running union, but not the window before it.
+    expected = [merged((0, 30), (5, 10), (25, 40))]
+    self.assertEqual(expected, merge((0, 30), (5, 10), (25, 40)))
+
+    # Two groups, given out of order.
+    expected = [merged((0, 10), (5, 15)), merged((15, 25), (20, 30))]
+    self.assertEqual(expected, merge((20, 30), (5, 15), (15, 25), (0, 10)))
+
+    # An empty window with the same start must not split the windows around it.
+    expected = [merged((0, 10), (5, 15))]
+    self.assertEqual(expected, merge((0, 10), (0, 0), (5, 15)))
+
+    self.assertEqual([], merge())
+    self.assertEqual([], merge((0, 10)))
+
   def test_sliding_windows(self):
     with TestPipeline() as p:
       pcoll = self.timestamped_key_values(p, 'key', 1, 2, 3)
