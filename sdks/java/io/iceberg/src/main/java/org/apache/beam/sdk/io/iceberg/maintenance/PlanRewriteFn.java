@@ -100,8 +100,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static final long OUTPUT_FILE_BYTES = 1300;
   private static final long METRIC_COLUMN_BYTES = 500;
   private static final long PLANNED_FILE_BYTES = 1600;
-  // Above this heap the JVM loses compressed pointers
-  private static final long COMPRESSED_POINTERS_MAX_HEAP = 32L << 30;
+  // What maxMemory() returns at -Xmx32g, where the JVM loses compressed pointers. Beam's Java
+  // container runs ParallelGC, which leaves a ninth of the heap out.
+  private static final long COMPRESSED_POINTERS_MAX_HEAP = (32L << 30) / 9 * 8;
 
   private final Counter plannedGroups = Metrics.counter(METRICS_NAMESPACE, "plannedGroups");
   private final Counter plannedFiles = Metrics.counter(METRICS_NAMESPACE, "plannedFiles");
@@ -251,8 +252,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     plannedBytes.inc(dataBytes);
     planMillis.update(millis);
     long heap = Runtime.getRuntime().maxMemory();
-    long estimate =
-        commitHeapEstimate(copy, expectedOutputFiles, plannedFileCount + plannedDVs, heap);
+    long compressedEstimate =
+        commitHeapEstimate(copy, expectedOutputFiles, plannedFileCount + plannedDVs);
+    long estimate = forHeap(compressedEstimate, heap);
     LOG.info(
         "{}planned {} file groups of {} files and {} bytes from snapshot {} in {} ms, cut into {}"
             + " chunks for {} expected output files. {} The commit may need about {} of heap, and"
@@ -294,7 +296,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
           size(estimate),
           size(heap),
           LongMath.divide(estimate, heap, RoundingMode.CEILING),
-          minRam(estimate));
+          minRam(compressedEstimate));
     }
     return new Planned(
         SerializableTableSpec.fromTable(table, copy, catalogConfig),
@@ -566,13 +568,12 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   }
 
   /**
-   * Estimates the heap the commit needs to hold every output file and every planned file. It counts
-   * about 1.3 KB an output file, plus 0.5 KB for each column the table keeps stats on, and 1.6 KB a
-   * planned file. A planned file's deletion vector costs as much again: the commit holds it, and
-   * core keeps a copy when it removes it.
+   * Estimates the heap the commit needs to hold every output file and every planned file, with
+   * compressed pointers. It counts about 1.3 KB an output file, plus 0.5 KB for each column the
+   * table keeps stats on, and 1.6 KB a planned file. A planned file's deletion vector costs as much
+   * again: the commit holds it, and core keeps a copy when it removes it.
    */
-  static long commitHeapEstimate(
-      Table table, long expectedOutputFiles, long plannedFilesAndDVs, long heap) {
+  static long commitHeapEstimate(Table table, long expectedOutputFiles, long plannedFilesAndDVs) {
     Schema schema = table.schema();
     MetricsConfig metricsConfig = MetricsConfig.forTable(table);
     long metricColumns = 0;
@@ -583,9 +584,12 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
         metricColumns++;
       }
     }
-    long estimate =
-        expectedOutputFiles * (OUTPUT_FILE_BYTES + metricColumns * METRIC_COLUMN_BYTES)
-            + plannedFilesAndDVs * PLANNED_FILE_BYTES;
+    return expectedOutputFiles * (OUTPUT_FILE_BYTES + metricColumns * METRIC_COLUMN_BYTES)
+        + plannedFilesAndDVs * PLANNED_FILE_BYTES;
+  }
+
+  /** The estimate for a heap of this size. Without compressed pointers, it's a quarter larger. */
+  static long forHeap(long estimate, long heap) {
     return heap > COMPRESSED_POINTERS_MAX_HEAP ? estimate + estimate / 4 : estimate;
   }
 
@@ -609,11 +613,19 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     return table + " run " + runId + ": ";
   }
 
-  /** The smallest min_ram, in whole GiB, whose JVM heap in Beam's Java container holds this. */
+  /**
+   * The smallest min_ram, in whole GiB, whose heap holds the estimate, so planning doesn't warn
+   * again. Beam's Java container gives the JVM 70% of the memory, or all but 32 GiB when that's
+   * more, and the JVM reports 8/9 of that.
+   */
   static String minRam(long estimate) {
-    long ram =
-        Math.min(LongMath.divide(estimate * 10, 7, RoundingMode.CEILING), estimate + (32L << 30));
-    return LongMath.divide(ram, 1L << 30, RoundingMode.CEILING) + " GiB";
+    for (long gib = 1; ; gib++) {
+      long ram = gib << 30;
+      long heap = Math.max(ram * 7 / 10, ram - (32L << 30)) / 9 * 8;
+      if (forHeap(estimate, heap) <= heap) {
+        return gib + " GiB";
+      }
+    }
   }
 
   /** A size in MiB, or in GiB from 1 GiB. */

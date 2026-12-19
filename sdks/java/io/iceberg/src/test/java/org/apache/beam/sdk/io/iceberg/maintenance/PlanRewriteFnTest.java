@@ -450,19 +450,20 @@ public class PlanRewriteFnTest {
             TableIdentifier.of("default", "estimate"), TestFixtures.NESTED_SCHEMA);
     long gib = 1024 * MIB;
     assertEquals(
-        10 * (1300 + 3 * 500) + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
-    assertEquals(
-        (10 * (1300 + 3 * 500) + 20 * 1600) * 5 / 4,
-        PlanRewriteFn.commitHeapEstimate(table, 10, 20, 64 * gib));
+        10 * (1300 + 3 * 500) + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20));
+    assertEquals(100, PlanRewriteFn.forHeap(100, gib));
+    assertEquals(125, PlanRewriteFn.forHeap(100, 64 * gib));
     table.updateProperties().set(TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
-    assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
+    assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20));
 
-    // The JVM gets 70% of min_ram, or all but 32 GiB from about 107 GiB
+    // The JVM gets 70% of min_ram, or all but 32 GiB from about 107 GiB, and reports 8/9 of that.
+    // Above 45 GiB of min_ram it loses compressed pointers, which adds a quarter to the estimate.
     assertEquals("1 GiB", PlanRewriteFn.minRam(MIB));
-    assertEquals("15 GiB", PlanRewriteFn.minRam(10 * gib));
-    assertEquals("106 GiB", PlanRewriteFn.minRam(74 * gib));
-    assertEquals("107 GiB", PlanRewriteFn.minRam(75 * gib));
-    assertEquals("132 GiB", PlanRewriteFn.minRam(100 * gib));
+    assertEquals("17 GiB", PlanRewriteFn.minRam(10 * gib));
+    assertEquals("45 GiB", PlanRewriteFn.minRam(28 * gib));
+    assertEquals("59 GiB", PlanRewriteFn.minRam(29 * gib));
+    assertEquals("81 GiB", PlanRewriteFn.minRam(40 * gib));
+    assertEquals("173 GiB", PlanRewriteFn.minRam(100 * gib));
   }
 
   @Test
