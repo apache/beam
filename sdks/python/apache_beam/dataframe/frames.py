@@ -472,7 +472,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
         def prepend_index(s, by):
           df = pd.DataFrame(s)
           df, by = df.align(by, axis=0, join='inner')
-          return df.set_index([by, df.index]).iloc[:, 0]
+          return df.set_index([by] + _index_to_arrays(df.index)).iloc[:, 0]
 
       else:
 
@@ -482,7 +482,7 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
 
         def prepend_index(df, by):  # type: ignore
           df, by = df.align(by, axis=0, join='inner')
-          return df.set_index([by, df.index])
+          return df.set_index([by] + _index_to_arrays(df.index))
 
       to_group = expressions.ComputedExpression(
           'set_index',
@@ -4533,7 +4533,13 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     categorical_levels = {}
     frame_to_series = (
         isinstance(fn_input, pd.DataFrame) and isinstance(result, pd.Series))
-    row_series = frame_to_series and result.index is fn_input.index
+    # Filtering may copy the empty row index. A column reduction instead
+    # returns a Series indexed by the input columns.
+    row_series = frame_to_series and (
+        result.index is fn_input.index or
+        (result.empty and result.index is not fn_input.columns and
+         result.index.equals(fn_input.index) and
+         result.index.names == fn_input.index.names))
     if frame_to_series and not row_series:
       # pandas transposes a Series of per-group statistics into a row.
       proxy = pd.DataFrame(
@@ -4564,6 +4570,10 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       # for NaN. With observed=True, pandas trims categories per partition.
       # Keep a common dtype so concatenating partitions preserves categories.
       grouped = project(group_partition(df))
+      if grouped.ngroups == 0:
+        # A partition may contain only dropped keys. pandas cannot infer
+        # the output shape without calling the function on a group.
+        return proxy.copy()
       if row_series:
         # A partition with just one group would transpose a row-indexed
         # Series into a wide DataFrame. Keep the same shape on every worker.
@@ -4634,7 +4644,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     def do_transform(df):
       return project(group_partition(df)).transform(fn, *args, **kwargs)
 
-    return DeferredDataFrame(
+    return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
             'transform',
             do_transform,

@@ -2283,6 +2283,47 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(
         lambda d: d.groupby(level=[0, 0]).apply(lambda g: g.v.sum()), df)
 
+  def test_groupby_apply_dropped_keys(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b', np.nan], 'v': [1, 2, 3, 4]})
+    for func in (lambda g: g.v.sum(), lambda g: g[g.v > 1], lambda g: g.v * 2):
+      with self.subTest(func=func):
+
+        def apply(d):
+          return d.groupby('k').apply(func, include_groups=False)
+
+        self._run_test(apply, df)
+        # Exercise a partition containing only the missing key, regardless
+        # of how the partitioning session hashes the other keys.
+        dropped, = _get_deferred_args(df.iloc[-1:])
+        expr = apply(dropped)._expr
+        actual = expressions.Session().evaluate(expr)
+        if isinstance(expr.proxy(), pd.Series):
+          pd.testing.assert_series_equal(actual, expr.proxy())
+        else:
+          pd.testing.assert_frame_equal(actual, expr.proxy())
+
+  def test_groupby_apply_filtered_series(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: g.v[g.v > 1], include_groups=False),
+        df)
+
+  def test_groupby_series_transform_to_frame(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(np.sum).to_frame(), df)
+
+  def test_groupby_external_series_multiindex(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    key = pd.Series([1, 2, 1, 2], index=index, name='k')
+    self._run_test(lambda d, k: d.groupby(k).apply(lambda g: g * 2), df, key)
+    self._run_test(lambda d, k: d.groupby(k).transform(np.sum), df, key)
+    self._run_test(
+        lambda d, k: d.groupby(k).filter(lambda g: len(g) > 1), df, key)
+    self._run_test(lambda d, k: d.v.groupby(k).transform(np.sum), df, key)
+
   def test_groupby_apply_missing_key(self):
     df = pd.DataFrame({'k': [1., np.nan, np.nan], 'v': [1, 2, 3]})
     self._run_test(
