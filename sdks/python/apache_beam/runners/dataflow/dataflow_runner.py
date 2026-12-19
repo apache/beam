@@ -807,6 +807,11 @@ class DataflowPipelineResult(PipelineResult):
     return PipelineState.is_terminal(self._get_job_state())
 
   def wait_until_finish(self, duration=None):
+    """Waits for the job to finish or the duration to expire.
+
+    A failed job raises DataflowRuntimeException. If polling fails, this
+    method raises the original exception and the job may still be running.
+    """
     if not self.is_in_terminal_state():
       if not self.has_job:
         raise IOError('Failed to get the Dataflow job id.')
@@ -815,9 +820,16 @@ class DataflowPipelineResult(PipelineResult):
           "Console URL: https://console.cloud.google.com/"
           f"dataflow/jobs/{gcp_options.region}/{self.job_id()}"
           f"?project={gcp_options.project}")
-      thread = threading.Thread(
-          target=DataflowRunner.poll_for_job_completion,
-          args=(self._runner, self, duration))
+      poll_error = None
+
+      def poll():
+        nonlocal poll_error
+        try:
+          DataflowRunner.poll_for_job_completion(self._runner, self, duration)
+        except Exception as exc:
+          poll_error = exc
+
+      thread = threading.Thread(target=poll)
 
       # Mark the thread as a daemon thread so a keyboard interrupt on the main
       # thread will terminate everything. This is also the reason we will not
@@ -826,6 +838,9 @@ class DataflowPipelineResult(PipelineResult):
       thread.start()
       while thread.is_alive():
         time.sleep(5.0)
+
+      if poll_error is not None:
+        raise poll_error
 
       # TODO: Merge the termination code in poll_for_job_completion and
       # is_in_terminal_state.
