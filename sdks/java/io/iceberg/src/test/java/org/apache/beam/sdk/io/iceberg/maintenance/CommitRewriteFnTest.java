@@ -47,10 +47,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.values.Row;
@@ -542,8 +538,8 @@ public class CommitRewriteFnTest {
    * M9. A rerun of a landed commit finds its stamp before committing, and outputs the same row. It
    * does so after a response lost once the commit landed, after another writer replaced the
    * outputs, and after the starting snapshot expired. If main is rolled back between attempts, the
-   * rerun lands again and its row names the new snapshot. When two attempts commit at once, one
-   * lands and the other finds its stamp.
+   * rerun lands again and its row names the new snapshot. When another attempt lands during a
+   * commit, core refuses that commit, and the step finds the other attempt's stamp.
    */
   @Test
   public void testRerunsOfALandedCommit() throws Exception {
@@ -596,34 +592,18 @@ public class CommitRewriteFnTest {
     assertEquals(row, commit("rerun", REWRITE_ALL, results));
     model.check();
 
-    // Two attempts at once, on two instances: one lands and the other finds its stamp
+    // Another attempt lands just before this one's commit call. Core refuses this one, which then
+    // finds the other attempt's stamp and outputs the same row
     Table concurrent = createTable("concurrent");
     RowModel concurrentModel = new RowModel(warehouse, concurrent);
     concurrentModel.append("concurrent-a.parquet", 0, 20, false);
     concurrentModel.append("concurrent-b.parquet", 20, 40, false);
     List<RewriteResult> concurrentResults = rewrite("concurrent", REWRITE_ALL);
-    String runId = concurrentResults.get(0).getRunId();
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    CountDownLatch go = new CountDownLatch(1);
-    List<Future<Row>> rows = new ArrayList<>();
-    for (int i = 0; i < 2; i++) {
-      CommitRewriteFn commitFn =
-          new CommitRewriteFn(catalogConfig(), REWRITE_ALL, ImmutableMap.of());
-      rows.add(
-          executor.submit(
-              () -> {
-                go.await();
-                return commitFn.commit("default.concurrent", runId, concurrentResults);
-              }));
-    }
-    go.countDown();
-    Row first;
-    try {
-      first = rows.get(0).get();
-      assertEquals(first, rows.get(1).get());
-    } finally {
-      executor.shutdownNow();
-    }
+    List<Row> other = new ArrayList<>();
+    TestCatalog.raceBefore(
+        1, () -> other.add(commit("concurrent", REWRITE_ALL, concurrentResults)));
+    Row first = commit("concurrent", REWRITE_ALL, concurrentResults);
+    assertEquals(Iterables.getOnlyElement(other), first);
     assertRewrote(concurrent, first, planned(concurrentResults), true);
     concurrentModel.check();
   }
