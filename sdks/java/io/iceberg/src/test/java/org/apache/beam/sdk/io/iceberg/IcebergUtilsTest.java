@@ -52,6 +52,8 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
@@ -64,6 +66,7 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -503,6 +506,16 @@ public class IcebergUtilsTest {
       byte[] bytes = new byte[] {1, 2, 3, 4};
       checkRowValueToRecordValue(
           Schema.FieldType.BYTES, bytes, Types.BinaryType.get(), ByteBuffer.wrap(bytes));
+      checkRowValueToRecordValue(
+          Schema.FieldType.logicalType(Geometry.of()),
+          bytes,
+          Types.GeometryType.crs84(),
+          ByteBuffer.wrap(bytes));
+      checkRowValueToRecordValue(
+          Schema.FieldType.logicalType(Geography.of()),
+          bytes,
+          Types.GeographyType.crs84(),
+          ByteBuffer.wrap(bytes));
     }
 
     @Test
@@ -864,6 +877,18 @@ public class IcebergUtilsTest {
       byte[] bytes = new byte[] {1, 2, 3, 4};
       checkRecordValueToRowValue(
           Types.BinaryType.get(), ByteBuffer.wrap(bytes), Schema.FieldType.BYTES, bytes);
+      // geo values read only the buffer's remaining bytes
+      byte[] padded = new byte[] {0, 1, 2, 3, 4, 0};
+      checkRecordValueToRowValue(
+          Types.GeometryType.crs84(),
+          ByteBuffer.wrap(padded, 1, 4),
+          Schema.FieldType.logicalType(Geometry.of()),
+          bytes);
+      checkRecordValueToRowValue(
+          Types.GeographyType.crs84(),
+          ByteBuffer.wrap(padded, 1, 4),
+          Schema.FieldType.logicalType(Geography.of()),
+          bytes);
     }
 
     @Test
@@ -905,6 +930,12 @@ public class IcebergUtilsTest {
               .put(
                   Types.MapType.ofRequired(2, 3, timestampNsType, timestampNsType),
                   ImmutableMap.of(nanos.toLocalDateTime(), nanos.toLocalDateTime()))
+              .put(
+                  Types.ListType.ofRequired(2, Types.GeometryType.of("EPSG:3857")),
+                  Arrays.asList(binary))
+              .put(
+                  Types.MapType.ofRequired(2, 3, stringType, Types.GeographyType.crs84()),
+                  ImmutableMap.of("a", binary))
               .put(
                   Types.ListType.ofRequired(2, Types.ListType.ofRequired(3, structType)),
                   Arrays.asList(Arrays.asList(struct)))
@@ -1357,7 +1388,7 @@ public class IcebergUtilsTest {
               new BeamFieldTypeTestCase(
                   1,
                   Schema.FieldType.row(BEAM_SCHEMA_PRIMITIVE),
-                  13,
+                  15,
                   Types.StructType.of(ICEBERG_SCHEMA_PRIMITIVE.columns())),
               new BeamFieldTypeTestCase(
                   15,
@@ -1475,6 +1506,9 @@ public class IcebergUtilsTest {
             .addLogicalTypeField("date", SqlTypes.DATE)
             .addField("datetime_tz_ns", TIMESTAMP_NANOS)
             .addField("datetime_ns", DATETIME_NANOS)
+            .addLogicalTypeField("geometry", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField(
+                "geography", Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY))
             .build();
 
     static final org.apache.iceberg.Schema ICEBERG_SCHEMA_PRIMITIVE =
@@ -1491,7 +1525,9 @@ public class IcebergUtilsTest {
             required(10, "time", Types.TimeType.get()),
             required(11, "date", Types.DateType.get()),
             required(12, "datetime_tz_ns", Types.TimestampNanoType.withZone()),
-            required(13, "datetime_ns", Types.TimestampNanoType.withoutZone()));
+            required(13, "datetime_ns", Types.TimestampNanoType.withoutZone()),
+            required(14, "geometry", Types.GeometryType.of("EPSG:3857")),
+            required(15, "geography", Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.KARNEY)));
 
     @Test
     public void testPrimitiveBeamSchemaToIcebergSchema() {
@@ -1506,6 +1542,25 @@ public class IcebergUtilsTest {
       Schema convertedBeamSchema = IcebergUtils.icebergSchemaToBeamSchema(ICEBERG_SCHEMA_PRIMITIVE);
 
       assertEquals(BEAM_SCHEMA_PRIMITIVE, convertedBeamSchema);
+    }
+
+    @Test
+    public void testUnsupportedGeoCrs() {
+      // Iceberg can't parse these CRSs back from the table's metadata, or trims their spaces
+      Map<String, Schema.LogicalType<byte[], byte[]>> unsupported =
+          ImmutableMap.of(
+              "WGS 84 (G1762)", Geometry.of("WGS 84 (G1762)"),
+              " EPSG:3857", Geometry.of(" EPSG:3857"),
+              "a,b", Geography.of("a,b"),
+              "EPSG:4326 ", Geography.of("EPSG:4326 "));
+      for (Map.Entry<String, Schema.LogicalType<byte[], byte[]>> crs : unsupported.entrySet()) {
+        Schema beamSchema = Schema.builder().addLogicalTypeField("shape", crs.getValue()).build();
+        IllegalArgumentException e =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> IcebergUtils.beamSchemaToIcebergSchema(beamSchema));
+        assertThat(e.getMessage(), containsString("'" + crs.getKey() + "'"));
+      }
     }
 
     static final Schema BEAM_SCHEMA_LIST =

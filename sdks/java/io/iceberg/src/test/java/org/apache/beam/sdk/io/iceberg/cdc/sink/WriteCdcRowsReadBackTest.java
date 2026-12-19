@@ -63,6 +63,7 @@ import org.apache.beam.sdk.io.iceberg.DynamicDestinations;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergIO;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
+import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
@@ -719,6 +720,41 @@ public class WriteCdcRowsReadBackTest {
             "1:" + micros(afterEpoch) + ":after",
             "2:" + micros(updated) + ":before-updated",
             "3:" + micros(longBeforeEpoch) + ":long-before"));
+  }
+
+  /** Geo values, also inside a list, survive the whole sink, an update included. */
+  @Test
+  public void geoValuesRoundTrip() {
+    org.apache.iceberg.Schema icebergSchema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "shape", Types.GeometryType.of("EPSG:3857")),
+            Types.NestedField.optional(
+                3, "places", Types.ListType.ofRequired(4, Types.GeographyType.crs84())));
+    TableIdentifier id =
+        createTable("geo", icebergSchema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+    Table t = catalog.loadTable(id);
+    Schema inputSchema = inputSchemaFor(t);
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+
+    boundedInput(
+            inputSchema,
+            KV.of(INSERT, row(inputSchema, 1, point, ImmutableList.of(point), 1L)),
+            KV.of(UPDATE_BEFORE, row(inputSchema, 1, point, ImmutableList.of(point), 2L)),
+            KV.of(UPDATE_AFTER, row(inputSchema, 1, other, Arrays.asList(point, other), 2L)),
+            KV.of(INSERT, row(inputSchema, 2, point, null, 1L)))
+        .apply(IcebergIO.writeCdcRows(catalogConfig()).to(id).withSequenceNumberColumn("seq"));
+    p.run().waitUntilFinish();
+
+    t.refresh();
+    Schema dataSchema = IcebergUtils.icebergSchemaToBeamSchema(t.schema());
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(t).build()),
+        containsInAnyOrder(
+            IcebergUtils.beamRowToIcebergRecord(
+                t.schema(), row(dataSchema, 1, other, Arrays.asList(point, other))),
+            IcebergUtils.beamRowToIcebergRecord(t.schema(), row(dataSchema, 2, point, null))));
   }
 
   // -----------------------------------------------------------------------------------------------
