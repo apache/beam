@@ -103,6 +103,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* (Java) Added `BigQueryIO.TypedRead.withExportCompression`, which compresses the Avro files that `Method.EXPORT` reads export ([#42331](https://github.com/apache/beam/issues/42331)).
 
 ### Performance
 

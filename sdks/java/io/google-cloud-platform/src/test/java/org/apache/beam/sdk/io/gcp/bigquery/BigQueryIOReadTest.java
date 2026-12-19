@@ -27,6 +27,7 @@ import static org.junit.Assert.assertNull;
 
 import com.google.api.services.bigquery.model.Dataset;
 import com.google.api.services.bigquery.model.Job;
+import com.google.api.services.bigquery.model.JobConfigurationExtract;
 import com.google.api.services.bigquery.model.JobReference;
 import com.google.api.services.bigquery.model.JobStatistics;
 import com.google.api.services.bigquery.model.JobStatistics2;
@@ -67,6 +68,7 @@ import org.apache.beam.sdk.extensions.avro.io.AvroSource;
 import org.apache.beam.sdk.extensions.protobuf.ByteStringCoder;
 import org.apache.beam.sdk.extensions.protobuf.ProtoCoder;
 import org.apache.beam.sdk.io.BoundedSource;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.ExportCompression;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.QueryPriority;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryResourceNaming.JobType;
 import org.apache.beam.sdk.io.gcp.testing.FakeBigQueryServices;
@@ -600,6 +602,65 @@ public class BigQueryIOReadTest implements Serializable {
     checkLineageSourceMetric(result, "non-executing-project:somedataset.sometable");
   }
 
+  @Test
+  public void testReadFromTableWithExportCompression() throws Exception {
+    testReadWithExportCompression(false, false);
+  }
+
+  @Test
+  public void testReadFromTableWithExportCompressionWithTemplateCompatibility() throws Exception {
+    testReadWithExportCompression(true, false);
+  }
+
+  @Test
+  public void testReadFromQueryWithExportCompression() throws Exception {
+    testReadWithExportCompression(false, true);
+  }
+
+  private void testReadWithExportCompression(boolean useTemplateCompatibility, boolean useQuery)
+      throws Exception {
+    TableReference tableRef = BigQueryHelpers.parseTableSpec("project-id:dataset-id.sometable");
+    Table table =
+        new Table()
+            .setTableReference(tableRef)
+            .setSchema(
+                new TableSchema()
+                    .setFields(
+                        ImmutableList.of(
+                            new TableFieldSchema().setName("name").setType("STRING"))));
+    fakeDatasetService.createTable(table);
+
+    BigQueryIO.TypedRead<TableRow> read =
+        BigQueryIO.readTableRows()
+            .withExportCompression(ExportCompression.DEFLATE)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    if (useQuery) {
+      String encodedQuery = FakeBigQueryServices.encodeQueryResult(table, ImmutableList.of());
+      fakeJobService.expectDryRunQuery(
+          "project-id",
+          encodedQuery,
+          new JobStatistics()
+              .setQuery(
+                  new JobStatistics2()
+                      .setTotalBytesProcessed(100L)
+                      .setReferencedTables(ImmutableList.of(tableRef))));
+      read = read.fromQuery(encodedQuery);
+    } else {
+      read = read.from(tableRef);
+    }
+    p.apply(useTemplateCompatibility ? read.withTemplateCompatibility() : read);
+    p.run().waitUntilFinish();
+
+    assertEquals(
+        ImmutableList.of("DEFLATE"),
+        fakeJobService.getAllJobs().stream()
+            .map(job -> job.getConfiguration().getExtract())
+            .filter(Objects::nonNull)
+            .map(JobConfigurationExtract::getCompression)
+            .collect(Collectors.toList()));
+  }
+
   private static final String REGIONAL_LOCATION = "us-east7";
 
   /** A dataset service that reports every dataset in {@link #REGIONAL_LOCATION}. */
@@ -998,7 +1059,7 @@ public class BigQueryIOReadTest implements Serializable {
     String stepUuid = "testStepUuid";
     BoundedSource<TableRow> bqSource =
         BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table))
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     PipelineOptions options = PipelineOptionsFactory.create();
     options.setTempLocation(testFolder.getRoot().getAbsolutePath());
@@ -1053,7 +1114,7 @@ public class BigQueryIOReadTest implements Serializable {
     String stepUuid = "testStepUuid";
     BoundedSource<TableRow> bqSource =
         BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table))
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     PipelineOptions options = PipelineOptionsFactory.create();
 
@@ -1091,7 +1152,7 @@ public class BigQueryIOReadTest implements Serializable {
     String stepUuid = "testStepUuid";
     BoundedSource<TableRow> bqSource =
         BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table))
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     PipelineOptions options = PipelineOptionsFactory.create();
 
@@ -1123,7 +1184,7 @@ public class BigQueryIOReadTest implements Serializable {
                 null,
                 null,
                 null)
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     fakeJobService.expectDryRunQuery(
         bqOptions.getProject(),
@@ -1200,7 +1261,7 @@ public class BigQueryIOReadTest implements Serializable {
                 null,
                 null,
                 null)
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     options.setTempLocation(testFolder.getRoot().getAbsolutePath());
 
@@ -1273,7 +1334,7 @@ public class BigQueryIOReadTest implements Serializable {
                 null,
                 null,
                 null)
-            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false, null);
 
     options.setTempLocation(testFolder.getRoot().getAbsolutePath());
 
