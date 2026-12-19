@@ -124,4 +124,19 @@ public final class SecretManagerResourceManagerTest {
     verify(secretManagerServiceClient, times(1)).deleteSecret(secretNameClassCaptor.capture());
     assertThat(secretNameClassCaptor.getAllValues()).hasSize(1);
   }
+
+  @Test
+  public void testCleanupAllShouldDeleteMultipleSecrets() {
+    Secret secret = Secret.getDefaultInstance();
+    when(secretManagerServiceClient.createSecret(
+            any(ProjectName.class), any(String.class), any(Secret.class)))
+        .thenReturn(secret);
+
+    testManager.createSecret("secret_id_test_1", "secret_data_test_1");
+    testManager.createSecret("secret_id_test_2", "secret_data_test_2");
+    testManager.cleanupAll();
+
+    verify(secretManagerServiceClient, times(2)).deleteSecret(secretNameClassCaptor.capture());
+    assertThat(secretNameClassCaptor.getAllValues()).hasSize(2);
+  }
 }

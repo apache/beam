@@ -32,8 +32,10 @@ import com.google.cloud.secretmanager.v1.SecretVersionName;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import org.apache.beam.it.common.ResourceManager;
 import org.slf4j.Logger;
@@ -95,13 +97,13 @@ public class SecretManagerResourceManager implements ResourceManager {
               .build();
 
       Secret createdSecret = secretManagerServiceClient.createSecret(projectName, secretId, secret);
+      // Track the secret right away so cleanupAll() deletes it even if adding a version fails.
+      createdSecretIds.add(secretId);
 
       // Add a secret version.
       SecretPayload payload =
           SecretPayload.newBuilder().setData(ByteString.copyFromUtf8(secretData)).build();
       secretManagerServiceClient.addSecretVersion(createdSecret.getName(), payload);
-
-      createdSecretIds.add(secretId);
 
       LOG.info("Created secret successfully.");
 
@@ -240,9 +242,19 @@ public class SecretManagerResourceManager implements ResourceManager {
     LOG.info("Attempting to cleanup manager.");
 
     try {
-      for (String secretId : createdSecretIds) {
+      // Iterate over a copy: deleteSecret() removes entries from createdSecretIds, which would
+      // otherwise throw ConcurrentModificationException and leak the remaining secrets.
+      List<String> secretIds;
+      synchronized (createdSecretIds) {
+        secretIds = new ArrayList<>(createdSecretIds);
+      }
+      for (String secretId : secretIds) {
         LOG.info("Deleting secretId '{}'", secretId);
-        deleteSecret(secretId);
+        try {
+          deleteSecret(secretId);
+        } catch (SecretManagerResourceManagerException e) {
+          LOG.error("Failed to delete secretId '{}'", secretId, e);
+        }
       }
 
     } finally {
