@@ -159,7 +159,8 @@ class DirectMetrics(MetricResults):
     op = lambda obj, bundle, update: obj.update_physical(bundle, update)
     self._apply_operation(bundle, updates, op)
 
-  def query(self, filter=None):
+  def query(self, filter=None, *, names=None, namespaces=None, steps=None):
+    filter = self._merge_filter(filter, names, namespaces, steps)
     counters = [
         MetricResult(
             MetricKey(k.step, k.metric),
