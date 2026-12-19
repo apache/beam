@@ -4340,9 +4340,13 @@ def _index_to_arrays(index):
   ]
 
 
+def _has_integer_level_name(index):
+  # Boolean labels also compare equal to positional levels 0 and 1.
+  return any(isinstance(name, (int, np.integer, np.bool_)) for name in index.names)
+
+
 def _groupby_index(df, grouping_columns, group_keys, kwargs):
-  if grouping_columns or any(
-      isinstance(name, (int, np.integer)) for name in df.index.names):
+  if grouping_columns or _has_integer_level_name(df.index):
     # Extract integer-named levels by position before restoring their names.
     # Group by the actual columns where possible. Pandas then excludes them
     # from default aggregations but keeps them available for explicit selection.
@@ -4472,7 +4476,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     def group_by_labels(df):
       # Resolve each name once. An integer name can shadow a position when
       # pandas looks up the corresponding level a second time.
-      if any(isinstance(name, (int, np.integer)) for name in df.index.names):
+      if _has_integer_level_name(df.index):
         arrays = _index_to_arrays(df.index)
         keys = [
             key if key in df.columns else arrays[df.index.names.index(key)]
@@ -4489,7 +4493,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         return original, positions, group_by_labels
 
       def group_by_levels(df):
-        if any(isinstance(name, (int, np.integer)) for name in df.index.names):
+        if _has_integer_level_name(df.index):
           arrays = _index_to_arrays(df.index)
           return df.groupby([arrays[i] for i in levels], **options)
         level = levels[0] if len(levels) == 1 else levels
@@ -4626,32 +4630,43 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if self._projection is lib.no_default and self._grouping_columns:
       fn_input = fn_input.drop(columns=self._grouping_columns)
     result = fn(fn_input, *args, **kwargs)
-    if isinstance(fn_input, pd.DataFrame) and isinstance(result, pd.Series):
-      # A reduction on each column is broadcast back to the input rows.
+
+    def broadcast_proxy(column, value):
+      # Empty reductions can return a missing value of the wrong dtype.
+      # Let pandas broadcast a representative group when possible.
+      if pd.api.types.is_scalar(value) and pd.isna(value):
+        sample = _proxy_sample(column)
+        if isinstance(column.dtype, pd.CategoricalDtype):
+          categories = column.dtype.categories
+          if len(categories):
+            sample = pd.Series(
+                categories[:1], dtype=column.dtype, name=column.name)
+        elif column.dtype == object and isinstance(value, float):
+          # An empty object column gives no information about its values.
+          return column
+        if sample is not None:
+          try:
+            if isinstance(fn_input, pd.Series):
+              return sample.groupby(level=0).transform(fn, *args, **kwargs)[:0]
+            return sample.to_frame().groupby(level=0).transform(
+                fn, *args, **kwargs).iloc[:0, 0]
+          except (ArithmeticError, TypeError, ValueError):
+            # The synthetic value may be outside the function's domain.
+            pass
+      return pd.Series([value], name=column.name).iloc[:0]
+
+    if isinstance(result, type(fn_input)):
+      proxy = result[:0]
+    elif isinstance(fn_input, pd.Series):
+      proxy = broadcast_proxy(fn_input, result)
+    else:
+      # A DataFrame reduction can return one value per column or one scalar.
       proxy = fn_input.copy()
       for i in range(len(proxy.columns)):
         column = fn_input.iloc[:, i]
-        value = fn(column, *args, **kwargs)
-        # Empty reductions such as integer min return NaN or pd.NA. Let
-        # pandas infer the broadcast dtype from a representative group.
-        if pd.api.types.is_scalar(value) and pd.isna(value):
-          sample = _proxy_sample(column)
-          if sample is not None:
-            transformed = sample.to_frame().groupby(level=0).transform(
-                fn, *args, **kwargs)
-            proxy.isetitem(i, transformed.iloc[:0, 0])
-            continue
-        proxy.isetitem(i, pd.Series([value]).iloc[:0])
-    elif isinstance(result, pd.core.generic.NDFrame):
-      proxy = result[:0]
-
-    else:
-      # Broadcast a scalar result with the same frame type as the input.
-      dtype = pd.Series([result]).dtype
-      if isinstance(fn_input, pd.Series):
-        proxy = pd.Series([], dtype=dtype, name=fn_input.name)
-      else:
-        proxy = pd.DataFrame(columns=fn_input.columns, dtype=dtype)
+        value = fn(column, *args, **kwargs) if isinstance(
+            result, pd.Series) else result
+        proxy.isetitem(i, broadcast_proxy(column, value))
 
     # The final result will have the original indexes
     proxy.index = parent_frame.index
@@ -5015,12 +5030,12 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   elif _is_unliftable(agg_func):
     return _unliftable_agg(agg_func)(gb, *args, **kwargs)
   elif callable(agg_func):
-    return DeferredDataFrame(
+    return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
             agg_name,
             lambda gb_val: gb_val.agg(agg_func, *args, **kwargs),
             [gb._expr],
-            requires_partition_by=partitionings.Index(),
+            requires_partition_by=gb._grouping_partitioning(),
             preserves_partition_by=partitionings.Singleton()))
   else:
     raise NotImplementedError(f"GroupBy.agg(func={agg_func!r})")

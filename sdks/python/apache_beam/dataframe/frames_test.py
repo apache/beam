@@ -2187,8 +2187,9 @@ class GroupByTest(_AbstractFrameTest):
         self._run_test(lambda d: grouped(d).sum(), df.v)
         self._run_test(lambda d: grouped(d).transform(np.sum), df)
 
-  def test_groupby_boolean_index_name(self):
-    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['grp', False])
+  @parameterized.expand([(False, ), (np.bool_(False), )])
+  def test_groupby_boolean_index_name(self, name):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['grp', name])
     df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
 
     def transform(d):
@@ -2343,13 +2344,36 @@ class GroupByTest(_AbstractFrameTest):
         df)
 
   def test_groupby_transform_min_dtype(self):
-    for dtype in ('int64', 'Int64', 'datetime64[ns, UTC]'):
+    for dtype in ('int64',
+                  'Int64',
+                  'datetime64[ns, UTC]',
+                  pd.CategoricalDtype([1, 2, 3], ordered=True)):
       with self.subTest(dtype=dtype):
         df = pd.DataFrame({
             'k': ['a', 'a', 'b'], 'v': pd.Series([1, 2, 3], dtype=dtype)
         })
         self._run_test(
             lambda d: d.groupby('k').transform(lambda s: s.min()), df)
+        self._run_test(
+            lambda d: d.groupby('k')['v'].transform(lambda s: s.min()), df)
+
+  def test_groupby_transform_object_min(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['b', 'a', 'c']})
+    self._run_test(lambda d: d.groupby('k').transform(lambda s: s.min()), df)
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.min()), df)
+
+  def test_groupby_transform_invalid_sample(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'v': pd.Series(['20240102', '20240101', '20240103'], dtype='string')
+    })
+
+    def parse_date(s):
+      return pd.to_datetime(s.min(), format='%Y%m%d')
+
+    self._run_test(lambda d: d.groupby('k').transform(parse_date), df)
+    self._run_test(lambda d: d.groupby('k')['v'].transform(parse_date), df)
 
   def test_groupby_projection_copies_list(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
@@ -2565,6 +2589,16 @@ class GroupByTest(_AbstractFrameTest):
             lambda x: x[x.foo > x.foo.median()]),
         df)
 
+  def test_groupby_callable_agg_categorical(self):
+    df = pd.DataFrame({
+        'k': pd.Categorical(['a', 'b', 'a'], categories=list('abc')),
+        'v': [1, 2, 3]
+    })
+    self._run_test(
+        lambda d: d.groupby('k', observed=False)['v'].agg(lambda s: s.sum()),
+        df,
+        nonparallel=True)
+
   def test_groupby_aggregate_grouped_column(self):
     df = pd.DataFrame({
         'group': ['a' if i % 5 == 0 or i % 3 == 0 else 'b' for i in range(100)],
@@ -2577,7 +2611,8 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(
         lambda d: d.groupby('group').agg(key_count=('group', 'count')), df)
     self._run_test(
-        lambda df: df.groupby('group')['group'].agg(lambda s: s.min()), df)
+        lambda d: d.groupby('group')['group'].agg(lambda s: s.min()).to_frame(),
+        df)
     self._run_test(lambda df: df.groupby(['group', 'bar'])['bar'].median(), df)
     self._run_test(
         lambda df: df.groupby([0])[0].count(), df.rename(columns={'group': 0}))
