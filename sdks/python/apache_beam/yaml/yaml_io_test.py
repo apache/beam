@@ -16,12 +16,15 @@
 #
 
 import datetime
+import gzip
 import io
 import json
 import logging
 import os
+import shutil
 import tempfile
 import unittest
+from typing import Optional
 
 import fastavro
 import mock
@@ -35,6 +38,7 @@ from apache_beam.testing.util import equal_to
 from apache_beam.typehints import schemas as schema_utils
 from apache_beam.utils import subprocess_server
 from apache_beam.utils.timestamp import Timestamp
+from apache_beam.yaml import yaml_io
 from apache_beam.yaml.yaml_transform import YamlTransform
 from apache_beam.yaml.yaml_transform import expand_pipeline
 
@@ -1058,6 +1062,399 @@ class YamlKafkaTest(unittest.TestCase):
               - name: bool
                 type: boolean
         ''')
+
+
+class YamlFileErrorHandlingTest(unittest.TestCase):
+  def setUp(self):
+    self.temp_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.temp_dir)
+
+  def write_file(self, name, content):
+    path = os.path.join(self.temp_dir, name)
+    with open(path, 'wb') as f:
+      f.write(content)
+    return path
+
+  def read_with_errors(self, transform_type, path, extra_config=''):
+    p = beam.Pipeline()
+    result = p | YamlTransform(
+        f'''
+        type: {transform_type}
+        config:
+          path: {path}
+          {extra_config}
+          error_handling:
+            output: errors
+        ''')
+    return p, result
+
+  def test_read_csv_with_error_handling(self):
+    path = self.write_file(
+        'input.csv',
+        b'# a "comment\n'
+        b'name,count\n'
+        b'a,1 # inline, comment\n'
+        b'"b\nwith newline",2\n'
+        b'c,not_a_number\n'
+        b'd,4,extra\n'
+        b'\xff,5\n'
+        b'e,6\n')
+    # Infer the column types from the first record only, so that the
+    # 'not_a_number' record fails type conversion.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
+      p, result = self.read_with_errors(
+          'ReadFromCsv',
+          path,
+          'comment: "#"\n          filename_column: source')
+    self.assertEqual(
+        result['good'].element_type.get_type_for('name'), Optional[str])
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1, source=path),
+              beam.Row(name='b\nwith newline', count=2, source=path),
+              beam.Row(name='e', count=6, source=path),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors']
+          | beam.Map(lambda e: (e.element.path, e.element.record)),
+          equal_to([
+              (path, 'c,not_a_number\n'),
+              (path, 'd,4,extra\n'),
+              (path, '\ufffd,5\n'),
+          ]),
+          label='CheckErrors')
+
+  def test_read_csv_with_error_handling_without_filename_column(self):
+    path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
+    p, result = self.read_with_errors('ReadFromCsv', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a', count=1)]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['b,2,extra\n']),
+          label='CheckErrors')
+
+  def test_read_csv_with_error_handling_unclosed_quote(self):
+    path = self.write_file(
+        'input.csv',
+        b'name,count\n'
+        b'a,1\n'
+        b'5"ft,3\n'
+        b'"b,2\n'
+        b'c,4,extra\n'
+        b'd,5\n')
+    # The unclosed quote is in the sample, and should not fail the read.
+    p, result = self.read_with_errors('ReadFromCsv', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='5"ft', count=3),
+              beam.Row(name='d', count=5),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['"b,2\n', 'c,4,extra\n']),
+          label='CheckErrors')
+
+  def test_read_csv_with_error_handling_unclosed_quote_before_quote(self):
+    path = self.write_file(
+        'input.csv',
+        b'name,count\n'
+        b'a,1\n'
+        b'"b,2\n'
+        b'c,3\n'
+        b'd,4\n'
+        b'e,"5"\n'
+        b'"f\ng",6\n')
+    # The unclosed quote should not take c and d with it, up to the
+    # quote on the e line. A real multi-line field (f, g) is still read.
+    p, result = self.read_with_errors('ReadFromCsv', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='c', count=3),
+              beam.Row(name='d', count=4),
+              beam.Row(name='e', count=5),
+              beam.Row(name='f\ng', count=6),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['"b,2\n']),
+          label='CheckErrors')
+
+  def test_split_csv_records_ignores_comment_in_field_count(self):
+    # A comment with a separator in it, after a multi-line field, does
+    # not count as extra fields. A comment character inside a quoted
+    # field is part of the field.
+    lines = ['name,count # a,b,c\n', '"x\n', 'y",1 #c,d\n', '"p\n', '#q",2\n']
+    self.assertEqual(
+        list(yaml_io._split_csv_records(lines, comment='#')),
+        ['name,count # a,b,c\n', '"x\ny",1 #c,d\n', '"p\n#q",2\n'])
+
+  def test_read_compressed_csv_with_error_handling(self):
+    path = self.write_file(
+        'input.csv.gz', gzip.compress(b'name,count\na,1\nb,2,extra\n'))
+    p, result = self.read_with_errors('ReadFromCsv', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a', count=1)]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['b,2,extra\n']),
+          label='CheckErrors')
+
+  def test_read_compressed_json_with_error_handling(self):
+    path = self.write_file(
+        'input.json.gz', gzip.compress(b'{"name": "a"}\n{"name": \n'))
+    p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'], equal_to([beam.Row(name='a')]), label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['{"name": \n']),
+          label='CheckErrors')
+
+  def test_read_json_with_error_handling(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "count": 1}\n'
+        b'{"name": "b", "count": \n'
+        b'[{"name": "c", "count": 3}]\n'
+        b'{"name": "c", "unknown": 3}\n'
+        b'{"name": "d", "count": 4}\n')
+    # Infer the columns from the first line only, so that the 'unknown'
+    # field is not one of the columns.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
+      p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='d', count=4),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to([
+              '{"name": "b", "count": \n',
+              '[{"name": "c", "count": 3}]\n',
+              '{"name": "c", "unknown": 3}\n',
+          ]),
+          label='CheckErrors')
+
+  def test_read_json_with_error_handling_checks_types(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "count": 1, "flag": true, "score": 1.5}\n'
+        b'{"name": "b", "count": 3.7, "flag": true, "score": 1.5}\n'
+        b'{"name": "c", "count": "7", "flag": true, "score": 1.5}\n'
+        b'{"name": "d", "count": true, "flag": true, "score": 1.5}\n'
+        b'{"name": "e", "count": 1, "flag": "false", "score": 1.5}\n'
+        b'{"name": "f", "count": 1, "flag": null, "score": 1.5}\n'
+        b'{"name": "g", "count": 1, "flag": 0, "score": 1.5}\n'
+        b'{"name": "h", "count": 1, "flag": true, "score": "2.5"}\n'
+        b'{"name": 5, "count": 1, "flag": true, "score": 1.5}\n'
+        b'{"name": "i", "count": 2, "flag": false, "score": 2}\n')
+    # Infer the column types from the first line only.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
+      p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1, flag=True, score=1.5),
+              beam.Row(name='i', count=2, flag=False, score=2.0),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors']
+          | beam.Map(lambda e: json.loads(e.element.record)['name']),
+          equal_to(['b', 'c', 'd', 'e', 'f', 'g', 'h', 5]),
+          label='CheckErrors')
+
+  def test_read_json_with_error_handling_skips_bad_lines_in_sample(self):
+    path = self.write_file(
+        'input.json',
+        b'not json\n'
+        b'["a", 1]\n'
+        b'{"name": "a", "count": 1}\n'
+        b'{"name": "b", "count": 2}\n')
+    # The sample should skip the bad lines and use the first good one.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1):
+      p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', count=1),
+              beam.Row(name='b', count=2),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record.strip()),
+          equal_to(['not json', '["a", 1]']),
+          label='CheckErrors')
+
+  def test_read_json_with_error_handling_rejects_nested_values(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "meta": null}\n'
+        b'{"name": "b", "meta": {"k": 1}}\n'
+        b'{"name": "c", "meta": [1, 2]}\n'
+        b'{"name": {"first": "d"}, "meta": "x"}\n'
+        b'{"name": "e", "meta": "text"}\n')
+    p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([
+              beam.Row(name='a', meta=None),
+              beam.Row(name='e', meta='text'),
+          ]),
+          label='CheckGood')
+      assert_that(
+          result['errors']
+          | beam.Map(lambda e: e.msg.startswith('Nested JSON values')),
+          equal_to([True, True, True]),
+          label='CheckErrors')
+
+  def test_split_csv_records_passes_undecodable_lines_in_order(self):
+    bad1 = yaml_io._UndecodableLine(b'\xff,1\n', ValueError())
+    bad2 = yaml_io._UndecodableLine(b'\xfe\n', ValueError())
+    lines = ['name,count\n', bad1, 'a,1\n', '"b\n', bad2, '"c\nd",2\n']
+    # Bad lines come out where they were read, instead of being kept
+    # until the end, and they end an open record.
+    self.assertEqual(
+        list(yaml_io._split_csv_records(lines)),
+        ['name,count\n', bad1, 'a,1\n', '"b\n', bad2, '"c\nd",2\n'])
+
+  def test_read_json_with_error_handling_bad_utf8(self):
+    path = self.write_file(
+        'input.json', b'{"name": "a"}\n{"name": "\xff"}\n{"name": "b"}\n')
+    p, result = self.read_with_errors('ReadFromJson', path)
+    with p:
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a'), beam.Row(name='b')]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.msg.startswith("'utf-8'")),
+          equal_to([True]),
+          label='CheckErrors')
+
+  def test_read_with_error_handling_needs_output(self):
+    path = self.write_file('input.json', b'{"name": "a"}\n')
+    with self.assertRaisesRegex(ValueError, 'Missing output'):
+      _ = beam.Pipeline() | yaml_io.read_from_json(
+          path, error_handling={'outptu': 'errors'})
+
+  def test_read_with_error_handling_output_cannot_be_good(self):
+    path = self.write_file('input.csv', b'name\na\n')
+    with self.assertRaisesRegex(ValueError, "cannot be named 'good'"):
+      _ = beam.Pipeline() | yaml_io.read_from_csv(
+          path, error_handling={'output': 'good'})
+
+  def test_read_csv_with_error_handling_filename_column_is_a_column(self):
+    path = self.write_file('input.csv', b'name,source\na,x\nb,y,extra\n')
+    p, result = self.read_with_errors(
+        'ReadFromCsv', path, extra_config='filename_column: source')
+    with p:
+      # The column is replaced with the file path, as without error_handling.
+      assert_that(
+          result['good'],
+          equal_to([beam.Row(name='a', source=path)]),
+          label='CheckGood')
+      assert_that(
+          result['errors'] | beam.Map(lambda e: e.element.record),
+          equal_to(['b,y,extra\n']),
+          label='CheckErrors')
+
+  def test_read_csv_without_error_handling_fails(self):
+    path = self.write_file('input.csv', b'name,count\na,1\nb,2,extra\n')
+    with self.assertRaises(Exception):
+      with beam.Pipeline() as p:
+        _ = p | YamlTransform(
+            f'''
+            type: ReadFromCsv
+            config:
+              path: {path}
+            ''')
+
+  def test_read_csv_with_error_handling_in_batches(self):
+    path = self.write_file(
+        'input.csv',
+        b'name,count\n'
+        b'a,1\n'
+        b'b,2\n'
+        b'c,not_a_number\n'
+        b'd,4\n'
+        b'e,5,extra\n'
+        b'f,6\n'
+        b'g,7')
+    # Parse four records at a time. The first batch (a to d) fails because
+    # of 'c', so it is split until only 'c' goes to the error output.
+    # The last batch (f and g) ends in a line with no newline.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1), \
+        mock.patch.object(yaml_io, '_BATCH_SIZE', 4):
+      p, result = self.read_with_errors('ReadFromCsv', path)
+      with p:
+        assert_that(
+            result['good'],
+            equal_to([
+                beam.Row(name='a', count=1),
+                beam.Row(name='b', count=2),
+                beam.Row(name='d', count=4),
+                beam.Row(name='f', count=6),
+                beam.Row(name='g', count=7),
+            ]),
+            label='CheckGood')
+        assert_that(
+            result['errors'] | beam.Map(lambda e: e.element.record),
+            equal_to(['c,not_a_number\n', 'e,5,extra\n']),
+            label='CheckErrors')
+
+  def test_read_json_with_error_handling_in_batches(self):
+    path = self.write_file(
+        'input.json',
+        b'{"name": "a", "count": 1}\n'
+        b'{"count": 2, "name": "b"}\n'
+        b'{"name": "c", "count": "3"}\n'
+        b'{"name": "d"}\n'
+        b'{"name": "e", "count": 5}')
+    # Parse two records at a time, so that there are three batches and the
+    # last one ends in a line with no newline.
+    with mock.patch.object(yaml_io, '_SAMPLE_SIZE', 1), \
+        mock.patch.object(yaml_io, '_BATCH_SIZE', 2):
+      p, result = self.read_with_errors('ReadFromJson', path)
+      with p:
+        assert_that(
+            result['good'],
+            equal_to([
+                beam.Row(name='a', count=1),
+                beam.Row(name='b', count=2),
+                beam.Row(name='e', count=5),
+            ]),
+            label='CheckGood')
+        assert_that(
+            result['errors'] | beam.Map(lambda e: e.element.record),
+            equal_to(['{"name": "c", "count": "3"}\n', '{"name": "d"}\n']),
+            label='CheckErrors')
 
 
 if __name__ == '__main__':
