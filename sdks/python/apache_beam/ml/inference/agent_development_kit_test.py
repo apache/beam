@@ -61,6 +61,7 @@ def _make_mock_runner(
   runner.session_service = mock.MagicMock()
   runner.session_service.get_session = mock.AsyncMock(return_value=None)
   runner.session_service.create_session = mock.AsyncMock()
+  runner.session_service.delete_session = mock.AsyncMock()
   return runner
 
 
@@ -299,6 +300,63 @@ class TestSessionManagement(unittest.TestCase):
 
     self.assertEqual(len(results), 2)
 
+  def test_ephemeral_sessions_deleted_after_inference(self):
+    """Auto-generated stateless sessions are cleaned up after inference."""
+    agent = _make_mock_agent()
+    runner = _make_mock_runner(agent)
+    runner.session_service = InMemorySessionService()
+
+    handler = ADKAgentModelHandler(agent=agent)
+    results = list(handler.run_inference(batch=["q1", "q2"], model=runner))
+    self.assertEqual(len(results), 2)
+
+    remaining = asyncio.run(
+        runner.session_service.list_sessions(
+            app_name="beam_inference", user_id="beam_user"))
+    self.assertEqual(remaining.sessions, [])
+
+  def test_ephemeral_session_deleted_on_error(self):
+    """Auto-generated stateless sessions are cleaned up even on failure."""
+    agent = _make_mock_agent()
+
+    async def _empty_gen(*args, **kwargs):
+      if False:
+        yield None
+
+    runner = mock.MagicMock()
+    runner.agent = agent
+    runner.run_async = mock.MagicMock(side_effect=_empty_gen)
+    runner.session_service = InMemorySessionService()
+
+    handler = ADKAgentModelHandler(agent=agent)
+    with self.assertRaisesRegex(ValueError, "did not return a response"):
+      list(handler.run_inference(batch=["q1"], model=runner))
+
+    remaining = asyncio.run(
+        runner.session_service.list_sessions(
+            app_name="beam_inference", user_id="beam_user"))
+    self.assertEqual(remaining.sessions, [])
+
+  def test_explicit_session_not_deleted_after_inference(self):
+    """User-provided stateful sessions are preserved after inference."""
+    agent = _make_mock_agent()
+    runner = _make_mock_runner(agent)
+    runner.session_service = InMemorySessionService()
+
+    handler = ADKAgentModelHandler(agent=agent)
+    handler.run_inference(
+        batch=["turn1"],
+        model=runner,
+        inference_args={"session_id": "keep-me"},
+    )
+
+    session = asyncio.run(
+        runner.session_service.get_session(
+            app_name="beam_inference",
+            user_id="beam_user",
+            session_id="keep-me"))
+    self.assertIsNotNone(session)
+
 
 class TestResponseExtraction(unittest.TestCase):
   """Tests for extraction of the final response from the event stream."""
@@ -319,6 +377,7 @@ class TestResponseExtraction(unittest.TestCase):
     runner.session_service = mock.MagicMock()
     runner.session_service.get_session = mock.AsyncMock(return_value=None)
     runner.session_service.create_session = mock.AsyncMock()
+    runner.session_service.delete_session = mock.AsyncMock()
 
     handler = ADKAgentModelHandler(agent=agent)
     with self.assertRaisesRegex(ValueError, "did not return a response"):
@@ -340,6 +399,7 @@ class TestResponseExtraction(unittest.TestCase):
     runner.session_service = mock.MagicMock()
     runner.session_service.get_session = mock.AsyncMock(return_value=None)
     runner.session_service.create_session = mock.AsyncMock()
+    runner.session_service.delete_session = mock.AsyncMock()
 
     handler = ADKAgentModelHandler(agent=agent)
     with self.assertRaisesRegex(ValueError, "did not return a response"):
@@ -369,6 +429,7 @@ class TestResponseExtraction(unittest.TestCase):
     runner.session_service = mock.MagicMock()
     runner.session_service.get_session = mock.AsyncMock(return_value=None)
     runner.session_service.create_session = mock.AsyncMock()
+    runner.session_service.delete_session = mock.AsyncMock()
 
     handler = ADKAgentModelHandler(agent=agent)
     results = list(handler.run_inference(batch=["hi"], model=runner))
@@ -384,6 +445,65 @@ class TestResponseExtraction(unittest.TestCase):
         ADKAgentModelHandler._invoke_agent(
             runner, "user", "session-1", "test_app", mock.MagicMock()))
     self.assertEqual(result, "direct result")
+
+  def test_ignores_non_text_parts_in_final_response(self):
+    """Non-text parts (part.text is None) are skipped when joining text."""
+    agent = _make_mock_agent()
+
+    non_text_part = mock.MagicMock()
+    non_text_part.text = None
+    text_part_1 = mock.MagicMock()
+    text_part_1.text = "Hello "
+    text_part_2 = mock.MagicMock()
+    text_part_2.text = "world"
+
+    content = mock.MagicMock()
+    content.parts = [non_text_part, text_part_1, non_text_part, text_part_2]
+    event = mock.MagicMock()
+    event.is_final_response.return_value = True
+    event.content = content
+
+    async def _async_gen(*args, **kwargs):
+      yield event
+
+    runner = mock.MagicMock()
+    runner.agent = agent
+    runner.run_async = mock.MagicMock(side_effect=_async_gen)
+    runner.session_service = mock.MagicMock()
+    runner.session_service.get_session = mock.AsyncMock(return_value=None)
+    runner.session_service.create_session = mock.AsyncMock()
+    runner.session_service.delete_session = mock.AsyncMock()
+
+    handler = ADKAgentModelHandler(agent=agent)
+    results = list(handler.run_inference(batch=["hi"], model=runner))
+    self.assertEqual(results[0].inference, "Hello world")
+
+  def test_raises_when_final_event_has_only_non_text_parts(self):
+    """Final event with only non-text parts raises ValueError."""
+    agent = _make_mock_agent()
+
+    non_text_part = mock.MagicMock()
+    non_text_part.text = None
+    content = mock.MagicMock()
+    content.parts = [non_text_part]
+    event = mock.MagicMock()
+    event.is_final_response.return_value = True
+    event.content = content
+
+    async def _async_gen(*args, **kwargs):
+      yield event
+
+    runner = mock.MagicMock()
+    runner.agent = agent
+    runner.run_async = mock.MagicMock(side_effect=_async_gen)
+    runner.session_service = mock.MagicMock()
+    runner.session_service.get_session = mock.AsyncMock(return_value=None)
+    runner.session_service.create_session = mock.AsyncMock()
+    runner.session_service.delete_session = mock.AsyncMock()
+
+    handler = ADKAgentModelHandler(agent=agent)
+    with self.assertRaisesRegex(ValueError, "did not return a response"):
+      list(handler.run_inference(batch=["hi"], model=runner))
 
 
 if __name__ == '__main__':
