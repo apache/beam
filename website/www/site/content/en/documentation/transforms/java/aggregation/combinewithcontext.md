@@ -28,7 +28,16 @@ limitations under the License.
 A class of transforms that contains combine functions that have access to `PipelineOptions` and side inputs through `CombineWithContext.Context`.
 
 ## Examples
-See [BEAM-7703](https://issues.apache.org/jira/browse/BEAM-7703) for updates.
+Use a `CombineFnWithContext` to sum numbers greater than or equal to a minimum
+threshold supplied as a singleton side input. Register the view with
+`withSideInputs` so that the combine function can access the threshold using
+`Context.sideInput`. The numbers 100, 500, 800, and 200 with a threshold of 300
+produce a sum of 1300. Using `withoutDefaults` means an empty input produces
+no output.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="java" path="SDK_JAVA_CombineWithContext" show="main_section" >}}
+{{< /playground >}}
 
 ## Related transforms
 * [Combine](/documentation/transforms/java/aggregation/combine)
