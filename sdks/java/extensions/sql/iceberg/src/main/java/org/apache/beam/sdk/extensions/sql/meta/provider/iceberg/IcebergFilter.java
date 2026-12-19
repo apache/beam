@@ -33,8 +33,11 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexCall;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexInputRef;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUnknownAs;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -122,18 +125,25 @@ public class IcebergFilter implements BeamSqlTableFilter {
    *     references used by the expression.
    */
   private Pair<Boolean, Integer> isSupported(RexNode node) {
+    return isSupported(node, true);
+  }
+
+  private Pair<Boolean, Integer> isSupported(RexNode node, boolean allowSearch) {
     int numberOfInputRefs = 0;
     boolean isSupported = true;
 
     if (node instanceof RexCall) {
       RexCall compositeNode = (RexCall) node;
-      if (!SUPPORTED_OPS.contains(node.getKind())) {
+      if (node.getKind() == SqlKind.SEARCH) {
+        return allowSearch ? isSupportedSearch(compositeNode) : Pair.of(false, 0);
+      } else if (!SUPPORTED_OPS.contains(node.getKind())) {
         isSupported = false;
       } else {
+        boolean isLogical = node.getKind().belongsTo(ImmutableSet.of(AND, OR));
         for (RexNode operand : compositeNode.getOperands()) {
           // All operands must be supported for a parent node to be supported.
-          Pair<Boolean, Integer> childSupported = isSupported(operand);
-          if (!node.getKind().belongsTo(ImmutableSet.of(AND, OR))) {
+          Pair<Boolean, Integer> childSupported = isSupported(operand, allowSearch && isLogical);
+          if (!isLogical) {
             numberOfInputRefs += childSupported.getRight();
           }
           // Predicate functions with multiple columns are unsupported.
@@ -150,5 +160,31 @@ public class IcebergFilter implements BeamSqlTableFilter {
     }
 
     return Pair.of(isSupported, numberOfInputRefs);
+  }
+
+  /**
+   * Calcite folds {@code IN} / {@code NOT IN} (and equivalent disjunctions) into {@code
+   * SEARCH(expr, Sarg[...])}. {@link
+   * org.apache.beam.sdk.extensions.sql.meta.provider.bigquery.BeamSqlUnparseContext} expands
+   * point-set and complemented point-set {@link Sarg}s back into {@code IN} / {@code NOT IN} /
+   * {@code =} / {@code <>} (and {@code IS NULL} when {@code nullAs == TRUE}), which {@link
+   * org.apache.beam.sdk.io.iceberg.FilterUtils} supports for bare column references.
+   */
+  private Pair<Boolean, Integer> isSupportedSearch(RexCall searchCall) {
+    List<RexNode> operands = searchCall.getOperands();
+    if (operands.size() != 2
+        || !(operands.get(0) instanceof RexInputRef)
+        || !(operands.get(1) instanceof RexLiteral)
+        || ((RexLiteral) operands.get(1)).getTypeName() != SqlTypeName.SARG) {
+      return Pair.of(false, 0);
+    }
+    Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);
+    boolean sargSupported =
+        sarg != null
+            && sarg.nullAs != RexUnknownAs.FALSE
+            && !sarg.rangeSet.isEmpty()
+            && (sarg.isPoints()
+                || (!sarg.rangeSet.complement().isEmpty() && sarg.isComplementedPoints()));
+    return Pair.of(sargSupported, 1);
   }
 }
