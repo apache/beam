@@ -21,6 +21,7 @@ import java.util.Random;
 import org.apache.beam.sdk.io.Source;
 import org.apache.beam.sdk.io.synthetic.SyntheticSourceOptions;
 import org.apache.beam.sdk.io.synthetic.SyntheticSourceOptions.Record;
+import org.joda.time.Duration;
 
 /** Imposes delays in synthetic {@link Source.Reader} classes. */
 public class ReaderDelay {
@@ -32,6 +33,9 @@ public class ReaderDelay {
   }
 
   public void delayRecord(Record record) {
+    if (record.sleepMsec.getMillis() <= 0) {
+      return;
+    }
     // TODO: add a separate distribution for the sleep time of reading the first record
     // (e.g.,"open" the files).
     long hashCodeOfVal = options.hashFunction().hashBytes(record.kv.getValue()).asLong();
@@ -41,8 +45,12 @@ public class ReaderDelay {
   }
 
   public void delayStart(long currentElement) {
+    Duration initDelay = options.nextInitializeDelay(currentElement);
+    if (initDelay.getMillis() <= 0) {
+      return;
+    }
     SyntheticDelay.delay(
-        options.nextInitializeDelay(currentElement),
+        initDelay,
         options.cpuUtilizationInMixedDelay,
         options.delayType,
         new Random(currentElement));
