@@ -223,11 +223,11 @@ if [ "${p2_rc}" -ne 0 ]; then
   if [ "${p2_rc}" -eq 53 ] || jq -e '.error.type == "FatalTurnLimitedError"' gemini_raw_output.json >/dev/null 2>&1; then
     p2_hit_turn_limit=true
     rm -f gemini_response.txt
-    echo "::warning::Pass 2 (Verifier) hit maxSessionTurns (exit ${p2_rc}); writing pr_context/gemini_turn_limited.txt so post_review.js posts an incomplete-review issue comment and removes ready-for-human."
+    echo "::warning::Pass 2 (Verifier) hit maxSessionTurns (exit ${p2_rc}); writing pr_context/gemini_turn_limited.txt so post_review.js posts an incomplete-review issue comment and adds ready-for-human."
     cat << 'EOF' > pr_context/gemini_turn_limited.txt
 ## 📋 Review Summary
 
-Automated Gemini code review reached the session turn limit on this PR before completing full verification. Any existing `ready-for-human` label has been removed. Please comment `/gemini review` to retry or request a human review.
+Automated Gemini code review reached the session turn limit on this PR before completing full verification. The `ready-for-human` label has been added so this PR can proceed to human review; you can also comment `/gemini review` to retry.
 EOF
   else
     echo "Pass 2 (Verifier) failed with exit code ${p2_rc}."

@@ -178,12 +178,12 @@ async function postReview({ github, context, core, env = process.env }) {
   if (turnLimitedNotice) {
     if (dryRun) {
       core.info(
-        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and remove \`${READY_FOR_HUMAN_LABEL}\`.\n${turnLimitedNotice}`
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment and add \`${READY_FOR_HUMAN_LABEL}\`.\n${turnLimitedNotice}`
       );
       if (env.GITHUB_STEP_SUMMARY) {
         fs.appendFileSync(
           env.GITHUB_STEP_SUMMARY,
-          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Would remove \`${READY_FOR_HUMAN_LABEL}\`:** true\n\n${turnLimitedNotice}\n`,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** true\n\n${turnLimitedNotice}\n`,
           'utf8'
         );
       }
@@ -194,7 +194,7 @@ async function postReview({ github, context, core, env = process.env }) {
       context,
       core,
       prNumber,
-      shouldApply: false,
+      shouldApply: true,
       dryRun,
     });
     await github.rest.issues.createComment({
@@ -204,7 +204,7 @@ async function postReview({ github, context, core, env = process.env }) {
       body: turnLimitedNotice,
     });
     core.warning(
-      `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (not a PR review on headSha).`
+      `Posted turn-limited incomplete-review issue comment and added \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber} (not a PR review on headSha).`
     );
     return;
   }

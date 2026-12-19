@@ -436,7 +436,7 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
   }
 });
 
-test('postReview: turn-limited sentinel posts issue comment, removes stale ready-for-human, and skips pulls.createReview', async () => {
+test('postReview: turn-limited sentinel posts issue comment, adds ready-for-human, and skips pulls.createReview', async () => {
   await withTempWorkspace(
     {
       'gemini_response.txt': JSON.stringify({
@@ -460,10 +460,10 @@ test('postReview: turn-limited sentinel posts issue comment, removes stale ready
       assert.equal(h1.comments.length, 1);
       assert.equal(h1.comments[0].issue_number, 107);
       assert.match(h1.comments[0].body, /session turn limit/);
-      assert.deepEqual(h1.addedLabels, []);
-      assert.deepEqual(h1.removedLabels, [
-        { issue_number: 107, name: 'ready-for-human' },
+      assert.deepEqual(h1.addedLabels, [
+        { issue_number: 107, labels: ['ready-for-human'] },
       ]);
+      assert.deepEqual(h1.removedLabels, []);
 
       const summaryPath = path.join(dir, 'step_summary.md');
       const h2 = makeHarness();
@@ -483,7 +483,7 @@ test('postReview: turn-limited sentinel posts issue comment, removes stale ready
       assert.deepEqual(h2.removedLabels, []);
       assert.match(
         fs.readFileSync(summaryPath, 'utf8'),
-        /Turn-limited \(incomplete\)/
+        /\*\*Would apply `ready-for-human`:\*\* true/
       );
     }
   );
