@@ -47,6 +47,8 @@ import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.Values;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -396,7 +398,8 @@ public class BatchDeleteFilesTest {
                     FileInfo.of(deletes, FileCategory.POSITION_DELETES, false, table),
                     FileInfo.of(manifest, FileCategory.MANIFEST, false, table),
                     FileInfo.of(manifestList, FileCategory.MANIFEST_LIST, false, table)))
-            .apply(BatchDeleteFiles.of(catalogConfig()));
+            .apply(BatchDeleteFiles.of(catalogConfig()))
+            .apply(Values.create());
     PAssert.thatSingleton(sum(counts))
         .isEqualTo(
             FileCategoryCounts.of(FileCategory.DATA, 1)
@@ -424,7 +427,8 @@ public class BatchDeleteFilesTest {
     PCollection<FileCategoryCounts> counts =
         pipeline
             .apply(Create.of(files))
-            .apply(BatchDeleteFiles.of(catalogConfig()).withBatchSize(2));
+            .apply(BatchDeleteFiles.of(catalogConfig()).withBatchSize(2))
+            .apply(Values.create());
     PAssert.that(counts)
         .satisfies(
             batches -> {
@@ -451,19 +455,19 @@ public class BatchDeleteFilesTest {
     String file1 = createFile("table1-data.parquet");
     String file2 = createFile("table2-manifest.avro");
 
-    PCollection<FileCategoryCounts> counts =
+    PCollection<KV<String, FileCategoryCounts>> counts =
         pipeline
             .apply(
                 Create.of(
                     FileInfo.of(file1, FileCategory.DATA, false, table1),
                     FileInfo.of(file2, FileCategory.MANIFEST, false, table2)))
             .apply(BatchDeleteFiles.of(catalogConfig()));
-    // Batches are per table, so neither batch mixes the two tables' files. (Both tables use the
-    // same HadoopFileIO here, so this checks the batching, not which FileIO deletes each file.)
+    // Batches are per table and keyed by it, so each table's counts stay separate. (Both tables use
+    // the same HadoopFileIO here, so this checks the batching, not which FileIO deletes each file.)
     PAssert.that(counts)
         .containsInAnyOrder(
-            FileCategoryCounts.of(FileCategory.DATA, 1),
-            FileCategoryCounts.of(FileCategory.MANIFEST, 1));
+            KV.of(table1, FileCategoryCounts.of(FileCategory.DATA, 1)),
+            KV.of(table2, FileCategoryCounts.of(FileCategory.MANIFEST, 1)));
     pipeline.run().waitUntilFinish();
 
     assertFalse(Files.exists(localPath(file1)));
@@ -478,7 +482,8 @@ public class BatchDeleteFilesTest {
     PCollection<FileCategoryCounts> counts =
         pipeline
             .apply(Create.of(FileInfo.of(file, FileCategory.DATA, false, "default.missing")))
-            .apply(BatchDeleteFiles.of(catalogConfig()).withDeleteEnabled(false));
+            .apply(BatchDeleteFiles.of(catalogConfig()).withDeleteEnabled(false))
+            .apply(Values.create());
     PAssert.thatSingleton(counts).isEqualTo(FileCategoryCounts.of(FileCategory.DATA, 1));
     PipelineResult result = pipeline.run();
     result.waitUntilFinish();
@@ -510,7 +515,10 @@ public class BatchDeleteFilesTest {
     FileInfo info = FileInfo.of(file, FileCategory.DATA, false, table);
 
     PCollection<FileCategoryCounts> counts =
-        pipeline.apply(Create.of(info, info)).apply(BatchDeleteFiles.of(catalogConfig()));
+        pipeline
+            .apply(Create.of(info, info))
+            .apply(BatchDeleteFiles.of(catalogConfig()))
+            .apply(Values.create());
     PAssert.thatSingleton(sum(counts)).isEqualTo(FileCategoryCounts.of(FileCategory.DATA, 2));
     pipeline.run().waitUntilFinish();
 
@@ -533,7 +541,8 @@ public class BatchDeleteFilesTest {
                 Create.of(
                     FileInfo.of(existing, FileCategory.DATA, false, table),
                     FileInfo.of(missing, FileCategory.DATA, false, table)))
-            .apply(BatchDeleteFiles.of(catalogConfig()));
+            .apply(BatchDeleteFiles.of(catalogConfig()))
+            .apply(Values.create());
     PAssert.thatSingleton(sum(counts)).isEqualTo(FileCategoryCounts.of(FileCategory.DATA, 2));
     pipeline.run().waitUntilFinish();
 
@@ -556,7 +565,8 @@ public class BatchDeleteFilesTest {
                     FileInfo.of(nonEmptyDirectory, FileCategory.MANIFEST, false, table)))
             // The bulk call still fails and falls back to per-file deletes, without Hadoop's
             // retry backoff.
-            .apply(BatchDeleteFiles.of(noRetryCatalogConfig()));
+            .apply(BatchDeleteFiles.of(noRetryCatalogConfig()))
+            .apply(Values.create());
     // Sharded keys may split even two files into separate batches, so assert on the sum.
     PAssert.thatSingleton(sum(counts)).isEqualTo(FileCategoryCounts.of(FileCategory.DATA, 1));
     PipelineResult result = pipeline.run();

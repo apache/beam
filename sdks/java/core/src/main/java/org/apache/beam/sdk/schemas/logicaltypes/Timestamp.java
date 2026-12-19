@@ -85,7 +85,7 @@ public class Timestamp implements Schema.LogicalType<Instant, Row> {
   private final Schema timestampSchema;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient Schema.@Nullable FieldType cachedBaseType;
+  private transient volatile Schema.@Nullable FieldType cachedBaseType;
 
   private static final Timestamp[] INSTANCES = new Timestamp[MAX_PRECISION + 1];
 
