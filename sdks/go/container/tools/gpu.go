@@ -313,7 +313,7 @@ func writeFileAtomically(dir, destPath string, content []byte, perm os.FileMode)
 
 func hasGPUDevice(devicePaths []string) bool {
 	for _, p := range devicePaths {
-		if _, err := os.Stat(p); err == nil {
+		if nonDirExists(p) {
 			return true
 		}
 	}
