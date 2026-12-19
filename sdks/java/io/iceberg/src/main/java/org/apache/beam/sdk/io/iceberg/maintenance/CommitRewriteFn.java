@@ -314,12 +314,6 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
       addedFiles += group.addedFiles().size();
     }
 
-    LOG.info(
-        "{}committing {} file groups, which replace {} data files with {}",
-        prefix,
-        groups.size(),
-        dataFiles,
-        addedFiles);
     Map<String, String> summary = new HashMap<>(snapshotProperties);
     summary.put(RewriteOptions.RUN_ID_PROPERTY, runId);
     long startMillis = System.currentTimeMillis();
@@ -328,6 +322,12 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     boolean committed = false;
     try {
       if (stamped == null) {
+        LOG.info(
+            "{}committing {} file groups, which replace {} data files with {}",
+            prefix,
+            groups.size(),
+            dataFiles,
+            addedFiles);
         if (useStartingSequenceNumber && table.snapshot(startingSnapshotId) == null) {
           throw new ValidationException(
               "%sthe run's starting snapshot %s has expired. Keep snapshots longer than a run"
@@ -383,7 +383,9 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
     long removed =
         PropertyUtil.propertyAsLong(
             stamped.summary(), SnapshotSummary.REMOVED_DELETE_FILES_PROP, 0);
-    commitMillis.update(System.currentTimeMillis() - startMillis);
+    if (committed) {
+      commitMillis.update(System.currentTimeMillis() - startMillis);
+    }
     snapshotsCreated.inc();
     rewrittenDataFilesCount.inc(dataFiles);
     addedDataFilesCount.inc(addedFiles);
