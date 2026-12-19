@@ -33,6 +33,7 @@ from parameterized import parameterized
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.options.pipeline_options_context import scoped_pipeline_options
 from apache_beam.typehints import typehints
+from apache_beam.typehints.native_type_compatibility import _match_is_optional
 from apache_beam.typehints.native_type_compatibility import _safe_issubclass
 from apache_beam.typehints.native_type_compatibility import convert_builtin_to_typing
 from apache_beam.typehints.native_type_compatibility import convert_to_beam_type
@@ -40,6 +41,7 @@ from apache_beam.typehints.native_type_compatibility import convert_to_beam_type
 from apache_beam.typehints.native_type_compatibility import convert_to_python_type
 from apache_beam.typehints.native_type_compatibility import convert_to_python_types
 from apache_beam.typehints.native_type_compatibility import convert_typing_to_builtin
+from apache_beam.typehints.native_type_compatibility import extract_optional_type
 from apache_beam.typehints.native_type_compatibility import is_any
 from apache_beam.typehints.native_type_compatibility import match_dataclass_for_row
 
@@ -586,6 +588,21 @@ class NativeTypeCompatibilityTest(unittest.TestCase):
     self.assertTrue(_safe_issubclass(typing.List[int], list))
     self.assertFalse(_safe_issubclass(int, tuple))
     self.assertFalse(_safe_issubclass(typing.Union[int, str], tuple))
+
+  def test_optional_matching_requires_two_member_union(self):
+    self.assertTrue(_match_is_optional(typing.Optional[int]))
+    self.assertIs(extract_optional_type(typing.Optional[int]), int)
+
+    for typ in (
+        typing.Optional[typing.Union[int, str]],
+        typing.Union[int, str, None],
+        typing.Optional[typing.Union[int, str, float]],
+        typing.Union[int, str],
+        typing.Union,
+    ):
+      with self.subTest(typ=typ):
+        self.assertFalse(_match_is_optional(typ))
+        self.assertIsNone(extract_optional_type(typ))
 
 
 if __name__ == '__main__':

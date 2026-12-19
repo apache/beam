@@ -158,6 +158,18 @@ public class ServerFactoryTest {
   }
 
   @Test
+  public void createListensOnSpecificNonLoopbackHost() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    String url = HostAndPort.fromParts(nonLoopbackAddress.getHostAddress(), 0).toString();
+    ApiServiceDescriptor descriptor = ApiServiceDescriptor.newBuilder().setUrl(url).build();
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault().create(ImmutableList.of(noOpService()), descriptor));
+    assertThat(listenAddress(server), is(nonLoopbackAddress));
+  }
+
+  @Test
   public void createListensOnAllInterfacesWhenRequested() throws Exception {
     ApiServiceDescriptor descriptor = ApiServiceDescriptor.newBuilder().setUrl("0.0.0.0:0").build();
     Server server =
@@ -238,7 +250,7 @@ public class ServerFactoryTest {
   }
 
   @Test
-  public void createdServerAcceptsNonLoopbackConnectionsWhenRequested() throws Exception {
+  public void createdServerForLocalhostRejectsNonLoopbackConnections() throws Exception {
     InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
     assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
     Server server =
@@ -246,7 +258,22 @@ public class ServerFactoryTest {
             ServerFactory.createDefault()
                 .create(
                     ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
-                    ApiServiceDescriptor.newBuilder().setUrl("0.0.0.0:0").build()));
+                    ApiServiceDescriptor.newBuilder().setUrl("localhost:0").build()));
+
+    assertFalse(acceptsConnections(nonLoopbackAddress, server.getPort()));
+  }
+
+  @Test
+  public void createdServerAcceptsNonLoopbackConnectionsWhenRequested() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    String wildcardUrl = nonLoopbackAddress instanceof Inet4Address ? "0.0.0.0:0" : "[::]:0";
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault()
+                .create(
+                    ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
+                    ApiServiceDescriptor.newBuilder().setUrl(wildcardUrl).build()));
 
     assertTrue(acceptsConnections(nonLoopbackAddress, server.getPort()));
   }

@@ -18,6 +18,7 @@
 package org.apache.beam.runners.jobsubmission;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.net.HostAndPort;
 import java.io.IOException;
 import java.nio.file.Paths;
 import javax.annotation.Nullable;
@@ -76,8 +77,11 @@ public abstract class JobServerDriver implements Runnable {
     @Option(
         name = "--job-host",
         usage =
-            "The host name or address to listen on. Use 0.0.0.0 to listen on all interfaces."
-                + " Job and artifact services with dynamic ports listen on loopback.")
+            "The host name or address to bind and advertise for the job server. For remote"
+                + " connections, pass a locally bindable address reachable by clients (setting"
+                + " 0.0.0.0 binds all IPv4 interfaces but also advertises 0.0.0.0 as the artifact"
+                + " staging endpoint). Job and artifact services with dynamic ports listen on"
+                + " loopback.")
     private String host = "localhost";
 
     @Option(
@@ -249,7 +253,7 @@ public abstract class JobServerDriver implements Runnable {
     } else {
       Endpoints.ApiServiceDescriptor descriptor =
           Endpoints.ApiServiceDescriptor.newBuilder()
-              .setUrl(configuration.host + ":" + configuration.port)
+              .setUrl(HostAndPort.fromParts(configuration.host, configuration.port).toString())
               .build();
       jobServiceGrpcFnServer = GrpcFnServer.create(service, descriptor, jobServerFactory);
     }
@@ -268,7 +272,8 @@ public abstract class JobServerDriver implements Runnable {
     } else {
       Endpoints.ApiServiceDescriptor descriptor =
           Endpoints.ApiServiceDescriptor.newBuilder()
-              .setUrl(configuration.host + ":" + configuration.artifactPort)
+              .setUrl(
+                  HostAndPort.fromParts(configuration.host, configuration.artifactPort).toString())
               .build();
       server = GrpcFnServer.create(service, descriptor, artifactServerFactory);
     }
