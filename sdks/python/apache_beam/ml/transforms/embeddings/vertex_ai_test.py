@@ -14,16 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 import types
 import unittest
+from unittest import mock
 
 import pytest
+from parameterized import parameterized
 
 from apache_beam.ml.rag.types import EmbeddableItem
 
 pytest.importorskip("vertexai", reason="Vertex AI dependencies not available")
 
 # pylint: disable=wrong-import-position
+from google.auth.credentials import AnonymousCredentials
 from vertexai.vision_models import Image
 from vertexai.vision_models import Video
 from vertexai.vision_models import VideoSegmentConfig
@@ -59,6 +63,38 @@ class VertexAIMultiModalOutputFnTest(unittest.TestCase):
     self.assertIsNone(image.embedding)
     self.assertIsNone(video.embeddings)
     self.assertIsNone(text.embedding)
+
+
+class VertexAIHandlerClientConfigTest(unittest.TestCase):
+  @parameterized.expand([
+      (vertex_ai._VertexAITextEmbeddingHandler, 'TextEmbeddingModel'),
+      (vertex_ai._VertexAIImageEmbeddingHandler, 'MultiModalEmbeddingModel'),
+      (
+          vertex_ai._VertexAIMultiModalEmbeddingHandler,
+          'MultiModalEmbeddingModel'),
+  ])
+  def test_create_client_applies_settings_after_unpickling(
+      self, handler_cls, model_cls_name):
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
+      handler = handler_cls(
+          model_name='model',
+          project='my-project',
+          location='europe-west4',
+          credentials=AnonymousCredentials())
+    # Simulates loading the handler on a remote worker.
+    worker_handler = pickle.loads(pickle.dumps(handler))
+
+    with mock.patch.object(vertex_ai.vertexai, 'init') as mock_init, \
+        mock.patch.object(vertex_ai, model_cls_name) as mock_model_cls:
+      client = worker_handler.create_client()
+
+    mock_init.assert_called_once()
+    kwargs = mock_init.call_args.kwargs
+    self.assertEqual(kwargs['project'], 'my-project')
+    self.assertEqual(kwargs['location'], 'europe-west4')
+    self.assertIsInstance(kwargs['credentials'], AnonymousCredentials)
+    mock_model_cls.from_pretrained.assert_called_once_with('model')
+    self.assertIs(client, mock_model_cls.from_pretrained.return_value)
 
 
 if __name__ == '__main__':

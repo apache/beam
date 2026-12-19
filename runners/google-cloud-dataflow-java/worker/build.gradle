@@ -162,6 +162,7 @@ tasks.withType(Test).configureEach {
   // (e.g. Integer.value, AtomicReferenceArray.array, ReentrantLock.sync, ReferenceQueue.head),
   // which requires --add-opens on Java 17+.
   jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED',
+          '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.ref=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
           '--add-opens=java.base/java.io=ALL-UNNAMED',
@@ -185,8 +186,6 @@ dependencies {
     implementation enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
     implementation library.java.gax
     implementation library.java.google_cloud_core
-    implementation library.java.guava
-    permitUnusedDeclared library.java.guava
     implementation library.java.protobuf_java
 
     // Note that any dependency that is modified here should also be modified within
@@ -210,7 +209,7 @@ dependencies {
     implementation project(":runners:core-java")
     implementation project(":runners:java-fn-execution")
     implementation project(path: ":runners:google-cloud-dataflow-java:worker:windmill", configuration: "shadow")
-    shadow library.java.vendored_guava_32_1_2_jre
+    shadow library.java.guava
 
     implementation library.java.google_auth_library_credentials
     implementation library.java.proto_google_common_protos

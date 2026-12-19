@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.util.construction;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.model.pipeline.v1.RunnerApi.FunctionSpec;
@@ -25,7 +26,6 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.GroupIntoBatchesPayload;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.PTransform;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 
 @SuppressWarnings({
   "nullness", // TODO(https://github.com/apache/beam/issues/20497)
