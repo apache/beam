@@ -38,6 +38,7 @@ from apache_beam.options.value_provider import StaticValueProvider
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
+from apache_beam.transforms.window import IntervalWindow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -140,6 +141,21 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
 
     # Check that any temp files are deleted.
     self.assertCountEqual([shard1, shard2], glob.glob(temp_path + '*'))
+
+  def test_final_name_of_window_outside_datetime_range(self):
+    # FixedWindows(60) assigns this window to elements that have the timestamp
+    # of the end of the global window. datetime does not support its year.
+    w = IntervalWindow(9223371950400, 9223371950460)
+    sink = MyFileBasedSink(
+        '/path/to/file',
+        coder=coders.ToBytesCoder(),
+        shard_name_template='-V-SSSSS-of-NNNNN')
+    self.assertEqual(
+        sink._get_final_name(0, 1, w),
+        '/path/to/file-[294247-01-09T04-00-00, 294247-01-09T04-01-00)'
+        '-00000-of-00001')
+    # Must not raise: finalizing a window builds this glob for every template.
+    self.assertIn('*', sink._get_final_name_glob(1, w))
 
   def _write_and_finalize(self, sink):
     init_token, writer_results = self._common_init(sink)

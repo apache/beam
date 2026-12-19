@@ -37,8 +37,8 @@ on:
 permissions: {}
 
 jobs:
-  # Lightweight pre-check on ubuntu-latest so synchronize/draft/already-reviewed
-  # PR Signal events never spin up a self-hosted runner.
+  # Lightweight pre-check on a small self-hosted runner so draft, unsupported, or
+  # already-reviewed PR Signal events never spin up a main self-hosted runner.
   resolve:
     name: Resolve PR for Gemini Review
     if: >-
@@ -52,7 +52,7 @@ jobs:
         (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '/gemini review')) ||
         github.event_name == 'workflow_dispatch'
       )
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ubuntu-24.04, small]
     permissions:
       actions: read
       contents: read
@@ -161,7 +161,7 @@ jobs:
           GOOGLE_GENAI_USE_VERTEXAI: 'true'
           GOOGLE_CLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID || 'apache-beam-testing' }}
           GOOGLE_CLOUD_LOCATION: 'global'
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-argon' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-neon' }}
           PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
           REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}

@@ -94,6 +94,42 @@ pub struct DecodeContext<'a> {
     pub state_reader: Option<&'a Arc<dyn super::iterable::StateStreamReader>>,
 }
 
+impl<'a> DecodeContext<'a> {
+    /// Creates an empty decode context with no schema, field map or state reader.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            schema: None,
+            field_map: None,
+            state_reader: None,
+        }
+    }
+
+    /// Attaches a writer schema to this decode context.
+    #[must_use]
+    pub const fn with_schema(mut self, schema: &'a Arc<crate::schema::Schema>) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    /// Attaches a pre-resolved field map to this decode context.
+    #[must_use]
+    pub const fn with_field_map(mut self, field_map: &'a FieldMap) -> Self {
+        self.field_map = Some(field_map);
+        self
+    }
+
+    /// Attaches a runner state stream reader to this decode context.
+    #[must_use]
+    pub const fn with_state_reader(
+        mut self,
+        state_reader: &'a Arc<dyn super::iterable::StateStreamReader>,
+    ) -> Self {
+        self.state_reader = Some(state_reader);
+        self
+    }
+}
+
 impl fmt::Debug for DecodeContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodeContext")
@@ -207,6 +243,8 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
     /// Builds a [`FieldMap`] for decoding rows written with `schema`.
     ///
     /// Returns `Ok(None)` when the type does not map row fields by name.
+    // Composite wrappers that delegate to inner `DefaultCoder` types must also override
+    // `resolve_field_map_state` so nested conflicts propagate.
     fn resolve_field_map(
         _schema: &crate::schema::Schema,
     ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
@@ -215,6 +253,9 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
 
     /// Recursive helper behind [`Self::resolve_field_map`] that preserves conflicts across
     /// nested composites.
+    ///
+    /// Composite wrappers that delegate to inner [`DefaultCoder`] types must override this
+    /// method alongside [`Self::resolve_field_map`] so nested conflicts propagate.
     #[doc(hidden)]
     fn resolve_field_map_state(
         schema: &crate::schema::Schema,
