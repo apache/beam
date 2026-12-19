@@ -356,8 +356,9 @@ class RowUtils {
       }
       int firstNonIdent = FieldAccessDescriptorParser.firstNonIdentifierChar(fieldPath, 0);
       if (firstNonIdent < 0) {
-        if (rootSchema.hasField(fieldPath)) {
-          setDirect(rootSchema.indexOf(fieldPath), value);
+        int fieldId = rootSchema.indexOfWithDefault(fieldPath, -1);
+        if (fieldId >= 0) {
+          setDirect(fieldId, value);
           return true;
         }
         return false;
@@ -376,10 +377,10 @@ class RowUtils {
         return false;
       }
       String firstSeg = fieldPath.substring(0, firstDot);
-      if (!rootSchema.hasField(firstSeg)) {
+      int firstId = rootSchema.indexOfWithDefault(firstSeg, -1);
+      if (firstId < 0) {
         return false;
       }
-      int firstId = rootSchema.indexOf(firstSeg);
       @Nullable Schema secondSchema = rootSchema.getField(firstId).getType().getRowSchema();
       if (secondSchema == null) {
         return false;
@@ -389,10 +390,10 @@ class RowUtils {
       if (secondNonIdent < 0) {
         // Common 2-segment dotted path ("nested.field"): zero auxiliary array allocation.
         String leafSeg = fieldPath.substring(secondStart, len);
-        if (!secondSchema.hasField(leafSeg)) {
+        int leafId = secondSchema.indexOfWithDefault(leafSeg, -1);
+        if (leafId < 0) {
           return false;
         }
-        int leafId = secondSchema.indexOf(leafSeg);
         getOrCreateNested(firstId, secondSchema.getFieldCount()).setDirect(leafId, value);
         return true;
       }
@@ -419,10 +420,10 @@ class RowUtils {
       while (true) {
         int end = (nonIdent < 0) ? len : nonIdent;
         String seg = fieldPath.substring(start, end);
-        if (!currentSchema.hasField(seg)) {
+        int id = currentSchema.indexOfWithDefault(seg, -1);
+        if (id < 0) {
           return false;
         }
-        int id = currentSchema.indexOf(seg);
         if (depth == fieldIds.length) {
           fieldIds = Arrays.copyOf(fieldIds, fieldIds.length * 2);
         }

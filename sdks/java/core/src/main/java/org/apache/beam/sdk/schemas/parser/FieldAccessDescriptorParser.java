@@ -64,44 +64,6 @@ public class FieldAccessDescriptorParser {
   }
 
   /**
-   * Returns {@code true} if {@code expr} matches the {@code IDENTIFIER} grammar rule ({@code
-   * [a-zA-Z0-9_$]+} in {@code FieldSpecifierNotation.g4}) with no dot-separators, qualifiers,
-   * wildcards, or whitespace.
-   *
-   * @param expr the selector string to inspect, or {@code null}
-   * @return {@code true} if {@code expr} is a non-empty simple identifier
-   */
-  public static boolean isSimpleIdentifier(@Nullable String expr) {
-    if (expr == null || expr.isEmpty()) {
-      return false;
-    }
-    return isSimpleIdentifier(expr, 0, expr.length());
-  }
-
-  /**
-   * Returns {@code true} if the slice {@code expr[start..end)} is a valid, non-empty {@code
-   * IDENTIFIER} ({@code [a-zA-Z0-9_$]+} in {@code FieldSpecifierNotation.g4}). Returns {@code
-   * false} for {@code null} inputs, empty/inverted ranges, or out-of-bounds indices.
-   *
-   * @param expr the string containing the slice, or {@code null}
-   * @param start inclusive start index
-   * @param end exclusive end index
-   * @return {@code true} if {@code expr[start..end)} is non-empty, in bounds, and consists solely
-   *     of identifier characters
-   */
-  public static boolean isSimpleIdentifier(@Nullable String expr, int start, int end) {
-    if (expr == null || start < 0 || start >= end || end > expr.length()) {
-      return false;
-    }
-    for (int i = start; i < end; i++) {
-      if (!isIdentifierChar(expr.charAt(i))) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /**
    * Returns the index of the first character in {@code expr} starting at {@code start} that is not
    * a valid {@code IDENTIFIER} character ({@code [a-zA-Z0-9_$]}), or {@code -1} if all remaining
    * characters are valid identifier characters.

@@ -45,7 +45,7 @@ mapQualifier: '{}'
             | '{*}'
             ;
 
-// NOTE: Keep in sync with FieldAccessDescriptorParser.isSimpleIdentifier and tryParseSimpleDottedPath.
+// NOTE: Keep in sync with FieldAccessDescriptorParser.firstNonIdentifierChar and tryParseSimpleDottedPath.
 IDENTIFIER: [a-zA-Z0-9_$]+ ;
 
 WILDCARD: '*';

@@ -20,9 +20,7 @@ package org.apache.beam.sdk.schemas;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor;
@@ -61,45 +59,8 @@ public class FieldAccessDescriptorParserTest {
   }
 
   @Test
-  public void testIsSimpleIdentifier() {
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("a"));
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("foo_bar"));
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("$field123"));
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("123"));
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("azAZ09_$"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier(null));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier(""));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("*"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a.b"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a[]"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a b"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a-b"));
-    // ASCII neighbors right outside [0-9], [A-Z], [a-z] and non-ASCII digits.
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("/"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier(":"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("@"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("["));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("`"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("{"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("\u0660"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a\tb"));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a\nb"));
-  }
-
-  @Test
-  public void testIsSimpleIdentifierSliceBounds() {
-    assertTrue(FieldAccessDescriptorParser.isSimpleIdentifier("a.foo_1.b", 2, 7));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("a.foo_1.b", 1, 7));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("abc", 2, 2));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("abc", 2, 1));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("abc", -1, 2));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier("abc", 0, 4));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier(null, 0, 1));
-    assertFalse(FieldAccessDescriptorParser.isSimpleIdentifier(null, 0, 0));
-  }
-
-  @Test
   public void testFirstNonIdentifierChar() {
+    assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("azAZ09_$", 0));
     assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("abc_1$", 0));
     assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("a.bc", 2));
     assertEquals(-1, FieldAccessDescriptorParser.firstNonIdentifierChar("abc", 3));
@@ -107,6 +68,12 @@ public class FieldAccessDescriptorParserTest {
     assertEquals(1, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b.c", 0));
     assertEquals(3, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b.c", 2));
     assertEquals(3, FieldAccessDescriptorParser.firstNonIdentifierChar("a.b[]", 2));
+    // ASCII neighbors right outside [0-9], [A-Z], [a-z], whitespace, and non-ASCII digits.
+    for (String nonIdent :
+        new String[] {"*", "/", ":", "@", "[", "`", "{", "-", " ", "\t", "\n", "\u0660"}) {
+      assertEquals(
+          nonIdent, 1, FieldAccessDescriptorParser.firstNonIdentifierChar("a" + nonIdent, 0));
+    }
   }
 
   @Test
