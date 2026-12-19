@@ -194,12 +194,19 @@ class ReadFromDebezium(PTransform):
                                      ``schemaName``, ``ddl``, ``ts_ms`` and
                                      ``tableChanges`` to the schema change
                                      records that the MySQL, Oracle, SQL
-                                     Server and Db2 connectors emit for each
-                                     DDL statement, including during the
-                                     initial snapshot. They keep
-                                     ``metadata``, ``before`` and ``after``.
-                                     Debezium emits these records unless
-                                     ``include.schema.changes=false``.
+                                     Server and Db2 connectors emit,
+                                     including during the initial snapshot.
+                                     MySQL and Oracle emit one for each DDL
+                                     statement they capture. SQL Server and
+                                     Db2 only emit a CREATE or ALTER when a
+                                     table's CDC capture instance is added or
+                                     replaced, and never a DROP. They don't
+                                     capture the DDL statement, so their
+                                     ``ddl`` is null for snapshot records and
+                                     ``"N/A"`` for live changes. The records
+                                     keep ``metadata``, ``before`` and
+                                     ``after``. Debezium emits these records
+                                     unless ``include.schema.changes=false``.
                                      Defaults to False.
         :param expansion_service: The address (host:port)
                                   of the ExpansionService.

@@ -95,12 +95,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <h3>Schema change events</h3>
  *
- * <p>The MySQL, Oracle, SQL Server and Db2 connectors emit a schema change event for each DDL
- * statement they capture, unless the connector has {@code include.schema.changes=false} (Debezium
- * defaults it to true). These events are also emitted during the initial snapshot: for MySQL, a
- * {@code DROP TABLE IF EXISTS} and a {@code CREATE TABLE} per captured table, plus database level
- * statements with an empty {@code tableChanges}. With full metadata, the {@code snapshot} field of
- * {@code metadata} tells them apart from live schema changes.
+ * <p>The MySQL, Oracle, SQL Server and Db2 connectors emit schema change events, unless the
+ * connector has {@code include.schema.changes=false} (Debezium defaults it to true). MySQL and
+ * Oracle emit one for each DDL statement they capture. SQL Server and Db2 only emit a {@code
+ * CREATE} or {@code ALTER} when a table's CDC capture instance is added or replaced, and never a
+ * {@code DROP}. These events are also emitted during the initial snapshot: for MySQL, a {@code DROP
+ * TABLE IF EXISTS} and a {@code CREATE TABLE} for each table, plus database level statements with
+ * an empty {@code tableChanges}. By default that is every table, captured or not; with {@code
+ * schema.history.internal.store.only.captured.tables.ddl=true}, only the captured ones. With full
+ * metadata, the {@code snapshot} field of {@code metadata} tells them apart from live schema
+ * changes.
  *
  * <p>By default, they are mapped like a data change event, with {@code metadata} and a null {@code
  * before} and {@code after}. When constructed with {@code schemaChangeEvents = true} (see {@link
@@ -375,8 +379,8 @@ public class SourceRecordJson {
   }
 
   /**
-   * Extracts the payload of a schema change event, emitted for each DDL statement unless the
-   * connector has {@code include.schema.changes=false}.
+   * Extracts the payload of a schema change event. Connectors emit these unless they have {@code
+   * include.schema.changes=false}.
    *
    * @return SchemaChangeEvent
    */
@@ -824,7 +828,7 @@ public class SourceRecordJson {
   }
 
   /**
-   * Whether the record is a schema change event, emitted for each DDL statement unless {@code
+   * Whether the record is a schema change event, which connectors emit unless {@code
    * include.schema.changes} is disabled. These are identified by their key schema name, {@code
    * io.debezium.connector.<connector>.SchemaChangeKey}, for every connector.
    */
