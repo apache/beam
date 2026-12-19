@@ -19,6 +19,7 @@ package org.apache.beam.runners.spark;
 
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.Lists;
 import java.util.List;
 import java.util.Objects;
 import org.apache.beam.runners.spark.translation.EvaluationContext;
@@ -36,7 +37,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;

@@ -29,6 +29,9 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.UnsignedBytes;
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -67,9 +70,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedBytes;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
@@ -801,6 +801,43 @@ public class WriteDeltasTest {
     assertThat(files.get(0).specId(), equalTo(resolvedSpecId));
     // The pinned spec is the unpartitioned one: the tuple stays empty despite the live spec.
     assertThat(files.get(0).partition().size(), equalTo(0));
+  }
+
+  /**
+   * {@code write.delete.target-file-size-bytes} controls equality-delete rolling independently of
+   * {@code write.target-file-size-bytes}: with a 1-byte delete target and default 512 MiB data
+   * target, 2001 upserts produce 3 rolled delete files and 1 data file.
+   */
+  @Test
+  public void writeDeltasHonorsDeleteTargetFileSizeProperty() throws IOException {
+    TableIdentifier id = TableIdentifier.of("db", "delete_target_size_" + System.nanoTime());
+    Table table = v2Table(id);
+    table.updateProperties().set(TableProperties.DELETE_TARGET_FILE_SIZE_BYTES, "1").commit();
+
+    org.apache.beam.sdk.schemas.Schema dataSchema =
+        IcebergUtils.icebergSchemaToBeamSchema(ICEBERG_SCHEMA);
+    CdcWriteConfig upsertCfg = CdcWriteConfig.builder().setSinkId(SINK_ID).setUpsert(true).build();
+    TableSetup setup =
+        new TableSetup(
+            catalogConfig(), upsertCfg, DynamicDestinations.singleTable(id, dataSchema), "px");
+    WriteDeltas.WriteDeltasFn fn =
+        new WriteDeltas.WriteDeltasFn(setup, upsertCfg, "px", dataSchema);
+
+    List<KV<byte[], CdcRecord>> records = new ArrayList<>();
+    for (int i = 1; i <= 2001; i++) {
+      records.add(kv(row(dataSchema, i, "n" + i, "d" + i), i, ValueKind.INSERT));
+    }
+    sortedBySortKey(records);
+
+    List<ShardDeltaFiles> out = new ArrayList<>();
+    fn.process(
+        KV.of(DestinationShard.of(id.toString(), 0), records),
+        GlobalWindow.INSTANCE,
+        CdcSinkTestUtils.collectInto(out));
+
+    assertThat(out, hasSize(1));
+    assertThat(out.get(0).getDataFiles(), hasSize(1));
+    assertThat(out.get(0).getDeleteFiles(), hasSize(3));
   }
 
   /** Commits {@code files} to {@code table} as one row delta and refreshes the table. */

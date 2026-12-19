@@ -36,26 +36,6 @@
   <suppress checks=".*" files=".+[\\\/]generated-test-avro-java[\\\/].+\.java" />
   <suppress checks=".*" files=".+[\\\/]generated-test-sources[\\\/].+\.java" />
 
-  <!-- Guava use exceptions -->
-  <!-- Non-vendored guava imports are allowed for files that depend on libraries that expose guava in its public API -->
-  <suppress id="ForbidNonVendoredGuava" files=".*kinesis.*KinesisIO\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*kinesis.*KinesisProducerMock\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*bigtable.*VendoredListenableFutureAdapter\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*bigtable.*VendoredListenableFutureAdapter\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*bigtable.*BigtableServiceImplTest\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*bigtable.*BigtableChangeStreamReadSchemaTransformProviderTest\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*sql.*BeamValuesRel\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*sql.*BeamEnumerableConverterTest\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*cdap.*Plugin\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*cdap.*PluginConfigInstantiationUtils\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*cdap.*Plugin\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*it.*PipelineLauncher\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*it.*ResourceManager\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*it.*ResourceManagerTest\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*it.*TemplateClientTest\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*it.*LT\.java" />
-  <suppress id="ForbidNonVendoredGuava" files=".*sdk.*core.*GroupByEncryptedKey.*" />
-
   <!-- gRPC/protobuf exceptions -->
   <!-- Non-vendored gRPC/protobuf imports are allowed for files that depend on libraries that expose gRPC/protobuf in its public API -->
   <suppress id="ForbidNonVendoredGrpcProtobuf" files=".*sdk.*extensions.*protobuf.*" />

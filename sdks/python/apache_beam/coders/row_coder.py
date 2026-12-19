@@ -36,11 +36,13 @@ from apache_beam.coders.coders import StrUtf8Coder
 from apache_beam.coders.coders import TimestampCoder
 from apache_beam.coders.coders import VarInt32Coder
 from apache_beam.coders.coders import VarIntCoder
+from apache_beam.options.pipeline_options_context import get_pipeline_options
 from apache_beam.portability import common_urns
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import row_type
 from apache_beam.typehints.schemas import PYTHON_ANY_URN
 from apache_beam.typehints.schemas import LogicalType
+from apache_beam.typehints.schemas import _downgrade_proto_schema
 from apache_beam.typehints.schemas import named_tuple_from_schema
 from apache_beam.typehints.schemas import schema_from_element_type
 from apache_beam.utils import proto_utils
@@ -116,6 +118,9 @@ class RowCoder(FastCoder):
       main_module = importlib.import_module('__main__')
       type_hint = getattr(main_module, type_hint, type_hint)
     schema = schema_from_element_type(type_hint)
+    opts = get_pipeline_options()
+    if opts and opts.is_compat_version_prior_to("2.80.0"):
+      schema = _downgrade_proto_schema(schema)
     return cls(schema)
 
   @staticmethod
