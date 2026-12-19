@@ -60,3 +60,47 @@ pipelines:
 
     options:
       yaml_experimental_features: ['ML']
+
+  # Batches of several examples with the default inference function. Beam YAML
+  # wraps the model handler in a KeyedModelHandler, which passes a batch as a
+  # tuple, while Hugging Face pipelines only treat a list as a batch of
+  # examples. min_batch_size makes the three examples one batch. Without it,
+  # such a small input is processed in batches of one example.
+  - pipeline:
+      type: chain
+      transforms:
+        - type: Create
+          config:
+            elements:
+              - text: "I love Apache Beam!"
+              - text: "I hate this error message, it is very confusing."
+              - text: "Awful."
+        - type: RunInference
+          config:
+            model_handler:
+              type: "HuggingFacePipelineModelHandler"
+              config:
+                task: "text-classification"
+                min_batch_size: 3
+                max_batch_size: 3
+                preprocess:
+                  callable: 'lambda x: x.text'
+        - type: MapToFields
+          config:
+            language: python
+            fields:
+              text: text
+              sentiment:
+                callable: 'lambda x: x.inference.inference["label"]'
+        - type: AssertEqual
+          config:
+            elements:
+              - text: "I love Apache Beam!"
+                sentiment: "POSITIVE"
+              - text: "I hate this error message, it is very confusing."
+                sentiment: "NEGATIVE"
+              - text: "Awful."
+                sentiment: "NEGATIVE"
+
+    options:
+      yaml_experimental_features: ['ML']
