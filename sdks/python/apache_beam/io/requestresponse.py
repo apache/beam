@@ -776,40 +776,6 @@ def _build_do_outputs_tuple(
   return result
 
 
-def _check_exception_threshold(
-    input_pcoll: beam.PCollection,
-    error_pcoll: beam.PCollection,
-    threshold: Optional[float],
-    threshold_windowing=None) -> None:
-  """Abort the pipeline if the ratio of failed elements exceeds threshold."""
-  if threshold is None or threshold >= 1.0:
-    return
-
-  class _MaybeWindow(beam.PTransform):
-    def expand(self, pcoll):
-      if threshold_windowing:
-        return pcoll | beam.WindowInto(threshold_windowing)
-      return pcoll
-
-  input_count_view = input_pcoll | 'CountTotal' >> (
-      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
-      | beam.CombineGlobally(sum).as_singleton_view())
-  bad_count_pcoll = error_pcoll | 'CountBad' >> (
-      _MaybeWindow() | 'ToOne' >> beam.Map(lambda _: 1)
-      | beam.CombineGlobally(sum).without_defaults())
-
-  def _check_threshold(bad, total, threshold_val, window=beam.DoFn.WindowParam):
-    if bad > total * threshold_val:
-      ratio = bad / total if total else float('inf')
-      raise ValueError(
-          'The number of failing elements within the window %r '
-          'exceeded threshold: %s / %s = %s > %s' %
-          (window, bad, total, ratio, threshold_val))
-
-  _ = bad_count_pcoll | 'CheckThreshold' >> beam.Map(
-      _check_threshold, input_count_view, threshold)
-
-
 class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
                                         beam.PCollection[ResponseT]]):
   """A :class:`RequestResponseIO` transform to read and write to APIs.
@@ -864,8 +830,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     Arguments are forwarded to
     :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
     See that method for accepted parameters such as ``main_tag``,
-    ``dead_letter_tag``, ``exc_class``, ``threshold``, ``error_handler``,
-    and ``timeout``.
+    ``dead_letter_tag``, ``exc_class``, ``threshold``,
+    ``threshold_windowing``, ``error_handler``, and ``timeout``.
 
     When enabled, ``expand`` returns a
     :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
@@ -873,8 +839,10 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
     access ``result.good``), unless ``error_handler`` is provided, in which
     case failed elements are registered with ``error_handler`` and the main
-    ``PCollection`` is returned directly. ``threshold`` is evaluated per
-    input request over all requests entering ``RequestResponseIO``.
+    ``PCollection`` is returned directly. Note that ``threshold`` and
+    ``threshold_windowing`` are forwarded directly to the underlying ``_Call``
+    ``ParDo``, so the failure ratio is evaluated against cache misses (when
+    caching is enabled) and per batch (when batching is enabled).
     """
     self._exception_handling_args = (args, kwargs)
     return self
@@ -923,21 +891,10 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
 
     errors = None
     error_handler = None
-    threshold = 1
-    threshold_windowing = None
     if self._exception_handling_args is not None:
       eh_args, eh_kwargs = self._exception_handling_args
       eh_kwargs = dict(eh_kwargs)
       error_handler = eh_kwargs.pop('error_handler', None)
-      threshold = eh_kwargs.pop('threshold', 1)
-      threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
-      if (self._batching_kwargs and threshold_windowing is not None and
-          threshold is not None and threshold < 1.0):
-        raise ValueError(
-            'threshold_windowing is not supported with batched callers '
-            'because BatchElements reassigns element timestamps to the end '
-            'of the window. Please apply WindowInto to the input '
-            'PCollection before RequestResponseIO instead.')
       main_tag = eh_kwargs.get(
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
@@ -955,8 +912,6 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
             | "FlattenBatchErrors" >> beam.FlatMap(
                 lambda x: [(r, x[1])
                            for r in x[0]] if isinstance(x[0], list) else [x]))
-      _check_exception_threshold(
-          requests, errors, threshold, threshold_windowing)
     else:
       responses = inputs | call_transform
 

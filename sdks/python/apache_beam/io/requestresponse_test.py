@@ -302,7 +302,7 @@ class TestCaller(unittest.TestCase):
               caller=caller,
               repeater=NoOpsRepeater(),
               cache=cache,
-          ).with_exception_handling(threshold=0.4))
+          ).with_exception_handling())
       assert_that(
           good,
           equal_to([("cached", "ACK: cached"), "ACK: live"]),
@@ -336,21 +336,17 @@ class TestCaller(unittest.TestCase):
           label='CheckEHBad',
       )
 
-  def test_with_exception_handling_batched_threshold_windowing_raises(self):
-    caller = BatchedAckCaller(batch_size=2)
-    with self.assertRaisesRegex(
-        ValueError, 'threshold_windowing is not supported with batched'):
+  def test_with_exception_handling_threshold(self):
+    caller = CallerWithRuntimeError()
+    with self.assertRaisesRegex(Exception, 'exceeded threshold'):
       with TestPipeline() as test_pipeline:
         _ = (
             test_pipeline
-            | beam.Create(["req1", "req2"])
+            | beam.Create(["valid", "", ""])
             | RequestResponseIO(
                 caller=caller,
                 repeater=NoOpsRepeater(),
-            ).with_exception_handling(
-                threshold=0.5,
-                threshold_windowing=beam.window.FixedWindows(10),
-            ))
+            ).with_exception_handling(threshold=0.5))
 
 
 if __name__ == '__main__':

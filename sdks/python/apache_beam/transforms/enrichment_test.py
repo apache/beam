@@ -391,84 +391,77 @@ class TestEnrichmentTransform(unittest.TestCase):
           label='CheckErrorHandlerDLQ',
       )
 
-  def test_with_exception_handling_combined_threshold(self):
+  def test_with_exception_handling_threshold(self):
     def _failing_join(left, right):
-      if left.get('id') == 3:
+      if left.get('id') in (2, 3):
         raise RuntimeError('join failure')
       return cross_join(left, right)
 
-    # 2/5 fail in RRIO (40% <= 50%) and 1/3 fail in join (33.3% <= 50%),
-    # but 3/5 combined (60% > 50%) must trip threshold=0.5.
-    handler = _StaticDictHandler(
-        {
-            3: {
-                'value': 'v3'
-            }, 4: {
-                'value': 'v4'
-            }, 5: {
-                'value': 'v5'
-            }
-        },
-        timeout_keys={1, 2},
-    )
+    # 2/3 fail in join (> 50%) trips threshold=0.5 forwarded to the join ParDo.
+    handler = _StaticDictHandler({
+        1: {
+            'value': 'v1'
+        }, 2: {
+            'value': 'v2'
+        }, 3: {
+            'value': 'v3'
+        }
+    })
     with self.assertRaisesRegex(Exception, 'exceeded threshold'):
       with beam.Pipeline() as p:
         _ = (
             p
-            | beam.Create([
-                beam.Row(id=1),
-                beam.Row(id=2),
-                beam.Row(id=3),
-                beam.Row(id=4),
-                beam.Row(id=5),
-            ])
+            | beam.Create([beam.Row(id=1), beam.Row(id=2), beam.Row(id=3)])
             | Enrichment(
                 handler,
                 join_fn=_failing_join,
                 repeater=NoOpsRepeater(),
             ).with_exception_handling(threshold=0.5))
 
-    # 1/5 fail in RRIO + 1/4 fail in join = 2/5 combined (40% <= 50%) succeeds.
+    # 2/3 fail in lookup (> 50%) trips threshold=0.5 forwarded to RRIO.
+    lookup_fail_handler = _StaticDictHandler(
+        {1: {
+            'value': 'v1'
+        }},
+        timeout_keys={2, 3},
+    )
+    with self.assertRaisesRegex(Exception, 'exceeded threshold'):
+      with beam.Pipeline() as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(id=1), beam.Row(id=2), beam.Row(id=3)])
+            | Enrichment(
+                lookup_fail_handler,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling(threshold=0.5))
+
+    # 1/3 fail in lookup (<= 50%) succeeds.
     below_threshold_handler = _StaticDictHandler(
         {
             2: {
                 'value': 'v2'
-            },
-            3: {
+            }, 3: {
                 'value': 'v3'
-            },
-            4: {
-                'value': 'v4'
-            },
-            5: {
-                'value': 'v5'
-            },
+            }
         },
         timeout_keys={1},
     )
     with beam.Pipeline() as p:
       good, bad = (
           p
-          | beam.Create([
-              beam.Row(id=1),
-              beam.Row(id=2),
-              beam.Row(id=3),
-              beam.Row(id=4),
-              beam.Row(id=5),
-          ])
+          | beam.Create([beam.Row(id=1), beam.Row(id=2), beam.Row(id=3)])
           | Enrichment(
               below_threshold_handler,
-              join_fn=_failing_join,
               repeater=NoOpsRepeater(),
           ).with_exception_handling(threshold=0.5))
       assert_that(
           good | beam.Map(lambda r: r.id),
-          equal_to([2, 4, 5]),
+          equal_to([2, 3]),
           label='CheckBelowThresholdGood',
       )
       assert_that(
           bad | beam.Map(lambda err: err[0].id),
-          equal_to([1, 3]),
+          equal_to([1]),
           label='CheckBelowThresholdBad',
       )
 
@@ -500,26 +493,6 @@ class TestEnrichmentTransform(unittest.TestCase):
           equal_to([(2, 'b'), (3, 'c')]),
           label='CheckTupleBad',
       )
-
-  def test_with_exception_handling_batched_threshold_windowing_raises(self):
-    class _BatchedHandler(_StaticDictHandler):
-      def batch_elements_kwargs(self):
-        return {'min_batch_size': 2, 'max_batch_size': 2}
-
-    handler = _BatchedHandler({1: {'value': 'v1'}})
-    with self.assertRaisesRegex(
-        ValueError, 'threshold_windowing is not supported with batched'):
-      with beam.Pipeline() as p:
-        _ = (
-            p
-            | beam.Create([beam.Row(id=1), beam.Row(id=2)])
-            | Enrichment(
-                handler,
-                repeater=NoOpsRepeater(),
-            ).with_exception_handling(
-                threshold=0.5,
-                threshold_windowing=beam.window.FixedWindows(10),
-            ))
 
   def test_with_exception_handling_malformed_handler_return(self):
     class _MalformedHandler(EnrichmentSourceHandler):

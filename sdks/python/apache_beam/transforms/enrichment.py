@@ -34,7 +34,6 @@ from apache_beam.io.requestresponse import RedisCache
 from apache_beam.io.requestresponse import Repeater
 from apache_beam.io.requestresponse import RequestResponseIO
 from apache_beam.io.requestresponse import _build_do_outputs_tuple
-from apache_beam.io.requestresponse import _check_exception_threshold
 
 __all__ = [
     "EnrichmentSourceHandler",
@@ -158,8 +157,8 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
     Arguments are forwarded to
     :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
     See that method for accepted parameters such as ``main_tag``,
-    ``dead_letter_tag``, ``exc_class``, ``threshold``, ``error_handler``,
-    and ``timeout``.
+    ``dead_letter_tag``, ``exc_class``, ``threshold``,
+    ``threshold_windowing``, ``error_handler``, and ``timeout``.
 
     When enabled, ``expand`` returns a
     :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
@@ -167,8 +166,10 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
     unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
     access ``result.good``), unless ``error_handler`` is provided, in which
     case failed elements are registered with ``error_handler`` and the main
-    ``PCollection`` is returned directly. ``threshold`` is evaluated once
-    across total input elements and combined lookup and join failures.
+    ``PCollection`` is returned directly. Note that ``threshold`` and
+    ``threshold_windowing`` are forwarded directly to each underlying ``ParDo``
+    (evaluated separately for the lookup step and the join step, and against
+    cache misses / batches when caching / batching is enabled).
     """
     self._exception_handling_args = (args, kwargs)
     return self
@@ -202,16 +203,6 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
       eh_args, eh_kwargs = self._exception_handling_args
       eh_kwargs = dict(eh_kwargs)
       error_handler = eh_kwargs.pop('error_handler', None)
-      threshold = eh_kwargs.pop('threshold', 1)
-      threshold_windowing = eh_kwargs.pop('threshold_windowing', None)
-      if (self._source_handler.batch_elements_kwargs() and
-          threshold_windowing is not None and threshold is not None and
-          threshold < 1.0):
-        raise ValueError(
-            'threshold_windowing is not supported with batched enrichment '
-            'handlers because BatchElements reassigns element timestamps to '
-            'the end of the window. Please apply WindowInto to the input '
-            'PCollection before Enrichment instead.')
       main_tag = eh_kwargs.get(
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
@@ -236,8 +227,6 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
               if isinstance(x[0], tuple) and len(x[0]) == 2 else x))
       all_errors = ((rrio_errors, join_errors)
                     | "FlattenEnrichmentErrors" >> beam.Flatten())
-      _check_exception_threshold(
-          input_row, all_errors, threshold, threshold_windowing)
       if error_handler is not None:
         error_handler.add_error_pcollection(all_errors)
         return join_result[main_tag]
