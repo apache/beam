@@ -35,7 +35,6 @@ import com.google.common.base.Splitter;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.SetMultimap;
@@ -542,32 +541,39 @@ public class RewriteDataFilesActionTest {
     assertEquals(row("v1", null, 0, 0, 0, 0), run(rewrite("v1", options(REWRITE_ALL, "true"))));
   }
 
-  /** M31. The min_ram hint reaches the planning and commit steps, and no other step. */
-  @Test
-  public void testMinRamHint() {
+  /** The primitive transforms of the rewrite that have resource hints. */
+  private static Map<String, ResourceHints> hints(RewriteDataFilesAction rewrite) {
     Pipeline pipeline = Pipeline.create(TestPipeline.testingPipelineOptions());
-    pipeline.apply(
-        "Rewrite", rewrite("hinted", ImmutableMap.of()).withPlanAndCommitMinRam("3 GiB"));
-    ResourceHints hint = ResourceHints.create().withMinRam("3 GiB");
-    Set<String> hinted = new HashSet<>();
+    pipeline.apply("Rewrite", rewrite);
+    Map<String, ResourceHints> hints = new HashMap<>();
     pipeline.traverseTopologically(
         new Pipeline.PipelineVisitor.Defaults() {
           @Override
           public void visitPrimitiveTransform(TransformHierarchy.Node node) {
-            String name = node.getFullName();
-            String step = Splitter.on('/').splitToList(name).get(1);
-            boolean inside = step.equals("Plan") || step.equals("Commit");
-            assertEquals(
-                name,
-                inside ? hint : ResourceHints.create(),
-                node.toAppliedPTransform(pipeline).getResourceHints());
-            if (inside) {
-              hinted.add(step);
+            ResourceHints hint = node.toAppliedPTransform(pipeline).getResourceHints();
+            if (!hint.equals(ResourceHints.create())) {
+              hints.put(node.getFullName(), hint);
             }
           }
         });
-    assertEquals(ImmutableSet.of("Plan", "Commit"), hinted);
+    return hints;
   }
+
+  /**
+   * M31. The min_ram hint reaches the planning and commit steps, and no other step. The names show
+   * that both are multi-output {@code ParDo}s, since Dataflow's Runner v1 drops a hint set on a
+   * single-output one.
+   */
+  @Test
+  public void testMinRamHint() {
+    RewriteDataFilesAction rewrite = rewrite("hinted", ImmutableMap.of());
+    assertEquals(ImmutableMap.of(), hints(rewrite));
+    ResourceHints hint = ResourceHints.create().withMinRam("3 GiB");
+    assertEquals(
+        ImmutableMap.of("Rewrite/Plan", hint, "Rewrite/Commit", hint),
+        hints(rewrite.withPlanAndCommitMinRam("3 GiB")));
+  }
+
   /** M27's checks on the arguments. Each bad one is refused by the method that takes it. */
   @Test
   public void testRefusesBadArguments() {

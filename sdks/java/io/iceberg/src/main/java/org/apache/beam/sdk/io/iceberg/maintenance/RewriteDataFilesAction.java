@@ -220,7 +220,13 @@ abstract class RewriteDataFilesAction extends PTransform<PBegin, PCollection<Row
         .and(results)
         .apply(Flatten.pCollections())
         .apply(GroupByKey.create())
-        .apply("Commit", ParDo.of(commit).setResourceHints(planAndCommitHints))
+        .apply(
+            "Commit",
+            // Dataflow's Runner v1 drops a hint set on a single-output ParDo
+            ParDo.of(commit)
+                .withOutputTags(CommitRewriteFn.OUTPUT, TupleTagList.empty())
+                .setResourceHints(planAndCommitHints))
+        .get(CommitRewriteFn.OUTPUT)
         .setRowSchema(CommitRewriteFn.OUTPUT_SCHEMA);
   }
 }
