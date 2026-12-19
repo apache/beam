@@ -26,6 +26,7 @@ const NEXT_ACTION_AUTHOR_LABEL = 'Next Action: Author';
 const NEXT_ACTION_REVIEWERS_LABEL = 'Next Action: Reviewers';
 const WAITING_ON_AUTHOR_COMMENT =
   'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)';
+const TURN_LIMITED_PATH = path.join('pr_context', 'gemini_turn_limited.txt');
 const BOT_LOGIN = 'github-actions[bot]';
 const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
 const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
@@ -171,6 +172,79 @@ async function setWaitingOnAuthor({ github, context, core, prNumber, dryRun }) {
 async function postReview({ github, context, core, env = process.env }) {
   const prNumber = Number(env.PR_NUMBER);
   const dryRun = env.DRY_RUN === 'true';
+  const turnLimitedNotice = fs.existsSync(TURN_LIMITED_PATH)
+    ? fs.readFileSync(TURN_LIMITED_PATH, 'utf8').trim()
+    : '';
+  if (turnLimitedNotice) {
+    const threadsPath = resolveThreadsPath(env);
+    const threadsData = threadsPath
+      ? JSON.parse(fs.readFileSync(threadsPath, 'utf8'))
+      : null;
+    const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
+    const shouldApply = priorBlockingCount === 0;
+    const statusSentence = shouldApply
+      ? `The \`${READY_FOR_HUMAN_LABEL}\` label has been added so this PR can proceed to human review; you can also comment \`/gemini review\` to retry.`
+      : `Because ${priorBlockingCount} prior unresolved Critical/High/Medium review thread(s) remain, \`${READY_FOR_HUMAN_LABEL}\` was not applied. Please resolve those threads and comment \`/gemini review\` to retry.`;
+    const fullNotice = `${turnLimitedNotice}\n\n${statusSentence}`;
+
+    if (dryRun) {
+      core.info(
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment, ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\`, and ${shouldApply ? 'not ' : ''}set \`${NEXT_ACTION_AUTHOR_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
+      );
+      if (env.GITHUB_STEP_SUMMARY) {
+        fs.appendFileSync(
+          env.GITHUB_STEP_SUMMARY,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!shouldApply}\n\n${fullNotice}\n`,
+          'utf8'
+        );
+      }
+      return;
+    }
+
+    if (shouldApply) {
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+      await syncReadyForHumanLabel({
+        github,
+        context,
+        core,
+        prNumber,
+        shouldApply: true,
+        dryRun,
+      });
+    } else {
+      await syncReadyForHumanLabel({
+        github,
+        context,
+        core,
+        prNumber,
+        shouldApply: false,
+        dryRun,
+      });
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+      await setWaitingOnAuthor({
+        github,
+        context,
+        core,
+        prNumber,
+        dryRun,
+      });
+    }
+    core.warning(
+      `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (${shouldApply ? 'added' : 'removed'} \`${READY_FOR_HUMAN_LABEL}\`, priorBlocking=${priorBlockingCount}; not a PR review on headSha).`
+    );
+    return;
+  }
+
   const rawResponse = fs.existsSync('gemini_response.txt')
     ? fs.readFileSync('gemini_response.txt', 'utf8').trim()
     : '';
