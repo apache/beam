@@ -103,23 +103,8 @@ class PagingIterable<ContinuationT, ResultT> implements Iterable<ResultT> {
           throw new RuntimeException("Unable to read value from state", e);
         }
         currentPage = valuesAndContPosition.getValues().iterator();
-        StateTag.Builder<ContinuationT> nextPageBuilder =
-            StateTag.of(
-                nextPagePos.getKind(),
-                nextPagePos.getTag(),
-                nextPagePos.getStateFamily(),
-                valuesAndContPosition.getContinuationPosition())
-                .toBuilder();
-        if (secondPagePos.getSortedListRange() != null) {
-          nextPageBuilder.setSortedListRange(secondPagePos.getSortedListRange());
-        }
-        if (secondPagePos.getOmitValues() != null) {
-          nextPageBuilder.setOmitValues(secondPagePos.getOmitValues());
-        }
-        if (secondPagePos.getMultimapKey() != null) {
-          nextPageBuilder.setMultimapKey(secondPagePos.getMultimapKey());
-        }
-        nextPagePos = nextPageBuilder.build();
+        nextPagePos =
+            nextPagePos.withRequestPosition(valuesAndContPosition.getContinuationPosition());
         pendingNextPage =
             // NOTE: The results of continuation page reads are never cached.
             reader.continuationFuture(nextPagePos, coder);

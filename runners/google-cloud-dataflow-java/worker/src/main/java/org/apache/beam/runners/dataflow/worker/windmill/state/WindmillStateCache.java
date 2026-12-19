@@ -26,8 +26,10 @@ import com.google.common.collect.MapMaker;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiConsumer;
 import javax.servlet.http.HttpServletRequest;
@@ -75,6 +77,7 @@ public class WindmillStateCache implements StatusDataProvider {
   // entries inaccessible. They will be evicted through normal cache operation.
   private final ConcurrentMap<WindmillComputationKey, ForKey> keyIndex;
   private final long workerCacheBytes; // Copy workerCacheMb and convert to bytes.
+  private final long maxSegmentWeight;
   private final boolean supportMapViaMultimap;
   private final long defaultMaxCachedEntryBytes;
   private final boolean enableHistogram;
@@ -90,6 +93,11 @@ public class WindmillStateCache implements StatusDataProvider {
     this.enableHistogram = enableHistogram;
     int stateCacheConcurrencyLevel =
         Math.max(STATE_CACHE_CONCURRENCY_LEVEL, Runtime.getRuntime().availableProcessors());
+    int segmentCount = 1;
+    while (segmentCount < stateCacheConcurrencyLevel && segmentCount < (1 << 16)) {
+      segmentCount <<= 1;
+    }
+    this.maxSegmentWeight = workerCacheBytes / segmentCount;
     this.stateCache =
         CacheBuilder.newBuilder()
             .maximumWeight(workerCacheBytes)
@@ -314,7 +322,11 @@ public class WindmillStateCache implements StatusDataProvider {
       return weightedValue.value;
     }
 
-    public <T extends State> void put(InternedByteString encodedAddress, T value, long weight) {
+    public <T extends State> boolean put(InternedByteString encodedAddress, T value, long weight) {
+      WeightedValue<? extends State> existing = values.get(encodedAddress);
+      if (existing != null && existing.value == value && existing.weight == weight) {
+        return false;
+      }
       values.compute(
           encodedAddress,
           (t, v) -> {
@@ -331,6 +343,28 @@ public class WindmillStateCache implements StatusDataProvider {
             weightedValue.weight = weight;
             return weightedValue;
           });
+      return true;
+    }
+
+    public boolean remove(InternedByteString encodedAddress) {
+      WeightedValue<? extends State> removed = values.remove(encodedAddress);
+      if (removed == null) {
+        return false;
+      }
+      this.weight -= (removed.weight + HASH_MAP_ENTRY_OVERHEAD);
+      return true;
+    }
+
+    public long getWeightWithout(InternedByteString encodedAddress) {
+      WeightedValue<? extends State> existing = values.get(encodedAddress);
+      if (existing == null) {
+        return this.weight;
+      }
+      return Math.max(0L, this.weight - existing.weight - HASH_MAP_ENTRY_OVERHEAD);
+    }
+
+    public boolean isEmpty() {
+      return values.isEmpty();
     }
 
     @Override
@@ -442,6 +476,7 @@ public class WindmillStateCache implements StatusDataProvider {
     final ForKey forKey;
     final String stateFamily;
     private final HashMap<StateId, StateCacheEntry> localCache;
+    private @Nullable Set<StateId> dirtyEntries;
 
     private ForKeyAndFamily(ForKey forKey, String stateFamily) {
       this.forKey = forKey;
@@ -455,6 +490,53 @@ public class WindmillStateCache implements StatusDataProvider {
 
     public boolean supportMapStateViaMultimapState() {
       return supportMapViaMultimap;
+    }
+
+    long getMaxCachedEntryBytesLimit() {
+      return WindmillStateCache.this.getMaxCachedEntryBytesLimit();
+    }
+
+    /**
+     * Computes an effective byte cap for an {@link OrderedListCache} bounded by both Guava's
+     * per-segment weight ceiling (avoiding segment-wide eviction storms on high-vCPU workers) and
+     * the remaining headroom inside {@link StateCacheEntry} under {@code maxCachedEntryBytesLimit}
+     * (so sibling states and multiple ordered lists in the same namespace do not trigger whole-
+     * entry invalidation).
+     */
+    long getMaxOrderedListCacheBytes(StateNamespace namespace, InternedByteString encodedAddress) {
+      long limit = WindmillStateCache.this.getMaxCachedEntryBytesLimit();
+      long segmentCap = WindmillStateCache.this.maxSegmentWeight / 4L;
+      if (limit <= 0L || segmentCap <= 0L) {
+        return 0L;
+      }
+      if (limit == Long.MAX_VALUE) {
+        return segmentCap;
+      }
+      // Callers (CachingStateTable.bindOrderedList and WindmillOrderedList.persistDirectly) have
+      // already looked up this namespace via get(), so localCache already holds the namespace's
+      // StateCacheEntry whenever one exists in stateCache — avoiding a duplicate Guava miss lookup.
+      StateId id = new StateId(forKey, stateFamily, namespace);
+      @Nullable StateCacheEntry entry = localCache.get(id);
+      long siblingWeight = entry != null ? entry.getWeightWithout(encodedAddress) : 0L;
+      long fixedOverhead =
+          PER_CACHE_ENTRY_OVERHEAD
+              + HASH_MAP_ENTRY_OVERHEAD
+              + (long) encodedAddress.byteString().size();
+      long remaining = limit - siblingWeight - fixedOverhead;
+      if (remaining <= 0L) {
+        return 0L;
+      }
+      // Leave half of remaining budget for sibling states (e.g. IdTracker ValueStates or a second
+      // OrderedListState in the same namespace) that may persist in the same work item.
+      long entryCap = remaining / 2L;
+      return Math.min(segmentCap, entryCap);
+    }
+
+    private void markDirty(StateId id) {
+      if (dirtyEntries == null) {
+        dirtyEntries = new HashSet<>(4);
+      }
+      dirtyEntries.add(id);
     }
 
     public @Nullable State get(StateNamespace namespace, InternedByteString encodedAddress) {
@@ -473,25 +555,54 @@ public class WindmillStateCache implements StatusDataProvider {
         StateNamespace namespace, InternedByteString encodedAddress, T value, long weight) {
       StateId id = new StateId(forKey, stateFamily, namespace);
       @Nullable StateCacheEntry entry = localCache.get(id);
+      boolean created = false;
       if (entry == null) {
         entry = stateCache.getIfPresent(id);
         if (entry == null) {
           entry = new StateCacheEntry();
+          created = true;
         }
         boolean hadValue = localCache.putIfAbsent(id, entry) != null;
         Preconditions.checkState(!hadValue);
       }
-      entry.put(encodedAddress, value, weight);
+      boolean changed = entry.put(encodedAddress, value, weight);
+      if (created || changed) {
+        markDirty(id);
+      }
+    }
+
+    /**
+     * Removes a previously cached state cell from this namespace's {@link StateCacheEntry} so its
+     * weight is immediately reclaimed on {@link #persist()}.
+     */
+    void remove(StateNamespace namespace, InternedByteString encodedAddress) {
+      StateId id = new StateId(forKey, stateFamily, namespace);
+      @Nullable StateCacheEntry entry = localCache.get(id);
+      if (entry == null) {
+        entry = stateCache.getIfPresent(id);
+        if (entry == null) {
+          return;
+        }
+        localCache.put(id, entry);
+      }
+      if (entry.remove(encodedAddress)) {
+        markDirty(id);
+      }
     }
 
     public void persist() {
       long limit = WindmillStateCache.this.getMaxCachedEntryBytesLimit();
       localCache.forEach(
           (id, entry) -> {
-            if (entry.getWeight() <= limit) {
-              stateCache.put(id, entry);
-            } else {
+            boolean isDirty = dirtyEntries != null && dirtyEntries.contains(id);
+            if (entry.isEmpty()) {
+              if (isDirty) {
+                stateCache.invalidate(id);
+              }
+            } else if (entry.getWeight() > limit) {
               stateCache.invalidate(id);
+            } else if (isDirty) {
+              stateCache.put(id, entry);
             }
           });
     }

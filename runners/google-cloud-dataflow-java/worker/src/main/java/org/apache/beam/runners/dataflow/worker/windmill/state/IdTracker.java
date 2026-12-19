@@ -23,11 +23,11 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 import com.google.common.collect.TreeRangeSet;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
-import java.util.SortedSet;
-import java.util.concurrent.ExecutionException;
 import java.util.function.BiConsumer;
 import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateTag;
@@ -45,7 +45,7 @@ import org.joda.time.Instant;
  * Tracker for the ids used in an ordered list.
  *
  * <p>Windmill accepts an int64 id for each timestamped-element in the list. Unique elements are
- * identified by the pair of timestamp and id. This means that tow unique elements e1, e2 must have
+ * identified by the pair of timestamp and id. This means that two unique elements e1, e2 must have
  * different (ts1, id1), (ts2, id2) pairs. To accomplish this we bucket time into five-minute
  * buckets, and store a free list of ids available for each bucket.
  *
@@ -94,14 +94,27 @@ final class IdTracker {
   // here.
   private final ValueState<Map<Range<Instant>, RangeSet<Instant>>> subRangeDeletionsValue;
 
-  IdTracker(CachingStateTable stateTable, StateNamespace namespace, StateTag<?> spec) {
-    StateTag<ValueState<Map<Range<Instant>, RangeSet<Long>>>> idsAvailableTag =
-        StateTags.makeSystemTagInternal(
-            StateTags.value(spec.getId() + IDS_AVAILABLE_STR, IDS_AVAILABLE_CODER));
-    StateTag<ValueState<Map<Range<Instant>, RangeSet<Instant>>>> subRangeDeletionsTag =
-        StateTags.makeSystemTagInternal(
-            StateTags.value(spec.getId() + DELETIONS_STR, SUBRANGE_DELETIONS_CODER));
+  static StateTag<ValueState<Map<Range<Instant>, RangeSet<Long>>>> idsAvailableTag(
+      StateTag<?> spec) {
+    return StateTags.makeSystemTagInternal(
+        StateTags.value(spec.getId() + IDS_AVAILABLE_STR, IDS_AVAILABLE_CODER));
+  }
 
+  static StateTag<ValueState<Map<Range<Instant>, RangeSet<Instant>>>> subRangeDeletionsTag(
+      StateTag<?> spec) {
+    return StateTags.makeSystemTagInternal(
+        StateTags.value(spec.getId() + DELETIONS_STR, SUBRANGE_DELETIONS_CODER));
+  }
+
+  IdTracker(CachingStateTable stateTable, StateNamespace namespace, StateTag<?> spec) {
+    this(stateTable, namespace, idsAvailableTag(spec), subRangeDeletionsTag(spec));
+  }
+
+  IdTracker(
+      CachingStateTable stateTable,
+      StateNamespace namespace,
+      StateTag<ValueState<Map<Range<Instant>, RangeSet<Long>>>> idsAvailableTag,
+      StateTag<ValueState<Map<Range<Instant>, RangeSet<Instant>>>> subRangeDeletionsTag) {
     this.idsAvailableValue =
         stateTable.get(namespace, idsAvailableTag, StateContexts.nullContext());
     this.subRangeDeletionsValue =
@@ -137,16 +150,23 @@ final class IdTracker {
     return subRangeDeletions != null ? subRangeDeletions : newSortedRangeMap();
   }
 
-  void clear() throws ExecutionException, InterruptedException {
+  void clear() {
     idsAvailableValue.clear();
     subRangeDeletionsValue.clear();
   }
 
+  /**
+   * Assigns a unique {@code id} within each five-minute timestamp bucket to every element in {@code
+   * elements} and invokes {@code output.accept(element, id)}.
+   *
+   * <p>Precondition: {@code elements} must be ordered in non-decreasing timestamp order.
+   */
   <T> void add(
-      SortedSet<TimestampedValueWithId<T>> elements, BiConsumer<TimestampedValue<T>, Long> output)
-      throws ExecutionException, InterruptedException {
+      Iterable<TimestampedValue<T>> elements, BiConsumer<TimestampedValue<T>, Long> output) {
     Range<Long> currentIdRange = null;
     long currentId = 0;
+    long usedRunStart = 0;
+    boolean hasUsedRun = false;
 
     Range<Instant> currentTsRange = null;
     RangeSet<Instant> currentTsRangeDeletions = null;
@@ -157,19 +177,20 @@ final class IdTracker {
     RangeSet<Long> availableIdsForTsRange = null;
     Iterator<Range<Long>> idRangeIter = null;
     RangeSet<Long> idsUsed = TreeRangeSet.create();
-    for (TimestampedValueWithId<T> pendingAdd : elements) {
-      // Since elements are in increasing ts order, often we'll be able to reuse the previous
-      // iteration's range.
-      if (currentTsRange == null
-          || !currentTsRange.contains(pendingAdd.getValue().getTimestamp())) {
+    for (TimestampedValue<T> pendingAdd : elements) {
+      // Since elements are in non-decreasing ts order, we can usually reuse the current bucket.
+      if (currentTsRange == null || !currentTsRange.contains(pendingAdd.getTimestamp())) {
         if (availableIdsForTsRange != null) {
-          // We're moving onto a new ts range. Remove all used ids
+          if (hasUsedRun) {
+            idsUsed.add(Range.closedOpen(usedRunStart, currentId));
+            hasUsedRun = false;
+          }
           availableIdsForTsRange.removeAll(idsUsed);
-          idsUsed = TreeRangeSet.create();
+          idsUsed.clear();
         }
 
         // Lookup the range for the current timestamp.
-        currentTsRange = getTrackedRange(pendingAdd.getValue().getTimestamp());
+        currentTsRange = getTrackedRange(pendingAdd.getTimestamp());
         // Lookup available ids for this timestamp range. If nothing there, we default to all ids
         // available.
         availableIdsForTsRange =
@@ -184,35 +205,54 @@ final class IdTracker {
       }
 
       if (currentIdRange == null || currentId >= currentIdRange.upperEndpoint()) {
-        // Move to the next range of free ids, and start assigning ranges from there.
+        if (hasUsedRun) {
+          idsUsed.add(Range.closedOpen(usedRunStart, currentId));
+        }
+        // Move to the next range of free ids, and start assigning from there.
         currentIdRange = idRangeIter.next();
         currentId = currentIdRange.lowerEndpoint();
+        usedRunStart = currentId;
+        hasUsedRun = true;
       }
 
       if (currentTsRangeDeletions != null) {
         currentTsRangeDeletions.remove(
             Range.closedOpen(
-                pendingAdd.getValue().getTimestamp(),
-                pendingAdd.getValue().getTimestamp().plus(Duration.millis(1))));
+                pendingAdd.getTimestamp(), pendingAdd.getTimestamp().plus(Duration.millis(1))));
       }
-      idsUsed.add(Range.closedOpen(currentId, currentId + 1));
-      output.accept(pendingAdd.getValue(), currentId++);
+      output.accept(pendingAdd, currentId++);
     }
     if (availableIdsForTsRange != null) {
+      if (hasUsedRun) {
+        idsUsed.add(Range.closedOpen(usedRunStart, currentId));
+      }
       availableIdsForTsRange.removeAll(idsUsed);
     }
     writeValues(idsAvailable, subRangeDeletions);
   }
 
-  // Remove a timestamp range. Returns ids freed up.
-  void remove(Range<Instant> tsRange) throws ExecutionException, InterruptedException {
+  /** Removes a timestamp range, freeing up tracked five-minute buckets when fully deleted. */
+  void remove(Range<Instant> tsRange) {
+    if (tsRange.isEmpty()) {
+      return;
+    }
     Map<Range<Instant>, RangeSet<Long>> idsAvailable = readIdsAvailable();
     Map<Range<Instant>, RangeSet<Instant>> subRangeDeletions = readSubRangeDeletions();
+    if (idsAvailable.isEmpty() && subRangeDeletions.isEmpty()) {
+      return;
+    }
 
-    for (Range<Instant> current = getTrackedRange(tsRange.lowerEndpoint());
-        current.lowerEndpoint().isBefore(tsRange.upperEndpoint());
-        current = getTrackedRange(current.lowerEndpoint().plus(RESOLUTION))) {
-      // TODO(reuvenlax): shouldn't need to iterate over all ranges.
+    // Iterate only over tracked buckets rather than stepping every 5 minutes across tsRange,
+    // which would otherwise loop trillions of times for prefix clears starting at
+    // BoundedWindow.TIMESTAMP_MIN_VALUE.
+    List<Range<Instant>> clearedBuckets = new ArrayList<>();
+    Instant deleteLower = tsRange.lowerEndpoint();
+    Instant deleteUpper = tsRange.upperEndpoint();
+    for (Range<Instant> current : idsAvailable.keySet()) {
+      if (!current.lowerEndpoint().isBefore(deleteUpper)
+          || !deleteLower.isBefore(current.upperEndpoint())) {
+        continue;
+      }
       boolean rangeCleared;
       if (!tsRange.encloses(current)) {
         // This can happen if the beginning or the end of tsRange doesn't fall on a RESOLUTION
@@ -227,11 +267,15 @@ final class IdTracker {
         rangeCleared = true;
       }
       if (rangeCleared) {
-        // Remove the range from both maps.
-        idsAvailable.remove(current);
-        subRangeDeletions.remove(current);
+        clearedBuckets.add(current);
       }
     }
+    for (Range<Instant> cleared : clearedBuckets) {
+      idsAvailable.remove(cleared);
+      subRangeDeletions.remove(cleared);
+    }
+    // Remove any orphaned sub-range deletion entries whose bucket is no longer tracked.
+    subRangeDeletions.keySet().removeIf(r -> !idsAvailable.containsKey(r));
     writeValues(idsAvailable, subRangeDeletions);
   }
 

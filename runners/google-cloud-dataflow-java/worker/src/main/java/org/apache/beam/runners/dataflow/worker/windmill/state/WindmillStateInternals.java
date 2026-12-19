@@ -62,6 +62,24 @@ public class WindmillStateInternals<K> implements StateInternals {
     this.poisoned = true;
   }
 
+  /**
+   * Releases per-work-item references (such as {@link WindmillStateReader} and uncommitted local
+   * scratch state) from all bound states when a work item is aborted without calling {@link
+   * #persist}, preventing orphaned cache entries from pinning readers or uncommitted data until LRU
+   * eviction.
+   */
+  public void cleanupAfterAbort() {
+    for (WindmillState location : workItemState.values()) {
+      location.cleanupAfterWorkItem();
+    }
+    workItemState.clear();
+    for (WindmillState location : workItemDerivedState.values()) {
+      location.cleanupAfterWorkItem();
+    }
+    workItemDerivedState.clear();
+    this.poisoned = true;
+  }
+
   private void checkNotPoisoned() {
     if (poisoned) {
       throw new IllegalStateException(

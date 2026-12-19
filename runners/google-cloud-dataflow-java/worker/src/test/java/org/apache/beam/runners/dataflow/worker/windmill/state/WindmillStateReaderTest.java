@@ -25,6 +25,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 
 import com.google.api.client.util.Lists;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
@@ -1255,6 +1256,176 @@ public class WindmillStateReaderTest {
             TimestampedValue.of(7, Instant.ofEpochMilli(7))));
     // NOTE: The future will still contain a reference to the underlying reader , thus not calling
     // assertNoReader(future).
+  }
+
+  @Test
+  public void testReadSortedListMultipleFetchRanges() throws Exception {
+    ImmutableList<Range<Long>> ranges =
+        ImmutableList.of(Range.closedOpen(0L, 5000L), Range.closedOpen(10000L, 15000L));
+    Future<Iterable<TimestampedValue<Integer>>> future =
+        underTest.orderedListFuture(ranges, STATE_KEY_1, STATE_FAMILY, INT_CODER);
+    Mockito.verifyNoMoreInteractions(mockWindmill);
+
+    Windmill.KeyedGetDataRequest.Builder expectedRequest =
+        Windmill.KeyedGetDataRequest.newBuilder()
+            .setKey(DATA_KEY)
+            .setShardingKey(SHARDING_KEY)
+            .setWorkToken(WORK_TOKEN)
+            .setMaxBytes(WindmillStateReader.MAX_KEY_BYTES)
+            .addSortedListsToFetch(
+                Windmill.TagSortedListFetchRequest.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000))
+                    .setFetchMaxBytes(WindmillStateReader.MAX_ORDERED_LIST_BYTES));
+
+    ByteString val1 = intData(1);
+    ByteString val12 = intData(12);
+    Windmill.KeyedGetDataResponse.Builder response =
+        Windmill.KeyedGetDataResponse.newBuilder()
+            .setKey(DATA_KEY)
+            .addTagSortedLists(
+                Windmill.TagSortedListFetchResponse.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addEntries(
+                        SortedListEntry.newBuilder().setValue(val1).setSortKey(1000).setId(1))
+                    .addEntries(
+                        SortedListEntry.newBuilder().setValue(val12).setSortKey(12000).setId(2))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000)));
+
+    Mockito.when(mockWindmill.getStateData(COMPUTATION, expectedRequest.build()))
+        .thenReturn(response.build());
+
+    Iterable<TimestampedValue<Integer>> results = future.get();
+    Mockito.verify(mockWindmill).getStateData(COMPUTATION, expectedRequest.build());
+    Mockito.verifyNoMoreInteractions(mockWindmill);
+
+    assertThat(
+        results,
+        Matchers.contains(
+            TimestampedValue.of(1, Instant.ofEpochMilli(1)),
+            TimestampedValue.of(12, Instant.ofEpochMilli(12))));
+    assertTrue(results instanceof WeightedList);
+    WeightedList<TimestampedValue<Integer>> weighted =
+        (WeightedList<TimestampedValue<Integer>>) results;
+    assertTrue(weighted.hasElementWeights());
+    assertEquals(
+        val1.size() + WindmillStateReader.SORT_KEY_WEIGHT_BYTES, weighted.getElementWeight(0));
+    assertEquals(
+        val12.size() + WindmillStateReader.SORT_KEY_WEIGHT_BYTES, weighted.getElementWeight(1));
+    assertEquals(
+        val1.size() + val12.size() + 2 * WindmillStateReader.SORT_KEY_WEIGHT_BYTES,
+        weighted.getWeight());
+    assertNoReader(future);
+  }
+
+  @Test
+  public void testReadSortedListRejectsNonClosedOpenAndEmptyRanges() {
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            underTest.orderedListFuture(
+                Range.closed(0L, 1000L), STATE_KEY_1, STATE_FAMILY, INT_CODER));
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> underTest.orderedListFuture(Range.atLeast(0L), STATE_KEY_1, STATE_FAMILY, INT_CODER));
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            underTest.orderedListFuture(
+                ImmutableList.of(Range.closedOpen(0L, 1000L), Range.closedOpen(5000L, 5000L)),
+                STATE_KEY_1,
+                STATE_FAMILY,
+                INT_CODER));
+  }
+
+  @Test
+  public void testReadSortedListMultipleFetchRangesCanonicalizesAndPaginates() throws Exception {
+    // Pass unsorted and overlapping ranges; WindmillStateReader should coalesce and sort them.
+    ImmutableList<Range<Long>> inputRanges =
+        ImmutableList.of(
+            Range.closedOpen(10000L, 15000L),
+            Range.closedOpen(0L, 4000L),
+            Range.closedOpen(3000L, 5000L));
+    Future<Iterable<TimestampedValue<Integer>>> future =
+        underTest.orderedListFuture(inputRanges, STATE_KEY_1, STATE_FAMILY, INT_CODER);
+
+    final ByteString cont = ByteString.copyFrom("CONT_MULTI", StandardCharsets.UTF_8);
+    Windmill.KeyedGetDataRequest.Builder expectedRequest1 =
+        Windmill.KeyedGetDataRequest.newBuilder()
+            .setKey(DATA_KEY)
+            .setShardingKey(SHARDING_KEY)
+            .setWorkToken(WORK_TOKEN)
+            .setMaxBytes(WindmillStateReader.MAX_KEY_BYTES)
+            .addSortedListsToFetch(
+                Windmill.TagSortedListFetchRequest.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000))
+                    .setFetchMaxBytes(WindmillStateReader.MAX_ORDERED_LIST_BYTES));
+
+    Windmill.KeyedGetDataResponse.Builder response1 =
+        Windmill.KeyedGetDataResponse.newBuilder()
+            .setKey(DATA_KEY)
+            .addTagSortedLists(
+                Windmill.TagSortedListFetchResponse.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addEntries(
+                        SortedListEntry.newBuilder().setValue(intData(2)).setSortKey(2000).setId(1))
+                    .setContinuationPosition(cont)
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000)));
+
+    Windmill.KeyedGetDataRequest.Builder expectedRequest2 =
+        Windmill.KeyedGetDataRequest.newBuilder()
+            .setKey(DATA_KEY)
+            .setShardingKey(SHARDING_KEY)
+            .setWorkToken(WORK_TOKEN)
+            .setMaxBytes(WindmillStateReader.MAX_KEY_BYTES)
+            .addSortedListsToFetch(
+                Windmill.TagSortedListFetchRequest.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000))
+                    .setRequestPosition(cont)
+                    .setFetchMaxBytes(WindmillStateReader.MAX_ORDERED_LIST_BYTES));
+
+    Windmill.KeyedGetDataResponse.Builder response2 =
+        Windmill.KeyedGetDataResponse.newBuilder()
+            .setKey(DATA_KEY)
+            .addTagSortedLists(
+                Windmill.TagSortedListFetchResponse.newBuilder()
+                    .setTag(STATE_KEY_1)
+                    .setStateFamily(STATE_FAMILY)
+                    .addEntries(
+                        SortedListEntry.newBuilder()
+                            .setValue(intData(11))
+                            .setSortKey(11000)
+                            .setId(2))
+                    .setRequestPosition(cont)
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(0).setLimit(5000))
+                    .addFetchRanges(SortedListRange.newBuilder().setStart(10000).setLimit(15000)));
+
+    Mockito.when(mockWindmill.getStateData(COMPUTATION, expectedRequest1.build()))
+        .thenReturn(response1.build());
+    Mockito.when(mockWindmill.getStateData(COMPUTATION, expectedRequest2.build()))
+        .thenReturn(response2.build());
+
+    Iterable<TimestampedValue<Integer>> results = future.get();
+    assertThat(
+        results,
+        Matchers.contains(
+            TimestampedValue.of(2, Instant.ofEpochMilli(2)),
+            TimestampedValue.of(11, Instant.ofEpochMilli(11))));
+    Mockito.verify(mockWindmill).getStateData(COMPUTATION, expectedRequest1.build());
+    Mockito.verify(mockWindmill).getStateData(COMPUTATION, expectedRequest2.build());
+    Mockito.verifyNoMoreInteractions(mockWindmill);
   }
 
   @Test

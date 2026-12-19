@@ -22,7 +22,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
 import java.io.Closeable;
 import java.util.HashMap;
-import java.util.Optional;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateTag;
@@ -176,6 +175,8 @@ final class CachingStateTable {
       @Override
       public <T> OrderedListState<T> bindOrderedList(
           StateTag<OrderedListState<T>> spec, Coder<T> elemCoder) {
+        Preconditions.checkState(
+            derivedStateTable != null, "OrderedListState requires a derivedStateTable");
         StateTag<OrderedListState<T>> specOrInternalTag = addressOrInternalTag(spec);
         InternedByteString encodedKey = windmillTagEncoding.stateTag(namespace, specOrInternalTag);
 
@@ -183,16 +184,14 @@ final class CachingStateTable {
         if (result == null) {
           result =
               new WindmillOrderedList<>(
-                  Optional.ofNullable(derivedStateTable).orElse(CachingStateTable.this),
-                  namespace,
-                  encodedKey,
-                  specOrInternalTag,
-                  stateFamily,
-                  elemCoder,
-                  isNewKey);
+                  namespace, encodedKey, specOrInternalTag, stateFamily, elemCoder, isNewKey);
         }
 
-        result.initializeForWorkItem(reader, scopedReadStateSupplier);
+        result.initializeForWorkItem(
+            derivedStateTable,
+            reader,
+            scopedReadStateSupplier,
+            cache.getMaxOrderedListCacheBytes(namespace, encodedKey));
         return result;
       }
 
