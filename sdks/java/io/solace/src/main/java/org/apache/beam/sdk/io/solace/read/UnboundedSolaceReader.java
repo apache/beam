@@ -144,8 +144,20 @@ class UnboundedSolaceReader<T> extends UnboundedReader<T> {
           () -> {
             LOG.info("SolaceIO.Read: creating a new session for reader with uuid {}.", readerUuid);
             SessionService sessionService = sessionServiceFactory.create();
-            sessionService.connect();
-            sessionService.getReceiver().start();
+            try {
+              sessionService.connect();
+              sessionService.getReceiver().start();
+            } catch (RuntimeException e) {
+              // If connect() succeeded but starting the receiver failed, don't leave a
+              // half-initialized SessionService around uncached and unclosed: close it here
+              // before propagating, so its underlying session/receiver don't leak.
+              try {
+                sessionService.close();
+              } catch (RuntimeException closeEx) {
+                e.addSuppressed(closeEx);
+              }
+              throw e;
+            }
             return sessionService;
           });
     } catch (ExecutionException e) {
@@ -155,8 +167,17 @@ class UnboundedSolaceReader<T> extends UnboundedReader<T> {
 
   @Override
   public boolean start() {
-    // Create and initialize SessionService with Receiver
-    getSessionService();
+    // Create and initialize SessionService with Receiver. This is wrapped in a try/catch for
+    // the same reason advance() and getWatermark() are: an unchecked exception here (e.g. while
+    // reconnecting during a cold start against an unreachable broker) would otherwise escape
+    // directly into Read.tryClaimOrThrow(), bypassing cleanup of currentReader and leaking this
+    // reader's ackExecutor threads.
+    try {
+      getSessionService();
+    } catch (RuntimeException e) {
+      LOG.warn("SolaceIO.Read: Exception when initializing the session service.", e);
+      return false;
+    }
     return advance();
   }
 
@@ -168,6 +189,15 @@ class UnboundedSolaceReader<T> extends UnboundedReader<T> {
       receivedXmlMessage = getSessionService().getReceiver().receive();
     } catch (IOException e) {
       LOG.warn("SolaceIO.Read: Exception when pulling messages from the broker.", e);
+      return false;
+    } catch (RuntimeException e) {
+      // Defense in depth: MessageReceiver.receive() is documented to only throw IOException, so
+      // this should not normally happen. But if an unchecked exception (e.g. from exhausted
+      // retries deep in the JCSMP/retry-helper stack) ever escapes receive() despite that
+      // contract, catch it here too and return false to end the current poll cleanly instead of
+      // propagating an uncaught RuntimeException past Read.tryClaim(), which would skip closing
+      // currentReader and leak this reader's ackExecutor threads.
+      LOG.warn("SolaceIO.Read: Unexpected exception when pulling messages from the broker.", e);
       return false;
     }
 
@@ -288,8 +318,17 @@ class UnboundedSolaceReader<T> extends UnboundedReader<T> {
   @Override
   public Instant getWatermark() {
     // should be only used by a test receiver
-    if (getSessionService().getReceiver().isEOF()) {
-      return BoundedWindow.TIMESTAMP_MAX_VALUE;
+    try {
+      if (getSessionService().getReceiver().isEOF()) {
+        return BoundedWindow.TIMESTAMP_MAX_VALUE;
+      }
+    } catch (RuntimeException e) {
+      // Defense in depth, matching advance(): getReceiver() can throw an unchecked exception
+      // while reconnecting a stale receiver (e.g. a RetryHelperException if the broker is still
+      // unreachable). getWatermark() is called directly from tryClaim()/trySplit() without any
+      // surrounding try/catch, so letting this escape would bypass cleanup of currentReader and
+      // leak this reader's ackExecutor threads, exactly like the case handled in advance().
+      LOG.warn("SolaceIO.Read: Exception when checking EOF status on the receiver.", e);
     }
     return watermarkPolicy.getWatermark();
   }

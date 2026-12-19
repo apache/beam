@@ -18,8 +18,11 @@
 package org.apache.beam.sdk.io.solace.read;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.solacesystems.jcsmp.BytesXMLMessage;
 import com.solacesystems.jcsmp.InvalidOperationException;
@@ -28,6 +31,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.io.solace.MockSempClientFactory;
 import org.apache.beam.sdk.io.solace.MockSessionServiceFactory;
+import org.apache.beam.sdk.io.solace.broker.MessageReceiver;
+import org.apache.beam.sdk.io.solace.broker.SessionService;
+import org.apache.beam.sdk.io.solace.broker.SessionServiceFactory;
 import org.apache.beam.sdk.io.solace.data.Solace;
 import org.apache.beam.sdk.io.solace.data.SolaceDataUtils;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -211,5 +217,73 @@ public class UnboundedSolaceReaderTest {
     reader.close();
 
     assertTrue(settleAttempted.get());
+  }
+
+  /**
+   * Regression test for issue #41157, Bug #2: an unchecked exception escaping {@link
+   * MessageReceiver#receive()} (e.g. if retry exhaustion deep in JCSMP/RetryCallableManager ever
+   * throws unchecked despite receive()'s IOException contract) must not propagate out of {@link
+   * UnboundedSolaceReader#advance()}. If it did, it would skip {@link
+   * UnboundedSolaceReader#close()} further up the call stack and leak the reader's ackExecutor
+   * threads.
+   */
+  @Test
+  public void advance_whenReceiverThrowsUncheckedException_returnsFalseInsteadOfPropagating()
+      throws Exception {
+    MessageReceiver flakyReceiver = mock(MessageReceiver.class);
+    when(flakyReceiver.receive())
+        .thenThrow(new RuntimeException("Simulated unchecked failure from deep in JCSMP"));
+
+    SessionService fakeSessionService = mock(SessionService.class);
+    when(fakeSessionService.getReceiver()).thenReturn(flakyReceiver);
+
+    SessionServiceFactory fakeSessionServiceFactory =
+        new SessionServiceFactory() {
+          @Override
+          public SessionService create() {
+            return fakeSessionService;
+          }
+
+          @Override
+          public boolean equals(Object other) {
+            return this == other;
+          }
+
+          @Override
+          public int hashCode() {
+            return System.identityHashCode(this);
+          }
+        };
+
+    UnboundedSolaceSource<Solace.Record> source =
+        new UnboundedSolaceSource<>(
+            com.solacesystems.jcsmp.JCSMPFactory.onlyInstance().createQueue("queue"),
+            MockSempClientFactory.getDefaultMock(),
+            fakeSessionServiceFactory,
+            1, // maxNumConnections
+            false, // enableDeduplication
+            null, // coder
+            input -> org.joda.time.Instant.ofEpochMilli(1000L), // timestampFn
+            org.joda.time.Duration.standardSeconds(1), // watermarkIdleDurationThreshold
+            input -> SolaceDataUtils.getSolaceRecord("payload_test0", "450"), // parseFn
+            org.joda.time.Duration.standardSeconds(30), // ackDeadline
+            false // nackOnTimeout
+            );
+
+    UnboundedSolaceReader<Solace.Record> reader =
+        (UnboundedSolaceReader<Solace.Record>)
+            source.createReader(PipelineOptionsFactory.create(), null);
+
+    // Must not throw: advance() should catch the unchecked exception and return false, exactly
+    // as it already does for the documented IOException case.
+    assertFalse(reader.advance());
+
+    // getWatermark() has the same defense-in-depth try/catch; verify it also survives an
+    // unchecked exception from getReceiver() instead of propagating it.
+    when(fakeSessionService.getReceiver())
+        .thenThrow(new RuntimeException("Simulated unchecked failure in getReceiver"));
+    reader.getWatermark();
+
+    reader.close();
   }
 }

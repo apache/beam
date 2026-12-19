@@ -95,11 +95,67 @@ public abstract class JcsmpSessionService extends SessionService {
 
   @Override
   public synchronized MessageReceiver getReceiver() {
-    if (this.messageReceiver == null || this.jcsmpSession == null || this.jcsmpSession.isClosed()) {
-      this.messageReceiver =
-          retryCallableManager.retryCallable(
-              this::createFlowReceiver, ImmutableSet.of(JCSMPException.class));
-      this.messageReceiver.start();
+    // Note: jcsmpSession.isClosed() only reflects an explicit client-initiated close
+    // (closeSession()). When JCSMP's background reconnect logic aborts a session after
+    // exhausting its retries (e.g. following a dropped TCP/TLS connection), the session does
+    // not report isClosed() == true, but the receiver's underlying flow does transition to
+    // closed. Checking messageReceiver.isClosed() lets us detect that case too, instead of
+    // repeatedly handing back the same dead receiver.
+    boolean receiverClosed = this.messageReceiver != null && this.messageReceiver.isClosed();
+    JCSMPSession currentSession = this.jcsmpSession;
+    if (receiverClosed && currentSession != null && !currentSession.isClosed()) {
+      // The session object itself doesn't know it's unusable (isClosed() still returns false),
+      // so force it closed and discarded here. This makes connectReadSession()'s own
+      // (session == null || session.isClosed()) check correctly recreate a brand new session on
+      // the next call, instead of silently reusing the same aborted one. Note this only applies
+      // when a previously-working receiver's flow has since closed; on first-ever creation
+      // (this.messageReceiver == null) the session set up by connect() is left alone, so we
+      // don't force a redundant reconnect.
+      try {
+        currentSession.closeSession();
+      } catch (RuntimeException e) {
+        // Best-effort: the session is already in a bad state; proceed to discard it regardless.
+      }
+      this.jcsmpSession = null;
+    }
+    if (this.messageReceiver == null
+        || receiverClosed
+        || this.jcsmpSession == null
+        || this.jcsmpSession.isClosed()) {
+      MessageReceiver newReceiver = null;
+      try {
+        newReceiver =
+            retryCallableManager.retryCallable(
+                this::createFlowReceiver, ImmutableSet.of(JCSMPException.class, IOException.class));
+        newReceiver.start();
+      } catch (RuntimeException e) {
+        // Do not leave this.messageReceiver pointing at a receiver that failed to start: if we
+        // did, the next getReceiver() call would see a non-null, not-yet-closed receiver and
+        // hand it right back out without ever retrying start() again, since isClosed() reflects
+        // the flow's closed state, not whether start() ever succeeded on it. Also close and
+        // discard the session createFlowReceiver()/connectReadSession() may have just
+        // (re)connected -- even if createFlowReceiver() itself failed partway through, e.g. after
+        // connectReadSession() assigned this.jcsmpSession but before createFlow() succeeded -- so
+        // it isn't left open indefinitely until some future call happens to notice.
+        if (newReceiver != null) {
+          try {
+            newReceiver.close();
+          } catch (RuntimeException closeEx) {
+            e.addSuppressed(closeEx);
+          }
+        }
+        if (this.jcsmpSession != null) {
+          try {
+            this.jcsmpSession.closeSession();
+          } catch (RuntimeException closeEx) {
+            e.addSuppressed(closeEx);
+          }
+          this.jcsmpSession = null;
+        }
+        this.messageReceiver = null;
+        throw e;
+      }
+      this.messageReceiver = newReceiver;
     }
     return checkStateNotNull(this.messageReceiver);
   }
@@ -139,20 +195,23 @@ public abstract class JcsmpSessionService extends SessionService {
   private synchronized MessageReceiver createFlowReceiver() throws JCSMPException, IOException {
     Queue queue = checkStateNotNull(queue(), "SolaceIO.Read: Queue is not set.");
 
+    // Mirror createXMLMessageProducer(): if the session is null, has been explicitly closed, or
+    // was aborted by JCSMP's background reconnect logic (see the comment in getReceiver()),
+    // reconnect it here rather than failing outright. This is the key fix that lets reading
+    // recover after the broker connection drops and JCSMP gives up on its own reconnect.
+    if (jcsmpSession == null || jcsmpSession.isClosed()) {
+      connectReadSession();
+    }
+
     ConsumerFlowProperties flowProperties = new ConsumerFlowProperties();
     flowProperties.setEndpoint(queue);
     flowProperties.setAckMode(JCSMPProperties.SUPPORTED_MESSAGE_ACK_CLIENT);
 
     EndpointProperties endpointProperties = new EndpointProperties();
     endpointProperties.setAccessType(EndpointProperties.ACCESSTYPE_NONEXCLUSIVE);
-    JCSMPSession session = jcsmpSession;
-    if (session != null && !session.isClosed()) {
-      return new SolaceMessageReceiver(
-          createFlowReceiver(session, flowProperties, endpointProperties));
-    }
-    throw new IOException(
-        "SolaceIO.Read: Could not create a receiver from the Jcsmp session: session object is"
-            + " null or closed.");
+    JCSMPSession session = checkStateNotNull(jcsmpSession);
+    return new SolaceMessageReceiver(
+        createFlowReceiver(session, flowProperties, endpointProperties));
   }
 
   // The `@SuppressWarning` is needed here, because the checkerframework reports an error for the
