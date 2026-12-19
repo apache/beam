@@ -26,6 +26,7 @@ import com.google.common.collect.Lists;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.UUID;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -689,5 +690,92 @@ public class SelectHelpersTest {
         selectRow(
             NESTED_NULLABLE_SCHEMA, fieldAccessDescriptor2, Row.nullRow(NESTED_NULLABLE_SCHEMA));
     assertEquals(Collections.nCopies(4, null), out2.getValues());
+  }
+
+  @Test
+  public void testNestedFieldOrderDoesNotCollideInCache() {
+    Schema s1 = Schema.builder().addStringField("a").build();
+    Schema s2 = Schema.builder().addInt32Field("b").build();
+    Schema outer = Schema.builder().addRowField("n1", s1).addRowField("n2", s2).build();
+    Row row =
+        Row.withSchema(outer)
+            .addValues(
+                Row.withSchema(s1).addValue("hello").build(),
+                Row.withSchema(s2).addValue(7).build())
+            .build();
+
+    FieldAccessDescriptor descAB =
+        FieldAccessDescriptor.withFieldNames("n1.a", "n2.b").resolve(outer);
+    FieldAccessDescriptor descBA =
+        FieldAccessDescriptor.withFieldNames("n2.b", "n1.a").resolve(outer);
+
+    Row outAB = selectRow(outer, descAB, row);
+    Row outBA = selectRow(outer, descBA, row);
+
+    assertEquals("hello", outAB.getValue(0));
+    assertEquals(Integer.valueOf(7), outAB.getValue(1));
+    assertEquals(Integer.valueOf(7), outBA.getValue(0));
+    assertEquals("hello", outBA.getValue(1));
+  }
+
+  @Test
+  public void testSelectAllRespectsOutputSchemaUuid() {
+    Schema inputSchema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    Schema outputSchema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    UUID inUuid = UUID.randomUUID();
+    UUID outUuid = UUID.randomUUID();
+    inputSchema.setUUID(inUuid);
+    outputSchema.setUUID(outUuid);
+
+    Row input = Row.withSchema(inputSchema).addValues("v", 1).build();
+    FieldAccessDescriptor all = FieldAccessDescriptor.withAllFields().resolve(inputSchema);
+    RowSelector selector =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(inputSchema, all, outputSchema)
+            : SelectHelpers.getRowSelector(inputSchema, all, outputSchema);
+    Row out = selector.select(input);
+    assertEquals(outUuid, out.getSchema().getUUID());
+    assertEquals("v", out.getString("a"));
+    assertEquals(Integer.valueOf(1), out.getInt32("b"));
+  }
+
+  @Test
+  public void testWideFlatSelectFallback() {
+    int count = 300;
+    Schema.Builder builder = Schema.builder();
+    Object[] values = new Object[count];
+    String[] selectedNames = new String[count];
+    for (int i = 0; i < count; i++) {
+      String name = "f" + i;
+      builder.addInt32Field(name);
+      values[i] = i;
+      selectedNames[i] = "f" + (count - 1 - i);
+    }
+    Schema wideSchema = builder.build();
+    Row wideRow = Row.withSchema(wideSchema).addValues(values).build();
+    FieldAccessDescriptor reversed =
+        FieldAccessDescriptor.withFieldNames(selectedNames).resolve(wideSchema);
+    Row out = selectRow(wideSchema, reversed, wideRow);
+    assertEquals(count, out.getFieldCount());
+    assertEquals(Integer.valueOf(count - 1), out.getValue(0));
+    assertEquals(Integer.valueOf(0), out.getValue(count - 1));
+  }
+
+  @Test
+  public void testSelectListWithNullElementClearsScratch() {
+    Schema elemSchema = Schema.builder().addStringField("s").addInt32Field("i").build();
+    Schema outerSchema =
+        Schema.builder()
+            .addArrayField("items", FieldType.row(elemSchema).withNullable(true))
+            .build();
+    Row r1 = Row.withSchema(elemSchema).addValues("first", 1).build();
+    Row r2 = Row.withSchema(elemSchema).addValues("second", 2).build();
+    Row outer = Row.withSchema(outerSchema).addArray(Arrays.asList(r1, null, r2)).build();
+
+    FieldAccessDescriptor desc =
+        FieldAccessDescriptor.withFieldNames("items.s", "items.i").resolve(outerSchema);
+    Row out = selectRow(outerSchema, desc, outer);
+    assertEquals(Arrays.asList("first", null, "second"), out.getValue(0));
+    assertEquals(Arrays.asList(1, null, 2), out.getValue(1));
   }
 }
