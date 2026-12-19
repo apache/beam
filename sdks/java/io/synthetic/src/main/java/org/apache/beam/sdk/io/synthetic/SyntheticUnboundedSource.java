@@ -28,6 +28,7 @@ import org.apache.beam.sdk.io.synthetic.delay.ReaderDelay;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.values.KV;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -185,7 +186,11 @@ public class SyntheticUnboundedSource
       currentOffset++;
 
       processingTime = new Instant();
-      eventTime = processingTime.minus(sourceOptions.nextProcessingTimeDelay(currentOffset));
+      Duration processingDelay = sourceOptions.nextProcessingTimeDelay(currentOffset);
+      eventTime =
+          processingDelay.getMillis() == 0L
+              ? processingTime
+              : processingTime.minus(processingDelay);
 
       SyntheticSourceOptions.Record record =
           getCurrentSource().sourceOptions.genRecord(currentOffset);

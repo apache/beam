@@ -19,11 +19,13 @@ package org.apache.beam.sdk.io.synthetic;
 
 import static org.apache.beam.sdk.io.synthetic.SyntheticOptions.fromIntegerDistribution;
 import static org.apache.beam.sdk.io.synthetic.SyntheticOptions.fromRealDistribution;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.hash.Hashing;
 import java.io.IOException;
 import java.util.List;
 import org.apache.beam.sdk.io.BoundedSource;
@@ -32,6 +34,7 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.testing.BeamParallelJunit4Runner;
 import org.apache.beam.sdk.testing.SourceTestUtils;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.commons.math3.distribution.ConstantRealDistribution;
 import org.apache.commons.math3.distribution.ZipfDistribution;
@@ -207,5 +210,22 @@ public class SyntheticBoundedSourceTest {
       assertEquals(1, recordSource.getEndOffset() - recordSource.getStartOffset());
     }
     SourceTestUtils.assertSourcesEqualReferenceSource(source, sources, options);
+  }
+
+  @Test
+  public void testCustomHashFunctionFactory() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    testSourceOptions.valueSizeBytes = 0;
+    testSourceOptions.setHashFunctionFactory(seed -> Hashing.sipHash24(seed, 0L));
+    SyntheticBoundedSource source =
+        SerializableUtils.clone(new SyntheticBoundedSource(testSourceOptions));
+
+    List<KV<byte[], byte[]>> records = SourceTestUtils.readFromSource(source, options);
+    assertEquals(testSourceOptions.numRecords, records.size());
+    for (int i = 0; i < records.size(); i++) {
+      KV<byte[], byte[]> expected = testSourceOptions.genRecord(i).kv;
+      assertArrayEquals(expected.getKey(), records.get(i).getKey());
+      assertEquals(0, records.get(i).getValue().length);
+    }
   }
 }
