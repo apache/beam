@@ -171,9 +171,10 @@ class DataFrameBatchConverter(BatchConverter):
             "for batch type pd.DataFrame")
 
     index_columns = []
-    for field_name, field_options in element_type._field_options.items():
+    for field_name, _ in element_type._fields:
       index_values = [
-          value for key, value in field_options if key == INDEX_OPTION_NAME
+          value for key, value in element_type.field_options(field_name)
+          if key == INDEX_OPTION_NAME
       ]
       if index_values and (index_values[-1] is None or bool(index_values[-1])):
         index_columns.append(field_name)
@@ -218,6 +219,8 @@ class DataFrameBatchConverter(BatchConverter):
   def __eq__(self, other) -> bool:
     if isinstance(other, DataFrameBatchConverter):
       return self._equality_key() == other._equality_key()
+    if isinstance(other, BatchConverter):
+      return False
     return NotImplemented
 
   def __hash__(self) -> int:
@@ -263,9 +266,14 @@ class DataFrameBatchConverterKeepIndex(DataFrameBatchConverter):
 
   def _get_series(self, batch: pd.DataFrame):
     assert list(batch.index.names) == self._index_columns
+    index_levels = {
+        name: batch.index.get_level_values(i)
+        for i, name in enumerate(batch.index.names)
+    }
     return [
-        batch.index.get_level_values(i) for i in range(len(batch.index.names))
-    ] + [batch[column] for column in batch.columns]
+        index_levels[column] if column in index_levels else batch[column]
+        for column in self._columns
+    ]
 
   def produce_batch(self, elements):
     # Note from_records has an index= parameter

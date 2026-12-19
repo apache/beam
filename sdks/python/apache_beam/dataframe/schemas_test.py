@@ -237,7 +237,8 @@ class SchemasTest(unittest.TestCase):
     self.assertEqual(len(multi_schema.fields[2].options), 0)
 
     decoded_typehint = typehints_schemas.typing_from_runner_api(
-        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=multi_schema)))
+        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=multi_schema)),
+        schema_registry=typehints_schemas.SchemaTypeRegistry())
     converter = BatchConverter.from_typehints(
         element_type=decoded_typehint, batch_type=pd.DataFrame)
     self.assertIsInstance(
