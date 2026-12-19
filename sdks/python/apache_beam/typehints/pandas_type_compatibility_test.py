@@ -354,6 +354,18 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     base_converter = BatchConverter(pd.DataFrame, keep_typehint)
     self.assertNotEqual(keep_converter, base_converter)
     self.assertNotEqual(drop_converter, base_converter)
+    series_converter = BatchConverter.from_typehints(
+        element_type=keep_typehint, batch_type=pd.Series)
+    self.assertNotEqual(keep_converter, series_converter)
+    self.assertNotEqual(series_converter, keep_converter)
+    self.assertNotEqual(drop_converter, series_converter)
+    self.assertNotEqual(series_converter, drop_converter)
+
+    # Verify DropIndex._get_series respects self._columns order.
+    reordered_batch = pd.DataFrame({'foo': [2], 'an_index': [1]})
+    self.assertEqual(
+        list(drop_converter.explode_batch(reordered_batch)),
+        [drop_converter.element_type.user_type(an_index=1, foo=2)])
 
 
 if __name__ == '__main__':

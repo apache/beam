@@ -213,19 +213,6 @@ class DataFrameBatchConverter(BatchConverter):
   def get_length(self, batch: pd.DataFrame):
     return len(batch)
 
-  def _equality_key(self):
-    return (type(self), self._element_type, self._batch_type)
-
-  def __eq__(self, other) -> bool:
-    if isinstance(other, DataFrameBatchConverter):
-      return self._equality_key() == other._equality_key()
-    if isinstance(other, BatchConverter):
-      return False
-    return NotImplemented
-
-  def __hash__(self) -> int:
-    return hash(self._equality_key())
-
 
 class DataFrameBatchConverterDropIndex(DataFrameBatchConverter):
   """A DataFrameBatchConverter that assumes the DataFrame index has no meaning.
@@ -234,7 +221,7 @@ class DataFrameBatchConverterDropIndex(DataFrameBatchConverter):
   When exploding a DataFrame into Rows, the index will be dropped.
   """
   def _get_series(self, batch: pd.DataFrame):
-    return [batch[column] for column in batch.columns]
+    return [batch[column] for column in self._columns]
 
   def produce_batch(self, elements):
     batch = pd.DataFrame.from_records(elements, columns=self._columns)
@@ -291,7 +278,7 @@ class SeriesBatchConverter(BatchConverter):
       element_type: type,
       dtype,
   ):
-    super().__init__(pd.DataFrame, element_type)
+    super().__init__(pd.Series, element_type)
     self._dtype = dtype
 
     if is_nullable(element_type):
