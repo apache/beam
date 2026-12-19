@@ -442,7 +442,6 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
   /** Removes the delete files that apply to no live data file, and returns how many it removed. */
   private long removeDanglingDeletes(String prefix, Table table, @Nullable Long snapshotId) {
     try {
-      table.refresh();
       long removed =
           Iterables.size(new RemoveDanglingDeleteFilesAction(table).execute().removedDeleteFiles());
       LOG.info("{}removed {} dangling delete files", prefix, removed);
