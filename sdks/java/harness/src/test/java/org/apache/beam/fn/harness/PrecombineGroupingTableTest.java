@@ -24,8 +24,10 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.core.Is.is;
 import static org.junit.Assert.assertEquals;
 
@@ -34,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -184,72 +187,76 @@ public class PrecombineGroupingTableTest {
 
   @Test
   public void testCombiningGroupingTableEvictsAllOnLargeEntry() throws Exception {
-    PrecombineGroupingTable<String, Integer, Long> table =
-        new PrecombineGroupingTable<>(
-            PipelineOptionsFactory.create(),
-            Caches.forMaximumBytes(2500L),
-            StringUtf8Coder.of(),
-            GlobalCombineFnRunners.create(COMBINE_FN),
-            new TestSizeEstimator(),
-            false);
+    for (boolean globallyWindowed : new boolean[] {false, true}) {
+      PrecombineGroupingTable<String, Integer, Long> table =
+          new PrecombineGroupingTable<>(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(2500L),
+              StringUtf8Coder.of(),
+              GlobalCombineFnRunners.create(COMBINE_FN),
+              new TestSizeEstimator(),
+              globallyWindowed);
 
-    TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+      TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
 
-    table.put(valueInGlobalWindow(KV.of("A", 1)), receiver);
-    table.put(valueInGlobalWindow(KV.of("B", 3)), receiver);
-    table.put(valueInGlobalWindow(KV.of("B", 6)), receiver);
-    table.put(valueInGlobalWindow(KV.of("C", 7)), receiver);
-    assertThat(receiver.outputElems, empty());
+      table.put(valueInGlobalWindow(KV.of("A", 1)), receiver);
+      table.put(valueInGlobalWindow(KV.of("B", 3)), receiver);
+      table.put(valueInGlobalWindow(KV.of("B", 6)), receiver);
+      table.put(valueInGlobalWindow(KV.of("C", 7)), receiver);
+      assertThat(receiver.outputElems, empty());
 
-    // Add beyond the size which causes compaction which still leads to evicting all since the
-    // largest is most recent.
-    table.put(valueInGlobalWindow(KV.of("C", 9999)), receiver);
-    assertThat(
-        receiver.outputElems,
-        containsInAnyOrder(
-            valueInGlobalWindow(KV.of("A", 1L)),
-            valueInGlobalWindow(KV.of("B", 9L)),
-            valueInGlobalWindow(KV.of("C", (9999L + 7) / 4))));
+      // Add beyond the size which causes compaction which still leads to evicting all since the
+      // largest is most recent.
+      table.put(valueInGlobalWindow(KV.of("C", 9999)), receiver);
+      assertThat(
+          receiver.outputElems,
+          containsInAnyOrder(
+              valueInGlobalWindow(KV.of("A", 1L)),
+              valueInGlobalWindow(KV.of("B", 9L)),
+              valueInGlobalWindow(KV.of("C", (9999L + 7) / 4))));
 
-    table.flush(receiver);
-    assertThat(
-        receiver.outputElems,
-        containsInAnyOrder(
-            valueInGlobalWindow(KV.of("A", 1L)),
-            valueInGlobalWindow(KV.of("B", 3L + 6)),
-            valueInGlobalWindow(KV.of("C", (9999L + 7) / 4))));
+      table.flush(receiver);
+      assertThat(
+          receiver.outputElems,
+          containsInAnyOrder(
+              valueInGlobalWindow(KV.of("A", 1L)),
+              valueInGlobalWindow(KV.of("B", 3L + 6)),
+              valueInGlobalWindow(KV.of("C", (9999L + 7) / 4))));
+    }
   }
 
   @Test
   public void testCombiningGroupingTableCompactionSaves() throws Exception {
-    PrecombineGroupingTable<String, Integer, Long> table =
-        new PrecombineGroupingTable<>(
-            PipelineOptionsFactory.create(),
-            Caches.forMaximumBytes(2500L),
-            StringUtf8Coder.of(),
-            GlobalCombineFnRunners.create(COMBINE_FN),
-            new TestSizeEstimator(),
-            false);
+    for (boolean globallyWindowed : new boolean[] {false, true}) {
+      PrecombineGroupingTable<String, Integer, Long> table =
+          new PrecombineGroupingTable<>(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(2500L),
+              StringUtf8Coder.of(),
+              GlobalCombineFnRunners.create(COMBINE_FN),
+              new TestSizeEstimator(),
+              globallyWindowed);
 
-    TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+      TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
 
-    // Insert three compactable values which shouldn't lead to eviction even though we are over
-    // the maximum size.
-    table.put(valueInGlobalWindow(KV.of("A", 804)), receiver);
-    table.put(valueInGlobalWindow(KV.of("B", 904)), receiver);
-    table.put(valueInGlobalWindow(KV.of("C", 1004)), receiver);
-    assertThat(receiver.outputElems, empty());
+      // Insert three compactable values which shouldn't lead to eviction even though we are over
+      // the maximum size.
+      table.put(valueInGlobalWindow(KV.of("A", 804)), receiver);
+      table.put(valueInGlobalWindow(KV.of("B", 904)), receiver);
+      table.put(valueInGlobalWindow(KV.of("C", 1004)), receiver);
+      assertThat(receiver.outputElems, empty());
 
-    // Ensure that compaction occurred during the insertion of the above elements before flushing.
-    assertThat(table.getWeight(), lessThan(804L + 904L + 1004L));
+      // Ensure that compaction occurred during the insertion of the above elements before flushing.
+      assertThat(table.getWeight(), lessThan(804L + 904L + 1004L));
 
-    table.flush(receiver);
-    assertThat(
-        receiver.outputElems,
-        containsInAnyOrder(
-            valueInGlobalWindow(KV.of("A", 804L / 4)),
-            valueInGlobalWindow(KV.of("B", 904L / 4)),
-            valueInGlobalWindow(KV.of("C", 1004L / 4))));
+      table.flush(receiver);
+      assertThat(
+          receiver.outputElems,
+          containsInAnyOrder(
+              valueInGlobalWindow(KV.of("A", 804L / 4)),
+              valueInGlobalWindow(KV.of("B", 904L / 4)),
+              valueInGlobalWindow(KV.of("C", 1004L / 4))));
+    }
   }
 
   @Test
@@ -377,6 +384,7 @@ public class PrecombineGroupingTableTest {
             valueInGlobalWindow(KV.of("CCC", 11L))));
   }
 
+  @SuppressWarnings("JdkObsolete")
   @Test
   public void testWindowedGroupingWithDistinctWindowCollections() throws Exception {
     PrecombineGroupingTable<String, Integer, Long> table =
@@ -436,6 +444,22 @@ public class PrecombineGroupingTableTest {
             PaneInfo.NO_FIRING),
         receiver);
 
+    // Non-RandomAccess List collections (e.g. LinkedList) with equal elements should group.
+    table.put(
+        WindowedValues.of(
+            KV.of("D", 2),
+            new Instant(1),
+            new LinkedList<>(Arrays.asList(w1, w2)),
+            PaneInfo.NO_FIRING),
+        receiver);
+    table.put(
+        WindowedValues.of(
+            KV.of("D", 3),
+            new Instant(2),
+            new LinkedList<>(Arrays.asList(w1, w2)),
+            PaneInfo.NO_FIRING),
+        receiver);
+
     table.flush(receiver);
     assertThat(
         receiver.outputElems,
@@ -450,7 +474,49 @@ public class PrecombineGroupingTableTest {
                 KV.of("C", 5L),
                 new Instant(1),
                 new LinkedHashSet<>(Arrays.asList(w1, w2)),
+                PaneInfo.NO_FIRING),
+            WindowedValues.of(
+                KV.of("D", 5L),
+                new Instant(1),
+                new LinkedList<>(Arrays.asList(w1, w2)),
                 PaneInfo.NO_FIRING)));
+  }
+
+  @Test
+  public void testCombiningWithCachesWeighHonorsKeyWeightsAndEvicts() throws Exception {
+    String prefix = String.join("", Collections.nCopies(1000, "x"));
+    for (boolean globallyWindowed : new boolean[] {true, false}) {
+      PrecombineGroupingTable<String, Integer, Long> table =
+          PrecombineGroupingTable.combining(
+              PipelineOptionsFactory.create(),
+              Caches.forMaximumBytes(5_000L),
+              COMBINE_FN,
+              StringUtf8Coder.of(),
+              globallyWindowed);
+      TestOutputReceiver<WindowedValue<KV<String, Long>>> receiver = new TestOutputReceiver<>();
+
+      String key1 = prefix + "1";
+      String key2 = prefix + "2";
+      String key3 = prefix + "3";
+      String key4 = prefix + "4";
+      table.put(valueInGlobalWindow(KV.of(key1, 1)), receiver);
+      // Caches.weigh estimates a 1001-char String at ~2040+ bytes (not a ~24B shallow fallback).
+      assertThat(table.getWeight(), greaterThanOrEqualTo(2_000L));
+
+      table.put(valueInGlobalWindow(KV.of(key2, 3)), receiver);
+      table.put(valueInGlobalWindow(KV.of(key3, 5)), receiver);
+      table.put(valueInGlobalWindow(KV.of(key4, 7)), receiver);
+      assertThat(receiver.outputElems, not(empty()));
+
+      table.flush(receiver);
+      assertThat(
+          receiver.outputElems,
+          containsInAnyOrder(
+              valueInGlobalWindow(KV.of(key1, 1L)),
+              valueInGlobalWindow(KV.of(key2, 3L)),
+              valueInGlobalWindow(KV.of(key3, 5L)),
+              valueInGlobalWindow(KV.of(key4, 7L))));
+    }
   }
 
   @Test
@@ -644,9 +710,7 @@ public class PrecombineGroupingTableTest {
     @Override
     public long estimateSize(Object element) {
       calls++;
-      if (element instanceof PrecombineGroupingTable.WindowedGroupingTableKey) {
-        element = ((PrecombineGroupingTable.WindowedGroupingTableKey) element).getStructuralKey();
-      } else if (element instanceof PrecombineGroupingTable.GroupingTableEntry) {
+      if (element instanceof PrecombineGroupingTable.GroupingTableEntry) {
         element = ((PrecombineGroupingTable.GroupingTableEntry) element).getAccumulator();
       }
       if (element instanceof String) {

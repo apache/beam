@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Random;
+import java.util.RandomAccess;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import javax.annotation.Nullable;
@@ -182,7 +183,10 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     if (a.size() != b.size()) {
       return false;
     }
-    if (a instanceof List && b instanceof List) {
+    if (a instanceof List
+        && b instanceof List
+        && a instanceof RandomAccess
+        && b instanceof RandomAccess) {
       List<?> listA = (List<?>) a;
       List<?> listB = (List<?>) b;
       int size = listA.size();
@@ -199,20 +203,18 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     return Iterables.elementsEqual(a, b);
   }
 
-  @VisibleForTesting
-  static class WindowedGroupingTableKey {
+  private static final class WindowedGroupingTableKey {
+    // 12B object header + 2 compressed refs + 4B hashCode = 24B aligned on 64-bit JVMs.
+    private static final long SHALLOW_SIZE_BYTES = 24L;
+    // Approximate per-window overhead (e.g. IntervalWindow + collection entry) without invoking
+    // JAMM reflection on the window collection.
+    private static final long PER_WINDOW_OVERHEAD_BYTES = 32L;
+
     private Object structuralKey;
     private Collection<? extends BoundedWindow> windows;
     private int hashCode;
 
     private WindowedGroupingTableKey() {}
-
-    <K> WindowedGroupingTableKey(
-        K key, Collection<? extends BoundedWindow> windows, Coder<K> keyCoder) {
-      this.structuralKey = keyCoder.structuralValue(key);
-      this.windows = windows;
-      this.hashCode = Objects.hashCode(this.structuralKey) * 31 + windows.hashCode();
-    }
 
     private WindowedGroupingTableKey(
         Object structuralKey, Collection<? extends BoundedWindow> windows, int hashCode) {
@@ -232,14 +234,6 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
       this.structuralKey = null;
       this.windows = null;
       this.hashCode = 0;
-    }
-
-    public Object getStructuralKey() {
-      return structuralKey;
-    }
-
-    public Collection<? extends BoundedWindow> getWindows() {
-      return windows;
     }
 
     @Override
@@ -379,6 +373,9 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
 
     abstract void put(WindowedValue<KV<K, InputT>> value);
 
+    abstract long estimateGroupingKeyWeight(
+        Object structuralKey, Collection<? extends BoundedWindow> windows);
+
     void clear() {
       lruMap.clear();
     }
@@ -390,7 +387,6 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     }
 
     GroupingTableEntry<K, InputT, AccumT> createEntry(
-        GroupKeyT groupingKey,
         Object structuralKey,
         Collection<? extends BoundedWindow> windows,
         WindowedValue<KV<K, InputT>> value) {
@@ -398,7 +394,7 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
       GroupingTableEntry<K, InputT, AccumT> entry =
           new GroupingTableEntry<>(
               windows,
-              sizer.estimateSize(groupingKey),
+              estimateGroupingKeyWeight(structuralKey, windows),
               structuralKey,
               value.getTimestamp(),
               kv.getKey(),
@@ -430,10 +426,16 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     }
 
     @Override
+    long estimateGroupingKeyWeight(
+        Object structuralKey, Collection<? extends BoundedWindow> windows) {
+      return sizer.estimateSize(structuralKey);
+    }
+
+    @Override
     public GroupingTableEntry<K, InputT, AccumT> apply(
         Object structuralKey, @Nullable GroupingTableEntry<K, InputT, AccumT> entry) {
       if (entry == null) {
-        return createEntry(structuralKey, structuralKey, GLOBAL_WINDOWS, pendingValue);
+        return createEntry(structuralKey, GLOBAL_WINDOWS, pendingValue);
       }
       addToEntry(entry, pendingValue.getValue().getValue());
       return entry;
@@ -445,6 +447,16 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     private final WindowedGroupingTableKey lookupKey = new WindowedGroupingTableKey();
     private @Nullable Collection<? extends BoundedWindow> lastWindows;
     private int lastWindowsHash;
+
+    @Override
+    long estimateGroupingKeyWeight(
+        Object structuralKey, Collection<? extends BoundedWindow> windows) {
+      // Size structuralKey directly so Caches::weigh uses its O(1) fast paths instead of falling
+      // back to deep reflection on WindowedGroupingTableKey.
+      return sizer.estimateSize(structuralKey)
+          + WindowedGroupingTableKey.SHALLOW_SIZE_BYTES
+          + WindowedGroupingTableKey.PER_WINDOW_OVERHEAD_BYTES * windows.size();
+    }
 
     @Override
     void put(WindowedValue<KV<K, InputT>> value) {
@@ -472,7 +484,7 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
       } else {
         WindowedGroupingTableKey groupingKey =
             new WindowedGroupingTableKey(structuralKey, windows, hash);
-        lruMap.put(groupingKey, createEntry(groupingKey, structuralKey, windows, value));
+        lruMap.put(groupingKey, createEntry(structuralKey, windows, value));
       }
     }
 
