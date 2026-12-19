@@ -101,7 +101,7 @@ class DriverClassName(Enum):
   MYSQL = 'MySQL'
   POSTGRESQL = 'PostgreSQL'
   ORACLE = 'Oracle'
-  DB2 = 'Db2'
+  DB2 = 'DB2'
 
 
 ReadFromDebeziumSchema = NamedTuple(
