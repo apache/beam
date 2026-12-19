@@ -246,8 +246,9 @@ class RowModel {
     assertThat(actual, containsInAnyOrder(expected.toArray()));
   }
 
-  private static boolean unconverted(Type type) {
-    return type.typeId() == Type.TypeID.TIMESTAMP_NANO || type.typeId() == Type.TypeID.FIXED;
+  private static boolean unconverted(@Nullable Type type) {
+    return type != null
+        && (type.typeId() == Type.TypeID.TIMESTAMP_NANO || type.typeId() == Type.TypeID.FIXED);
   }
 
   /**

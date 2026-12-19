@@ -267,14 +267,17 @@ public class RewriteDataFilesActionTest {
   @Test
   public void testRewritesEveryShape() throws IOException {
     // Swap a struct's only field, so the structs in the first file hold none of the current
-    // fields. Drop a column. Then add one and drop it again, which leaves the current schema's id
-    // lower than the id of the schema that held it
+    // fields. Drop a column, one that the table's first spec partitioned by. Then add one and drop
+    // it again, which leaves the current schema's id lower than the id of the schema that held it
     Schema nested =
         new Schema(
             required(1, "id", Types.LongType.get()),
             optional(2, "data", Types.StringType.get()),
             optional(3, "s", Types.StructType.of(optional(4, "a", Types.IntegerType.get()))));
-    Table evolved = createTable("evolved", 3, nested, PartitionSpec.unpartitioned());
+    Table evolved =
+        createTable(
+            "evolved", 3, nested, PartitionSpec.builderFor(nested).identity("data").build());
+    evolved.updateSpec().removeField("data").commit();
     RowModel evolvedRows = new RowModel(warehouse, evolved);
     List<Record> records = new ArrayList<>();
     for (long id = 0; id < 1200; id++) {
