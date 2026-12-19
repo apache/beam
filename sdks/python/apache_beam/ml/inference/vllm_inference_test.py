@@ -670,18 +670,21 @@ class VLLMInferenceTest(unittest.TestCase):
           t2_finished.set()
 
       t1 = threading.Thread(target=run_t1)
-      t1.start()
-      self.assertTrue(stop_entered.wait(timeout=5))
-
-      # Enter check_connectivity while t1 holds the lock before _stop_processes
-      # clears _server_process.
       t2 = threading.Thread(target=run_t2)
-      t2.start()
-      self.assertTrue(t2_entered.wait(timeout=5))
-      self.assertFalse(t2_finished.wait(timeout=0.05))
-      allow_stop.set()
-      t1.join(timeout=5)
-      t2.join(timeout=5)
+      t1.start()
+      try:
+        self.assertTrue(stop_entered.wait(timeout=5))
+
+        # Enter check_connectivity while t1 holds the lock before
+        # _stop_processes clears _server_process.
+        t2.start()
+        self.assertTrue(t2_entered.wait(timeout=5))
+        self.assertFalse(t2_finished.wait(timeout=0.05))
+      finally:
+        allow_stop.set()
+        t1.join(timeout=5)
+        if t2.ident is not None:
+          t2.join(timeout=5)
 
       self.assertFalse(t1.is_alive())
       self.assertFalse(t2.is_alive())
@@ -752,16 +755,19 @@ class VLLMInferenceTest(unittest.TestCase):
           port_finished.set()
 
       restart_thread = threading.Thread(target=run_restart)
-      restart_thread.start()
-      self.assertTrue(stop_entered.wait(timeout=5))
-
       port_thread = threading.Thread(target=run_port_lookup)
-      port_thread.start()
-      self.assertTrue(port_entered.wait(timeout=5))
-      self.assertFalse(port_finished.wait(timeout=0.05))
-      allow_stop.set()
-      restart_thread.join(timeout=5)
-      port_thread.join(timeout=5)
+      restart_thread.start()
+      try:
+        self.assertTrue(stop_entered.wait(timeout=5))
+
+        port_thread.start()
+        self.assertTrue(port_entered.wait(timeout=5))
+        self.assertFalse(port_finished.wait(timeout=0.05))
+      finally:
+        allow_stop.set()
+        restart_thread.join(timeout=5)
+        if port_thread.ident is not None:
+          port_thread.join(timeout=5)
 
       self.assertFalse(restart_thread.is_alive())
       self.assertFalse(port_thread.is_alive())
@@ -791,9 +797,21 @@ class VLLMInferenceTest(unittest.TestCase):
       self.assertEqual(2, len(commands))
       self.assertEqual(10002, server.get_server_port())
 
-      server._stop_processes()
-      with self.assertRaisesRegex(Exception, 'Failed to start vLLM server'):
+      etcd_proc = _FakeProcess()
+      server._server_process = None
+      server._etcd_process = etcd_proc
+      expected_status = server._process_status()
+      with self.assertRaisesRegex(
+          Exception, 'Failed to start vLLM server') as ctx:
         server.check_connectivity(retries=0)
+      self.assertIn(expected_status, str(ctx.exception))
+      self.assertIsNone(server._etcd_process)
+      self.assertIsNotNone(etcd_proc.poll())
+      self.assertEqual(2, len(commands))
+
+      with self.assertRaisesRegex(Exception, 'Failed to start vLLM server'):
+        server.check_connectivity(retries=-1)
+      self.assertEqual(2, len(commands))
 
 
 if __name__ == '__main__':
