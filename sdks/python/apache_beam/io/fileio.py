@@ -613,8 +613,11 @@ def _format_shard(
     kwargs['total_shards'] = int(total_shards)
 
   if window != GlobalWindow():
-    kwargs['start'] = window.start.to_utc_datetime().isoformat()
-    kwargs['end'] = window.end.to_utc_datetime().isoformat()
+    # to_utc_isoformat() also supports bounds outside of the datetime range,
+    # such as the window of elements that have the timestamp of the end of the
+    # global window.
+    kwargs['start'] = window.start.to_utc_isoformat()
+    kwargs['end'] = window.end.to_utc_isoformat()
 
   # TODO(https://github.com/apache/beam/issues/18721): Add support for PaneInfo
   # If the PANE is the ONLY firing in the window, we don't add it.

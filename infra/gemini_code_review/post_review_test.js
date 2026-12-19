@@ -48,6 +48,7 @@ function withTempWorkspace(files, fn) {
 
 function makeHarness({ removeNotFound = false, removeError = null } = {}) {
   const reviews = [];
+  const comments = [];
   const addedLabels = [];
   const removedLabels = [];
   const calls = [];
@@ -62,6 +63,10 @@ function makeHarness({ removeNotFound = false, removeError = null } = {}) {
         },
       },
       issues: {
+        createComment: async ({ issue_number, body }) => {
+          calls.push('createComment');
+          comments.push({ issue_number, body });
+        },
         addLabels: async ({ issue_number, labels }) => {
           calls.push(`addLabels:${labels.join(',')}`);
           addedLabels.push({ issue_number, labels });
@@ -91,6 +96,7 @@ function makeHarness({ removeNotFound = false, removeError = null } = {}) {
     core,
     context,
     reviews,
+    comments,
     addedLabels,
     removedLabels,
     calls,
@@ -125,6 +131,7 @@ test('postReview: posts COMMENT summary and applies ready-for-human when 0 findi
         { issue_number: 101, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
+      assert.deepEqual(h.comments, []);
     }
   );
 });
@@ -172,6 +179,7 @@ test('postReview: posts COMMENT and applies ready-for-human when only Low/Nit fi
         { issue_number: 102, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
       assert.deepEqual(h.removedLabels, []);
+      assert.deepEqual(h.comments, []);
     }
   );
 });
@@ -214,14 +222,25 @@ test('postReview: removes ready-for-human and posts guidance when Critical, High
         assert.match(h.reviews[0].body, /ready-for-human/);
         assert.deepEqual(h.addedLabels, [
           { issue_number: 103, labels: ['reviewed-by-gemini'] },
+          { issue_number: 103, labels: ['Next Action: Author'] },
         ]);
         assert.deepEqual(h.removedLabels, [
           { issue_number: 103, name: 'ready-for-human' },
+          { issue_number: 103, name: 'Next Action: Reviewers' },
+        ]);
+        assert.deepEqual(h.comments, [
+          {
+            issue_number: 103,
+            body: 'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)',
+          },
         ]);
         assert.deepEqual(h.calls, [
           'createReview',
           'removeLabel:ready-for-human',
           'addLabels:reviewed-by-gemini',
+          'removeLabel:Next Action: Reviewers',
+          'addLabels:Next Action: Author',
+          'createComment',
         ]);
       }
     );
@@ -296,9 +315,17 @@ test('postReview: detects blocking severity prefix embedded in item.body when it
       assert.match(h.reviews[0].body, /Action required before human review/);
       assert.deepEqual(h.addedLabels, [
         { issue_number: 109, labels: ['reviewed-by-gemini'] },
+        { issue_number: 109, labels: ['Next Action: Author'] },
       ]);
       assert.deepEqual(h.removedLabels, [
         { issue_number: 109, name: 'ready-for-human' },
+        { issue_number: 109, name: 'Next Action: Reviewers' },
+      ]);
+      assert.deepEqual(h.comments, [
+        {
+          issue_number: 109,
+          body: 'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)',
+        },
       ]);
     }
   );
@@ -357,6 +384,13 @@ test('postReview: keeps ready-for-human removed if prior Critical/High/Medium bo
       assert.match(h.reviews[0].body, /dev@beam\.apache\.org/);
       assert.deepEqual(h.addedLabels, [
         { issue_number: 104, labels: ['reviewed-by-gemini'] },
+        { issue_number: 104, labels: ['Next Action: Author'] },
+      ]);
+      assert.deepEqual(h.comments, [
+        {
+          issue_number: 104,
+          body: 'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)',
+        },
       ]);
     }
   );
@@ -408,6 +442,7 @@ test('postReview: ignores reply comments and applies ready-for-human when prior 
       assert.deepEqual(h.addedLabels, [
         { issue_number: 105, labels: ['reviewed-by-gemini', 'ready-for-human'] },
       ]);
+      assert.deepEqual(h.comments, []);
     }
   );
 });
@@ -440,6 +475,7 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
         assert.equal(h1.reviews[0].event, 'COMMENT');
         assert.deepEqual(h1.addedLabels, []);
         assert.deepEqual(h1.removedLabels, []);
+        assert.deepEqual(h1.comments, []);
 
         const h2 = makeHarness();
         await postReview({
@@ -451,6 +487,7 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
         assert.equal(h2.reviews.length, 0);
         assert.deepEqual(h2.addedLabels, []);
         assert.deepEqual(h2.removedLabels, []);
+        assert.deepEqual(h2.comments, []);
         assert.match(
           h2.logs.join('\n'),
           /Would apply `reviewed-by-gemini`: false/
