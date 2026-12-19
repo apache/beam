@@ -145,6 +145,9 @@ import org.joda.time.Duration;
  *     <td> SqlTypes.TIME </td> <td> TIME </td>
  *   </tr>
  *   <tr>
+ *     <td> NullType </td> <td> UNKNOWN </td>
+ *   </tr>
+ *   <tr>
  *     <td> ITERABLE </td> <td> LIST </td>
  *   </tr>
  *   <tr>
@@ -158,7 +161,8 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime} and {@code Timestamp} are Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp} and {@code NullType} are
+ * Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *

@@ -53,6 +53,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
@@ -536,7 +537,7 @@ public class IcebergUtilsTest {
       // an unknown column only holds null, so a value fails instead of being dropped
       Schema beamSchema = Schema.of(Schema.Field.nullable("v", Schema.FieldType.STRING));
       org.apache.iceberg.Schema icebergSchema =
-          new org.apache.iceberg.Schema(optional(0, "v", Types.UnknownType.get()));
+          new org.apache.iceberg.Schema(optional(1, "v", Types.UnknownType.get()));
       Row row = Row.withSchema(beamSchema).addValue("abc").build();
       UnsupportedOperationException e =
           assertThrows(
@@ -548,6 +549,27 @@ public class IcebergUtilsTest {
       // a null value stays null
       Row nullRow = Row.withSchema(beamSchema).addValue(null).build();
       assertNull(IcebergUtils.beamRowToIcebergRecord(icebergSchema, nullRow).getField("v"));
+
+      // the column maps to a nullable NullType field and back, also inside a list or a map
+      Schema.FieldType nullType = Schema.FieldType.logicalType(new NullType()).withNullable(true);
+      Schema nullTypeSchema =
+          Schema.builder()
+              .addNullableField("v", nullType)
+              .addNullableField("l", Schema.FieldType.array(nullType))
+              .addNullableField("m", Schema.FieldType.map(Schema.FieldType.STRING, nullType))
+              .build();
+      org.apache.iceberg.Schema unknownSchema =
+          new org.apache.iceberg.Schema(
+              optional(1, "v", Types.UnknownType.get()),
+              optional(2, "l", Types.ListType.ofOptional(4, Types.UnknownType.get())),
+              optional(
+                  3,
+                  "m",
+                  Types.MapType.ofOptional(5, 6, Types.StringType.get(), Types.UnknownType.get())));
+      assertEquals(nullTypeSchema, IcebergUtils.icebergSchemaToBeamSchema(unknownSchema));
+      assertEquals(
+          unknownSchema.asStruct(),
+          IcebergUtils.beamSchemaToIcebergSchema(nullTypeSchema).asStruct());
     }
 
     @Test

@@ -892,14 +892,14 @@ public class TableSetupTest {
    */
   @Test
   public void unconvertibleColumnTypeFailsResolution() {
-    org.apache.iceberg.Schema withUnknown =
+    org.apache.iceberg.Schema withVariant =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.optional(2, "nothing", Types.UnknownType.get()));
-    TableIdentifier id = uniqueId("unknown");
-    // unknown is a format-version 3 type.
+            Types.NestedField.optional(2, "doc", Types.VariantType.get()));
+    TableIdentifier id = uniqueId("variant");
+    // variant is a format-version 3 type.
     CdcSinkTestUtils.createTable(
-        catalog, id, withUnknown, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+        catalog, id, withVariant, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
     TableSetup setup = tableSetup(cfg().build());
 
     TableSetup.TableConfigException error =
