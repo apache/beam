@@ -48,6 +48,7 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelOptClus
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelTraitSet;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.prepare.RelOptTableImpl;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.RelCollations;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.core.TableModify.Operation;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataType;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataTypeSystem;
@@ -180,6 +181,39 @@ public class BeamEnumerableConverterTest {
           BeamEnumerableConverter.toEnumerable(options, node, new AtomicBoolean());
       Enumerator<Object> enumerator = enumerable.enumerator();
 
+      assertTrue(enumerator.moveNext());
+      assertEquals(2L, enumerator.current());
+      assertFalse(enumerator.moveNext());
+      enumerator.close();
+    }
+
+    @Test
+    public void testToEnumerable_offsetOnlyWithoutLimit() {
+      Schema schema = Schema.builder().addInt64Field("id").build();
+      RelDataType type = CalciteUtils.toCalciteRowType(schema, TYPE_FACTORY);
+      ImmutableList<ImmutableList<RexLiteral>> tuples =
+          ImmutableList.of(
+              ImmutableList.of(rexBuilder.makeBigintLiteral(BigDecimal.ZERO)),
+              ImmutableList.of(rexBuilder.makeBigintLiteral(BigDecimal.ONE)),
+              ImmutableList.of(rexBuilder.makeBigintLiteral(BigDecimal.valueOf(2))));
+      BeamValuesRel valuesRel = new BeamValuesRel(cluster, type, tuples, RelTraitSet.createEmpty());
+      BeamSortRel sortRel =
+          new BeamSortRel(
+              cluster,
+              RelTraitSet.createEmpty(),
+              valuesRel,
+              RelCollations.EMPTY,
+              rexBuilder.makeExactLiteral(BigDecimal.ONE),
+              null);
+
+      assertFalse(sortRel.isLimitOnly());
+
+      Enumerable<Object> enumerable =
+          BeamEnumerableConverter.toEnumerable(options, sortRel, new AtomicBoolean());
+      Enumerator<Object> enumerator = enumerable.enumerator();
+
+      assertTrue(enumerator.moveNext());
+      assertEquals(1L, enumerator.current());
       assertTrue(enumerator.moveNext());
       assertEquals(2L, enumerator.current());
       assertFalse(enumerator.moveNext());
