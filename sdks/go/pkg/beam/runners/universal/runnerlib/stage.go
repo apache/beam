@@ -36,12 +36,16 @@ import (
 // Stage stages the worker binary and any additional files to the given
 // artifact staging endpoint. It returns the retrieval token if successful.
 func Stage(ctx context.Context, id, endpoint, binary, st string) (retrievalToken string, err error) {
+	return stage(ctx, id, endpoint, binary, st, nil)
+}
+
+func stage(ctx context.Context, id, endpoint, binary, st string, dial DialFunc) (retrievalToken string, err error) {
 	ctx = grpcx.WriteWorkerID(ctx, id)
-	cc, err := grpcx.Dial(ctx, endpoint, 2*time.Minute)
+	cc, closeFn, err := dialEndpoint(ctx, endpoint, 2*time.Minute, dial)
 	if err != nil {
 		return "", errors.WithContext(err, "connecting to artifact service")
 	}
-	defer cc.Close()
+	defer closeFn()
 
 	if err := StageViaPortableAPI(ctx, cc, binary, st); err == nil {
 		return st, nil
