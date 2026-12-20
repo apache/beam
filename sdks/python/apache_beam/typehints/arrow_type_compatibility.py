@@ -337,9 +337,12 @@ def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
       return lambda value: None if value is None else [
           convert_element(element) for element in value
       ]
-    if to_arrow and not issubclass(origin, collections.abc.Sequence):
-      # Arrow accepts sequences, but not one-shot iterators.
-      return lambda value: None if value is None else list(value)
+    if to_arrow and (origin is collections.abc.Sequence or
+                     not issubclass(origin, collections.abc.Sequence)):
+      # A worker may reconstruct an Iterable or Iterator as a Sequence.
+      # Keep sequences intact and materialize one-shot iterators for Arrow.
+      return lambda value: value if value is None or isinstance(
+          value, collections.abc.Sequence) else list(value)
   return None
 
 
@@ -462,7 +465,11 @@ class PyarrowBatchConverter(BatchConverter):
 
 def _has_generated_row(typ):
   if isinstance(typ, RowTypeConstraint):
-    typ = typ.user_type
+    # Generated row constraints have their own reducer. Look for raw
+    # generated classes nested inside field hints, e.g. list[Child].
+    return any(_has_generated_row(field) for _, field in typ._fields)
+  if isinstance(typ, typehints.TypeConstraint):
+    typ = convert_to_python_type(typ)
   return row_type._user_type_is_generated(typ) or any(
       _has_generated_row(arg) for arg in get_args(typ))
 
@@ -481,7 +488,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
   def __reduce__(self):
     # Generated classes are not importable. Recreate them from the schema
     # so the worker also registers the RowCoder for frozen dataclasses.
-    if _has_generated_row(convert_to_python_type(self._element_type)):
+    if _has_generated_row(self._element_type):
       field_type = typing_to_runner_api(self._element_type)
       return self._from_serialized_field_type, (
           field_type.SerializeToString(), )
@@ -492,7 +499,8 @@ class PyarrowArrayBatchConverter(BatchConverter):
   @staticmethod
   def _from_serialized_field_type(serialized):
     field_type = proto_utils.parse_Bytes(serialized, schema_pb2.FieldType)
-    return PyarrowArrayBatchConverter(typing_from_runner_api(field_type))
+    return PyarrowArrayBatchConverter(
+        typehints.normalize(typing_from_runner_api(field_type)))
 
   @staticmethod
   def from_typehints(element_type,

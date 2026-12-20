@@ -417,6 +417,7 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
         with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
           restored = serializer.loads(payload)
           rows = list(restored.explode_batch(batch))
+          typehints.check_constraint(restored.element_type, rows[0])
           first = rows[0] if element_type is row else rows[0][0]
           self.assertEqual(first._id, 7)
           self.assertEqual(restored.produce_batch(rows), batch)
@@ -440,6 +441,58 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
       self.assertIsInstance(rows[0], restored.element_type)
       self.assertEqual(rows[0].items[0]._id, 7)
       self.assertEqual(restored.produce_batch(rows), batch)
+
+  def test_pickle_wrapped_row_constraint(self):
+    row = row_type.RowTypeConstraint.from_fields([('city', str), ('zip', int)])
+    for hint, values in [
+        (Optional[row], [row('LA', 7), None]),
+        (Sequence[Optional[row]], [[row('LA', 7), None]]),
+    ]:
+      converter = BatchConverter.from_typehints(
+          element_type=hint, batch_type=pa.Array)
+      batch = converter.produce_batch(values)
+      for serializer in (pickle, pickler):
+        payload = serializer.dumps(converter)
+        with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+          restored = serializer.loads(payload)
+          self.assertEqual(restored, converter)
+          self.assertEqual(hash(restored), hash(converter))
+          for value in restored.explode_batch(batch):
+            typehints.check_constraint(restored.element_type, value)
+
+  @parameterized.expand([('table', pa.Table), ('array', pa.Array)])
+  def test_pickle_row_with_iterator(self, _, batch_type):
+    class Event(NamedTuple):
+      tags: Iterator[str]
+
+    hint = Event if batch_type is pa.Table else (
+        row_type.RowTypeConstraint.from_fields([('tags', Iterator[str])]))
+    converter = BatchConverter.from_typehints(
+        element_type=hint, batch_type=batch_type)
+    for serializer in (pickle, pickler):
+      payload = serializer.dumps(converter)
+      with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+        restored = serializer.loads(payload)
+        batch = restored.produce_batch([Event(iter(['a', 'b']))])
+        self.assertEqual(batch.to_pylist(), [{'tags': ['a', 'b']}])
+
+  def test_pickle_row_constraint_with_generated_child(self):
+    Child = schemas.named_tuple_from_schema(
+        schemas.named_fields_to_schema([('_id', int)]))
+
+    class Envelope(NamedTuple):
+      items: list[Child]
+
+    converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_user_type(Envelope),
+        batch_type=pa.Array)
+    batch = converter.produce_batch([Envelope([Child(7)])])
+    payload = pickle.dumps(converter)
+    with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+      restored = pickle.loads(payload)
+      row, = restored.explode_batch(batch)
+      self.assertEqual(row.items[0]._id, 7)
+      self.assertEqual(restored.produce_batch([row]), batch)
 
   def test_pickle_generated_array_row_type(self):
     address = row_type.RowTypeConstraint.from_fields([
