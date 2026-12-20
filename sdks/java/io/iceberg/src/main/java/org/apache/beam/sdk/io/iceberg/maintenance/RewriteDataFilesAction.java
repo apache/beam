@@ -22,10 +22,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Sets;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
@@ -135,20 +133,7 @@ abstract class RewriteDataFilesAction extends PTransform<PBegin, PCollection<Row
 
   /** Sets the rewrite's options, under Iceberg's option keys. A second call replaces the first. */
   RewriteDataFilesAction withOptions(Map<String, String> options) {
-    Set<String> unsupported = Sets.difference(options.keySet(), RewriteOptions.KEYS);
-    checkArgument(
-        unsupported.isEmpty(),
-        "Unsupported options %s. The supported ones are %s.",
-        unsupported,
-        RewriteOptions.KEYS);
-    for (String key : RewriteOptions.BOOLEAN_KEYS) {
-      String value = options.getOrDefault(key, "false");
-      checkArgument(
-          value.equalsIgnoreCase("true") || value.equalsIgnoreCase("false"),
-          "Option %s must be true or false, but is '%s'.",
-          key,
-          value);
-    }
+    options.forEach(RewriteOptions::check);
     return toBuilder().setOptions(ImmutableMap.copyOf(options)).build();
   }
 

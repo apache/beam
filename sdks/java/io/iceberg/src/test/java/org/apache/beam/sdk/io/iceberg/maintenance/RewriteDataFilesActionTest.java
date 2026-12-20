@@ -36,7 +36,6 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Maps;
 import com.google.common.collect.SetMultimap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -116,6 +115,7 @@ public class RewriteDataFilesActionTest {
   private static final String REWRITE_ALL = SizeBasedFileRewritePlanner.REWRITE_ALL;
   private static final String TARGET = SizeBasedFileRewritePlanner.TARGET_FILE_SIZE_BYTES;
   private static final String REMOVE_DANGLING_DELETES = RewriteDataFiles.REMOVE_DANGLING_DELETES;
+  private static final String JOB_ORDER = RewriteDataFiles.REWRITE_JOB_ORDER;
 
   private static final Schema CATEGORIZED =
       new Schema(
@@ -584,7 +584,9 @@ public class RewriteDataFilesActionTest {
     String reserved = RewriteOptions.RESERVED_PREFIX + "owner";
     Map<String, ThrowingRunnable> refusals =
         ImmutableMap.<String, ThrowingRunnable>builder()
-            .put("target-file-size", () -> rewrite.withOptions(options("target-file-size", "1")))
+            .put("'target-file-size'", () -> rewrite.withOptions(options("target-file-size", "1")))
+            .put("'512MB'", () -> rewrite.withOptions(options(TARGET, "512MB")))
+            .put("'sideways'", () -> rewrite.withOptions(options(JOB_ORDER, "sideways")))
             .put("'yes'", () -> rewrite.withOptions(options(REWRITE_ALL, "yes")))
             .put(reserved, () -> rewrite.withSnapshotProperties(ImmutableMap.of(reserved, "me")))
             .put("'lots'", () -> rewrite.withPlanAndCommitMinRam("lots"))
@@ -595,7 +597,7 @@ public class RewriteDataFilesActionTest {
           assertThrows(refusal.getKey(), IllegalArgumentException.class, refusal.getValue());
       assertThat(e.getMessage(), containsString(refusal.getKey()));
     }
-    rewrite.withOptions(Maps.toMap(RewriteOptions.KEYS, key -> "TRUE"));
+    rewrite.withOptions(options(TARGET, "3000000000", JOB_ORDER, "bytes-asc", REWRITE_ALL, "TRUE"));
   }
 
   /**
