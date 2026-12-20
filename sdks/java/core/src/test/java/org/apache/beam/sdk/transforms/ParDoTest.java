@@ -41,6 +41,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -49,6 +50,8 @@ import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -56,6 +59,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Serializable;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +69,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -89,7 +94,10 @@ import org.apache.beam.sdk.options.Default;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
+import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
+import org.apache.beam.sdk.schemas.transforms.RenameFields;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.GroupingState;
@@ -7515,15 +7523,158 @@ public class ParDoTest implements Serializable {
           fieldAccessDescriptor.getNestedFieldsAccessed().isEmpty());
     }
 
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testElementConvertersSerializeAndEvaluateDirectPaths() {
-      Schema innerSchema = Schema.builder().addInt32Field("x").build();
-      Schema nestedSchema = Schema.builder().addRowField("inner", innerSchema).build();
-      Row innerRow = Row.withSchema(innerSchema).addValue(42).build();
-      Row nonNullRow = Row.withSchema(nestedSchema).addValue(innerRow).build();
-      Row nullInnerRow = Row.attachValues(nestedSchema, (Object) null);
+    @DefaultSchema(JavaFieldSchema.class)
+    public static class LeafPojo {
+      public int x;
 
+      public LeafPojo() {}
+
+      public LeafPojo(int x) {
+        this.x = x;
+      }
+
+      @Override
+      public boolean equals(@javax.annotation.Nullable Object o) {
+        return o instanceof LeafPojo && x == ((LeafPojo) o).x;
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(x);
+      }
+    }
+
+    @DefaultSchema(JavaFieldSchema.class)
+    public static class MidPojo {
+      public LeafPojo inner;
+
+      public MidPojo() {}
+
+      public MidPojo(LeafPojo inner) {
+        this.inner = inner;
+      }
+
+      @Override
+      public boolean equals(@javax.annotation.Nullable Object o) {
+        return o instanceof MidPojo && Objects.equals(inner, ((MidPojo) o).inner);
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(inner);
+      }
+    }
+
+    @DefaultSchema(JavaFieldSchema.class)
+    public static class OuterPojo {
+      public String label;
+      public MidPojo mid;
+      public List<LeafPojo> leaves;
+      public Map<String, LeafPojo> leafMap;
+
+      public OuterPojo() {}
+
+      public OuterPojo(
+          String label, MidPojo mid, List<LeafPojo> leaves, Map<String, LeafPojo> leafMap) {
+        this.label = label;
+        this.mid = mid;
+        this.leaves = leaves;
+        this.leafMap = leafMap;
+      }
+
+      @Override
+      public boolean equals(@javax.annotation.Nullable Object o) {
+        if (!(o instanceof OuterPojo)) {
+          return false;
+        }
+        OuterPojo that = (OuterPojo) o;
+        return Objects.equals(label, that.label)
+            && Objects.equals(mid, that.mid)
+            && Objects.equals(leaves, that.leaves)
+            && Objects.equals(leafMap, that.leafMap);
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(label, mid, leaves, leafMap);
+      }
+    }
+
+    @DefaultSchema(JavaFieldSchema.class)
+    public static class FlatNonSerializablePojo {
+      public String name;
+      public int count;
+
+      public FlatNonSerializablePojo() {}
+
+      public FlatNonSerializablePojo(String name, int count) {
+        this.name = name;
+        this.count = count;
+      }
+    }
+
+    @DefaultSchema(JavaFieldSchema.class)
+    public static class AltLeafPojo {
+      public int x;
+
+      public AltLeafPojo() {}
+
+      public AltLeafPojo(int x) {
+        this.x = x;
+      }
+
+      @Override
+      public boolean equals(@javax.annotation.Nullable Object o) {
+        return o instanceof AltLeafPojo && x == ((AltLeafPojo) o).x;
+      }
+
+      @Override
+      public int hashCode() {
+        return Objects.hash(x);
+      }
+    }
+
+    private <InT, OutT> SerializableFunction<InT, OutT> singleClonedConverter(
+        DoFn<InT, ?> fn, PCollection<InT> input) {
+      DoFnSchemaInformation info =
+          SerializableUtils.clone(ParDo.getDoFnSchemaInformation(fn, input));
+      assertEquals(1, info.getElementConverters().size());
+      @SuppressWarnings("unchecked")
+      SerializableFunction<InT, OutT> converter =
+          (SerializableFunction<InT, OutT>) info.getElementConverters().get(0);
+      return converter;
+    }
+
+    @Test
+    public void testUnboxingDirectPathIdentityAndNonIdentityAndFallback() {
+      Schema innerSchema = Schema.builder().addInt32Field("x").build();
+      Schema nestedSchema =
+          Schema.builder()
+              .addRowField("inner", innerSchema)
+              .addArrayField("tags", Schema.FieldType.STRING)
+              .addMapField("counts", Schema.FieldType.STRING, Schema.FieldType.INT32)
+              .addByteArrayField("payload")
+              .build();
+      Row innerRow = Row.withSchema(innerSchema).addValue(42).build();
+      Row fullRow =
+          Row.withSchema(nestedSchema)
+              .addValues(
+                  innerRow,
+                  Arrays.asList("a", "b", "a"),
+                  ImmutableMap.of("k", 7),
+                  new byte[] {1, 2})
+              .build();
+      // Attach a null inner row bypassing Row.Builder so we can test null-intermediate
+      // short-circuit
+      // against non-nullable Integer parameter binding without SelectHelpers propagating
+      // nullability.
+      Row nullInnerRow =
+          Row.attachValues(
+              nestedSchema, null, Collections.emptyList(), ImmutableMap.of(), new byte[0]);
+      PCollection<Row> input =
+          pipeline.apply("unboxInput", Create.of(fullRow).withRowSchema(nestedSchema));
+
+      // 1. Multi-hop direct scalar path (identity conversion).
       DoFn<Row, Integer> nestedUnboxFn =
           new DoFn<Row, Integer>() {
             @ProcessElement
@@ -7532,15 +7683,12 @@ public class ParDoTest implements Serializable {
               r.output(value);
             }
           };
-      PCollection<Row> nestedInput =
-          pipeline.apply("nested", Create.of(nonNullRow).withRowSchema(nestedSchema));
-      DoFnSchemaInformation nestedInfo =
-          SerializableUtils.clone(ParDo.getDoFnSchemaInformation(nestedUnboxFn, nestedInput));
       SerializableFunction<Row, Integer> nestedConverter =
-          (SerializableFunction<Row, Integer>) nestedInfo.getElementConverters().get(0);
-      assertEquals(Integer.valueOf(42), nestedConverter.apply(nonNullRow));
+          singleClonedConverter(nestedUnboxFn, input);
+      assertEquals(Integer.valueOf(42), nestedConverter.apply(fullRow));
       assertNull(nestedConverter.apply(nullInnerRow));
 
+      // 2. Single-field selectAll primitive unboxing.
       DoFn<Row, Integer> allFieldsSinglePrimitiveFn =
           new DoFn<Row, Integer>() {
             @ProcessElement
@@ -7550,13 +7698,111 @@ public class ParDoTest implements Serializable {
           };
       PCollection<Row> singleFieldInput =
           pipeline.apply("single", Create.of(innerRow).withRowSchema(innerSchema));
-      DoFnSchemaInformation singleInfo =
-          SerializableUtils.clone(
-              ParDo.getDoFnSchemaInformation(allFieldsSinglePrimitiveFn, singleFieldInput));
       SerializableFunction<Row, Integer> singleConverter =
-          (SerializableFunction<Row, Integer>) singleInfo.getElementConverters().get(0);
+          singleClonedConverter(allFieldsSinglePrimitiveFn, singleFieldInput);
       assertEquals(Integer.valueOf(42), singleConverter.apply(innerRow));
 
+      // 3. Leaf ARRAY and MAP fields resolve via directPath (ALL leaf qualifiers allowed).
+      DoFn<Row, List<String>> arrayFn =
+          new DoFn<Row, List<String>>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("tags") List<String> tags, OutputReceiver<List<String>> r) {
+              r.output(tags);
+            }
+          };
+      SerializableFunction<Row, List<String>> arrayConverter =
+          singleClonedConverter(arrayFn, input);
+      assertEquals(Arrays.asList("a", "b", "a"), arrayConverter.apply(fullRow));
+
+      DoFn<Row, Map<String, Integer>> mapFn =
+          new DoFn<Row, Map<String, Integer>>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("counts") Map<String, Integer> counts,
+                OutputReceiver<Map<String, Integer>> r) {
+              r.output(counts);
+            }
+          };
+      SerializableFunction<Row, Map<String, Integer>> mapConverter =
+          singleClonedConverter(mapFn, input);
+      assertEquals(ImmutableMap.of("k", 7), mapConverter.apply(fullRow));
+
+      // 4. Non-identity primitive conversion (ByteBuddy converter, cold + warm after clone).
+      DoFn<Row, ByteBuffer> bytesToBufferFn =
+          new DoFn<Row, ByteBuffer>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("payload") ByteBuffer buf, OutputReceiver<ByteBuffer> r) {
+              r.output(buf);
+            }
+          };
+      SerializableFunction<Row, ByteBuffer> bufConverter =
+          singleClonedConverter(bytesToBufferFn, input);
+      assertEquals(ByteBuffer.wrap(new byte[] {1, 2}), bufConverter.apply(fullRow));
+      assertEquals(ByteBuffer.wrap(new byte[] {1, 2}), bufConverter.apply(fullRow));
+
+      DoFn<Row, Set<String>> arrayToSetFn =
+          new DoFn<Row, Set<String>>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("tags") Set<String> tags, OutputReceiver<Set<String>> r) {
+              r.output(tags);
+            }
+          };
+      SerializableFunction<Row, Set<String>> setConverter =
+          singleClonedConverter(arrayToSetFn, input);
+      assertEquals(ImmutableSet.of("a", "b"), setConverter.apply(fullRow));
+      assertEquals(ImmutableSet.of("a", "b"), setConverter.apply(fullRow));
+
+      // 5. Fallback to RowSelectorContainer when directPath == null (nested wildcard inner.*).
+      DoFn<Row, Integer> wildcardUnboxFn =
+          new DoFn<Row, Integer>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("inner.*") Integer value, OutputReceiver<Integer> r) {
+              r.output(value);
+            }
+          };
+      SerializableFunction<Row, Integer> wildcardConverter =
+          singleClonedConverter(wildcardUnboxFn, input);
+      assertEquals(Integer.valueOf(42), wildcardConverter.apply(fullRow));
+
+      // 6. Non-identity toRowFunction (POJO input) with direct primitive unboxing.
+      OuterPojo pojo =
+          new OuterPojo(
+              "lbl",
+              new MidPojo(new LeafPojo(99)),
+              Collections.singletonList(new LeafPojo(5)),
+              ImmutableMap.of("m", new LeafPojo(6)));
+      PCollection<OuterPojo> pojoInput = pipeline.apply("pojoUnbox", Create.of(pojo));
+      DoFn<OuterPojo, Integer> pojoNestedIntFn =
+          new DoFn<OuterPojo, Integer>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("mid.inner.x") Integer value, OutputReceiver<Integer> r) {
+              r.output(value);
+            }
+          };
+      SerializableFunction<OuterPojo, Integer> pojoIntConverter =
+          singleClonedConverter(pojoNestedIntFn, pojoInput);
+      assertEquals(Integer.valueOf(99), pojoIntConverter.apply(pojo));
+    }
+
+    @Test
+    public void testConversionFunctionSelectAllDirectUnboxAndFallback() {
+      Schema leafSchema = Schema.builder().addInt32Field("x").build();
+      Schema midSchema = Schema.builder().addRowField("inner", leafSchema).build();
+      Schema outerSchema = Schema.builder().addRowField("mid", midSchema).build();
+      Row leafRow = Row.withSchema(leafSchema).addValue(11).build();
+      Row midRow = Row.withSchema(midSchema).addValue(leafRow).build();
+      Row outerRow = Row.withSchema(outerSchema).addValue(midRow).build();
+      Row nullMidRow = Row.attachValues(outerSchema, (Object) null);
+
+      PCollection<Row> outerInput =
+          pipeline.apply("outerRows", Create.of(outerRow).withRowSchema(outerSchema));
+
+      // 1. selectAll on PCollection<Row> passes Row through zero-copy (assertSame + null safety).
       DoFn<Row, Row> selectAllFn =
           new DoFn<Row, Row>() {
             @FieldAccess("all")
@@ -7567,11 +7813,147 @@ public class ParDoTest implements Serializable {
               r.output(row);
             }
           };
-      DoFnSchemaInformation selectAllInfo =
-          SerializableUtils.clone(ParDo.getDoFnSchemaInformation(selectAllFn, nestedInput));
       SerializableFunction<Row, Row> selectAllConverter =
-          (SerializableFunction<Row, Row>) selectAllInfo.getElementConverters().get(0);
-      assertEquals(nonNullRow, selectAllConverter.apply(nonNullRow));
+          singleClonedConverter(selectAllFn, outerInput);
+      assertSame(outerRow, selectAllConverter.apply(outerRow));
+      assertNull(selectAllConverter.apply(null));
+
+      // 2. Multi-hop directUnboxPath (@FieldAccess("mid.inner") LeafPojo) including null parent.
+      DoFn<Row, LeafPojo> twoHopUnboxFn =
+          new DoFn<Row, LeafPojo>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("mid.inner") LeafPojo leaf, OutputReceiver<LeafPojo> r) {
+              r.output(leaf);
+            }
+          };
+      SerializableFunction<Row, LeafPojo> twoHopConverter =
+          singleClonedConverter(twoHopUnboxFn, outerInput);
+      assertEquals(new LeafPojo(11), twoHopConverter.apply(outerRow));
+      assertNull(twoHopConverter.apply(nullMidRow));
+
+      // 3. Single-field selectAll && unbox (@Element LeafPojo on 1-field {inner: ROW} schema).
+      PCollection<Row> midInput =
+          pipeline.apply("midRows", Create.of(midRow).withRowSchema(midSchema));
+      DoFn<Row, LeafPojo> singleFieldRowUnboxFn =
+          new DoFn<Row, LeafPojo>() {
+            @ProcessElement
+            public void processElement(@Element LeafPojo leaf, OutputReceiver<LeafPojo> r) {
+              r.output(leaf);
+            }
+          };
+      SerializableFunction<Row, LeafPojo> singleRowUnboxConverter =
+          singleClonedConverter(singleFieldRowUnboxFn, midInput);
+      assertEquals(new LeafPojo(11), singleRowUnboxConverter.apply(midRow));
+      assertNull(singleRowUnboxConverter.apply(Row.attachValues(midSchema, (Object) null)));
+
+      // 4. RowSelectorContainer fallbacks: non-unboxed single field (@FieldAccess("mid") Row) and
+      //    unboxed wildcard (@FieldAccess("mid.*") LeafPojo).
+      DoFn<Row, Row> selectedSubRowFn =
+          new DoFn<Row, Row>() {
+            @ProcessElement
+            public void processElement(@FieldAccess("mid") Row row, OutputReceiver<Row> r) {
+              r.output(row);
+            }
+          };
+      SerializableFunction<Row, Row> selectedSubRowConverter =
+          singleClonedConverter(selectedSubRowFn, outerInput);
+      assertEquals(outerRow, selectedSubRowConverter.apply(outerRow));
+
+      DoFn<Row, LeafPojo> wildcardRowUnboxFn =
+          new DoFn<Row, LeafPojo>() {
+            @ProcessElement
+            public void processElement(
+                @FieldAccess("mid.*") LeafPojo leaf, OutputReceiver<LeafPojo> r) {
+              r.output(leaf);
+            }
+          };
+      SerializableFunction<Row, LeafPojo> wildcardRowUnboxConverter =
+          singleClonedConverter(wildcardRowUnboxFn, outerInput);
+      assertEquals(new LeafPojo(11), wildcardRowUnboxConverter.apply(outerRow));
+
+      // 5. Non-identity toRowFunction + non-identity fromRowFunction (LeafPojo -> AltLeafPojo).
+      PCollection<LeafPojo> leafPojoInput = pipeline.apply("leafPojo", Create.of(new LeafPojo(77)));
+      DoFn<LeafPojo, AltLeafPojo> pojoToPojoFn =
+          new DoFn<LeafPojo, AltLeafPojo>() {
+            @ProcessElement
+            public void processElement(@Element AltLeafPojo alt, OutputReceiver<AltLeafPojo> r) {
+              r.output(alt);
+            }
+          };
+      SerializableFunction<LeafPojo, AltLeafPojo> pojoToPojoConverter =
+          singleClonedConverter(pojoToPojoFn, leafPojoInput);
+      assertEquals(new AltLeafPojo(77), pojoToPojoConverter.apply(new LeafPojo(77)));
+    }
+
+    @Test
+    public void testSelectAllElementRowMaterializesRowWithGettersForPojoInputs() {
+      // Non-Serializable flat POJO -> @Element Row must yield a Serializable RowWithStorage.
+      FlatNonSerializablePojo flat = new FlatNonSerializablePojo("hello", 3);
+      PCollection<FlatNonSerializablePojo> flatInput = pipeline.apply("flatPojo", Create.of(flat));
+      DoFn<FlatNonSerializablePojo, Row> flatToRowFn =
+          new DoFn<FlatNonSerializablePojo, Row>() {
+            @ProcessElement
+            public void processElement(@Element Row row, OutputReceiver<Row> r) {
+              r.output(row);
+            }
+          };
+      SerializableFunction<FlatNonSerializablePojo, Row> flatConverter =
+          singleClonedConverter(flatToRowFn, flatInput);
+      Row materializedFlat = flatConverter.apply(flat);
+      Row clonedFlat = SerializableUtils.clone(materializedFlat);
+      assertEquals(materializedFlat, clonedFlat);
+      assertEquals("hello", clonedFlat.getString("name"));
+      assertEquals(Integer.valueOf(3), clonedFlat.getInt32("count"));
+
+      // Nested POJO with ROW/List<ROW>/Map<K, ROW> -> @Element Row must return converted Rows from
+      // Row.getValues() (not raw POJOs), matching RenameFields top-level attachValues(getValues()).
+      OuterPojo outer =
+          new OuterPojo(
+              "lbl",
+              new MidPojo(new LeafPojo(12)),
+              Collections.singletonList(new LeafPojo(34)),
+              ImmutableMap.of("k", new LeafPojo(56)));
+      PCollection<OuterPojo> outerInput = pipeline.apply("outerPojo", Create.of(outer));
+      DoFn<OuterPojo, Row> outerToRowFn =
+          new DoFn<OuterPojo, Row>() {
+            @ProcessElement
+            public void processElement(@Element Row row, OutputReceiver<Row> r) {
+              r.output(row);
+            }
+          };
+      SerializableFunction<OuterPojo, Row> outerConverter =
+          singleClonedConverter(outerToRowFn, outerInput);
+      Row materializedOuter = outerConverter.apply(outer);
+      Schema outerSchema = materializedOuter.getSchema();
+      List<Object> values = materializedOuter.getValues();
+      assertTrue(values.get(outerSchema.indexOf("mid")) instanceof Row);
+      assertTrue(((List<?>) values.get(outerSchema.indexOf("leaves"))).get(0) instanceof Row);
+      assertTrue(((Map<?, ?>) values.get(outerSchema.indexOf("leafMap"))).get("k") instanceof Row);
+    }
+
+    @Test
+    @Category(NeedsRunner.class)
+    public void testRenameFieldsOnNestedPojoInputSucceeds() {
+      OuterPojo outer =
+          new OuterPojo(
+              "lbl",
+              new MidPojo(new LeafPojo(12)),
+              Collections.singletonList(new LeafPojo(34)),
+              ImmutableMap.of("k", new LeafPojo(56)));
+      PCollection<Row> renamed =
+          pipeline
+              .apply(Create.of(outer))
+              .apply(RenameFields.<OuterPojo>create().rename("label", "newLabel"));
+      PAssert.that(renamed)
+          .satisfies(
+              rows -> {
+                Row r = Iterables.getOnlyElement(rows);
+                assertEquals("lbl", r.getString("newLabel"));
+                assertEquals(Integer.valueOf(12), r.getRow("mid").getRow("inner").getInt32("x"));
+                return null;
+              });
+      pipeline.run();
     }
   }
 

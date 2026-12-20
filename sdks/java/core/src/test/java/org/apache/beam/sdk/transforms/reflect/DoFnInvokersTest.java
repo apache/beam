@@ -63,6 +63,7 @@ import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker.FakeArgumentProvider;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.TimerDeclaration;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.TimerFamilyDeclaration;
 import org.apache.beam.sdk.transforms.reflect.testhelper.DoFnInvokersTestHelper;
 import org.apache.beam.sdk.transforms.splittabledofn.HasDefaultTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.HasDefaultWatermarkEstimator;
@@ -1394,6 +1395,116 @@ public class DoFnInvokersTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> invoker.invokeOnTimer("missingTimer", "missingFamily", mockArgumentProvider));
+  }
+
+  @Test
+  public void testInvokeSingleMultipleAndPartialTimersAndTimerFamilies() {
+    // 1. Single @OnTimer (singletonMap) + cross-check with non-empty timerFamilyId (null family
+    // map).
+    final List<String> fired = new ArrayList<>();
+    DoFn<String, String> singleTimerFn =
+        new DoFn<String, String>() {
+          @TimerId("t1")
+          private final TimerSpec t1 = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+          @ProcessElement
+          public void processElement(ProcessContext c) {}
+
+          @OnTimer("t1")
+          public void onT1() {
+            fired.add("t1");
+          }
+        };
+    DoFnInvoker<String, String> singleTimerInvoker = DoFnInvokers.invokerFor(singleTimerFn);
+    singleTimerInvoker.invokeOnTimer(TimerDeclaration.PREFIX + "t1", "", mockArgumentProvider);
+    assertEquals(Arrays.asList("t1"), fired);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> singleTimerInvoker.invokeOnTimer("t1", "missingFamily", mockArgumentProvider));
+
+    // 2. Multiple @OnTimer (promotes singletonMap -> HashMap).
+    fired.clear();
+    DoFn<String, String> multiTimerFn =
+        new DoFn<String, String>() {
+          @TimerId("t1")
+          private final TimerSpec t1 = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+          @TimerId("t2")
+          private final TimerSpec t2 = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
+
+          @ProcessElement
+          public void processElement(ProcessContext c) {}
+
+          @OnTimer("t1")
+          public void onT1() {
+            fired.add("t1");
+          }
+
+          @OnTimer("t2")
+          public void onT2() {
+            fired.add("t2");
+          }
+        };
+    DoFnInvoker<String, String> multiTimerInvoker = DoFnInvokers.invokerFor(multiTimerFn);
+    multiTimerInvoker.invokeOnTimer(TimerDeclaration.PREFIX + "t1", "", mockArgumentProvider);
+    multiTimerInvoker.invokeOnTimer(TimerDeclaration.PREFIX + "t2", "", mockArgumentProvider);
+    assertEquals(Arrays.asList("t1", "t2"), fired);
+
+    // 3. Single and multiple @OnTimerFamily + cross-check with empty timerFamilyId (null timer
+    // map).
+    fired.clear();
+    DoFn<String, String> singleFamilyFn =
+        new DoFn<String, String>() {
+          @TimerFamily("f1")
+          private final TimerSpec f1 = TimerSpecs.timerMap(TimeDomain.EVENT_TIME);
+
+          @ProcessElement
+          public void processElement(ProcessContext c) {}
+
+          @OnTimerFamily("f1")
+          public void onF1() {
+            fired.add("f1");
+          }
+        };
+    DoFnInvoker<String, String> singleFamilyInvoker = DoFnInvokers.invokerFor(singleFamilyFn);
+    singleFamilyInvoker.invokeOnTimer(
+        "dyn1", TimerFamilyDeclaration.PREFIX + "f1", mockArgumentProvider);
+    assertEquals(Arrays.asList("f1"), fired);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> singleFamilyInvoker.invokeOnTimer("missingTimer", "", mockArgumentProvider));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> singleFamilyInvoker.invokeOnTimer("dyn1", "missingFamily", mockArgumentProvider));
+
+    fired.clear();
+    DoFn<String, String> multiFamilyFn =
+        new DoFn<String, String>() {
+          @TimerFamily("f1")
+          private final TimerSpec f1 = TimerSpecs.timerMap(TimeDomain.EVENT_TIME);
+
+          @TimerFamily("f2")
+          private final TimerSpec f2 = TimerSpecs.timerMap(TimeDomain.PROCESSING_TIME);
+
+          @ProcessElement
+          public void processElement(ProcessContext c) {}
+
+          @OnTimerFamily("f1")
+          public void onF1() {
+            fired.add("f1");
+          }
+
+          @OnTimerFamily("f2")
+          public void onF2() {
+            fired.add("f2");
+          }
+        };
+    DoFnInvoker<String, String> multiFamilyInvoker = DoFnInvokers.invokerFor(multiFamilyFn);
+    multiFamilyInvoker.invokeOnTimer(
+        "dyn1", TimerFamilyDeclaration.PREFIX + "f1", mockArgumentProvider);
+    multiFamilyInvoker.invokeOnTimer(
+        "dyn2", TimerFamilyDeclaration.PREFIX + "f2", mockArgumentProvider);
+    assertEquals(Arrays.asList("f1", "f2"), fired);
   }
 
   static class StableNameTestDoFn extends DoFn<Void, Void> {

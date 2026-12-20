@@ -29,6 +29,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -297,10 +299,18 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
      * DoFnInvokerBase} not by any subclass.
      */
     void addOnTimerInvoker(String timerId, OnTimerInvoker onTimerInvoker) {
-      if (this.onTimerInvokers == null) {
-        this.onTimerInvokers = Maps.newHashMap();
+      @Nullable Map<String, OnTimerInvoker> existing = this.onTimerInvokers;
+      if (existing == null) {
+        this.onTimerInvokers = Collections.singletonMap(timerId, onTimerInvoker);
+      } else {
+        if (existing.size() == 1 && !(existing instanceof HashMap)) {
+          Map<String, OnTimerInvoker> map = Maps.newHashMapWithExpectedSize(2);
+          map.putAll(existing);
+          existing = map;
+          this.onTimerInvokers = map;
+        }
+        existing.put(timerId, onTimerInvoker);
       }
-      this.onTimerInvokers.put(timerId, onTimerInvoker);
     }
 
     /**
@@ -310,10 +320,18 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
      * timer ID rather than a generated conditional branch to choose which OnTimerInvoker to invoke.
      */
     void addOnTimerFamilyInvoker(String timerFamilyId, OnTimerInvoker onTimerInvoker) {
-      if (this.onTimerFamilyInvokers == null) {
-        this.onTimerFamilyInvokers = Maps.newHashMap();
+      @Nullable Map<String, OnTimerInvoker> existing = this.onTimerFamilyInvokers;
+      if (existing == null) {
+        this.onTimerFamilyInvokers = Collections.singletonMap(timerFamilyId, onTimerInvoker);
+      } else {
+        if (existing.size() == 1 && !(existing instanceof HashMap)) {
+          Map<String, OnTimerInvoker> map = Maps.newHashMapWithExpectedSize(2);
+          map.putAll(existing);
+          existing = map;
+          this.onTimerFamilyInvokers = map;
+        }
+        existing.put(timerFamilyId, onTimerInvoker);
       }
-      this.onTimerFamilyInvokers.put(timerFamilyId, onTimerInvoker);
     }
 
     @Override
@@ -363,14 +381,14 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           (DoFnInvokerBase<InputT, OutputT, DoFn<InputT, OutputT>>)
               invokerConstructor.newInstance(fn);
 
-      if (signature.onTimerMethods() != null) {
+      if (signature.onTimerMethods() != null && !signature.onTimerMethods().isEmpty()) {
         for (OnTimerMethod onTimerMethod : signature.onTimerMethods().values()) {
           invoker.addOnTimerInvoker(
               onTimerMethod.id(), OnTimerInvokers.forTimer(fn, onTimerMethod.id()));
         }
       }
 
-      if (signature.onTimerFamilyMethods() != null) {
+      if (signature.onTimerFamilyMethods() != null && !signature.onTimerFamilyMethods().isEmpty()) {
         for (DoFnSignature.OnTimerFamilyMethod onTimerFamilyMethod :
             signature.onTimerFamilyMethods().values()) {
           invoker.addOnTimerFamilyInvoker(
