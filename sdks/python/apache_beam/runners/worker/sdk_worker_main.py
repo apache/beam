@@ -148,7 +148,10 @@ def create_harness(environment, dry_run=False):
   _worker_id = environment.get('WORKER_ID', None)
 
   try:
-    _load_main_session(semi_persistent_directory)
+    _load_main_session(
+        semi_persistent_directory,
+        save_main_session=sdk_pipeline_options.view_as(
+            SetupOptions).save_main_session)
   except LoadMainSessionException:
     exception_details = traceback.format_exc()
     _LOGGER.error(
@@ -390,15 +393,25 @@ class LoadMainSessionException(Exception):
   pass
 
 
-def _load_main_session(semi_persistent_directory):
-  """Loads a pickled main session from the path specified."""
+def _load_main_session(semi_persistent_directory, save_main_session=None):
+  """Loads a pickled main session from the path specified.
+
+  A missing session file is expected when save_main_session is False, so it is
+  logged at INFO. It stays a warning when saving is enabled or unknown (None).
+  """
   if pickler.is_currently_dill():
-    warn_msg = ' Functions defined in __main__ (interactive session) may fail.'
-    err_msg = ' Functions defined in __main__ (interactive session) will ' \
-      'almost certainly fail.'
+    warn_msg = (
+        " Functions and classes defined in __main__ (the pipeline's main "
+        "script, or an interactive session such as a notebook) may fail to "
+        "unpickle.")
+    err_msg = (
+        " Functions and classes defined in __main__ (the pipeline's main "
+        "script, or an interactive session such as a notebook) will almost "
+        "certainly fail to unpickle.")
   elif pickler.is_currently_cloudpickle():
-    warn_msg = ' User registered objects (e.g. schema, logical type) through' \
-        'registeries may not be effective'
+    warn_msg = (
+        ' User registered objects (e.g. schema, logical type) '
+        'through registries may not be effective.')
     err_msg = ''
   if semi_persistent_directory:
     session_file = os.path.join(
@@ -414,11 +427,13 @@ def _load_main_session(semi_persistent_directory):
           raise LoadMainSessionException(
               'Session file found, but empty: %s.%s' % (session_file, err_msg))
         else:
-          _LOGGER.warning('Empty session file: %s.%s', warn_msg, session_file)
+          _LOGGER.warning('Empty session file: %s.%s', session_file, warn_msg)
       else:
         pickler.load_session(session_file)
     else:
-      _LOGGER.warning('No session file found: %s.%s', warn_msg, session_file)
+      log_level = logging.INFO if save_main_session is False else logging.WARNING
+      _LOGGER.log(
+          log_level, 'No session file found: %s.%s', session_file, warn_msg)
   else:
     _LOGGER.warning('No semi_persistent_directory found: %s', warn_msg)
 

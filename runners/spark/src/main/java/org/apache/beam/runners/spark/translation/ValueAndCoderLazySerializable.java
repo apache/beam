@@ -92,6 +92,26 @@ public final class ValueAndCoderLazySerializable<T> implements Serializable {
     }
   }
 
+  static <T> int computeBufferSize(T value, Coder<T> coder) {
+    int bufferSize = 1024;
+    if (coder.isRegisterByteSizeObserverCheap(value)) {
+      try {
+        ByteSizeObserver observer = new ByteSizeObserver();
+        coder.registerByteSizeObserver(value, observer);
+        if (!observer.getIsLazy()) {
+          observer.advance();
+          if (observer.observedSize > 0) {
+            bufferSize = (int) Math.min(observer.observedSize, Integer.MAX_VALUE - 8);
+          }
+        }
+      } catch (Exception e) {
+        Throwables.throwIfUnchecked(e);
+        throw new RuntimeException(e);
+      }
+    }
+    return bufferSize;
+  }
+
   void writeCommon(OutputStream out) throws IOException {
     if (!(coderOrBytes instanceof Coder)) {
       byte[] bytes = (byte[]) coderOrBytes;
@@ -100,17 +120,7 @@ public final class ValueAndCoderLazySerializable<T> implements Serializable {
     } else {
       @SuppressWarnings("unchecked")
       Coder<T> coder = (Coder<T>) coderOrBytes;
-      int bufferSize = 1024;
-      if (coder.isRegisterByteSizeObserverCheap(value)) {
-        try {
-          ByteSizeObserver observer = new ByteSizeObserver();
-          coder.registerByteSizeObserver(value, observer);
-          bufferSize = (int) observer.observedSize;
-        } catch (Exception e) {
-          Throwables.throwIfUnchecked(e);
-          throw new RuntimeException(e);
-        }
-      }
+      int bufferSize = computeBufferSize(value, coder);
 
       ByteArrayOutputStream bytes = new ByteArrayOutputStream(bufferSize);
       try {

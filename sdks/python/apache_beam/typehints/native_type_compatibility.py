@@ -235,8 +235,10 @@ def match_dataclass_for_row(user_type):
 
 
 def _match_is_optional(user_type):
-  return _match_is_union(user_type) and sum(
-      tp is type(None) for tp in _get_args(user_type)) == 1
+  if not _match_is_union(user_type):
+    return False
+  args = _get_args(user_type)
+  return len(args) == 2 and sum(tp is type(None) for tp in args) == 1
 
 
 def extract_optional_type(user_type):
