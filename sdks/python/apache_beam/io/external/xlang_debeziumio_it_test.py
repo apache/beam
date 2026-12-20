@@ -16,6 +16,7 @@
 #
 
 import logging
+import shutil
 import subprocess
 import unittest
 
@@ -154,6 +155,7 @@ class CrossLanguageDebeziumIOExpansionTest(unittest.TestCase):
       for connector in DriverClassName:
         with self.subTest(connector=connector):
           p = beam.Pipeline()
+          self.addCleanup(shutil.rmtree, p.local_tempdir, ignore_errors=True)
           _ = p | ReadFromDebezium(
               username='user',
               password='password',
