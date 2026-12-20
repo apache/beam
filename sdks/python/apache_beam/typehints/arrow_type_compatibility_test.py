@@ -17,7 +17,9 @@
 
 """Tests for arrow_type_compatibility."""
 
+import dataclasses
 import logging
+import pickle
 import unittest
 from collections.abc import Sequence
 from typing import Any
@@ -29,6 +31,7 @@ import pytest
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.internal import pickler
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.arrow_type_compatibility import arrow_schema_from_beam_schema
@@ -218,6 +221,17 @@ class Address(NamedTuple):
   zip: Optional[int]
 
 
+@dataclasses.dataclass
+class DataclassAddress:
+  city: Optional[str]
+  zip: Optional[int]
+
+
+class DataclassPerson(NamedTuple):
+  address: Optional[DataclassAddress]
+  history: Optional[Sequence[Optional[DataclassAddress]]]
+
+
 class Person(NamedTuple):
   address: Optional[Address]
   history: Optional[Sequence[Optional[Address]]]
@@ -273,7 +287,8 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
     converter = BatchConverter.from_typehints(
         element_type=Address, batch_type=pa.Array)
 
-    exploded = list(converter.explode_batch(self.BATCH.column('address')))
+    exploded = list(
+        converter.explode_batch(self.BATCH.column('address').combine_chunks()))
 
     self.assertEqual(exploded, [Address(city='SF', zip=1), None])
     self.assertIsInstance(exploded[0], Address)
@@ -294,9 +309,101 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
     converter = BatchConverter.from_typehints(
         element_type=element_type, batch_type=pa.Array)
 
-    exploded = list(converter.explode_batch(self.BATCH.column(column)))
+    exploded = list(
+        converter.explode_batch(self.BATCH.column(column).combine_chunks()))
 
     self.assertEqual(exploded, expected)
+
+  def test_rebatch_dataclasses_inside_a_table(self):
+    converter = BatchConverter.from_typehints(
+        element_type=DataclassPerson, batch_type=pa.Table)
+    rows = list(converter.explode_batch(self.BATCH))
+    self.assertIsInstance(rows[0].address, DataclassAddress)
+    self.assertIsInstance(rows[0].history[0], DataclassAddress)
+    self.assertEqual(
+        converter.produce_batch(rows).to_pylist(), self.BATCH.to_pylist())
+
+  @parameterized.expand([
+      ('direct', DataclassAddress, 'address'),
+      ('nested', DataclassPerson, None),
+      (
+          'optional_list',
+          Optional[Sequence[Optional[DataclassAddress]]],
+          'history'),
+  ])
+  def test_rebatch_dataclasses_in_an_array(self, _, element_type, column):
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    batch = (
+        self.BATCH.column(column).combine_chunks() if column else pa.array(
+            self.BATCH.to_pylist()))
+    rows = list(converter.explode_batch(batch))
+    self.assertEqual(
+        converter.produce_batch(rows).to_pylist(), batch.to_pylist())
+
+  def test_produce_array_accepts_tuple_and_dict_inputs(self):
+    converter = BatchConverter.from_typehints(
+        element_type=DataclassAddress, batch_type=pa.Array)
+    batch = converter.produce_batch([('SF', 1), {'city': 'NY'}, None])
+    self.assertEqual(
+        batch.to_pylist(), [
+            {
+                'city': 'SF', 'zip': 1
+            },
+            {
+                'city': 'NY', 'zip': None
+            },
+            None,
+        ])
+
+  def test_pickle_table_converter(self):
+    converter = BatchConverter.from_typehints(
+        element_type=Person, batch_type=pa.Table)
+    for serializer in (pickle, pickler):
+      restored = serializer.loads(serializer.dumps(converter))
+      person, _ = restored.explode_batch(self.BATCH)
+      self.assertIsInstance(person, restored.element_type.user_type)
+      self.assertEqual(person.address.city, 'SF')
+      self.assertEqual(person.history[0].zip, 2)
+
+  @parameterized.expand([
+      ('row', Address, 'address'),
+      ('optional', Optional[Address], 'address'),
+      ('sequence', Sequence[Optional[Address]], 'history'),
+  ])
+  def test_pickle_array_converter(self, _, element_type, column):
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    restored = pickle.loads(pickle.dumps(converter))
+    batch = self.BATCH.column(column).combine_chunks()
+    self.assertEqual(
+        list(restored.explode_batch(batch)),
+        list(converter.explode_batch(batch)))
+
+  def test_pickle_generated_array_row_type(self):
+    address = row_type.RowTypeConstraint.from_fields([
+        ('city', Optional[str]),
+        ('zip', Optional[int]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=address, batch_type=pa.Array)
+    batch = self.BATCH.column('address').combine_chunks()
+    for serializer in (pickler, pickle):
+      restored = serializer.loads(serializer.dumps(converter))
+      first, second = restored.explode_batch(batch)
+      self.assertIsInstance(first, restored.element_type.user_type)
+      self.assertEqual(first.city, 'SF')
+      self.assertIsNone(second)
+
+  @parameterized.expand([('set', set[Address]), ('frozen', frozenset[Address])])
+  def test_rows_in_array_backed_collections(self, _, element_type):
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    batch = self.BATCH.column('history').combine_chunks()
+    first, second = converter.explode_batch(batch)
+    self.assertIsInstance(first[0], Address)
+    self.assertEqual(first, [Address(city='NY', zip=2), None])
+    self.assertIsNone(second)
 
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):

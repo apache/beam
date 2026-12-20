@@ -421,6 +421,22 @@ class TestParquet(unittest.TestCase):
             | Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
+  def test_rebatch_nested_rows_with_underscored_fields(self):
+    # A field starting with an underscore requires a generated dataclass.
+    with TemporaryDirectory() as tmp_dirname:
+      src = os.path.join(tmp_dirname, 'source.parquet')
+      dest = os.path.join(tmp_dirname, 'out')
+      data = [{'contact': {'address': {'_id': 1}}}, {'contact': None}]
+      pq.write_table(pa.Table.from_pylist(data), src)
+      with TestPipeline() as p:
+        _ = (
+            p
+            | ReadFromParquet(src, as_rows=True)
+            | beam.Filter(lambda row: row.contact is not None)
+            | WriteToParquet(dest, num_shards=1))
+      output, = glob.glob(dest + '*')
+      self.assertEqual(pq.read_table(output).to_pylist(), data[:1])
+
   def test_read_as_rows_with_nested_structs(self):
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'nested.parquet')

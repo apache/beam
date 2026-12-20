@@ -301,41 +301,41 @@ def _arrow_type_from_beam_fieldtype(
   return output_arrow_type
 
 
-def _from_arrow_value_fn(typ) -> Optional[Callable[[Any], Any]]:
-  """Returns a function that turns a value from ``pa.Scalar.as_py`` into
-  ``typ``, or None if the value needs no conversion.
+def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
+  """Build a converter for nested rows, or None for values Arrow handles.
 
-  ``as_py`` returns structs as dicts, so nested rows are built from those
-  dicts, including rows in optional fields and in lists.
+  Structs come back from as_py() as dictionaries. In the other direction
+  Arrow accepts NamedTuples directly, but not dataclasses (including Beam
+  rows generated for field names starting with an underscore).
   """
   if isinstance(typ, RowTypeConstraint):
-    return _row_from_dict_fn(typ.user_type, typ._fields)
+    return _row_value_fn(typ.user_type, typ._fields, to_arrow)
   if match_is_named_tuple(typ):
-    return _row_from_dict_fn(
-        typ, [(name, typ.__annotations__[name]) for name in typ._fields])
+    return _row_value_fn(
+        typ, [(name, typ.__annotations__[name]) for name in typ._fields],
+        to_arrow)
   if match_dataclass_for_row(typ):
-    return _row_from_dict_fn(
-        typ, [(field.name, field.type) for field in dataclasses.fields(typ)])
+    return _row_value_fn(
+        typ, [(field.name, field.type) for field in dataclasses.fields(typ)],
+        to_arrow)
 
   # BatchConverter.from_typehints normalizes typing hints to Beam ones.
   if isinstance(typ, typehints.UnionConstraint):
     origin, args = Union, tuple(typ.union_types)
-  elif isinstance(typ,
-                  (typehints.ListConstraint,
-                   typehints.ABCSequenceTypeConstraint,
-                   typehints.IterableTypeConstraint)):
+  elif isinstance(typ, typehints.SequenceTypeConstraint) and not isinstance(
+      typ, typehints.TupleSequenceConstraint):
     origin, args = list, (typ.inner_type, )
   else:
     origin, args = get_origin(typ), get_args(typ)
   if origin is Union:
     not_none = [arg for arg in args if arg is not type(None)]
-    return _from_arrow_value_fn(not_none[0]) if len(not_none) == 1 else None
-  if origin in (list,
-                Sequence,
-                collections.abc.MutableSequence,
-                collections.abc.Iterable,
-                collections.abc.Collection) and args:
-    convert_element = _from_arrow_value_fn(args[0])
+    return (
+        _arrow_value_fn(not_none[0], to_arrow=to_arrow)
+        if len(not_none) == 1 else None)
+  if (args and isinstance(origin, type) and
+      issubclass(origin, collections.abc.Iterable) and
+      not issubclass(origin, (str, bytes, tuple, collections.abc.Mapping))):
+    convert_element = _arrow_value_fn(args[0], to_arrow=to_arrow)
     if convert_element is not None:
       return lambda value: None if value is None else [
           convert_element(element) for element in value
@@ -343,20 +343,34 @@ def _from_arrow_value_fn(typ) -> Optional[Callable[[Any], Any]]:
   return None
 
 
-def _row_from_dict_fn(user_type, fields) -> Callable[[Any], Any]:
-  converters = [(name, convert)
-                for name, convert in ((name, _from_arrow_value_fn(typ))
-                                      for name, typ in fields)
-                if convert is not None]
+def _row_value_fn(user_type, fields, to_arrow):
+  converters = []
+  for name, typ in fields:
+    convert_field = _arrow_value_fn(typ, to_arrow=to_arrow)
+    if convert_field is not None:
+      converters.append((name, convert_field))
+
+  if to_arrow and not converters and not dataclasses.is_dataclass(user_type):
+    return None
 
   def convert(value):
     if value is None:
       return None
-    # A struct read with only some of its columns lacks the others.
-    values = {name: value.get(name) for name, _ in fields}
+    if not to_arrow:
+      # A struct read with only some of its columns lacks the others.
+      values = {name: value.get(name) for name, _ in fields}
+    elif isinstance(value, dict):
+      values = value.copy()
+    elif isinstance(value, tuple):
+      # Preserve Arrow's positional handling, including plain tuples.
+      if len(value) != len(fields):
+        return value
+      values = {field[0]: item for field, item in zip(fields, value)}
+    else:
+      values = {name: getattr(value, name) for name, _ in fields}
     for name, convert_field in converters:
-      values[name] = convert_field(values[name])
-    return user_type(**values)
+      values[name] = convert_field(values.get(name))
+    return values if to_arrow else user_type(**values)
 
   return convert
 
@@ -368,12 +382,15 @@ class PyarrowBatchConverter(BatchConverter):
     arrow_schema = arrow_schema_from_beam_schema(self._beam_schema)
 
     self._arrow_schema = arrow_schema
-    self._field_converters = [
-        (name, convert)
-        for name, convert in ((name, _from_arrow_value_fn(typ))
-                              for name, typ in self._element_type._fields)
-        if convert is not None
-    ]
+    self._from_arrow = []
+    self._to_arrow = {}
+    for name, typ in self._element_type._fields:
+      from_arrow = _arrow_value_fn(typ)
+      if from_arrow is not None:
+        self._from_arrow.append((name, from_arrow))
+      to_arrow = _arrow_value_fn(typ, to_arrow=True)
+      if to_arrow is not None:
+        self._to_arrow[name] = to_arrow
 
   @staticmethod
   def from_typehints(element_type,
@@ -391,11 +408,14 @@ class PyarrowBatchConverter(BatchConverter):
     return PyarrowBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    arrays = [
-        pa.array([getattr(el, name) for el in elements],
-                 type=self._arrow_schema.field(name).type)
-        for name, _ in self._element_type._fields
-    ]
+    arrays = []
+    for name, _ in self._element_type._fields:
+      convert = self._to_arrow.get(name)
+      if convert is None:
+        values = [getattr(el, name) for el in elements]
+      else:
+        values = [convert(getattr(el, name)) for el in elements]
+      arrays.append(pa.array(values, type=self._arrow_schema.field(name).type))
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
@@ -405,7 +425,7 @@ class PyarrowBatchConverter(BatchConverter):
           name: val.as_py()
           for name, val in zip(self._arrow_schema.names, row_values)
       }
-      for name, convert in self._field_converters:
+      for name, convert in self._from_arrow:
         values[name] = convert(values[name])
       yield self._element_type.user_type(**values)
 
@@ -436,7 +456,12 @@ class PyarrowArrayBatchConverter(BatchConverter):
     self._element_type = element_type
     beam_fieldtype = typing_to_runner_api(element_type)
     self._arrow_type = _arrow_type_from_beam_fieldtype(beam_fieldtype)
-    self._convert = _from_arrow_value_fn(element_type)
+    self._from_arrow = _arrow_value_fn(element_type)
+    self._to_arrow = _arrow_value_fn(element_type, to_arrow=True)
+
+  def __reduce__(self):
+    # Rebuild the converters from the deserialized row type.
+    return PyarrowArrayBatchConverter, (self._element_type, )
 
   @staticmethod
   def from_typehints(element_type,
@@ -446,16 +471,18 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
+    if self._to_arrow is not None:
+      elements = map(self._to_arrow, elements)
     return pa.array(list(elements), type=self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
-    if self._convert is None:
+    if self._from_arrow is None:
       for val in batch:
         yield val.as_py()
     else:
       for val in batch:
-        yield self._convert(val.as_py())
+        yield self._from_arrow(val.as_py())
 
   def combine_batches(self, batches: list[pa.Array]):
     return pa.concat_arrays(batches)
