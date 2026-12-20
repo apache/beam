@@ -19,16 +19,11 @@
 
 use std::sync::Arc;
 
-use beam_core::schema::{FieldType, FieldValue, Row, Schema, SchemaError, TypeInfo};
+use beam_core::schema::{
+    FieldType, FieldValue, Row, Schema, SchemaError, SchemaOption, TypeInfo, TypedValue,
+};
 
-fn id_and_name() -> Arc<Schema> {
-    Arc::new(
-        Schema::builder()
-            .field("id", FieldType::int64())
-            .nullable_field("name", FieldType::string())
-            .build(),
-    )
-}
+use super::common::id_and_name;
 
 #[test]
 fn row_new_exposes_schema_values_and_slot_lookups() {
@@ -67,126 +62,6 @@ fn row_new_rejects_too_few_and_too_many_values() {
             actual: 3,
         })
     );
-}
-
-#[test]
-fn row_builder_positional_sets_values_and_nulls() {
-    let schema = Arc::new(
-        Schema::builder()
-            .field("a", FieldType::int32())
-            .field("b", FieldType::string())
-            .nullable_field("c", FieldType::boolean())
-            .build(),
-    );
-    let row = Row::builder(schema)
-        .with_value(123i32)
-        .with_value("hello")
-        .with_null()
-        .build()
-        .expect("positional row builds");
-
-    assert_eq!(row.get_i32("a"), Ok(Some(123)));
-    assert_eq!(row.get_string("b"), Ok(Some("hello")));
-    assert_eq!(row.get_bool("c"), Ok(None));
-}
-
-#[test]
-fn row_builder_positional_rejects_wrong_count_including_empty_builder() {
-    let all_nullable = Arc::new(
-        Schema::builder()
-            .nullable_field("a", FieldType::int64())
-            .nullable_field("b", FieldType::string())
-            .build(),
-    );
-    assert_eq!(
-        Row::builder(all_nullable).build(),
-        Err(SchemaError::ValueCountMismatch {
-            expected: 2,
-            actual: 0,
-        })
-    );
-}
-
-#[test]
-fn row_builder_positional_rejects_null_for_non_nullable_field() {
-    let err = Row::builder(id_and_name()).with_null().with_null().build();
-    assert_eq!(
-        err,
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64 (field 'id')".to_string(),
-        })
-    );
-}
-
-#[test]
-fn row_builder_named_orders_fields_and_defaults_omitted_nullable_to_null() {
-    let row = Row::builder(id_and_name())
-        .with_named("id", Some(7i64))
-        .build()
-        .expect("named row builds");
-    assert_eq!(row.values(), &[Some(FieldValue::Int64(7)), None]);
-}
-
-#[test]
-fn row_builder_named_overwrites_duplicate_field_and_accepts_explicit_null() {
-    let row = Row::builder(id_and_name())
-        .with_named("name", Some("Alice"))
-        .with_named("name", None::<&str>)
-        .with_named("id", Some(10i64))
-        .build()
-        .expect("explicit null on nullable field succeeds");
-    assert_eq!(row.values(), &[Some(FieldValue::Int64(10)), None]);
-}
-
-#[test]
-fn row_builder_named_rejects_omitted_or_null_non_nullable_field() {
-    let schema = Arc::new(
-        Schema::builder()
-            .field("req_int", FieldType::int64())
-            .field("req_str", FieldType::string())
-            .build(),
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_named("req_int", Some(10i64))
-            .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "STRING (field 'req_str')".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(schema)
-            .with_named("req_int", None::<i64>)
-            .with_named("req_str", Some("ok"))
-            .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64 (field 'req_int')".to_string(),
-        })
-    );
-}
-
-#[test]
-fn row_builder_named_reports_unknown_field_before_missing_required_field() {
-    let err = Row::builder(id_and_name())
-        .with_named("zeta", Some("z"))
-        .with_named("di", Some(1i64))
-        .build();
-    assert_eq!(err, Err(SchemaError::FieldNotFound("di".to_string())));
-}
-
-#[test]
-fn row_builder_rejects_mixed_positional_and_named_values() {
-    let positional_then_named = Row::builder(id_and_name())
-        .with_value(1i64)
-        .with_named("name", Some("a"))
-        .build();
-    assert_eq!(positional_then_named, Err(SchemaError::MixedRowBuilder));
-
-    let named_then_positional = Row::builder(id_and_name())
-        .with_named("id", Some(1i64))
-        .with_null()
-        .build();
-    assert_eq!(named_then_positional, Err(SchemaError::MixedRowBuilder));
 }
 
 #[test]
@@ -393,8 +268,211 @@ fn typed_getters_reject_unknown_field_and_mismatched_values() {
         Err(SchemaError::TypeMismatch {
             field: "map".to_string(),
             expected: "ARRAY or ITERABLE".to_string(),
-            actual: "MAP".to_string(),
+            actual: "MAP<STRING, INT64>".to_string(),
         })
+    );
+}
+
+#[test]
+fn typed_getters_check_schema_type_even_when_slot_holds_some() {
+    let logical_ts = FieldType::logical(
+        "beam:logical_type:millis_instant:v1",
+        Vec::new(),
+        FieldType::int64(),
+    );
+    let schema = Arc::new(
+        Schema::builder()
+            .nullable_field("id", FieldType::int64())
+            .field("ts", logical_ts)
+            .build(),
+    );
+    let mismatched_str = Row::new(
+        Arc::clone(&schema),
+        vec![
+            Some(FieldValue::from("oops")),
+            Some(FieldValue::Int64(1_000)),
+        ],
+    )
+    .expect("Row::new checks count only");
+    assert_eq!(
+        mismatched_str.get_string("id"),
+        Err(SchemaError::TypeMismatch {
+            field: "id".to_string(),
+            expected: "STRING".to_string(),
+            actual: "INT64?".to_string(),
+        })
+    );
+    assert_eq!(
+        mismatched_str.get_i64("id"),
+        Err(SchemaError::TypeMismatch {
+            field: "id".to_string(),
+            expected: "INT64".to_string(),
+            actual: "STRING".to_string(),
+        })
+    );
+    assert_eq!(mismatched_str.get_i64("ts"), Ok(Some(1_000)));
+    assert_eq!(
+        mismatched_str.get_string("ts"),
+        Err(SchemaError::TypeMismatch {
+            field: "ts".to_string(),
+            expected: "STRING".to_string(),
+            actual: "LOGICAL<beam:logical_type:millis_instant:v1>".to_string(),
+        })
+    );
+
+    let narrowed_int = Row::new(
+        schema,
+        vec![Some(FieldValue::Int32(42)), Some(FieldValue::Int64(0))],
+    )
+    .expect("Row::new checks count only");
+    assert_eq!(
+        narrowed_int.get_i32("id"),
+        Err(SchemaError::TypeMismatch {
+            field: "id".to_string(),
+            expected: "INT32".to_string(),
+            actual: "INT64?".to_string(),
+        })
+    );
+    assert_eq!(
+        narrowed_int.get_i64("id"),
+        Err(SchemaError::TypeMismatch {
+            field: "id".to_string(),
+            expected: "INT64".to_string(),
+            actual: "INT32".to_string(),
+        })
+    );
+}
+
+#[test]
+fn widening_getters_reject_cross_mismatched_schema_and_value_variants() {
+    let schema = Arc::new(
+        Schema::builder()
+            .field("i32_col", FieldType::int32())
+            .field("i64_col", FieldType::int64())
+            .field("f32_col", FieldType::float())
+            .field("f64_col", FieldType::double())
+            .build(),
+    );
+    let swapped = Row::new(
+        schema,
+        vec![
+            Some(FieldValue::Int64(i64::MAX)),
+            Some(FieldValue::Int32(7)),
+            Some(FieldValue::Double(1e300)),
+            Some(FieldValue::Float(1.5)),
+        ],
+    )
+    .expect("Row::new checks count only");
+    assert_eq!(
+        swapped.get_i64("i32_col"),
+        Err(SchemaError::TypeMismatch {
+            field: "i32_col".to_string(),
+            expected: "INT32".to_string(),
+            actual: "INT64".to_string(),
+        })
+    );
+    assert_eq!(
+        swapped.get_i64("i64_col"),
+        Err(SchemaError::TypeMismatch {
+            field: "i64_col".to_string(),
+            expected: "INT64".to_string(),
+            actual: "INT32".to_string(),
+        })
+    );
+    assert_eq!(
+        swapped.get_f64("f32_col"),
+        Err(SchemaError::TypeMismatch {
+            field: "f32_col".to_string(),
+            expected: "FLOAT".to_string(),
+            actual: "DOUBLE".to_string(),
+        })
+    );
+    assert_eq!(
+        swapped.get_f64("f64_col"),
+        Err(SchemaError::TypeMismatch {
+            field: "f64_col".to_string(),
+            expected: "DOUBLE".to_string(),
+            actual: "FLOAT".to_string(),
+        })
+    );
+}
+
+#[test]
+fn typed_getters_reject_null_in_non_nullable_field_from_row_new() {
+    let schema = id_and_name();
+    let corrupt = Row::new(schema, vec![None, None]).expect("Row::new checks count only");
+    assert_eq!(
+        corrupt.get_i64("id"),
+        Err(SchemaError::UnexpectedNull {
+            expected: "INT64 (field 'id')".to_string(),
+        })
+    );
+    assert_eq!(corrupt.get_string("name"), Ok(None));
+}
+
+#[test]
+fn get_row_checks_nested_schema_by_pointer_and_structural_equality() {
+    let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
+    let outer = Arc::new(
+        Schema::builder()
+            .field("child", FieldType::row(Arc::clone(&inner)))
+            .build(),
+    );
+
+    let distinct_equal = Arc::new((*inner).clone());
+    let equal_child = Row::builder(distinct_equal)
+        .with_value(7i32)
+        .build()
+        .expect("equal child");
+    let ok_outer = Row::new(
+        Arc::clone(&outer),
+        vec![Some(FieldValue::Row(equal_child.clone()))],
+    )
+    .expect("Row::new");
+    assert_eq!(ok_outer.get_row("child"), Ok(Some(&equal_child)));
+
+    let other_schema = Arc::new(Schema::builder().field("y", FieldType::string()).build());
+    let wrong_child = Row::builder(other_schema)
+        .with_value("bad")
+        .build()
+        .expect("wrong child");
+    let bad_outer = Row::new(outer, vec![Some(FieldValue::Row(wrong_child))]).expect("Row::new");
+    assert_eq!(
+        bad_outer.get_row("child"),
+        Err(SchemaError::TypeMismatch {
+            field: "child".to_string(),
+            expected: FieldType::row(inner).type_info.to_string(),
+            actual: "ROW".to_string(),
+        })
+    );
+
+    let nan_opt = SchemaOption::new(
+        "nan",
+        TypedValue::new(FieldType::double(), Some(FieldValue::Double(f64::NAN))).expect("nan"),
+    );
+    let nan_inner = Arc::new(
+        Schema::builder()
+            .field("id", FieldType::int64())
+            .option(nan_opt)
+            .build(),
+    );
+    let nan_outer = Arc::new(
+        Schema::builder()
+            .field("child", FieldType::row(Arc::clone(&nan_inner)))
+            .build(),
+    );
+    let nan_child = Row::builder(nan_inner)
+        .with_value(9i64)
+        .build()
+        .expect("nan child");
+    let nan_row = Row::new(nan_outer, vec![Some(FieldValue::Row(nan_child))]).expect("Row::new");
+    assert_eq!(
+        nan_row
+            .get_row("child")
+            .expect("shared Arc<Schema> with NaN matches by pointer")
+            .expect("some")
+            .get_i64("id"),
+        Ok(Some(9))
     );
 }
 
@@ -451,10 +529,4 @@ fn field_value_display_formats_scalars_bytes_and_containers() {
             .is_empty()
     );
     assert!(!FieldValue::Row(inner).to_string().is_empty());
-}
-
-#[test]
-fn row_builder_implements_debug() {
-    let builder = Row::builder(id_and_name()).with_value(1i64);
-    assert!(!format!("{builder:?}").is_empty());
 }

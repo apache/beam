@@ -20,42 +20,11 @@
 use std::sync::Arc;
 
 use beam_core::schema::{
-    AtomicType, Field, FieldType, FieldValue, Row, Schema, SchemaError, SchemaOption, TypeInfo,
-    TypedValue,
+    AtomicType, FieldType, FieldValue, Row, Schema, SchemaError, SchemaOption, TypeInfo, TypedValue,
 };
 use beam_model::pipeline as proto;
-use prost::Message;
 
-fn decode_option_value(
-    field_type: proto::FieldType,
-    value: Option<proto::FieldValue>,
-) -> TypedValue {
-    let raw = proto::Schema {
-        options: vec![proto::Option {
-            name: "opt".to_string(),
-            r#type: Some(field_type),
-            value,
-        }],
-        ..Default::default()
-    };
-    let schema = Schema::from_proto_bytes(&raw.encode_to_vec()).expect("schema decodes");
-    schema.options.into_iter().next().expect("option").value
-}
-
-fn proto_atomic_type(atomic: proto::AtomicType, nullable: bool) -> proto::FieldType {
-    proto::FieldType {
-        nullable,
-        type_info: Some(proto::field_type::TypeInfo::AtomicType(atomic as i32)),
-    }
-}
-
-fn proto_atomic_value(value: proto::atomic_type_value::Value) -> proto::FieldValue {
-    proto::FieldValue {
-        field_value: Some(proto::field_value::FieldValue::AtomicValue(
-            proto::AtomicTypeValue { value: Some(value) },
-        )),
-    }
-}
+use super::common::{decode_option_value, proto_atomic_type};
 
 #[test]
 fn typed_value_round_trips_all_atomic_types_and_integer_bounds() {
@@ -122,28 +91,6 @@ fn typed_value_handles_nullable_and_rejects_non_nullable_null() {
 }
 
 #[test]
-fn typed_value_equality_matches_rust_null_and_empty_proto_null() {
-    let nullable_str = FieldType::nullable_atomic(AtomicType::String);
-    let rust_null = TypedValue::new(nullable_str.clone(), None).expect("null");
-    let java_proto_null = decode_option_value(
-        proto_atomic_type(proto::AtomicType::String, true),
-        Some(proto::FieldValue { field_value: None }),
-    );
-    let non_null_a = TypedValue::new(nullable_str.clone(), Some(FieldValue::from("a"))).expect("a");
-    let non_null_b = TypedValue::new(nullable_str, Some(FieldValue::from("b"))).expect("b");
-    let nullable_int_null =
-        TypedValue::new(FieldType::nullable_atomic(AtomicType::Int64), None).expect("int null");
-
-    assert_eq!(rust_null, java_proto_null);
-    assert_eq!(java_proto_null, rust_null);
-    assert_ne!(rust_null, non_null_a);
-    assert_ne!(java_proto_null, non_null_a);
-    assert_ne!(non_null_a, non_null_b);
-    assert_ne!(rust_null, nullable_int_null);
-    assert_eq!(java_proto_null.value(), Ok(None));
-}
-
-#[test]
 fn typed_value_round_trips_array_and_iterable_and_rejects_wrong_element() {
     let element = FieldType::int32().with_nullable(true);
     let items = FieldValue::Array(vec![
@@ -180,6 +127,34 @@ fn typed_value_round_trips_array_and_iterable_and_rejects_wrong_element() {
             actual: "BOOLEAN".to_string(),
         })
     );
+    assert_eq!(
+        TypedValue::new(
+            FieldType::array(FieldType::int32()),
+            Some(FieldValue::Array(vec![None])),
+        ),
+        Err(SchemaError::UnexpectedNull {
+            expected: "INT32".to_string(),
+        })
+    );
+    assert_eq!(
+        TypedValue::new(
+            FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
+            Some(FieldValue::Int32(5)),
+        ),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: "ITERABLE<INT32>".to_string(),
+            actual: "INT32".to_string(),
+        })
+    );
+    assert_eq!(
+        TypedValue::new(
+            FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
+            Some(FieldValue::Array(vec![None])),
+        ),
+        Err(SchemaError::UnexpectedNull {
+            expected: "INT32".to_string(),
+        })
+    );
 }
 
 #[test]
@@ -201,49 +176,46 @@ fn typed_value_round_trips_map_and_rejects_invalid_entries() {
             expected: "INT64".to_string(),
         })
     );
-}
-
-#[test]
-fn typed_value_map_rejects_missing_and_empty_proto_keys_as_null_map_key() {
-    let map_proto_type = proto::FieldType {
-        nullable: false,
-        type_info: Some(proto::field_type::TypeInfo::MapType(Box::new(
-            proto::MapType {
-                key_type: Some(Box::new(proto_atomic_type(
-                    proto::AtomicType::String,
-                    false,
-                ))),
-                value_type: Some(Box::new(proto_atomic_type(proto::AtomicType::Int64, true))),
-            },
-        ))),
-    };
-    let map_with_key = |key: Option<proto::FieldValue>| {
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::MapValue(
-                proto::MapTypeValue {
-                    entries: vec![proto::MapTypeEntry {
-                        key,
-                        value: Some(proto_atomic_value(proto::atomic_type_value::Value::Int64(
-                            1,
-                        ))),
-                    }],
-                },
-            )),
+    assert_eq!(
+        TypedValue::new(
+            FieldType::map(FieldType::string(), FieldType::int64()),
+            Some(FieldValue::Map(vec![(
+                FieldValue::Int32(1),
+                Some(FieldValue::Int64(2)),
+            )])),
+        ),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: "STRING".to_string(),
+            actual: "INT32".to_string(),
         })
-    };
-
-    let absent_key = decode_option_value(map_proto_type.clone(), map_with_key(None));
-    assert_eq!(absent_key.value(), Err(SchemaError::NullMapKey));
-
-    let empty_key = decode_option_value(
-        map_proto_type,
-        map_with_key(Some(proto::FieldValue { field_value: None })),
     );
-    assert_eq!(empty_key.value(), Err(SchemaError::NullMapKey));
+    assert_eq!(
+        TypedValue::new(
+            FieldType::map(FieldType::string(), FieldType::int64()),
+            Some(FieldValue::Map(vec![(
+                FieldValue::from("k"),
+                Some(FieldValue::from("v")),
+            )])),
+        ),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: "INT64".to_string(),
+            actual: "STRING".to_string(),
+        })
+    );
+    assert_eq!(
+        TypedValue::new(
+            FieldType::map(FieldType::string(), FieldType::int64()),
+            Some(FieldValue::from("not-a-map")),
+        ),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: "MAP<STRING, INT64>".to_string(),
+            actual: "STRING".to_string(),
+        })
+    );
 }
 
 #[test]
-fn typed_value_round_trips_nested_row_and_rejects_schema_or_count_mismatch() {
+fn typed_value_round_trips_nested_row_and_rejects_schema_or_field_mismatch() {
     let inner = Arc::new(
         Schema::builder()
             .field("precision", FieldType::int32())
@@ -276,7 +248,7 @@ fn typed_value_round_trips_nested_row_and_rejects_schema_or_count_mismatch() {
         .with_value(1i64)
         .build()
         .expect("other row");
-    let expected_row_type = FieldType::row(inner);
+    let expected_row_type = FieldType::row(Arc::clone(&inner));
     assert_eq!(
         TypedValue::new(expected_row_type.clone(), Some(FieldValue::Row(wrong_row))),
         Err(SchemaError::ValueTypeMismatch {
@@ -284,36 +256,35 @@ fn typed_value_round_trips_nested_row_and_rejects_schema_or_count_mismatch() {
             actual: "ROW".to_string(),
         })
     );
-
-    let proto_row_type = proto::FieldType {
-        nullable: false,
-        type_info: Some(proto::field_type::TypeInfo::RowType(proto::RowType {
-            schema: Some(proto::Schema {
-                fields: vec![proto::Field {
-                    name: "a".to_string(),
-                    r#type: Some(proto_atomic_type(proto::AtomicType::Int64, false)),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-        })),
-    };
-    let bad_count = decode_option_value(
-        proto_row_type,
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::RowValue(proto::Row {
-                values: vec![
-                    proto_atomic_value(proto::atomic_type_value::Value::Int64(1)),
-                    proto_atomic_value(proto::atomic_type_value::Value::Int64(2)),
-                ],
-            })),
-        }),
-    );
     assert_eq!(
-        bad_count.value(),
-        Err(SchemaError::ValueCountMismatch {
-            expected: 1,
-            actual: 2,
+        TypedValue::new(expected_row_type.clone(), Some(FieldValue::Int32(1))),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: expected_row_type.to_string(),
+            actual: "INT32".to_string(),
+        })
+    );
+
+    let mismatched_inner = Row::new(
+        Arc::clone(&inner),
+        vec![Some(FieldValue::from("bad")), None],
+    )
+    .expect("Row::new");
+    assert_eq!(
+        TypedValue::new(
+            FieldType::row(Arc::clone(&inner)),
+            Some(FieldValue::Row(mismatched_inner)),
+        ),
+        Err(SchemaError::ValueTypeMismatch {
+            expected: "INT32".to_string(),
+            actual: "STRING".to_string(),
+        })
+    );
+
+    let null_inner = Row::new(Arc::clone(&inner), vec![None, None]).expect("Row::new");
+    assert_eq!(
+        TypedValue::new(FieldType::row(inner), Some(FieldValue::Row(null_inner))),
+        Err(SchemaError::UnexpectedNull {
+            expected: "INT32".to_string(),
         })
     );
 }
@@ -340,247 +311,44 @@ fn typed_value_nested_row_accepts_shared_arc_schema_with_nan_option() {
 }
 
 #[test]
-fn typed_value_logical_round_trips_and_enforces_outer_nullability() {
-    let logical_type = FieldType::logical(
+fn typed_value_round_trips_nested_logical_and_row_representation() {
+    let simple_logical = FieldType::logical(
         "beam:logical_type:fixed_char:v1",
         Vec::new(),
         FieldType::string(),
     );
-    let tv = TypedValue::new(logical_type, Some(FieldValue::from("abc"))).expect("logical");
+    let tv = TypedValue::new(simple_logical, Some(FieldValue::from("abc"))).expect("logical");
     assert_eq!(tv.value(), Ok(Some(FieldValue::from("abc"))));
 
-    let make_logical_proto = |outer_nullable: bool, inner_value: Option<proto::FieldValue>| {
-        let ft = proto::FieldType {
-            nullable: outer_nullable,
-            type_info: Some(proto::field_type::TypeInfo::LogicalType(Box::new(
-                proto::LogicalType {
-                    urn: "beam:logical_type:custom:v1".to_string(),
-                    representation: Some(Box::new(proto_atomic_type(
-                        proto::AtomicType::String,
-                        true,
-                    ))),
-                    ..Default::default()
-                },
-            ))),
-        };
-        let val = Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::LogicalTypeValue(Box::new(
-                proto::LogicalTypeValue {
-                    value: inner_value.map(Box::new),
-                },
-            ))),
-        });
-        decode_option_value(ft, val)
-    };
-
-    let non_nullable_missing = make_logical_proto(false, None);
-    assert_eq!(
-        non_nullable_missing.value(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "LOGICAL<beam:logical_type:custom:v1>".to_string(),
-        })
-    );
-
-    let non_nullable_empty =
-        make_logical_proto(false, Some(proto::FieldValue { field_value: None }));
-    assert_eq!(
-        non_nullable_empty.value(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "LOGICAL<beam:logical_type:custom:v1>".to_string(),
-        })
-    );
-
-    let nullable_empty = make_logical_proto(true, Some(proto::FieldValue { field_value: None }));
-    assert_eq!(nullable_empty.value(), Ok(None));
-}
-
-#[test]
-fn typed_value_rejects_out_of_range_byte_and_int16_from_proto() {
-    let byte_type = proto_atomic_type(proto::AtomicType::Byte, false);
-    for invalid in [-129, 128] {
-        let tv = decode_option_value(
-            byte_type.clone(),
-            Some(proto_atomic_value(proto::atomic_type_value::Value::Byte(
-                invalid,
-            ))),
-        );
-        assert_eq!(
-            tv.value(),
-            Err(SchemaError::ValueOutOfRange {
-                value: invalid.to_string(),
-                target: "BYTE".to_string(),
-            })
-        );
-    }
-
-    let int16_type = proto_atomic_type(proto::AtomicType::Int16, false);
-    for invalid in [-32_769, 32_768] {
-        let tv = decode_option_value(
-            int16_type.clone(),
-            Some(proto_atomic_value(proto::atomic_type_value::Value::Int16(
-                invalid,
-            ))),
-        );
-        assert_eq!(
-            tv.value(),
-            Err(SchemaError::ValueOutOfRange {
-                value: invalid.to_string(),
-                target: "INT16".to_string(),
-            })
-        );
-    }
-}
-
-#[test]
-fn typed_value_rejects_empty_atomic_proto_value() {
-    let tv = decode_option_value(
-        proto_atomic_type(proto::AtomicType::Int64, false),
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::AtomicValue(
-                proto::AtomicTypeValue { value: None },
-            )),
-        }),
-    );
-    assert_eq!(
-        tv.value(),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "INT64".to_string(),
-            actual: "EMPTY_ATOMIC".to_string(),
-        })
-    );
-}
-
-#[test]
-fn typed_value_rejects_mismatched_proto_variants_and_handles_absent_map_value() {
-    let wrong_atomic = decode_option_value(
-        proto_atomic_type(proto::AtomicType::Int64, false),
-        Some(proto_atomic_value(proto::atomic_type_value::Value::String(
-            "x".to_string(),
-        ))),
-    );
-    assert_eq!(
-        wrong_atomic.value(),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "INT64".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-
-    let array_type = proto::FieldType {
-        nullable: false,
-        type_info: Some(proto::field_type::TypeInfo::ArrayType(Box::new(
-            proto::ArrayType {
-                element_type: Some(Box::new(proto_atomic_type(proto::AtomicType::Int32, false))),
-            },
-        ))),
-    };
-    let iterable_for_array = decode_option_value(
-        array_type,
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::IterableValue(
-                proto::IterableTypeValue {
-                    element: Vec::new(),
-                },
-            )),
-        }),
-    );
-    assert_eq!(
-        iterable_for_array.value(),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "ARRAY<INT32>".to_string(),
-            actual: "ITERABLE".to_string(),
-        })
-    );
-
-    let iterable_type = proto::FieldType {
-        nullable: false,
-        type_info: Some(proto::field_type::TypeInfo::IterableType(Box::new(
-            proto::IterableType {
-                element_type: Some(Box::new(proto_atomic_type(proto::AtomicType::Int32, false))),
-            },
-        ))),
-    };
-    let array_for_iterable = decode_option_value(
-        iterable_type,
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::ArrayValue(
-                proto::ArrayTypeValue {
-                    element: Vec::new(),
-                },
-            )),
-        }),
-    );
-    assert_eq!(
-        array_for_iterable.value(),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "ITERABLE<INT32>".to_string(),
-            actual: "ARRAY".to_string(),
-        })
-    );
-
-    let map_type = proto::FieldType {
-        nullable: false,
-        type_info: Some(proto::field_type::TypeInfo::MapType(Box::new(
-            proto::MapType {
-                key_type: Some(Box::new(proto_atomic_type(
-                    proto::AtomicType::String,
-                    false,
-                ))),
-                value_type: Some(Box::new(proto_atomic_type(proto::AtomicType::Int64, true))),
-            },
-        ))),
-    };
-    let absent_map_value = decode_option_value(
-        map_type,
-        Some(proto::FieldValue {
-            field_value: Some(proto::field_value::FieldValue::MapValue(
-                proto::MapTypeValue {
-                    entries: vec![proto::MapTypeEntry {
-                        key: Some(proto_atomic_value(proto::atomic_type_value::Value::String(
-                            "k".to_string(),
-                        ))),
-                        value: None,
-                    }],
-                },
-            )),
-        }),
-    );
-    assert_eq!(
-        absent_map_value.value(),
-        Ok(Some(FieldValue::Map(vec![(FieldValue::from("k"), None)])))
-    );
-}
-
-#[test]
-fn typed_value_round_trips_through_schema_option_and_logical_argument_proto() {
-    let arg = TypedValue::new(FieldType::int32(), Some(FieldValue::Int32(10))).expect("arg");
-    let opt = SchemaOption::new(
-        "owner",
-        TypedValue::new(FieldType::string(), Some(FieldValue::from("finance"))).expect("opt"),
-    );
-    let schema = Schema::new(vec![Field::new(
-        "code",
-        FieldType::logical_with_argument(
-            "beam:logical_type:fixed_char:v1",
+    let nested_logical = FieldType::logical(
+        "beam:logical_type:outer:v1",
+        Vec::new(),
+        FieldType::logical(
+            "beam:logical_type:inner:v1",
             Vec::new(),
             FieldType::string(),
-            arg.clone(),
         ),
-    )])
-    .with_option(opt.clone());
-
-    let decoded = Schema::from_proto_bytes(&schema.to_proto_bytes()).expect("round trip");
-    assert_eq!(decoded.options, vec![opt]);
-    assert_eq!(
-        decoded.options[0].value.value(),
-        Ok(Some(FieldValue::from("finance")))
     );
-    match &decoded.fields[0].field_type.type_info {
-        TypeInfo::Logical { argument, .. } => {
-            let decoded_arg = argument.as_deref().expect("argument");
-            assert_eq!(decoded_arg, &arg);
-            assert_eq!(decoded_arg.value(), Ok(Some(FieldValue::Int32(10))));
-        }
-        other => panic!("expected logical type, got {other:?}"),
-    }
+    let tv_nested = TypedValue::new(nested_logical, Some(FieldValue::from("deep"))).expect("nest");
+    assert_eq!(tv_nested.value(), Ok(Some(FieldValue::from("deep"))));
+
+    let repr_schema = Arc::new(
+        Schema::builder()
+            .field("seconds", FieldType::int64())
+            .field("micros", FieldType::int64())
+            .build(),
+    );
+    let row = Row::builder(Arc::clone(&repr_schema))
+        .with_value(100i64)
+        .with_value(250i64)
+        .build()
+        .expect("row");
+    let logical_row = FieldType::logical(
+        "beam:logical_type:micros_instant:v1",
+        Vec::new(),
+        FieldType::row(repr_schema),
+    );
+    let tv_row =
+        TypedValue::new(logical_row, Some(FieldValue::Row(row.clone()))).expect("logical row");
+    assert_eq!(tv_row.value(), Ok(Some(FieldValue::Row(row))));
 }

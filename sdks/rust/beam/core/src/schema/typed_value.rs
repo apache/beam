@@ -29,14 +29,64 @@ use super::error::SchemaError;
 use super::row::{FieldValue, Row};
 use super::types::{AtomicType, FieldType, TypeInfo, TypedValue};
 
-// Manual PartialEq treats top-level None and an empty proto::FieldValue as equal null values
-// while keeping the original proto value intact for round-trips.
+// Manual PartialEq treats None and an empty proto::FieldValue as equal null values at every
+// nesting level while keeping the original proto value intact for round-trips.
 impl PartialEq for TypedValue {
     fn eq(&self, other: &Self) -> bool {
-        let is_null =
-            |v: &Option<proto::FieldValue>| v.as_ref().is_none_or(|fv| fv.field_value.is_none());
         self.field_type == other.field_type
-            && ((is_null(&self.value) && is_null(&other.value)) || self.value == other.value)
+            && proto_opt_field_value_eq(self.value.as_ref(), other.value.as_ref())
+    }
+}
+
+fn proto_opt_field_value_eq(
+    left: Option<&proto::FieldValue>,
+    right: Option<&proto::FieldValue>,
+) -> bool {
+    match (
+        left.and_then(|v| v.field_value.as_ref()),
+        right.and_then(|v| v.field_value.as_ref()),
+    ) {
+        (None, None) => true,
+        (Some(l), Some(r)) => proto_kind_eq(l, r),
+        _ => false,
+    }
+}
+
+fn proto_slice_eq(left: &[proto::FieldValue], right: &[proto::FieldValue]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| proto_opt_field_value_eq(Some(l), Some(r)))
+}
+
+fn proto_kind_eq(left: &Proto, right: &Proto) -> bool {
+    match (left, right) {
+        (Proto::AtomicValue(l), Proto::AtomicValue(r)) => l == r,
+        (Proto::ArrayValue(l), Proto::ArrayValue(r)) => proto_slice_eq(&l.element, &r.element),
+        (Proto::IterableValue(l), Proto::IterableValue(r)) => {
+            proto_slice_eq(&l.element, &r.element)
+        }
+        (Proto::MapValue(l), Proto::MapValue(r)) => {
+            l.entries.len() == r.entries.len()
+                && l.entries.iter().zip(&r.entries).all(|(le, re)| {
+                    proto_opt_field_value_eq(le.key.as_ref(), re.key.as_ref())
+                        && proto_opt_field_value_eq(le.value.as_ref(), re.value.as_ref())
+                })
+        }
+        (Proto::RowValue(l), Proto::RowValue(r)) => proto_slice_eq(&l.values, &r.values),
+        (Proto::LogicalTypeValue(l), Proto::LogicalTypeValue(r)) => {
+            proto_opt_field_value_eq(l.value.as_deref(), r.value.as_deref())
+        }
+        (
+            Proto::AtomicValue(_)
+            | Proto::ArrayValue(_)
+            | Proto::IterableValue(_)
+            | Proto::MapValue(_)
+            | Proto::RowValue(_)
+            | Proto::LogicalTypeValue(_),
+            _,
+        ) => false,
     }
 }
 
@@ -72,10 +122,7 @@ impl TypedValue {
     /// Returns an error if the stored proto value does not match `field_type` or overflows its
     /// target numeric type.
     pub fn value(&self) -> Result<Option<FieldValue>, SchemaError> {
-        value_from_proto(
-            &self.field_type,
-            self.value.as_ref().unwrap_or(&proto::FieldValue::default()),
-        )
+        value_from_proto(&self.field_type, self.value.as_ref())
     }
 }
 
@@ -236,19 +283,19 @@ fn atomic_to_proto(atomic: AtomicType, value: FieldValue) -> Result<Atomic, Fiel
     }
 }
 
-/// Converts a proto value of `field_type`. An empty proto value is null.
+/// Converts a proto value of `field_type`. `None` or an empty proto value is null.
 fn value_from_proto(
     field_type: &FieldType,
-    proto_value: &proto::FieldValue,
+    proto_value: Option<&proto::FieldValue>,
 ) -> Result<Option<FieldValue>, SchemaError> {
     let elements = |element: &FieldType, items: &[proto::FieldValue]| {
         items
             .iter()
-            .map(|item| value_from_proto(element, item))
+            .map(|item| value_from_proto(element, Some(item)))
             .collect::<Result<Vec<_>, _>>()
             .map(FieldValue::Array)
     };
-    let Some(proto_kind) = &proto_value.field_value else {
+    let Some(proto_kind) = proto_value.and_then(|v| v.field_value.as_ref()) else {
         return field_type
             .nullable
             .then_some(None)
@@ -279,17 +326,12 @@ fn value_from_proto(
                     .map(|entry| {
                         let key = match entry.key.as_ref() {
                             Some(key) if key.field_value.is_some() => {
-                                value_from_proto(key_type, key)?.ok_or(SchemaError::NullMapKey)?
+                                value_from_proto(key_type, Some(key))?
+                                    .ok_or(SchemaError::NullMapKey)?
                             }
                             _ => return Err(SchemaError::NullMapKey),
                         };
-                        let value = value_from_proto(
-                            value_type,
-                            entry
-                                .value
-                                .as_ref()
-                                .unwrap_or(&proto::FieldValue::default()),
-                        )?;
+                        let value = value_from_proto(value_type, entry.value.as_ref())?;
                         Ok((key, value))
                     })
                     .collect::<Result<_, SchemaError>>()?,
@@ -308,7 +350,7 @@ fn value_from_proto(
                     .fields
                     .iter()
                     .zip(&row.values)
-                    .map(|(field, value)| value_from_proto(&field.field_type, value))
+                    .map(|(field, value)| value_from_proto(&field.field_type, Some(value)))
                     .collect::<Result<Vec<_>, _>>()?;
                 FieldValue::Row(Row::new(Arc::clone(schema), values)?)
             }
@@ -316,9 +358,7 @@ fn value_from_proto(
         },
         TypeInfo::Logical { representation, .. } => match proto_kind {
             Proto::LogicalTypeValue(logical) => {
-                let empty = proto::FieldValue::default();
-                let inner = logical.value.as_deref().unwrap_or(&empty);
-                match value_from_proto(representation, inner)? {
+                match value_from_proto(representation, logical.value.as_deref())? {
                     Some(value) => value,
                     None if field_type.nullable => return Ok(None),
                     None => {

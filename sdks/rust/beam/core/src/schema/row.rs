@@ -102,6 +102,9 @@ impl fmt::Display for FieldValue {
 }
 
 /// A structured row that follows its Beam [`Schema`].
+///
+/// Typed getters (`get_string`, `get_i64`, and siblings) read logical fields through their
+/// underlying representation type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     schema: Arc<Schema>,
@@ -110,6 +113,9 @@ pub struct Row {
 
 impl Row {
     /// Creates a row from `schema` and `values` in schema order.
+    ///
+    /// Checks only that `values.len()` matches `schema.num_fields()`. Use [`RowBuilder`] to
+    /// check field types and nullability.
     ///
     /// # Errors
     ///
@@ -165,32 +171,35 @@ impl Row {
         name: &str,
         expected: &str,
         matches_type: impl FnOnce(&TypeInfo) -> bool,
-        extract: impl FnOnce(&'a FieldValue) -> Option<T>,
+        extract: impl FnOnce(&TypeInfo, &'a FieldValue) -> Option<T>,
     ) -> Result<Option<T>, SchemaError> {
         let index = self
             .schema
             .field_index(name)
             .ok_or_else(|| SchemaError::FieldNotFound(name.to_string()))?;
+        let field_type = &self.schema.fields[index].field_type;
+        let underlying = underlying_type_info(field_type);
+        if !matches_type(underlying) {
+            return Err(SchemaError::TypeMismatch {
+                field: name.to_string(),
+                expected: expected.to_string(),
+                actual: field_type.to_string(),
+            });
+        }
         match &self.values[index] {
-            Some(val) => extract(val)
-                .map(Some)
-                .ok_or_else(|| SchemaError::TypeMismatch {
-                    field: name.to_string(),
-                    expected: expected.to_string(),
-                    actual: val.type_name().to_string(),
-                }),
-            None => {
-                let field_type = &self.schema.fields[index].field_type;
-                if matches_type(underlying_type_info(field_type)) {
-                    Ok(None)
-                } else {
-                    Err(SchemaError::TypeMismatch {
+            Some(val) => {
+                extract(underlying, val)
+                    .map(Some)
+                    .ok_or_else(|| SchemaError::TypeMismatch {
                         field: name.to_string(),
-                        expected: expected.to_string(),
-                        actual: field_type.to_string(),
+                        expected: underlying.to_string(),
+                        actual: val.type_name().to_string(),
                     })
-                }
             }
+            None if field_type.nullable => Ok(None),
+            None => Err(SchemaError::UnexpectedNull {
+                expected: format!("{field_type} (field '{name}')"),
+            }),
         }
     }
 
@@ -200,7 +209,7 @@ impl Row {
             name,
             "STRING",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::String)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::String(s) => Some(s.as_str()),
                 _ => None,
             },
@@ -213,9 +222,9 @@ impl Row {
             name,
             "INT64 or INT32",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int64 | AtomicType::Int32)),
-            |v| match v {
-                FieldValue::Int64(n) => Some(*n),
-                FieldValue::Int32(n) => Some(i64::from(*n)),
+            |t, v| match (t, v) {
+                (TypeInfo::Atomic(AtomicType::Int64), FieldValue::Int64(n)) => Some(*n),
+                (TypeInfo::Atomic(AtomicType::Int32), FieldValue::Int32(n)) => Some(i64::from(*n)),
                 _ => None,
             },
         )
@@ -227,7 +236,7 @@ impl Row {
             name,
             "INT32",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int32)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Int32(n) => Some(*n),
                 _ => None,
             },
@@ -240,7 +249,7 @@ impl Row {
             name,
             "INT16",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int16)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Int16(n) => Some(*n),
                 _ => None,
             },
@@ -253,7 +262,7 @@ impl Row {
             name,
             "BYTE",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Byte)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Byte(n) => Some(*n),
                 _ => None,
             },
@@ -266,9 +275,9 @@ impl Row {
             name,
             "DOUBLE or FLOAT",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Double | AtomicType::Float)),
-            |v| match v {
-                FieldValue::Double(n) => Some(*n),
-                FieldValue::Float(n) => Some(f64::from(*n)),
+            |t, v| match (t, v) {
+                (TypeInfo::Atomic(AtomicType::Double), FieldValue::Double(n)) => Some(*n),
+                (TypeInfo::Atomic(AtomicType::Float), FieldValue::Float(n)) => Some(f64::from(*n)),
                 _ => None,
             },
         )
@@ -280,7 +289,7 @@ impl Row {
             name,
             "FLOAT",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Float)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Float(n) => Some(*n),
                 _ => None,
             },
@@ -293,7 +302,7 @@ impl Row {
             name,
             "BOOLEAN",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Boolean)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Boolean(b) => Some(*b),
                 _ => None,
             },
@@ -306,7 +315,7 @@ impl Row {
             name,
             "BYTES",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Bytes)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Bytes(b) => Some(b.as_slice()),
                 _ => None,
             },
@@ -319,8 +328,12 @@ impl Row {
             name,
             "ROW",
             |t| matches!(t, TypeInfo::Row(_)),
-            |v| match v {
-                FieldValue::Row(r) => Some(r),
+            |t, v| match (t, v) {
+                (TypeInfo::Row(schema), FieldValue::Row(r))
+                    if Arc::ptr_eq(r.schema(), schema) || r.schema() == schema =>
+                {
+                    Some(r)
+                }
                 _ => None,
             },
         )
@@ -332,7 +345,7 @@ impl Row {
             name,
             "ARRAY or ITERABLE",
             |t| matches!(t, TypeInfo::Array(_) | TypeInfo::Iterable(_)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Array(items) => Some(items.as_slice()),
                 _ => None,
             },
@@ -345,7 +358,7 @@ impl Row {
             name,
             "MAP",
             |t| matches!(t, TypeInfo::Map(_, _)),
-            |v| match v {
+            |_, v| match v {
                 FieldValue::Map(entries) => Some(entries.as_slice()),
                 _ => None,
             },
@@ -430,14 +443,17 @@ impl RowBuilder {
         self
     }
 
-    /// Builds the row after checking field count, names, and nullability.
+    /// Builds the row after checking field count, names, nullability, and value types.
     ///
     /// # Errors
     ///
     /// - [`SchemaError::MixedRowBuilder`] if the builder mixes positional and named setters.
     /// - [`SchemaError::FieldNotFound`] if a named value does not exist in the schema.
     /// - [`SchemaError::ValueCountMismatch`] if the positional count differs from the schema.
-    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field holds null or has no named value.
+    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field or nested element holds null,
+    ///   or a non-nullable field has no named value.
+    /// - [`SchemaError::TypeMismatch`] if a value does not match its schema field type,
+    ///   including nested collections and rows.
     pub fn build(self) -> Result<Row, SchemaError> {
         let Self { schema, values } = self;
         match values {
@@ -449,7 +465,7 @@ impl RowBuilder {
                     });
                 }
                 for (field, value) in schema.fields.iter().zip(&values) {
-                    check_nullability(field, value.as_ref())?;
+                    check_field(field, value.as_ref())?;
                 }
                 Row::new(schema, values)
             }
@@ -462,13 +478,81 @@ impl RowBuilder {
     }
 }
 
-fn check_nullability(field: &Field, value: Option<&FieldValue>) -> Result<(), SchemaError> {
-    if value.is_none() && !field.field_type.nullable {
-        return Err(SchemaError::UnexpectedNull {
-            expected: format!("{} (field '{}')", field.field_type, field.name),
-        });
+fn check_field(field: &Field, value: Option<&FieldValue>) -> Result<(), SchemaError> {
+    check_nullable_value(&field.name, &field.field_type, value)
+}
+
+fn check_nullable_value(
+    field_name: &str,
+    field_type: &FieldType,
+    value: Option<&FieldValue>,
+) -> Result<(), SchemaError> {
+    match value {
+        Some(value) => check_value(field_name, field_type, value),
+        None if field_type.nullable => Ok(()),
+        None => Err(SchemaError::UnexpectedNull {
+            expected: format!("{field_type} (field '{field_name}')"),
+        }),
     }
-    Ok(())
+}
+
+fn check_value(
+    field_name: &str,
+    field_type: &FieldType,
+    value: &FieldValue,
+) -> Result<(), SchemaError> {
+    let mismatch = || SchemaError::TypeMismatch {
+        field: field_name.to_string(),
+        expected: field_type.to_string(),
+        actual: value.type_name().to_string(),
+    };
+    match &field_type.type_info {
+        TypeInfo::Atomic(atomic) => {
+            if atomic_matches(*atomic, value) {
+                Ok(())
+            } else {
+                Err(mismatch())
+            }
+        }
+        TypeInfo::Array(element) | TypeInfo::Iterable(element) => match value {
+            FieldValue::Array(items) => items
+                .iter()
+                .try_for_each(|item| check_nullable_value(field_name, element, item.as_ref())),
+            _ => Err(mismatch()),
+        },
+        TypeInfo::Map(key_type, value_type) => match value {
+            FieldValue::Map(entries) => entries.iter().try_for_each(|(key, val)| {
+                check_value(field_name, key_type, key)?;
+                check_nullable_value(field_name, value_type, val.as_ref())
+            }),
+            _ => Err(mismatch()),
+        },
+        TypeInfo::Row(schema) => match value {
+            FieldValue::Row(row) if Arc::ptr_eq(row.schema(), schema) || row.schema() == schema => {
+                schema
+                    .fields
+                    .iter()
+                    .zip(row.values())
+                    .try_for_each(|(field, val)| check_field(field, val.as_ref()))
+            }
+            _ => Err(mismatch()),
+        },
+        TypeInfo::Logical { representation, .. } => check_value(field_name, representation, value),
+    }
+}
+
+fn atomic_matches(atomic: AtomicType, value: &FieldValue) -> bool {
+    match atomic {
+        AtomicType::Byte => matches!(value, FieldValue::Byte(_)),
+        AtomicType::Int16 => matches!(value, FieldValue::Int16(_)),
+        AtomicType::Int32 => matches!(value, FieldValue::Int32(_)),
+        AtomicType::Int64 => matches!(value, FieldValue::Int64(_)),
+        AtomicType::Float => matches!(value, FieldValue::Float(_)),
+        AtomicType::Double => matches!(value, FieldValue::Double(_)),
+        AtomicType::String => matches!(value, FieldValue::String(_)),
+        AtomicType::Boolean => matches!(value, FieldValue::Boolean(_)),
+        AtomicType::Bytes => matches!(value, FieldValue::Bytes(_)),
+    }
 }
 
 /// Orders named values by schema fields, rejecting unknown names first.
@@ -489,7 +573,7 @@ fn named_values(
         .iter()
         .map(|field| {
             let value = named.remove(&field.name).flatten();
-            check_nullability(field, value.as_ref())?;
+            check_field(field, value.as_ref())?;
             Ok(value)
         })
         .collect()
