@@ -4517,8 +4517,9 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
   @frame_base.with_docs_from(DataFrameGroupBy)
   def apply(self, func, *args, **kwargs):
-    """Note that ``func`` will be called once during pipeline construction time
-    with an empty pandas object, so take care if ``func`` has a side effect.
+    """During pipeline construction Beam calls ``func`` on an empty pandas
+    object and may probe a one-row sample for mixed statistics. Take care if
+    ``func`` has a side effect.
 
     When called with an empty pandas object, ``func`` is expected to return an
     object of the same type as what will be returned when the pipeline is
@@ -4548,14 +4549,26 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     row_series = frame_to_series and (
         result.index is fn_input.index or
         (result.empty and result.index is not fn_input.columns and
-         result.index.equals(fn_input.index) and
-         result.index.names == fn_input.index.names))
+         result.index.equals(fn_input.index)))
     if frame_to_series and not row_series:
       # pandas transposes a Series of per-group statistics into a row.
-      proxy = pd.DataFrame(
-          columns=result.index,
-          dtype=result.dtype,
-          index=self._ungrouped.proxy().index)
+      if result.dtype == object and len(result):
+        # An empty string column can sum to integer zero. A one-row sample
+        # distinguishes this case from genuine numeric statistics.
+        if result.index.equals(fn_input.columns):
+          sample = _groupby_sample(fn_input)
+          if sample is not None:
+            try:
+              stats = func(sample, *args, **func_kwargs)
+              if isinstance(stats, pd.Series) and stats.index.equals(result.index):
+                result = stats
+            except (ArithmeticError, AttributeError, LookupError, TypeError,
+                    ValueError):
+              pass
+        proxy = pd.DataFrame([result.tolist()], columns=result.index).iloc[:0]
+      else:
+        proxy = pd.DataFrame(columns=result.index, dtype=result.dtype)
+      proxy.index = self._ungrouped.proxy().index
     elif isinstance(result, (pd.DataFrame, pd.Series)):
       proxy = result[:0]
       if self._group_keys:
@@ -4588,7 +4601,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         # A partition with just one group would transpose a row-indexed
         # Series into a wide DataFrame. Keep the same shape on every worker.
         def as_frame(group, *args, **kwargs):
-          return func(group, *args, **kwargs).to_frame()
+          return func(group, *args, **kwargs).to_frame(name=0)
 
         output = grouped.apply(as_frame, *args, **kwargs).iloc[:, 0]
         output.name = proxy.name
@@ -4633,33 +4646,19 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if self._projection is lib.no_default and self._grouping_columns:
       fn_input = fn_input.drop(columns=self._grouping_columns)
 
-    def sample_column(column):
-      if isinstance(column.dtype, pd.CategoricalDtype):
-        categories = column.dtype.categories
-        if len(categories):
-          return pd.Series(categories[:1], dtype=column.dtype, name=column.name)
-      elif column.dtype == object:
-        return pd.Series(['0'], dtype=object, name=column.name)
-      return _proxy_sample(column)
-
     def sample_transform():
       # Probe the whole group so pandas can choose between DataFrame and
       # column-wise evaluation, including for mixed or duplicate columns.
-      if isinstance(fn_input, pd.Series):
-        sample = sample_column(fn_input)
-      else:
-        columns = [sample_column(c) for _, c in fn_input.items()]
-        if not columns or any(c is None for c in columns):
-          return None
-        sample = pd.concat(columns, axis=1).set_axis(fn_input.columns, axis=1)
+      sample = _groupby_sample(fn_input)
       if sample is not None:
         return sample.groupby(level=0).transform(fn, *args, **kwargs).iloc[:0]
       return None
 
     try:
       result = fn(fn_input, *args, **kwargs)
-    except IndexError:
-      # Positional access such as iloc[0] requires a nonempty group.
+    except (AttributeError, IndexError, TypeError, ValueError):
+      # Column-wise callbacks and positional access such as iloc[0]
+      # may require pandas to evaluate the function on a nonempty group.
       proxy = sample_transform()
       if proxy is None:
         raise
@@ -4679,8 +4678,17 @@ class DeferredGroupBy(frame_base.DeferredFrame):
             proxy = pd.Series([result]).iloc[:0]
           else:
             proxy = fn_input.copy()
-            for i in range(len(proxy.columns)):
-              value = result.iloc[i] if isinstance(result, pd.Series) else result
+            for i, label in enumerate(proxy.columns):
+              value = result
+              if isinstance(result, pd.Series):
+                if proxy.columns.is_unique and result.index.is_unique:
+                  if label not in result.index:
+                    continue
+                  value = result[label]
+                elif len(result) == len(proxy.columns):
+                  value = result.iloc[i]
+                else:
+                  continue
               proxy.isetitem(i, pd.Series([value]).iloc[:0])
 
     if isinstance(proxy, pd.Series):
@@ -4969,6 +4977,25 @@ def _check_str_or_np_builtin(agg_func, func_list):
   return agg_func in func_list or (
       getattr(agg_func, '__name__', None) in func_list
       and agg_func.__module__ in ('numpy', 'builtins'))
+
+def _groupby_sample(fn_input):
+  """Build a one-row group without losing column names or dtypes."""
+  def sample_column(column):
+    if isinstance(column.dtype, pd.CategoricalDtype):
+      categories = column.dtype.categories
+      if len(categories):
+        return pd.Series(categories[:1], dtype=column.dtype, name=column.name)
+    elif column.dtype == object:
+      return pd.Series(['0'], dtype=object, name=column.name)
+    return _proxy_sample(column)
+
+  if isinstance(fn_input, pd.Series):
+    return sample_column(fn_input)
+  columns = [sample_column(c) for _, c in fn_input.items()]
+  if not columns or any(c is None for c in columns):
+    return None
+  return pd.concat(columns, axis=1).set_axis(fn_input.columns, axis=1)
+
 
 def _proxy_sample(proxy):
   """Returns a one row Series with the dtype and name of the given Series

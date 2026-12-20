@@ -2333,6 +2333,37 @@ class GroupByTest(_AbstractFrameTest):
             lambda g: g.v[g.v > 1], include_groups=False),
         df)
 
+  def test_groupby_apply_varying_series_names(self):
+    df = pd.DataFrame({
+        'k': ['a', 'a', 'b', 'b'],
+        'v': [1, 2, 10, 20],
+        'w': [100, 200, 300, 400]
+    })
+
+    def apply(d):
+      return d.groupby('k').apply(
+          lambda g: g.v if g.v.sum() > 5 else g.w, include_groups=False)
+
+    # Exercise two groups on the same worker. Beam uses the name from the
+    # proxy, while pandas drops the name when it varies between groups.
+    deferred, = _get_deferred_args(df)
+    actual = expressions.Session().evaluate(apply(deferred)._expr)
+    pd.testing.assert_series_equal(actual.rename(None), apply(df))
+
+  def test_groupby_apply_renamed_axis(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: g.v.rename_axis('row'), include_groups=False),
+        df)
+
+  def test_groupby_apply_mixed_statistics(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'x': [1, 2, 3], 's': ['a', 'a', 'b']})
+    for func in (lambda g: g.sum(),
+                 lambda g: pd.Series({'n': len(g), 'label': 'ok'})):
+      self._run_test(
+          lambda d: d.groupby('k').apply(func, include_groups=False), df)
+
   def test_groupby_series_transform_to_frame(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
     self._run_test(
@@ -2425,6 +2456,31 @@ class GroupByTest(_AbstractFrameTest):
       if isinstance(group, pd.DataFrame):
         return pd.Series({'x': group.x.min(), 'y': group.y.mean()})
       return group.sort_values().iloc[0] if group.name == 'x' else group.mean()
+
+    self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
+
+  def test_groupby_transform_column_callbacks(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['a', 'bb', 'ccc']})
+    self._run_test(
+        lambda d: d.groupby('k').transform(lambda s: s.str.len()), df)
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: max(s)), df)
+
+  def test_groupby_transform_reordered_fallback(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'd': ['20240102', '20240101', '20240103'],
+        'x': ['a', 'a', 'b']
+    })
+
+    def reduce_group(group):
+      if isinstance(group, pd.DataFrame):
+        return pd.Series({
+            'x': 'ok', 'd': pd.to_datetime(group.d.min(), format='%Y%m%d')
+        })
+      if group.name == 'd':
+        return pd.to_datetime(group.min(), format='%Y%m%d')
+      return 'ok'
 
     self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
 
