@@ -771,9 +771,10 @@ class ReadFromText(PTransform):
     """Initialize the :class:`ReadFromText` transform.
 
     Args:
-      file_pattern (str): The file path to read from as a local file path or a
-        GCS ``gs://`` path. The path can contain glob characters
-        (``*``, ``?``, and ``[...]`` sets).
+      file_pattern: The file path to read from as a local file path or a
+        GCS ``gs://`` path, given as a string or as an :class:`os.PathLike`
+        object such as :class:`pathlib.Path` (local paths only). The path can
+        contain glob characters (``*``, ``?``, and ``[...]`` sets).
       min_bundle_size (int): Minimum size of bundles that should be generated
         when splitting this source into bundles. See
         :class:`~apache_beam.io.filebasedsource.FileBasedSource` for more
@@ -798,6 +799,8 @@ class ReadFromText(PTransform):
     """
 
     super().__init__(**kwargs)
+    if isinstance(file_pattern, os.PathLike):
+      file_pattern = os.fspath(file_pattern)
     if file_pattern:
       try:
         if not os.path.dirname(file_pattern):

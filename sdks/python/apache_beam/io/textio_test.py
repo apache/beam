@@ -219,6 +219,27 @@ class TextSourceTest(unittest.TestCase):
         assert_that(no_dot_slash, equal_to(expected))
       os.chdir(cwd)
 
+  def test_read_from_text_pathlike_file_pattern(self):
+    # A bare relative path gets a './' prefix, as it does for a string.
+    read = ReadFromText(pathlib.Path('pathlike.txt'), validate=False)
+    self.assertEqual(
+        read._source._pattern.get(), os.path.join('.', 'pathlike.txt'))
+
+    class EmptyPath(os.PathLike):
+      def __fspath__(self):
+        return ''
+
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'pathlike.txt'
+
+    # An empty os.PathLike fails like an empty string instead of
+    # becoming './' and matching every file in the working directory.
+    with self.assertRaisesRegex(OSError, 'No files found'):
+      ReadFromText(EmptyPath())
+    with self.assertRaises(TypeError):
+      ReadFromText(BytesPath(), validate=False)
+
   def test_read_from_text_with_value_provider(self):
     class UserDefinedOptions(PipelineOptions):
       @classmethod

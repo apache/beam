@@ -176,6 +176,9 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
 
     with self.assertRaises(TypeError):
       MyFileBasedSink(BytesPath(), coder=coders.ToBytesCoder())
+    with self.assertRaises(TypeError):
+      MyFileBasedSink(
+          'prefix', file_name_suffix=BytesPath(), coder=coders.ToBytesCoder())
 
   def test_final_name_of_window_outside_datetime_range(self):
     # FixedWindows(60) assigns this window to elements that have the timestamp

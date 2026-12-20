@@ -271,7 +271,9 @@ class ReadFromTFRecord(PTransform):
     """Initialize a ReadFromTFRecord transform.
 
     Args:
-      file_pattern: A file glob pattern to read TFRecords from.
+      file_pattern: A file glob pattern to read TFRecords from, as a string or
+        an :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only).
       coder: Coder used to decode each record.
       compression_type: Used to handle compressed input files. Default value
           is CompressionTypes.AUTO, in which case the file_path's extension will

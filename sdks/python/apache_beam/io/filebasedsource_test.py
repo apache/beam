@@ -289,6 +289,14 @@ class TestFileBasedSource(unittest.TestCase):
     self.assertIsInstance(source._pattern.value, str)
     self.assertEqual(str_file_pattern, source._pattern.value)
 
+  def test_bytes_pathlike_file_pattern_rejected(self):
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'pattern'
+
+    with self.assertRaises(TypeError):
+      FileBasedSource(BytesPath())
+
   def test_validation_file_exists(self):
     file_name, _ = write_data(10)
     LineSource(file_name)

@@ -243,7 +243,9 @@ class ReadFromParquetBatched(PTransform):
     See also: :class:`~ReadFromParquet`.
 
     Args:
-      file_pattern (str): the file glob to read
+      file_pattern: the file glob to read, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only)
       min_bundle_size (int): the minimum size in bytes, to be considered when
         splitting the input into bundles.
       validate (bool): flag to verify that the files exist during the pipeline
@@ -313,7 +315,9 @@ class ReadFromParquet(PTransform):
     See also: :class:`~ReadFromParquetBatched`.
 
     Args:
-      file_pattern (str): the file glob to read
+      file_pattern: the file glob to read, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only)
       min_bundle_size (int): the minimum size in bytes, to be considered when
         splitting the input into bundles.
       validate (bool): flag to verify that the files exist during the pipeline
