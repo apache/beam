@@ -362,6 +362,8 @@ class TestDataflowMetrics(unittest.TestCase):
 
     filtered_result = dm.query(names=['word_lengths'])
     self.assertEqual(filtered_result['counters'], expected_counters)
+    self.assertEqual(filtered_result['distributions'], [])
+    self.assertEqual(dm.query(names=['not_a_metric'])['counters'], [])
 
     expected_distributions = [
         MetricResult(
