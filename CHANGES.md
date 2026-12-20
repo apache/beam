@@ -103,6 +103,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* (Python) `MetricResults.query` accepts `names`, `namespaces` and `steps` keyword arguments in addition to a `MetricsFilter` ([#18597](https://github.com/apache/beam/issues/18597)).
 
 ### Performance
 
@@ -200,7 +201,6 @@
 ### New Feature
 
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
-* (Python) `MetricResults.query` accepts `names`, `namespaces` and `steps` keyword arguments in addition to a `MetricsFilter` ([#18597](https://github.com/apache/beam/issues/18597)).
 * (Python) Added an experimental `beam` command. `beam run FILE.yaml` runs a Beam YAML pipeline like `python -m apache_beam.yaml.main --yaml_pipeline_file=FILE.yaml`, with documented exit codes, and Ctrl-C cancels the pipeline. `beam pipe --from SOURCE --to SINK` reads and writes CSV, JSON, Parquet or Avro files, and `--dry-run` prints the equivalent pipeline to save and run with `beam run`. `beam sql` launches the Beam SQL shell (`BeamSqlLine`) sharing `~/.beam/cache/` with `scripts/beam-sql.sh` ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Added support for Protobuf 7.x ([#40580](https://github.com/apache/beam/issues/40580)).
 * (Go) Added the standard `millis_instant` and `decimal` logical types for cross-language rows ([#39684](https://github.com/apache/beam/issues/39684)).
