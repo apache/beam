@@ -848,11 +848,13 @@ class PipelineOptionsTest(unittest.TestCase):
                      options.view_as(DebugOptions).experiments)
 
   def test_add_experiment_empty_values(self):
-    for initial in (None, '', ()):
+    for initial in (None, '', (), []):
       with self.subTest(initial=initial):
         options = PipelineOptions([], experiments=initial).view_as(DebugOptions)
         options.add_experiment('new_experiment')
         self.assertEqual(options.experiments, ['new_experiment'])
+        if isinstance(initial, list):
+          self.assertIs(options.experiments, initial)
 
   def test_add_experiment_is_idempotent(self):
     options = PipelineOptions(['--experiments=existing']).view_as(DebugOptions)
