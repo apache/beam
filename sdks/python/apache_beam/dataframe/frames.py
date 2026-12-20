@@ -403,12 +403,9 @@ class DeferredDataFrameOrSeries(frame_base.DeferredFrame):
 
       # Resolve positions once. In pandas a level named 0 or False can
       # otherwise shadow position 0 during reorder_levels or droplevel.
-      def level_position(key):
-        if pd.api.types.is_integer(key):
-          return range(index.nlevels)[key]
-        return index.names.index(key)
-
-      grouping_indexes = [level_position(key) for key in grouping_indexes]
+      grouping_indexes = [
+          index._get_level_number(key) for key in grouping_indexes
+      ]
       to_group_with_index = self._expr
       if grouping_indexes == list(range(index.nlevels)):
         to_group = self._expr
@@ -4341,8 +4338,8 @@ def _index_to_arrays(index):
 
 
 def _has_integer_level_name(index):
-  # Boolean labels also compare equal to positional levels 0 and 1.
-  return any(isinstance(name, (int, np.integer, np.bool_)) for name in index.names)
+  # Any label equal to a position (including False or 0.0) shadows it.
+  return any(i in index.names for i in range(index.nlevels))
 
 
 def _groupby_index(df, grouping_columns, group_keys, kwargs):
@@ -4535,6 +4532,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if (kwargs.get('include_groups') is False and
         self._projection is lib.no_default and self._grouping_columns):
       fn_input = fn_input.drop(columns=self._grouping_columns)
+    # Both SeriesGroupBy and DataFrameGroupBy consume include_groups.
     func_kwargs = {k: v for k, v in kwargs.items() if k != 'include_groups'}
     result = func(fn_input, *args, **func_kwargs)
 
@@ -4650,7 +4648,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
               return sample.groupby(level=0).transform(fn, *args, **kwargs)[:0]
             return sample.to_frame().groupby(level=0).transform(
                 fn, *args, **kwargs).iloc[:0, 0]
-          except (ArithmeticError, TypeError, ValueError):
+          except (ArithmeticError, AttributeError, LookupError, TypeError,
+                  ValueError):
             # The synthetic value may be outside the function's domain.
             pass
       return pd.Series([value], name=column.name).iloc[:0]
@@ -5030,11 +5029,22 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   elif _is_unliftable(agg_func):
     return _unliftable_agg(agg_func)(gb, *args, **kwargs)
   elif callable(agg_func):
+    # Partition the frame before grouping. A pandas GroupBy proxy is
+    # treated as a scalar by the planner and bypasses the shuffle.
+    project = _maybe_project_func(gb._projection)
+    columns = gb._grouping_columns
+    group_keys = gb._group_keys
+    options = gb._kwargs
+
+    def aggregate(df):
+      grouped = _groupby_index(df, columns, group_keys, options)
+      return project(grouped).agg(agg_func, *args, **kwargs)
+
     return frame_base.DeferredFrame.wrap(
         expressions.ComputedExpression(
             agg_name,
-            lambda gb_val: gb_val.agg(agg_func, *args, **kwargs),
-            [gb._expr],
+            aggregate,
+            [gb._ungrouped],
             requires_partition_by=gb._grouping_partitioning(),
             preserves_partition_by=partitionings.Singleton()))
   else:

@@ -2166,7 +2166,9 @@ class GroupByTest(_AbstractFrameTest):
         (['a', 1], 1, [1]),
         (['grp', 0], 'grp', [0]),
         ([True, 'grp'], True, [0]),
-        ([True, 'grp'], 1, [1]),
+        ([True, 'grp'], 1, [0]),
+        (['grp', 0], 0, [1]),
+        (['grp', 5], 5, [1]),
         (['a', 'b'], -1, [1]),
         (['a', 'b'], [0, 0], [0, 0]),
     ]:
@@ -2187,7 +2189,12 @@ class GroupByTest(_AbstractFrameTest):
         self._run_test(lambda d: grouped(d).sum(), df.v)
         self._run_test(lambda d: grouped(d).transform(np.sum), df)
 
-  @parameterized.expand([(False, ), (np.bool_(False), )])
+  def test_groupby_ambiguous_level_name(self):
+    index = pd.MultiIndex.from_tuples([(1, 2)], names=['a', 'a'])
+    df = pd.DataFrame({'v': [1]}, index=index)
+    self._run_error_test(lambda d: d.groupby(level='a').sum(), df)
+
+  @parameterized.expand([(False, ), (np.bool_(False), ), (0.0, )])
   def test_groupby_boolean_index_name(self, name):
     index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['grp', name])
     df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
@@ -2334,6 +2341,21 @@ class GroupByTest(_AbstractFrameTest):
         lambda s, k: s.groupby(k).apply(lambda g: g.sum()), values, key)
     self._run_test(
         lambda s, k: s.groupby(k).filter(lambda g: len(g) > 1), values, key)
+
+  def test_groupby_series_apply_include_groups(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(
+            lambda s: s.sum(), include_groups=False),
+        df)
+
+  def test_groupby_transform_sample_too_short(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b', 'b'], 'v': [1., 2., 3., 4.]})
+
+    def second(s):
+      return s.sort_values().iloc[1] if len(s) else np.nan
+
+    self._run_test(lambda d: d.groupby('k')['v'].transform(second), df)
 
   def test_groupby_apply_arguments(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
@@ -2594,6 +2616,10 @@ class GroupByTest(_AbstractFrameTest):
         'k': pd.Categorical(['a', 'b', 'a'], categories=list('abc')),
         'v': [1, 2, 3]
     })
+    deferred, = _get_deferred_args(df)
+    with beam.dataframe.allow_non_parallel_operations():
+      result = deferred.groupby('k', observed=False)['v'].agg(lambda s: s.sum())
+    self.assertIsInstance(result._expr.args()[0].proxy(), pd.DataFrame)
     self._run_test(
         lambda d: d.groupby('k', observed=False)['v'].agg(lambda s: s.sum()),
         df,
