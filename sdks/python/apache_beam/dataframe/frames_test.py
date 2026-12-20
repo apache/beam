@@ -2278,6 +2278,22 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(lambda d: d.groupby('k').transform(np.sum), df)
     self._run_test(lambda d: d.groupby('k').filter(lambda g: len(g) > 1), df)
 
+  def test_groupby_partition_local_categories(self):
+    # Each partition contains just one observed category but retains both
+    # categories in its dtype. Empty local groups must not reach the callback.
+    df = pd.DataFrame({
+        'k': pd.Categorical(['a', 'a', 'b', 'b']), 'v': [1, 1, 10, 10]
+    })
+    for local in (df.iloc[:2], df.iloc[2:]):
+      for operation in (lambda g: g.filter(lambda group: group.v.iloc[0] > 1),
+                        lambda g: g.transform(lambda values: values.iloc[0])):
+        expected = operation(local.groupby('k', observed=True))
+        deferred, = _get_deferred_args(local)
+        expr = operation(deferred.groupby('k', observed=False))._expr
+        pd.testing.assert_frame_equal(
+            expressions.Session().evaluate(expr), expected)
+        pd.testing.assert_series_equal(expr.proxy().dtypes, expected.dtypes)
+
   def test_groupby_repeated_shuffle_levels(self):
     index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
     df = pd.DataFrame({'v': range(4)}, index=index)
@@ -2384,6 +2400,33 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(lambda d: d.groupby('k').transform(lambda s: s.min()), df)
     self._run_test(
         lambda d: d.groupby('k')['v'].transform(lambda s: s.min()), df)
+
+  def test_groupby_transform_object_numeric_reduction(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['1', '22', '333']})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.str.len().mean()),
+        df)
+    self._run_test(
+        lambda d: d.groupby('k').transform(lambda s: s.astype(float).mean()),
+        df)
+
+  def test_groupby_transform_preserves_series_name(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.rename('other')),
+        df)
+
+  def test_groupby_transform_frame_reduction(self):
+    df = pd.DataFrame({
+        'k': ['a', 'a', 'b'], 'x': [1, 2, 3], 'y': [10., 20., 30.]
+    })
+
+    def reduce_group(group):
+      if isinstance(group, pd.DataFrame):
+        return pd.Series({'x': group.x.min(), 'y': group.y.mean()})
+      return group.sort_values().iloc[0] if group.name == 'x' else group.mean()
+
+    self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
 
   def test_groupby_transform_invalid_sample(self):
     df = pd.DataFrame({

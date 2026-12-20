@@ -4453,9 +4453,13 @@ class DeferredGroupBy(frame_base.DeferredFrame):
           "parallelizable (https://github.com/apache/beam/issues/21827)."))
     return partitionings.Index(levels)
 
-  def _partition_grouping(self):
+  def _partition_grouping(self, *, rows_only=False):
     """Return the original proxy, shuffle levels, and per-partition grouper."""
     options = dict(self._kwargs, group_keys=self._group_keys)
+    if rows_only:
+      # Transform and filter cannot produce rows for missing categories.
+      # A category observed elsewhere may be empty on this partition.
+      options['observed'] = True
     by = self._grouping_labels
 
     if self._grouping_indexes is None:
@@ -4623,50 +4627,64 @@ class DeferredGroupBy(frame_base.DeferredFrame):
           "String functions are not yet supported in transform.")
 
     project = _maybe_project_func(self._projection)
-    parent_frame, levels, group_partition = self._partition_grouping()
+    parent_frame, levels, group_partition = self._partition_grouping(
+        rows_only=True)
     fn_input = project(parent_frame)
     if self._projection is lib.no_default and self._grouping_columns:
       fn_input = fn_input.drop(columns=self._grouping_columns)
-    result = fn(fn_input, *args, **kwargs)
 
-    def broadcast_proxy(column, value):
-      # Empty reductions can return a missing value of the wrong dtype.
-      # Let pandas broadcast a representative group when possible.
-      if pd.api.types.is_scalar(value) and pd.isna(value):
-        sample = _proxy_sample(column)
-        if isinstance(column.dtype, pd.CategoricalDtype):
-          categories = column.dtype.categories
-          if len(categories):
-            sample = pd.Series(
-                categories[:1], dtype=column.dtype, name=column.name)
-        elif column.dtype == object and isinstance(value, float):
-          # An empty object column gives no information about its values.
-          return column
-        if sample is not None:
-          try:
-            if isinstance(fn_input, pd.Series):
-              return sample.groupby(level=0).transform(fn, *args, **kwargs)[:0]
-            return sample.to_frame().groupby(level=0).transform(
-                fn, *args, **kwargs).iloc[:0, 0]
-          except (ArithmeticError, AttributeError, LookupError, TypeError,
-                  ValueError):
-            # The synthetic value may be outside the function's domain.
-            pass
-      return pd.Series([value], name=column.name).iloc[:0]
+    def sample_column(column):
+      if isinstance(column.dtype, pd.CategoricalDtype):
+        categories = column.dtype.categories
+        if len(categories):
+          return pd.Series(categories[:1], dtype=column.dtype, name=column.name)
+      elif column.dtype == object:
+        return pd.Series(['0'], dtype=object, name=column.name)
+      return _proxy_sample(column)
 
-    if isinstance(result, type(fn_input)):
-      proxy = result[:0]
-    elif isinstance(fn_input, pd.Series):
-      proxy = broadcast_proxy(fn_input, result)
+    def sample_transform():
+      # Probe the whole group so pandas can choose between DataFrame and
+      # column-wise evaluation, including for mixed or duplicate columns.
+      if isinstance(fn_input, pd.Series):
+        sample = sample_column(fn_input)
+      else:
+        columns = [sample_column(c) for _, c in fn_input.items()]
+        if not columns or any(c is None for c in columns):
+          return None
+        sample = pd.concat(columns, axis=1).set_axis(fn_input.columns, axis=1)
+      if sample is not None:
+        return sample.groupby(level=0).transform(fn, *args, **kwargs).iloc[:0]
+      return None
+
+    try:
+      result = fn(fn_input, *args, **kwargs)
+    except IndexError:
+      # Positional access such as iloc[0] requires a nonempty group.
+      proxy = sample_transform()
+      if proxy is None:
+        raise
     else:
-      # A DataFrame reduction can return one value per column or one scalar.
-      proxy = fn_input.copy()
-      for i in range(len(proxy.columns)):
-        column = fn_input.iloc[:, i]
-        value = fn(column, *args, **kwargs) if isinstance(
-            result, pd.Series) else result
-        proxy.isetitem(i, broadcast_proxy(column, value))
+      if isinstance(result, type(fn_input)):
+        proxy = result.iloc[:0].copy()
+      else:
+        # Empty reductions can return missing values of the wrong dtype.
+        try:
+          proxy = sample_transform()
+        except (ArithmeticError, AttributeError, LookupError, TypeError,
+                ValueError):
+          # The synthetic value may be outside the function's domain.
+          proxy = None
+        if proxy is None:
+          if isinstance(fn_input, pd.Series):
+            proxy = pd.Series([result]).iloc[:0]
+          else:
+            proxy = fn_input.copy()
+            for i in range(len(proxy.columns)):
+              value = result.iloc[i] if isinstance(result, pd.Series) else result
+              proxy.isetitem(i, pd.Series([value]).iloc[:0])
 
+    if isinstance(proxy, pd.Series):
+      proxy.name = fn_input.name
     # The final result will have the original indexes
     proxy.index = parent_frame.index
 
@@ -4701,7 +4719,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
     if func is None or not callable(func):
       raise TypeError("func must be specified and it must be callable")
 
-    original, levels, group_partition = self._partition_grouping()
+    original, levels, group_partition = self._partition_grouping(
+        rows_only=True)
     project = _maybe_project_func(self._projection)
     proxy = project(original)
     if not dropna:
