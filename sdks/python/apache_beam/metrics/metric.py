@@ -337,8 +337,10 @@ class MetricResults(object):
         result.metrics().query(namespaces=['wordcount'], steps=['Split'])
 
     Each keyword is added to the corresponding field of ``filter``, as if
-    chained with ``with_names``, ``with_namespaces`` or ``with_steps``, so the
-    match widens rather than narrows. An empty iterable adds nothing.
+    chained with ``with_names``, ``with_namespaces`` or ``with_steps``: this
+    widens a field that is already set on ``filter`` (OR within a field) and
+    narrows a field that was previously empty (AND across fields). An empty
+    iterable adds nothing.
 
     It should return a dictionary, with lists of each kind of metric, and
     each list contains the corresponding kind of MetricResult. Like so:
