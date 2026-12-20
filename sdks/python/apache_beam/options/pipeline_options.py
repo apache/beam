@@ -1808,7 +1808,7 @@ class DebugOptions(PipelineOptions):
 
   def add_experiment(self, experiment):
     # pylint: disable=access-member-before-definition
-    if self.experiments is None:
+    if not self.experiments and not isinstance(self.experiments, list):
       self.experiments = []
     if experiment not in self.experiments:
       self.experiments.append(experiment)

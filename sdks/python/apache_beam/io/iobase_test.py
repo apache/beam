@@ -28,7 +28,6 @@ from apache_beam.io import range_trackers
 from apache_beam.io.concat_source import ConcatSource
 from apache_beam.io.concat_source_test import RangeSource
 from apache_beam.io.iobase import SourceBundle
-from apache_beam.options.pipeline_options import DebugOptions
 from apache_beam.portability import common_urns
 from apache_beam.portability import python_urns
 from apache_beam.testing.util import assert_that
@@ -197,9 +196,6 @@ class SDFBoundedSourceRestrictionTrackerTest(unittest.TestCase):
 class UseSdfBoundedSourcesTests(unittest.TestCase):
   def _run_sdf_wrapper_pipeline(self, source, expected_values):
     with beam.Pipeline() as p:
-      # Keep the mocked SDF read from also intercepting Create in assert_that.
-      p._options.view_as(DebugOptions).add_experiment('beam_fn_api')
-
       actual = p | beam.io.Read(source)
       assert_that(actual, equal_to(expected_values))
 

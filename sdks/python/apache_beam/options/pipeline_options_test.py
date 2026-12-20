@@ -847,6 +847,13 @@ class PipelineOptionsTest(unittest.TestCase):
     self.assertEqual(['new_experiment'],
                      options.view_as(DebugOptions).experiments)
 
+  def test_add_experiment_empty_values(self):
+    for initial in (None, '', ()):
+      with self.subTest(initial=initial):
+        options = PipelineOptions([], experiments=initial).view_as(DebugOptions)
+        options.add_experiment('new_experiment')
+        self.assertEqual(options.experiments, ['new_experiment'])
+
   def test_add_experiment_is_idempotent(self):
     options = PipelineOptions(['--experiments=existing']).view_as(DebugOptions)
     options.add_experiment('beam_fn_api')
