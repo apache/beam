@@ -92,6 +92,7 @@ class TestAZFSPathParser(unittest.TestCase):
       self.assertRaises(ValueError, blobstorageio.parse_azfs_path, path, True)
 
 
+@unittest.skipIf(blobstorageio is None, 'Azure dependencies are not installed')
 class TestBlobStorageIOConnectionString(unittest.TestCase):
   @parameterized.expand([
       (
@@ -128,6 +129,31 @@ class TestBlobStorageIOConnectionString(unittest.TestCase):
       (
           'non_http_scheme_on_loopback',
           'BlobEndpoint=ftp://localhost:10000/devstoreaccount1;AccountName=a;'),
+      (
+          'dev_storage_reset_to_false',
+          'UseDevelopmentStorage=true;UseDevelopmentStorage=false;'
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      (
+          'padded_blob_endpoint_key',
+          ' BlobEndpoint=https://acct.blob.core.windows.net;'
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      (
+          'padded_dev_storage_key',
+          ' UseDevelopmentStorage=true;'
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      (
+          'padded_dev_storage_value',
+          'UseDevelopmentStorage= true;'
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      (
+          'uppercase_dev_storage_value',
+          'UseDevelopmentStorage=TRUE;'
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      ('malformed_ipv6_url', 'BlobEndpoint=http://[bad;AccountName=acct;'),
+      ('hostless_https_uri', 'BlobEndpoint=https://;AccountName=acct;'),
+      (
+          'opaque_https_uri',
+          'BlobEndpoint=https:acct.blob.core.windows.net;AccountName=acct;'),
   ])
   def test_rejects_non_https_remote_connection_string(self, _, conn_str):
     options = PipelineOptions(['--azure_connection_string=' + conn_str])
@@ -179,6 +205,31 @@ class TestBlobStorageIOConnectionString(unittest.TestCase):
       blobstorageio.BlobStorageIO(pipeline_options=options)
       mock_client.from_connection_string.assert_called_once_with(
           conn_str=conn_str)
+
+  def test_rejects_non_https_remote_blob_service_endpoint(self):
+    options = PipelineOptions([
+        '--blob_service_endpoint=http://acct.blob.core.windows.net',
+    ])
+    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+         mock.patch.object(
+             blobstorageio, 'BlobServiceClient', create=True) as mock_client:
+      with self.assertRaises(ValueError):
+        blobstorageio.BlobStorageIO(pipeline_options=options)
+      mock_client.assert_not_called()
+
+  @parameterized.expand([
+      ('https', 'https://acct.blob.core.windows.net'),
+      ('loopback_http', 'http://127.0.0.1:10000/devstoreaccount1'),
+  ])
+  def test_accepts_https_and_loopback_blob_service_endpoint(self, _, endpoint):
+    options = PipelineOptions(['--blob_service_endpoint=' + endpoint])
+    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+         mock.patch.object(blobstorageio.auth, 'get_service_credentials',
+                           return_value=None), \
+         mock.patch.object(
+             blobstorageio, 'BlobServiceClient', create=True) as mock_client:
+      blobstorageio.BlobStorageIO(pipeline_options=options)
+      mock_client.assert_called_once_with(account_url=endpoint, credential=None)
 
 
 if __name__ == '__main__':

@@ -1519,6 +1519,23 @@ class AzureOptions(PipelineOptions):
         help='Client ID of a user-assigned managed identity.')
 
   @staticmethod
+  def validate_endpoint_url(endpoint):
+    """Returns an error message if endpoint is not HTTPS or loopback HTTP."""
+    try:
+      parsed = urlparse(endpoint)
+    except ValueError:
+      return (
+          'Azure storage endpoint must use https:// '
+          '(or http:// on a loopback host for local development).')
+    scheme = parsed.scheme.lower()
+    if not ((scheme == 'https' and parsed.hostname) or
+            (scheme == 'http' and _is_loopback_host(parsed.hostname))):
+      return (
+          'Azure storage endpoint must use https:// '
+          '(or http:// on a loopback host for local development).')
+    return None
+
+  @staticmethod
   def validate_connection_string(conn_str):
     """Returns an error message if conn_str uses a non-HTTPS remote endpoint.
 
@@ -1532,26 +1549,25 @@ class AzureOptions(PipelineOptions):
     for part in conn_str.rstrip(';').split(';'):
       if '=' not in part:
         continue
-      key, val = part.split('=', 1)
-      key = key.strip().upper()
-      val = val.strip()
+      raw_key, raw_val = part.split('=', 1)
+      raw_key_upper = raw_key.upper()
+      key = raw_key.strip().upper()
+      val = raw_val.strip()
 
-      if key == 'USEDEVELOPMENTSTORAGE' and val.lower() == 'true':
-        use_dev_storage = True
+      # Match azure-storage-blob's unstripped, last-key-wins semantics when
+      # granting exemptions; still validate stripped keys/values for rejection.
+      if raw_key_upper == 'USEDEVELOPMENTSTORAGE':
+        use_dev_storage = (raw_val == 'true')
       elif key in (
           'BLOBENDPOINT',
           'BLOBSECONDARYENDPOINT',
           'DEVELOPMENTSTORAGEPROXYURI',
       ):
-        if key == 'BLOBENDPOINT':
+        if raw_key_upper == 'BLOBENDPOINT':
           has_blob_endpoint = True
-        parsed = urlparse(val)
-        scheme = parsed.scheme.lower()
-        if not (scheme == 'https' or
-                (scheme == 'http' and _is_loopback_host(parsed.hostname))):
-          return (
-              'Azure connection string endpoint must use https:// '
-              '(or http:// on a loopback host for local development).')
+        endpoint_error = AzureOptions.validate_endpoint_url(val)
+        if endpoint_error:
+          return endpoint_error
       elif key == 'DEFAULTENDPOINTSPROTOCOL':
         protocols.append(val.lower())
 
@@ -1573,6 +1589,10 @@ class AzureOptions(PipelineOptions):
           self.azure_connection_string)
       if conn_str_error:
         errors.append(conn_str_error)
+    elif self.blob_service_endpoint:
+      endpoint_error = self.validate_endpoint_url(self.blob_service_endpoint)
+      if endpoint_error:
+        errors.append(endpoint_error)
 
     return errors
 

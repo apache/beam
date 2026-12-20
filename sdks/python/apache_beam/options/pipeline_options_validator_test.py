@@ -803,6 +803,20 @@ class SetupTest(unittest.TestCase):
     else:
       self.assertTrue(any('https' in e for e in errors), errors)
 
+  @parameterized.expand([
+      ('http://acct.blob.core.windows.net', False),
+      ('https://acct.blob.core.windows.net', True),
+      ('http://127.0.0.1:10000/devstoreaccount1', True),
+  ])
+  def test_azure_blob_service_endpoint_validation(self, endpoint, valid):
+    options = PipelineOptions(['--blob_service_endpoint=' + endpoint])
+    validator = PipelineOptionsValidator(options, MockRunners.OtherRunner())
+    errors = validator.validate()
+    if valid:
+      self.assertEqual(errors, [])
+    else:
+      self.assertTrue(any('https' in e for e in errors), errors)
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)

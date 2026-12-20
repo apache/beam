@@ -117,6 +117,11 @@ class BlobStorageIO(object):
         self.client = BlobServiceClient.from_connection_string(
             conn_str=connect_str)
       else:
+        if azure_options.blob_service_endpoint:
+          endpoint_error = AzureOptions.validate_endpoint_url(
+              azure_options.blob_service_endpoint)
+          if endpoint_error:
+            raise ValueError(endpoint_error)
         credential = auth.get_service_credentials(pipeline_options)
         self.client = BlobServiceClient(
             account_url=azure_options.blob_service_endpoint,
