@@ -18,13 +18,22 @@
 package org.apache.beam.sdk.schemas.transforms;
 
 import static junit.framework.TestCase.assertEquals;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
+import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.transforms.RenameFields.RenamePair;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
@@ -344,5 +353,198 @@ public class RenameFieldsTest {
     Row renamed = plan.rename(inputRow);
     Row expectedValRow = Row.withSchema(expectedValSchema).addValues("hello", 2).build();
     assertEquals(ImmutableMap.of(keyRow, expectedValRow), renamed.getMap("m"));
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testEmptyRenameReturnsFreshPCollectionAllowingSetRowSchema() {
+    Schema schema = Schema.builder().addStringField("f1").addInt32Field("f2").build();
+    Schema customSchema = Schema.builder().addStringField("renamed1").addInt32Field("f2").build();
+    PCollection<Row> input =
+        pipeline.apply(
+            Create.of(Row.withSchema(schema).addValues("a", 1).build()).withRowSchema(schema));
+    // Callers such as Beam SQL's BeamIOSinkRel chain .setRowSchema(...) on empty RenameFields.
+    PCollection<Row> renamed = input.apply(RenameFields.<Row>create()).setRowSchema(customSchema);
+    assertNotSame(input, renamed);
+    assertEquals(customSchema, renamed.getSchema());
+    PAssert.that(renamed)
+        .containsInAnyOrder(Row.withSchema(customSchema).addValues("a", 1).build());
+    pipeline.run();
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class RenameInnerPojo {
+    public String leaf;
+
+    public RenameInnerPojo() {}
+
+    public RenameInnerPojo(String leaf) {
+      this.leaf = leaf;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      return o instanceof RenameInnerPojo && Objects.equals(leaf, ((RenameInnerPojo) o).leaf);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(leaf);
+    }
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class RenameMidPojo {
+    public @Nullable RenameInnerPojo inner;
+
+    public RenameMidPojo() {}
+
+    public RenameMidPojo(@Nullable RenameInnerPojo inner) {
+      this.inner = inner;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      return o instanceof RenameMidPojo && Objects.equals(inner, ((RenameMidPojo) o).inner);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(inner);
+    }
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class RenameOuterPojo {
+    public String top;
+    public @Nullable RenameMidPojo mid;
+    public @Nullable List<RenameInnerPojo> list;
+    public @Nullable Map<String, RenameInnerPojo> map;
+
+    public RenameOuterPojo() {}
+
+    public RenameOuterPojo(
+        String top,
+        @Nullable RenameMidPojo mid,
+        @Nullable List<RenameInnerPojo> list,
+        @Nullable Map<String, RenameInnerPojo> map) {
+      this.top = top;
+      this.mid = mid;
+      this.list = list;
+      this.map = map;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (!(o instanceof RenameOuterPojo)) {
+        return false;
+      }
+      RenameOuterPojo that = (RenameOuterPojo) o;
+      return Objects.equals(top, that.top)
+          && Objects.equals(mid, that.mid)
+          && Objects.equals(list, that.list)
+          && Objects.equals(map, that.map);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(top, mid, list, map);
+    }
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testRenameDepthTwoNullNestedAndPojoInput() {
+    RenameOuterPojo populated =
+        new RenameOuterPojo(
+            "t1",
+            new RenameMidPojo(new RenameInnerPojo("deep")),
+            Collections.singletonList(new RenameInnerPojo("elem")),
+            ImmutableMap.of("k", new RenameInnerPojo("val")));
+    RenameOuterPojo allNullNested = new RenameOuterPojo("t2", null, null, null);
+
+    PCollection<Row> renamed =
+        pipeline
+            .apply(Create.of(populated, allNullNested))
+            .apply(
+                RenameFields.<RenameOuterPojo>create()
+                    .rename("mid.inner.leaf", "renamedLeaf")
+                    .rename("list.leaf", "listLeaf")
+                    .rename("map.leaf", "mapLeaf"));
+
+    Schema renamedInner = Schema.builder().addStringField("renamedLeaf").build();
+    Schema renamedMid = Schema.builder().addNullableRowField("inner", renamedInner).build();
+    Schema renamedListInner = Schema.builder().addStringField("listLeaf").build();
+    Schema renamedMapInner = Schema.builder().addStringField("mapLeaf").build();
+    Schema expectedSchema =
+        Schema.builder()
+            .addStringField("top")
+            .addNullableRowField("mid", renamedMid)
+            .addNullableArrayField("list", Schema.FieldType.row(renamedListInner))
+            .addNullableMapField(
+                "map", Schema.FieldType.STRING, Schema.FieldType.row(renamedMapInner))
+            .build();
+    assertEquals(expectedSchema, renamed.getSchema());
+
+    Row expectedPopulated =
+        Row.withSchema(expectedSchema)
+            .addValues(
+                "t1",
+                Row.withSchema(renamedMid)
+                    .addValue(Row.withSchema(renamedInner).addValue("deep").build())
+                    .build(),
+                Collections.singletonList(
+                    Row.withSchema(renamedListInner).addValue("elem").build()),
+                ImmutableMap.of("k", Row.withSchema(renamedMapInner).addValue("val").build()))
+            .build();
+    Row expectedNullNested =
+        Row.withSchema(expectedSchema).addValues("t2", null, null, null).build();
+
+    PAssert.that(renamed).containsInAnyOrder(expectedPopulated, expectedNullNested);
+    pipeline.run();
+  }
+
+  @Test
+  public void testRenamePlanSparseNullNonListIterableAndMapNullValue() {
+    Schema inner = Schema.builder().addStringField("a").build();
+    Schema schema =
+        Schema.builder()
+            .addStringField("id")
+            .addNullableIterableField("it", Schema.FieldType.row(inner).withNullable(true))
+            .addNullableMapField(
+                "m", Schema.FieldType.STRING, Schema.FieldType.row(inner).withNullable(true))
+            .build();
+    List<RenamePair> renames =
+        ImmutableList.of(
+                RenamePair.of(FieldAccessDescriptor.withFieldNames("it.a"), "b"),
+                RenamePair.of(FieldAccessDescriptor.withFieldNames("m.a"), "c"))
+            .stream()
+            .map(r -> r.resolve(schema))
+            .collect(Collectors.toList());
+    RenameFields.RowRenamePlan plan = RenameFields.buildRenamePlan(schema, renames);
+
+    // Sparse-null row hits zero-copy fast path.
+    Row nullRow = Row.withSchema(schema).addValues("x", null, null).build();
+    Row renamedNull = plan.rename(nullRow);
+    assertEquals("x", renamedNull.getString("id"));
+    assertNull(renamedNull.getValue("it"));
+    assertNull(renamedNull.getValue("m"));
+
+    // Non-List Iterable with null element and Map with null value.
+    Row innerRow = Row.withSchema(inner).addValue("v").build();
+    Iterable<Row> nonList = () -> ImmutableList.of(innerRow).iterator();
+    Map<String, Row> mapWithNull = new HashMap<>();
+    mapWithNull.put("k1", innerRow);
+    mapWithNull.put("k2", null);
+    Row populated = Row.withSchema(schema).attachValues("y", nonList, mapWithNull);
+    Row renamed = plan.rename(populated);
+    Schema expectedIt = Schema.builder().addStringField("b").build();
+    Schema expectedM = Schema.builder().addStringField("c").build();
+    assertEquals(
+        Collections.singletonList(Row.withSchema(expectedIt).addValue("v").build()),
+        renamed.getValue("it"));
+    Map<String, Row> renamedMap = renamed.getMap("m");
+    assertEquals(Row.withSchema(expectedM).addValue("v").build(), renamedMap.get("k1"));
+    assertNull(renamedMap.get("k2"));
   }
 }

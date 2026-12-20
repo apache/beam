@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.schemas.transforms;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Lists.newArrayList;
 
 import com.google.common.collect.Maps;
@@ -94,7 +95,10 @@ public class DropFields {
       Map<Integer, FieldAccessDescriptor.FieldDescriptor> nestedFields =
           Maps.newHashMapWithExpectedSize(input.getNestedFieldsAccessed().size());
       for (FieldAccessDescriptor.FieldDescriptor fd : input.getNestedFieldsAccessed().keySet()) {
-        nestedFields.put(fd.getFieldId(), fd);
+        checkState(
+            nestedFields.put(fd.getFieldId(), fd) == null,
+            "Duplicate nested field id: %s",
+            fd.getFieldId());
       }
       for (int i = 0; i < inputSchema.getFieldCount(); ++i) {
         if (droppedFieldIds.contains(i)) {

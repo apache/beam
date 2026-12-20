@@ -31,6 +31,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
@@ -92,24 +93,32 @@ public class RenameFields {
     }
   }
 
-  /** Precompiled per-field rename plan enabling fast, UUID-free multi-level renaming. */
+  /**
+   * Precompiled per-field rename plan enabling fast, UUID-free multi-level renaming. Callers must
+   * pass non-null values.
+   */
   private interface FieldRenamePlan extends Serializable {
-    @Nullable Object apply(@Nullable Object value);
+    Object apply(Object nonNullValue);
   }
 
   @VisibleForTesting
   static final class RowRenamePlan implements FieldRenamePlan {
     final Schema outputSchema;
-    final @Nullable FieldRenamePlan @Nullable [] fieldPlans;
+    final int @Nullable [] nestedIndices;
+    final FieldRenamePlan @Nullable [] nestedPlans;
 
-    RowRenamePlan(Schema outputSchema, @Nullable FieldRenamePlan @Nullable [] fieldPlans) {
+    RowRenamePlan(
+        Schema outputSchema,
+        int @Nullable [] nestedIndices,
+        FieldRenamePlan @Nullable [] nestedPlans) {
       this.outputSchema = outputSchema;
-      this.fieldPlans = fieldPlans;
+      this.nestedIndices = nestedIndices;
+      this.nestedPlans = nestedPlans;
     }
 
     @Override
-    public @Nullable Object apply(@Nullable Object value) {
-      return value == null ? null : rename((Row) value);
+    public Object apply(Object nonNullValue) {
+      return rename((Row) nonNullValue);
     }
 
     Row rename(Row row) {
@@ -117,29 +126,50 @@ public class RenameFields {
         return null;
       }
       int n = outputSchema.getFieldCount();
-      if (fieldPlans == null) {
-        if (row instanceof RowWithStorage) {
-          @Nullable Object[] raw = ((RowWithStorage) row).getRawArray();
-          if (raw.length == n) {
-            return Row.attachValues(outputSchema, raw);
-          }
+      // Guard getRawArray() length so malformed/short backing arrays fall back to row.getValue(),
+      // preserving RowWithStorage's IllegalArgumentException behavior.
+      @Nullable Object[] raw =
+          row instanceof RowWithStorage ? ((RowWithStorage) row).getRawArray() : null;
+      if (raw != null && raw.length != n) {
+        raw = null;
+      }
+      if (nestedIndices == null) {
+        if (raw != null) {
+          return Row.attachValues(outputSchema, raw);
         }
-        Object[] values = new Object[n];
+        @Nullable Object[] values = new Object[n];
         for (int i = 0; i < n; i++) {
           values[i] = row.getValue(i);
         }
         return Row.attachValues(outputSchema, values);
       }
-      Object[] values = new Object[n];
-      @Nullable Object[] raw =
-          row instanceof RowWithStorage ? ((RowWithStorage) row).getRawArray() : null;
-      if (raw != null && raw.length < n) {
-        raw = null;
+      @Nullable Object[] values;
+      if (raw != null) {
+        // Sparse-null fast path: if every nested field needing rename is null, rewrap zero-copy.
+        boolean anyNonNullNested = false;
+        for (int idx : nestedIndices) {
+          if (raw[idx] != null) {
+            anyNonNullNested = true;
+            break;
+          }
+        }
+        if (!anyNonNullNested) {
+          return Row.attachValues(outputSchema, raw);
+        }
+        values = new Object[n];
+        System.arraycopy(raw, 0, values, 0, n);
+      } else {
+        values = new Object[n];
+        for (int i = 0; i < n; i++) {
+          values[i] = row.getValue(i);
+        }
       }
-      for (int i = 0; i < n; i++) {
-        Object val = raw != null ? raw[i] : row.getValue(i);
-        FieldRenamePlan childPlan = fieldPlans[i];
-        values[i] = (childPlan != null && val != null) ? childPlan.apply(val) : val;
+      for (int j = 0; j < nestedIndices.length; j++) {
+        int idx = nestedIndices[j];
+        Object val = values[idx];
+        if (val != null) {
+          values[idx] = nestedPlans[j].apply(val);
+        }
       }
       return Row.attachValues(outputSchema, values);
     }
@@ -154,15 +184,29 @@ public class RenameFields {
 
     @Override
     @SuppressWarnings("unchecked")
-    public @Nullable Object apply(@Nullable Object value) {
-      if (value == null) {
-        return null;
+    public Object apply(Object nonNullValue) {
+      Iterable<Object> iterable = (Iterable<Object>) nonNullValue;
+      if (iterable instanceof Collection) {
+        Collection<Object> col = (Collection<Object>) iterable;
+        int size = col.size();
+        if (size == 0) {
+          return Collections.emptyList();
+        }
+        List<Object> renamed = new ArrayList<>(size);
+        if (col instanceof List && col instanceof RandomAccess) {
+          List<Object> list = (List<Object>) col;
+          for (int i = 0; i < size; i++) {
+            Object elem = list.get(i);
+            renamed.add(elem == null ? null : elementPlan.apply(elem));
+          }
+        } else {
+          for (Object elem : col) {
+            renamed.add(elem == null ? null : elementPlan.apply(elem));
+          }
+        }
+        return renamed;
       }
-      Iterable<Object> iterable = (Iterable<Object>) value;
-      List<Object> renamed =
-          iterable instanceof Collection
-              ? new ArrayList<>(((Collection<?>) iterable).size())
-              : new ArrayList<>();
+      List<Object> renamed = new ArrayList<>();
       for (Object elem : iterable) {
         renamed.add(elem == null ? null : elementPlan.apply(elem));
       }
@@ -179,11 +223,11 @@ public class RenameFields {
 
     @Override
     @SuppressWarnings("unchecked")
-    public @Nullable Object apply(@Nullable Object value) {
-      if (value == null) {
-        return null;
+    public Object apply(Object nonNullValue) {
+      Map<Object, Object> inputMap = (Map<Object, Object>) nonNullValue;
+      if (inputMap.isEmpty()) {
+        return Collections.emptyMap();
       }
-      Map<Object, Object> inputMap = (Map<Object, Object>) value;
       Map<Object, Object> out = Maps.newHashMapWithExpectedSize(inputMap.size());
       for (Map.Entry<Object, Object> entry : inputMap.entrySet()) {
         Object v = entry.getValue();
@@ -222,7 +266,8 @@ public class RenameFields {
     }
 
     int fieldCount = inputSchema.getFieldCount();
-    @Nullable FieldRenamePlan[] childPlans = null;
+    List<Integer> nestedIdxList = null;
+    List<FieldRenamePlan> nestedPlanList = null;
     Schema.Builder builder = Schema.builder();
     for (int i = 0; i < fieldCount; i++) {
       Field field = inputSchema.getField(i);
@@ -235,21 +280,30 @@ public class RenameFields {
         FieldPlanResult res = buildFieldPlan(field.getType(), nested);
         builder.addField(field.withName(newName).withType(res.fieldType));
         if (res.plan != null) {
-          if (childPlans == null) {
-            childPlans = new FieldRenamePlan[fieldCount];
+          if (nestedIdxList == null) {
+            nestedIdxList = new ArrayList<>();
+            nestedPlanList = new ArrayList<>();
           }
-          childPlans[i] = res.plan;
+          nestedIdxList.add(i);
+          nestedPlanList.add(res.plan);
         }
       }
     }
-    return new RowRenamePlan(builder.build(), childPlans);
+    int @Nullable [] nestedIndices = null;
+    FieldRenamePlan @Nullable [] nestedPlans = null;
+    if (nestedIdxList != null) {
+      int k = nestedIdxList.size();
+      nestedIndices = new int[k];
+      nestedPlans = nestedPlanList.toArray(new FieldRenamePlan[k]);
+      for (int j = 0; j < k; j++) {
+        nestedIndices[j] = nestedIdxList.get(j);
+      }
+    }
+    return new RowRenamePlan(builder.build(), nestedIndices, nestedPlans);
   }
 
   private static FieldPlanResult buildFieldPlan(
       FieldType inputType, Collection<RenamePair> renames) {
-    if (renames.isEmpty()) {
-      return new FieldPlanResult(inputType, null);
-    }
     switch (inputType.getTypeName()) {
       case ROW:
         RowRenamePlan child = buildRenamePlan(inputType.getRowSchema(), renames);
@@ -288,6 +342,22 @@ public class RenameFields {
     }
   }
 
+  private static final class RenameDoFn<T> extends DoFn<T, Row> {
+    private final RowRenamePlan plan;
+    private final @Nullable SerializableFunction<T, Row> toRowFn;
+
+    RenameDoFn(RowRenamePlan plan, @Nullable SerializableFunction<T, Row> toRowFn) {
+      this.plan = plan;
+      this.toRowFn = toRowFn;
+    }
+
+    @ProcessElement
+    public void processElement(@Element T element, OutputReceiver<Row> o) {
+      Row row = toRowFn != null ? toRowFn.apply(element) : (Row) element;
+      o.output(plan.rename(row));
+    }
+  }
+
   /** The class implementing the actual PTransform. */
   public static class Inner<T> extends PTransform<PCollection<T>, PCollection<Row>> {
     private List<RenamePair> renames;
@@ -323,26 +393,12 @@ public class RenameFields {
           SchemaUtils.isIdentityFunction(input.getToRowFunction())
               ? null
               : input.getToRowFunction();
-      if (renames.isEmpty() && toRowFn == null) {
-        @SuppressWarnings("unchecked")
-        PCollection<Row> passthrough = (PCollection<Row>) input;
-        return passthrough;
-      }
       List<RenamePair> resolvedRenames =
           renames.stream().map(r -> r.resolve(inputSchema)).collect(Collectors.toList());
-      final RowRenamePlan plan = buildRenamePlan(inputSchema, resolvedRenames);
-      final Schema outputSchema = plan.outputSchema;
-      return input
-          .apply(
-              ParDo.of(
-                  new DoFn<T, Row>() {
-                    @ProcessElement
-                    public void processElement(@Element T element, OutputReceiver<Row> o) {
-                      Row row = toRowFn != null ? toRowFn.apply(element) : (Row) element;
-                      o.output(plan.rename(row));
-                    }
-                  }))
-          .setRowSchema(outputSchema);
+      RowRenamePlan plan = buildRenamePlan(inputSchema, resolvedRenames);
+      // Always emit a fresh PCollection (even when renames is empty) so downstream callers such
+      // as Beam SQL can safely call .setRowSchema(...) on the output.
+      return input.apply(ParDo.of(new RenameDoFn<>(plan, toRowFn))).setRowSchema(plan.outputSchema);
     }
   }
 }

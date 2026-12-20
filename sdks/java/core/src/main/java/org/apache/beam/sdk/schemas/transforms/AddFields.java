@@ -19,6 +19,7 @@ package org.apache.beam.sdk.schemas.transforms;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
@@ -32,6 +33,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor.Qualifier;
@@ -133,9 +135,9 @@ public class AddFields {
       }
     }
 
-    /** This class encapsulates all data needed to add a new field to the schema. */
+    /** Expand-time IR encapsulating all data needed to add new fields to the schema. */
     @AutoValue
-    abstract static class AddFieldsInformation implements Serializable {
+    abstract static class AddFieldsInformation {
       // The new output fieldtype after adding the new field.
 
       abstract Schema.@Nullable FieldType getOutputFieldType();
@@ -355,7 +357,10 @@ public class AddFields {
       return addFieldsInformation.toBuilder().setOutputFieldType(fieldType).build();
     }
 
-    /** Precompiled plan for filling added fields without per-row AutoValue copies. */
+    /**
+     * Precompiled per-field fill plan applied to each element to populate added fields and defaults
+     * into the output schema.
+     */
     private interface ValueFillPlan extends Serializable {
       Object fill(@Nullable Object original);
     }
@@ -363,64 +368,79 @@ public class AddFields {
     private static final class RowFillPlan implements ValueFillPlan {
       final Schema outputSchema;
       final int existingFieldCount;
-      final @Nullable ValueFillPlan @Nullable [] existingNestedPlans;
+      final int @Nullable [] existingNestedIndices;
+      final ValueFillPlan @Nullable [] existingNestedPlans;
       final @Nullable Object[] appendedTail;
+      final boolean hasNonNullTail;
       final int totalFieldCount;
+      // Precomputed immutable row returned when an existing nullable nested ROW field is null,
+      // recursively populating existingNestedPlans and appendedTail without per-element allocation.
+      final Row nullRow;
 
       RowFillPlan(
           Schema outputSchema,
           int existingFieldCount,
-          @Nullable ValueFillPlan @Nullable [] existingNestedPlans,
+          int @Nullable [] existingNestedIndices,
+          ValueFillPlan @Nullable [] existingNestedPlans,
           @Nullable Object[] appendedTail) {
         this.outputSchema = outputSchema;
         this.existingFieldCount = existingFieldCount;
+        this.existingNestedIndices = existingNestedIndices;
         this.existingNestedPlans = existingNestedPlans;
         this.appendedTail = appendedTail;
         this.totalFieldCount = outputSchema.getFieldCount();
+        boolean nonNullTail = false;
+        for (Object v : appendedTail) {
+          if (v != null) {
+            nonNullTail = true;
+            break;
+          }
+        }
+        this.hasNonNullTail = nonNullTail;
+
+        @Nullable Object[] nullOut = new Object[totalFieldCount];
+        if (existingNestedIndices != null && existingNestedPlans != null) {
+          for (int j = 0; j < existingNestedIndices.length; j++) {
+            nullOut[existingNestedIndices[j]] = existingNestedPlans[j].fill(null);
+          }
+        }
+        if (nonNullTail) {
+          System.arraycopy(appendedTail, 0, nullOut, existingFieldCount, appendedTail.length);
+        }
+        this.nullRow = Row.attachValues(outputSchema, nullOut);
       }
 
       @Override
       public Object fill(@Nullable Object original) {
         if (original == null) {
-          @Nullable Object[] out = new Object[totalFieldCount];
-          if (appendedTail.length > 0) {
-            System.arraycopy(appendedTail, 0, out, existingFieldCount, appendedTail.length);
-          }
-          return Row.attachValues(outputSchema, out);
+          return nullRow;
         }
         return fillRow((Row) original);
       }
 
       Row fillRow(Row row) {
         @Nullable Object[] out = new Object[totalFieldCount];
-        if (existingNestedPlans == null) {
-          if (row instanceof RowWithStorage) {
-            @Nullable Object[] raw = ((RowWithStorage) row).getRawArray();
-            if (raw.length >= existingFieldCount) {
-              System.arraycopy(raw, 0, out, 0, existingFieldCount);
-            } else {
-              for (int i = 0; i < existingFieldCount; i++) {
-                out[i] = row.getValue(i);
-              }
-            }
-          } else {
-            for (int i = 0; i < existingFieldCount; i++) {
-              out[i] = row.getValue(i);
-            }
-          }
+        // Guard getRawArray() length so malformed/short backing arrays fall back to row.getValue(),
+        // preserving RowWithStorage's IllegalArgumentException behavior.
+        @Nullable Object[] raw =
+            row instanceof RowWithStorage ? ((RowWithStorage) row).getRawArray() : null;
+        if (raw != null && raw.length < existingFieldCount) {
+          raw = null;
+        }
+        if (raw != null) {
+          System.arraycopy(raw, 0, out, 0, existingFieldCount);
         } else {
-          @Nullable Object[] raw =
-              row instanceof RowWithStorage ? ((RowWithStorage) row).getRawArray() : null;
-          if (raw != null && raw.length < existingFieldCount) {
-            raw = null;
-          }
           for (int i = 0; i < existingFieldCount; i++) {
-            Object val = raw != null ? raw[i] : row.getValue(i);
-            ValueFillPlan nested = existingNestedPlans[i];
-            out[i] = nested != null ? nested.fill(val) : val;
+            out[i] = row.getValue(i);
           }
         }
-        if (appendedTail.length > 0) {
+        if (existingNestedIndices != null && existingNestedPlans != null) {
+          for (int j = 0; j < existingNestedIndices.length; j++) {
+            int idx = existingNestedIndices[j];
+            out[idx] = existingNestedPlans[j].fill(out[idx]);
+          }
+        }
+        if (hasNonNullTail) {
           System.arraycopy(appendedTail, 0, out, existingFieldCount, appendedTail.length);
         }
         return Row.attachValues(outputSchema, out);
@@ -441,10 +461,26 @@ public class AddFields {
           return Collections.emptyList();
         }
         Iterable<Object> iterable = (Iterable<Object>) original;
-        List<Object> filled =
-            iterable instanceof Collection
-                ? new ArrayList<>(((Collection<?>) iterable).size())
-                : new ArrayList<>();
+        if (iterable instanceof Collection) {
+          Collection<Object> col = (Collection<Object>) iterable;
+          int size = col.size();
+          if (size == 0) {
+            return Collections.emptyList();
+          }
+          List<Object> filled = new ArrayList<>(size);
+          if (col instanceof List && col instanceof RandomAccess) {
+            List<Object> list = (List<Object>) col;
+            for (int i = 0; i < size; i++) {
+              filled.add(elementPlan.fill(list.get(i)));
+            }
+          } else {
+            for (Object element : col) {
+              filled.add(elementPlan.fill(element));
+            }
+          }
+          return filled;
+        }
+        List<Object> filled = new ArrayList<>();
         for (Object element : iterable) {
           filled.add(elementPlan.fill(element));
         }
@@ -466,6 +502,9 @@ public class AddFields {
           return Collections.emptyMap();
         }
         Map<Object, Object> originalMap = (Map<Object, Object>) original;
+        if (originalMap.isEmpty()) {
+          return Collections.emptyMap();
+        }
         Map<Object, Object> filledMap = Maps.newHashMapWithExpectedSize(originalMap.size());
         for (Map.Entry<Object, Object> entry : originalMap.entrySet()) {
           filledMap.put(entry.getKey(), valuePlan.fill(entry.getValue()));
@@ -486,27 +525,52 @@ public class AddFields {
         case MAP:
           return new MapFillPlan(compileFillPlan(fieldType.getMapValueType(), info));
         default:
-          throw new RuntimeException("Unexpected field type");
+          throw new RuntimeException("Unexpected field type: " + fieldType);
       }
     }
 
     private static RowFillPlan compileRowFillPlan(Schema outputSchema, AddFieldsInformation info) {
+      // Output schema layout produced by getAddFieldsInformation:
+      //   [0 .. existingCount)                        existing fields (possibly with nested
+      // additions)
+      //   [existingCount .. existingCount + defaults) newly added scalar fields with default values
+      //   [existingCount + defaults .. totalFields)   brand-new nested fields
       List<AddFieldsInformation> nestedList = info.getNestedNewValues();
       List<Object> defaultValues = info.getDefaultValues();
       int totalFields = outputSchema.getFieldCount();
       int existingCount = info.getExistingFieldCount();
       int defaultsCount = defaultValues.size();
+      checkState(
+          existingCount + defaultsCount <= totalFields,
+          "Invalid AddFields layout: existing=%s, defaults=%s, total=%s",
+          existingCount,
+          defaultsCount,
+          totalFields);
 
-      @Nullable ValueFillPlan[] existingPlans = null;
+      List<Integer> nestedIdxList = null;
+      List<ValueFillPlan> nestedPlanList = null;
       for (int i = 0; i < existingCount; i++) {
         AddFieldsInformation nested = nestedList.get(i);
         if (nested != null) {
-          if (existingPlans == null) {
-            existingPlans = new ValueFillPlan[existingCount];
+          if (nestedIdxList == null) {
+            nestedIdxList = new ArrayList<>();
+            nestedPlanList = new ArrayList<>();
           }
-          existingPlans[i] = compileFillPlan(nested.getOutputFieldType(), nested);
+          nestedIdxList.add(i);
+          nestedPlanList.add(compileFillPlan(nested.getOutputFieldType(), nested));
         }
       }
+      int @Nullable [] existingNestedIndices = null;
+      ValueFillPlan @Nullable [] existingNestedPlans = null;
+      if (nestedIdxList != null) {
+        int k = nestedIdxList.size();
+        existingNestedIndices = new int[k];
+        existingNestedPlans = nestedPlanList.toArray(new ValueFillPlan[k]);
+        for (int j = 0; j < k; j++) {
+          existingNestedIndices[j] = nestedIdxList.get(j);
+        }
+      }
+
       int tailLen = totalFields - existingCount;
       @Nullable Object[] tail = new Object[tailLen];
       for (int i = 0; i < defaultsCount; i++) {
@@ -519,30 +583,39 @@ public class AddFields {
               compileFillPlan(newNested.getOutputFieldType(), newNested).fill(null);
         }
       }
-      return new RowFillPlan(outputSchema, existingCount, existingPlans, tail);
+      return new RowFillPlan(
+          outputSchema, existingCount, existingNestedIndices, existingNestedPlans, tail);
+    }
+
+    private static final class AddFieldsDoFn<T> extends DoFn<T, Row> {
+      private final RowFillPlan fillPlan;
+      private final @Nullable SerializableFunction<T, Row> toRowFn;
+
+      AddFieldsDoFn(RowFillPlan fillPlan, @Nullable SerializableFunction<T, Row> toRowFn) {
+        this.fillPlan = fillPlan;
+        this.toRowFn = toRowFn;
+      }
+
+      @ProcessElement
+      public void processElement(@Element T element, OutputReceiver<Row> o) {
+        Row row = toRowFn != null ? toRowFn.apply(element) : (Row) element;
+        o.output(fillPlan.fillRow(row));
+      }
     }
 
     @Override
     public PCollection<Row> expand(PCollection<T> input) {
-      final AddFieldsInformation addFieldsInformation =
+      AddFieldsInformation addFieldsInformation =
           getAddFieldsInformation(input.getSchema(), newFields);
       Schema outputSchema = checkNotNull(addFieldsInformation.getOutputFieldType().getRowSchema());
-      final RowFillPlan fillPlan = compileRowFillPlan(outputSchema, addFieldsInformation);
+      RowFillPlan fillPlan = compileRowFillPlan(outputSchema, addFieldsInformation);
       @Nullable SerializableFunction<T, Row> toRowFn =
           SchemaUtils.isIdentityFunction(input.getToRowFunction())
               ? null
               : input.getToRowFunction();
 
       return input
-          .apply(
-              ParDo.of(
-                  new DoFn<T, Row>() {
-                    @ProcessElement
-                    public void processElement(@Element T element, OutputReceiver<Row> o) {
-                      Row row = toRowFn != null ? toRowFn.apply(element) : (Row) element;
-                      o.output(fillPlan.fillRow(row));
-                    }
-                  }))
+          .apply(ParDo.of(new AddFieldsDoFn<>(fillPlan, toRowFn)))
           .setRowSchema(outputSchema);
     }
   }
