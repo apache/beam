@@ -184,18 +184,24 @@ MIT License
     </dependency>
 
 ### Code example
-    // Input PCollection<RawWebhookEnvelope> from your source I/O (e.g., Pub/Sub, Kafka, or Kinesis)
-    // Note: PaymosSecretSupplier executes on worker JVMs; use a ValueProvider or secret-manager lookup on distributed runners.
+    // Input PCollection<RawWebhookEnvelope> rawDeliveries from your source I/O (e.g., Pub/Sub, Kafka, or Kinesis)
+    // PaymosSecretSupplier is serialized and executed on worker JVMs; pass a Serializable
+    // secret-manager lookup (e.g., Beam org.apache.beam.sdk.util.Secret) rather than embedding
+    // raw signing secrets in pipeline options.
     PCollectionTuple verified = rawDeliveries.apply(
         "VerifyPaymosWebhooks",
-        VerifyPaymosWebhooks.withSecretSupplier(secretProvider::get)
+        VerifyPaymosWebhooks.withSecretSupplier(secretSupplier)
             .withToleranceSeconds(300L)
             .withExpectedEnvironment("live"));
 
     PCollection<PaymosDeadLetter> deadLetters =
         verified.get(VerifyPaymosWebhooks.DEAD_LETTERS);
 
-    // For unbounded streaming PCollections, apply a non-global Window/trigger before Combine transforms.
+    // FixedWindows(5m) scopes downstream per-window combines (deduplication, reconciliation,
+    // and settlement aggregation) to 5-minute buckets. For unbounded streams with cross-boundary
+    // retries or long-lived invoice lifecycles (such as paid_late), choose a matching window/trigger
+    // strategy (e.g., per-branch windowing, longer/session windows, or GlobalWindows with a
+    // repeating trigger or external state).
     PCollection<VerifiedPaymosEvent> uniqueEvents = verified
         .get(VerifyPaymosWebhooks.VERIFIED_EVENTS)
         .apply("FixedWindows", Window.into(FixedWindows.of(Duration.standardMinutes(5))))
