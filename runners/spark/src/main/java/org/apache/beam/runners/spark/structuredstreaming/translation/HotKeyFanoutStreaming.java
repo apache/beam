@@ -64,9 +64,13 @@ class HotKeyFanoutStreaming<K, InputT, AccumT, OutputT>
       throw new IllegalStateException("Unable to determine accumulator coder.", e);
     }
 
-    // Only the final combine may fire empty panes.
+    // Only the final combine may fire empty panes or accumulate.
     WindowingStrategy<?, ?> preCombineStrategy =
-        input.getWindowingStrategy().withClosingBehavior(Window.ClosingBehavior.FIRE_IF_NON_EMPTY);
+        input
+            .getWindowingStrategy()
+            .withMode(WindowingStrategy.AccumulationMode.DISCARDING_FIRED_PANES)
+            .withClosingBehavior(Window.ClosingBehavior.FIRE_IF_NON_EMPTY)
+            .withOnTimeBehavior(Window.OnTimeBehavior.FIRE_IF_NON_EMPTY);
 
     return input
         .apply("AddShard", ParDo.of(new AddShardFn<>(hotKeyFanout)))
@@ -134,11 +138,11 @@ class HotKeyFanoutStreaming<K, InputT, AccumT, OutputT>
 
     @Override
     public AccumT extractOutput(AccumT accumulator) {
-      return accumulator;
+      return fn.compact(accumulator);
     }
 
     @Override
-    public Coder<AccumT> getDefaultOutputCoder(CoderRegistry registry, Coder<InputT> inputCoder) {
+    public Coder<AccumT> getAccumulatorCoder(CoderRegistry registry, Coder<InputT> inputCoder) {
       return accumCoder;
     }
   }

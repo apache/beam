@@ -34,11 +34,13 @@ import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.TimerSpec;
 import org.apache.beam.sdk.state.TimerSpecs;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Count;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
@@ -48,6 +50,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Sessions;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -167,6 +170,15 @@ public class PipelineTranslatorStreamingTest implements Serializable {
       {
         splittableSideInputPipeline("sdfsi"),
         "Splittable DoFn (" + BoundedSplittableDoFn.class.getName() + ")"
+      },
+      {
+        kv("hk")
+            .apply(
+                Combine.<String, Integer, Integer>perKey(
+                        CombineFnUtil.toFnWithContext(Sum.ofIntegers()))
+                    .withHotKeyFanout(2))
+            .getPipeline(),
+        "Combine.perKey().withHotKeyFanout() with a CombineFnWithContext"
       }
     };
 
