@@ -21,6 +21,7 @@
 
 import argparse
 import difflib
+import ipaddress
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from typing import Callable
 from typing import Optional
 from typing import Sequence
 from typing import TypeVar
+from urllib.parse import urlparse
 
 import apache_beam as beam
 from apache_beam.options.value_provider import RuntimeValueProvider
@@ -1487,6 +1489,18 @@ class BigQueryOptions(PipelineOptions):
     super().__setattr__(self._ATTRIBUTE_ALIASES.get(name, name), value)
 
 
+def _is_loopback_host(hostname):
+  """Returns True if hostname is localhost or a loopback IP address."""
+  if not hostname:
+    return False
+  if hostname.lower() == 'localhost':
+    return True
+  try:
+    return ipaddress.ip_address(hostname).is_loopback
+  except ValueError:
+    return False
+
+
 class AzureOptions(PipelineOptions):
   """Azure Blob Storage options."""
   @classmethod
@@ -1504,6 +1518,50 @@ class AzureOptions(PipelineOptions):
         default=None,
         help='Client ID of a user-assigned managed identity.')
 
+  @staticmethod
+  def validate_connection_string(conn_str):
+    """Returns an error message if conn_str uses a non-HTTPS remote endpoint.
+
+    Loopback HTTP endpoints (including UseDevelopmentStorage=true) are allowed
+    for local development.
+    """
+    has_blob_endpoint = False
+    use_dev_storage = False
+    protocols = []
+
+    for part in conn_str.rstrip(';').split(';'):
+      if '=' not in part:
+        continue
+      key, val = part.split('=', 1)
+      key = key.strip().upper()
+      val = val.strip()
+
+      if key == 'USEDEVELOPMENTSTORAGE' and val.lower() == 'true':
+        use_dev_storage = True
+      elif key in (
+          'BLOBENDPOINT',
+          'BLOBSECONDARYENDPOINT',
+          'DEVELOPMENTSTORAGEPROXYURI',
+      ):
+        if key == 'BLOBENDPOINT':
+          has_blob_endpoint = True
+        parsed = urlparse(val)
+        scheme = parsed.scheme.lower()
+        if not (scheme == 'https' or
+                (scheme == 'http' and _is_loopback_host(parsed.hostname))):
+          return (
+              'Azure connection string endpoint must use https:// '
+              '(or http:// on a loopback host for local development).')
+      elif key == 'DEFAULTENDPOINTSPROTOCOL':
+        protocols.append(val.lower())
+
+    if not use_dev_storage and not has_blob_endpoint:
+      if any(p != 'https' for p in protocols):
+        return (
+            'Azure connection string DefaultEndpointsProtocol must be https.')
+
+    return None
+
   def validate(self, validator):
     errors = []
     if self.azure_connection_string:
@@ -1511,6 +1569,10 @@ class AzureOptions(PipelineOptions):
         errors.append(
             '--azure_connection_string and '
             '--blob_service_endpoint are mutually exclusive.')
+      conn_str_error = self.validate_connection_string(
+          self.azure_connection_string)
+      if conn_str_error:
+        errors.append(conn_str_error)
 
     return errors
 

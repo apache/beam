@@ -20,7 +20,13 @@
 # pytype: skip-file
 
 import logging
+import os
 import unittest
+from unittest import mock
+
+from parameterized import parameterized
+
+from apache_beam.options.pipeline_options import PipelineOptions
 
 # Protect against environments where azure library is not available.
 # pylint: disable=wrong-import-order, wrong-import-position
@@ -84,6 +90,95 @@ class TestAZFSPathParser(unittest.TestCase):
   def test_bad_azfs_path_blob_optional(self):
     for path in self.BAD_AZFS_PATHS:
       self.assertRaises(ValueError, blobstorageio.parse_azfs_path, path, True)
+
+
+class TestBlobStorageIOConnectionString(unittest.TestCase):
+  @parameterized.expand([
+      (
+          'default_protocol_http',
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'),
+      (
+          'blob_endpoint_http',
+          'BlobEndpoint=http://acct.blob.core.windows.net;AccountName=acct;'),
+      (
+          'blob_secondary_endpoint_http',
+          'BlobEndpoint=https://acct.blob.core.windows.net;'
+          'BlobSecondaryEndpoint=http://acct-secondary.blob.core.windows.net;'),
+      (
+          'blob_endpoint_missing_scheme',
+          'BlobEndpoint=acct.blob.core.windows.net;AccountName=acct;'),
+      (
+          'default_protocol_uppercase_http',
+          'defaultendpointsprotocol=HTTP;AccountName=acct;AccountKey=key;'),
+      (
+          'dev_storage_with_remote_blob_endpoint',
+          'UseDevelopmentStorage=true;BlobEndpoint=http://remote.example.com;'),
+      (
+          'dev_storage_with_remote_proxy_uri',
+          'UseDevelopmentStorage=true;'
+          'DevelopmentStorageProxyUri=http://remote.example.com;'),
+      (
+          'default_protocol_http_with_secondary_only',
+          'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'
+          'BlobSecondaryEndpoint=https://acct2.blob.core.windows.net;'),
+      (
+          'duplicate_blob_endpoint_http_first',
+          'BlobEndpoint=http://remote.example.com;'
+          'BlobEndpoint=https://acct.blob.core.windows.net;'),
+      (
+          'non_http_scheme_on_loopback',
+          'BlobEndpoint=ftp://localhost:10000/devstoreaccount1;AccountName=a;'),
+  ])
+  def test_rejects_non_https_remote_connection_string(self, _, conn_str):
+    options = PipelineOptions(['--azure_connection_string=' + conn_str])
+    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+         mock.patch.object(
+             blobstorageio, 'BlobServiceClient', create=True) as mock_client:
+      with self.assertRaises(ValueError):
+        blobstorageio.BlobStorageIO(pipeline_options=options)
+      mock_client.from_connection_string.assert_not_called()
+
+  def test_rejects_non_https_env_connection_string(self):
+    conn_str = 'DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;'
+    with mock.patch.dict(
+        os.environ, {'AZURE_STORAGE_CONNECTION_STRING': conn_str}), \
+         mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+         mock.patch.object(
+             blobstorageio, 'BlobServiceClient', create=True) as mock_client:
+      with self.assertRaises(ValueError):
+        blobstorageio.BlobStorageIO(pipeline_options=PipelineOptions([]))
+      mock_client.from_connection_string.assert_not_called()
+
+  @parameterized.expand([
+      ('omitted_protocol', 'AccountName=acct;AccountKey=key;'),
+      (
+          'https_protocol',
+          'DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=key;'),
+      (
+          'https_blob_endpoint',
+          'DefaultEndpointsProtocol=http;AccountName=acct;'
+          'BlobEndpoint=https://acct.blob.core.windows.net;'),
+      ('development_storage', 'UseDevelopmentStorage=true'),
+      (
+          'loopback_ipv4',
+          'BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;AccountName=a;'
+      ),
+      (
+          'loopback_localhost',
+          'BlobEndpoint=http://localhost:10000/devstoreaccount1;AccountName=a;'
+      ),
+      (
+          'loopback_ipv6',
+          'BlobEndpoint=http://[::1]:10000/devstoreaccount1;AccountName=a;'),
+  ])
+  def test_accepts_https_and_loopback_connection_string(self, _, conn_str):
+    options = PipelineOptions(['--azure_connection_string=' + conn_str])
+    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+         mock.patch.object(
+             blobstorageio, 'BlobServiceClient', create=True) as mock_client:
+      blobstorageio.BlobStorageIO(pipeline_options=options)
+      mock_client.from_connection_string.assert_called_once_with(
+          conn_str=conn_str)
 
 
 if __name__ == '__main__':
