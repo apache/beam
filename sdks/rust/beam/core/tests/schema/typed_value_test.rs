@@ -305,9 +305,9 @@ fn typed_value_nested_row_accepts_shared_arc_schema_with_nan_option() {
         .with_value(42i64)
         .build()
         .expect("row");
-    let tv = TypedValue::new(FieldType::row(schema), Some(FieldValue::Row(row)))
+    let tv = TypedValue::new(FieldType::row(schema), Some(FieldValue::Row(row.clone())))
         .expect("shared Arc<Schema> with NaN option must match by pointer");
-    assert!(matches!(tv.value(), Ok(Some(FieldValue::Row(_)))));
+    assert_eq!(tv.value(), Ok(Some(FieldValue::Row(row))));
 }
 
 #[test]

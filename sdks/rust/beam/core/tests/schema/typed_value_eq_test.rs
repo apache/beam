@@ -78,6 +78,7 @@ fn typed_value_equality_matches_rust_null_and_empty_proto_null() {
     assert_eq!(rust_null, java_proto_null);
     assert_eq!(java_proto_null, rust_null);
     assert_ne!(rust_null, non_null_a);
+    assert_ne!(non_null_a, rust_null);
     assert_ne!(java_proto_null, non_null_a);
     assert_ne!(non_null_a, non_null_b);
     assert_ne!(rust_null, nullable_int_null);
@@ -292,4 +293,304 @@ fn typed_value_equality_normalizes_nulls_inside_row_and_logical_wrapper() {
         TypedValue::new(logical_map_type, Some(fx.rust_other_val)).expect("diff logical map");
     assert_eq!(rust_logical_map, proto_logical_map);
     assert_ne!(rust_logical_map, diff_logical_map);
+}
+
+#[test]
+fn typed_value_equality_matches_rebuilt_null_with_nullable_logical_wrappers() {
+    let logical_type = FieldType::logical(
+        "beam:logical_type:custom:v1",
+        Vec::new(),
+        FieldType::string().with_nullable(true),
+    )
+    .with_nullable(true);
+    let logical_proto_type = proto_logical_type(
+        "beam:logical_type:custom:v1",
+        true,
+        proto_atomic_type(proto::AtomicType::String, true),
+    );
+    let proto_none =
+        decode_option_value(logical_proto_type.clone(), Some(proto_logical_value(None)));
+    let proto_empty = decode_option_value(
+        logical_proto_type,
+        Some(proto_logical_value(Some(proto::FieldValue::default()))),
+    );
+    let rebuilt = TypedValue::new(
+        proto_none.field_type().clone(),
+        proto_none.value().expect("decodes to None"),
+    )
+    .expect("rebuilt");
+    let rust_null = TypedValue::new(logical_type, None).expect("rust null");
+    assert_eq!(rebuilt, proto_none);
+    assert_eq!(proto_none, rebuilt);
+    assert_eq!(rust_null, proto_none);
+    assert_eq!(rust_null, proto_empty);
+
+    // Nested nullable Logical<Logical<STRING?>> normalizes at every wrapper depth.
+    let nested_type = FieldType::logical(
+        "beam:logical_type:outer:v1",
+        Vec::new(),
+        FieldType::logical(
+            "beam:logical_type:inner:v1",
+            Vec::new(),
+            FieldType::string().with_nullable(true),
+        )
+        .with_nullable(true),
+    )
+    .with_nullable(true);
+    let nested_proto_type = proto_logical_type(
+        "beam:logical_type:outer:v1",
+        true,
+        proto_logical_type(
+            "beam:logical_type:inner:v1",
+            true,
+            proto_atomic_type(proto::AtomicType::String, true),
+        ),
+    );
+    let nested_rust_null = TypedValue::new(nested_type, None).expect("nested null");
+    let nested_one_layer =
+        decode_option_value(nested_proto_type.clone(), Some(proto_logical_value(None)));
+    let nested_two_layers = decode_option_value(
+        nested_proto_type.clone(),
+        Some(proto_logical_value(Some(proto_logical_value(None)))),
+    );
+    let nested_two_empty = decode_option_value(
+        nested_proto_type.clone(),
+        Some(proto_logical_value(Some(proto_logical_value(Some(
+            proto::FieldValue::default(),
+        ))))),
+    );
+    let nested_non_null = decode_option_value(
+        nested_proto_type,
+        Some(proto_logical_value(Some(proto_logical_value(Some(
+            proto_atomic_value(ProtoAtomic::String("a".to_string())),
+        ))))),
+    );
+    assert_eq!(nested_rust_null, nested_one_layer);
+    assert_eq!(nested_rust_null, nested_two_layers);
+    assert_eq!(nested_rust_null, nested_two_empty);
+    assert_eq!(nested_one_layer, nested_two_layers);
+    assert_ne!(nested_rust_null, nested_non_null);
+    assert_ne!(nested_non_null, nested_rust_null);
+    assert_ne!(nested_two_layers, nested_non_null);
+    assert_ne!(nested_non_null, nested_two_layers);
+}
+
+#[test]
+fn typed_value_equality_rejects_logical_null_when_non_nullable_or_non_logical() {
+    // Nullable outer logical type with non-nullable representation: wrapper null is invalid.
+    let outer_nullable_type = FieldType::logical(
+        "beam:logical_type:fixed_char:v1",
+        Vec::new(),
+        FieldType::string(),
+    )
+    .with_nullable(true);
+    let rust_null = TypedValue::new(outer_nullable_type, None).expect("rust null");
+    let outer_nullable_proto = proto_logical_type(
+        "beam:logical_type:fixed_char:v1",
+        true,
+        proto_atomic_type(proto::AtomicType::String, false),
+    );
+    let wrapped_none = decode_option_value(
+        outer_nullable_proto.clone(),
+        Some(proto_logical_value(None)),
+    );
+    let wrapped_empty = decode_option_value(
+        outer_nullable_proto,
+        Some(proto_logical_value(Some(proto::FieldValue::default()))),
+    );
+    assert_eq!(wrapped_none, wrapped_empty);
+    assert_ne!(rust_null, wrapped_none);
+    assert_ne!(wrapped_none, rust_null);
+    assert_ne!(rust_null, wrapped_empty);
+    assert_ne!(wrapped_empty, rust_null);
+
+    // Non-nullable outer logical type with nullable representation.
+    let non_nullable_proto = proto_logical_type(
+        "beam:logical_type:custom:v1",
+        false,
+        proto_atomic_type(proto::AtomicType::String, true),
+    );
+    let top_none = decode_option_value(non_nullable_proto.clone(), None);
+    let inner_none = decode_option_value(non_nullable_proto, Some(proto_logical_value(None)));
+    assert_ne!(top_none, inner_none);
+    assert_ne!(inner_none, top_none);
+
+    // Stray LogicalTypeValue under a non-logical nullable FieldType is not equal to None.
+    let str_null =
+        TypedValue::new(FieldType::nullable_atomic(AtomicType::String), None).expect("str null");
+    let stray_logical = decode_option_value(
+        proto_atomic_type(proto::AtomicType::String, true),
+        Some(proto_logical_value(None)),
+    );
+    assert_ne!(str_null, stray_logical);
+    assert_ne!(stray_logical, str_null);
+}
+
+#[test]
+fn typed_value_equality_normalizes_nullable_logical_nulls_inside_containers() {
+    let logical_type = FieldType::logical(
+        "beam:logical_type:custom:v1",
+        Vec::new(),
+        FieldType::string().with_nullable(true),
+    )
+    .with_nullable(true);
+    let logical_proto_type = proto_logical_type(
+        "beam:logical_type:custom:v1",
+        true,
+        proto_atomic_type(proto::AtomicType::String, true),
+    );
+    let wrapped_null = proto_logical_value(None);
+
+    let rust_arr = TypedValue::new(
+        FieldType::array(logical_type.clone()),
+        Some(FieldValue::Array(vec![None])),
+    )
+    .expect("array");
+    let proto_arr = decode_option_value(
+        proto_array_type(logical_proto_type.clone()),
+        Some(proto_field_value(ProtoValue::ArrayValue(
+            proto::ArrayTypeValue {
+                element: vec![wrapped_null.clone()],
+            },
+        ))),
+    );
+    assert_eq!(rust_arr, proto_arr);
+
+    let rust_iter = TypedValue::new(
+        FieldType::new(TypeInfo::Iterable(Box::new(logical_type.clone())), false),
+        Some(FieldValue::Array(vec![None])),
+    )
+    .expect("iterable");
+    let proto_iter = decode_option_value(
+        proto_iterable_type(logical_proto_type.clone()),
+        Some(proto_field_value(ProtoValue::IterableValue(
+            proto::IterableTypeValue {
+                element: vec![wrapped_null.clone()],
+            },
+        ))),
+    );
+    assert_eq!(rust_iter, proto_iter);
+
+    let rust_map = TypedValue::new(
+        FieldType::map(FieldType::string(), logical_type.clone()),
+        Some(FieldValue::Map(vec![(FieldValue::from("k"), None)])),
+    )
+    .expect("map");
+    let proto_map = decode_option_value(
+        proto_map_type(
+            proto_atomic_type(proto::AtomicType::String, false),
+            logical_proto_type.clone(),
+        ),
+        Some(proto_field_value(ProtoValue::MapValue(
+            proto::MapTypeValue {
+                entries: vec![proto::MapTypeEntry {
+                    key: Some(proto_atomic_value(ProtoAtomic::String("k".to_string()))),
+                    value: Some(wrapped_null.clone()),
+                }],
+            },
+        ))),
+    );
+    assert_eq!(rust_map, proto_map);
+
+    let row_schema = Arc::new(Schema::builder().field("f", logical_type.clone()).build());
+    let rust_row = TypedValue::new(
+        FieldType::row(Arc::clone(&row_schema)),
+        Some(FieldValue::Row(
+            Row::builder(row_schema).with_null().build().expect("row"),
+        )),
+    )
+    .expect("row tv");
+    let proto_row_type = proto::FieldType {
+        nullable: false,
+        type_info: Some(ProtoTypeInfo::RowType(proto::RowType {
+            schema: Some(proto::Schema {
+                fields: vec![proto::Field {
+                    name: "f".to_string(),
+                    r#type: Some(logical_proto_type.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        })),
+    };
+    let proto_row = decode_option_value(
+        proto_row_type.clone(),
+        Some(proto_field_value(ProtoValue::RowValue(proto::Row {
+            values: vec![wrapped_null.clone()],
+        }))),
+    );
+    let extra_val_row_a = decode_option_value(
+        proto_row_type.clone(),
+        Some(proto_field_value(ProtoValue::RowValue(proto::Row {
+            values: vec![
+                wrapped_null.clone(),
+                proto_atomic_value(ProtoAtomic::Int64(1)),
+            ],
+        }))),
+    );
+    let extra_val_row_b = decode_option_value(
+        proto_row_type,
+        Some(proto_field_value(ProtoValue::RowValue(proto::Row {
+            values: vec![
+                wrapped_null.clone(),
+                proto_atomic_value(ProtoAtomic::Int64(2)),
+            ],
+        }))),
+    );
+    assert_eq!(rust_row, proto_row);
+    assert_ne!(rust_row, extra_val_row_a);
+    assert_eq!(extra_val_row_a, extra_val_row_a);
+    assert_ne!(extra_val_row_a, extra_val_row_b);
+
+    // Propagate representation and map key FieldTypes through Logical and Map containers.
+    let rust_logical_arr = TypedValue::new(
+        FieldType::logical(
+            "beam:logical_type:wrap_arr:v1",
+            Vec::new(),
+            FieldType::array(logical_type.clone()),
+        ),
+        Some(FieldValue::Array(vec![None])),
+    )
+    .expect("logical array");
+    let proto_logical_arr = decode_option_value(
+        proto_logical_type(
+            "beam:logical_type:wrap_arr:v1",
+            false,
+            proto_array_type(logical_proto_type.clone()),
+        ),
+        Some(proto_logical_value(Some(proto_field_value(
+            ProtoValue::ArrayValue(proto::ArrayTypeValue {
+                element: vec![wrapped_null.clone()],
+            }),
+        )))),
+    );
+    assert_eq!(rust_logical_arr, proto_logical_arr);
+
+    let rust_key_map = TypedValue::new(
+        FieldType::map(FieldType::array(logical_type), FieldType::int64()),
+        Some(FieldValue::Map(vec![(
+            FieldValue::Array(vec![None]),
+            Some(FieldValue::Int64(1)),
+        )])),
+    )
+    .expect("map with composite logical key");
+    let proto_key_map = decode_option_value(
+        proto_map_type(
+            proto_array_type(logical_proto_type),
+            proto_atomic_type(proto::AtomicType::Int64, false),
+        ),
+        Some(proto_field_value(ProtoValue::MapValue(
+            proto::MapTypeValue {
+                entries: vec![proto::MapTypeEntry {
+                    key: Some(proto_field_value(ProtoValue::ArrayValue(
+                        proto::ArrayTypeValue {
+                            element: vec![wrapped_null],
+                        },
+                    ))),
+                    value: Some(proto_atomic_value(ProtoAtomic::Int64(1))),
+                }],
+            },
+        ))),
+    );
+    assert_eq!(rust_key_map, proto_key_map);
 }

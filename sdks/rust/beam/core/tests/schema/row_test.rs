@@ -465,15 +465,73 @@ fn get_row_checks_nested_schema_by_pointer_and_structural_equality() {
         .with_value(9i64)
         .build()
         .expect("nan child");
-    let nan_row = Row::new(nan_outer, vec![Some(FieldValue::Row(nan_child))]).expect("Row::new");
-    assert_eq!(
-        nan_row
-            .get_row("child")
-            .expect("shared Arc<Schema> with NaN matches by pointer")
-            .expect("some")
-            .get_i64("id"),
-        Ok(Some(9))
+    let nan_row =
+        Row::new(nan_outer, vec![Some(FieldValue::Row(nan_child.clone()))]).expect("Row::new");
+    assert_eq!(nan_row, nan_row);
+    assert_eq!(nan_row.get_row("child"), Ok(Some(&nan_child)));
+}
+
+#[test]
+fn row_equality_checks_schema_by_pointer_or_structure_and_values() {
+    let schema_a = id_and_name();
+    let schema_b = Arc::new((*schema_a).clone());
+    let other_schema = Arc::new(
+        Schema::builder()
+            .field("other_id", FieldType::int64())
+            .nullable_field("name", FieldType::string())
+            .build(),
     );
+
+    let row_a = Row::builder(Arc::clone(&schema_a))
+        .with_value(1i64)
+        .with_null()
+        .build()
+        .expect("row a");
+    let row_b = Row::builder(schema_b)
+        .with_value(1i64)
+        .with_null()
+        .build()
+        .expect("row b");
+    let row_diff_val = Row::builder(schema_a)
+        .with_value(2i64)
+        .with_null()
+        .build()
+        .expect("row diff val");
+    let row_diff_schema = Row::builder(other_schema)
+        .with_value(1i64)
+        .with_null()
+        .build()
+        .expect("row diff schema");
+
+    assert_eq!(row_a, row_b);
+    assert_ne!(row_a, row_diff_val);
+    assert_ne!(row_a, row_diff_schema);
+
+    let nan_opt = SchemaOption::new(
+        "nan",
+        TypedValue::new(FieldType::double(), Some(FieldValue::Double(f64::NAN))).expect("nan"),
+    );
+    let nan_schema = Arc::new(
+        Schema::builder()
+            .field("id", FieldType::int64())
+            .option(nan_opt)
+            .build(),
+    );
+    let nan_same = Row::builder(Arc::clone(&nan_schema))
+        .with_value(7i64)
+        .build()
+        .expect("nan same");
+    let nan_same_copy = Row::builder(Arc::clone(&nan_schema))
+        .with_value(7i64)
+        .build()
+        .expect("nan same copy");
+    let nan_diff = Row::builder(nan_schema)
+        .with_value(8i64)
+        .build()
+        .expect("nan diff");
+
+    assert_eq!(nan_same, nan_same_copy);
+    assert_ne!(nan_same, nan_diff);
 }
 
 #[test]

@@ -105,10 +105,19 @@ impl fmt::Display for FieldValue {
 ///
 /// Typed getters (`get_string`, `get_i64`, and siblings) read logical fields through their
 /// underlying representation type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<Schema>,
     values: Vec<Option<FieldValue>>,
+}
+
+// Checks Arc::ptr_eq before walking the schema, matching Row::get_row, RowBuilder::build,
+// and TypedValue::new (including schemas with NaN options).
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.schema, &other.schema) || self.schema == other.schema)
+            && self.values == other.values
+    }
 }
 
 impl Row {

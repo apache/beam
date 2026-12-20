@@ -29,54 +29,122 @@ use super::error::SchemaError;
 use super::row::{FieldValue, Row};
 use super::types::{AtomicType, FieldType, TypeInfo, TypedValue};
 
-// Manual PartialEq treats None and an empty proto::FieldValue as equal null values at every
-// nesting level while keeping the original proto value intact for round-trips.
+// Treats None, empty proto::FieldValue, and nullable logical null wrappers as equal nulls.
+// Keeps the original proto value intact for lossless round-trips.
 impl PartialEq for TypedValue {
     fn eq(&self, other: &Self) -> bool {
         self.field_type == other.field_type
-            && proto_opt_field_value_eq(self.value.as_ref(), other.value.as_ref())
+            && proto_opt_field_value_eq(
+                Some(&self.field_type),
+                self.value.as_ref(),
+                other.value.as_ref(),
+            )
+    }
+}
+
+/// Returns true when `proto_value` decodes as `Ok(None)` for `field_type`.
+fn is_proto_null_for_type(field_type: &FieldType, proto_value: Option<&proto::FieldValue>) -> bool {
+    if !field_type.nullable {
+        return false;
+    }
+    match proto_value.and_then(|v| v.field_value.as_ref()) {
+        None => true,
+        Some(Proto::LogicalTypeValue(logical)) => match &field_type.type_info {
+            TypeInfo::Logical { representation, .. } => {
+                is_proto_null_for_type(representation, logical.value.as_deref())
+            }
+            _ => false,
+        },
+        Some(_) => false,
     }
 }
 
 fn proto_opt_field_value_eq(
+    field_type: Option<&FieldType>,
     left: Option<&proto::FieldValue>,
     right: Option<&proto::FieldValue>,
 ) -> bool {
+    if let Some(ft) = field_type
+        && is_proto_null_for_type(ft, left)
+        && is_proto_null_for_type(ft, right)
+    {
+        return true;
+    }
     match (
         left.and_then(|v| v.field_value.as_ref()),
         right.and_then(|v| v.field_value.as_ref()),
     ) {
         (None, None) => true,
-        (Some(l), Some(r)) => proto_kind_eq(l, r),
+        (Some(l), Some(r)) => proto_kind_eq(field_type.map(|ft| &ft.type_info), l, r),
         _ => false,
     }
 }
 
-fn proto_slice_eq(left: &[proto::FieldValue], right: &[proto::FieldValue]) -> bool {
+fn proto_slice_eq(
+    element_type: Option<&FieldType>,
+    left: &[proto::FieldValue],
+    right: &[proto::FieldValue],
+) -> bool {
     left.len() == right.len()
         && left
             .iter()
             .zip(right)
-            .all(|(l, r)| proto_opt_field_value_eq(Some(l), Some(r)))
+            .all(|(l, r)| proto_opt_field_value_eq(element_type, Some(l), Some(r)))
 }
 
-fn proto_kind_eq(left: &Proto, right: &Proto) -> bool {
+fn proto_kind_eq(type_info: Option<&TypeInfo>, left: &Proto, right: &Proto) -> bool {
     match (left, right) {
         (Proto::AtomicValue(l), Proto::AtomicValue(r)) => l == r,
-        (Proto::ArrayValue(l), Proto::ArrayValue(r)) => proto_slice_eq(&l.element, &r.element),
+        (Proto::ArrayValue(l), Proto::ArrayValue(r)) => {
+            let elem = match type_info {
+                Some(TypeInfo::Array(elem)) => Some(elem.as_ref()),
+                _ => None,
+            };
+            proto_slice_eq(elem, &l.element, &r.element)
+        }
         (Proto::IterableValue(l), Proto::IterableValue(r)) => {
-            proto_slice_eq(&l.element, &r.element)
+            let elem = match type_info {
+                Some(TypeInfo::Iterable(elem)) => Some(elem.as_ref()),
+                _ => None,
+            };
+            proto_slice_eq(elem, &l.element, &r.element)
         }
         (Proto::MapValue(l), Proto::MapValue(r)) => {
+            let (key_type, value_type) = match type_info {
+                Some(TypeInfo::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                _ => (None, None),
+            };
             l.entries.len() == r.entries.len()
                 && l.entries.iter().zip(&r.entries).all(|(le, re)| {
-                    proto_opt_field_value_eq(le.key.as_ref(), re.key.as_ref())
-                        && proto_opt_field_value_eq(le.value.as_ref(), re.value.as_ref())
+                    proto_opt_field_value_eq(key_type, le.key.as_ref(), re.key.as_ref())
+                        && proto_opt_field_value_eq(
+                            value_type,
+                            le.value.as_ref(),
+                            re.value.as_ref(),
+                        )
                 })
         }
-        (Proto::RowValue(l), Proto::RowValue(r)) => proto_slice_eq(&l.values, &r.values),
+        (Proto::RowValue(l), Proto::RowValue(r)) => {
+            if l.values.len() != r.values.len() {
+                return false;
+            }
+            match type_info {
+                Some(TypeInfo::Row(schema)) if schema.fields.len() == l.values.len() => schema
+                    .fields
+                    .iter()
+                    .zip(l.values.iter().zip(&r.values))
+                    .all(|(field, (lv, rv))| {
+                        proto_opt_field_value_eq(Some(&field.field_type), Some(lv), Some(rv))
+                    }),
+                _ => proto_slice_eq(None, &l.values, &r.values),
+            }
+        }
         (Proto::LogicalTypeValue(l), Proto::LogicalTypeValue(r)) => {
-            proto_opt_field_value_eq(l.value.as_deref(), r.value.as_deref())
+            let repr = match type_info {
+                Some(TypeInfo::Logical { representation, .. }) => Some(representation.as_ref()),
+                _ => None,
+            };
+            proto_opt_field_value_eq(repr, l.value.as_deref(), r.value.as_deref())
         }
         (
             Proto::AtomicValue(_)

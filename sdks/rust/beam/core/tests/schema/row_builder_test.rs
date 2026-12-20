@@ -469,17 +469,11 @@ fn row_builder_nested_row_accepts_shared_arc_schema_with_nan_option() {
     );
     let inner_row = Row::builder(inner).with_value(7i64).build().expect("inner");
     let built = Row::builder(outer)
-        .with_value(inner_row)
+        .with_value(inner_row.clone())
         .build()
         .expect("shared Arc<Schema> with NaN option must match by pointer");
-    assert_eq!(
-        built
-            .get_row("nested")
-            .expect("nested")
-            .expect("some")
-            .get_i64("id"),
-        Ok(Some(7))
-    );
+    assert_eq!(built, built);
+    assert_eq!(built.get_row("nested"), Ok(Some(&inner_row)));
 }
 
 #[test]
