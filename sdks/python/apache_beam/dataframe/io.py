@@ -456,6 +456,12 @@ class _TextFileSplitter(_DelimSplitter):
     skipped = 0
     for ix in itertools.count():
       line, rest = self.read_to_record_boundary(rest, handle)
+      if not line:
+        # Reached EOF before the header was complete (e.g. the file is empty,
+        # contains only blank lines, or is shorter than the header). Return
+        # what was read and let the underlying reader report the error, as it
+        # does for non-splittable reads, rather than looping forever.
+        return text_header, rest
       text_header += line
       if is_skiprow(ix) or is_blank(line) or is_comment(line):
         skipped += 1
