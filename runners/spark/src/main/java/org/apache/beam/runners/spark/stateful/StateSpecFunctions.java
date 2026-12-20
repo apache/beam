@@ -217,8 +217,10 @@ public class StateSpecFunctions {
           } catch (Throwable failure) {
             try {
               microbatchReader.close();
-            } catch (IOException closeFailure) {
-              failure.addSuppressed(closeFailure);
+            } catch (Throwable closeFailure) {
+              if (closeFailure != failure) {
+                failure.addSuppressed(closeFailure);
+              }
             }
             throw failure;
           }

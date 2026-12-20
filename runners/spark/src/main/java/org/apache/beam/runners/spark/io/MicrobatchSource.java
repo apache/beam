@@ -149,7 +149,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   }
 
   /** Keep an owned split alive during a zero-quota batch without creating a new reader. */
-  public void skipBatch(byte[] checkpoint) throws IOException {
+  public void skipBatch(byte[] checkpoint) {
     synchronized (readerLock()) {
       Reader reader = takeIdleReader(checkpoint);
       if (reader != null) {
@@ -159,7 +159,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   }
 
   @SuppressWarnings("unchecked")
-  private @Nullable Reader takeIdleReader(byte[] checkpoint) throws IOException {
+  private @Nullable Reader takeIdleReader(byte[] checkpoint) {
     AtomicReference<Source.Reader<?>> entry =
         readerCache == null ? null : readerCache.getIfPresent(this);
     // Only one of the task and the expiration listener may take ownership of the reader.
@@ -170,7 +170,11 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     // A speculative attempt can finish at a different offset than the task Spark accepted.
     if (reader.currentSource.batchEpoch != batchEpoch - 1
         || !Arrays.equals(reader.committedCheckpoint, checkpoint)) {
-      reader.close();
+      try {
+        reader.close();
+      } catch (IOException | RuntimeException e) {
+        LOG.warn("Failed to close stale cached reader for split [{}].", getId(), e);
+      }
       return null;
     }
     reader.currentSource = this;

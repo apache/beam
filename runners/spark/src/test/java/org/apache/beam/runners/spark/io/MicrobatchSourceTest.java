@@ -328,14 +328,21 @@ public class MicrobatchSourceTest {
         .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
     when(source.getOutputCoder()).thenReturn(CountingSource.unbounded().getOutputCoder());
     when(source.createReader(any(), any())).thenReturn(reader);
-    when(reader.start()).thenThrow(new IOException("start failed"));
+    IOException failure = new IOException("start failed");
+    RuntimeException closeFailure = new IllegalStateException("close failed");
+    when(reader.start()).thenThrow(failure);
+    doThrow(closeFailure).when(reader).close();
     try {
-      assertThrows(
-          RuntimeException.class,
-          () ->
-              readAt(
-                  new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5),
-                  stateAt(40)));
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  readAt(
+                      new MicrobatchSource<>(
+                          source, Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5),
+                      stateAt(40)));
+      assertSame(failure, thrown.getCause());
+      assertArrayEquals(new Throwable[] {closeFailure}, failure.getSuppressed());
       verify(reader).close();
       assertNextOffset(6);
     } finally {
@@ -343,13 +350,80 @@ public class MicrobatchSourceTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static UnboundedSource<Long, CountingSource.CounterMark> sourceAt41(
+      UnboundedSource.UnboundedReader<Long> reader) throws IOException {
+    UnboundedSource<Long, CountingSource.CounterMark> source = mock(UnboundedSource.class);
+    when(source.getCheckpointMarkCoder())
+        .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
+    when(source.getOutputCoder()).thenReturn(CountingSource.unbounded().getOutputCoder());
+    when(source.createReader(any(), any())).thenReturn(reader);
+    when(reader.start()).thenReturn(true);
+    when(reader.getCurrent()).thenReturn(41L);
+    when(reader.getCurrentTimestamp()).thenReturn(new Instant(1234L));
+    when(reader.getWatermark()).thenReturn(new Instant(1234L));
+    when(reader.getCheckpointMark())
+        .thenReturn(new CountingSource.CounterMark(41L, new Instant(1234L)));
+    return source;
+  }
+
   @Test
-  public void failedStateUpdateCannotAdvanceTheNextBatch() {
+  @SuppressWarnings("unchecked")
+  public void failedStateUpdateCannotAdvanceTheNextBatch() throws Exception {
+    UnboundedSource.UnboundedReader<Long> reader = mock(UnboundedSource.UnboundedReader.class);
+    MicrobatchSource<Long, CountingSource.CounterMark> split =
+        new MicrobatchSource<>(
+            sourceAt41(reader), Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5);
     State<Tuple2<byte[], Instant>> state = stateAt(40);
-    doThrow(new IllegalStateException("save failed")).when(state).update(any());
+    IllegalStateException failure = new IllegalStateException("save failed");
+    doThrow(failure).when(state).update(any());
+    // A reader can report the original error again on close. Do not self-suppress it.
+    doThrow(failure).when(reader).close();
     try {
-      assertThrows(IllegalStateException.class, () -> readAt(batch(1, 5), state));
+      assertSame(failure, assertThrows(IllegalStateException.class, () -> readAt(split, state)));
+      verify(reader).close();
+
+      // A successful attempt saved the same checkpoint. Never reuse the failed reader.
+      when(reader.advance()).thenReturn(true);
+      readAt(batch(1, 6), stateAt(41));
+      verify(reader, never()).advance();
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static UnboundedSource.UnboundedReader<Long> cacheReaderWithCloseFailure(
+      Exception failure) throws IOException {
+    UnboundedSource.UnboundedReader<Long> reader = mock(UnboundedSource.UnboundedReader.class);
+    doThrow(failure).when(reader).close();
+    readAt(
+        new MicrobatchSource<>(
+            sourceAt41(reader), Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5),
+        stateAt(40));
+    return reader;
+  }
+
+  @Test
+  public void staleReaderCloseFailureDoesNotAbortCheckout() throws Exception {
+    try {
+      UnboundedSource.UnboundedReader<Long> reader =
+          cacheReaderWithCloseFailure(new IllegalStateException("close failed"));
       assertNextOffset(6);
+      verify(reader).close();
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void staleReaderCloseFailureDoesNotAbortIdleBatch() throws Exception {
+    try {
+      UnboundedSource.UnboundedReader<Long> reader =
+          cacheReaderWithCloseFailure(new IOException("close failed"));
+      readAt(batch(0, 6), stateAt(42));
+      verify(reader).close();
+      assertNextOffset(7);
     } finally {
       MicrobatchSource.clearCache();
     }
@@ -371,18 +445,8 @@ public class MicrobatchSourceTest {
   @Test
   @SuppressWarnings("unchecked")
   public void cacheEvictionCannotCloseAReaderDuringCheckpointing() throws Exception {
-    UnboundedSource<Long, CountingSource.CounterMark> source = mock(UnboundedSource.class);
     UnboundedSource.UnboundedReader<Long> reader = mock(UnboundedSource.UnboundedReader.class);
-    when(source.getCheckpointMarkCoder())
-        .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
-    when(source.getOutputCoder()).thenReturn(CountingSource.unbounded().getOutputCoder());
-    when(source.createReader(any(), any())).thenReturn(reader);
-    when(reader.start()).thenReturn(true);
-    when(reader.getCurrent()).thenReturn(41L);
-    when(reader.getCurrentTimestamp()).thenReturn(new Instant(1234L));
-    when(reader.getWatermark()).thenReturn(new Instant(1234L));
-    when(reader.getCheckpointMark())
-        .thenReturn(new CountingSource.CounterMark(41L, new Instant(1234L)));
+    UnboundedSource<Long, CountingSource.CounterMark> source = sourceAt41(reader);
     State<Tuple2<byte[], Instant>> state = stateAt(41);
     doAnswer(
             invocation -> {
