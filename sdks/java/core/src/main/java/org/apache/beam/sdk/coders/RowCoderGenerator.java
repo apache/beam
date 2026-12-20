@@ -51,6 +51,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -325,42 +326,65 @@ public abstract class RowCoderGenerator {
   }
 
   /**
-   * Commits a direct coder's resolved encoding positions under {@link #cacheLock}. Returns {@code
-   * false} if a concurrent override or coder creation established different positions for {@code
-   * snapshot.uuid}, signaling the caller to re-snapshot and rebuild.
+   * Atomically validates and commits resolved encoding positions for an outer direct coder and all
+   * of its nested direct coders under {@link #cacheLock}. Returns {@code false} (without committing
+   * any entry) if a concurrent override or coder creation established different positions for any
+   * snapshot UUID, signaling the caller to re-snapshot and rebuild.
    */
   @Internal
-  public static boolean commitDirectEncodingPositions(EncodingPositionSnapshot snapshot) {
-    UUID uuid = snapshot.uuid;
+  public static boolean commitDirectEncodingPositions(List<EncodingPositionSnapshot> snapshots) {
     synchronized (cacheLock) {
-      @Nullable WithStackTrace<int[]> existingDirect = REALIZED_DIRECT_CODERS.get(uuid);
-      if (existingDirect != null) {
-        return Arrays.equals(existingDirect.getValue(), snapshot.encodingPosToRowIndex);
-      }
-      @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
-      if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
-        int[] rowPositions = ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex;
-        if (!Arrays.equals(rowPositions, snapshot.encodingPosToRowIndex)) {
+      Map<UUID, int[]> seenInBatch = Maps.newHashMapWithExpectedSize(snapshots.size());
+      for (EncodingPositionSnapshot snapshot : snapshots) {
+        UUID uuid = snapshot.uuid;
+        int[] previousInBatch = seenInBatch.put(uuid, snapshot.encodingPosToRowIndex);
+        if (previousInBatch != null
+            && !Arrays.equals(previousInBatch, snapshot.encodingPosToRowIndex)) {
           return false;
         }
-        String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
-        REALIZED_DIRECT_CODERS.put(uuid, new WithStackTrace<>(rowPositions, stackTrace));
-        return true;
-      }
-      if (!snapshot.alreadyCommitted) {
-        @Nullable
-        WithStackTrace<Map<String, Integer>> currentOverride =
-            ENCODING_POSITION_OVERRIDES.get(uuid);
-        if (currentOverride != snapshot.observedOverride
-            && !Objects.equals(
-                snapshot.observedOverride != null ? snapshot.observedOverride.getValue() : null,
-                currentOverride != null ? currentOverride.getValue() : null)) {
-          return false;
+        @Nullable WithStackTrace<int[]> existingDirect = REALIZED_DIRECT_CODERS.get(uuid);
+        if (existingDirect != null) {
+          if (!Arrays.equals(existingDirect.getValue(), snapshot.encodingPosToRowIndex)) {
+            return false;
+          }
+          continue;
+        }
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
+          int[] rowPositions = ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex;
+          if (!Arrays.equals(rowPositions, snapshot.encodingPosToRowIndex)) {
+            return false;
+          }
+          continue;
+        }
+        if (!snapshot.alreadyCommitted) {
+          @Nullable
+          WithStackTrace<Map<String, Integer>> currentOverride =
+              ENCODING_POSITION_OVERRIDES.get(uuid);
+          if (currentOverride != snapshot.observedOverride
+              && !Objects.equals(
+                  snapshot.observedOverride != null ? snapshot.observedOverride.getValue() : null,
+                  currentOverride != null ? currentOverride.getValue() : null)) {
+            return false;
+          }
         }
       }
+
       String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
-      REALIZED_DIRECT_CODERS.put(
-          uuid, new WithStackTrace<>(snapshot.encodingPosToRowIndex.clone(), stackTrace));
+      for (EncodingPositionSnapshot snapshot : snapshots) {
+        UUID uuid = snapshot.uuid;
+        if (REALIZED_DIRECT_CODERS.containsKey(uuid)) {
+          continue;
+        }
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
+          int[] rowPositions = ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex;
+          REALIZED_DIRECT_CODERS.put(uuid, new WithStackTrace<>(rowPositions, stackTrace));
+        } else {
+          REALIZED_DIRECT_CODERS.put(
+              uuid, new WithStackTrace<>(snapshot.encodingPosToRowIndex.clone(), stackTrace));
+        }
+      }
       return true;
     }
   }

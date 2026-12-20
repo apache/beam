@@ -477,14 +477,25 @@ public final class DirectSchemaCoderGenerator {
         || !typeDescriptor.equals(fromRow.getTypeDescriptor())) {
       return null;
     }
-    Set<Class<?>> visited = new HashSet<>();
-    return (Coder<T>)
-        tryGenerateForProvider(
-            schema,
-            typeDescriptor,
-            toProvider,
-            (SerializableFunction<Row, T>) fromRowFunction,
-            visited);
+    while (true) {
+      Set<Class<?>> visited = new HashSet<>();
+      List<RowCoderGenerator.EncodingPositionSnapshot> pendingSnapshots = new ArrayList<>();
+      Coder<T> direct =
+          (Coder<T>)
+              tryGenerateForProvider(
+                  schema,
+                  typeDescriptor,
+                  toProvider,
+                  (SerializableFunction<Row, T>) fromRowFunction,
+                  visited,
+                  pendingSnapshots);
+      if (direct == null) {
+        return null;
+      }
+      if (RowCoderGenerator.commitDirectEncodingPositions(pendingSnapshots)) {
+        return direct;
+      }
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -493,7 +504,8 @@ public final class DirectSchemaCoderGenerator {
       TypeDescriptor<?> typeDescriptor,
       GetterBasedSchemaProvider provider,
       @Nullable SerializableFunction<Row, ?> fromRowFn,
-      Set<Class<?>> visited) {
+      Set<Class<?>> visited,
+      List<RowCoderGenerator.EncodingPositionSnapshot> pendingSnapshots) {
     int fieldCount = schema.getFieldCount();
     if (fieldCount < 1 || fieldCount > MAX_DIRECT_FIELDS) {
       return null;
@@ -536,52 +548,53 @@ public final class DirectSchemaCoderGenerator {
       boolean isPojo = provider.getClass() == JavaFieldSchema.class;
       SerializableFunction<Row, ?> actualFromRow =
           fromRowFn != null ? fromRowFn : new FromRowUsingCreator(typeDescriptor, provider);
-      while (true) {
-        RowCoderGenerator.EncodingPositionSnapshot snapshot =
-            RowCoderGenerator.snapshotEncodingPositions(schema);
-        int[] encodingPosToRowIndex = snapshot.getEncodingPosToRowIndex();
-        if (encodingPosToRowIndex.length != fieldCount) {
-          return null;
-        }
-        FieldSpec[] specsByEncPos =
-            buildFieldSpecs(
-                schema, typeDescriptor, provider, isPojo, encodingPosToRowIndex, visited);
-        if (specsByEncPos == null) {
-          return null;
-        }
-        Coder<?>[] subCoders = new Coder<?>[fieldCount];
-        for (int pos = 0; pos < fieldCount; pos++) {
-          subCoders[pos] = specsByEncPos[pos].subCoder;
-        }
-
-        CoderClassKey key =
-            new CoderClassKey(
-                targetClass,
-                provider.getClass(),
-                schema,
-                encodingPosToRowIndex.clone(),
-                staticEncoding);
-        ConcurrentHashMap<CoderClassKey, Class<? extends DirectSchemaCoderBase>> perTypeCache =
-            CLASS_CACHE.get(targetClass);
-        Class<? extends DirectSchemaCoderBase> coderClass = perTypeCache.get(key);
-        if (coderClass == null) {
-          if (perTypeCache.size() >= MAX_CLASSES_PER_TYPE) {
-            return null;
-          }
-          boolean hasNullable = schema.hasNullableFields();
-          coderClass =
-              perTypeCache.computeIfAbsent(
-                  key,
-                  k -> generateCoderClass(targetClass, specsByEncPos, staticEncoding, hasNullable));
-        }
-        DirectSchemaCoderBase<?> instance =
-            coderClass
-                .getConstructor(Schema.class, SerializableFunction.class, Coder[].class)
-                .newInstance(schema, actualFromRow, subCoders);
-        if (RowCoderGenerator.commitDirectEncodingPositions(snapshot)) {
-          return instance;
-        }
+      RowCoderGenerator.EncodingPositionSnapshot snapshot =
+          RowCoderGenerator.snapshotEncodingPositions(schema);
+      pendingSnapshots.add(snapshot);
+      int[] encodingPosToRowIndex = snapshot.getEncodingPosToRowIndex();
+      if (encodingPosToRowIndex.length != fieldCount) {
+        return null;
       }
+      FieldSpec[] specsByEncPos =
+          buildFieldSpecs(
+              schema,
+              typeDescriptor,
+              provider,
+              isPojo,
+              encodingPosToRowIndex,
+              visited,
+              pendingSnapshots);
+      if (specsByEncPos == null) {
+        return null;
+      }
+      Coder<?>[] subCoders = new Coder<?>[fieldCount];
+      for (int pos = 0; pos < fieldCount; pos++) {
+        subCoders[pos] = specsByEncPos[pos].subCoder;
+      }
+
+      CoderClassKey key =
+          new CoderClassKey(
+              targetClass,
+              provider.getClass(),
+              schema,
+              encodingPosToRowIndex.clone(),
+              staticEncoding);
+      ConcurrentHashMap<CoderClassKey, Class<? extends DirectSchemaCoderBase>> perTypeCache =
+          CLASS_CACHE.get(targetClass);
+      Class<? extends DirectSchemaCoderBase> coderClass = perTypeCache.get(key);
+      if (coderClass == null) {
+        if (perTypeCache.size() >= MAX_CLASSES_PER_TYPE) {
+          return null;
+        }
+        boolean hasNullable = schema.hasNullableFields();
+        coderClass =
+            perTypeCache.computeIfAbsent(
+                key,
+                k -> generateCoderClass(targetClass, specsByEncPos, staticEncoding, hasNullable));
+      }
+      return coderClass
+          .getConstructor(Schema.class, SerializableFunction.class, Coder[].class)
+          .newInstance(schema, actualFromRow, subCoders);
     } catch (Exception | LinkageError e) {
       LOG.warn("Skipping direct SchemaCoder generation for {}", targetClass.getName(), e);
       return null;
@@ -682,7 +695,8 @@ public final class DirectSchemaCoderGenerator {
       GetterBasedSchemaProvider provider,
       boolean isPojo,
       int[] encodingPosToRowIndex,
-      Set<Class<?>> visited) {
+      Set<Class<?>> visited,
+      List<RowCoderGenerator.EncodingPositionSnapshot> pendingSnapshots) {
     Class<?> targetClass = targetType.getRawType();
     int fieldCount = schema.getFieldCount();
     List<FieldValueTypeInformation> typeInfos =
@@ -743,7 +757,9 @@ public final class DirectSchemaCoderGenerator {
           return null;
         }
         memberClass = getter.getReturnType();
-        if (!memberClass.equals(setter.getParameterTypes()[0])) {
+        if (!memberClass.equals(setter.getParameterTypes()[0])
+            || !info.getType().equals(sInfo.getType())
+            || info.isNullable() != sInfo.isNullable()) {
           return null;
         }
       }
@@ -764,7 +780,9 @@ public final class DirectSchemaCoderGenerator {
         if (subSchema == null) {
           return null;
         }
-        subCoder = tryGenerateForProvider(subSchema, info.getType(), provider, null, visited);
+        subCoder =
+            tryGenerateForProvider(
+                subSchema, info.getType(), provider, null, visited, pendingSnapshots);
         if (subCoder == null) {
           return null;
         }
@@ -778,7 +796,8 @@ public final class DirectSchemaCoderGenerator {
           return null;
         }
         subCoder =
-            tryGenerateForProvider(elemType.getRowSchema(), elemTypeDesc, provider, null, visited);
+            tryGenerateForProvider(
+                elemType.getRowSchema(), elemTypeDesc, provider, null, visited, pendingSnapshots);
         if (subCoder == null) {
           return null;
         }

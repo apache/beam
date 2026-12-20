@@ -1512,33 +1512,32 @@ public class DirectSchemaCoderTest {
     assertNull(evolvedDecoded.c);
   }
 
+  /**
+   * True no-scratch nullable POJO (<= 32 fields): none of Byte/Integer/Long/Boolean/Enum require a
+   * decode scratch buffer, exercising DecodeImpl's !needsScratch && hasNullableFields path and
+   * emitReadNullMaskWithPool (single-int mask).
+   */
   @DefaultSchema(JavaFieldSchema.class)
   public static class AllNullableNoScratchPojo {
     public @Nullable Byte b;
-    public @Nullable Short s;
     public @Nullable Integer i;
     public @Nullable Long l;
-    public @Nullable Float f;
-    public @Nullable Double d;
     public @Nullable Boolean z;
+    public @Nullable Status status;
 
     public AllNullableNoScratchPojo() {}
 
     public AllNullableNoScratchPojo(
         @Nullable Byte b,
-        @Nullable Short s,
         @Nullable Integer i,
         @Nullable Long l,
-        @Nullable Float f,
-        @Nullable Double d,
-        @Nullable Boolean z) {
+        @Nullable Boolean z,
+        @Nullable Status status) {
       this.b = b;
-      this.s = s;
       this.i = i;
       this.l = l;
-      this.f = f;
-      this.d = d;
       this.z = z;
+      this.status = status;
     }
 
     @Override
@@ -1551,17 +1550,187 @@ public class DirectSchemaCoderTest {
       }
       AllNullableNoScratchPojo that = (AllNullableNoScratchPojo) o;
       return Objects.equals(b, that.b)
-          && Objects.equals(s, that.s)
           && Objects.equals(i, that.i)
           && Objects.equals(l, that.l)
-          && Objects.equals(f, that.f)
-          && Objects.equals(d, that.d)
-          && Objects.equals(z, that.z);
+          && Objects.equals(z, that.z)
+          && status == that.status;
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(b, s, i, l, f, d, z);
+      return Objects.hash(b, i, l, z, status);
+    }
+  }
+
+  /** Boxed scratch-requiring primitives (Short, Float, Double). */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class BoxedScratchPrimitivesPojo {
+    public @Nullable Short s;
+    public @Nullable Float f;
+    public @Nullable Double d;
+
+    public BoxedScratchPrimitivesPojo() {}
+
+    public BoxedScratchPrimitivesPojo(@Nullable Short s, @Nullable Float f, @Nullable Double d) {
+      this.s = s;
+      this.f = f;
+      this.d = d;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof BoxedScratchPrimitivesPojo)) {
+        return false;
+      }
+      BoxedScratchPrimitivesPojo that = (BoxedScratchPrimitivesPojo) o;
+      return Objects.equals(s, that.s) && Objects.equals(f, that.f) && Objects.equals(d, that.d);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(s, f, d);
+    }
+  }
+
+  /**
+   * True no-scratch nullable POJO with > 32 fields (35 nullable ints), exercising DecodeImpl's
+   * !needsScratch && hasNullableFields 64-bit mask path and emitReadNullMaskWithPool (> 32 fields).
+   */
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class WideNullableNoScratchPojo {
+    public @Nullable Integer f00;
+    public @Nullable Integer f01;
+    public @Nullable Integer f02;
+    public @Nullable Integer f03;
+    public @Nullable Integer f04;
+    public @Nullable Integer f05;
+    public @Nullable Integer f06;
+    public @Nullable Integer f07;
+    public @Nullable Integer f08;
+    public @Nullable Integer f09;
+    public @Nullable Integer f10;
+    public @Nullable Integer f11;
+    public @Nullable Integer f12;
+    public @Nullable Integer f13;
+    public @Nullable Integer f14;
+    public @Nullable Integer f15;
+    public @Nullable Integer f16;
+    public @Nullable Integer f17;
+    public @Nullable Integer f18;
+    public @Nullable Integer f19;
+    public @Nullable Integer f20;
+    public @Nullable Integer f21;
+    public @Nullable Integer f22;
+    public @Nullable Integer f23;
+    public @Nullable Integer f24;
+    public @Nullable Integer f25;
+    public @Nullable Integer f26;
+    public @Nullable Integer f27;
+    public @Nullable Integer f28;
+    public @Nullable Integer f29;
+    public @Nullable Integer f30;
+    public @Nullable Integer f31;
+    public @Nullable Integer f32;
+    public @Nullable Integer f33;
+    public @Nullable Integer f34;
+
+    public WideNullableNoScratchPojo() {}
+
+    static WideNullableNoScratchPojo populated(boolean allNull, boolean sparseNulls) {
+      WideNullableNoScratchPojo p = new WideNullableNoScratchPojo();
+      if (allNull) {
+        return p;
+      }
+      p.f00 = sparseNulls ? null : 0;
+      p.f01 = 1;
+      p.f02 = 2;
+      p.f03 = 3;
+      p.f04 = 4;
+      p.f05 = 5;
+      p.f06 = 6;
+      p.f07 = 7;
+      p.f08 = 8;
+      p.f09 = 9;
+      p.f10 = 10;
+      p.f11 = 11;
+      p.f12 = 12;
+      p.f13 = 13;
+      p.f14 = 14;
+      p.f15 = sparseNulls ? null : 15;
+      p.f16 = 16;
+      p.f17 = 17;
+      p.f18 = 18;
+      p.f19 = 19;
+      p.f20 = 20;
+      p.f21 = 21;
+      p.f22 = 22;
+      p.f23 = 23;
+      p.f24 = 24;
+      p.f25 = 25;
+      p.f26 = 26;
+      p.f27 = 27;
+      p.f28 = 28;
+      p.f29 = 29;
+      p.f30 = 30;
+      p.f31 = 31;
+      p.f32 = sparseNulls ? null : 32;
+      p.f33 = 33;
+      p.f34 = sparseNulls ? null : 34;
+      return p;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof WideNullableNoScratchPojo)) {
+        return false;
+      }
+      WideNullableNoScratchPojo that = (WideNullableNoScratchPojo) o;
+      return Objects.equals(f00, that.f00)
+          && Objects.equals(f01, that.f01)
+          && Objects.equals(f02, that.f02)
+          && Objects.equals(f03, that.f03)
+          && Objects.equals(f04, that.f04)
+          && Objects.equals(f05, that.f05)
+          && Objects.equals(f06, that.f06)
+          && Objects.equals(f07, that.f07)
+          && Objects.equals(f08, that.f08)
+          && Objects.equals(f09, that.f09)
+          && Objects.equals(f10, that.f10)
+          && Objects.equals(f11, that.f11)
+          && Objects.equals(f12, that.f12)
+          && Objects.equals(f13, that.f13)
+          && Objects.equals(f14, that.f14)
+          && Objects.equals(f15, that.f15)
+          && Objects.equals(f16, that.f16)
+          && Objects.equals(f17, that.f17)
+          && Objects.equals(f18, that.f18)
+          && Objects.equals(f19, that.f19)
+          && Objects.equals(f20, that.f20)
+          && Objects.equals(f21, that.f21)
+          && Objects.equals(f22, that.f22)
+          && Objects.equals(f23, that.f23)
+          && Objects.equals(f24, that.f24)
+          && Objects.equals(f25, that.f25)
+          && Objects.equals(f26, that.f26)
+          && Objects.equals(f27, that.f27)
+          && Objects.equals(f28, that.f28)
+          && Objects.equals(f29, that.f29)
+          && Objects.equals(f30, that.f30)
+          && Objects.equals(f31, that.f31)
+          && Objects.equals(f32, that.f32)
+          && Objects.equals(f33, that.f33)
+          && Objects.equals(f34, that.f34);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(f00, f15, f32, f34);
     }
   }
 
@@ -1607,9 +1776,9 @@ public class DirectSchemaCoderTest {
 
     AllNullableNoScratchPojo[] cases =
         new AllNullableNoScratchPojo[] {
-          new AllNullableNoScratchPojo((byte) -5, (short) 320, 12345, -99L, 1.5f, -2.25, true),
-          new AllNullableNoScratchPojo(null, null, null, null, null, null, null),
-          new AllNullableNoScratchPojo((byte) 0, null, 7, null, -0.5f, null, false),
+          new AllNullableNoScratchPojo((byte) -5, 12345, -99L, true, Status.ACTIVE),
+          new AllNullableNoScratchPojo(null, null, null, null, null),
+          new AllNullableNoScratchPojo((byte) 0, 7, null, false, Status.CLOSED),
         };
     for (AllNullableNoScratchPojo p : cases) {
       byte[] direct = encode(noScratchCoder, p);
@@ -1617,6 +1786,45 @@ public class DirectSchemaCoderTest {
       assertArrayEquals(rowBytes, direct);
       assertEquals(p, noScratchCoder.decode(new ByteArrayInputStream(direct)));
       assertEquals(direct.length, observeSize(noScratchCoder, p));
+    }
+
+    // > 32 fields true no-scratch nullable POJO (64-bit null mask via emitReadNullMaskWithPool).
+    SchemaCoder<WideNullableNoScratchPojo> wideNoScratchCoder =
+        registry.getSchemaCoder(WideNullableNoScratchPojo.class);
+    assertTrue(wideNoScratchCoder.hasDirectCoder());
+    RowCoder wideNoScratchRowCoder = RowCoder.of(wideNoScratchCoder.getSchema());
+    WideNullableNoScratchPojo[] wideCases =
+        new WideNullableNoScratchPojo[] {
+          WideNullableNoScratchPojo.populated(false, false),
+          WideNullableNoScratchPojo.populated(true, false),
+          WideNullableNoScratchPojo.populated(false, true),
+        };
+    for (WideNullableNoScratchPojo p : wideCases) {
+      byte[] direct = encode(wideNoScratchCoder, p);
+      byte[] rowBytes =
+          encode(wideNoScratchRowCoder, wideNoScratchCoder.getToRowFunction().apply(p));
+      assertArrayEquals(rowBytes, direct);
+      assertEquals(p, wideNoScratchCoder.decode(new ByteArrayInputStream(direct)));
+      assertEquals(direct.length, observeSize(wideNoScratchCoder, p));
+    }
+
+    // Boxed scratch-requiring primitives (Short, Float, Double).
+    SchemaCoder<BoxedScratchPrimitivesPojo> scratchBoxedCoder =
+        registry.getSchemaCoder(BoxedScratchPrimitivesPojo.class);
+    assertTrue(scratchBoxedCoder.hasDirectCoder());
+    RowCoder scratchBoxedRowCoder = RowCoder.of(scratchBoxedCoder.getSchema());
+    BoxedScratchPrimitivesPojo[] boxedCases =
+        new BoxedScratchPrimitivesPojo[] {
+          new BoxedScratchPrimitivesPojo((short) 320, 1.5f, -2.25),
+          new BoxedScratchPrimitivesPojo(null, null, null),
+          new BoxedScratchPrimitivesPojo((short) -12, null, 0.25),
+        };
+    for (BoxedScratchPrimitivesPojo p : boxedCases) {
+      byte[] direct = encode(scratchBoxedCoder, p);
+      byte[] rowBytes = encode(scratchBoxedRowCoder, scratchBoxedCoder.getToRowFunction().apply(p));
+      assertArrayEquals(rowBytes, direct);
+      assertEquals(p, scratchBoxedCoder.decode(new ByteArrayInputStream(direct)));
+      assertEquals(direct.length, observeSize(scratchBoxedCoder, p));
     }
 
     SchemaCoder<ConcreteArrayListPojo> listCoder =
@@ -1712,8 +1920,8 @@ public class DirectSchemaCoderTest {
         encode(
             RowCoder.of(nullableItemSchema),
             Row.withSchema(nullableItemSchema).addValues("fromNullable", 11, 6.25).build());
-    // Verify nullByteLen in stream is 0? Wait: all non-null values encode nullByteLen=0; include a
-    // trailing 0x00 bitmap byte explicitly (fieldCount=3, nullByteLen=1, bitmap=0x00, payload).
+    // All-non-null values encode nullByteLen=0, so craft a stream with an explicit trailing 0x00
+    // bitmap byte (fieldCount=3, nullByteLen=1, bitmap=0x00, payload) to force the fallback path.
     ByteArrayOutputStream explicitNullByteOut = new ByteArrayOutputStream();
     VarInt.encode(3, explicitNullByteOut);
     VarInt.encode(1, explicitNullByteOut);
@@ -1895,5 +2103,124 @@ public class DirectSchemaCoderTest {
     assertArrayEquals(beanRowBytes, beanBytes);
     assertEquals(bean, beanCoder.decode(new ByteArrayInputStream(beanBytes)));
     assertEquals(beanBytes.length, observeSize(beanCoder, bean));
+  }
+
+  public static class MismatchedGenericBean {
+    private List<String> tags = new ArrayList<>();
+
+    public MismatchedGenericBean() {}
+
+    public List<String> getTags() {
+      return tags;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public void setTags(List<Integer> tags) {
+      this.tags = (List) tags;
+    }
+  }
+
+  public static class MismatchedNullableBean {
+    private @Nullable String val;
+
+    public MismatchedNullableBean() {}
+
+    public @Nullable String getVal() {
+      return val;
+    }
+
+    public void setVal(String val) {
+      this.val = val;
+    }
+  }
+
+  public static class OuterWithUnsupportedTailPojo {
+    public NestedItem child;
+    public java.time.Instant ts;
+
+    public OuterWithUnsupportedTailPojo() {}
+  }
+
+  @Test
+  public void testFailedOuterFallbackDoesNotCommitChildAndBeanGenericMismatchFallsBack()
+      throws Exception {
+    // 1. JavaBean with mismatched generic setter type or mismatched nullability must fall back.
+    JavaBeanSchema beanProvider = new JavaBeanSchema();
+    Schema genericBeanSchema = Schema.builder().addArrayField("tags", FieldType.STRING).build();
+    TypeDescriptor<MismatchedGenericBean> genericTd =
+        TypeDescriptor.of(MismatchedGenericBean.class);
+    SchemaCoder<MismatchedGenericBean> genericCoder =
+        SchemaCoder.of(
+            genericBeanSchema,
+            genericTd,
+            beanProvider.new ToRowWithValueGetters<>(genericBeanSchema, genericTd),
+            beanProvider.fromRowFunction(genericTd));
+    assertFalse(
+        "JavaBean with mismatched generic setter parameter must fall back",
+        genericCoder.hasDirectCoder());
+
+    Schema nullableBeanSchema = Schema.builder().addNullableStringField("val").build();
+    TypeDescriptor<MismatchedNullableBean> nullableTd =
+        TypeDescriptor.of(MismatchedNullableBean.class);
+    SchemaCoder<MismatchedNullableBean> nullableCoder =
+        SchemaCoder.of(
+            nullableBeanSchema,
+            nullableTd,
+            beanProvider.new ToRowWithValueGetters<>(nullableBeanSchema, nullableTd),
+            beanProvider.fromRowFunction(nullableTd));
+    assertFalse(
+        "JavaBean with mismatched setter nullability must fall back",
+        nullableCoder.hasDirectCoder());
+
+    // 2. When outer direct coder generation fails after inspecting an eligible nested child POJO,
+    //    the child schema UUID must NOT be speculatively committed into REALIZED_DIRECT_CODERS.
+    JavaFieldSchema pojoProvider = new JavaFieldSchema();
+    TypeDescriptor<NestedItem> childTd = TypeDescriptor.of(NestedItem.class);
+    Schema childSchema = SerializableUtils.clone(pojoProvider.schemaFor(childTd));
+    UUID childUuid = UUID.randomUUID();
+    childSchema.setUUID(childUuid);
+    Schema outerSchema =
+        Schema.builder()
+            .addRowField("child", childSchema)
+            .addLogicalTypeField("ts", new MicrosInstant())
+            .build();
+    TypeDescriptor<OuterWithUnsupportedTailPojo> outerTd =
+        TypeDescriptor.of(OuterWithUnsupportedTailPojo.class);
+    SchemaCoder<OuterWithUnsupportedTailPojo> outerCoder =
+        SchemaCoder.of(
+            outerSchema,
+            outerTd,
+            pojoProvider.new ToRowWithValueGetters<>(outerSchema, outerTd),
+            pojoProvider.fromRowFunction(outerTd));
+    assertFalse(
+        "Outer POJO with unsupported MicrosInstant tail field must fall back",
+        outerCoder.hasDirectCoder());
+
+    // Register a reordered override on childUuid after outer fallback; it must take effect cleanly.
+    SchemaCoder.overrideEncodingPositions(
+        childUuid, ImmutableMap.of("price", 0, "qty", 1, "label", 2));
+    SchemaCoder<NestedItem> childDirectCoder =
+        SchemaCoder.of(
+            childSchema,
+            childTd,
+            pojoProvider.new ToRowWithValueGetters<>(childSchema, childTd),
+            pojoProvider.fromRowFunction(childTd));
+    assertTrue(childDirectCoder.hasDirectCoder());
+
+    NestedItem item = new NestedItem("reordered", 7, 3.25);
+    byte[] directChildBytes = encode(childDirectCoder, item);
+    byte[] rowChildBytes =
+        encode(RowCoder.of(childSchema), childDirectCoder.getToRowFunction().apply(item));
+    assertArrayEquals(rowChildBytes, directChildBytes);
+
+    // Confirm the wire order actually reflects the override (price, qty, label) rather than
+    // default (label, qty, price).
+    ByteArrayOutputStream expectedReordered = new ByteArrayOutputStream();
+    VarInt.encode(3, expectedReordered);
+    VarInt.encode(0, expectedReordered);
+    DoubleCoder.of().encode(3.25, expectedReordered);
+    VarInt.encode(7, expectedReordered);
+    StringUtf8Coder.of().encode("reordered", expectedReordered);
+    assertArrayEquals(expectedReordered.toByteArray(), directChildBytes);
   }
 }
