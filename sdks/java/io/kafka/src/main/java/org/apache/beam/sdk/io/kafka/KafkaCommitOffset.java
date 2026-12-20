@@ -143,7 +143,6 @@ public class KafkaCommitOffset<K, V>
       }
     }
 
-    @RequiresStableInput
     @ProcessElement
     @SuppressWarnings("nullness") // startBundle guaranteed to initialize
     public void processElement(
