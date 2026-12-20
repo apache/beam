@@ -195,8 +195,10 @@ final class SourceDStream<T, CheckpointMarkT extends UnboundedSource.CheckpointM
     final long rateLimitPerSec;
     if (rateControllerOption.isDefined()
         && ((rateLimitPerSec = rateControllerOption.get().getLatestRate()) > 0)) {
-      final long batchDurationSec = ssc().graph().batchDuration().milliseconds() / 1000;
-      rateLimitPerBatch = scala.Option.apply(rateLimitPerSec * batchDurationSec);
+      // Keep a positive rate from becoming a permanent zero budget for sub-second batches.
+      final long batchMillis = ssc().graph().batchDuration().milliseconds();
+      rateLimitPerBatch =
+          scala.Option.apply(Math.max(1L, (long) (rateLimitPerSec * (batchMillis / 1000.0))));
     } else {
       rateLimitPerBatch = scala.Option.empty();
     }

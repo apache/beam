@@ -150,6 +150,19 @@ public class StateSpecFunctions {
             LOG.info("No CheckpointMark provided, start reading from default.");
           }
 
+          // A zero-quota split must not start a reader or ask an unstarted reader for
+          // its watermark or checkpoint. Carry forward the original position instead.
+          if (!microbatchSource.hasRecordBudget()) {
+            if (!state.exists() && checkpointMark != null) {
+              state.update(
+                  new Tuple2<>(
+                      CoderHelpers.toByteArray(checkpointMark, checkpointCoder), lowWatermark));
+            }
+            return new Tuple2<>(
+                new ArrayList<>(),
+                new Metadata(0, lowWatermark, lowWatermark, 0L, metricsContainers));
+          }
+
           // create reader.
           final MicrobatchSource.Reader /*<T>*/ microbatchReader;
           final Stopwatch stopwatch = Stopwatch.createStarted();

@@ -130,7 +130,10 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
     try {
       initReaderCache((long) readerCacheInterval);
-      return (Source.Reader<T>) readerCache.get(this, new ReaderLoader(options, checkpointMark));
+      Reader reader = (Reader) readerCache.get(this, new ReaderLoader(options, checkpointMark));
+      // The cache key identifies the split, but its quota can change between batches.
+      reader.batchLimit = maxNumRecords;
+      return reader;
     } catch (final ExecutionException e) {
       throw new RuntimeException("Failed to get or create reader", e);
     }
@@ -148,6 +151,11 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
   public Coder<CheckpointMarkT> getCheckpointMarkCoder() {
     return source.getCheckpointMarkCoder();
+  }
+
+  /** Whether this split has a record budget for the current batch. */
+  public boolean hasRecordBudget() {
+    return maxNumRecords > 0;
   }
 
   public String getId() {
@@ -189,6 +197,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
    */
   public class Reader extends Source.Reader<T> {
     private long recordsRead = 0L;
+    private long batchLimit;
     private Instant readEndTime;
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
@@ -219,9 +228,12 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
               + "read time of {} millis, and max number of records {}.",
           splitId,
           maxReadTime,
-          maxNumRecords);
+          batchLimit);
 
       prepareForNewBatchReading();
+      if (batchLimit <= 0) {
+        return false;
+      }
 
       // either start a new read, or continue an existing one
       if (startIfNeeded()) {
@@ -233,7 +245,10 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
     @Override
     public boolean advance() throws IOException {
-      if (recordsRead >= maxNumRecords) {
+      if (batchLimit <= 0) {
+        return false;
+      }
+      if (recordsRead >= batchLimit) {
         finalizeCheckpoint();
         return false;
       } else {
