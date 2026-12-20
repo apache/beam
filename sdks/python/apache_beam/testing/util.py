@@ -149,7 +149,8 @@ class _EqualToPerWindowMatcher(object):
 def equal_to_per_window(expected_window_to_elements):
   """Matcher for :func:`assert_that` that checks elements in each window.
 
-  Call :func:`assert_that` with ``reify_windows=True`` to pass the matcher
+  :func:`assert_that` automatically sets ``reify_windows=True`` and
+  ``use_global_window=True`` for this matcher so it receives
   :class:`TestWindowedValue` instances.
 
   Arguments:
@@ -241,14 +242,15 @@ def equal_to_approx(expected, rel_tol=1e-09, abs_tol=0.0):
   real numbers (integers and floats) using :func:`math.isclose`
   instead of exact equality.
 
-  Approximate comparisons are also applied to real numbers nested within lists
-  and tuples. Unlike :func:`equal_to`, this matcher does not special-case Beam
-  :class:`~apache_beam.pvalue.Row` and named tuples. It compares all other
-  elements using ``==``.
+  Approximate comparisons also apply to nested real numbers when both
+  containers are lists or tuples of the same type, including named tuples.
+  Other elements use ``==``. Unlike :func:`equal_to`, this matcher does not
+  treat Beam :class:`~apache_beam.pvalue.Row` and named tuples as equivalent
+  or recursively compare fields of a Beam Row.
 
   Args:
     expected: The expected output or sequence to compare against.
-    rel_tol: The relative tolerance used by :func:`math.isclose` (default: 1e-09).
+    rel_tol: Relative tolerance for :func:`math.isclose` (default: 1e-09).
     abs_tol: The absolute tolerance used by :func:`math.isclose` (default: 0.0).
 
   Example:
@@ -333,8 +335,8 @@ def assert_that(
       in the same pipeline.
     reify_windows: If True, pass a list of :class:`TestWindowedValue` objects
       to the matcher.
-    use_global_window: If False, matcher is passed a dictionary of
-      (k, v) = (window, elements in the window).
+    use_global_window: If False, invoke the matcher once per window with a
+      ``(elements, window)`` tuple. Ignored for :func:`equal_to_per_window`.
 
   Returns:
     Ignored.
