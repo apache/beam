@@ -22,13 +22,13 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.RemovalListener;
 import com.google.common.cache.RemovalNotification;
+import com.google.common.collect.Interner;
+import com.google.common.collect.Interners;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.io.Source;
@@ -53,6 +53,9 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     extends Source<T> {
 
   private static final Logger LOG = LoggerFactory.getLogger(MicrobatchSource.class);
+  // Separate task attempts deserialize distinct sources for the same split. Canonicalize
+  // by sourceId and splitId, without retaining a split after its readers expire.
+  private static final Interner<MicrobatchSource<?, ?>> SPLIT_LOCKS = Interners.newWeakInterner();
   private static volatile Cache<MicrobatchSource<?, ?>, Source.Reader<?>> readerCache;
 
   private final UnboundedSource<T, CheckpointMarkT> source;
@@ -137,9 +140,16 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     return result;
   }
 
+  /** Hold this executor-local lock through the entire read and checkpoint update for a split. */
+  public Object readerLock() {
+    return SPLIT_LOCKS.intern(this);
+  }
+
   /** Keep an owned split alive during a zero-quota batch without creating a new reader. */
   public void skipBatch() {
-    cachedReaderForBatch();
+    synchronized (readerLock()) {
+      cachedReaderForBatch();
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -148,8 +158,8 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     if (reader == null) {
       return null;
     }
-    // An executor that missed a batch may have lost ownership of this split. Resume
-    // from Spark's checkpoint instead of extending the lifetime of a stale reader.
+    // Resume retries and missed batches from Spark's checkpoint. Only the immediately
+    // preceding epoch can supply a reader at the right position.
     if (reader.currentSource.batchEpoch != batchEpoch - 1) {
       readerCache.asMap().remove(this, reader);
       return null;
@@ -162,17 +172,16 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
    * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
    * reader unstarted, so callers must not query its watermark or checkpoint.
    */
-  @SuppressWarnings("unchecked")
   public Source.Reader<T> getOrCreateReader(
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
-    try {
+    synchronized (readerLock()) {
       initReaderCache((long) readerCacheInterval);
       Reader reader = cachedReaderForBatch();
-      return reader != null
-          ? reader
-          : (Reader) readerCache.get(this, new ReaderLoader(options, checkpointMark));
-    } catch (final ExecutionException e) {
-      throw new RuntimeException("Failed to get or create reader", e);
+      if (reader == null) {
+        reader = new Reader(source.createReader(options, checkpointMark));
+        readerCache.put(this, reader);
+      }
+      return reader;
     }
   }
 
@@ -234,7 +243,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
    */
   public class Reader extends Source.Reader<T> {
     private long recordsRead = 0L;
-    private volatile MicrobatchSource<T, CheckpointMarkT> currentSource = MicrobatchSource.this;
+    private MicrobatchSource<T, CheckpointMarkT> currentSource = MicrobatchSource.this;
     private Instant readEndTime;
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
@@ -349,26 +358,6 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
     public Instant getWatermark() {
       return unboundedReader.getWatermark();
-    }
-  }
-
-  /** {@link Callable} which creates a {@link Reader}. */
-  private class ReaderLoader implements Callable<Source.Reader<T>> {
-    private final PipelineOptions options;
-    private final CheckpointMarkT checkpointMark;
-
-    ReaderLoader(final PipelineOptions options, final CheckpointMarkT checkpointMark) {
-      this.options = options;
-      this.checkpointMark = checkpointMark;
-    }
-
-    @Override
-    public Reader call() throws Exception {
-      LOG.info(
-          "No cached reader found for split: [{}]. Creating new reader at checkpoint mark {}",
-          source,
-          checkpointMark);
-      return new Reader(source.createReader(options, checkpointMark));
     }
   }
 

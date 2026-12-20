@@ -117,16 +117,23 @@ public class StateSpecFunctions {
           Option<CheckpointMarkT> startCheckpointMark,
           State<Tuple2<byte[], Instant>> state) {
 
+        MicrobatchSource<T, CheckpointMarkT> split = (MicrobatchSource<T, CheckpointMarkT>) source;
+        // A retry must not close or reuse this task's reader before its checkpoint is saved.
+        synchronized (split.readerLock()) {
+          return readBatch(split, startCheckpointMark, state);
+        }
+      }
+
+      private Tuple2<Iterable<byte[]>, Metadata> readBatch(
+          MicrobatchSource<T, CheckpointMarkT> microbatchSource,
+          Option<CheckpointMarkT> startCheckpointMark,
+          State<Tuple2<byte[], Instant>> state) {
         MetricsContainerStepMap metricsContainers = new MetricsContainerStepMap();
         MetricsContainer metricsContainer = metricsContainers.getContainer(stepName);
 
         // Add metrics container to the scope of org.apache.beam.sdk.io.Source.Reader methods
         // since they may report metrics.
         try (Closeable ignored = MetricsEnvironment.scopedMetricsContainer(metricsContainer)) {
-          // source as MicrobatchSource
-          MicrobatchSource<T, CheckpointMarkT> microbatchSource =
-              (MicrobatchSource<T, CheckpointMarkT>) source;
-
           boolean hasState = state.exists();
           Instant lowWatermark = hasState ? state.get()._2() : BoundedWindow.TIMESTAMP_MIN_VALUE;
           final Instant highWatermark;
@@ -180,7 +187,7 @@ public class StateSpecFunctions {
           final List<byte[]> readValues = new ArrayList<>();
           WindowedValues.FullWindowedValueCoder<T> coder =
               WindowedValues.FullWindowedValueCoder.of(
-                  source.getOutputCoder(), GlobalWindow.Coder.INSTANCE);
+                  microbatchSource.getOutputCoder(), GlobalWindow.Coder.INSTANCE);
           try {
             // measure how long a read takes per-partition.
             boolean finished = !microbatchReader.start();

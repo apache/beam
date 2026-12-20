@@ -24,6 +24,7 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -173,6 +174,57 @@ public class MicrobatchSourceTest {
       assertTrue(resumed.start());
       assertEquals(Long.valueOf(43), resumed.getCurrent());
       assertFalse(resumed.advance());
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void retryRestartsAtTheSameCheckpointAfterAPartialRead() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    CountingSource.CounterMark mark = new CountingSource.CounterMark(42L, new Instant(1234L));
+    try {
+      Source.Reader<Long> first = batch(2, 5).getOrCreateReader(options, mark);
+      assertTrue(first.start());
+      assertEquals(Long.valueOf(43), first.getCurrent());
+
+      Source.Reader<Long> retry = batch(1, 5).getOrCreateReader(options, mark);
+      assertNotSame(first, retry);
+      assertTrue(retry.start());
+      assertEquals(Long.valueOf(43), retry.getCurrent());
+      assertFalse(retry.advance());
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void taskExcludesOtherAttemptsUntilCheckpointIsSaved() {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    MicrobatchSource<Long, CountingSource.CounterMark> split = batch(1, 5);
+    Object lock = split.readerLock();
+    assertSame(lock, batch(2, 5).readerLock());
+    assertSame(lock, batch(0, 6).readerLock());
+    State<Tuple2<byte[], Instant>> state = mock(State.class);
+    when(state.exists())
+        .thenAnswer(
+            invocation -> {
+              assertTrue(Thread.holdsLock(lock));
+              return false;
+            });
+    doAnswer(
+            invocation -> {
+              assertTrue(Thread.holdsLock(lock));
+              return null;
+            })
+        .when(state)
+        .update(any());
+    try {
+      StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
+              new SerializablePipelineOptions(options), "retry")
+          .apply(split, Option.empty(), state);
+      verify(state).update(any());
     } finally {
       MicrobatchSource.clearCache();
     }
