@@ -137,6 +137,27 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     return result;
   }
 
+  /** Keep an owned split alive during a zero-quota batch without creating a new reader. */
+  public void skipBatch() {
+    cachedReaderForBatch();
+  }
+
+  @SuppressWarnings("unchecked")
+  private @Nullable Reader cachedReaderForBatch() {
+    Reader reader = readerCache == null ? null : (Reader) readerCache.getIfPresent(this);
+    if (reader == null) {
+      return null;
+    }
+    // An executor that missed a batch may have lost ownership of this split. Resume
+    // from Spark's checkpoint instead of extending the lifetime of a stale reader.
+    if (reader.currentSource.batchEpoch != batchEpoch - 1) {
+      readerCache.asMap().remove(this, reader);
+      return null;
+    }
+    reader.currentSource = this;
+    return reader;
+  }
+
   /**
    * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
    * reader unstarted, so callers must not query its watermark or checkpoint.
@@ -146,10 +167,10 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
     try {
       initReaderCache((long) readerCacheInterval);
-      Reader reader = (Reader) readerCache.get(this, new ReaderLoader(options, checkpointMark));
-      // The cache key identifies the split, but its quota can change between batches.
-      reader.batchLimit = maxNumRecords;
-      return reader;
+      Reader reader = cachedReaderForBatch();
+      return reader != null
+          ? reader
+          : (Reader) readerCache.get(this, new ReaderLoader(options, checkpointMark));
     } catch (final ExecutionException e) {
       throw new RuntimeException("Failed to get or create reader", e);
     }
@@ -213,7 +234,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
    */
   public class Reader extends Source.Reader<T> {
     private long recordsRead = 0L;
-    private long batchLimit;
+    private volatile MicrobatchSource<T, CheckpointMarkT> currentSource = MicrobatchSource.this;
     private Instant readEndTime;
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
@@ -244,10 +265,10 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
               + "read time of {} millis, and max number of records {}.",
           splitId,
           maxReadTime,
-          batchLimit);
+          currentSource.maxNumRecords);
 
       prepareForNewBatchReading();
-      if (batchLimit <= 0) {
+      if (!currentSource.hasRecordBudget()) {
         return false;
       }
 
@@ -261,10 +282,10 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
     @Override
     public boolean advance() throws IOException {
-      if (batchLimit <= 0) {
+      if (!currentSource.hasRecordBudget()) {
         return false;
       }
-      if (recordsRead >= batchLimit) {
+      if (recordsRead >= currentSource.maxNumRecords) {
         finalizeCheckpoint();
         return false;
       } else {
@@ -318,7 +339,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
     @Override
     public Source<T> getCurrentSource() {
-      return MicrobatchSource.this;
+      return currentSource;
     }
 
     @SuppressWarnings("unchecked")

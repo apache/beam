@@ -20,6 +20,8 @@ package org.apache.beam.runners.spark.io;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -119,18 +121,11 @@ public class MicrobatchSourceTest {
     PipelineOptions options = PipelineOptionsFactory.create();
     try {
       long expected = 0;
+      long epoch = 0;
       for (int limit : new int[] {0, 1, 0, 1, 2, 1}) {
-        Source.Reader<Long> reader =
-            new MicrobatchSource<>(
-                    CountingSource.unbounded(),
-                    Duration.standardSeconds(5),
-                    1,
-                    limit,
-                    0,
-                    1,
-                    60000,
-                    0L)
-                .getOrCreateReader(options, null);
+        MicrobatchSource<Long, CountingSource.CounterMark> source = batch(limit, epoch++);
+        Source.Reader<Long> reader = source.getOrCreateReader(options, null);
+        assertSame(source, reader.getCurrentSource());
         boolean available = reader.start();
         for (int i = 0; i < limit; i++) {
           assertTrue(available);
@@ -142,6 +137,88 @@ public class MicrobatchSourceTest {
     } finally {
       MicrobatchSource.clearCache();
     }
+  }
+
+  private static MicrobatchSource<Long, CountingSource.CounterMark> batch(int limit, long epoch) {
+    return new MicrobatchSource<>(
+        CountingSource.unbounded(), Duration.standardSeconds(5), 1, limit, 0, 1, 60000, epoch);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void idleBatchesKeepOnlyContinuouslyOwnedReaders() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    State<Tuple2<byte[], Instant>> state = mock(State.class);
+    try {
+      Source.Reader<Long> first = batch(1, 0).getOrCreateReader(options, null);
+      assertTrue(first.start());
+      assertFalse(first.advance());
+      StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
+              new SerializablePipelineOptions(options), "idle")
+          .apply(batch(0, 1), Option.empty(), state);
+      Source.Reader<Long> next = batch(1, 2).getOrCreateReader(options, null);
+      assertSame(first, next);
+      assertTrue(next.start());
+      assertEquals(Long.valueOf(1), next.getCurrent());
+      assertFalse(next.advance());
+
+      // Another executor processed epoch 3. Do not revive our stale reader at epoch 4.
+      StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
+              new SerializablePipelineOptions(options), "idle")
+          .apply(batch(0, 4), Option.empty(), state);
+      Source.Reader<Long> resumed =
+          batch(1, 5)
+              .getOrCreateReader(options, new CountingSource.CounterMark(42L, new Instant(1234L)));
+      assertNotSame(first, resumed);
+      assertTrue(resumed.start());
+      assertEquals(Long.valueOf(43), resumed.getCurrent());
+      assertFalse(resumed.advance());
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void emptyInitialCheckpointAndZeroQuotaNeverReadOrFinalize() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    UnboundedSource<Long, UnboundedSource.CheckpointMark> delegate = mock(UnboundedSource.class);
+    UnboundedSource.UnboundedReader<Long> inner = mock(UnboundedSource.UnboundedReader.class);
+    MicrobatchSource<Long, UnboundedSource.CheckpointMark> source =
+        new MicrobatchSource<>(delegate, Duration.standardSeconds(5), 1, 0, 0, 1, 60000, 0L);
+    State<Tuple2<byte[], Instant>> state = mock(State.class);
+    Tuple2<Iterable<byte[]>, SparkUnboundedSource.Metadata> result =
+        StateSpecFunctions.<Long, UnboundedSource.CheckpointMark>mapSourceFunction(
+                new SerializablePipelineOptions(options), "empty")
+            .apply(source, Option.apply(EmptyCheckpointMark.get()), state);
+    assertFalse(result._1().iterator().hasNext());
+    verify(state, never()).update(any());
+    verify(delegate, never()).createReader(any(), any());
+
+    when(delegate.createReader(options, null)).thenReturn(inner);
+    try {
+      Source.Reader<Long> reader = source.getOrCreateReader(options, null);
+      assertFalse(reader.start());
+      assertFalse(reader.advance());
+      verify(inner, never()).start();
+      verify(inner, never()).advance();
+      verify(inner, never()).getCheckpointMark();
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void remainderWrapsAcrossLastAndFirstSplitsAtNegativeEpoch() throws Exception {
+    MicrobatchSource<Long, CountingSource.CounterMark> source =
+        new MicrobatchSource<>(
+            CountingSource.unbounded(), Duration.standardSeconds(5), 4, 2, 0, 1, 60000, -1L);
+    boolean[] budgets = new boolean[4];
+    int i = 0;
+    for (Source<Long> split : source.split(PipelineOptionsFactory.create())) {
+      budgets[i++] = ((MicrobatchSource<?, ?>) split).hasRecordBudget();
+    }
+    assertArrayEquals(new boolean[] {true, false, false, true}, budgets);
   }
 
   @Test
@@ -185,9 +262,8 @@ public class MicrobatchSourceTest {
             CountingSource.unbounded(), Duration.standardSeconds(5), 1, 0, 0, 1, 60000, 0L);
     State<Tuple2<byte[], Instant>> state = mock(State.class);
     Instant watermark = new Instant(1234L);
-    byte[] checkpoint =
-        CoderHelpers.toByteArray(
-            new CountingSource.CounterMark(42L, watermark), source.getCheckpointMarkCoder());
+    // A skipped batch must not attempt to decode even an opaque checkpoint.
+    byte[] checkpoint = new byte[0];
     when(state.exists()).thenReturn(true);
     when(state.get()).thenReturn(new Tuple2<>(checkpoint, watermark));
     SparkUnboundedSource.Metadata metadata =

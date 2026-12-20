@@ -127,40 +127,40 @@ public class StateSpecFunctions {
           MicrobatchSource<T, CheckpointMarkT> microbatchSource =
               (MicrobatchSource<T, CheckpointMarkT>) source;
 
-          // Initial high/low watermarks.
-          Instant lowWatermark = BoundedWindow.TIMESTAMP_MIN_VALUE;
+          boolean hasState = state.exists();
+          Instant lowWatermark = hasState ? state.get()._2() : BoundedWindow.TIMESTAMP_MIN_VALUE;
           final Instant highWatermark;
+          // Spark uses EmptyCheckpointMark instead of a null initial checkpoint.
+          CheckpointMarkT checkpointMark =
+              !hasState
+                      && startCheckpointMark.isDefined()
+                      && !EmptyCheckpointMark.get().equals(startCheckpointMark.get())
+                  ? startCheckpointMark.get()
+                  : null;
 
-          // if state exists, use it, otherwise it's first time so use the startCheckpointMark.
-          // startCheckpointMark may be EmptyCheckpointMark (the Spark Java API tries to apply
-          // Optional(null)), which is handled by the UnboundedSource implementation.
-          Coder<CheckpointMarkT> checkpointCoder = microbatchSource.getCheckpointMarkCoder();
-          CheckpointMarkT checkpointMark;
-          if (state.exists()) {
-            // previous (output) watermark is now the low watermark.
-            lowWatermark = state.get()._2();
-            checkpointMark = CoderHelpers.fromByteArray(state.get()._1(), checkpointCoder);
-            LOG.info("Continue reading from an existing CheckpointMark.");
-          } else if (startCheckpointMark.isDefined()
-              && !startCheckpointMark.get().equals(EmptyCheckpointMark.get())) {
-            checkpointMark = startCheckpointMark.get();
-            LOG.info("Start reading from a provided CheckpointMark.");
-          } else {
-            checkpointMark = null;
-            LOG.info("No CheckpointMark provided, start reading from default.");
-          }
-
-          // A zero-quota split must not start a reader or ask an unstarted reader for
-          // its watermark or checkpoint. Carry forward the original position instead.
+          // Skip decoding the stored checkpoint and leave the underlying reader untouched.
           if (!microbatchSource.hasRecordBudget()) {
-            if (!state.exists() && checkpointMark != null) {
+            microbatchSource.skipBatch();
+            if (checkpointMark != null) {
               state.update(
                   new Tuple2<>(
-                      CoderHelpers.toByteArray(checkpointMark, checkpointCoder), lowWatermark));
+                      CoderHelpers.toByteArray(
+                          checkpointMark, microbatchSource.getCheckpointMarkCoder()),
+                      lowWatermark));
             }
             return new Tuple2<>(
                 new ArrayList<>(),
                 new Metadata(0, lowWatermark, lowWatermark, 0L, metricsContainers));
+          }
+
+          Coder<CheckpointMarkT> checkpointCoder = microbatchSource.getCheckpointMarkCoder();
+          if (hasState) {
+            checkpointMark = CoderHelpers.fromByteArray(state.get()._1(), checkpointCoder);
+            LOG.info("Continue reading from an existing CheckpointMark.");
+          } else if (checkpointMark != null) {
+            LOG.info("Start reading from a provided CheckpointMark.");
+          } else {
+            LOG.info("No CheckpointMark provided, start reading from default.");
           }
 
           // create reader.
