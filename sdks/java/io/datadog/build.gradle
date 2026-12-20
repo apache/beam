@@ -38,6 +38,7 @@ dependencies {
     testRuntimeOnly library.java.jupiter_engine
     testImplementation library.java.jupiter_params
     testImplementation library.java.truth
+    testRuntimeOnly library.java.slf4j_jdk14
     testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
     testImplementation project(path: ":sdks:java:io:common")
     testImplementation group: 'org.mock-server', name: 'mockserver-client-java', version: '5.10.0'

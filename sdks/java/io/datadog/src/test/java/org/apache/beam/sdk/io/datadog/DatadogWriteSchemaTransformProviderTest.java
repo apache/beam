@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.io.datadog.DatadogWriteSchemaTransformProvider
 import static org.apache.beam.sdk.io.datadog.DatadogWriteSchemaTransformProvider.INPUT;
 import static org.apache.beam.sdk.io.datadog.DatadogWriteSchemaTransformProvider.OUTPUT;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -39,6 +40,7 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
+import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
@@ -59,6 +61,9 @@ public class DatadogWriteSchemaTransformProviderTest {
       LoggerFactory.getLogger(DatadogWriteSchemaTransformProviderTest.class);
 
   @Rule public TestPipeline p = TestPipeline.create();
+
+  @Rule
+  public ExpectedLogs expectedLogs = ExpectedLogs.none(DatadogWriteSchemaTransformProvider.class);
 
   private static final Schema SCHEMA =
       Schema.builder()
@@ -183,7 +188,12 @@ public class DatadogWriteSchemaTransformProviderTest {
             "batch_count",
             "max_buffer_size",
             "parallelism",
-            "error_handling"),
+            "error_handling",
+            "ddsource",
+            "ddtags",
+            "hostname",
+            "service",
+            "allow_row_metadata"),
         datadogProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));
@@ -365,6 +375,11 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withFieldValue("max_buffer_size", 100L)
             .withFieldValue("parallelism", 2)
             .withFieldValue("error_handling", errorHandlingRow)
+            .withFieldValue("ddsource", null)
+            .withFieldValue("ddtags", null)
+            .withFieldValue("hostname", null)
+            .withFieldValue("service", null)
+            .withFieldValue("allow_row_metadata", null)
             .build();
 
     SchemaTransform transform = provider.from(configRow);
@@ -510,7 +525,7 @@ public class DatadogWriteSchemaTransformProviderTest {
 
     LOG.info("Schema fields: {}", schema.getFieldNames());
 
-    assertEquals(7, schema.getFieldCount());
+    assertEquals(12, schema.getFieldCount());
     assertTrue(schema.hasField("url"));
     assertTrue(schema.hasField("apiKey"));
     assertTrue(schema.hasField("minBatchCount"));
@@ -518,6 +533,11 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertTrue(schema.hasField("maxBufferSize"));
     assertTrue(schema.hasField("parallelism"));
     assertTrue(schema.hasField("errorHandling"));
+    assertTrue(schema.hasField("ddsource"));
+    assertTrue(schema.hasField("ddtags"));
+    assertTrue(schema.hasField("hostname"));
+    assertTrue(schema.hasField("service"));
+    assertTrue(schema.hasField("allowRowMetadata"));
 
     LOG.info("URL field type: {}", schema.getField("url").getType().getTypeName());
     assertEquals(Schema.FieldType.STRING.withNullable(false), schema.getField("url").getType());
@@ -531,5 +551,155 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertEquals(
         Schema.FieldType.row(errorHandlingSchema).withNullable(true),
         schema.getField("errorHandling").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddsource").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddtags").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("hostname").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("service").getType());
+    assertEquals(
+        Schema.FieldType.BOOLEAN.withNullable(true), schema.getField("allowRowMetadata").getType());
+  }
+
+  @Test
+  public void testRowToDatadogEventStaticOverrides() {
+    Schema wrongOverrideSchema =
+        Schema.builder()
+            .addStringField("ddsource")
+            .addInt64Field("ddtags")
+            .addStringField("hostname")
+            .addStringField("service")
+            .addStringField("message")
+            .build();
+    Row row =
+        Row.withSchema(wrongOverrideSchema)
+            .withFieldValue("ddsource", "row-source")
+            .withFieldValue("ddtags", 123L)
+            .withFieldValue("hostname", "row-host")
+            .withFieldValue("service", "row-service")
+            .withFieldValue("message", "Hello World")
+            .build();
+
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(
+            row, "fixed-source", "env:prod", "fixed-host", "fixed-service", true);
+    assertEquals("fixed-source", actual.ddsource());
+    assertEquals("env:prod", actual.ddtags());
+    assertEquals("fixed-host", actual.hostname());
+    assertEquals("fixed-service", actual.service());
+    assertEquals("Hello World", actual.message());
+  }
+
+  @Test
+  public void testRowToDatadogEventDisablesRowMetadata() {
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(
+            ROWS.get(0), "fixed-source", null, null, "fixed-service", false);
+    assertEquals("fixed-source", actual.ddsource());
+    assertNull(actual.ddtags());
+    assertNull(actual.hostname());
+    assertEquals("fixed-service", actual.service());
+    assertEquals("Hello World 1", actual.message());
+  }
+
+  @Test
+  public void testUnpinnedRowMetadataFields() {
+    assertEquals(
+        Arrays.asList("ddsource", "ddtags", "hostname", "service"),
+        DatadogWriteSchemaTransformProvider.unpinnedRowMetadataFields(
+            SCHEMA, null, null, null, null, true));
+    assertEquals(
+        Arrays.asList("ddtags", "hostname"),
+        DatadogWriteSchemaTransformProvider.unpinnedRowMetadataFields(
+            SCHEMA, "fixed-source", null, null, "fixed-service", true));
+    assertEquals(
+        Lists.newArrayList(),
+        DatadogWriteSchemaTransformProvider.unpinnedRowMetadataFields(
+            SCHEMA, "s", "t", "h", "svc", true));
+    assertEquals(
+        Lists.newArrayList(),
+        DatadogWriteSchemaTransformProvider.unpinnedRowMetadataFields(
+            SCHEMA, null, null, null, null, false));
+    Schema messageOnly = Schema.builder().addStringField("message").build();
+    assertEquals(
+        Lists.newArrayList(),
+        DatadogWriteSchemaTransformProvider.unpinnedRowMetadataFields(
+            messageOnly, null, null, null, null, true));
+  }
+
+  @Test
+  public void testExpandLogsWarningForUnpinnedMetadataFields() {
+    DatadogWriteSchemaTransformProvider provider = new DatadogWriteSchemaTransformProvider();
+    DatadogWriteSchemaTransformConfiguration configuration =
+        DatadogWriteSchemaTransformConfiguration.builder()
+            .setApiKey("test-api-key")
+            .setUrl("http://localhost:8080")
+            .setDdsource("fixed-source")
+            .setService("fixed-service")
+            .build();
+
+    p.enableAbandonedNodeEnforcement(false);
+    PCollection<Row> input = p.apply(Create.of(ROWS).withRowSchema(SCHEMA));
+    provider.from(configuration).expand(PCollectionRowTuple.of(INPUT, input));
+
+    expectedLogs.verifyWarn("unpinned metadata field(s) [ddtags, hostname]");
+  }
+
+  @Test
+  public void testExpandDoesNotLogWarningWhenMetadataPinnedOrDisabled() {
+    DatadogWriteSchemaTransformProvider provider = new DatadogWriteSchemaTransformProvider();
+    DatadogWriteSchemaTransformConfiguration pinnedConfig =
+        DatadogWriteSchemaTransformConfiguration.builder()
+            .setApiKey("test-api-key")
+            .setUrl("http://localhost:8080")
+            .setDdsource("s")
+            .setDdtags("t")
+            .setHostname("h")
+            .setService("svc")
+            .build();
+    DatadogWriteSchemaTransformConfiguration disabledConfig =
+        DatadogWriteSchemaTransformConfiguration.builder()
+            .setApiKey("test-api-key")
+            .setUrl("http://localhost:8080")
+            .setAllowRowMetadata(false)
+            .build();
+
+    p.enableAbandonedNodeEnforcement(false);
+    PCollection<Row> input = p.apply(Create.of(ROWS).withRowSchema(SCHEMA));
+    provider.from(pinnedConfig).expand(PCollectionRowTuple.of(INPUT, input));
+    provider.from(disabledConfig).expand(PCollectionRowTuple.of(INPUT, input));
+
+    expectedLogs.verifyNotLogged("unpinned metadata field(s)");
+  }
+
+  @Test
+  public void testBuildTransformWithMetadataOverridesFromRowConfiguration() {
+    DatadogWriteSchemaTransformProvider provider = new DatadogWriteSchemaTransformProvider();
+    Schema configSchema = provider.configurationSchema();
+    Schema errorHandlingSchema = configSchema.getField("error_handling").getType().getRowSchema();
+    Row errorHandlingRow =
+        Row.withSchema(errorHandlingSchema).withFieldValue(OUTPUT, ERROR).build();
+
+    Row configRow =
+        Row.withSchema(configSchema)
+            .withFieldValue("url", "http://localhost:8080")
+            .withFieldValue("api_key", "test-api-key")
+            .withFieldValue("min_batch_count", null)
+            .withFieldValue("batch_count", 10)
+            .withFieldValue("max_buffer_size", 100L)
+            .withFieldValue("parallelism", 2)
+            .withFieldValue("error_handling", errorHandlingRow)
+            .withFieldValue("ddsource", "fixed-source")
+            .withFieldValue("ddtags", "env:prod")
+            .withFieldValue("hostname", "fixed-host")
+            .withFieldValue("service", "fixed-service")
+            .withFieldValue("allow_row_metadata", false)
+            .build();
+
+    SchemaTransform transform = provider.from(configRow);
+    PCollection<Row> input = p.apply("Create", Create.of(ROWS).withRowSchema(SCHEMA));
+    PCollectionRowTuple output = transform.expand(PCollectionRowTuple.of(INPUT, input));
+    assertTrue(output.has(ERROR));
+    expectedLogs.verifyNotLogged("unpinned metadata field(s)");
+
+    p.run().waitUntilFinish();
   }
 }

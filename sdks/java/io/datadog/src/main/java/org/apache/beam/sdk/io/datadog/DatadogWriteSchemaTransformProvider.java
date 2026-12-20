@@ -20,8 +20,10 @@ package org.apache.beam.sdk.io.datadog;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.service.AutoService;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
@@ -37,10 +39,14 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @AutoService(SchemaTransformProvider.class)
 public class DatadogWriteSchemaTransformProvider
     extends TypedSchemaTransformProvider<DatadogWriteSchemaTransformConfiguration> {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(DatadogWriteSchemaTransformProvider.class);
   private static final String IDENTIFIER = "beam:schematransform:org.apache.beam:datadog_write:v1";
   static final String INPUT = "input";
   static final String OUTPUT = "output";
@@ -101,6 +107,24 @@ public class DatadogWriteSchemaTransformProvider
       boolean handleErrors = ErrorHandling.hasOutput(configuration.getErrorHandling());
 
       Schema inputSchema = inputRows.getSchema();
+      boolean allowRowMetadata = !Boolean.FALSE.equals(configuration.getAllowRowMetadata());
+      List<String> unpinnedFields =
+          unpinnedRowMetadataFields(
+              inputSchema,
+              configuration.getDdsource(),
+              configuration.getDdtags(),
+              configuration.getHostname(),
+              configuration.getService(),
+              allowRowMetadata);
+      if (!unpinnedFields.isEmpty()) {
+        LOG.warn(
+            "Datadog Write input schema includes unpinned metadata field(s) {} that will be read"
+                + " from each input row. To pin fixed values or ignore per-row metadata, configure"
+                + " static metadata overrides, set allowRowMetadata to false, or drop those"
+                + " columns upstream.",
+            unpinnedFields);
+      }
+
       Schema dynamicErrorSchema =
           Schema.builder()
               .addNullableRowField("failed_row", inputSchema)
@@ -112,7 +136,16 @@ public class DatadogWriteSchemaTransformProvider
       PCollectionTuple convertResult =
           inputRows.apply(
               "Convert to DatadogEvent",
-              ParDo.of(new RowToEventFn(handleErrors, ERROR_TAG, dynamicErrorSchema))
+              ParDo.of(
+                      new RowToEventFn(
+                          handleErrors,
+                          ERROR_TAG,
+                          dynamicErrorSchema,
+                          configuration.getDdsource(),
+                          configuration.getDdtags(),
+                          configuration.getHostname(),
+                          configuration.getService(),
+                          allowRowMetadata))
                   .withOutputTags(EVENT_TAG, TupleTagList.of(ERROR_TAG)));
 
       PCollection<DatadogEvent> datadogEvents =
@@ -209,26 +242,78 @@ public class DatadogWriteSchemaTransformProvider
         .build();
   }
 
+  static List<String> unpinnedRowMetadataFields(
+      Schema inputSchema,
+      @Nullable String ddsource,
+      @Nullable String ddtags,
+      @Nullable String hostname,
+      @Nullable String service,
+      boolean allowRowMetadata) {
+    if (!allowRowMetadata) {
+      return Collections.emptyList();
+    }
+    List<String> unpinned = new ArrayList<>();
+    if (ddsource == null && inputSchema.hasField(DatadogEvent.SOURCE)) {
+      unpinned.add(DatadogEvent.SOURCE);
+    }
+    if (ddtags == null && inputSchema.hasField(DatadogEvent.TAGS)) {
+      unpinned.add(DatadogEvent.TAGS);
+    }
+    if (hostname == null && inputSchema.hasField(DatadogEvent.HOSTNAME)) {
+      unpinned.add(DatadogEvent.HOSTNAME);
+    }
+    if (service == null && inputSchema.hasField(DatadogEvent.SERVICE)) {
+      unpinned.add(DatadogEvent.SERVICE);
+    }
+    return unpinned;
+  }
+
+  private static @Nullable String resolveMetadataField(
+      Row row,
+      Schema schema,
+      String fieldName,
+      @Nullable String staticValue,
+      boolean allowRowMetadata) {
+    if (staticValue != null) {
+      return staticValue;
+    }
+    if (allowRowMetadata && schema.hasField(fieldName)) {
+      return row.getString(fieldName);
+    }
+    return null;
+  }
+
   static DatadogEvent rowToEvent(Row row) {
+    return rowToEvent(row, null, null, null, null, true);
+  }
+
+  static DatadogEvent rowToEvent(
+      Row row,
+      @Nullable String staticSource,
+      @Nullable String staticTags,
+      @Nullable String staticHostname,
+      @Nullable String staticService,
+      boolean allowRowMetadata) {
     DatadogEvent.Builder builder = DatadogEvent.newBuilder();
     Schema schema = row.getSchema();
 
     String ddsource =
-        schema.hasField(DatadogEvent.SOURCE) ? row.getString(DatadogEvent.SOURCE) : null;
+        resolveMetadataField(row, schema, DatadogEvent.SOURCE, staticSource, allowRowMetadata);
     if (ddsource != null) {
       builder.withSource(ddsource);
     }
-    String ddtags = schema.hasField(DatadogEvent.TAGS) ? row.getString(DatadogEvent.TAGS) : null;
+    String ddtags =
+        resolveMetadataField(row, schema, DatadogEvent.TAGS, staticTags, allowRowMetadata);
     if (ddtags != null) {
       builder.withTags(ddtags);
     }
     String hostname =
-        schema.hasField(DatadogEvent.HOSTNAME) ? row.getString(DatadogEvent.HOSTNAME) : null;
+        resolveMetadataField(row, schema, DatadogEvent.HOSTNAME, staticHostname, allowRowMetadata);
     if (hostname != null) {
       builder.withHostname(hostname);
     }
     String service =
-        schema.hasField(DatadogEvent.SERVICE) ? row.getString(DatadogEvent.SERVICE) : null;
+        resolveMetadataField(row, schema, DatadogEvent.SERVICE, staticService, allowRowMetadata);
     if (service != null) {
       builder.withService(service);
     }
@@ -243,17 +328,42 @@ public class DatadogWriteSchemaTransformProvider
     private final boolean handleErrors;
     private final TupleTag<Row> errorOutputTag;
     private final Schema errorSchema;
+    private final @Nullable String staticSource;
+    private final @Nullable String staticTags;
+    private final @Nullable String staticHostname;
+    private final @Nullable String staticService;
+    private final boolean allowRowMetadata;
 
-    RowToEventFn(boolean handleErrors, TupleTag<Row> errorOutputTag, Schema errorSchema) {
+    RowToEventFn(
+        boolean handleErrors,
+        TupleTag<Row> errorOutputTag,
+        Schema errorSchema,
+        @Nullable String staticSource,
+        @Nullable String staticTags,
+        @Nullable String staticHostname,
+        @Nullable String staticService,
+        boolean allowRowMetadata) {
       this.handleErrors = handleErrors;
       this.errorOutputTag = errorOutputTag;
       this.errorSchema = errorSchema;
+      this.staticSource = staticSource;
+      this.staticTags = staticTags;
+      this.staticHostname = staticHostname;
+      this.staticService = staticService;
+      this.allowRowMetadata = allowRowMetadata;
     }
 
     @ProcessElement
     public void processElement(ProcessContext c) {
       try {
-        c.output(rowToEvent(c.element()));
+        c.output(
+            rowToEvent(
+                c.element(),
+                staticSource,
+                staticTags,
+                staticHostname,
+                staticService,
+                allowRowMetadata));
       } catch (Exception e) {
         if (handleErrors) {
           String rowString = c.element().toString();
