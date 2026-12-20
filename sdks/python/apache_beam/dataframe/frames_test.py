@@ -2368,12 +2368,34 @@ class GroupByTest(_AbstractFrameTest):
     df = pd.DataFrame({
         'k': [1, 1, 2], 'x': [1, 2, 3], 'y': [4, 5, 6], 's': ['a', 'a', 'b']
     })
-    for func in (lambda g: g[['x', 's']].sum(),
+    for func in (lambda g: g.x.min(), lambda g: g.s.sum(),
+                 lambda g: g[['x', 's']].sum(),
                  lambda g: pd.Series({'x_min': g.x.min(), 'label': 'ok'}),
                  lambda g: g[['x', 'y']].min()):
       with self.subTest(func=func):
         self._run_test(
             lambda d: d.groupby('k').apply(func, include_groups=False), df)
+
+    for column, func in (
+        ('x', lambda s: s.min()),
+        ('s', lambda s: s.sum()),
+        ('x', lambda s: pd.Series({'min': s.min(), 'max': s.max()}))):
+      with self.subTest(column=column, func=func):
+        self._run_test(lambda d: d.groupby('k')[column].apply(func), df)
+
+  def test_groupby_apply_timezone_dropped_key(self):
+    df = pd.DataFrame({
+        'k': ['a', 'b', np.nan],
+        't': pd.date_range('2020-01-01', periods=3, tz='UTC')
+    })
+
+    def apply(d):
+      return d.groupby('k')['t'].apply(lambda s: s.min())
+
+    self._run_test(apply, df)
+    dropped, = _get_deferred_args(df.iloc[-1:])
+    empty = expressions.Session().evaluate(apply(dropped)._expr)
+    pd.testing.assert_series_equal(empty, apply(df).iloc[:0])
 
   def test_groupby_apply_group_keyword(self):
     df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
@@ -2509,19 +2531,42 @@ class GroupByTest(_AbstractFrameTest):
       with self.subTest(func=func):
         self._run_test(lambda d: d.groupby('k')['v'].transform(func), df)
 
+  def test_groupby_transform_reduction_dtypes(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+
+    # A shuffle can reorder rows. Shift in index order within each group.
+    def shift(s):
+      return s.sort_index().shift(1).reindex(s.index)
+
+    for func in (lambda s: s - s.min(), shift):
+      with self.subTest(func=func):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(func), df)
+        self._run_test(lambda d: d.groupby('k').transform(func), df)
+
   def test_groupby_transform_nullable_fallback(self):
     df = pd.DataFrame({
-        'k': [1, 1, 2], 'v': pd.Series([1, 2, 3], dtype='Int64')
+        'k': [1, 1, 2],
+        'v': pd.Series([1, 2, 3], dtype='Int64'),
+        'w': pd.Series([1.5, 2.5, 3.5], dtype='Float64')
     })
 
-    def positive_minimum(group):
-      if isinstance(group, pd.DataFrame):
+    def positive_minimum(group, scalar=False):
+      if group.empty and scalar:
+        return pd.NA
+      if group.empty or isinstance(group, pd.DataFrame):
         return group.min()
       if group.min() <= 0:
         raise ValueError('Expected positive inputs')
       return group.clip(upper=group.min())
 
-    self._run_test(lambda d: d.groupby('k').transform(positive_minimum), df)
+    for scalar in (True, False):
+      with self.subTest(projection='frame', scalar=scalar):
+        self._run_test(
+            lambda d: d.groupby('k').transform(positive_minimum, scalar=scalar),
+            df)
+    with self.subTest(projection='series'):
+      self._run_test(
+          lambda d: d.groupby('k')['v'].transform(positive_minimum), df)
 
   def test_groupby_transform_invalid_sample(self):
     df = pd.DataFrame({

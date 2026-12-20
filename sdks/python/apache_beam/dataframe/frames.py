@@ -4550,21 +4550,25 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         result.index is fn_input.index or
         (result.empty and result.index is not fn_input.columns and
          result.index.equals(fn_input.index)))
+    # Empty reductions can give integer zero for a string sum or
+    # floating-point NaN for an integer minimum. Probe scalar and named
+    # statistics without replacing the index of a row-wise result.
+    if pd.api.types.is_scalar(result) or (
+        isinstance(result, pd.Series) and not result.empty and not row_series):
+      sample = _groupby_sample(fn_input)
+      if sample is not None:
+        try:
+          stats = func(sample, *args, **func_kwargs)
+          if isinstance(result, pd.Series):
+            if isinstance(stats, pd.Series) and stats.index.equals(result.index):
+              result = stats
+          elif pd.api.types.is_scalar(stats):
+            result = stats
+        except (ArithmeticError, AttributeError, LookupError, TypeError,
+                ValueError):
+          pass
     if frame_to_series and not row_series:
       # pandas transposes a Series of per-group statistics into a row.
-      if len(result):
-        # Empty reductions can give integer zero for a string sum or
-        # floating-point NaN for an integer minimum, even for named results.
-        sample = _groupby_sample(fn_input)
-        if sample is not None:
-          try:
-            stats = func(sample, *args, **func_kwargs)
-            if (isinstance(stats, pd.Series) and
-                stats.index.equals(result.index)):
-              result = stats
-          except (ArithmeticError, AttributeError, LookupError, TypeError,
-                  ValueError):
-            pass
       if result.dtype == object and len(result):
         proxy = pd.DataFrame([result.tolist()], columns=result.index).iloc[:0]
       else:
@@ -4572,6 +4576,9 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       proxy.index = self._ungrouped.proxy().index
     elif isinstance(result, (pd.DataFrame, pd.Series)):
       proxy = result[:0]
+      if isinstance(fn_input, pd.Series) and isinstance(proxy, pd.Series):
+        # SeriesGroupBy.apply keeps the projected column name for statistics.
+        proxy.name = fn_input.name
       if self._group_keys:
         keys = _index_to_arrays(self._ungrouped.proxy().index)
         categorical_levels = {
@@ -4628,8 +4635,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
   @frame_base.with_docs_from(DataFrameGroupBy)
   def transform(self, fn, *args, **kwargs):
     """During pipeline construction, Beam calls the function on empty
-    pandas objects and may also use a one-row sample to infer the dtype of
-    a reduction. Take care if the function has side effects.
+    pandas objects and may also use a one-row sample to infer the result
+    dtype. Take care if the function has side effects.
 
     When called with an empty pandas object, ``func`` is expected to return an
     object of the same type as what will be returned when the pipeline is
@@ -4664,37 +4671,49 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       if proxy is None:
         raise
     else:
+      # Even shape-preserving transforms like s - s.min() can produce
+      # a different dtype on an empty group.
+      try:
+        proxy = sample_transform()
+      except (ArithmeticError, AttributeError, LookupError, TypeError,
+              ValueError):
+        # The synthetic value may be outside the function's domain.
+        proxy = None
       if isinstance(result, type(fn_input)):
-        proxy = result.iloc[:0].copy()
-      else:
-        # Empty reductions can return missing values of the wrong dtype.
-        try:
-          proxy = sample_transform()
-        except (ArithmeticError, AttributeError, LookupError, TypeError,
-                ValueError):
-          # The synthetic value may be outside the function's domain.
-          proxy = None
-        if proxy is None:
-          if isinstance(fn_input, pd.Series):
-            proxy = pd.Series([result]).iloc[:0]
-          else:
+        if not isinstance(proxy, type(result)) or (
+            isinstance(result, pd.DataFrame) and
+            not proxy.columns.equals(result.columns)):
+          proxy = result.iloc[:0].copy()
+      elif proxy is None:
+        if isinstance(fn_input, pd.Series):
+          if result is pd.NA and isinstance(
+              fn_input.dtype, pd.api.extensions.ExtensionDtype):
             proxy = fn_input.copy()
-            for i, label in enumerate(proxy.columns):
-              value = result
-              if isinstance(result, pd.Series):
-                if proxy.columns.is_unique and result.index.is_unique:
-                  if label not in result.index:
-                    continue
-                  value = result[label]
-                elif len(result) == len(proxy.columns):
-                  value = result.iloc[i]
-                else:
+          else:
+            proxy = pd.Series([result]).iloc[:0]
+        else:
+          proxy = fn_input.copy()
+          for i, label in enumerate(proxy.columns):
+            value = result
+            if isinstance(result, pd.Series):
+              if proxy.columns.is_unique and result.index.is_unique:
+                if label not in result.index:
                   continue
-                # A scalar pd.NA alone loses the nullable result dtype.
-                if value is pd.NA:
-                  proxy.isetitem(i, result.iloc[:0])
-                  continue
-              proxy.isetitem(i, pd.Series([value]).iloc[:0])
+                value = result[label]
+              elif len(result) == len(proxy.columns):
+                value = result.iloc[i]
+              else:
+                continue
+            # A reduction across mixed nullable columns has a common
+            # dtype, but pd.NA carries no information about this column.
+            if value is pd.NA:
+              if isinstance(fn_input.iloc[:, i].dtype,
+                            pd.api.extensions.ExtensionDtype):
+                continue
+              if isinstance(result, pd.Series) and result.dtype != object:
+                proxy.isetitem(i, result.iloc[:0])
+                continue
+            proxy.isetitem(i, pd.Series([value]).iloc[:0])
 
     if isinstance(proxy, pd.Series):
       proxy.name = fn_input.name
