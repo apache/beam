@@ -184,17 +184,21 @@ MIT License
     </dependency>
 
 ### Code example
+    // Input PCollection<RawWebhookEnvelope> from your source I/O (e.g., Pub/Sub, Kafka, or Kinesis)
+    // Note: PaymosSecretSupplier executes on worker JVMs; use a ValueProvider or secret-manager lookup on distributed runners.
     PCollectionTuple verified = rawDeliveries.apply(
         "VerifyPaymosWebhooks",
-        VerifyPaymosWebhooks.withSecretSupplier(() -> System.getenv("PAYMOS_WEBHOOK_SECRET"))
+        VerifyPaymosWebhooks.withSecretSupplier(secretProvider::get)
             .withToleranceSeconds(300L)
             .withExpectedEnvironment("live"));
 
     PCollection<PaymosDeadLetter> deadLetters =
         verified.get(VerifyPaymosWebhooks.DEAD_LETTERS);
 
+    // For unbounded streaming PCollections, apply a non-global Window/trigger before Combine transforms.
     PCollection<VerifiedPaymosEvent> uniqueEvents = verified
         .get(VerifyPaymosWebhooks.VERIFIED_EVENTS)
+        .apply("FixedWindows", Window.into(FixedWindows.of(Duration.standardMinutes(5))))
         .apply("DeduplicateEvents", DeduplicatePaymosEvents.create());
 
     PCollection<ReconciledInvoiceState> invoices = uniqueEvents
