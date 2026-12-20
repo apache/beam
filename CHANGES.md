@@ -99,6 +99,7 @@
 
 * (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
 * (Java) Added NullType as a new portable logical type (`null:v1`) for fields that are always null. IcebergIO reads Iceberg v3 `unknown` columns as NullType fields, and a nullable NullType field creates an `unknown` column ([#42106](https://github.com/apache/beam/pull/42106)).
+* (Java) Added Variant as a new portable logical type (`variant:v1`) for semi-structured data, backed by the Apache Parquet Variant binary encoding used by Iceberg v3, Spark and Flink. Use `SqlTypes.VARIANT` in a schema; values are `org.apache.beam.sdk.schemas.variant.Variant` ([#38251](https://github.com/apache/beam/issues/38251)).
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
@@ -114,6 +115,7 @@
 
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
+* (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
 
 ### Package upgrades
 
@@ -130,6 +132,8 @@
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 
+* (Java/Python) [IcebergIO] `TableMetadataDriver` now versions streaming table metadata cache snapshots and uses accumulating `Combine.globally` panes to prevent out-of-order metadata regressions. This changes internal DoFn state, windowing accumulation mode, and coders, making it an update-incompatible change for existing streaming pipelines using IcebergIO streaming writes with the side-input table cache enabled (`withSideInputTableCache()` in Java or `use_side_input_table_cache: true` on Managed `ICEBERG` writes); drain and redeploy rather than performing an in-place streaming update ([#42287](https://github.com/apache/beam/pull/42287)).
+* (Java) `Group.CombineFieldsByFields.withHotKeyFanout(...)` now honors `withPrecombining(...)` (which defaults to `true`), enabling `fewKeys` / combiner lifting on the fanout `PreCombineHot` and `PostCombine` steps instead of always disabling it. Existing streaming Dataflow pipelines using `Group` aggregations with `.withHotKeyFanout(...)` and without `.withPrecombining(false)` may fail an in-place `--update` due to state coder changes; set `.withPrecombining(false)` to preserve prior update compatibility ([#42090](https://github.com/apache/beam/pull/42090)).
 * X behavior was changed ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Deprecations
@@ -138,6 +142,7 @@
 
 ## Bugfixes
 
+* (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `Top.Of(n).without_defaults()` and `Top.Largest`/`Top.Smallest` with `has_defaults=False` no longer output `[]` for an empty input in the global window ([#41568](https://github.com/apache/beam/issues/41568)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).

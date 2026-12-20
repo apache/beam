@@ -82,6 +82,11 @@ class CachingDeleteLoader extends BaseDeleteLoader {
     this.runId = runId;
   }
 
+  /** Drops every entry that this worker cached for one run. */
+  static void invalidate(String runId) {
+    CACHE.asMap().keySet().removeIf(key -> key.getRunId().equals(runId));
+  }
+
   @Override
   protected boolean canCache(long size) {
     return size < RewriteOptions.CACHE_MAX_ENTRY_SIZE_BYTES;

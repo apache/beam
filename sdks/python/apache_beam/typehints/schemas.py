@@ -40,6 +40,8 @@ Imposes a mapping between common Python types and Beam portable schemas
   Decimal       <-----> LogicalType(urn="beam:logical_type:fixed_decimal:v1")
   tuple[T, ...] <-----> LogicalType(urn="beam:logical_type:var_tuple:v1")
   tuple[T1, T2] <-----> LogicalType(urn="beam:logical_type:fixed_tuple:v1")
+  protobuf.Message subclass (concrete, importable)
+                <-----> LogicalType(urn="beam:logical_type:pythonsdk_proto:v1")
   Mapping       <-----> MapType
   Sequence      <-----> ArrayType
   NamedTuple    <-----> RowType
@@ -77,6 +79,7 @@ any backwards-compatibility guarantee.
 import dataclasses
 import datetime
 import decimal
+import importlib
 import logging
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -89,6 +92,7 @@ from typing import TypeVar
 from typing import Union
 
 import numpy as np
+from google.protobuf import descriptor as proto_descriptor
 from google.protobuf import text_format
 
 from apache_beam.portability import common_urns
@@ -122,6 +126,7 @@ _PYTHON_ANY_FIELD_PAYLOAD = "payload"
 _SCHEMA_OPTION_STATIC_ENCODING = "beam:option:row:static_encoding"
 FIXED_TUPLE_URN = "beam:logical_type:fixed_tuple:v1"
 VAR_TUPLE_URN = "beam:logical_type:var_tuple:v1"
+PROTO_URN = "beam:logical_type:pythonsdk_proto:v1"
 
 # Bi-directional mappings
 _PRIMITIVES = (
@@ -304,6 +309,79 @@ def _python_any_schema_pb2(has_repr):
       logical_type=schema_pb2.LogicalType(
           urn=PYTHON_ANY_URN, representation=representation),
       nullable=True)
+
+
+def _downgrade_proto_field_type(
+    field_type: schema_pb2.FieldType) -> schema_pb2.FieldType:
+  """Returns field_type with PROTO_URN downgraded to PYTHON_ANY_URN."""
+  type_info = field_type.WhichOneof("type_info")
+  if type_info == "array_type":
+    orig = field_type.array_type.element_type
+    new = _downgrade_proto_field_type(orig)
+    return field_type if new is orig else schema_pb2.FieldType(
+        nullable=field_type.nullable,
+        array_type=schema_pb2.ArrayType(element_type=new))
+  elif type_info == "iterable_type":
+    orig = field_type.iterable_type.element_type
+    new = _downgrade_proto_field_type(orig)
+    return field_type if new is orig else schema_pb2.FieldType(
+        nullable=field_type.nullable,
+        iterable_type=schema_pb2.IterableType(element_type=new))
+  elif type_info == "map_type":
+    orig_k = field_type.map_type.key_type
+    orig_v = field_type.map_type.value_type
+    new_k = _downgrade_proto_field_type(orig_k)
+    new_v = _downgrade_proto_field_type(orig_v)
+    if new_k is orig_k and new_v is orig_v:
+      return field_type
+    return schema_pb2.FieldType(
+        nullable=field_type.nullable,
+        map_type=schema_pb2.MapType(key_type=new_k, value_type=new_v))
+  elif type_info == "row_type":
+    orig = field_type.row_type.schema
+    new = _downgrade_proto_schema(orig)
+    return field_type if new is orig else schema_pb2.FieldType(
+        nullable=field_type.nullable, row_type=schema_pb2.RowType(schema=new))
+  elif type_info == "logical_type":
+    if field_type.logical_type.urn == PROTO_URN:
+      return _python_any_schema_pb2(has_repr=True)
+    if field_type.logical_type.HasField("representation"):
+      orig = field_type.logical_type.representation
+      new = _downgrade_proto_field_type(orig)
+      if new is not orig:
+        copied = schema_pb2.FieldType()
+        copied.CopyFrom(field_type)
+        copied.logical_type.representation.CopyFrom(new)
+        return copied
+  return field_type
+
+
+def _downgrade_proto_schema(schema: schema_pb2.Schema) -> schema_pb2.Schema:
+  """Returns schema with PROTO_URN downgraded to PYTHON_ANY_URN."""
+  orig_types = [field.type for field in schema.fields]
+  new_types = [_downgrade_proto_field_type(ft) for ft in orig_types]
+  if all(new is orig for new, orig in zip(new_types, orig_types)):
+    return schema
+  copied = schema_pb2.Schema()
+  copied.CopyFrom(schema)
+  for field, new_type in zip(copied.fields, new_types):
+    field.type.CopyFrom(new_type)
+  if any(not orig.nullable and new.nullable
+         for orig, new in zip(orig_types, new_types)):
+    copied.ClearField("options")
+    copied.options.extend(
+        opt for opt in schema.options
+        if opt.name != _SCHEMA_OPTION_STATIC_ENCODING)
+  # Re-key unregistered schemas from the downgraded bytes so RowCoder's
+  # named_tuple_from_schema cannot register a downgraded schema under a
+  # canonical _SCHEMA_ID_CACHE UUID.
+  if copied.id and copied.id not in SCHEMA_REGISTRY.by_id:
+    copied.id = ""
+    key = copied.SerializeToString()
+    if key not in _SCHEMA_ID_CACHE:
+      _SCHEMA_ID_CACHE[key] = SCHEMA_REGISTRY.generate_new_id()
+    copied.id = _SCHEMA_ID_CACHE[key]
+  return copied
 
 
 class SchemaTranslation(object):
@@ -752,6 +830,8 @@ def schema_from_element_type(element_type: type) -> schema_pb2.Schema:
 
   Returns schema as a list of (name, python_type) tuples"""
   if isinstance(element_type, row_type.RowTypeConstraint):
+    if element_type.user_type is not None:
+      return typing_to_runner_api(element_type).row_type.schema
     return named_fields_to_schema(element_type._fields)
   elif match_is_named_tuple(element_type) or match_dataclass_for_row(
       element_type):
@@ -822,7 +902,8 @@ class LogicalTypeRegistry(object):
   def _add_internal(self, urn, logical_type):
     self.by_urn[urn] = logical_type
     self.by_logical_type[logical_type] = urn
-    self.by_language_type[logical_type.language_type()] = logical_type
+    if (lang_type := logical_type.language_type()) is not None:
+      self.by_language_type[lang_type] = logical_type
 
   def add(self, urn, logical_type):
     self._add_internal(urn, logical_type)
@@ -848,11 +929,7 @@ class LogicalTypeRegistry(object):
   def copy_custom(self):
     copy = LogicalTypeRegistry()
     for urn in self._custom_urns:
-      logical_type = self.by_urn[urn]
-      copy.by_urn[urn] = logical_type
-      copy.by_logical_type[logical_type] = urn
-      copy.by_language_type[logical_type.language_type()] = logical_type
-      copy._custom_urns.add(urn)
+      copy.add(urn, self.by_urn[urn])
     return copy
 
   def load(self, another):
@@ -954,6 +1031,11 @@ class LogicalType(Generic[LanguageT, RepresentationT, ArgT]):
 
     logical_type = cls._known_logical_types.get_logical_type_by_language_type(
         typ)
+    # Checked after by_language_type so explicit per-class LogicalType
+    # registrations for specific protobuf messages take precedence over the
+    # generic ProtoLogicalType fallback.
+    if logical_type is None and _is_concrete_proto_type(typ):
+      logical_type = ProtoLogicalType
     if logical_type is None:
       raise ValueError("No logical type registered for typing '%s'" % typ)
 
@@ -1857,3 +1939,146 @@ class VarTupleLogicalType(NoArgumentLogicalType[tuple, Sequence]):
       elem_type = logical_type_proto.representation.array_type.element_type
       return cls(typing_from_runner_api(elem_type))
     return cls()
+
+
+def _format_type_name(obj: Any) -> str:
+  if isinstance(obj, type):
+    return f"{obj.__module__}.{obj.__qualname__}"
+  return type(obj).__qualname__
+
+
+def _is_dunder(part: str) -> bool:
+  return part.startswith("__") and part.endswith("__")
+
+
+def _is_concrete_proto_type(obj: Any) -> bool:
+  """Returns whether obj is a non-map-entry protobuf message class."""
+  if not (isinstance(obj, type) and issubclass(obj, proto_utils.message_types)):
+    return False
+  descriptor = getattr(obj, "DESCRIPTOR", None)
+  return (
+      isinstance(descriptor, proto_descriptor.Descriptor) and
+      not descriptor.GetOptions().map_entry)
+
+
+def _resolve_proto_path(path: Any) -> type[Any]:
+  """Resolves '<module>:<dotted_qualname>' to a concrete proto class."""
+  if not isinstance(path, str):
+    raise ValueError(
+        f"Invalid proto path of type {_format_type_name(path)}: "
+        "expected '<module>:<qualname>'.")
+  if ":" not in path:
+    raise ValueError(
+        f"Invalid proto path {path!r}: expected '<module>:<qualname>'.")
+  module_name, qualname = path.split(":", 1)
+  module_parts = module_name.split(".")
+  qualname_parts = qualname.split(".")
+  if (module_parts[0] == "__main__" or
+      not all(p.isidentifier() and not _is_dunder(p) for p in module_parts) or
+      not all(p.isascii() and p.isidentifier() and not _is_dunder(p)
+              for p in qualname_parts)):
+    raise ValueError(
+        f"Invalid proto path {path!r}: expected valid module and qualname.")
+  try:
+    obj: Any = importlib.import_module(module_name)
+    for attr in qualname_parts:
+      obj = getattr(obj, attr)
+      if not _is_concrete_proto_type(obj):
+        raise ValueError(
+            f"Resolved object for {path!r} is not a concrete protobuf message "
+            f"class: {_format_type_name(obj)}")
+  except (ImportError, AttributeError) as e:
+    raise ValueError(f"Could not resolve proto class {path!r}: {e}") from e
+  return obj
+
+
+@LogicalType._register_internal  # pylint: disable=protected-access
+class ProtoLogicalType(LogicalType[Any, bytes, str]):
+  """Logical type representing a concrete protobuf message class."""
+  def __init__(self, proto_path: str):
+    self._proto_cls = _resolve_proto_path(proto_path)
+    self._proto_path = proto_path
+
+  @classmethod
+  def _from_typing(cls, typ: Any) -> "ProtoLogicalType":
+    if not _is_concrete_proto_type(typ):
+      raise ValueError(
+          "Expected a concrete protobuf message class, "
+          f"got {_format_type_name(typ)}.")
+    module_name = getattr(typ, "__module__", None)
+    if not module_name or module_name == "__main__":
+      raise ValueError(
+          f"Protobuf message class {_format_type_name(typ)} is not in an "
+          f"importable module ({module_name!r}).")
+    # Walk DESCRIPTOR.containing_type because C-extension/upb nested protobuf
+    # classes omit enclosing class names from __qualname__.
+    parts = []
+    desc = typ.DESCRIPTOR
+    while desc is not None:
+      parts.append(desc.name)
+      desc = desc.containing_type
+    path = f"{module_name}:{'.'.join(reversed(parts))}"
+    logical_type = cls(path)
+    if logical_type._proto_cls is not typ:
+      raise ValueError(
+          f"Resolved {path!r} to "
+          f"{_format_type_name(logical_type._proto_cls)}, "
+          f"not {_format_type_name(typ)}.")
+    return logical_type
+
+  @classmethod
+  def urn(cls) -> str:
+    return PROTO_URN
+
+  @classmethod
+  def representation_type(cls) -> type[Any]:
+    return bytes
+
+  @classmethod
+  def argument_type(cls) -> type[Any]:
+    return str
+
+  def language_type(self=None) -> Optional[type[Any]]:
+    if self is None:
+      return None
+    return self._proto_cls
+
+  def argument(self) -> str:
+    return self._proto_path
+
+  def to_representation_type(self, value: Any) -> bytes:
+    if not isinstance(value, self._proto_cls):
+      raise TypeError(
+          f"Expected instance of {_format_type_name(self._proto_cls)}, "
+          f"got {_format_type_name(value)}.")
+    return value.SerializePartialToString(deterministic=True)
+
+  def to_language_type(self, value: bytes) -> Any:
+    msg = self._proto_cls()
+    msg.ParseFromString(value)
+    return msg
+
+  @classmethod
+  def _from_runner_api(cls, logical_type_proto):
+    arg_type = logical_type_proto.argument_type.WhichOneof("type_info")
+    if (arg_type != "atomic_type" or
+        logical_type_proto.argument_type.atomic_type != schema_pb2.STRING):
+      if arg_type == "atomic_type":
+        atomic_val = logical_type_proto.argument_type.atomic_type
+        try:
+          detail = f"atomic_type={schema_pb2.AtomicType.Name(atomic_val)}"
+        except ValueError:
+          detail = f"atomic_type={atomic_val}"
+      else:
+        detail = f"argument_type={arg_type!r}"
+      raise ValueError(f"{PROTO_URN} requires a STRING argument, got {detail}.")
+    return cls(logical_type_proto.argument.atomic_value.string)
+
+  def __eq__(self, other: Any) -> bool:
+    return (type(self) is type(other) and self._proto_cls is other._proto_cls)
+
+  def __hash__(self) -> int:
+    return hash((type(self), self._proto_cls))
+
+  def __reduce__(self):
+    return (type(self), (self._proto_path, ))
