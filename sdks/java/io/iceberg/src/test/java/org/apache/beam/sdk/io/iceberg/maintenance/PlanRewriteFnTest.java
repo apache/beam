@@ -444,26 +444,22 @@ public class PlanRewriteFnTest {
             tableTarget));
 
     // M30. The three leaf columns get stats by default, and the struct holding one of them doesn't
-    // count. A 64 GiB heap adds a quarter.
+    // count. From -Xmx32g, where maxMemory() returns 8/9 of it, the estimate is a quarter larger.
     Table table =
         warehouse.createTable(
             TableIdentifier.of("default", "estimate"), TestFixtures.NESTED_SCHEMA);
     long gib = 1024 * MIB;
     assertEquals(
-        10 * (1300 + 3 * 500) + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20));
-    assertEquals(100, PlanRewriteFn.forHeap(100, gib));
-    assertEquals(125, PlanRewriteFn.forHeap(100, 64 * gib));
+        10 * (1300 + 3 * 500) + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
+    assertEquals(
+        (10 * (1300 + 3 * 500) + 20 * 1600) * 5 / 4,
+        PlanRewriteFn.commitHeapEstimate(table, 10, 20, 32 * gib / 9 * 8));
     table.updateProperties().set(TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
-    assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20));
+    assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
 
-    // The JVM gets 70% of min_ram, or all but 32 GiB from about 107 GiB, and reports 8/9 of that.
-    // Above 45 GiB of min_ram it loses compressed pointers, which adds a quarter to the estimate.
     assertEquals("1 GiB", PlanRewriteFn.minRam(MIB));
-    assertEquals("17 GiB", PlanRewriteFn.minRam(10 * gib));
-    assertEquals("45 GiB", PlanRewriteFn.minRam(28 * gib));
-    assertEquals("59 GiB", PlanRewriteFn.minRam(29 * gib));
-    assertEquals("81 GiB", PlanRewriteFn.minRam(40 * gib));
-    assertEquals("173 GiB", PlanRewriteFn.minRam(100 * gib));
+    assertEquals("10 GiB", PlanRewriteFn.minRam(6 * gib));
+    assertEquals("59 GiB", PlanRewriteFn.minRam(35 * gib));
   }
 
   @Test
