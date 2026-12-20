@@ -27,9 +27,11 @@ import com.google.common.collect.Interners;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.io.Source;
 import org.apache.beam.sdk.io.UnboundedSource;
@@ -56,7 +58,8 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   // Separate task attempts deserialize distinct sources for the same split. Canonicalize
   // by sourceId and splitId, without retaining a split after its readers expire.
   private static final Interner<MicrobatchSource<?, ?>> SPLIT_LOCKS = Interners.newWeakInterner();
-  private static volatile Cache<MicrobatchSource<?, ?>, Source.Reader<?>> readerCache;
+  private static volatile Cache<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>>
+      readerCache;
 
   private final UnboundedSource<T, CheckpointMarkT> source;
   private final Duration maxReadTime;
@@ -146,22 +149,28 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   }
 
   /** Keep an owned split alive during a zero-quota batch without creating a new reader. */
-  public void skipBatch() {
+  public void skipBatch(byte[] checkpoint) throws IOException {
     synchronized (readerLock()) {
-      cachedReaderForBatch();
+      Reader reader = takeIdleReader(checkpoint);
+      if (reader != null) {
+        reader.cacheAfterCommit(checkpoint);
+      }
     }
   }
 
   @SuppressWarnings("unchecked")
-  private @Nullable Reader cachedReaderForBatch() {
-    Reader reader = readerCache == null ? null : (Reader) readerCache.getIfPresent(this);
+  private @Nullable Reader takeIdleReader(byte[] checkpoint) throws IOException {
+    AtomicReference<Source.Reader<?>> entry =
+        readerCache == null ? null : readerCache.getIfPresent(this);
+    // Only one of the task and the expiration listener may take ownership of the reader.
+    Reader reader = entry == null ? null : (Reader) entry.getAndSet(null);
     if (reader == null) {
       return null;
     }
-    // Resume retries and missed batches from Spark's checkpoint. Only the immediately
-    // preceding epoch can supply a reader at the right position.
-    if (reader.currentSource.batchEpoch != batchEpoch - 1) {
-      readerCache.asMap().remove(this, reader);
+    // A speculative attempt can finish at a different offset than the task Spark accepted.
+    if (reader.currentSource.batchEpoch != batchEpoch - 1
+        || !Arrays.equals(reader.committedCheckpoint, checkpoint)) {
+      reader.close();
       return null;
     }
     reader.currentSource = this;
@@ -169,20 +178,27 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   }
 
   /**
+   * Check out a reader while holding {@link #readerLock()}. Close it on failure or call {@link
+   * Reader#cacheAfterCommit(byte[])} after saving its checkpoint.
+   */
+  public Reader checkoutReader(
+      PipelineOptions options, CheckpointMarkT checkpointMark, byte[] checkpoint)
+      throws IOException {
+    synchronized (readerLock()) {
+      initReaderCache((long) readerCacheInterval);
+      Reader reader = takeIdleReader(checkpoint);
+      return reader != null ? reader : new Reader(source.createReader(options, checkpointMark));
+    }
+  }
+
+  /**
    * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
-   * reader unstarted, so callers must not query its watermark or checkpoint.
+   * reader unstarted, so callers must not query its watermark or checkpoint. Direct callers own the
+   * returned reader and must close it when finished.
    */
   public Source.Reader<T> getOrCreateReader(
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
-    synchronized (readerLock()) {
-      initReaderCache((long) readerCacheInterval);
-      Reader reader = cachedReaderForBatch();
-      if (reader == null) {
-        reader = new Reader(source.createReader(options, checkpointMark));
-        readerCache.put(this, reader);
-      }
-      return reader;
-    }
+    return checkoutReader(options, checkpointMark, null);
   }
 
   @Override
@@ -248,6 +264,13 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
     private boolean started;
+    private byte[] committedCheckpoint;
+
+    /** Transfer ownership to the idle cache only after Spark accepts the state update. */
+    public void cacheAfterCommit(byte[] checkpoint) {
+      committedCheckpoint = checkpoint == null ? null : checkpoint.clone();
+      readerCache.put(currentSource, new AtomicReference<>(this));
+    }
 
     private Reader(final UnboundedSource.UnboundedReader<T> unboundedReader) {
       this.unboundedReader = unboundedReader;
@@ -259,7 +282,12 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     }
 
     private boolean startIfNeeded() throws IOException {
-      return !started && ((started = true) && unboundedReader.start());
+      if (started) {
+        return false;
+      }
+      boolean available = unboundedReader.start();
+      started = true;
+      return available;
     }
 
     private void prepareForNewBatchReading() {
@@ -363,13 +391,17 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
   /** Listener to be called when a reader is removed from {@link MicrobatchSource#readerCache}. */
   private static class ReaderCacheRemovalListener
-      implements RemovalListener<MicrobatchSource<?, ?>, Source.Reader<?>> {
+      implements RemovalListener<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>> {
 
     @Override
     public void onRemoval(
-        final RemovalNotification<MicrobatchSource<?, ?>, Source.Reader<?>> notification) {
+        final RemovalNotification<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>>
+            notification) {
       try {
-        notification.getValue().close();
+        Source.Reader<?> reader = notification.getValue().getAndSet(null);
+        if (reader != null) {
+          reader.close();
+        }
       } catch (final IOException e) {
         throw new RuntimeException(e);
       }

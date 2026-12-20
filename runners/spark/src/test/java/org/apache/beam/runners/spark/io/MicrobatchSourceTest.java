@@ -22,15 +22,20 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.util.Collections;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
+import org.apache.beam.runners.spark.SparkContextRule;
 import org.apache.beam.runners.spark.coders.CoderHelpers;
 import org.apache.beam.runners.spark.stateful.StateSpecFunctions;
 import org.apache.beam.sdk.io.CountingSource;
@@ -39,9 +44,14 @@ import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.spark.Partition;
+import org.apache.spark.rdd.RDD;
 import org.apache.spark.streaming.State;
+import org.apache.spark.streaming.Time;
+import org.apache.spark.streaming.api.java.JavaStreamingContext;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
+import org.junit.ClassRule;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import scala.Option;
@@ -63,7 +73,7 @@ public class MicrobatchSourceTest {
         assertFalse(reader.advance());
       }
     } finally {
-      MicrobatchSource.clearCache();
+      reader.close();
     }
   }
 
@@ -86,7 +96,7 @@ public class MicrobatchSourceTest {
       assertTrue(reader.advance());
       assertFalse(reader.advance());
     } finally {
-      MicrobatchSource.clearCache();
+      reader.close();
     }
   }
 
@@ -101,14 +111,15 @@ public class MicrobatchSourceTest {
                 CountingSource.unbounded(), Duration.standardSeconds(5), 4, 1, 0, 1, 60000, epoch);
         int count = 0;
         for (Source<Long> split : source.split(options)) {
-          Source.Reader<Long> reader =
+          MicrobatchSource<Long, CountingSource.CounterMark>.Reader reader =
               ((MicrobatchSource<Long, CountingSource.CounterMark>) split)
-                  .getOrCreateReader(options, null);
+                  .checkoutReader(options, null, null);
           if (reader.start()) {
             assertEquals(Long.valueOf(epoch), reader.getCurrent());
             count++;
           }
           assertFalse(reader.advance());
+          reader.cacheAfterCommit(null);
         }
         assertEquals(1, count);
       }
@@ -125,7 +136,8 @@ public class MicrobatchSourceTest {
       long epoch = 0;
       for (int limit : new int[] {0, 1, 0, 1, 2, 1}) {
         MicrobatchSource<Long, CountingSource.CounterMark> source = batch(limit, epoch++);
-        Source.Reader<Long> reader = source.getOrCreateReader(options, null);
+        MicrobatchSource<Long, CountingSource.CounterMark>.Reader reader =
+            source.checkoutReader(options, null, null);
         assertSame(source, reader.getCurrentSource());
         boolean available = reader.start();
         for (int i = 0; i < limit; i++) {
@@ -134,6 +146,7 @@ public class MicrobatchSourceTest {
           available = reader.advance();
         }
         assertFalse(available);
+        reader.cacheAfterCommit(null);
       }
     } finally {
       MicrobatchSource.clearCache();
@@ -151,9 +164,11 @@ public class MicrobatchSourceTest {
     PipelineOptions options = PipelineOptionsFactory.create();
     State<Tuple2<byte[], Instant>> state = mock(State.class);
     try {
-      Source.Reader<Long> first = batch(1, 0).getOrCreateReader(options, null);
+      MicrobatchSource<Long, CountingSource.CounterMark>.Reader first =
+          batch(1, 0).checkoutReader(options, null, null);
       assertTrue(first.start());
       assertFalse(first.advance());
+      first.cacheAfterCommit(null);
       StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
               new SerializablePipelineOptions(options), "idle")
           .apply(batch(0, 1), Option.empty(), state);
@@ -162,6 +177,7 @@ public class MicrobatchSourceTest {
       assertTrue(next.start());
       assertEquals(Long.valueOf(1), next.getCurrent());
       assertFalse(next.advance());
+      first.cacheAfterCommit(null);
 
       // Another executor processed epoch 3. Do not revive our stale reader at epoch 4.
       StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
@@ -174,6 +190,7 @@ public class MicrobatchSourceTest {
       assertTrue(resumed.start());
       assertEquals(Long.valueOf(43), resumed.getCurrent());
       assertFalse(resumed.advance());
+      resumed.close();
     } finally {
       MicrobatchSource.clearCache();
     }
@@ -183,18 +200,16 @@ public class MicrobatchSourceTest {
   public void retryRestartsAtTheSameCheckpointAfterAPartialRead() throws Exception {
     PipelineOptions options = PipelineOptionsFactory.create();
     CountingSource.CounterMark mark = new CountingSource.CounterMark(42L, new Instant(1234L));
-    try {
-      Source.Reader<Long> first = batch(2, 5).getOrCreateReader(options, mark);
+    try (Source.Reader<Long> first = batch(2, 5).getOrCreateReader(options, mark)) {
       assertTrue(first.start());
       assertEquals(Long.valueOf(43), first.getCurrent());
 
-      Source.Reader<Long> retry = batch(1, 5).getOrCreateReader(options, mark);
-      assertNotSame(first, retry);
-      assertTrue(retry.start());
-      assertEquals(Long.valueOf(43), retry.getCurrent());
-      assertFalse(retry.advance());
-    } finally {
-      MicrobatchSource.clearCache();
+      try (Source.Reader<Long> retry = batch(1, 5).getOrCreateReader(options, mark)) {
+        assertNotSame(first, retry);
+        assertTrue(retry.start());
+        assertEquals(Long.valueOf(43), retry.getCurrent());
+        assertFalse(retry.advance());
+      }
     }
   }
 
@@ -248,15 +263,12 @@ public class MicrobatchSourceTest {
     verify(delegate, never()).createReader(any(), any());
 
     when(delegate.createReader(options, null)).thenReturn(inner);
-    try {
-      Source.Reader<Long> reader = source.getOrCreateReader(options, null);
+    try (Source.Reader<Long> reader = source.getOrCreateReader(options, null)) {
       assertFalse(reader.start());
       assertFalse(reader.advance());
       verify(inner, never()).start();
       verify(inner, never()).advance();
       verify(inner, never()).getCheckpointMark();
-    } finally {
-      MicrobatchSource.clearCache();
     }
   }
 
@@ -271,6 +283,160 @@ public class MicrobatchSourceTest {
       budgets[i++] = ((MicrobatchSource<?, ?>) split).hasRecordBudget();
     }
     assertArrayEquals(new boolean[] {true, false, false, true}, budgets);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static State<Tuple2<byte[], Instant>> stateAt(long offset) {
+    State<Tuple2<byte[], Instant>> state = mock(State.class);
+    Instant timestamp = new Instant(1234L);
+    byte[] mark =
+        CoderHelpers.toByteArray(
+            new CountingSource.CounterMark(offset, timestamp),
+            CountingSource.unbounded().getCheckpointMarkCoder());
+    when(state.exists()).thenReturn(true);
+    when(state.get()).thenReturn(new Tuple2<>(mark, timestamp));
+    return state;
+  }
+
+  private static void readAt(
+      MicrobatchSource<Long, CountingSource.CounterMark> source,
+      State<Tuple2<byte[], Instant>> state) {
+    StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
+            new SerializablePipelineOptions(PipelineOptionsFactory.create()), "recovery")
+        .apply(source, Option.empty(), state);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertNextOffset(long epoch) {
+    State<Tuple2<byte[], Instant>> state = stateAt(42L);
+    readAt(batch(1, epoch), state);
+    ArgumentCaptor<Tuple2<byte[], Instant>> saved = ArgumentCaptor.forClass(Tuple2.class);
+    verify(state).update(saved.capture());
+    assertEquals(
+        43L,
+        CoderHelpers.fromByteArray(
+                saved.getValue()._1(), CountingSource.unbounded().getCheckpointMarkCoder())
+            .getLastEmitted());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedStartIsClosedBeforeTheNextEpoch() throws Exception {
+    UnboundedSource<Long, CountingSource.CounterMark> source = mock(UnboundedSource.class);
+    UnboundedSource.UnboundedReader<Long> reader = mock(UnboundedSource.UnboundedReader.class);
+    when(source.getCheckpointMarkCoder())
+        .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
+    when(source.getOutputCoder()).thenReturn(CountingSource.unbounded().getOutputCoder());
+    when(source.createReader(any(), any())).thenReturn(reader);
+    when(reader.start()).thenThrow(new IOException("start failed"));
+    try {
+      assertThrows(
+          RuntimeException.class,
+          () ->
+              readAt(
+                  new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5),
+                  stateAt(40)));
+      verify(reader).close();
+      assertNextOffset(6);
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void failedStateUpdateCannotAdvanceTheNextBatch() {
+    State<Tuple2<byte[], Instant>> state = stateAt(40);
+    doThrow(new IllegalStateException("save failed")).when(state).update(any());
+    try {
+      assertThrows(IllegalStateException.class, () -> readAt(batch(1, 5), state));
+      assertNextOffset(6);
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void speculativeAttemptMustMatchSparkCheckpoint() {
+    try {
+      readAt(batch(1, 5), stateAt(40));
+      assertNextOffset(6);
+      readAt(batch(1, 7), stateAt(40));
+      readAt(batch(0, 8), stateAt(42));
+      assertNextOffset(9);
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void cacheEvictionCannotCloseAReaderDuringCheckpointing() throws Exception {
+    UnboundedSource<Long, CountingSource.CounterMark> source = mock(UnboundedSource.class);
+    UnboundedSource.UnboundedReader<Long> reader = mock(UnboundedSource.UnboundedReader.class);
+    when(source.getCheckpointMarkCoder())
+        .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
+    when(source.getOutputCoder()).thenReturn(CountingSource.unbounded().getOutputCoder());
+    when(source.createReader(any(), any())).thenReturn(reader);
+    when(reader.start()).thenReturn(true);
+    when(reader.getCurrent()).thenReturn(41L);
+    when(reader.getCurrentTimestamp()).thenReturn(new Instant(1234L));
+    when(reader.getWatermark()).thenReturn(new Instant(1234L));
+    when(reader.getCheckpointMark())
+        .thenReturn(new CountingSource.CounterMark(41L, new Instant(1234L)));
+    State<Tuple2<byte[], Instant>> state = stateAt(41);
+    doAnswer(
+            invocation -> {
+              MicrobatchSource.clearCache();
+              verify(reader, never()).close();
+              return null;
+            })
+        .when(state)
+        .update(any());
+    try {
+      readAt(
+          new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 4),
+          stateAt(39));
+      // Reuse the saved reader, then force the removal listener during the next update.
+      when(reader.advance()).thenReturn(true);
+      readAt(
+          new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5), state);
+      verify(reader).advance();
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+    verify(reader).close();
+  }
+
+  @ClassRule
+  public static SparkContextRule spark = new SparkContextRule("local[2]", Collections.emptyMap());
+
+  @Test
+  public void computeRotatesPerTickAndReplaysTheSameSplitOnRetry() {
+    JavaStreamingContext jssc =
+        new JavaStreamingContext(
+            spark.getSparkContext(), new org.apache.spark.streaming.Duration(500));
+    try {
+      SourceDStream<Long, CountingSource.CounterMark> stream =
+          new SourceDStream<>(
+              jssc.ssc(),
+              CountingSource.unbounded(),
+              new SerializablePipelineOptions(PipelineOptionsFactory.create()),
+              1L);
+      for (long millis : new long[] {500, 1000, 1000, 1500}) {
+        RDD<Tuple2<Source<Long>, CountingSource.CounterMark>> rdd =
+            stream.compute(new Time(millis)).get();
+        Partition[] partitions = rdd.getPartitions();
+        assertEquals(2, partitions.length);
+        for (Partition partition : partitions) {
+          Source<Long> split = rdd.compute(partition, null).next()._1();
+          assertEquals(
+              partition.index() == (millis / 500) % 2,
+              ((MicrobatchSource<?, ?>) split).hasRecordBudget());
+        }
+      }
+    } finally {
+      jssc.stop(false);
+    }
   }
 
   @Test
@@ -344,7 +510,7 @@ public class MicrobatchSourceTest {
       assertEquals(Long.valueOf(1), reader.getCurrent());
       assertFalse(reader.advance());
     } finally {
-      MicrobatchSource.clearCache();
+      reader.close();
     }
   }
 }
