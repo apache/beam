@@ -154,3 +154,51 @@ MIT License
 
     // Optional: a single dead letter queue with the Beam IOs using the ErrorHandler.
     errorHandler.addErrorCollection(failures.apply("To bad records", FailureTransforms.toBadRecords()));
+
+## Crypto payment webhook verification and settlement reconciliation
+
+### Summary
+`paymos-beam-java` is a zero-runtime-dependency Apache Beam Java SDK extension (Java 17/21, with `beam-sdks-java-core`
+declared `provided`) for verifying, deduplicating, reconciling, and aggregating [Paymos](https://paymos.io/) payment
+webhook streams across any Beam runner (DirectRunner, Dataflow, Flink, Spark).
+
+It provides four composable `PTransform` implementations with bounded `AtomicCoder` codecs:
+`VerifyPaymosWebhooks` (constant-time dual-secret HMAC-SHA256 verification splitting verified events from a scrubbed
+dead-letter `PCollection` with Beam `Counter` metrics), `DeduplicatePaymosEvents` (sandbox/live-isolated delivery
+deduplication), `ReconcilePaymosInvoiceStates` (monotonic 9-state invoice lifecycle combiner preserving `paid_late`
+metadata), and `AggregatePaymosSettlements` (exact arbitrary-precision `BigDecimal` aggregation per asset and network).
+
+### Project page
+[https://github.com/Paymos-labs/paymos-beam-java](https://github.com/Paymos-labs/paymos-beam-java)
+
+Documentation: [https://paymos.io/docs/webhooks/verify](https://paymos.io/docs/webhooks/verify)
+
+### License
+MIT License
+
+### Download
+    <dependency>
+      <groupId>io.paymos</groupId>
+      <artifactId>paymos-beam-java</artifactId>
+      <version>1.0.0</version>
+    </dependency>
+
+### Code example
+    PCollectionTuple verified = rawDeliveries.apply(
+        "VerifyPaymosWebhooks",
+        VerifyPaymosWebhooks.withSecretSupplier(() -> System.getenv("PAYMOS_WEBHOOK_SECRET"))
+            .withToleranceSeconds(300L)
+            .withExpectedEnvironment("live"));
+
+    PCollection<PaymosDeadLetter> deadLetters =
+        verified.get(VerifyPaymosWebhooks.DEAD_LETTERS);
+
+    PCollection<VerifiedPaymosEvent> uniqueEvents = verified
+        .get(VerifyPaymosWebhooks.VERIFIED_EVENTS)
+        .apply("DeduplicateEvents", DeduplicatePaymosEvents.create());
+
+    PCollection<ReconciledInvoiceState> invoices = uniqueEvents
+        .apply("ReconcileInvoices", ReconcilePaymosInvoiceStates.create());
+
+    PCollection<KV<SettlementKey, SettlementSummary>> settlements = uniqueEvents
+        .apply("AggregateSettlements", AggregatePaymosSettlements.onlySettledEvents());
