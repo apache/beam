@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableMap;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
@@ -125,12 +126,23 @@ public class Select {
         .build();
   }
 
-  private static class SelectDoFn<T> extends DoFn<T, Row> {
+  private static <T> @Nullable SerializableFunction<T, Row> nonIdentityToRowFunction(
+      PCollection<T> input) {
+    SerializableFunction<T, Row> fn = input.getToRowFunction();
+    return SchemaUtils.isIdentityFunction(fn) ? null : fn;
+  }
+
+  /**
+   * Projects selected fields using {@code @Element T} plus explicit {@code toRowFunction} (rather
+   * than {@code @Element Row}) to avoid {@code DoFnSchemaInformation.ConversionFunction} full-row
+   * materialization overhead. {@code toRowFunction == null} iff {@code T} is already {@link Row}.
+   */
+  private static final class SelectDoFn<T> extends DoFn<T, Row> {
     private final RowSelectorContainer rowSelectorContainer;
     private final @Nullable SerializableFunction<T, Row> toRowFunction;
     private transient @Nullable RowSelector rowSelector;
 
-    public SelectDoFn(
+    SelectDoFn(
         FieldAccessDescriptor fieldAccessDescriptor,
         Schema inputSchema,
         Schema outputSchema,
@@ -148,6 +160,7 @@ public class Select {
     @ProcessElement
     public void process(@Element T element, OutputReceiver<Row> r) {
       RowSelector selector = this.rowSelector;
+      // Defensive lazy fallback if process() is invoked directly outside a runner @Setup lifecycle.
       if (selector == null) {
         selector = rowSelectorContainer.getOrCreateSelector();
         this.rowSelector = selector;
@@ -213,53 +226,39 @@ public class Select {
                 + " from input type: "
                 + input.getSchema());
       }
-      @Nullable SerializableFunction<T, Row> toRowFn =
-          SchemaUtils.isIdentityFunction(input.getToRowFunction())
-              ? null
-              : input.getToRowFunction();
-      if (resolved.getAllFields()
-          && outputSchema.equals(inputSchema)
-          && (outputSchema.getUUID() == null
-              || outputSchema.getUUID().equals(inputSchema.getUUID()))
-          && toRowFn == null) {
-        @SuppressWarnings("unchecked")
-        PCollection<Row> passthrough = (PCollection<Row>) input;
-        return passthrough;
-      }
+      @Nullable SerializableFunction<T, Row> toRowFunction = nonIdentityToRowFunction(input);
+      // Always emit a fresh PCollection (even for Select.fieldNames("*")) so callers can safely
+      // chain .setRowSchema(...)/.setCoder(...)/.setName(...) on the output.
       return input
-          .apply(ParDo.of(new SelectDoFn<>(resolved, inputSchema, outputSchema, toRowFn)))
+          .apply(ParDo.of(new SelectDoFn<>(resolved, inputSchema, outputSchema, toRowFunction)))
           .setRowSchema(outputSchema);
     }
   }
 
   private static Schema uniquifyNames(Schema schema) {
-    return uniquifyNames(schema, new int[] {0});
-  }
-
-  private static Schema uniquifyNames(Schema schema, int[] counter) {
     Schema.Builder builder = new Schema.Builder();
     for (Field field : schema.getFields()) {
-      builder.addField("_f" + counter[0]++, uniquifyNames(field.getType(), counter));
+      builder.addField(UUID.randomUUID().toString(), uniquifyNames(field.getType()));
     }
     return builder.build();
   }
 
-  private static FieldType uniquifyNames(FieldType fieldType, int[] counter) {
+  private static FieldType uniquifyNames(FieldType fieldType) {
     switch (fieldType.getTypeName()) {
       case ROW:
-        return FieldType.row(uniquifyNames(fieldType.getRowSchema(), counter))
+        return FieldType.row(uniquifyNames(fieldType.getRowSchema()))
             .withNullable(fieldType.getNullable())
             .withMetadata(fieldType.getAllMetadata());
       case ARRAY:
-        return FieldType.array(uniquifyNames(fieldType.getCollectionElementType(), counter))
+        return FieldType.array(uniquifyNames(fieldType.getCollectionElementType()))
             .withNullable(fieldType.getNullable());
       case ITERABLE:
-        return FieldType.iterable(uniquifyNames(fieldType.getCollectionElementType(), counter))
+        return FieldType.iterable(uniquifyNames(fieldType.getCollectionElementType()))
             .withNullable(fieldType.getNullable());
       case MAP:
         return FieldType.map(
-                uniquifyNames(fieldType.getMapKeyType(), counter),
-                uniquifyNames(fieldType.getMapValueType(), counter))
+                uniquifyNames(fieldType.getMapKeyType()),
+                uniquifyNames(fieldType.getMapValueType()))
             .withNullable(fieldType.getNullable());
       default:
         return fieldType;
@@ -343,13 +342,12 @@ public class Select {
       } else {
         outputSchema = inferredOutputSchema;
       }
-      @Nullable SerializableFunction<T, Row> toRowFn =
-          SchemaUtils.isIdentityFunction(input.getToRowFunction())
-              ? null
-              : input.getToRowFunction();
+      @Nullable SerializableFunction<T, Row> toRowFunction = nonIdentityToRowFunction(input);
       return input
           .apply(
-              ParDo.of(new SelectDoFn<>(fieldAccessDescriptor, inputSchema, outputSchema, toRowFn)))
+              ParDo.of(
+                  new SelectDoFn<>(
+                      fieldAccessDescriptor, inputSchema, outputSchema, toRowFunction)))
           .setRowSchema(outputSchema);
     }
   }

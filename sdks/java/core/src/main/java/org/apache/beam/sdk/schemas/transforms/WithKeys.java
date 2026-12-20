@@ -46,6 +46,42 @@ public class WithKeys<T> extends PTransform<PCollection<T>, PCollection<KV<Row, 
     this.fieldAccessDescriptor = fieldAccessDescriptor;
   }
 
+  /**
+   * Extracts key rows using {@code @Element T} plus explicit {@code toRowFunction} (rather than
+   * {@code @Element Row}) to avoid {@code DoFnSchemaInformation.ConversionFunction} full-row
+   * materialization overhead. {@code toRowFunction == null} iff {@code T} is already {@link Row}.
+   */
+  private static final class SelectKeysDoFn<T> extends DoFn<T, KV<Row, T>> {
+    private final RowSelectorContainer selectorContainer;
+    private final @Nullable SerializableFunction<T, Row> toRowFunction;
+    private transient @Nullable RowSelector rowSelector;
+
+    SelectKeysDoFn(
+        RowSelectorContainer selectorContainer,
+        @Nullable SerializableFunction<T, Row> toRowFunction) {
+      this.selectorContainer = selectorContainer;
+      this.toRowFunction = toRowFunction;
+    }
+
+    @Setup
+    public void setup() {
+      this.rowSelector = selectorContainer.getOrCreateSelector();
+    }
+
+    @ProcessElement
+    @SuppressWarnings("nullness")
+    public void process(@Element T element, OutputReceiver<KV<Row, T>> o) {
+      RowSelector selector = this.rowSelector;
+      // Defensive lazy fallback if process() is invoked directly outside a runner @Setup lifecycle.
+      if (selector == null) {
+        selector = selectorContainer.getOrCreateSelector();
+        this.rowSelector = selector;
+      }
+      Row row = toRowFunction != null ? toRowFunction.apply(element) : (Row) element;
+      o.output(KV.of(selector.select(row), element));
+    }
+  }
+
   @Override
   public PCollection<KV<Row, T>> expand(PCollection<T> input) {
     Schema schema = input.getSchema();
@@ -53,10 +89,10 @@ public class WithKeys<T> extends PTransform<PCollection<T>, PCollection<KV<Row, 
     if (typeDescriptor == null) {
       throw new RuntimeException("Null type descriptor on input.");
     }
-    SerializableFunction<T, Row> toRowFunction = input.getToRowFunction();
+    SerializableFunction<T, Row> inputToRow = input.getToRowFunction();
     SerializableFunction<Row, T> fromRowFunction = input.getFromRowFunction();
-    @Nullable SerializableFunction<T, Row> directToRow =
-        SchemaUtils.isIdentityFunction(toRowFunction) ? null : toRowFunction;
+    @Nullable SerializableFunction<T, Row> toRowFunction =
+        SchemaUtils.isIdentityFunction(inputToRow) ? null : inputToRow;
 
     FieldAccessDescriptor resolved = fieldAccessDescriptor.resolve(schema);
     Schema keySchema = SelectHelpers.getOutputSchema(schema, resolved);
@@ -64,32 +100,10 @@ public class WithKeys<T> extends PTransform<PCollection<T>, PCollection<KV<Row, 
         new RowSelectorContainer(schema, resolved, keySchema, true);
 
     return input
-        .apply(
-            "selectKeys",
-            ParDo.of(
-                new DoFn<T, KV<Row, T>>() {
-                  private transient @Nullable RowSelector rowSelector;
-
-                  @Setup
-                  public void setup() {
-                    this.rowSelector = selectorContainer.getOrCreateSelector();
-                  }
-
-                  @ProcessElement
-                  @SuppressWarnings({"unchecked", "nullness"})
-                  public void process(@Element T element, OutputReceiver<KV<Row, T>> o) {
-                    RowSelector selector = this.rowSelector;
-                    if (selector == null) {
-                      selector = selectorContainer.getOrCreateSelector();
-                      this.rowSelector = selector;
-                    }
-                    Row row = directToRow != null ? directToRow.apply(element) : (Row) element;
-                    o.output(KV.of(selector.select(row), element));
-                  }
-                }))
+        .apply("selectKeys", ParDo.of(new SelectKeysDoFn<>(selectorContainer, toRowFunction)))
         .setCoder(
             KvCoder.of(
                 SchemaCoder.of(keySchema),
-                SchemaCoder.of(schema, typeDescriptor, toRowFunction, fromRowFunction)));
+                SchemaCoder.of(schema, typeDescriptor, inputToRow, fromRowFunction)));
   }
 }
