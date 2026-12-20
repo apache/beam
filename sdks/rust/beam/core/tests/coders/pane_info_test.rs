@@ -194,21 +194,25 @@ fn non_first_zero_indices_use_one_index_encoding() {
 
 #[test]
 fn an_unknown_pane_always_takes_the_first_encoding() {
-    // An UNKNOWN pane always takes TAG_FIRST and drops its indices, matching the canonical
-    // wire encoding of Java, Python, and Go.
+    // An UNKNOWN pane canonicalizes in PaneInfo::new and always encodes as TAG_FIRST, matching
+    // the canonical wire encoding of Java, Python, and Go.
     let first = PaneInfo::new(true, true, Timing::Unknown, Some(7), Some(7));
+    assert_eq!(first, PaneInfo::NO_FIRING);
     assert_eq!(encoded(first, false), [0x0F]);
     assert_eq!(decoded(&[0x0F]), (PaneInfo::NO_FIRING, false));
 
-    let non_first = PaneInfo::new(false, false, Timing::Unknown, Some(0), Some(0));
+    let non_first = PaneInfo::new(false, false, Timing::Unknown, Some(0), None);
+    assert_eq!(non_first.index(), None);
+    assert_eq!(non_first.on_time_index(), Some(0));
     assert_eq!(encoded(non_first, false), [0x0C]);
-    assert_eq!(
-        decoded(&[0x0C]),
-        (
-            PaneInfo::new(false, false, Timing::Unknown, None, Some(0)),
-            false
-        )
-    );
+    assert_eq!(decoded(&[0x0C]), (non_first, false));
+
+    // A non-canonical UNKNOWN pane decoded from TAG_ONE_INDEX still re-encodes as TAG_FIRST.
+    let (wire_unknown, has_metadata) = decoded(&[0x1F, 7]);
+    assert!(!has_metadata);
+    assert_eq!(wire_unknown.timing(), Timing::Unknown);
+    assert_eq!(wire_unknown.index(), Some(7));
+    assert_eq!(encoded(wire_unknown, false), [0x0F]);
 }
 
 #[test]

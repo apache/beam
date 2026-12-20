@@ -57,9 +57,10 @@ impl IntervalWindow {
         }
     }
 
-    /// Returns the last timestamp inside the window, one millisecond before `end`.
+    /// Returns the last timestamp inside the window, one millisecond before `end` (saturating
+    /// at `i64::MIN`).
     pub fn max_timestamp(&self) -> Instant {
-        self.end - Duration::from_millis(1)
+        Instant::from_millis(self.end.as_millis().saturating_sub(1))
     }
 
     /// Returns true if `timestamp` falls inside `[start, end)`.
@@ -67,9 +68,13 @@ impl IntervalWindow {
         self.start <= timestamp && timestamp < self.end
     }
 
-    /// Returns true if this window overlaps `other`.
+    /// Returns true if this window overlaps `other`. Empty or inverted windows (`start >= end`)
+    /// never overlap.
     pub fn intersects(&self, other: &IntervalWindow) -> bool {
-        self.start < other.end && other.start < self.end
+        self.start < self.end
+            && other.start < other.end
+            && self.start < other.end
+            && other.start < self.end
     }
 
     /// Returns the minimal window that spans both `self` and `other`.

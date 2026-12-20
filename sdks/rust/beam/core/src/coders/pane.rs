@@ -102,7 +102,9 @@ impl PaneInfo {
     ///
     /// `index` is the position among all firings of the window, and `on_time_index` is the
     /// position among firings that are not early. `None` means unknown. Values above `i64::MAX`
-    /// clamp to `i64::MAX`, and [`Timing::Early`] always sets `on_time_index` to `None`.
+    /// clamp to `i64::MAX`, [`Timing::Early`] sets `on_time_index` to `None`, and
+    /// [`Timing::Unknown`] sets canonical `TAG_FIRST` indices (`Some(0)` if `is_first` else
+    /// `None` for `index`, and `Some(0)` for `on_time_index`).
     pub fn new(
         is_first: bool,
         is_last: bool,
@@ -111,16 +113,16 @@ impl PaneInfo {
         on_time_index: Option<u64>,
     ) -> Self {
         let wire = |i: Option<u64>| i.map_or(-1, |i| i64::try_from(i).unwrap_or(i64::MAX));
-        let on_time_index = if timing == Timing::Early {
-            -1
-        } else {
-            wire(on_time_index)
+        let (index, on_time_index) = match timing {
+            Timing::Early => (wire(index), -1),
+            Timing::Unknown => (if is_first { 0 } else { -1 }, 0),
+            Timing::OnTime | Timing::Late => (wire(index), wire(on_time_index)),
         };
         Self {
             is_first,
             is_last,
             timing,
-            index: wire(index),
+            index,
             on_time_index,
         }
     }

@@ -123,6 +123,14 @@ fn encode_omits_default_drain_and_value_kind() {
         ),
         (
             ElementMetadata {
+                drain: CausedByDrain::CausedByDrain,
+                value_kind: ValueKind::Delete,
+                ..ElementMetadata::default()
+            },
+            vec![0x04, 0x08, 0x02, 0x20, 0x04],
+        ),
+        (
+            ElementMetadata {
                 traceparent: Some("tp".to_string()),
                 ..ElementMetadata::default()
             },

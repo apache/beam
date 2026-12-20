@@ -65,13 +65,38 @@ fn interval_window_duration_handles_inverted_and_extreme_bounds() {
 }
 
 #[test]
+fn interval_window_max_timestamp_handles_below_instant_min_and_i64_min() {
+    let below_min = IntervalWindow::new(
+        Instant::from_millis(Instant::MIN.as_millis() - 20),
+        Instant::from_millis(Instant::MIN.as_millis() - 10),
+    );
+    assert_eq!(
+        below_min.max_timestamp(),
+        Instant::from_millis(Instant::MIN.as_millis() - 11)
+    );
+    assert!(below_min.contains(below_min.max_timestamp()));
+
+    let at_i64_min = IntervalWindow::new(
+        Instant::from_millis(i64::MIN),
+        Instant::from_millis(i64::MIN),
+    );
+    assert_eq!(at_i64_min.max_timestamp(), Instant::from_millis(i64::MIN));
+}
+
+#[test]
 fn interval_window_intersects_and_span() {
     let a = IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20));
     let b = IntervalWindow::new(Instant::from_millis(15), Instant::from_millis(30));
     let adjacent = IntervalWindow::new(Instant::from_millis(20), Instant::from_millis(30));
+    let empty = IntervalWindow::new(Instant::from_millis(15), Instant::from_millis(15));
+    let inverted = IntervalWindow::new(Instant::from_millis(18), Instant::from_millis(12));
     assert!(a.intersects(&b));
     assert!(b.intersects(&a));
     assert!(!a.intersects(&adjacent));
+    assert!(!a.intersects(&empty));
+    assert!(!empty.intersects(&a));
+    assert!(!a.intersects(&inverted));
+    assert!(!inverted.intersects(&a));
     assert_eq!(
         a.span(&b),
         IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(30))

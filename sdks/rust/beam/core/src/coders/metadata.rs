@@ -91,8 +91,28 @@ impl ElementMetadata {
             ValueKind::UpdateAfter => Some(value_kind::Enum::UpdateAfter as i32),
             ValueKind::Delete => Some(value_kind::Enum::Delete as i32),
         };
-        // Protobuf message construction requires owned trace strings; WindowedValueCoder calls
-        // this only for non-default metadata.
+        if self.traceparent.is_none() && self.tracestate.is_none() {
+            // Drain (field 1) and value_kind (field 4) encode in at most 4 proto bytes, so the
+            // 1-byte length prefix plus body fits on the stack with no heap allocation.
+            let proto = ElementMetadataProto {
+                drain,
+                traceparent: None,
+                tracestate: None,
+                value_kind,
+            };
+            let len = proto.encoded_len();
+            let mut buf = [0u8; 5];
+            if len < buf.len() {
+                buf[0] = len as u8;
+                let mut body = &mut buf[1..=len];
+                proto.encode(&mut body).map_err(|e| {
+                    CoderError::Format(format!("failed to encode element metadata: {e}"))
+                })?;
+                writer.write_all(&buf[..=len])?;
+                return Ok(());
+            }
+        }
+        // Traced metadata carries owned W3C trace strings for protobuf serialization.
         let bytes = ElementMetadataProto {
             drain,
             traceparent: self.traceparent.clone(),
