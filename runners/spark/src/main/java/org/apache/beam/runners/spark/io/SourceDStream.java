@@ -102,7 +102,7 @@ final class SourceDStream<T, CheckpointMarkT extends UnboundedSource.CheckpointM
     this.boundMaxRecords = boundMaxRecords;
 
     try {
-      this.numPartitions = createMicrobatchSource().split(sparkOptions).size();
+      this.numPartitions = createMicrobatchSource(0L).split(sparkOptions).size();
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -110,13 +110,15 @@ final class SourceDStream<T, CheckpointMarkT extends UnboundedSource.CheckpointM
 
   @Override
   public scala.Option<RDD<Tuple2<Source<T>, CheckpointMarkT>>> compute(Time validTime) {
+    // Use Spark's batch time so a retry uses the same split quotas.
+    long batchEpoch = validTime.milliseconds() / ssc().graph().batchDuration().milliseconds();
     RDD<Tuple2<Source<T>, CheckpointMarkT>> rdd =
         new SourceRDD.Unbounded<>(
-            ssc().sparkContext(), options, createMicrobatchSource(), numPartitions);
+            ssc().sparkContext(), options, createMicrobatchSource(batchEpoch), numPartitions);
     return scala.Option.apply(rdd);
   }
 
-  private MicrobatchSource<T, CheckpointMarkT> createMicrobatchSource() {
+  private MicrobatchSource<T, CheckpointMarkT> createMicrobatchSource(long batchEpoch) {
     return new MicrobatchSource<>(
         unboundedSource,
         boundReadDuration,
@@ -124,7 +126,8 @@ final class SourceDStream<T, CheckpointMarkT extends UnboundedSource.CheckpointM
         computeReadMaxRecords(),
         -1,
         id(),
-        readerCacheInterval);
+        readerCacheInterval,
+        batchEpoch);
   }
 
   private long computeReadMaxRecords() {
@@ -197,12 +200,15 @@ final class SourceDStream<T, CheckpointMarkT extends UnboundedSource.CheckpointM
         && ((rateLimitPerSec = rateControllerOption.get().getLatestRate()) > 0)) {
       // Keep a positive rate from becoming a permanent zero budget for sub-second batches.
       final long batchMillis = ssc().graph().batchDuration().milliseconds();
-      rateLimitPerBatch =
-          scala.Option.apply(Math.max(1L, (long) (rateLimitPerSec * (batchMillis / 1000.0))));
+      rateLimitPerBatch = scala.Option.apply(recordsPerBatch(rateLimitPerSec, batchMillis));
     } else {
       rateLimitPerBatch = scala.Option.empty();
     }
     return rateLimitPerBatch;
+  }
+
+  static long recordsPerBatch(long rateLimitPerSec, long batchMillis) {
+    return Math.max(1L, (long) (((double) rateLimitPerSec * batchMillis) / 1000.0));
   }
 
   private final RateController rateController =

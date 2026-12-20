@@ -59,6 +59,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   private final Duration maxReadTime;
   private final int numInitialSplits;
   private final long maxNumRecords;
+  private final long batchEpoch;
   private final int sourceId;
   private final double readerCacheInterval;
 
@@ -73,11 +74,13 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       final long maxNumRecords,
       final int splitId,
       final int sourceId,
-      final double readerCacheInterval) {
+      final double readerCacheInterval,
+      final long batchEpoch) {
     this.source = source;
     this.maxReadTime = maxReadTime;
     this.numInitialSplits = numInitialSplits;
     this.maxNumRecords = maxNumRecords;
+    this.batchEpoch = batchEpoch;
     this.splitId = splitId;
     this.sourceId = sourceId;
     this.readerCacheInterval = readerCacheInterval;
@@ -96,15 +99,17 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
   /**
    * Divide the given number of records into {@code numSplits} approximately equal parts that sum to
-   * {@code numRecords}.
+   * {@code numRecords}. Rotate the remainder so even a one-record batch serves every split over
+   * time.
    */
-  private static long[] splitNumRecords(final long numRecords, final int numSplits) {
+  private long[] splitNumRecords(final long numRecords, final int numSplits) {
     final long[] splitNumRecords = new long[numSplits];
     for (int i = 0; i < numSplits; i++) {
       splitNumRecords[i] = numRecords / numSplits;
     }
+    long offset = Math.floorMod(batchEpoch, numSplits);
     for (int i = 0; i < numRecords % numSplits; i++) {
-      splitNumRecords[i] = splitNumRecords[i] + 1;
+      splitNumRecords[(int) ((offset + i) % numSplits)]++;
     }
     return splitNumRecords;
   }
@@ -120,11 +125,22 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       // for example: Kafka should not add partitions if more then one topic is read.
       result.add(
           new MicrobatchSource<>(
-              splits.get(i), maxReadTime, 1, numRecords[i], i, sourceId, readerCacheInterval));
+              splits.get(i),
+              maxReadTime,
+              1,
+              numRecords[i],
+              i,
+              sourceId,
+              readerCacheInterval,
+              batchEpoch));
     }
     return result;
   }
 
+  /**
+   * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
+   * reader unstarted, so callers must not query its watermark or checkpoint.
+   */
   @SuppressWarnings("unchecked")
   public Source.Reader<T> getOrCreateReader(
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
@@ -353,7 +369,9 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   @VisibleForTesting
   public static void clearCache() {
     synchronized (MicrobatchSource.class) {
-      readerCache.invalidateAll();
+      if (readerCache != null) {
+        readerCache.invalidateAll();
+      }
     }
   }
 }

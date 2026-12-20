@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.spark.io;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -34,10 +35,12 @@ import org.apache.beam.sdk.io.Source;
 import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.spark.streaming.State;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import scala.Option;
 import scala.Tuple2;
 
@@ -46,7 +49,7 @@ public class MicrobatchSourceTest {
   public void twoRecordsPerBatch() throws Exception {
     MicrobatchSource<Long, CountingSource.CounterMark> source =
         new MicrobatchSource<>(
-            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 2, 0, 1, 60000);
+            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 2, 0, 1, 60000, 0L);
     Source.Reader<Long> reader = source.getOrCreateReader(PipelineOptionsFactory.create(), null);
     try {
       for (long first : new long[] {0L, 2L}) {
@@ -73,7 +76,7 @@ public class MicrobatchSourceTest {
     when(delegate.getCheckpointMark())
         .thenReturn(UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK);
     Source.Reader<Long> reader =
-        new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 2, 0, 1, 60000)
+        new MicrobatchSource<>(source, Duration.standardSeconds(5), 1, 2, 0, 1, 60000, 0L)
             .getOrCreateReader(options, null);
     try {
       assertTrue(reader.start());
@@ -86,24 +89,25 @@ public class MicrobatchSourceTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  public void splitsRespectZeroQuotasAcrossBatches() throws Exception {
+  public void singleRecordBudgetRotatesAcrossAllSplits() throws Exception {
     PipelineOptions options = PipelineOptionsFactory.create();
     try {
-      for (int limit : new int[] {0, 1, 0, 2}) {
+      for (long epoch = 0; epoch < 8; epoch++) {
         MicrobatchSource<Long, CountingSource.CounterMark> source =
             new MicrobatchSource<>(
-                CountingSource.unbounded(), Duration.standardSeconds(5), 4, limit, 0, 1, 60000);
+                CountingSource.unbounded(), Duration.standardSeconds(5), 4, 1, 0, 1, 60000, epoch);
         int count = 0;
         for (Source<Long> split : source.split(options)) {
           Source.Reader<Long> reader =
               ((MicrobatchSource<Long, CountingSource.CounterMark>) split)
                   .getOrCreateReader(options, null);
           if (reader.start()) {
+            assertEquals(Long.valueOf(epoch), reader.getCurrent());
             count++;
           }
           assertFalse(reader.advance());
         }
-        assertEquals(limit, count);
+        assertEquals(1, count);
       }
     } finally {
       MicrobatchSource.clearCache();
@@ -111,11 +115,74 @@ public class MicrobatchSourceTest {
   }
 
   @Test
+  public void cachedReaderRespectsChangingQuotasWithoutSkippingRecords() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    try {
+      long expected = 0;
+      for (int limit : new int[] {0, 1, 0, 1, 2, 1}) {
+        Source.Reader<Long> reader =
+            new MicrobatchSource<>(
+                    CountingSource.unbounded(),
+                    Duration.standardSeconds(5),
+                    1,
+                    limit,
+                    0,
+                    1,
+                    60000,
+                    0L)
+                .getOrCreateReader(options, null);
+        boolean available = reader.start();
+        for (int i = 0; i < limit; i++) {
+          assertTrue(available);
+          assertEquals(Long.valueOf(expected++), reader.getCurrent());
+          available = reader.advance();
+        }
+        assertFalse(available);
+      }
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void positiveRatesScaleToFractionalBatchDurations() {
+    assertEquals(1L, SourceDStream.recordsPerBatch(1L, 100L));
+    assertEquals(29L, SourceDStream.recordsPerBatch(100L, 290L));
+    assertEquals(57L, SourceDStream.recordsPerBatch(100L, 570L));
+    assertEquals(4L, SourceDStream.recordsPerBatch(3L, 1500L));
+    assertEquals(Long.MAX_VALUE, SourceDStream.recordsPerBatch(Long.MAX_VALUE, 2000L));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void zeroQuotaStoresInitialCheckpointWithoutOpeningReader() throws Exception {
+    UnboundedSource<Long, CountingSource.CounterMark> delegate = mock(UnboundedSource.class);
+    when(delegate.getCheckpointMarkCoder())
+        .thenReturn(CountingSource.unbounded().getCheckpointMarkCoder());
+    MicrobatchSource<Long, CountingSource.CounterMark> source =
+        new MicrobatchSource<>(delegate, Duration.standardSeconds(5), 1, 0, 0, 1, 60000, 0L);
+    State<Tuple2<byte[], Instant>> state = mock(State.class);
+    CountingSource.CounterMark mark = new CountingSource.CounterMark(42L, new Instant(1234L));
+    Tuple2<Iterable<byte[]>, SparkUnboundedSource.Metadata> result =
+        StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
+                new SerializablePipelineOptions(PipelineOptionsFactory.create()), "zeroQuota")
+            .apply(source, Option.apply(mark), state);
+    assertFalse(result._1().iterator().hasNext());
+    assertEquals(0L, result._2().getNumRecords());
+    ArgumentCaptor<Tuple2<byte[], Instant>> saved = ArgumentCaptor.forClass(Tuple2.class);
+    verify(state).update(saved.capture());
+    assertArrayEquals(
+        CoderHelpers.toByteArray(mark, source.getCheckpointMarkCoder()), saved.getValue()._1());
+    assertEquals(BoundedWindow.TIMESTAMP_MIN_VALUE, saved.getValue()._2());
+    verify(delegate, never()).createReader(any(), any());
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   public void zeroQuotaPreservesCheckpointAndWatermark() throws Exception {
     MicrobatchSource<Long, CountingSource.CounterMark> source =
         new MicrobatchSource<>(
-            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 0, 0, 1, 60000);
+            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 0, 0, 1, 60000, 0L);
     State<Tuple2<byte[], Instant>> state = mock(State.class);
     Instant watermark = new Instant(1234L);
     byte[] checkpoint =
@@ -138,7 +205,7 @@ public class MicrobatchSourceTest {
   public void firstRecordCountsTowardBatchLimit() throws Exception {
     MicrobatchSource<Long, CountingSource.CounterMark> source =
         new MicrobatchSource<>(
-            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 1, 0, 1, 60000);
+            CountingSource.unbounded(), Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 0L);
     Source.Reader<Long> reader = source.getOrCreateReader(PipelineOptionsFactory.create(), null);
     try {
       assertTrue(reader.start());
