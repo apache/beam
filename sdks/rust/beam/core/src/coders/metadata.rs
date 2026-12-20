@@ -69,7 +69,7 @@ pub struct ElementMetadata {
 }
 
 impl ElementMetadata {
-    /// Returns true if every field is default. Default metadata is not written.
+    /// Returns true if every field is default. `WindowedValueCoder` omits default metadata.
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -79,25 +79,25 @@ impl ElementMetadata {
         self.drain == CausedByDrain::CausedByDrain
     }
 
-    /// Writes a length-prefixed proto, always populating `drain` and `value_kind`.
+    /// Writes a length-prefixed proto, omitting default `drain` and `value_kind` fields.
     pub fn encode(&self, writer: &mut impl Write) -> Result<(), CoderError> {
         let drain = match self.drain {
-            CausedByDrain::Normal => drain_mode::Enum::NotDraining,
-            CausedByDrain::CausedByDrain => drain_mode::Enum::Draining,
+            CausedByDrain::Normal => None,
+            CausedByDrain::CausedByDrain => Some(drain_mode::Enum::Draining as i32),
         };
         let value_kind = match self.value_kind {
-            ValueKind::Insert => value_kind::Enum::Insert,
-            ValueKind::UpdateBefore => value_kind::Enum::UpdateBefore,
-            ValueKind::UpdateAfter => value_kind::Enum::UpdateAfter,
-            ValueKind::Delete => value_kind::Enum::Delete,
+            ValueKind::Insert => None,
+            ValueKind::UpdateBefore => Some(value_kind::Enum::UpdateBefore as i32),
+            ValueKind::UpdateAfter => Some(value_kind::Enum::UpdateAfter as i32),
+            ValueKind::Delete => Some(value_kind::Enum::Delete as i32),
         };
-        // Non-default metadata requires protobuf message construction with owned strings.
-        // This encode path runs only when non-default metadata exists.
+        // Protobuf message construction requires owned trace strings; WindowedValueCoder calls
+        // this only for non-default metadata.
         let bytes = ElementMetadataProto {
-            drain: Some(drain as i32),
+            drain,
             traceparent: self.traceparent.clone(),
             tracestate: self.tracestate.clone(),
-            value_kind: Some(value_kind as i32),
+            value_kind,
         }
         .encode_to_vec();
 

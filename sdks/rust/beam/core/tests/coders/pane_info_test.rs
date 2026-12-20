@@ -26,9 +26,11 @@
 
 use std::io::ErrorKind;
 
+use beam_core::Instant;
 use beam_core::coders::{
-    CausedByDrain, Coder, Context, ElementMetadata, PaneInfo, StringUtf8Coder, Timing, ValueKind,
-    VarIntCoder, WindowedValue, WindowedValueCoder,
+    CausedByDrain, Coder, Context, ElementMetadata, IntervalWindow, IntervalWindowCoder, PaneInfo,
+    StringUtf8Coder, Timing, URN_WINDOWED_VALUE, ValueKind, VarIntCoder, WindowedValue,
+    WindowedValueCoder,
 };
 
 fn encoded(pane: PaneInfo, element_metadata: bool) -> Vec<u8> {
@@ -312,7 +314,9 @@ fn every_canonical_pane_round_trips() {
 
 #[test]
 fn metadata_round_trips_through_the_windowed_value_coder() {
-    let coder = WindowedValueCoder::new(StringUtf8Coder);
+    let coder = WindowedValueCoder::new(StringUtf8Coder).with_element_metadata();
+    assert_eq!(coder.urn(), URN_WINDOWED_VALUE);
+    let cloned = coder.clone();
     let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
         drain: CausedByDrain::CausedByDrain,
         value_kind: ValueKind::UpdateAfter,
@@ -321,12 +325,97 @@ fn metadata_round_trips_through_the_windowed_value_coder() {
     });
 
     let mut buf = Vec::new();
-    coder.encode(&value, &mut buf, Context::Nested).unwrap();
+    cloned.encode(&value, &mut buf, Context::Nested).unwrap();
 
     assert_eq!(buf[12] & 0x80, 0x80, "the pane must announce the metadata");
 
-    let decoded = coder.decode(&mut &buf[..], Context::Nested).unwrap();
+    let mut cursor = buf.as_slice();
+    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
     assert_eq!(decoded, value);
+    assert!(cursor.is_empty());
+
+    // Default v1 coders keep stream framing aligned across mixed 0x80 and v1 elements.
+    let plain = WindowedValue::global("plain".to_string(), 2_000);
+    let default_coder = WindowedValueCoder::new(StringUtf8Coder);
+    default_coder
+        .encode(&plain, &mut buf, Context::Nested)
+        .unwrap();
+
+    let mut stream = buf.as_slice();
+    assert_eq!(
+        default_coder.decode(&mut stream, Context::Nested).unwrap(),
+        value
+    );
+    assert_eq!(
+        default_coder.decode(&mut stream, Context::Nested).unwrap(),
+        plain
+    );
+    assert!(stream.is_empty());
+}
+
+#[test]
+fn default_windowed_value_coder_omits_non_default_metadata_on_encode() {
+    let coder = WindowedValueCoder::new(StringUtf8Coder);
+    let cloned = coder.clone();
+    let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
+        drain: CausedByDrain::CausedByDrain,
+        value_kind: ValueKind::Delete,
+        traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string()),
+        tracestate: None,
+    });
+
+    let mut buf = Vec::new();
+    cloned.encode(&value, &mut buf, Context::Nested).unwrap();
+
+    assert_eq!(buf[12], 0x0F, "v1 coder must not set the 0x80 metadata bit");
+    assert_eq!(
+        buf.len(),
+        8 + 4 + 1 + 6,
+        "v1 coder must not write a metadata blob"
+    );
+
+    let mut cursor = buf.as_slice();
+    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
+    assert_eq!(decoded, WindowedValue::global("hello".to_string(), 1_000));
+    assert!(cursor.is_empty());
+}
+
+#[test]
+fn with_window_coder_gates_element_metadata_with_multi_byte_pane() {
+    let window = IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20));
+    let pane = PaneInfo::new(false, true, Timing::Late, Some(5), Some(3));
+    let value =
+        WindowedValue::new(7i64, 1_000, vec![window], pane).with_metadata(ElementMetadata {
+            drain: CausedByDrain::CausedByDrain,
+            ..ElementMetadata::default()
+        });
+
+    let v1 = WindowedValueCoder::with_window_coder(VarIntCoder, IntervalWindowCoder);
+    let v1_cloned = v1.clone();
+    let mut v1_buf = Vec::new();
+    v1_cloned
+        .encode(&value, &mut v1_buf, Context::Nested)
+        .unwrap();
+    let mut v1_cursor = v1_buf.as_slice();
+    assert_eq!(
+        v1.decode(&mut v1_cursor, Context::Nested).unwrap(),
+        WindowedValue::new(7i64, 1_000, vec![window], pane)
+    );
+    assert!(v1_cursor.is_empty());
+
+    let meta_coder = v1.with_element_metadata();
+    let mut meta_buf = Vec::new();
+    meta_coder
+        .encode(&value, &mut meta_buf, Context::Nested)
+        .unwrap();
+    let mut meta_cursor = meta_buf.as_slice();
+    assert_eq!(
+        meta_coder
+            .decode(&mut meta_cursor, Context::Nested)
+            .unwrap(),
+        value
+    );
+    assert!(meta_cursor.is_empty());
 }
 
 #[test]
@@ -335,6 +424,7 @@ fn default_metadata_writes_no_flag_and_no_blob() {
     assert!(value.metadata.is_default());
     let mut buf = Vec::new();
     WindowedValueCoder::new(StringUtf8Coder)
+        .with_element_metadata()
         .encode(&value, &mut buf, Context::Nested)
         .unwrap();
     assert_eq!(buf[12], 0x0F, "no metadata bit may be set");
@@ -343,7 +433,7 @@ fn default_metadata_writes_no_flag_and_no_blob() {
 
 #[test]
 fn explicit_default_metadata_writes_no_flag_bit() {
-    let coder = WindowedValueCoder::new(VarIntCoder);
+    let coder = WindowedValueCoder::new(VarIntCoder).with_element_metadata();
     let explicit = WindowedValue::global(7i64, 0).with_metadata(ElementMetadata {
         drain: CausedByDrain::Normal,
         value_kind: ValueKind::Insert,

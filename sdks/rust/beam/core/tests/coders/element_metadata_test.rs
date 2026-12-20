@@ -82,6 +82,95 @@ fn empty_proto_decodes_as_default_metadata() {
 }
 
 #[test]
+fn default_metadata_encodes_as_empty_proto() {
+    let mut bytes = Vec::new();
+    ElementMetadata::default()
+        .encode(&mut bytes)
+        .expect("default metadata encodes");
+    assert_eq!(bytes, [0x00]);
+}
+
+#[test]
+fn encode_omits_default_drain_and_value_kind() {
+    let cases = [
+        (
+            ElementMetadata {
+                drain: CausedByDrain::CausedByDrain,
+                ..ElementMetadata::default()
+            },
+            vec![0x02, 0x08, 0x02],
+        ),
+        (
+            ElementMetadata {
+                value_kind: ValueKind::UpdateBefore,
+                ..ElementMetadata::default()
+            },
+            vec![0x02, 0x20, 0x02],
+        ),
+        (
+            ElementMetadata {
+                value_kind: ValueKind::UpdateAfter,
+                ..ElementMetadata::default()
+            },
+            vec![0x02, 0x20, 0x03],
+        ),
+        (
+            ElementMetadata {
+                value_kind: ValueKind::Delete,
+                ..ElementMetadata::default()
+            },
+            vec![0x02, 0x20, 0x04],
+        ),
+        (
+            ElementMetadata {
+                traceparent: Some("tp".to_string()),
+                ..ElementMetadata::default()
+            },
+            vec![0x04, 0x12, 0x02, b't', b'p'],
+        ),
+        (
+            ElementMetadata {
+                tracestate: Some("k=v".to_string()),
+                ..ElementMetadata::default()
+            },
+            vec![0x05, 0x1A, 0x03, b'k', b'=', b'v'],
+        ),
+    ];
+
+    for (metadata, expected) in cases {
+        let mut bytes = Vec::new();
+        metadata.encode(&mut bytes).expect("encode");
+        assert_eq!(bytes, expected, "{metadata:?}");
+        let mut cursor = bytes.as_slice();
+        assert_eq!(
+            ElementMetadata::decode(&mut cursor).expect("decode"),
+            metadata
+        );
+        assert!(cursor.is_empty(), "{metadata:?}");
+    }
+}
+
+#[test]
+fn explicit_default_enum_values_decode_as_default_metadata() {
+    // Legacy encoders may emit explicit DRAIN_UNSPECIFIED (0), NOT_DRAINING (1), or INSERT (1).
+    let mut legacy_combined = varint_field(FIELD_DRAIN, 1);
+    legacy_combined.extend_from_slice(&varint_field(FIELD_VALUE_KIND, 1));
+
+    for body in [
+        varint_field(FIELD_DRAIN, 0),
+        varint_field(FIELD_DRAIN, 1),
+        varint_field(FIELD_VALUE_KIND, 1),
+        legacy_combined,
+    ] {
+        let wire = length_delimited(&body);
+        let mut cursor = wire.as_slice();
+        let decoded = ElementMetadata::decode(&mut cursor).expect("explicit default decodes");
+        assert_eq!(decoded, ElementMetadata::default(), "{body:?}");
+        assert!(cursor.is_empty(), "{body:?}");
+    }
+}
+
+#[test]
 fn unspecified_value_kind_decodes_as_insert() {
     let body = varint_field(FIELD_VALUE_KIND, 0);
     let decoded = ElementMetadata::decode(&mut length_delimited(&body).as_slice())

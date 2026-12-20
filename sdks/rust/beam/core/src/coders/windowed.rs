@@ -169,7 +169,7 @@ pub struct WindowedValue<T, W = GlobalWindow> {
     pub windows: Vec<W>,
     /// Trigger firing metadata for this element.
     pub pane: PaneInfo,
-    /// Per-element metadata carried after the pane when non-default.
+    /// Per-element metadata carried after the pane when enabled and non-default.
     pub metadata: ElementMetadata,
 }
 
@@ -238,10 +238,12 @@ impl<T, W> WindowedValue<T, W> {
         }
     }
 
-    /// Writes timestamp, windows, pane and element metadata. Skips default metadata.
+    /// Writes timestamp, windows, pane, and non-default element metadata when `write_metadata`
+    /// is true.
     fn encode_header<WC: Coder<W>>(
         &self,
         window_coder: &WC,
+        write_metadata: bool,
         output: &mut Vec<u8>,
     ) -> Result<(), CoderError> {
         output.write_all(&encode_timestamp(self.timestamp_millis))?;
@@ -249,7 +251,7 @@ impl<T, W> WindowedValue<T, W> {
             window_coder.encode(w, out, Context::Nested)
         })?;
 
-        let has_metadata = !self.metadata.is_default();
+        let has_metadata = write_metadata && !self.metadata.is_default();
         self.pane.encode(has_metadata, output)?;
         if has_metadata {
             self.metadata.encode(output)?;
@@ -285,11 +287,14 @@ impl<W> WindowedValue<(), W> {
 
 /// Coder for [`WindowedValue`], with an element coder and a window coder.
 ///
-/// Default metadata writes `beam:coder:windowed_value:v1` bytes. Non-default metadata sets the
-/// `0x80` pane flag bit and writes a length-prefixed [`ElementMetadata`] proto after the pane.
+/// Writes strict `beam:coder:windowed_value:v1` bytes by default, omitting the `0x80` pane flag
+/// and [`ElementMetadata`]. Call [`Self::with_element_metadata`] to write non-default metadata
+/// when the peer supports `beam:protocol:element_metadata:v1`. Decoding always reads `0x80`
+/// metadata frames when present on the wire.
 pub struct WindowedValueCoder<T, C, W = GlobalWindow, WC = GlobalWindowCoder> {
     element_coder: C,
     window_coder: WC,
+    element_metadata: bool,
     _marker: PhantomData<(T, W)>,
 }
 
@@ -299,6 +304,7 @@ impl<T, C: Clone, W, WC: Clone> Clone for WindowedValueCoder<T, C, W, WC> {
         Self {
             element_coder: self.element_coder.clone(),
             window_coder: self.window_coder.clone(),
+            element_metadata: self.element_metadata,
             _marker: PhantomData,
         }
     }
@@ -310,6 +316,7 @@ impl<T, C: fmt::Debug, W, WC: fmt::Debug> fmt::Debug for WindowedValueCoder<T, C
         f.debug_struct("WindowedValueCoder")
             .field("element_coder", &self.element_coder)
             .field("window_coder", &self.window_coder)
+            .field("element_metadata", &self.element_metadata)
             .finish()
     }
 }
@@ -320,6 +327,7 @@ impl<T, C: Coder<T>> WindowedValueCoder<T, C, GlobalWindow, GlobalWindowCoder> {
         Self {
             element_coder,
             window_coder: GlobalWindowCoder,
+            element_metadata: false,
             _marker: PhantomData,
         }
     }
@@ -331,8 +339,16 @@ impl<T, C: Coder<T>, W, WC: Coder<W>> WindowedValueCoder<T, C, W, WC> {
         Self {
             element_coder,
             window_coder,
+            element_metadata: false,
             _marker: PhantomData,
         }
+    }
+
+    /// Enables writing the `0x80` pane flag and [`ElementMetadata`] payload for non-default
+    /// metadata when the peer supports `beam:protocol:element_metadata:v1`.
+    pub fn with_element_metadata(mut self) -> Self {
+        self.element_metadata = true;
+        self
     }
 }
 
@@ -349,7 +365,7 @@ impl<T: Send + Sync + 'static, C: Coder<T>, W: Send + Sync + 'static, WC: Coder<
         output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        value.encode_header(&self.window_coder, output)?;
+        value.encode_header(&self.window_coder, self.element_metadata, output)?;
         self.element_coder.encode(&value.value, output, context)
     }
 

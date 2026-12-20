@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use beam_core::Instant;
 use beam_core::coders::{
-    BytesCoder, Coder, CoderError, Context, GlobalWindow, GlobalWindowCoder, IntervalWindow,
-    IntervalWindowCoder, PaneInfo, ParamWindowedValueCoder, Timing, VarIntCoder, WindowedValue,
-    WindowedValueCoder,
+    BytesCoder, CausedByDrain, Coder, CoderError, Context, ElementMetadata, GlobalWindow,
+    GlobalWindowCoder, IntervalWindow, IntervalWindowCoder, PaneInfo, ParamWindowedValueCoder,
+    Timing, ValueKind, VarIntCoder, WindowedValue, WindowedValueCoder,
 };
 
 // ---------------------------------------------------------------------------
@@ -171,19 +171,41 @@ fn global_window_coder_writes_and_reads_no_bytes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn windowed_value_helpers_preserve_timestamp_and_windows() {
-    let wv = WindowedValue::global_at(42i64, Instant::from_millis(5_000));
-    assert_eq!(wv.timestamp(), Instant::from_millis(5_000));
-    assert_eq!(wv.windows, vec![GlobalWindow]);
-    assert_eq!(wv.pane, PaneInfo::NO_FIRING);
+fn windowed_value_helpers_preserve_timestamp_windows_pane_and_metadata() {
+    let global = WindowedValue::global_at(42i64, Instant::from_millis(5_000));
+    assert_eq!(global.value, 42);
+    assert_eq!(global.timestamp(), Instant::from_millis(5_000));
+    assert_eq!(global.windows, vec![GlobalWindow]);
+    assert_eq!(global.pane, PaneInfo::NO_FIRING);
+    assert_eq!(global.metadata, ElementMetadata::default());
+
+    let windows = vec![
+        IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20)),
+        IntervalWindow::new(Instant::from_millis(20), Instant::from_millis(30)),
+    ];
+    let pane = PaneInfo::new(false, true, Timing::Late, Some(3), Some(1));
+    let metadata = ElementMetadata {
+        drain: CausedByDrain::CausedByDrain,
+        value_kind: ValueKind::UpdateAfter,
+        traceparent: Some("00-abc-def-01".to_string()),
+        tracestate: Some("k=v".to_string()),
+    };
+    let wv =
+        WindowedValue::new(42i64, 5_000, windows.clone(), pane).with_metadata(metadata.clone());
 
     let mapped = wv.with_value("x");
     assert_eq!(mapped.value, "x");
     assert_eq!(mapped.timestamp_millis, 5_000);
+    assert_eq!(mapped.windows, windows);
+    assert_eq!(mapped.pane, pane);
+    assert_eq!(mapped.metadata, metadata);
 
     let moved = wv.into_value(99u8);
     assert_eq!(moved.value, 99u8);
     assert_eq!(moved.timestamp_millis, 5_000);
+    assert_eq!(moved.windows, windows);
+    assert_eq!(moved.pane, pane);
+    assert_eq!(moved.metadata, metadata);
 }
 
 #[test]
