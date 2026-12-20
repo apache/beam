@@ -34,9 +34,10 @@ from typing import get_origin
 import pyarrow as pa
 
 from apache_beam.portability.api import schema_pb2
+from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.batch import BatchConverter
-from apache_beam.typehints.native_type_compatibility import match_dataclass_for_row
+from apache_beam.typehints.native_type_compatibility import convert_to_python_type
 from apache_beam.typehints.native_type_compatibility import match_is_named_tuple
 from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.typehints.schemas import typing_from_runner_api
@@ -314,19 +315,15 @@ def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
     return _row_value_fn(
         typ, [(name, typ.__annotations__[name]) for name in typ._fields],
         to_arrow)
-  if match_dataclass_for_row(typ):
+  if dataclasses.is_dataclass(typ):
     return _row_value_fn(
         typ, [(field.name, field.type) for field in dataclasses.fields(typ)],
         to_arrow)
 
-  # BatchConverter.from_typehints normalizes typing hints to Beam ones.
-  if isinstance(typ, typehints.UnionConstraint):
-    origin, args = Union, tuple(typ.union_types)
-  elif isinstance(typ, typehints.SequenceTypeConstraint) and not isinstance(
-      typ, typehints.TupleSequenceConstraint):
-    origin, args = list, (typ.inner_type, )
-  else:
-    origin, args = get_origin(typ), get_args(typ)
+  # Use the same container hints as typing_to_runner_api, including Iterator.
+  if isinstance(typ, typehints.TypeConstraint):
+    typ = convert_to_python_type(typ)
+  origin, args = get_origin(typ), get_args(typ)
   if origin is Union:
     not_none = [arg for arg in args if arg is not type(None)]
     return (
@@ -340,6 +337,9 @@ def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
       return lambda value: None if value is None else [
           convert_element(element) for element in value
       ]
+    if to_arrow and not issubclass(origin, collections.abc.Sequence):
+      # Arrow accepts sequences, but not one-shot iterators.
+      return lambda value: None if value is None else list(value)
   return None
 
 
@@ -350,8 +350,18 @@ def _row_value_fn(user_type, fields, to_arrow):
     if convert_field is not None:
       converters.append((name, convert_field))
 
+  # A worker without registered user types can reconstruct a dataclass
+  # schema as a generated NamedTuple but still receive dataclass values.
   if to_arrow and not converters and not dataclasses.is_dataclass(user_type):
-    return None
+    if not row_type._user_type_is_generated(user_type):
+      return None
+
+    def convert_generated(value):
+      if dataclasses.is_dataclass(value):
+        return {name: getattr(value, name) for name, _ in fields}
+      return value
+
+    return convert_generated
 
   def convert(value):
     if value is None:
@@ -450,18 +460,39 @@ class PyarrowBatchConverter(BatchConverter):
         self._beam_schema.SerializeToString(), )
 
 
+def _has_generated_row(typ):
+  if isinstance(typ, RowTypeConstraint):
+    typ = typ.user_type
+  return row_type._user_type_is_generated(typ) or any(
+      _has_generated_row(arg) for arg in get_args(typ))
+
+
 class PyarrowArrayBatchConverter(BatchConverter):
-  def __init__(self, element_type: type):
+  def __init__(
+      self, element_type: type, arrow_type: Optional[pa.DataType] = None):
     super().__init__(pa.Array, element_type)
-    self._element_type = element_type
-    beam_fieldtype = typing_to_runner_api(element_type)
-    self._arrow_type = _arrow_type_from_beam_fieldtype(beam_fieldtype)
+    if arrow_type is None:
+      arrow_type = _arrow_type_from_beam_fieldtype(
+          typing_to_runner_api(element_type))
+    self._arrow_type = arrow_type
     self._from_arrow = _arrow_value_fn(element_type)
     self._to_arrow = _arrow_value_fn(element_type, to_arrow=True)
 
   def __reduce__(self):
-    # Rebuild the converters from the deserialized row type.
-    return PyarrowArrayBatchConverter, (self._element_type, )
+    # Generated classes are not importable. Recreate them from the schema
+    # so the worker also registers the RowCoder for frozen dataclasses.
+    if _has_generated_row(convert_to_python_type(self._element_type)):
+      field_type = typing_to_runner_api(self._element_type)
+      return self._from_serialized_field_type, (
+          field_type.SerializeToString(), )
+    # The original hint can reference a nested frozen dataclass whose coder
+    # is only registered on the driver. Keep the resolved Arrow type.
+    return PyarrowArrayBatchConverter, (self._element_type, self._arrow_type)
+
+  @staticmethod
+  def _from_serialized_field_type(serialized):
+    field_type = proto_utils.parse_Bytes(serialized, schema_pb2.FieldType)
+    return PyarrowArrayBatchConverter(typing_from_runner_api(field_type))
 
   @staticmethod
   def from_typehints(element_type,
@@ -488,7 +519,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return pa.concat_arrays(batches)
 
   def get_length(self, batch: pa.Array):
-    return batch.num_rows
+    return len(batch)
 
   def estimate_byte_size(self, batch: pa.Array):
     return batch.nbytes

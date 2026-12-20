@@ -21,18 +21,24 @@ import dataclasses
 import logging
 import pickle
 import unittest
+from collections.abc import Generator
+from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Sequence
 from typing import Any
 from typing import NamedTuple
 from typing import Optional
+from unittest import mock
 
 import pyarrow as pa
 import pytest
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.coders import typecoders
 from apache_beam.internal import pickler
 from apache_beam.typehints import row_type
+from apache_beam.typehints import schemas
 from apache_beam.typehints import typehints
 from apache_beam.typehints.arrow_type_compatibility import arrow_schema_from_beam_schema
 from apache_beam.typehints.arrow_type_compatibility import beam_schema_from_arrow_schema
@@ -156,6 +162,10 @@ class ArrowBatchConverterTest(unittest.TestCase):
 
     typehints.check_constraint(self.normalized_batch_typehint, rebatched)
     self.equality_check(self.batch, rebatched)
+
+  def test_get_length(self):
+    self.assertEqual(self.converter.get_length(self.batch), len(self.batch))
+    self.assertEqual(self.converter.get_length(self.batch.slice(0, 0)), 0)
 
   def test_estimate_byte_size_implemented(self):
     # Just verify that we can call byte size
@@ -356,6 +366,17 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
             None,
         ])
 
+  def test_rebatch_dataclasses_without_registered_types(self):
+    converter = BatchConverter.from_typehints(
+        element_type=DataclassPerson, batch_type=pa.Table)
+    rows = list(converter.explode_batch(self.BATCH))
+    for serializer in (pickle, pickler):
+      payload = serializer.dumps(converter)
+      with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+        restored = serializer.loads(payload)
+        self.assertEqual(
+            restored.produce_batch(rows).to_pylist(), self.BATCH.to_pylist())
+
   def test_pickle_table_converter(self):
     converter = BatchConverter.from_typehints(
         element_type=Person, batch_type=pa.Table)
@@ -368,17 +389,57 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
 
   @parameterized.expand([
       ('row', Address, 'address'),
+      ('dataclass', DataclassAddress, 'address'),
       ('optional', Optional[Address], 'address'),
       ('sequence', Sequence[Optional[Address]], 'history'),
   ])
   def test_pickle_array_converter(self, _, element_type, column):
     converter = BatchConverter.from_typehints(
         element_type=element_type, batch_type=pa.Array)
-    restored = pickle.loads(pickle.dumps(converter))
     batch = self.BATCH.column(column).combine_chunks()
-    self.assertEqual(
-        list(restored.explode_batch(batch)),
-        list(converter.explode_batch(batch)))
+    for serializer in (pickle, pickler):
+      restored = serializer.loads(serializer.dumps(converter))
+      rows = list(restored.explode_batch(batch))
+      self.assertEqual(rows, list(converter.explode_batch(batch)))
+      self.assertEqual(
+          restored.produce_batch(rows).to_pylist(), batch.to_pylist())
+
+  def test_pickle_generated_dataclass_array(self):
+    # NamedTuple cannot represent a field that starts with an underscore.
+    row = schemas.named_tuple_from_schema(
+        schemas.named_fields_to_schema([('_id', int)]))
+    for element_type, values in [(row, [row(7)]), (list[row], [[row(7)]])]:
+      converter = BatchConverter.from_typehints(
+          element_type=element_type, batch_type=pa.Array)
+      batch = converter.produce_batch(values)
+      for serializer in (pickler, pickle):
+        payload = serializer.dumps(converter)
+        with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+          restored = serializer.loads(payload)
+          rows = list(restored.explode_batch(batch))
+          first = rows[0] if element_type is row else rows[0][0]
+          self.assertEqual(first._id, 7)
+          self.assertEqual(restored.produce_batch(rows), batch)
+
+  def test_pickle_array_with_generated_child(self):
+    Child = schemas.named_tuple_from_schema(
+        schemas.named_fields_to_schema([('_id', int)]))
+
+    class Envelope(NamedTuple):
+      items: list[Child]
+
+    converter = BatchConverter.from_typehints(
+        element_type=Envelope, batch_type=pa.Array)
+    batch = converter.produce_batch([Envelope([Child(7)])])
+    payload = pickler.dumps(converter)
+    # A new worker has neither the driver's schema nor its coder registration.
+    with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True), \
+        mock.patch.object(typecoders, 'registry', typecoders.CoderRegistry()):
+      restored = pickler.loads(payload)
+      rows = list(restored.explode_batch(batch))
+      self.assertIsInstance(rows[0], restored.element_type)
+      self.assertEqual(rows[0].items[0]._id, 7)
+      self.assertEqual(restored.produce_batch(rows), batch)
 
   def test_pickle_generated_array_row_type(self):
     address = row_type.RowTypeConstraint.from_fields([
@@ -394,6 +455,18 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
       self.assertIsInstance(first, restored.element_type.user_type)
       self.assertEqual(first.city, 'SF')
       self.assertIsNone(second)
+
+  @parameterized.expand([
+      ('iterator', Iterator[DataclassAddress], DataclassAddress),
+      ('generator', Generator[Address, None, None], Address),
+      ('iterable', Iterable[Address], Address),
+  ])
+  def test_iterator_of_rows(self, _, element_type, row_class):
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    row = row_class(city='NY', zip=2)
+    batch = converter.produce_batch([(value for value in [row]), None])
+    self.assertEqual(list(converter.explode_batch(batch)), [[row], None])
 
   @parameterized.expand([('set', set[Address]), ('frozen', frozenset[Address])])
   def test_rows_in_array_backed_collections(self, _, element_type):
