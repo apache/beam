@@ -4518,7 +4518,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
   @frame_base.with_docs_from(DataFrameGroupBy)
   def apply(self, func, *args, **kwargs):
     """During pipeline construction Beam calls ``func`` on an empty pandas
-    object and may probe a one-row sample for mixed statistics. Take care if
+    object and may probe a one-row sample for group statistics. Take care if
     ``func`` has a side effect.
 
     When called with an empty pandas object, ``func`` is expected to return an
@@ -4552,19 +4552,20 @@ class DeferredGroupBy(frame_base.DeferredFrame):
          result.index.equals(fn_input.index)))
     if frame_to_series and not row_series:
       # pandas transposes a Series of per-group statistics into a row.
+      if len(result):
+        # Empty reductions can give integer zero for a string sum or
+        # floating-point NaN for an integer minimum, even for named results.
+        sample = _groupby_sample(fn_input)
+        if sample is not None:
+          try:
+            stats = func(sample, *args, **func_kwargs)
+            if (isinstance(stats, pd.Series) and
+                stats.index.equals(result.index)):
+              result = stats
+          except (ArithmeticError, AttributeError, LookupError, TypeError,
+                  ValueError):
+            pass
       if result.dtype == object and len(result):
-        # An empty string column can sum to integer zero. A one-row sample
-        # distinguishes this case from genuine numeric statistics.
-        if result.index.equals(fn_input.columns):
-          sample = _groupby_sample(fn_input)
-          if sample is not None:
-            try:
-              stats = func(sample, *args, **func_kwargs)
-              if isinstance(stats, pd.Series) and stats.index.equals(result.index):
-                result = stats
-            except (ArithmeticError, AttributeError, LookupError, TypeError,
-                    ValueError):
-              pass
         proxy = pd.DataFrame([result.tolist()], columns=result.index).iloc[:0]
       else:
         proxy = pd.DataFrame(columns=result.index, dtype=result.dtype)
@@ -4600,7 +4601,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       if row_series:
         # A partition with just one group would transpose a row-indexed
         # Series into a wide DataFrame. Keep the same shape on every worker.
-        def as_frame(group, *args, **kwargs):
+        def as_frame(group, /, *args, **kwargs):
           return func(group, *args, **kwargs).to_frame(name=0)
 
         output = grouped.apply(as_frame, *args, **kwargs).iloc[:, 0]
@@ -4656,8 +4657,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
     try:
       result = fn(fn_input, *args, **kwargs)
-    except (AttributeError, IndexError, TypeError, ValueError):
-      # Column-wise callbacks and positional access such as iloc[0]
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+      # Column-wise callbacks and reductions such as sum(s) / len(s)
       # may require pandas to evaluate the function on a nonempty group.
       proxy = sample_transform()
       if proxy is None:
@@ -4688,6 +4689,10 @@ class DeferredGroupBy(frame_base.DeferredFrame):
                 elif len(result) == len(proxy.columns):
                   value = result.iloc[i]
                 else:
+                  continue
+                # A scalar pd.NA alone loses the nullable result dtype.
+                if value is pd.NA:
+                  proxy.isetitem(i, result.iloc[:0])
                   continue
               proxy.isetitem(i, pd.Series([value]).iloc[:0])
 

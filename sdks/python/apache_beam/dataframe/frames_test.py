@@ -2364,6 +2364,25 @@ class GroupByTest(_AbstractFrameTest):
       self._run_test(
           lambda d: d.groupby('k').apply(func, include_groups=False), df)
 
+  def test_groupby_apply_statistic_dtypes(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2], 'x': [1, 2, 3], 'y': [4, 5, 6], 's': ['a', 'a', 'b']
+    })
+    for func in (lambda g: g[['x', 's']].sum(),
+                 lambda g: pd.Series({'x_min': g.x.min(), 'label': 'ok'}),
+                 lambda g: g[['x', 'y']].min()):
+      with self.subTest(func=func):
+        self._run_test(
+            lambda d: d.groupby('k').apply(func, include_groups=False), df)
+
+  def test_groupby_apply_group_keyword(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda frame, group: frame.v + group, group=1, include_groups=False
+        ),
+        df)
+
   def test_groupby_series_transform_to_frame(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
     self._run_test(
@@ -2484,6 +2503,26 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
 
+  def test_groupby_transform_nonempty_group(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    for func in (lambda s: sum(s) / len(s), lambda s: {1: 2, 2: 3}[len(s)]):
+      with self.subTest(func=func):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(func), df)
+
+  def test_groupby_transform_nullable_fallback(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2], 'v': pd.Series([1, 2, 3], dtype='Int64')
+    })
+
+    def positive_minimum(group):
+      if isinstance(group, pd.DataFrame):
+        return group.min()
+      if group.min() <= 0:
+        raise ValueError('Expected positive inputs')
+      return group.clip(upper=group.min())
+
+    self._run_test(lambda d: d.groupby('k').transform(positive_minimum), df)
+
   def test_groupby_transform_invalid_sample(self):
     df = pd.DataFrame({
         'k': [1, 1, 2],
@@ -2495,6 +2534,10 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda d: d.groupby('k').transform(parse_date), df)
     self._run_test(lambda d: d.groupby('k')['v'].transform(parse_date), df)
+    self._run_test(
+        lambda d: d.groupby('k').transform(
+            lambda s: pd.to_datetime(s.min(), format='%Y%m%d', utc=True)),
+        df)
 
   def test_groupby_projection_copies_list(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
