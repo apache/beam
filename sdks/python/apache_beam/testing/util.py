@@ -254,9 +254,12 @@ def equal_to_approx(expected, rel_tol=1e-09, abs_tol=0.0):
     abs_tol: The absolute tolerance used by :func:`math.isclose` (default: 0.0).
 
   Example:
-    assert_that(
-        pipeline | beam.Create([1.000000001, 2.0]),
-        equal_to_approx([1.0, 2.0]))
+
+    .. code-block:: python
+
+      assert_that(
+          pipeline | beam.Create([1.0000000001, 2.0]),
+          equal_to_approx([1.0, 2.0]))
   """
   def _approx_equals(expected_element, actual_element):
     return _elements_approx_equal(
@@ -333,8 +336,8 @@ def assert_that(
       expectations and raises BeamAssertException if they are not met.
     label: Optional label to distinguish multiple calls to :func:`assert_that`
       in the same pipeline.
-    reify_windows: If True, pass a list of :class:`TestWindowedValue` objects
-      to the matcher.
+    reify_windows: If True, wrap each element in a :class:`TestWindowedValue`
+      for the matcher. Always enabled for :func:`equal_to_per_window`.
     use_global_window: If False, invoke the matcher once per window with a
       ``(elements, window)`` tuple. Ignored for :func:`equal_to_per_window`.
 
