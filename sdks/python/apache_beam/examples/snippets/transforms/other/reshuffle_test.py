@@ -28,6 +28,8 @@ from . import reshuffle
 
 class ReshuffleTest(unittest.TestCase):
   @mock.patch('apache_beam.Pipeline', TestPipeline)
+  @mock.patch(
+      'apache_beam.examples.snippets.transforms.other.reshuffle.print', str)
   def test_reshuffle(self):
     def check_plants(plants):
       assert_that(plants, equal_to(['carrot', 'corn', 'pea', 'pea']))
