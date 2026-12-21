@@ -17,12 +17,16 @@
  */
 package org.apache.beam.gradle.rust.workspace
 
+import groovy.json.JsonException
+import groovy.json.JsonSlurper
 import groovy.transform.CompileStatic
-import org.apache.beam.gradle.rust.CargoWorkspace
+import groovy.transform.PackageScope
 import org.apache.beam.gradle.rust.RustSdkBuild
 import org.gradle.api.Action
+import org.gradle.api.GradleException
+import org.gradle.api.logging.Logger
 import org.gradle.api.tasks.Exec
-import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.ExecResult
 import org.gradle.process.ExecSpec
 
 /** The build, format, lint and clean tasks. */
@@ -41,77 +45,232 @@ class RustLintTasks {
     registerBuildWorkspace(build)
     registerFmt(build)
     registerClippy(build)
-    build.cargoTask('cleanSdk', 'Build', 'Remove the cargo target directory', ['clean'])
+    registerClippyExtras(build)
+    registerCleanTasks(build)
   }
 
   private static void registerBuildWorkspace(RustSdkBuild build) {
     build.cargoTask('buildWorkspace', 'Build',
-        'Compile all crates in the Rust workspace but the benchmarks (or one crate with -Ppkg=<crate>)',
+        'Compile all crates in the Rust workspace (or one crate with -Ppkg=<crate>)',
         ['build'] + build.cargoScope).configure { Exec task ->
-          String pkg = build.selectedPkg
-          CargoWorkspace workspace = build.workspace
-          task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
-          task.inputs.property('cargoScope', build.cargoScope)
-          task.inputs.files(build.workspaceRootFiles).withPathSensitivity(PathSensitivity.RELATIVE)
-          task.inputs.files(build.modelProtoDirs).withPathSensitivity(PathSensitivity.RELATIVE)
-          task.inputs.files(build.project.provider {
-            if (pkg != null && workspace.crateClosure.containsKey(pkg)) {
-              List<Object> inputs = []
-              workspace.crateClosure[pkg].each { String dep -> inputs.addAll(workspace.libInputFiles(dep)) }
-              inputs.addAll(build.testInputFiles(pkg))
-              return inputs
-            }
-            return build.libAndTestInputs(build.defaultPackages())
-          }).withPathSensitivity(PathSensitivity.RELATIVE)
-          String buildKey = pkg != null
-              ? "${pkg}-${build.onlyFeatures ?: 'default'}".replaceAll('[^a-zA-Z0-9_-]', '_')
-              : 'workspace'
-          File stampFile = build.buildFile("test-results/cargo/build-${buildKey}.txt")
-          task.outputs.file(stampFile)
-          // Cargo decides what to compile; Gradle only skips the call when no input changed.
-          task.outputs.upToDateWhen { new File(build.rustDir, 'target').exists() }
-          task.doLast { RustSdkBuild.writeStamp(stampFile) }
+          task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport')
         }
   }
 
   private static void registerFmt(RustSdkBuild build) {
-    build.cargoTask('fmtCheck', 'Verification', 'Verify formatting (cargo fmt --check)',
-        ['fmt', '--check']).configure { Exec task ->
-          task.inputs.files(new File(build.rustDir, 'rustfmt.toml'), new File(build.rustDir, 'Cargo.toml'))
-              .withPathSensitivity(PathSensitivity.RELATIVE)
-          task.inputs.files(build.libAndTestInputs(build.workspace.topoOrder))
-              .withPathSensitivity(PathSensitivity.RELATIVE)
-          File stampFile = build.buildFile('test-results/cargo/fmtCheck.txt')
-          task.outputs.file(stampFile)
-          task.outputs.cacheIf { true }
-          task.doLast { RustSdkBuild.writeStamp(stampFile) }
+    build.cargoTask('fmt', 'Verification', 'Format all Rust code (cargo fmt)', ['fmt'], false)
+    build.cargoTask('fmtCheck', 'Verification', 'Check formatting (cargo fmt --check)',
+        ['fmt', '--check'], false).configure { Exec task ->
+          task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix')
         }
-    build.cargoTask('fmt', 'Verification', 'Format all Rust code (cargo fmt)', ['fmt'])
+  }
+
+  private static List<List<String>> clippyPassCommands(
+      RustSdkBuild build, List<String> extraFlags, List<String> rustcArgs) {
+    List<String> pass1 = ['cargo', 'clippy'] + build.workspaceScope +
+        ['--lib', '--bins', '--examples'] + extraFlags +
+        (rustcArgs.isEmpty() ? new ArrayList<String>() : ['--'] + rustcArgs)
+    List<String> pass2 = ['cargo', 'clippy'] + build.workspaceScope +
+        ['--tests', '--benches'] + extraFlags + ['--'] + rustcArgs + TEST_CLIPPY_ALLOWS
+    return [pass1, pass2]
   }
 
   private static void registerClippy(RustSdkBuild build) {
-    build.cargoTask('clippy', 'Verification', 'Run clippy on all targets (-D warnings)',
-        ['clippy'] + build.workspaceScope + ['--lib', '--bins', '--examples', '--', '-D', 'warnings'])
-        .configure { Exec task ->
-          task.mustRunAfter('fmtCheck')
-          task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
-          task.inputs.files(build.workspaceRootFiles + [new File(build.rustDir, 'clippy.toml')])
-              .withPathSensitivity(PathSensitivity.RELATIVE)
-          task.inputs.files(build.modelProtoDirs).withPathSensitivity(PathSensitivity.RELATIVE)
-          task.inputs.files(build.project.provider { build.libAndTestInputs(build.defaultPackages()) })
-              .withPathSensitivity(PathSensitivity.RELATIVE)
-          File stampFile = build.buildFile('test-results/cargo/clippy.txt')
-          task.outputs.file(stampFile)
-          task.outputs.cacheIf { true }
-          task.doLast {
-            build.project.exec({ ExecSpec spec ->
-              spec.workingDir(build.rustDir)
-              spec.environment(build.versions.cargoEnv())
-              spec.commandLine(['cargo', 'clippy'] + build.workspaceScope +
-                  ['--tests', '--benches', '--', '-D', 'warnings'] + TEST_CLIPPY_ALLOWS)
-            } as Action<ExecSpec>)
-            RustSdkBuild.writeStamp(stampFile)
-          }
+    build.project.tasks.register('clippy', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Run clippy on all targets (-D warnings)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'fmtCheck', 'clippyFix')
+      task.outputs.upToDateWhen { false }
+      task.doLast {
+        Map<String, String> env = build.versions.cargoEnv()
+        clippyPassCommands(build, new ArrayList<String>(), ['-D', 'warnings']).each { List<String> cmd ->
+          task.execCargo(build.rustDir, env, cmd)
         }
+      }
+    }
+  }
+
+  private static void registerClippyExtras(RustSdkBuild build) {
+    build.project.tasks.register('clippyFix', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Apply machine-applicable lint fixes to all targets (cargo clippy --fix)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt')
+      task.outputs.upToDateWhen { false }
+      task.doLast {
+        Map<String, String> env = build.versions.cargoEnv()
+        List<String> fixFlags = ['--fix', '--allow-dirty', '--allow-staged', '--allow-no-vcs']
+        clippyPassCommands(build, fixFlags, new ArrayList<String>()).each { List<String> cmd ->
+          task.execCargo(build.rustDir, env, cmd)
+        }
+      }
+    }
+
+    File report = build.buildFile('reports/clippy-lints.txt')
+    build.project.tasks.register('clippyLintReport', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Count warnings of candidate clippy lints on all targets ' +
+          '(-PclippyLints=match_bool,expect_used,...); writes build/reports/clippy-lints.txt'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy')
+      task.outputs.file(report)
+      task.outputs.upToDateWhen { false }
+      task.doLast {
+        report.delete()
+        List<String> lints = parseClippyLints(build.project.findProperty('clippyLints'))
+        List<String> lintFlags = lints.collectMany { String l -> ['-W', "clippy::${l}".toString()] }
+        List<String> cmd = ['cargo', 'clippy'] + build.workspaceScope +
+            ['--all-targets', '--keep-going', '--message-format=json', '--'] + lintFlags
+        ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream()
+        ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream()
+        ExecResult result = task.execOps.exec({ ExecSpec spec ->
+          spec.workingDir(build.rustDir)
+          spec.environment(build.versions.cargoEnv())
+          spec.commandLine(cmd)
+          spec.standardOutput = stdoutBuf
+          spec.errorOutput = stderrBuf
+          spec.ignoreExitValue = true
+        } as Action<ExecSpec>)
+        writeClippyLintReport(
+            task.logger,
+            lints,
+            stdoutBuf.toString('UTF-8'),
+            stderrBuf.toString('UTF-8'),
+            result.exitValue,
+            report)
+      }
+    }
+  }
+
+  /** Parses and normalizes {@code -PclippyLints}, failing when no lint name is given. */
+  @PackageScope
+  static List<String> parseClippyLints(Object rawProp) {
+    List<String> lints = (rawProp ?: '')
+        .toString()
+        .split(/[,\s]+/)
+        .collect { String l -> l.trim().replaceFirst(/^clippy::/, '').replace('-', '_') }
+        .findAll { String l -> !l.isEmpty() }
+        .unique()
+    if (lints.isEmpty()) {
+      throw new GradleException(
+          'Set -PclippyLints=<lint>,<lint> (individual clippy lint names, with or without the clippy:: prefix).')
+    }
+    return lints
+  }
+
+  private static Map<?, ?> parseJsonMap(JsonSlurper slurper, String line) {
+    try {
+      Object parsed = slurper.parseText(line)
+      return parsed instanceof Map ? (Map<?, ?>) parsed : null
+    } catch (JsonException ignored) {
+      return null
+    }
+  }
+
+  private static Map<?, ?> asMap(Object value) {
+    return value instanceof Map ? (Map<?, ?>) value : null
+  }
+
+  private static List<?> asList(Object value) {
+    return value instanceof List ? (List<?>) value : null
+  }
+
+  @PackageScope
+  static void writeClippyLintReport(
+      Logger logger, List<String> lints, String rawJson, String stderrText, int exitValue, File report) {
+    JsonSlurper slurper = new JsonSlurper()
+    List<Map<?, ?>> compilerMessages = []
+    rawJson.readLines().each { String line ->
+      String trimmed = line.trim()
+      if (trimmed.startsWith('{')) {
+        Map<?, ?> parsed = parseJsonMap(slurper, trimmed)
+        Map<?, ?> message = parsed != null && parsed['reason'] == 'compiler-message'
+            ? asMap(parsed['message'])
+            : null
+        if (message != null) {
+          compilerMessages.add(message)
+        }
+      }
+    }
+
+    List<String> invalidLintRendered = compilerMessages
+        .findAll { Map<?, ?> m ->
+          String code = asMap(m['code'])?.get('code')?.toString()
+          List<?> spans = asList(m['spans'])
+          code in ['unknown_lints', 'renamed_and_removed_lints'] && (spans == null || spans.isEmpty())
+        }
+        .collect { Map<?, ?> m -> m['rendered']?.toString() }
+        .findAll { String r -> r != null && !r.isEmpty() }
+        .unique()
+    if (!invalidLintRendered.isEmpty()) {
+      logger.error(invalidLintRendered.join(''))
+      throw new GradleException('Unknown or renamed clippy lint in -PclippyLints')
+    }
+    if (exitValue != 0) {
+      List<String> errorRendered = compilerMessages
+          .findAll { Map<?, ?> m -> m['level']?.toString()?.startsWith('error') }
+          .collect { Map<?, ?> m -> m['rendered']?.toString() }
+          .findAll { String r -> r != null && !r.isEmpty() }
+          .unique()
+      if (!errorRendered.isEmpty()) {
+        logger.error(errorRendered.join(''))
+      } else if (!stderrText.isEmpty()) {
+        logger.error(stderrText)
+      }
+      throw new GradleException("cargo clippy failed with exit code ${exitValue}")
+    }
+
+    Map<String, Set<String>> counts = new LinkedHashMap<>()
+    lints.each { String lint -> counts[lint] = new LinkedHashSet<>() }
+    compilerMessages.each { Map<?, ?> m ->
+      if (m['level'] != 'warning') {
+        return
+      }
+      String code = asMap(m['code'])?.get('code')?.toString()
+      if (code == null || !code.startsWith('clippy::')) {
+        return
+      }
+      Set<String> locations = counts[code.substring('clippy::'.length())]
+      if (locations == null) {
+        return
+      }
+      List<?> spans = asList(m['spans'])
+      Map<?, ?> primary = spans?.collect { Object s -> asMap(s) }
+          ?.find { Map<?, ?> s -> s != null && Boolean.TRUE == s['is_primary'] }
+      String file = primary?.get('file_name')?.toString() ?: '<unknown>'
+      Object lineStart = primary?.get('line_start')
+      Object colStart = primary?.get('column_start')
+      String at = lineStart != null
+          ? (colStart != null ? "${file}:${lineStart}:${colStart}" : "${file}:${lineStart}")
+          : file
+      locations.add(at)
+    }
+
+    List<String> summaryLines = counts.collect { String lint, Set<String> at ->
+      "${lint}: ${at.size()}".toString()
+    }
+    List<String> detailSections = counts.collect { String lint, Set<String> at ->
+      List<String> sorted = new ArrayList<>(at)
+      Collections.sort(sorted)
+      List<String> section = ["## ${lint}".toString()]
+      section.addAll(sorted)
+      section.join('\n')
+    }
+    report.parentFile?.mkdirs()
+    report.setText(
+        summaryLines.join('\n') + '\n\n' + detailSections.join('\n\n') + '\n',
+        'UTF-8')
+    counts.each { String lint, Set<String> at -> logger.lifecycle("${lint}: ${at.size()}") }
+    logger.lifecycle("Report: ${report}")
+  }
+
+  private static void registerCleanTasks(RustSdkBuild build) {
+    build.cargoTask('cleanWorkspace', 'Build',
+        'Remove compiled workspace crate artifacts while keeping dependency caches',
+        ['clean', '--workspace'])
+    build.cargoTask('cleanSdk', 'Build', 'Remove the cargo target directory', ['clean']).configure { Exec task ->
+      task.mustRunAfter('cleanWorkspace')
+    }
   }
 }

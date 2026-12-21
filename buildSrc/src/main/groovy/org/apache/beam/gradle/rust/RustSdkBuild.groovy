@@ -18,105 +18,124 @@
 package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
+import groovy.transform.PackageScope
+import java.util.regex.Pattern
+import javax.inject.Inject
+import org.gradle.api.Action
+import org.gradle.api.DefaultTask
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileTree
+import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.services.BuildServiceSpec
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.process.ExecOperations
+import org.gradle.process.ExecSpec
 
 /** The settings that the task groups of the Rust SDK build share. */
 @CompileStatic
 class RustSdkBuild {
+
+  /** Serializes tasks that invoke Cargo against the shared target directory. */
+  abstract static class RustCargoLockService implements BuildService<BuildServiceParameters.None> {}
+
+  /** Base task that runs Cargo commands with injected {@link ExecOperations}. */
+  abstract static class CargoExecTask extends DefaultTask {
+    @Inject
+    abstract ExecOperations getExecOps()
+
+    void execCargo(File workingDir, Map<String, String> env, List<String> cmd) {
+      execOps.exec({ ExecSpec spec ->
+        spec.workingDir(workingDir)
+        spec.environment(env)
+        spec.commandLine(cmd)
+      } as Action<ExecSpec>)
+    }
+  }
+
   final Project project
-  final RustSdkExtension extension
+  private final RustSdkExtension extension
   final BeamVersions versions
+  /** Limits concurrent Cargo commands on the shared target directory to one. */
+  final Provider<RustCargoLockService> cargoLock
   /** The root of the Cargo workspace. */
   final File rustDir
   final CargoWorkspace workspace
 
   /** The crate of {@code -Ppkg=<crate>}, or null for the workspace. */
   final String selectedPkg
-  /** With {@code -Ppkg}, the only cargo features of {@code -PonlyFeatures=<list>}, or null. */
-  final String onlyFeatures
   final List<String> workspaceScope = ['--workspace']
   final List<String> featureScope
   /** The cargo arguments that select the crate of {@code -Ppkg}, or the workspace. */
   final List<String> cargoScope
   /** The arguments of {@code -PtestArgs="<args>"}, which go to the test binary after {@code --}. */
   final List<String> testArgs
-  /** With {@code --continue}, cargo runs each test binary and reports all failures. */
+  /** Optional {@code cargo-nextest} filterset expression of {@code -PnextestFilter="<expr>"}. */
+  final String nextestFilter
+  /** With {@code --continue}, Cargo and nextest run all matching tests and report all failures. */
   final List<String> noFailFast
 
-  final List<File> modelProtoDirs
-  final List<File> workspaceRootFiles
-  /** The {@code test_<pkg>} task of each crate. */
-  final Map<String, TaskProvider<Exec>> testTasks = new LinkedHashMap<>()
-
+  @PackageScope
   RustSdkBuild(Project project, RustSdkExtension extension) {
     this.project = project
     this.extension = extension
     versions = new BeamVersions(project)
+    cargoLock = project.gradle.sharedServices.registerIfAbsent(
+        "rustCargoLock_${project.path.replace(':', '_')}".toString(),
+        RustCargoLockService.class,
+        { BuildServiceSpec<BuildServiceParameters.None> spec ->
+          spec.maxParallelUsages.set(1)
+        } as Action<BuildServiceSpec<BuildServiceParameters.None>>)
     rustDir = new File(project.rootDir, 'sdks/rust')
 
     selectedPkg = (project.findProperty('pkg') ?: project.findProperty('package'))?.toString()
-    onlyFeatures = project.findProperty('onlyFeatures')?.toString()
+    String onlyFeatures = project.findProperty('onlyFeatures')?.toString()
     featureScope = (selectedPkg != null && onlyFeatures != null)
-        ? ['--no-default-features', '--features', onlyFeatures] : new ArrayList<String>()
+        ? (onlyFeatures.trim().isEmpty()
+            ? ['--no-default-features']
+            : ['--no-default-features', '--features', onlyFeatures])
+        : new ArrayList<String>()
     cargoScope = (selectedPkg != null ? ['-p', selectedPkg] : workspaceScope) + featureScope
     testArgs = project.findProperty('testArgs')?.toString()?.tokenize() ?: new ArrayList<String>()
+    String rawFilter = project.findProperty('nextestFilter')?.toString()?.trim()
+    nextestFilter = rawFilter ? rawFilter : null
     noFailFast = project.gradle.startParameter.continueOnFailure
         ? ['--no-fail-fast'] : new ArrayList<String>()
 
     ConfigurableFileTree memberTomls = project.fileTree(rustDir)
     memberTomls.include('**/Cargo.toml')
     memberTomls.exclude('Cargo.toml', 'target/**', 'container/**', 'build/**', 'examples/build/**')
-    workspace = new CargoWorkspace(
-        rustDir, memberTomls.files.sort { File f -> f.absolutePath }, selectedPkg, onlyFeatures)
-
-    modelProtoDirs = [
-      'model/pipeline/src/main/proto',
-      'model/fn-execution/src/main/proto',
-      'model/job-management/src/main/proto',
-    ].collect { String path -> new File(project.rootDir, path) }
-    workspaceRootFiles = [
-      new File(rustDir, 'Cargo.toml'),
-      new File(rustDir, 'Cargo.lock'),
-      new File(project.rootDir, 'gradle.properties'),
-    ]
+    workspace = new CargoWorkspace(memberTomls.files)
   }
 
   /** Registers an Exec task that runs {@code cargo <args>} in the workspace root. */
-  TaskProvider<Exec> cargoTask(String name, String taskGroup, String text, List<String> args) {
+  TaskProvider<Exec> cargoTask(
+      String name, String taskGroup, String text, List<String> args, boolean usesCargoLock = true) {
+    Map<String, String> env = versions.cargoEnv()
     return project.tasks.register(name, Exec) { Exec task ->
       task.group = taskGroup
       task.description = text
       task.workingDir(rustDir)
+      task.environment(env)
       task.commandLine(['cargo'] + args)
+      // Cargo owns incremental rebuild checks and target/state tracking.
+      task.outputs.upToDateWhen { false }
+      if (usesCargoLock) {
+        task.usesService(cargoLock)
+      }
     }
   }
 
-  /** The crates of the default {@code test}: all but the benchmark crates. */
-  List<String> defaultPackages() {
-    List<String> benchmarks = extension.benchmarkPackages.get()
-    return workspace.topoOrder.findAll { String pkg -> !(pkg in benchmarks) }
+  /** Returns configured benchmark crate names in sorted order. */
+  List<String> benchmarkPackages() {
+    return extension.benchmarkPackages.get().toList().sort()
   }
 
-  /** The test, bench and example files of a crate, without the Python suites in them. */
-  List<ConfigurableFileTree> testInputFiles(String pkg) {
-    return workspace.testInputDirs(pkg).collect { File dir ->
-      ConfigurableFileTree tree = project.fileTree(dir)
-      tree.exclude('python/**', '**/__pycache__/**', '**/.pytest_cache/**')
-      return tree
-    }
-  }
-
-  /** The library and test inputs of these crates. */
-  List<Object> libAndTestInputs(Collection<String> packages) {
-    List<Object> inputs = []
-    packages.each { String pkg ->
-      inputs.addAll(workspace.libInputFiles(pkg))
-      inputs.addAll(testInputFiles(pkg))
-    }
-    return inputs
+  /** Returns {@code --exclude <pkg>} flags for every configured benchmark crate in sorted order. */
+  List<String> benchmarkExcludes() {
+    return benchmarkPackages().collectMany { String pkg -> ['--exclude', pkg] }
   }
 
   /** A file in the build directory of the project. */
@@ -124,9 +143,89 @@ class RustSdkBuild {
     return new File(project.layout.buildDirectory.get().asFile, path)
   }
 
-  /** Writes the stamp file that marks a task with no other output as done. */
-  static void writeStamp(File stampFile, String text = 'ok\n') {
-    stampFile.parentFile.mkdirs()
-    stampFile.text = text
+  /** Returns whether {@code osName} identifies Windows (excluding Darwin). */
+  static boolean isWindowsOs(String osName) {
+    String lowerOs = (osName ?: '').toLowerCase(Locale.ROOT)
+    return !lowerOs.contains('darwin') && lowerOs.contains('win')
+  }
+
+  /** Resolves {@code path} against {@code baseDir} unless it is already absolute. */
+  @PackageScope
+  static File resolveFile(File baseDir, String path) {
+    File f = new File(path)
+    return f.isAbsolute() ? f : new File(baseDir, path)
+  }
+
+  /** Returns the value of {@code name} from {@code env}, matching case-insensitively on Windows. */
+  static String lookupEnv(Map<String, String> env, String name, boolean isWindows) {
+    if (!isWindows) {
+      return env[name]
+    }
+    for (Map.Entry<String, String> entry : env.entrySet()) {
+      if (entry.key != null && entry.key.equalsIgnoreCase(name)) {
+        return entry.value
+      }
+    }
+    return null
+  }
+
+  /**
+   * Returns whether {@code cargo-<subcommand>} is installed in {@code CARGO_HOME/bin} or on
+   * {@code PATH}, matching Cargo's subcommand search order.
+   */
+  static boolean isCargoSubcommandAvailable(
+      String subcommand,
+      File rustDir,
+      Map<String, String> env = System.getenv(),
+      String osName = System.getProperty('os.name') ?: '',
+      String userHome = System.getProperty('user.home') ?: '') {
+    boolean isWindows = isWindowsOs(osName)
+    String exeName = isWindows ? "cargo-${subcommand}.exe" : "cargo-${subcommand}"
+    List<File> searchDirs = []
+
+    String cargoHomeRaw = lookupEnv(env, 'CARGO_HOME', isWindows)
+    if (cargoHomeRaw) {
+      searchDirs.add(new File(resolveFile(rustDir, cargoHomeRaw), 'bin'))
+    } else {
+      String home = isWindows
+          ? (lookupEnv(env, 'USERPROFILE', true) ?: (userHome ?: lookupEnv(env, 'HOME', true)))
+          : (lookupEnv(env, 'HOME', false) ?: (userHome ?: lookupEnv(env, 'USERPROFILE', false)))
+      if (home) {
+        searchDirs.add(new File(new File(home, '.cargo'), 'bin'))
+      }
+    }
+
+    String rawPath = lookupEnv(env, 'PATH', isWindows)
+    if (rawPath) {
+      String pathSep = isWindows ? ';' : ':'
+      rawPath.split(Pattern.quote(pathSep)).each { String entry ->
+        String cleaned = entry.trim()
+        if (isWindows && cleaned.length() >= 2 && cleaned.startsWith('"') && cleaned.endsWith('"')) {
+          cleaned = cleaned.substring(1, cleaned.length() - 1)
+        }
+        if (!cleaned.isEmpty()) {
+          searchDirs.add(resolveFile(rustDir, cleaned))
+        }
+      }
+    }
+
+    return searchDirs.any { File dir ->
+      File candidate = new File(dir, exeName)
+      return candidate.isFile() && candidate.canExecute()
+    }
+  }
+
+  /** Builds the environment map for Rust test commands, preserving {@code JAVA_HOME}. */
+  static Map<String, String> testEnvironment(
+      BeamVersions versions,
+      Map<String, String> parentEnv = System.getenv(),
+      String javaHomeProp = System.getProperty('java.home'),
+      boolean isWindows = isWindowsOs(System.getProperty('os.name'))) {
+    Map<String, String> env = new LinkedHashMap<>(versions.cargoEnv())
+    String javaHome = lookupEnv(parentEnv, 'JAVA_HOME', isWindows) ?: javaHomeProp
+    if (javaHome) {
+      env.put('JAVA_HOME', javaHome)
+    }
+    return env
   }
 }

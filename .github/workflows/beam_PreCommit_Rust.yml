@@ -25,6 +25,7 @@ on:
       - 'model/**'
       - 'sdks/rust/**'
       - 'buildSrc/src/main/groovy/org/apache/beam/gradle/rust/**'
+      - 'buildSrc/src/test/groovy/org/apache/beam/gradle/rust/**'
       - 'buildSrc/build.gradle.kts'
       - 'release/**'
       - '.github/workflows/beam_PreCommit_Rust.yml'
@@ -35,6 +36,7 @@ on:
       - 'model/**'
       - 'sdks/rust/**'
       - 'buildSrc/src/main/groovy/org/apache/beam/gradle/rust/**'
+      - 'buildSrc/src/test/groovy/org/apache/beam/gradle/rust/**'
       - 'buildSrc/build.gradle.kts'
       - 'release/trigger_all_tests.json'
       - '.github/trigger_files/beam_PreCommit_Rust.json'
@@ -95,4 +97,4 @@ jobs:
       - name: run Rust PreCommit tasks
         uses: $/.github/actions/gradle-command-self-hosted-action
         with:
-          gradle-command: :sdks:rust:check :sdks:rust:build :sdks:rust:test
+          gradle-command: :buildSrc:test :sdks:rust:check :sdks:rust:build :sdks:rust:test
