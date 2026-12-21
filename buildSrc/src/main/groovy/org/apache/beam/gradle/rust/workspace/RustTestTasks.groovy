@@ -18,239 +18,284 @@
 package org.apache.beam.gradle.rust.workspace
 
 import groovy.transform.CompileStatic
-import java.util.regex.Matcher
+import groovy.transform.PackageScope
 import org.apache.beam.gradle.rust.RustSdkBuild
 import org.gradle.api.GradleException
 import org.gradle.api.Task
-import org.gradle.api.logging.Logger
-import org.gradle.api.tasks.Exec
-import org.gradle.api.tasks.PathSensitivity
-import org.gradle.api.tasks.TaskProvider
 
 /**
- * The test tasks: one cacheable {@code test_<pkg>} task for each crate, {@code test} and
- * {@code testSummary}.
+ * The test tasks: {@code testWorkspace}, {@code testDoctests}, and {@code test}.
  *
- * <p>The inputs of {@code test_<pkg>} are the sources and tests of the crate, and the library
- * sources of the workspace crates that it depends on. A change to a test of one crate does
- * not run the tests of the crates that depend on it.
+ * <p>{@code testWorkspace} runs workspace tests with {@code cargo-nextest} when installed, falling
+ * back to {@code cargo test --tests}. {@code testDoctests} runs {@code cargo test --doc}.
  */
 @CompileStatic
 class RustTestTasks {
 
-  /** The test counts of one crate. */
-  private static class Counts {
-    int passed
-    int failed
-    int ignored
-    int filtered
-    String status
-  }
+  private static final List<String> PRE_TEST_TASKS = [
+    'clean',
+    'cleanWorkspace',
+    'cleanSdk',
+    'fmt',
+    'clippyFix',
+    'clippy',
+    'clippyLintReport',
+    'buildWorkspace',
+  ]
 
-  /** Writes to the console and keeps a copy, so that the task can count the results. */
-  private static class TeeOutputStream extends OutputStream {
-    final ByteArrayOutputStream captured = new ByteArrayOutputStream()
-
-    @Override
-    void write(int b) {
-      System.out.write(b)
-      captured.write(b)
-    }
-
-    @Override
-    void write(byte[] b, int off, int len) {
-      System.out.write(b, off, len)
-      captured.write(b, off, len)
-    }
-
-    @Override
-    void flush() {
-      System.out.flush()
-    }
-  }
+  /** Standard libtest flags emulated by {@code cargo nextest run} after {@code --}. */
+  private static final Set<String> NEXTEST_COMPATIBLE_FLAGS =
+      Collections.unmodifiableSet(['--nocapture', '--exact', '--ignored', '--include-ignored', '--skip'] as Set)
 
   static void register(RustSdkBuild build) {
-    Map<String, Counts> results = new LinkedHashMap<>()
-    Map<String, File> stampFiles = new LinkedHashMap<>()
-
-    // Each test task runs after the previous one, so cargo processes do not wait on
-    // target/.cargo-lock, and base crates run before the crates that depend on them.
-    String previousTask = 'clippy'
-    for (String pkg : build.workspace.topoOrder) {
-      stampFiles[pkg] = stampFile(build, pkg)
-      build.testTasks[pkg] = registerCrateTest(build, pkg, previousTask, stampFiles[pkg], results)
-      previousTask = "test_${pkg}".toString()
-    }
-    registerSummary(build, results, stampFiles)
+    registerTestWorkspace(build)
+    registerTestDoctests(build)
     registerTest(build)
   }
 
-  private static File stampFile(RustSdkBuild build, String pkg) {
-    boolean ownFeatures = build.selectedPkg == pkg && build.onlyFeatures != null
-    String featureSuffix = ownFeatures
-        ? "-features-${build.onlyFeatures.replaceAll('[^a-zA-Z0-9_-]', '_')}" : ''
-    String filterSuffix = build.testArgs ? '-filtered' : ''
-    return build.buildFile("test-results/cargo/${pkg}/test${featureSuffix}${filterSuffix}.txt")
-  }
-
-  private static TaskProvider<Exec> registerCrateTest(
-      RustSdkBuild build, String pkg, String runAfter, File stampFile, Map<String, Counts> results) {
-    List<String> testArgs = build.testArgs
-    List<String> featureScope = build.selectedPkg == pkg ? build.featureScope : new ArrayList<String>()
-    Set<String> closure = build.workspace.crateClosure[pkg]
-
-    return build.project.tasks.register("test_${pkg}".toString(), Exec) { Exec task ->
-      task.group = 'Verification'
-      task.description = "Run cargo test for ${pkg}"
-      task.workingDir(build.rustDir)
-      task.commandLine(['cargo', 'test', '-p', pkg] + featureScope + build.noFailFast +
-          (testArgs ? ['--'] + testArgs : new ArrayList<String>()))
-      task.ignoreExitValue = true
-      task.finalizedBy('testSummary')
-      task.mustRunAfter(runAfter, 'buildWorkspace')
-
-      task.inputs.property('pkg', pkg)
-      task.inputs.property('beamSdkVersion', build.versions.sdkVersion)
-      task.inputs.property('beamReleaseVersion', build.versions.releaseVersion)
-      task.inputs.property('featureScope', featureScope)
-      task.inputs.property('testArgs', testArgs)
-      task.inputs.files(build.workspaceRootFiles).withPathSensitivity(PathSensitivity.RELATIVE)
-      if ('apache-beam-model' in closure) {
-        task.inputs.files(build.modelProtoDirs).withPathSensitivity(PathSensitivity.RELATIVE)
-      }
-      closure.each { String dep ->
-        task.inputs.files(build.workspace.libInputFiles(dep)).withPathSensitivity(PathSensitivity.RELATIVE)
-      }
-      task.inputs.files(build.testInputFiles(pkg)).withPathSensitivity(PathSensitivity.RELATIVE)
-
-      task.outputs.file(stampFile)
-      task.outputs.upToDateWhen { testArgs.isEmpty() && readStamp(stampFile) != null }
-      task.outputs.cacheIf { testArgs.isEmpty() }
-
-      TeeOutputStream output = new TeeOutputStream()
-      task.doFirst {
-        output.captured.reset()
-        task.standardOutput = output
-      }
-      task.doLast {
-        Counts counts = countResults(output.captured.toString('UTF-8'), testArgs.isEmpty())
-        task.logger.lifecycle("Total for ${pkg}: ${counts.passed} passed; ${counts.failed} failed; " +
-            "${counts.ignored} ignored; ${counts.filtered} filtered out")
-        int exitCode = task.executionResult.get().exitValue
-        counts.status = exitCode == 0 ? 'EXECUTED' : 'FAILED'
-        results[pkg] = counts
-        if (exitCode != 0) {
-          stampFile.delete()
-          task.executionResult.get().assertNormalExitValue()
-        }
-        RustSdkBuild.writeStamp(stampFile, "passed=${counts.passed} failed=${counts.failed} " +
-            "ignored=${counts.ignored} filtered=${counts.filtered}\n")
-      }
-    }
-  }
-
-  /** Adds the {@code test result:} lines of the cargo output. */
-  private static Counts countResults(String output, boolean noFilter) {
-    Counts total = new Counts()
-    Matcher m = (output =~
-        /test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out/)
-    while (m.find()) {
-      int filtered = m.group(4) as int
-      // A test that runs its own binary with `--exact` prints a second line with a filter.
-      if (noFilter && filtered > 0) {
-        continue
-      }
-      total.passed += m.group(1) as int
-      total.failed += m.group(2) as int
-      total.ignored += m.group(3) as int
-      total.filtered += filtered
-    }
-    return total
-  }
-
-  /** Reads the counts of a stamp file, or null if the file has none. */
-  private static Counts readStamp(File stampFile) {
-    if (!stampFile.isFile()) {
+  /** Parses {@code -PtestConcurrency}, returning null when unset and rejecting non-positive values. */
+  @PackageScope
+  static Integer parseTestConcurrency(Object rawProp) {
+    if (rawProp == null) {
       return null
     }
-    Matcher m = (stampFile.text =~ /passed=(\d+)\s+failed=(\d+)\s+ignored=(\d+)\s+filtered=(\d+)/)
-    if (!m.find()) {
-      return null
+    String raw = rawProp.toString().trim()
+    int concurrency
+    try {
+      concurrency = Integer.parseInt(raw)
+    } catch (NumberFormatException e) {
+      throw new GradleException(
+          "Invalid -PtestConcurrency='${raw}': expected a positive integer", e)
     }
-    return new Counts(
-        passed: m.group(1) as int,
-        failed: m.group(2) as int,
-        ignored: m.group(3) as int,
-        filtered: m.group(4) as int)
+    if (concurrency < 1) {
+      throw new GradleException(
+          "Invalid -PtestConcurrency='${raw}': expected a positive integer")
+    }
+    return concurrency
   }
 
-  private static void registerSummary(
-      RustSdkBuild build, Map<String, Counts> results, Map<String, File> stampFiles) {
-    build.project.tasks.register('testSummary') { Task task ->
+  /** Parses {@code -PtestRunner}, accepting {@code auto} (default), {@code nextest}, or {@code cargo}. */
+  @PackageScope
+  static String parseTestRunner(Object rawProp) {
+    if (rawProp == null) {
+      return 'auto'
+    }
+    String mode = rawProp.toString().trim().toLowerCase(Locale.ROOT)
+    if (!(mode in ['auto', 'nextest', 'cargo'])) {
+      throw new GradleException(
+          "Invalid -PtestRunner='${rawProp}': expected 'auto', 'nextest', or 'cargo'")
+    }
+    return mode
+  }
+
+  /** Returns whether every {@code -PtestArgs} token is accepted by {@code cargo nextest run --}. */
+  @PackageScope
+  static boolean areTestArgsNextestCompatible(List<String> testArgs) {
+    return testArgs.every { String arg ->
+      !arg.startsWith('-') || arg in NEXTEST_COMPATIBLE_FLAGS || arg.startsWith('--skip=')
+    }
+  }
+
+  /** Returns whether the {@code CI} environment variable marks a CI build. */
+  @PackageScope
+  static boolean isCiEnv(
+      Map<String, String> env = System.getenv(),
+      boolean isWindows = RustSdkBuild.isWindowsOs(System.getProperty('os.name'))) {
+    String raw = RustSdkBuild.lookupEnv(env, 'CI', isWindows)?.trim()
+    return raw && !raw.equalsIgnoreCase('false') && raw != '0'
+  }
+
+  /** Decides whether to run {@code cargo-nextest} or fall back to {@code cargo test}. */
+  @PackageScope
+  static boolean shouldUseNextest(
+      String runnerMode, boolean nextestAvailable, String nextestFilter, List<String> testArgs) {
+    if (runnerMode == 'cargo') {
+      if (nextestFilter != null) {
+        throw new GradleException(
+            '-PnextestFilter requires cargo-nextest (cannot combine with -PtestRunner=cargo)')
+      }
+      return false
+    }
+    if (runnerMode == 'nextest') {
+      if (!nextestAvailable) {
+        throw new GradleException(
+            'cargo-nextest requested with -PtestRunner=nextest, ' +
+                'but cargo-nextest was not found on PATH or in CARGO_HOME/bin')
+      }
+      return true
+    }
+    if (nextestFilter != null) {
+      if (!nextestAvailable) {
+        throw new GradleException(
+            '-PnextestFilter requires cargo-nextest, ' +
+                'but cargo-nextest was not found on PATH or in CARGO_HOME/bin')
+      }
+      return true
+    }
+    return nextestAvailable && areTestArgsNextestCompatible(testArgs)
+  }
+
+  private static List<String> withCargoTestThreads(List<String> testArgs, Integer testConcurrency) {
+    List<String> trailing = new ArrayList<>(testArgs)
+    if (testConcurrency != null &&
+        !trailing.any { String arg -> arg == '--test-threads' || arg.startsWith('--test-threads=') }) {
+      trailing.add("--test-threads=${testConcurrency}".toString())
+    }
+    return trailing
+  }
+
+  /** Builds the {@code cargo nextest run} or {@code cargo test --tests} command for {@code testWorkspace}. */
+  @PackageScope
+  static List<String> buildTestCommand(
+      boolean useNextest,
+      boolean useCiProfile,
+      String selectedPkg,
+      List<String> workspaceScope,
+      List<String> benchmarkExcludes,
+      List<String> featureScope,
+      String nextestFilter,
+      List<String> noFailFast,
+      Integer testConcurrency,
+      List<String> testArgs) {
+    List<String> scope = selectedPkg != null
+        ? (['-p', selectedPkg] + featureScope)
+        : (workspaceScope + benchmarkExcludes)
+    if (useNextest) {
+      List<String> cmd = ['cargo', 'nextest', 'run']
+      if (useCiProfile) {
+        cmd.addAll(['--profile', 'ci'])
+      }
+      cmd.addAll(scope)
+      if (nextestFilter != null) {
+        cmd.addAll(['-E', nextestFilter])
+      }
+      cmd.add('--no-tests=pass')
+      cmd.addAll(noFailFast)
+      if (testConcurrency != null) {
+        cmd.add("--test-threads=${testConcurrency}".toString())
+      }
+      if (!testArgs.isEmpty()) {
+        cmd.add('--')
+        cmd.addAll(testArgs)
+      }
+      return cmd
+    }
+    List<String> cmd = ['cargo', 'test'] + scope + ['--tests'] + noFailFast
+    List<String> trailing = withCargoTestThreads(testArgs, testConcurrency)
+    if (!trailing.isEmpty()) {
+      cmd.add('--')
+      cmd.addAll(trailing)
+    }
+    return cmd
+  }
+
+  /** Builds the {@code cargo test --doc} command for {@code testDoctests}. */
+  @PackageScope
+  static List<String> buildDoctestCommand(
+      String selectedPkg,
+      List<String> workspaceScope,
+      List<String> benchmarkExcludes,
+      List<String> featureScope,
+      List<String> noFailFast,
+      Integer testConcurrency,
+      List<String> testArgs) {
+    List<String> scope = selectedPkg != null
+        ? (['-p', selectedPkg] + featureScope)
+        : (workspaceScope + benchmarkExcludes)
+    List<String> cmd = ['cargo', 'test', '--doc'] + scope + noFailFast
+    List<String> trailing = withCargoTestThreads(testArgs, testConcurrency)
+    if (!trailing.isEmpty()) {
+      cmd.add('--')
+      cmd.addAll(trailing)
+    }
+    return cmd
+  }
+
+  private static void validateSelectedPkg(RustSdkBuild build) {
+    String pkg = build.selectedPkg
+    if (pkg != null && !build.workspace.crateDir.containsKey(pkg)) {
+      throw new GradleException("Unknown Rust workspace package '${pkg}'. " +
+          "Available packages: ${build.workspace.packages.join(', ')}")
+    }
+  }
+
+  private static void registerTestWorkspace(RustSdkBuild build) {
+    build.project.tasks.register('testWorkspace', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
       task.group = 'Verification'
-      task.description = 'Print the aggregated per-crate test summary'
-      task.mustRunAfter(build.testTasks.values())
+      task.description = 'Run Rust unit and integration tests with cargo-nextest (falls back to cargo test)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter(PRE_TEST_TASKS)
+      task.outputs.upToDateWhen { false }
       task.doLast {
-        List<String> packages = build.selectedPkg != null ? [build.selectedPkg] : build.defaultPackages()
-        Map<String, Counts> rows = new LinkedHashMap<>()
-        packages.each { String pkg ->
-          Counts counts = results[pkg]
-          if (counts == null && stampFiles[pkg] != null) {
-            counts = readStamp(stampFiles[pkg])
-            if (counts != null) {
-              counts.status = 'UP-TO-DATE'
-            }
-          }
-          if (counts != null) {
-            rows[pkg] = counts
-          }
+        validateSelectedPkg(build)
+        Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
+        String runnerMode = parseTestRunner(build.project.findProperty('testRunner'))
+        boolean nextestAvailable = RustSdkBuild.isCargoSubcommandAvailable('nextest', build.rustDir)
+        boolean useNextest = shouldUseNextest(runnerMode, nextestAvailable, build.nextestFilter, build.testArgs)
+        if (!useNextest && runnerMode == 'auto' && !nextestAvailable) {
+          task.logger.lifecycle(
+              'cargo-nextest not found; falling back to cargo test ' +
+                  '(install cargo-nextest for parallel cross-crate test execution)')
         }
-        printSummary(task.logger, rows)
+        boolean useCiProfile = useNextest && isCiEnv() && new File(build.rustDir, '.config/nextest.toml').isFile()
+        List<String> cmd = buildTestCommand(
+            useNextest,
+            useCiProfile,
+            build.selectedPkg,
+            build.workspaceScope,
+            build.benchmarkExcludes(),
+            build.featureScope,
+            build.nextestFilter,
+            build.noFailFast,
+            testConcurrency,
+            build.testArgs)
+        task.execCargo(build.rustDir, RustSdkBuild.testEnvironment(build.versions), cmd)
       }
     }
   }
 
-  private static void printSummary(Logger logger, Map<String, Counts> rows) {
-    if (rows.isEmpty()) {
-      return
+  private static void registerTestDoctests(RustSdkBuild build) {
+    build.project.tasks.register('testDoctests', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Run Rust documentation tests (cargo test --doc)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter(PRE_TEST_TASKS)
+      task.mustRunAfter('testWorkspace')
+      task.onlyIf {
+        if (build.nextestFilter != null) {
+          return false
+        }
+        if (build.selectedPkg != null) {
+          // Run doLast on unknown packages so validateSelectedPkg reports the error.
+          return !build.workspace.crateDir.containsKey(build.selectedPkg) ||
+              build.workspace.hasDoctests(build.selectedPkg)
+        }
+        return build.workspace.hasAnyDoctests(build.benchmarkPackages())
+      }
+      task.outputs.upToDateWhen { false }
+      task.doLast {
+        validateSelectedPkg(build)
+        Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
+        List<String> cmd = buildDoctestCommand(
+            build.selectedPkg,
+            build.workspaceScope,
+            build.benchmarkExcludes(),
+            build.featureScope,
+            build.noFailFast,
+            testConcurrency,
+            build.testArgs)
+        task.execCargo(build.rustDir, RustSdkBuild.testEnvironment(build.versions), cmd)
+      }
     }
-    int nameWidth = Math.max(28, rows.keySet().collect { String pkg -> pkg.length() }.max() + 2)
-    String separator = '-' * (nameWidth + 46)
-    String rowFormat = "%-${nameWidth}s %8d %8d %9d %10d"
-    logger.lifecycle(separator)
-    logger.lifecycle(String.format("%-${nameWidth}s %8s %8s %9s %10s   %s",
-        'Crate', 'Passed', 'Failed', 'Ignored', 'Filtered', 'Status'))
-    logger.lifecycle(separator)
-    rows.each { String pkg, Counts c ->
-      logger.lifecycle(String.format("${rowFormat}   %s", pkg, c.passed, c.failed, c.ignored, c.filtered, c.status))
-    }
-    logger.lifecycle(separator)
-    logger.lifecycle(String.format(rowFormat,
-        "Total (${rows.size()} ${rows.size() == 1 ? 'crate' : 'crates'})".toString(),
-        rows.values().sum { Counts c -> c.passed },
-        rows.values().sum { Counts c -> c.failed },
-        rows.values().sum { Counts c -> c.ignored },
-        rows.values().sum { Counts c -> c.filtered }))
-    logger.lifecycle(separator)
   }
 
   private static void registerTest(RustSdkBuild build) {
     build.project.tasks.register('test') { Task task ->
       task.group = 'Verification'
-      task.description = 'Run tests (the workspace, or one crate with -Ppkg=<crate>; ' +
-          '-PtestArgs=<args> after --; --continue runs every test binary)'
-      task.finalizedBy('testSummary')
-      String pkg = build.selectedPkg
-      if (pkg == null) {
-        task.dependsOn(build.project.provider {
-          build.defaultPackages().collect { String name -> build.testTasks[name] }
-        })
-      } else if (build.testTasks.containsKey(pkg)) {
-        task.dependsOn(build.testTasks[pkg])
-      } else {
-        throw new GradleException("Unknown Rust workspace package '${pkg}'. " +
-            "Available packages: ${build.workspace.topoOrder.join(', ')}")
-      }
+      task.description = 'Run tests (workspace or -Ppkg=<crate>; -PnextestFilter=<expr> for nextest filtersets; ' +
+          '-PtestArgs=<args> after --; -PtestConcurrency=<n>; -PtestRunner=auto|nextest|cargo; --continue)'
+      task.dependsOn('testWorkspace', 'testDoctests')
+      task.doFirst { validateSelectedPkg(build) }
     }
   }
 }
