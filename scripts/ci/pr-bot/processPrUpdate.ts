@@ -43,8 +43,6 @@ const {
   NO_MATCHING_LABEL,
   PATH_TO_CONFIG_FILE,
   PENDING_REVIEW_QUEUE_LABEL,
-  READY_FOR_HUMAN_LABEL,
-  REVIEWED_BY_GEMINI_LABEL,
   REPO_OWNER,
   REPO,
   SLOW_REVIEW_LABEL,
@@ -260,7 +258,9 @@ export async function handleReadyForReview(
     return;
   }
 
-  await runProcessPull(pull, reviewerConfig, stateClient);
+  await runProcessPull(pull, reviewerConfig, stateClient, {
+    resetAutomatedReviewGraceTimer: true,
+  });
 }
 
 export interface ReviewRequestedDeps {
@@ -401,57 +401,6 @@ export async function recordManualReviewRequest(
 }
 
 /*
- * Clears any stale `reviewed-by-gemini` label left over from a draft review
- * when `ready-for-human` is absent so Gate 2 holds silently behind its 2-hour
- * grace timer while automatic Gemini review runs.
- */
-export async function clearStaleReviewedByGeminiLabel(
-  pull: any,
-  removeLabelFn?: (pullNumber: number, labelName: string) => Promise<void>
-): Promise<boolean> {
-  if (
-    !pull ||
-    pull.draft ||
-    pull.state?.toLowerCase() !== "open" ||
-    hasLabel(pull, READY_FOR_HUMAN_LABEL) ||
-    !hasLabel(pull, REVIEWED_BY_GEMINI_LABEL)
-  ) {
-    return false;
-  }
-  const removeLabel =
-    removeLabelFn ??
-    (async (pullNumber: number, labelName: string) => {
-      await getGitHubClient().rest.issues.removeLabel({
-        owner: REPO_OWNER,
-        repo: REPO,
-        issue_number: pullNumber,
-        name: labelName,
-      });
-    });
-  let removed = false;
-  try {
-    await removeLabel(pull.number, REVIEWED_BY_GEMINI_LABEL);
-    removed = true;
-  } catch (err: any) {
-    if (err?.status === 404) {
-      removed = true;
-    } else {
-      console.log(
-        `Unable to remove stale '${REVIEWED_BY_GEMINI_LABEL}' label on PR ${pull.number} (best effort): ${err}`
-      );
-    }
-  }
-  if (removed) {
-    pull.labels = (pull.labels || []).filter(
-      (l: any) =>
-        (typeof l === "string" ? l : l?.name || "").toLowerCase() !==
-        REVIEWED_BY_GEMINI_LABEL.toLowerCase()
-    );
-  }
-  return removed;
-}
-
-/*
  * When a PR is marked as draft, set the next action state to Author
  */
 async function setNextActionAuthor(
@@ -555,7 +504,6 @@ async function processPrUpdate() {
         await setNextActionAuthor(payload, pull, stateClient);
       } else if (action === "ready_for_review") {
         console.log("Processing ready_for_review action");
-        await clearStaleReviewedByGeminiLabel(pull);
         // If reviewers are already assigned, shift attention back to them.
         // Otherwise, try to assign initial reviewers immediately unless PRs are
         // waiting in pending-review-queue (in which case defer to the prioritized sweep).

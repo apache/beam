@@ -46,7 +46,7 @@ const AUTHOR_ATTESTATION_CHECKED_REGEX =
   /^ {0,3}[-*+][ \t]+\[[xX]\][ \t]+I,[ \t]*the PR author,[ \t]*have personally reviewed every line of this PR\.?[ \t]*$/im;
 
 const GATE_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
-const AUTOMATED_REVIEW_FALLBACK_GRACE_MS = 2 * 60 * 60 * 1000;
+const AUTOMATED_REVIEW_GRACE_MS = 2 * 60 * 60 * 1000;
 
 export interface ProcessPullDeps {
   githubClient?: any;
@@ -71,6 +71,7 @@ export interface ProcessPullDeps {
   approvedByFn?: (pull: any) => Promise<string[]>;
   getPrFilesFn?: (pullNumber: number) => Promise<string[]>;
   closePrFn?: (pullNumber: number) => Promise<void>;
+  resetAutomatedReviewGraceTimer?: boolean;
   nowMs?: number;
 }
 
@@ -1014,6 +1015,9 @@ export async function processPull(
 
     // Gate 2: Require the `ready-for-human` label (applied by Gemini review when
     // 0 Critical/High/Medium findings remain, or by a committer) for all human PRs.
+    // Apply a 2-hour grace window from the first Gate 2 hold (or ready_for_review
+    // transition) before posting any Gate 2 reminder so automatic Gemini review
+    // has time to run without pr-bot mutating Gemini's labels or commenting early.
     if (!isBotPr && !github.hasLabel(pull, READY_FOR_HUMAN_LABEL)) {
       console.log(
         `PR ${pull.number}: holding reviewer assignment until '${READY_FOR_HUMAN_LABEL}' label is present`
@@ -1021,40 +1025,46 @@ export async function processPull(
       let stateChanged =
         (await clearPendingQueueLabelAndFields(pull, prState, removeLabel)) ||
         stateDirty;
-      if (!prState.firstAwaitingAutomatedReviewAt) {
+      if (
+        deps.resetAutomatedReviewGraceTimer ||
+        !prState.firstAwaitingAutomatedReviewAt
+      ) {
         prState.firstAwaitingAutomatedReviewAt = nowMs;
         stateChanged = true;
       }
-      const hasReviewedByGemini = github.hasLabel(
-        pull,
-        REVIEWED_BY_GEMINI_LABEL
-      );
-      if (hasReviewedByGemini) {
-        if (
-          !prState.lastAutomatedReviewCommentAt ||
-          nowMs - prState.lastAutomatedReviewCommentAt >=
+      const pastGraceWindow =
+        nowMs - prState.firstAwaitingAutomatedReviewAt >=
+        AUTOMATED_REVIEW_GRACE_MS;
+      if (pastGraceWindow) {
+        const hasReviewedByGemini = github.hasLabel(
+          pull,
+          REVIEWED_BY_GEMINI_LABEL
+        );
+        if (hasReviewedByGemini) {
+          if (
+            !prState.lastAutomatedReviewCommentAt ||
+            nowMs - prState.lastAutomatedReviewCommentAt >=
+              GATE_REMINDER_INTERVAL_MS
+          ) {
+            await addPrComment(
+              pull.number,
+              commentStrings.awaitingAutomatedReview(true)
+            );
+            prState.lastAutomatedReviewCommentAt = nowMs;
+            stateChanged = true;
+          }
+        } else if (
+          !prState.lastAutomatedReviewFallbackCommentAt ||
+          nowMs - prState.lastAutomatedReviewFallbackCommentAt >=
             GATE_REMINDER_INTERVAL_MS
         ) {
           await addPrComment(
             pull.number,
-            commentStrings.awaitingAutomatedReview(true)
+            commentStrings.awaitingAutomatedReview(false)
           );
-          prState.lastAutomatedReviewCommentAt = nowMs;
+          prState.lastAutomatedReviewFallbackCommentAt = nowMs;
           stateChanged = true;
         }
-      } else if (
-        nowMs - prState.firstAwaitingAutomatedReviewAt >=
-          AUTOMATED_REVIEW_FALLBACK_GRACE_MS &&
-        (!prState.lastAutomatedReviewFallbackCommentAt ||
-          nowMs - prState.lastAutomatedReviewFallbackCommentAt >=
-            GATE_REMINDER_INTERVAL_MS)
-      ) {
-        await addPrComment(
-          pull.number,
-          commentStrings.awaitingAutomatedReview(false)
-        );
-        prState.lastAutomatedReviewFallbackCommentAt = nowMs;
-        stateChanged = true;
       }
       if (stateChanged) {
         await stateClient.writePrState(pull.number, prState);
