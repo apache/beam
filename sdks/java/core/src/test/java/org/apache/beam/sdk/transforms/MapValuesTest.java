@@ -21,6 +21,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
@@ -35,6 +36,7 @@ import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptors;
@@ -159,10 +161,30 @@ public class MapValuesTest {
 
     @SuppressWarnings("unchecked")
     DirectWindowedElementFn<KV<String, Integer>, KV<String, Double>> directFn =
-        (DirectWindowedElementFn<KV<String, Integer>, KV<String, Double>>) capturedDoFn.get();
+        (DirectWindowedElementFn<KV<String, Integer>, KV<String, Double>>)
+            SerializableUtils.clone(capturedDoFn.get());
     WindowedValue<KV<String, Double>> out =
         directFn.processElementDirect(WindowedValues.valueInGlobalWindow(KV.of("three", 3)));
     assertNotNull(out);
     assertEquals(KV.of("three", 6.0d), out.getValue());
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes", "nullness"})
+  public void testMapValuesExceptionsWithoutViaFailsFast() {
+    MapValues<Object, Object, Double> withoutVia =
+        (MapValues) MapValues.into(TypeDescriptors.doubles());
+    assertThrows(
+        NullPointerException.class, () -> withoutVia.exceptionsInto(TypeDescriptors.strings()));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            withoutVia.exceptionsVia(
+                new InferableFunction<WithFailures.ExceptionElement<KV<Object, Object>>, String>() {
+                  @Override
+                  public String apply(WithFailures.ExceptionElement<KV<Object, Object>> input) {
+                    return input.exception().getMessage();
+                  }
+                }));
   }
 }

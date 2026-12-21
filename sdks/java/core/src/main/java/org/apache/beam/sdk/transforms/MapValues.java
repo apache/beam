@@ -19,7 +19,6 @@ package org.apache.beam.sdk.transforms;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import org.apache.beam.sdk.transforms.Contextful.Fn;
 import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
@@ -105,7 +104,7 @@ public class MapValues<K, V1, V2>
       TypeDescriptor<FailureT> failureTypeDescriptor) {
     return new SimpleMapWithFailures<>(
         "MapValuesWithFailures",
-        asContextful(),
+        checkNotNull(fn, "Must specify a function on MapValues using .via()"),
         getKvTypeDescriptor(),
         null,
         failureTypeDescriptor);
@@ -145,16 +144,10 @@ public class MapValues<K, V1, V2>
       InferableFunction<ExceptionElement<KV<K, V1>>, FailureT> exceptionHandler) {
     return new SimpleMapWithFailures<>(
         "MapValuesWithFailures",
-        asContextful(),
+        checkNotNull(fn, "Must specify a function on MapValues using .via()"),
         getKvTypeDescriptor(),
         exceptionHandler,
         exceptionHandler.getOutputTypeDescriptor());
-  }
-
-  @RequiresNonNull("fn")
-  private Contextful<Fn<KV<K, V1>, KV<K, V2>>> asContextful() {
-    ProcessFunction<KV<K, V1>, KV<K, V2>> mapFn = this.fn;
-    return Contextful.fn((element, c) -> mapFn.apply(element), Requirements.empty());
   }
 
   @Override

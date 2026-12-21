@@ -26,6 +26,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * {@link MapElements} and {@link Filter}) so runners can invoke element processing directly without
  * {@link org.apache.beam.sdk.transforms.reflect.DoFnInvoker} or {@link DoFn.OutputReceiver}
  * dispatch frames.
+ *
+ * <p>Implementations must not rely on side inputs, state or timers, window observation
+ * (multi-window {@link WindowedValue}s are passed unexploded), or lifecycle hooks ({@code @Setup},
+ * {@code @StartBundle}, {@code @FinishBundle}, {@code @Teardown}, {@code @OnWindowExpiration}), as
+ * runners invoking {@link #processElementDirect} may bypass {@code DoFnInvoker} and bundle
+ * lifecycle dispatch.
  */
 @Internal
 public interface DirectWindowedElementFn<InputT, OutputT> {

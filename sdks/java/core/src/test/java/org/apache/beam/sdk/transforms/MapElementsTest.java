@@ -27,6 +27,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -55,6 +56,7 @@ import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.DisplayDataEvaluator;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
@@ -694,7 +696,7 @@ public class MapElementsTest implements Serializable {
 
     @SuppressWarnings("unchecked")
     DirectWindowedElementFn<Integer, String> directFn =
-        (DirectWindowedElementFn<Integer, String>) capturedDoFn.get();
+        (DirectWindowedElementFn<Integer, String>) SerializableUtils.clone(capturedDoFn.get());
     Context otel = Context.root().with(ContextKey.named("k"), "v");
     WindowedValue<Integer> elem =
         WindowedValues.of(
@@ -731,5 +733,34 @@ public class MapElementsTest implements Serializable {
     assertEquals(elem.causedByDrain(), nullValueOut.causedByDrain());
     assertEquals(elem.getOpenTelemetryContext(), nullValueOut.getOpenTelemetryContext());
     assertEquals(elem.getValueKind(), nullValueOut.getValueKind());
+  }
+
+  @Test
+  public void testMapElementsContextfulDoesNotImplementDirectWindowedElementFn() {
+    Pipeline p = Pipeline.create();
+    PCollectionView<Integer> view = p.apply("Side", Create.of(10)).apply(View.asSingleton());
+    p.apply("Main", Create.of(1, 2))
+        .apply(
+            "MyContextfulMap",
+            MapElements.into(integers())
+                .via(
+                    fn(
+                        (Integer i, Fn.Context c) -> i + c.sideInput(view),
+                        requiresSideInputs(view))));
+
+    AtomicReference<DoFn<?, ?>> capturedDoFn = new AtomicReference<>();
+    p.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyContextfulMap/")
+                && node.getTransform() instanceof ParDo.MultiOutput) {
+              capturedDoFn.set(((ParDo.MultiOutput<?, ?>) node.getTransform()).getFn());
+            }
+          }
+        });
+
+    assertNotNull(capturedDoFn.get());
+    assertThat(capturedDoFn.get(), not(instanceOf(DirectWindowedElementFn.class)));
   }
 }

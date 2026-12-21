@@ -41,6 +41,7 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.ValueKind;
@@ -282,7 +283,7 @@ public class FilterTest implements Serializable {
 
     @SuppressWarnings("unchecked")
     DirectWindowedElementFn<Integer, Integer> directFn =
-        (DirectWindowedElementFn<Integer, Integer>) capturedDoFn.get();
+        (DirectWindowedElementFn<Integer, Integer>) SerializableUtils.clone(capturedDoFn.get());
     Context otel = Context.root().with(ContextKey.named("k"), "v");
     WindowedValue<Integer> evenElem =
         WindowedValues.of(

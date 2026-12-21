@@ -203,12 +203,16 @@ public class Filter<T> extends PTransform<PCollection<T>, PCollection<T>> {
 
   @Override
   public PCollection<T> expand(PCollection<T> input) {
-    return input.apply(ParDo.of(new FilterDoFn())).setCoder(input.getCoder());
+    return input.apply(ParDo.of(new FilterDoFn<>(predicate))).setCoder(input.getCoder());
   }
 
-  private class FilterDoFn extends DoFn<T, T>
+  private static final class FilterDoFn<T> extends DoFn<T, T>
       implements DirectWindowedElementFn<T, T>, NameOverride {
-    private final ProcessFunction<T, Boolean> pred = predicate;
+    private final ProcessFunction<T, Boolean> pred;
+
+    private FilterDoFn(ProcessFunction<T, Boolean> pred) {
+      this.pred = pred;
+    }
 
     @Override
     public String getNameOverride() {
