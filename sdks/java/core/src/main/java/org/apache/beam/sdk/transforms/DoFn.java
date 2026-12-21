@@ -1048,6 +1048,7 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
    *       WindowedMultiOutputReceiver}, then it can be used to emit elements from {@link
    *       FinishBundle @FinishBundle} with explicit timestamp, window(s), and {@link PaneInfo}
    *       (passing {@code null} for any of these throws a {@link NullPointerException}).
+   *       A splittable {@link DoFn} cannot emit elements from {@link FinishBundle @FinishBundle}.
    * </ul>
    *
    * <p>Note that {@link FinishBundle @FinishBundle} is invoked before the runner commits the output
