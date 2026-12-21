@@ -42,6 +42,27 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pai
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public class IcebergFilter implements BeamSqlTableFilter {
+  /**
+   * Column {@link SqlTypeName}s whose literals {@link org.apache.beam.sdk.io.iceberg.FilterUtils}
+   * can convert in {@code SEARCH(Sarg)} predicates.
+   */
+  private static final ImmutableSet<SqlTypeName> SUPPORTED_SEARCH_COLUMN_TYPES =
+      ImmutableSet.of(
+          SqlTypeName.BOOLEAN,
+          SqlTypeName.TINYINT,
+          SqlTypeName.SMALLINT,
+          SqlTypeName.INTEGER,
+          SqlTypeName.BIGINT,
+          SqlTypeName.FLOAT,
+          SqlTypeName.REAL,
+          SqlTypeName.DOUBLE,
+          SqlTypeName.DECIMAL,
+          SqlTypeName.CHAR,
+          SqlTypeName.VARCHAR,
+          SqlTypeName.DATE,
+          SqlTypeName.TIME,
+          SqlTypeName.TIMESTAMP);
+
   private @Nullable List<RexNode> supported;
   private @Nullable List<RexNode> unsupported;
   private final List<RexNode> predicateCNF;
@@ -164,16 +185,16 @@ public class IcebergFilter implements BeamSqlTableFilter {
 
   /**
    * Calcite folds {@code IN} / {@code NOT IN} (and equivalent disjunctions) into {@code
-   * SEARCH(expr, Sarg[...])}. {@link
-   * org.apache.beam.sdk.extensions.sql.meta.provider.bigquery.BeamSqlUnparseContext} expands
-   * point-set and complemented point-set {@link Sarg}s back into {@code IN} / {@code NOT IN} /
-   * {@code =} / {@code <>} (and {@code IS NULL} when {@code nullAs == TRUE}), which {@link
-   * org.apache.beam.sdk.io.iceberg.FilterUtils} supports for bare column references.
+   * SEARCH(expr, Sarg[...])}. {@link IcebergTable} expands point-set and complemented point-set
+   * {@link Sarg}s back into {@code IN} / {@code NOT IN} / {@code =} / {@code <>} (and {@code IS
+   * NULL} when {@code nullAs == TRUE}), which {@link org.apache.beam.sdk.io.iceberg.FilterUtils}
+   * supports for bare column references of supported scalar types.
    */
   private Pair<Boolean, Integer> isSupportedSearch(RexCall searchCall) {
     List<RexNode> operands = searchCall.getOperands();
     if (operands.size() != 2
         || !(operands.get(0) instanceof RexInputRef)
+        || !SUPPORTED_SEARCH_COLUMN_TYPES.contains(operands.get(0).getType().getSqlTypeName())
         || !(operands.get(1) instanceof RexLiteral)
         || ((RexLiteral) operands.get(1)).getTypeName() != SqlTypeName.SARG) {
       return Pair.of(false, 0);

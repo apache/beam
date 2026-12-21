@@ -47,6 +47,7 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.ImmutableRangeSet;
 import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.Range;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.avatica.util.ByteString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelDataType;
@@ -66,6 +67,8 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableB
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.NlsString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.junit.Before;
 import org.junit.Rule;
@@ -426,6 +429,92 @@ public class IcebergFilterTest {
             ImmutableList.of(nameRef, rexBuilder.makeLiteral(true)));
     assertFalse(
         new IcebergFilter(Collections.singletonList(nonSargLiteral)).getNotSupported().isEmpty());
+
+    // 10. SEARCH on BINARY/VARBINARY column -> unsupported (FilterUtils doesn't support BINARY).
+    RelDataType varbinaryType =
+        typeFactory.createTypeWithNullability(
+            typeFactory.createSqlType(SqlTypeName.VARBINARY), true);
+    RexNode binaryRef = rexBuilder.makeInputRef(varbinaryType, 0);
+    Sarg<ByteString> binarySarg =
+        Sarg.of(
+            RexUnknownAs.UNKNOWN,
+            ImmutableRangeSet.<ByteString>builder()
+                .add(Range.singleton(new ByteString(new byte[] {0x01})))
+                .add(Range.singleton(new ByteString(new byte[] {0x02})))
+                .build());
+    RexNode binarySearchCall =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            binaryRef,
+            rexBuilder.makeSearchArgumentLiteral(binarySarg, varbinaryType));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(binarySearchCall)).getNotSupported().isEmpty());
+  }
+
+  @Test
+  public void testStringLiteralRoundTripWithSpecialCharsAndUnicode() {
+    Schema stringSchema = Schema.builder().addInt32Field("id").addStringField("name").build();
+    TestTableProvider provider = new TestTableProvider();
+    Table table =
+        Table.builder()
+            .name("TEST_STRINGS")
+            .comment("string table")
+            .schema(stringSchema)
+            .properties(
+                TableUtils.parseProperties(
+                    "{ " + PUSH_DOWN_OPTION + ": \"" + PushDownOptions.NONE + "\" }"))
+            .type("test")
+            .build();
+    provider.createTable(table);
+    BeamSqlEnv env =
+        BeamSqlEnv.builder(provider).setPipelineOptions(PipelineOptionsFactory.create()).build();
+
+    String sql =
+        "select * from TEST_STRINGS where name in ('José', 'Anne', 'O''Brien', 'a\\b', 'a\"b', '日本語') "
+            + "or id > 10";
+    BeamRelNode beamRelNode = env.parseQuery(sql);
+    assertThat(beamRelNode, instanceOf(BeamCalcRel.class));
+    BeamCalcRel calcRel = (BeamCalcRel) beamRelNode;
+    RexBuilder rexBuilder = calcRel.getCluster().getRexBuilder();
+    RexSimplify simplify = new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, RexUtil.EXECUTOR);
+    List<RexNode> predicates = calcRel.getProgram().normalize(rexBuilder, simplify).split().right;
+    assertTrue(
+        "Expected SEARCH(Sarg) node in normalized predicates, got: " + predicates,
+        predicates.stream().anyMatch(IcebergFilterTest::containsSearchNode));
+    IcebergFilter filter = new IcebergFilter(predicates);
+    assertTrue(filter.getNotSupported().isEmpty());
+
+    Map<String, Object> readConfig = new HashMap<>();
+    IcebergTable.putFilter(readConfig, stringSchema, filter);
+    String expr = (String) readConfig.get("filter");
+    assertThat(expr, notNullValue());
+
+    org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(stringSchema);
+    Expression converted = FilterUtils.convert(expr, icebergSchema);
+    Evaluator evaluator = new Evaluator(icebergSchema.asStruct(), converted);
+
+    for (String matching : ImmutableList.of("José", "Anne", "O'Brien", "a\\b", "a\"b", "日本語")) {
+      GenericRecord rec = GenericRecord.create(icebergSchema);
+      rec.setField("id", 1);
+      rec.setField("name", matching);
+      assertTrue("Expected match for " + matching + " in expr: " + expr, evaluator.eval(rec));
+    }
+    for (String nonMatching : ImmutableList.of("Jose", "Jos\\u00E9", "Other")) {
+      GenericRecord rec = GenericRecord.create(icebergSchema);
+      rec.setField("id", 1);
+      rec.setField("name", nonMatching);
+      assertFalse(
+          "Expected non-match for " + nonMatching + " in expr: " + expr, evaluator.eval(rec));
+    }
+  }
+
+  private static boolean containsSearchNode(RexNode node) {
+    if (!(node instanceof RexCall)) {
+      return false;
+    }
+    RexCall call = (RexCall) node;
+    return call.getKind() == SqlKind.SEARCH
+        || call.getOperands().stream().anyMatch(IcebergFilterTest::containsSearchNode);
   }
 
   @Test
