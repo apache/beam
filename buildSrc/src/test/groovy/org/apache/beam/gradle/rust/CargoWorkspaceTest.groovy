@@ -65,16 +65,84 @@ class CargoWorkspaceTest {
     File binOnlyToml = writeFile(root, 'bin-only/Cargo.toml', '[package]\nname = "crate-bin"\n')
     writeFile(root, 'bin-only/src/main.rs', 'fn main() {}\n')
 
-    CargoWorkspace ws = new CargoWorkspace([binOnlyToml, libDisabledToml, libCustomPathToml, libDefaultToml])
+    File autolibOffToml = writeFile(root, 'autolib-off/Cargo.toml', '''
+      [package]
+      name = "crate-autolib-off"
+      autolib = false
+    ''')
+    writeFile(root, 'autolib-off/src/lib.rs', '')
+
+    File autolibOnToml = writeFile(root, 'autolib-on/Cargo.toml', '''
+      [package]
+      name = "crate-autolib-on"
+      autolib = true
+    ''')
+    writeFile(root, 'autolib-on/src/lib.rs', '')
+
+    File autolibDottedInlineToml = writeFile(root, 'autolib-dotted/Cargo.toml', '''
+      package.name = "crate-autolib-dotted"
+      package.autolib = false
+    ''')
+    writeFile(root, 'autolib-dotted/src/lib.rs', '')
+
+    File autolibInlineToml = writeFile(root, 'autolib-inline/Cargo.toml', '''
+      package = { name = "crate-autolib-inline", autolib = false }
+    ''')
+    writeFile(root, 'autolib-inline/src/lib.rs', '')
+
+    File autolibExplicitToml = writeFile(root, 'autolib-explicit/Cargo.toml', '''
+      [package]
+      name = "crate-autolib-explicit"
+      autolib = false
+
+      [lib]
+      path = "src/custom.rs"
+    ''')
+
+    File bomToml = writeFile(root, 'bom/Cargo.toml', '\uFEFF[package]\nname = "crate-bom"\n')
+    writeFile(root, 'bom/src/lib.rs', '')
+
+    CargoWorkspace ws = new CargoWorkspace([
+      binOnlyToml,
+      libDisabledToml,
+      libCustomPathToml,
+      libDefaultToml,
+      autolibOffToml,
+      autolibOnToml,
+      autolibDottedInlineToml,
+      autolibInlineToml,
+      autolibExplicitToml,
+      bomToml,
+    ])
 
     assertEquals(new File(root, 'lib-default'), ws.crateDir['crate-lib'])
-    assertEquals(['crate-bin', 'crate-custom', 'crate-lib', 'crate-nodoc'], ws.packages)
+    assertEquals(
+        [
+          'crate-autolib-dotted',
+          'crate-autolib-explicit',
+          'crate-autolib-inline',
+          'crate-autolib-off',
+          'crate-autolib-on',
+          'crate-bin',
+          'crate-bom',
+          'crate-custom',
+          'crate-lib',
+          'crate-nodoc',
+        ],
+        ws.packages)
     assertTrue(ws.hasDoctests('crate-lib'))
     assertTrue(ws.hasDoctests('crate-custom'))
+    assertTrue(ws.hasDoctests('crate-autolib-explicit'))
+    assertTrue(ws.hasDoctests('crate-autolib-on'))
+    assertTrue(ws.hasDoctests('crate-bom'))
+    assertFalse(ws.hasDoctests('crate-autolib-off'))
+    assertFalse(ws.hasDoctests('crate-autolib-dotted'))
+    assertFalse(ws.hasDoctests('crate-autolib-inline'))
     assertFalse(ws.hasDoctests('crate-nodoc'))
     assertFalse(ws.hasDoctests('crate-bin'))
-    assertTrue(ws.hasAnyDoctests(['crate-custom']))
-    assertFalse(ws.hasAnyDoctests(['crate-lib', 'crate-custom']))
+    assertTrue(ws.hasAnyDoctests(['crate-custom', 'crate-autolib-explicit', 'crate-autolib-on', 'crate-bom']))
+    assertFalse(ws.hasAnyDoctests(
+        ['crate-lib', 'crate-custom', 'crate-autolib-explicit', 'crate-autolib-on', 'crate-bom']))
   }
 
   @Test
