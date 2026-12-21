@@ -728,8 +728,8 @@ public final class Variant implements Serializable {
    * Returns the value at a JSON path.
    *
    * <p>The path starts with {@code $} (this value), followed by any number of {@code .name}, {@code
-   * ['name']} or {@code [index]} segments, for example {@code $.device.os} or {@code
-   * $.items[0]['sku.id']}.
+   * ['name']}, {@code ["name"]} or {@code [index]} segments, for example {@code $.device.os} or
+   * {@code $.items[0]['sku.id']}.
    *
    * @return the value, or {@code null} if the path does not exist: a missing key, an index out of
    *     range, or a segment applied to a value of the wrong type. A JSON {@code null} at the path
@@ -836,11 +836,19 @@ public final class Variant implements Serializable {
         break;
       case TIMESTAMP_NTZ:
       case TIMESTAMP_NTZ_NANOS:
-        gen.writeString(getTimestampNtz().toString());
-        break;
+        {
+          LocalDateTime dt = getTimestampNtz();
+          gen.writeString(
+              dt.getSecond() == 0 && dt.getNano() == 0 ? dt.toString() + ":00" : dt.toString());
+          break;
+        }
       case TIME:
-        gen.writeString(getTime().toString());
-        break;
+        {
+          LocalTime t = getTime();
+          gen.writeString(
+              t.getSecond() == 0 && t.getNano() == 0 ? t.toString() + ":00" : t.toString());
+          break;
+        }
       case UUID:
         gen.writeString(getUuid().toString());
         break;

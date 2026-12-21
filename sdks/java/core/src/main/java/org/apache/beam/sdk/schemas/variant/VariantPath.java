@@ -41,6 +41,9 @@ final class VariantPath {
       if (c == '.') {
         int start = ++i;
         while (i < n && path.charAt(i) != '.' && path.charAt(i) != '[') {
+          if (path.charAt(i) == ']') {
+            throw invalid(path, "unexpected ']' in unquoted key");
+          }
           i++;
         }
         if (i == start) {
@@ -54,12 +57,33 @@ final class VariantPath {
         }
         char q = path.charAt(i);
         if (q == '\'' || q == '"') {
-          int end = path.indexOf(q, i + 1);
-          if (end < 0 || end + 1 >= n || path.charAt(end + 1) != ']') {
+          StringBuilder key = new StringBuilder();
+          i++;
+          boolean closed = false;
+          while (i < n) {
+            char ch = path.charAt(i++);
+            if (ch == '\\') {
+              if (i >= n) {
+                throw invalid(path, "trailing backslash in quoted key");
+              }
+              char escaped = path.charAt(i++);
+              if (escaped == q || escaped == '\\') {
+                key.append(escaped);
+              } else {
+                key.append('\\').append(escaped);
+              }
+            } else if (ch == q) {
+              closed = true;
+              break;
+            } else {
+              key.append(ch);
+            }
+          }
+          if (!closed || i >= n || path.charAt(i) != ']') {
             throw invalid(path, "unterminated quoted key");
           }
-          segments.add(path.substring(i + 1, end));
-          i = end + 2;
+          segments.add(key.toString());
+          i++;
         } else {
           int end = path.indexOf(']', i);
           if (end < 0) {

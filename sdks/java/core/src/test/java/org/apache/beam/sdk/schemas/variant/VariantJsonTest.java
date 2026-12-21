@@ -84,6 +84,20 @@ public class VariantJsonTest {
     Variant big = Variant.parseJson("9223372036854775808");
     assertEquals(VariantType.DECIMAL16, big.getType());
     assertEquals(new BigDecimal("9223372036854775808"), big.getDecimal());
+
+    // Negative DECIMAL16 exercises two's-complement sign extension in 16 bytes.
+    Variant negBig = Variant.parseJson("-9223372036854775809.25");
+    assertEquals(VariantType.DECIMAL16, negBig.getType());
+    assertEquals(new BigDecimal("-9223372036854775809.25"), negBig.getDecimal());
+
+    // Scale thresholds: > 9 -> DECIMAL8, > 18 -> DECIMAL16.
+    Variant scale10 = Variant.parseJson("0.0000000001");
+    assertEquals(VariantType.DECIMAL8, scale10.getType());
+    assertEquals(new BigDecimal("0.0000000001"), scale10.getDecimal());
+
+    Variant scale19 = Variant.parseJson("0.0000000000000000001");
+    assertEquals(VariantType.DECIMAL16, scale19.getType());
+    assertEquals(new BigDecimal("0.0000000000000000001"), scale19.getDecimal());
   }
 
   @Test
@@ -92,9 +106,16 @@ public class VariantJsonTest {
     assertEquals(VariantType.DOUBLE, withExponent.getType());
     assertEquals(150.0, withExponent.getDouble(), 0.0);
 
-    // 39 digits is more than a decimal can hold.
+    // 39 digits or scale > 38 exceeds DECIMAL16, so it becomes a double.
     Variant tooLong = Variant.parseJson("123456789012345678901234567890123456789");
     assertEquals(VariantType.DOUBLE, tooLong.getType());
+    Variant scale39 = Variant.parseJson("0." + "0".repeat(38) + "1");
+    assertEquals(VariantType.DOUBLE, scale39.getType());
+
+    // Numbers that overflow double range are rejected rather than becoming Infinity.
+    assertThrows(IllegalArgumentException.class, () -> Variant.parseJson("1e500"));
+    assertThrows(IllegalArgumentException.class, () -> Variant.parseJson("-1e500"));
+    assertNull(Variant.tryParseJson("1e500"));
   }
 
   @Test
@@ -102,6 +123,18 @@ public class VariantJsonTest {
     String shortText = "caf\u00e9 \"quoted\"\n\u2764\ufe0f";
     assertEquals(
         shortText, Variant.parseJson("\"caf\\u00e9 \\\"quoted\\\"\\n\u2764\ufe0f\"").getString());
+
+    // 63 UTF-8 bytes fits in a short string; 64 UTF-8 bytes (even with < 64 chars) uses long.
+    String exact63Bytes = "a".repeat(61) + "\u00e9"; // 61 + 2 = 63 UTF-8 bytes
+    Variant short63 = Variant.parseJson("\"" + exact63Bytes + "\"");
+    assertEquals(
+        VariantEncoding.BASIC_TYPE_SHORT_STRING, VariantEncoding.basicType(short63.value()[0]));
+    assertEquals(exact63Bytes, short63.getString());
+
+    String multiByte64 = "\u00e9".repeat(32); // 32 chars, 64 UTF-8 bytes
+    Variant long64 = Variant.parseJson("\"" + multiByte64 + "\"");
+    assertEquals(VariantEncoding.PRIMITIVE_STRING << 2, long64.value()[0]);
+    assertEquals(multiByte64, long64.getString());
 
     // Strings longer than 63 bytes use the long string encoding.
     String longText = "x".repeat(300);
@@ -137,6 +170,10 @@ public class VariantJsonTest {
     assertEquals(a, b);
     assertArrayEquals(a.metadata(), b.metadata());
     assertArrayEquals(a.value(), b.value());
+
+    // Keys are sorted by UTF-8 byte order (U+FFFD before U+1F600, unlike UTF-16 String.compareTo).
+    Variant unicodeKeys = Variant.parseJson("{\"\uD83D\uDE00\": 2, \"\uFFFD\": 1}");
+    assertEquals(ImmutableList.of("\uFFFD", "\uD83D\uDE00"), unicodeKeys.fieldNames());
   }
 
   @Test
@@ -198,8 +235,11 @@ public class VariantJsonTest {
             "[1,",
             "{\"a\":}",
             "{\"a\": 1, \"a\": 2}", // duplicate key
+            "{\"a\": null, \"a\": 1}", // duplicate key whose first value is null
             "1 2", // trailing content
-            "\"\\ud800\"", // lone surrogate
+            "\"\\ud800\"", // lone high surrogate
+            "\"\\udc00\"", // lone low surrogate
+            "{\"\\ud800\": 1}", // lone surrogate in object key
             "nul")) {
       assertThrows(bad, IllegalArgumentException.class, () -> Variant.parseJson(bad));
       assertNull(bad, Variant.tryParseJson(bad));
@@ -237,9 +277,20 @@ public class VariantJsonTest {
     assertEquals("\"2025-04-16T12:34:56.780\"", vector("primitive_timestampntz").toJson());
     assertEquals(
         "\"2024-11-07T12:33:54.123456789Z\"", vector("primitive_timestamp_nanos").toJson());
+    assertEquals(
+        "\"2024-11-07T12:33:54.123456789\"", vector("primitive_timestampntz_nanos").toJson());
     assertEquals("\"12:33:54.123456\"", vector("primitive_time").toJson());
     assertEquals("\"f24f9b64-81fa-49d1-b74e-8c09a6e31c56\"", vector("primitive_uuid").toJson());
     assertEquals("\"AxM33q2+78r+\"", vector("primitive_binary").toJson());
+    assertEquals(
+        "1.5", Variant.of(EMPTY_METADATA, new byte[] {0x38, 0, 0, (byte) 0xC0, 0x3F}).toJson());
+    // Exact-minute TIME and TIMESTAMP_NTZ must still include :00 seconds.
+    assertEquals(
+        "\"00:00:00\"",
+        Variant.of(EMPTY_METADATA, new byte[] {0x44, 0, 0, 0, 0, 0, 0, 0, 0}).toJson());
+    assertEquals(
+        "\"1970-01-01T00:00:00\"",
+        Variant.of(EMPTY_METADATA, new byte[] {0x34, 0, 0, 0, 0, 0, 0, 0, 0}).toJson());
     // A nested Variant slice serializes only its own subtree.
     assertEquals(
         "{\"name\":\"lava monster\",\"population\":6789}",
@@ -275,7 +326,7 @@ public class VariantJsonTest {
     Variant v =
         Variant.parseJson(
             "{\"device\": {\"os\": \"ios\"}, \"items\": [\"a\", \"b\"], \"a.b\": 1, \"\": 2,"
-                + " \"n\": null}");
+                + " \"a.b'c\\\"d\": 3, \"a\\\\b\": 4, \"n\": null}");
     assertEquals(v, get(v, "$"));
     assertEquals("ios", get(v, "$.device.os").getString());
     assertEquals("ios", get(v, "$['device']['os']").getString());
@@ -283,6 +334,9 @@ public class VariantJsonTest {
     assertEquals("b", get(v, "$.items[1]").getString());
     assertEquals(1L, get(v, "$['a.b']").getLong());
     assertEquals(2L, get(v, "$['']").getLong());
+    assertEquals(3L, get(v, "$['a.b\\'c\"d']").getLong());
+    assertEquals(3L, get(v, "$[\"a.b'c\\\"d\"]").getLong());
+    assertEquals(4L, get(v, "$['a\\\\b']").getLong());
     assertTrue(get(v, "$.n").isVariantNull());
 
     assertNull(v.get("$.missing"));
@@ -296,7 +350,20 @@ public class VariantJsonTest {
   public void testMalformedPathsAreRejected() {
     Variant v = Variant.parseJson("{\"a\": [1]}");
     for (String bad :
-        ImmutableList.of("", "a", "$.", "$a", "$[", "$[]", "$[x]", "$[-1]", "$[\u0660]", "$['a")) {
+        ImmutableList.of(
+            "",
+            "a",
+            "$.",
+            "$.a]",
+            "$a",
+            "$[",
+            "$[]",
+            "$[x]",
+            "$[-1]",
+            "$[2147483648]",
+            "$[\u0660]",
+            "$['a",
+            "$['a\\")) {
       assertThrows(bad, IllegalArgumentException.class, () -> v.get(bad));
     }
     assertThrows(NullPointerException.class, () -> v.get(null));

@@ -157,7 +157,11 @@ final class VariantBuilder {
         return decimal;
       }
     }
-    return parser.getDoubleValue();
+    double d = parser.getDoubleValue();
+    if (!Double.isFinite(d)) {
+      throw new IllegalArgumentException("JSON number overflows double range");
+    }
+    return d;
   }
 
   /**
