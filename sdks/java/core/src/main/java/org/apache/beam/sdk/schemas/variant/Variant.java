@@ -189,7 +189,8 @@ public final class Variant implements Serializable {
    * <p>The result is canonical: object fields are sorted by key and the metadata dictionary holds
    * exactly the keys used, so the same JSON value always produces the same bytes.
    *
-   * @throws IllegalArgumentException if {@code json} is not valid JSON.
+   * @throws IllegalArgumentException if {@code json} is not valid JSON, contains duplicate object
+   *     keys, unpaired UTF-16 surrogates, or a number that overflows {@code double} range.
    */
   public static Variant parseJson(String json) {
     Objects.requireNonNull(json, "json");
@@ -729,7 +730,8 @@ public final class Variant implements Serializable {
    *
    * <p>The path starts with {@code $} (this value), followed by any number of {@code .name}, {@code
    * ['name']}, {@code ["name"]} or {@code [index]} segments, for example {@code $.device.os} or
-   * {@code $.items[0]['sku.id']}.
+   * {@code $.items[0]['sku.id']}. Inside quoted keys, {@code \\} and the matching quote ({@code \'}
+   * or {@code \"}) may be escaped; other escape sequences are rejected.
    *
    * @return the value, or {@code null} if the path does not exist: a missing key, an index out of
    *     range, or a segment applied to a value of the wrong type. A JSON {@code null} at the path

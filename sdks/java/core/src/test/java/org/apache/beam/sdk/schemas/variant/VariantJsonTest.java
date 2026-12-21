@@ -90,6 +90,15 @@ public class VariantJsonTest {
     assertEquals(VariantType.DECIMAL16, negBig.getType());
     assertEquals(new BigDecimal("-9223372036854775809.25"), negBig.getDecimal());
 
+    // Full 38-digit positive and negative DECIMAL16 boundaries.
+    String max38 = "9".repeat(38);
+    Variant maxDec16 = Variant.parseJson(max38);
+    assertEquals(VariantType.DECIMAL16, maxDec16.getType());
+    assertEquals(new BigDecimal(max38), maxDec16.getDecimal());
+    Variant minDec16 = Variant.parseJson("-" + max38);
+    assertEquals(VariantType.DECIMAL16, minDec16.getType());
+    assertEquals(new BigDecimal("-" + max38), minDec16.getDecimal());
+
     // Scale thresholds: > 9 -> DECIMAL8, > 18 -> DECIMAL16.
     Variant scale10 = Variant.parseJson("0.0000000001");
     assertEquals(VariantType.DECIMAL8, scale10.getType());
@@ -115,6 +124,7 @@ public class VariantJsonTest {
     // Numbers that overflow double range are rejected rather than becoming Infinity.
     assertThrows(IllegalArgumentException.class, () -> Variant.parseJson("1e500"));
     assertThrows(IllegalArgumentException.class, () -> Variant.parseJson("-1e500"));
+    assertThrows(IllegalArgumentException.class, () -> Variant.parseJson("1" + "0".repeat(310)));
     assertNull(Variant.tryParseJson("1e500"));
   }
 
@@ -219,6 +229,17 @@ public class VariantJsonTest {
     Variant array = Variant.parseJson("[\"" + big + "\", 1]");
     assertEquals(big, get(array, "$[0]").getString());
     assertEquals(1L, get(array, "$[1]").getLong());
+
+    // 300 array elements need a 4-byte element count (is_large).
+    StringBuilder arrayJson = new StringBuilder("[");
+    for (int i = 0; i < 300; i++) {
+      arrayJson.append(i == 0 ? "" : ",").append(i);
+    }
+    Variant largeArray = Variant.parseJson(arrayJson.append("]").toString());
+    assertEquals(300, largeArray.arraySize());
+    assertEquals(0L, get(largeArray, "$[0]").getLong());
+    assertEquals(255L, get(largeArray, "$[255]").getLong());
+    assertEquals(299L, get(largeArray, "$[299]").getLong());
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -363,7 +384,9 @@ public class VariantJsonTest {
             "$[2147483648]",
             "$[\u0660]",
             "$['a",
-            "$['a\\")) {
+            "$['a\\",
+            "$['a\\nb']",
+            "$['a\\\"b']")) {
       assertThrows(bad, IllegalArgumentException.class, () -> v.get(bad));
     }
     assertThrows(NullPointerException.class, () -> v.get(null));

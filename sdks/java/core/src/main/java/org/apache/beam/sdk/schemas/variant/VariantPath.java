@@ -70,7 +70,7 @@ final class VariantPath {
               if (escaped == q || escaped == '\\') {
                 key.append(escaped);
               } else {
-                key.append('\\').append(escaped);
+                throw invalid(path, "unsupported escape '\\" + escaped + "' in quoted key");
               }
             } else if (ch == q) {
               closed = true;
