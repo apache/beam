@@ -33,6 +33,20 @@ import org.gradle.process.ExecSpec
 @CompileStatic
 class RustLintTasks {
 
+  /** Clippy lint groups expand to individual lint codes in rustc JSON and cannot be counted directly. */
+  private static final Set<String> CLIPPY_LINT_GROUPS = Collections.unmodifiableSet([
+    'all',
+    'cargo',
+    'complexity',
+    'correctness',
+    'nursery',
+    'pedantic',
+    'perf',
+    'restriction',
+    'style',
+    'suspicious',
+  ] as Set<String>)
+
   /** The lints that test and benchmark code can break. clippy.toml exempts {@code #[cfg(test)]}. */
   private static final List<String> TEST_CLIPPY_ALLOWS = [
     'unwrap_used',
@@ -59,7 +73,9 @@ class RustLintTasks {
   }
 
   private static void registerFmt(RustSdkBuild build) {
-    build.cargoTask('fmt', 'Verification', 'Format all Rust code (cargo fmt)', ['fmt'], false)
+    build.cargoTask('fmt', 'Verification', 'Format all Rust code (cargo fmt)', ['fmt'], false).configure { Exec task ->
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'clippyFix')
+    }
     build.cargoTask('fmtCheck', 'Verification', 'Check formatting (cargo fmt --check)',
         ['fmt', '--check'], false).configure { Exec task ->
           task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix')
@@ -98,7 +114,7 @@ class RustLintTasks {
       task.group = 'Verification'
       task.description = 'Apply machine-applicable lint fixes to all targets (cargo clippy --fix)'
       task.usesService(build.cargoLock)
-      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt')
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk')
       task.outputs.upToDateWhen { false }
       task.doLast {
         Map<String, String> env = build.versions.cargoEnv()
@@ -157,6 +173,12 @@ class RustLintTasks {
     if (lints.isEmpty()) {
       throw new GradleException(
           'Set -PclippyLints=<lint>,<lint> (individual clippy lint names, with or without the clippy:: prefix).')
+    }
+    List<String> groups = lints.findAll { String l -> l in CLIPPY_LINT_GROUPS }
+    if (!groups.isEmpty()) {
+      throw new GradleException(
+          "Clippy lint group(s) not supported in -PclippyLints: ${groups.join(', ')}. " +
+              'Pass individual clippy lint names instead.')
     }
     return lints
   }

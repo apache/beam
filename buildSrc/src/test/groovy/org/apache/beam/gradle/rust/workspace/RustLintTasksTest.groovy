@@ -51,6 +51,14 @@ class RustLintTasksTest {
         assertTrue(e.message.contains('-PclippyLints'))
       }
     }
+    for (String group : ['pedantic', 'clippy::all', 'match_bool,clippy::nursery']) {
+      try {
+        RustLintTasks.parseClippyLints(group)
+        fail("Expected GradleException for lint group '${group}'")
+      } catch (GradleException e) {
+        assertTrue(e.message.contains('lint group'))
+      }
+    }
   }
 
   @Test

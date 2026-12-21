@@ -295,6 +295,16 @@ class RustSdkBuildTest {
     assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
 
+    Task fmtTask = project.tasks.named('fmt').get()
+    Set<String> fmtAfter = fmtTask.mustRunAfter.getDependencies(fmtTask).collect { Task t -> t.name } as Set
+    assertTrue(fmtAfter.containsAll(['clippyFix', 'cleanWorkspace', 'cleanSdk']))
+
+    Task clippyFixTask = project.tasks.named('clippyFix').get()
+    Set<String> clippyFixAfter =
+        clippyFixTask.mustRunAfter.getDependencies(clippyFixTask).collect { Task t -> t.name } as Set
+    assertTrue(clippyFixAfter.containsAll(['cleanWorkspace', 'cleanSdk']))
+    assertFalse(clippyFixAfter.contains('fmt'))
+
     Task clippyTask = project.tasks.named('clippy').get()
     Set<String> clippyAfter = clippyTask.mustRunAfter.getDependencies(clippyTask).collect { Task t -> t.name } as Set
     assertTrue(clippyAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'cleanWorkspace', 'cleanSdk']))
