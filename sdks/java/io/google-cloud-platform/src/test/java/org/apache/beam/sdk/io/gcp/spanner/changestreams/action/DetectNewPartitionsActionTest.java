@@ -19,8 +19,8 @@ package org.apache.beam.sdk.io.gcp.spanner.changestreams.action;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -79,6 +79,18 @@ public class DetectNewPartitionsActionTest {
     when(tracker.currentRestriction()).thenReturn(restriction);
   }
 
+  private static PartitionMetadata newPartition(String token, Timestamp createdAt) {
+    return PartitionMetadata.newBuilder()
+        .setPartitionToken(token)
+        .setStartTimestamp(createdAt)
+        .setEndTimestamp(Timestamp.MAX_VALUE)
+        .setHeartbeatMillis(1_000L)
+        .setState(PartitionMetadata.State.CREATED)
+        .setWatermark(createdAt)
+        .setCreatedAt(createdAt)
+        .build();
+  }
+
   @Test
   public void testSchedulesPartitionsAndResumesWhenPartitionsWereCreated() {
     final Timestamp from = Timestamp.ofTimeMicroseconds(10L);
@@ -86,13 +98,9 @@ public class DetectNewPartitionsActionTest {
     final Instant minWatermarkInstant = new Instant(minWatermark.toSqlTimestamp());
     final ResultSet resultSet = mock(ResultSet.class);
     final Timestamp partitionCreatedAt = Timestamp.ofTimeMicroseconds(15L);
-    final Timestamp partitionScheduledAt = Timestamp.ofTimeMicroseconds(30L);
-    final PartitionMetadata partition1 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    final PartitionMetadata partition2 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    when(partition1.getPartitionToken()).thenReturn("token1");
-    when(partition1.getCreatedAt()).thenReturn(partitionCreatedAt);
-    when(partition2.getPartitionToken()).thenReturn("token2");
-    when(partition2.getCreatedAt()).thenReturn(partitionCreatedAt);
+    final Timestamp partitionScheduledAt = Timestamp.ofTimeMicroseconds(30_000L);
+    final PartitionMetadata partition1 = newPartition("token1", partitionCreatedAt);
+    final PartitionMetadata partition2 = newPartition("token2", partitionCreatedAt);
     when(restriction.getFrom()).thenReturn(from);
     when(cache.getUnfinishedMinWatermark()).thenReturn(minWatermark);
     when(dao.getAllPartitionsCreatedAfter(from)).thenReturn(resultSet);
@@ -109,7 +117,10 @@ public class DetectNewPartitionsActionTest {
     InOrder order = inOrder(tracker, dao, receiver);
     order.verify(tracker).tryClaim(partitionCreatedAt);
     order.verify(dao).updateToScheduled(Arrays.asList("token1", "token2"));
-    order.verify(receiver, times(2)).outputWithTimestamp(any(), eq(minWatermarkInstant));
+    order
+        .verify(receiver, times(2))
+        .outputWithTimestamp(
+            argThat(p -> partitionScheduledAt.equals(p.getScheduledAt())), eq(minWatermarkInstant));
   }
 
   @Test
@@ -121,12 +132,8 @@ public class DetectNewPartitionsActionTest {
     final Timestamp createdAt1 = Timestamp.ofTimeMicroseconds(15L);
     final Timestamp createdAt2 = Timestamp.ofTimeMicroseconds(25L);
     final Timestamp partitionScheduledAt = Timestamp.ofTimeMicroseconds(30L);
-    final PartitionMetadata partition1 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    final PartitionMetadata partition2 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    when(partition1.getPartitionToken()).thenReturn("token1");
-    when(partition1.getCreatedAt()).thenReturn(createdAt1);
-    when(partition2.getPartitionToken()).thenReturn("token2");
-    when(partition2.getCreatedAt()).thenReturn(createdAt2);
+    final PartitionMetadata partition1 = newPartition("token1", createdAt1);
+    final PartitionMetadata partition2 = newPartition("token2", createdAt2);
     when(restriction.getFrom()).thenReturn(from);
     when(cache.getUnfinishedMinWatermark()).thenReturn(minWatermark);
     when(dao.getAllPartitionsCreatedAfter(from)).thenReturn(resultSet);
@@ -142,9 +149,43 @@ public class DetectNewPartitionsActionTest {
     InOrder order = inOrder(tracker, dao, receiver);
     order.verify(tracker).tryClaim(createdAt2);
     order.verify(dao).updateToScheduled(Arrays.asList("token1", "token2"));
-    order.verify(receiver).outputWithTimestamp(eq(partition1), eq(minWatermarkInstant));
-    order.verify(receiver).outputWithTimestamp(eq(partition2), eq(minWatermarkInstant));
+    order
+        .verify(receiver)
+        .outputWithTimestamp(
+            partition1.toBuilder().setScheduledAt(partitionScheduledAt).build(),
+            minWatermarkInstant);
+    order
+        .verify(receiver)
+        .outputWithTimestamp(
+            partition2.toBuilder().setScheduledAt(partitionScheduledAt).build(),
+            minWatermarkInstant);
     verify(tracker, never()).tryClaim(createdAt1);
+  }
+
+  @Test
+  public void testPreservesScheduledAtWhenRetryingAnAlreadyScheduledPartition() {
+    final Timestamp from = Timestamp.ofTimeMicroseconds(10L);
+    final Timestamp createdAt = Timestamp.ofTimeMicroseconds(15L);
+    final Timestamp minWatermark = Timestamp.ofTimeMicroseconds(20L);
+    final PartitionMetadata partition =
+        newPartition("token", createdAt).toBuilder()
+            .setTvfName("tvf1")
+            .setState(PartitionMetadata.State.SCHEDULED)
+            .setScheduledAt(Timestamp.ofTimeMicroseconds(30L))
+            .build();
+    final ResultSet resultSet = mock(ResultSet.class);
+    when(restriction.getFrom()).thenReturn(from);
+    when(cache.getUnfinishedMinWatermark()).thenReturn(minWatermark);
+    when(dao.getAllPartitionsCreatedAfter(from)).thenReturn(resultSet);
+    when(resultSet.next()).thenReturn(true, false);
+    when(mapper.from(any())).thenReturn(partition);
+    when(tracker.tryClaim(createdAt)).thenReturn(true);
+    when(dao.updateToScheduled(Arrays.asList("token#tvf1")))
+        .thenReturn(Timestamp.ofTimeMicroseconds(40L));
+
+    action.run(tracker, receiver, watermarkEstimator);
+
+    verify(receiver).outputWithTimestamp(partition, new Instant(minWatermark.toSqlTimestamp()));
   }
 
   @Test
@@ -155,12 +196,8 @@ public class DetectNewPartitionsActionTest {
     final ResultSet resultSet = mock(ResultSet.class);
     final Timestamp createdAt1 = Timestamp.ofTimeMicroseconds(15L);
     final Timestamp createdAt2 = Timestamp.ofTimeMicroseconds(25L);
-    final PartitionMetadata partition1 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    final PartitionMetadata partition2 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    when(partition1.getPartitionToken()).thenReturn("token1");
-    when(partition1.getCreatedAt()).thenReturn(createdAt1);
-    when(partition2.getPartitionToken()).thenReturn("token2");
-    when(partition2.getCreatedAt()).thenReturn(createdAt2);
+    final PartitionMetadata partition1 = newPartition("token1", createdAt1);
+    final PartitionMetadata partition2 = newPartition("token2", createdAt2);
     when(restriction.getFrom()).thenReturn(from);
     when(cache.getUnfinishedMinWatermark()).thenReturn(minWatermark);
     when(dao.getAllPartitionsCreatedAfter(from)).thenReturn(resultSet);
@@ -193,20 +230,10 @@ public class DetectNewPartitionsActionTest {
     for (int i = 0; i < 200; i++) {
       final String token = "token1_" + i;
       firstBatchTokens.add(token);
-      final PartitionMetadata p = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-      when(p.getPartitionToken()).thenReturn(token);
-      when(p.getCreatedAt()).thenReturn(createdAt1);
-      allPartitions.add(p);
+      allPartitions.add(newPartition(token, createdAt1));
     }
-    final PartitionMetadata partition2 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    when(partition2.getPartitionToken()).thenReturn("token2");
-    when(partition2.getCreatedAt()).thenReturn(createdAt2);
-    allPartitions.add(partition2);
-
-    final PartitionMetadata partition3 = mock(PartitionMetadata.class, RETURNS_DEEP_STUBS);
-    when(partition3.getPartitionToken()).thenReturn("token3");
-    when(partition3.getCreatedAt()).thenReturn(createdAt3);
-    allPartitions.add(partition3);
+    allPartitions.add(newPartition("token2", createdAt2));
+    allPartitions.add(newPartition("token3", createdAt3));
 
     final Boolean[] nextReturns = new Boolean[allPartitions.size()];
     Arrays.fill(nextReturns, true);
@@ -230,11 +257,15 @@ public class DetectNewPartitionsActionTest {
     InOrder order = inOrder(tracker, dao, receiver);
     order.verify(tracker).tryClaim(createdAt1);
     order.verify(dao).updateToScheduled(firstBatchTokens);
-    order.verify(receiver, times(200)).outputWithTimestamp(any(), eq(minWatermarkInstant));
+    order
+        .verify(receiver, times(200))
+        .outputWithTimestamp(
+            argThat(p -> scheduledAt1.equals(p.getScheduledAt())), eq(minWatermarkInstant));
     order.verify(tracker).tryClaim(createdAt3);
     verify(dao, times(1)).updateToScheduled(any());
-    verify(receiver, never()).outputWithTimestamp(eq(partition2), any());
-    verify(receiver, never()).outputWithTimestamp(eq(partition3), any());
+    verify(receiver, never())
+        .outputWithTimestamp(
+            argThat(p -> !firstBatchTokens.contains(p.getPartitionToken())), any());
   }
 
   @Test
