@@ -116,7 +116,7 @@
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
-* (Python) Schema and field options passed to `option_to_runner_api` / `RowTypeConstraint.from_fields` no longer accept `None` values per `schema.proto`; pass a boolean value (e.g. `(name, True)`) for flag options instead. Legacy typeless `Option` protos now decode as `True` ([#42407](https://github.com/apache/beam/pull/42407)).
+* (Python) Schema and field options (e.g. passed to `option_to_runner_api`, `named_fields_to_schema`, `RowTypeConstraint`, or `typing_to_runner_api`) no longer accept `None` values per `schema.proto`; pass a boolean value (e.g. `(name, True)`) for flag options instead. Legacy typeless `Option` protos now decode as `True` ([#42407](https://github.com/apache/beam/pull/42407)).
 
 ### Package upgrades
 

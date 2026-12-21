@@ -409,7 +409,7 @@ def _field_type_has_typeless_option(field_type: schema_pb2.FieldType) -> bool:
 
 def _options_have_typeless_option(options) -> bool:
   for opt in options:
-    if not opt.HasField("type"):
+    if not opt.HasField("type") or opt.type.WhichOneof("type_info") is None:
       return True
     if _field_type_has_typeless_option(opt.type):
       return True
@@ -440,6 +440,10 @@ def _normalize_legacy_options_in_place(options) -> None:
       _validate_typeless_option(opt)
       opt.type.atomic_type = schema_pb2.BOOLEAN
       opt.value.atomic_value.boolean = True
+    elif opt.type.WhichOneof("type_info") is None:
+      raise ValueError(
+          f"Malformed schema option {opt.name!r}: option has an empty "
+          "FieldType without type_info.")
     else:
       _normalize_legacy_field_type_in_place(opt.type)
 
@@ -548,9 +552,7 @@ class SchemaTranslation(object):
             ],
         )
         self.schema_registry.add(type_.user_type, schema)
-      return schema_pb2.FieldType(
-          row_type=schema_pb2.RowType(
-              schema=_normalize_legacy_schema_options(schema)))
+      return schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=schema))
     else:
       # See if this is coercible to a RowTypeConstraint (e.g. a NamedTuple or
       # dataclass)

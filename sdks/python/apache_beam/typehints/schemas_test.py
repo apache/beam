@@ -929,6 +929,35 @@ class SchemaTest(unittest.TestCase):
         ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
       typing_from_runner_api(
           malformed_logical_ft, schema_registry=shared_registry)
+
+    # Malformed option with an explicitly set empty FieldType() must raise.
+    empty_type_opt = schema_pb2.Option(
+        name='empty_type_opt', type=schema_pb2.FieldType())
+    empty_type_schema = schema_pb2.Schema(
+        id='a-malformed-empty-fieldtype-option-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+            ),
+        ],
+        options=[empty_type_opt],
+    )
+    with self.assertRaises(ValueError):
+      schemas.option_from_runner_api(empty_type_opt)
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Malformed schema option 'empty_type_opt'.*empty FieldType"):
+      schemas.named_tuple_from_schema(
+          empty_type_schema, schema_registry=SchemaTypeRegistry())
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Malformed schema option 'empty_type_opt'.*empty FieldType"):
+      row_coder.RowCoder(empty_type_schema)
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Malformed schema option 'empty_type_opt'.*empty FieldType"):
+      typing_to_runner_api(empty_type_schema)
     self.assertFalse(malformed_schema.options[0].HasField('type'))
     self.assertEqual(malformed_schema.options[0].value.atomic_value.int64, 30)
 
