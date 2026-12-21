@@ -310,11 +310,12 @@ final class IcebergTable extends SchemaBaseBeamTable {
     final IntFunction<SqlNode> field =
         i -> new SqlIdentifier(schema.getField(i).getName(), SqlParserPos.ZERO);
 
+    final SqlImplementor implementor = new RelToSqlConverter(CalciteSqlDialect.DEFAULT);
     SqlImplementor.Context context =
         new SqlImplementor.SimpleContext(CalciteSqlDialect.DEFAULT, field) {
           @Override
           public SqlImplementor implementor() {
-            return new RelToSqlConverter(CalciteSqlDialect.DEFAULT);
+            return implementor;
           }
         };
 
