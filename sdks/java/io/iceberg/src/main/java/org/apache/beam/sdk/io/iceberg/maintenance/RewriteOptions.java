@@ -71,7 +71,7 @@ final class RewriteOptions {
 
   private RewriteOptions() {}
 
-  /** Throws if the option isn't supported or can't have this value. */
+  /** Throws if the option isn't supported or its value can't be read. Planning checks the range. */
   static void check(String key, String value) {
     Consumer<String> check =
         checkArgumentNotNull(

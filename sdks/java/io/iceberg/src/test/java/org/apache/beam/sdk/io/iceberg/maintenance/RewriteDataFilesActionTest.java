@@ -584,6 +584,7 @@ public class RewriteDataFilesActionTest {
     String reserved = RewriteOptions.RESERVED_PREFIX + "owner";
     Map<String, ThrowingRunnable> refusals =
         ImmutableMap.<String, ThrowingRunnable>builder()
+            .put("Invalid table name", () -> rewrite("", ImmutableMap.of()))
             .put("'target-file-size'", () -> rewrite.withOptions(options("target-file-size", "1")))
             .put("'512MB'", () -> rewrite.withOptions(options(TARGET, "512MB")))
             .put("'sideways'", () -> rewrite.withOptions(options(JOB_ORDER, "sideways")))

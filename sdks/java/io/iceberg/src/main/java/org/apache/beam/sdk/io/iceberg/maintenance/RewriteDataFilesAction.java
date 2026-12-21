@@ -29,6 +29,7 @@ import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.Flatten;
@@ -105,6 +106,8 @@ abstract class RewriteDataFilesAction extends PTransform<PBegin, PCollection<Row
   }
 
   static RewriteDataFilesAction of(IcebergCatalogConfig catalogConfig, String table) {
+    // Throws if the table name can't be parsed
+    IcebergUtils.parseTableIdentifier(table);
     return new AutoValue_RewriteDataFilesAction.Builder()
         .setCatalogConfig(catalogConfig)
         .setTable(table)

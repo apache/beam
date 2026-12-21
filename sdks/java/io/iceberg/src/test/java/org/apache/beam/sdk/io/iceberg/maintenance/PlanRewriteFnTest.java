@@ -457,7 +457,7 @@ public class PlanRewriteFnTest {
     table.updateProperties().set(TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
     assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
 
-    assertEquals("1 GiB", PlanRewriteFn.minRam(MIB));
+    assertEquals("1 GiB", PlanRewriteFn.minRam(1));
     assertEquals("10 GiB", PlanRewriteFn.minRam(6 * gib));
     assertEquals("59 GiB", PlanRewriteFn.minRam(35 * gib));
   }

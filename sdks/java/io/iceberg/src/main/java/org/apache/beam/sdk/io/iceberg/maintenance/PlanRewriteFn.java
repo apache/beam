@@ -620,7 +620,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
    * left. This counts on 60%, because a VM has a bit less memory than its nominal size.
    */
   static String minRam(long heap) {
-    return LongMath.divide(heap / 6 * 10, 1L << 30, RoundingMode.CEILING) + " GiB";
+    return LongMath.divide(heap * 5, 3L << 30, RoundingMode.CEILING) + " GiB";
   }
 
   /** A size in MiB, or in GiB from 1 GiB. */
