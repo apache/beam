@@ -95,8 +95,6 @@
 
 [comment]: # "generic improvements if not covered in following sections."
 
-* (Go) Raised the minimum Go version of `github.com/apache/beam/sdks/v2` from `1.26.0` to `1.27.0` and updated the pinned Go toolchain to `go1.27.5` (including Go SDK and SDK container `boot` builds) ([#42409](https://github.com/apache/beam/pull/42409)).
-
 ### New Feature
 
 * (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
@@ -118,6 +116,7 @@
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
+* (Go) Raised the minimum Go version of `github.com/apache/beam/sdks/v2` from `1.26.0` to `1.27.0` and updated the pinned Go toolchain to `go1.27.5` (including Go SDK and SDK container `boot` builds) ([#42409](https://github.com/apache/beam/pull/42409)).
 
 ### Package upgrades
 
