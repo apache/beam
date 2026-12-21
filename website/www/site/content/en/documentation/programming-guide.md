@@ -8283,6 +8283,49 @@ p.apply("Read",
     .withExtraPackages(ImmutableList.of("my_python_package")))
 ```
 
+In a Go pipeline, you can similarly invoke Python transforms by their fully qualified name using [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) with [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) and the URN `"beam:transforms:python:fully_qualified_named"`:
+
+```go
+type readKwargs struct {
+    FilePattern string `beam:"file_pattern"`
+    Validate    bool   `beam:"validate"`
+}
+
+pet := python.NewExternalTransform[struct{}, readKwargs]("apache_beam.io.ReadFromText")
+pet.WithKwargs(readKwargs{FilePattern: inputFile, Validate: false})
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(python.ExpansionServiceModule)
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    nil,
+    beam.UnnamedOutput(typex.New(reflectx.String)))
+lines := res[beam.UnnamedOutputTag()]
+```
+
+If your transform exists in an external PyPI package, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) to install the extra PyPI packages into the automated Python expansion service virtual environment. If the Python transform requires an explicit output coder request so the Go SDK can decode its output, tag the output type with [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) instead of `beam.UnnamedOutput`:
+
+```go
+pet := python.NewExternalTransform[struct{}, struct{}]("my_python_package.BeamReadPTransform")
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(
+    python.ExpansionServiceModule,
+    xlangx.AddExtraPackages([]string{"my_python_package"}))
+outputType := map[string]typex.FullType{xlang.SetOutputCoder: typex.New(reflectx.String)}
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    nil,
+    outputType)
+lines := res[beam.UnnamedOutputTag()]
+```
+
+See [Using cross-language transforms in a Go pipeline](#1323-using-cross-language-transforms-in-a-go-pipeline) for full import paths and additional examples.
+
 Alternatively, you may want to create a Python module that registers an existing Python transform as a cross-language transform for use with the Python expansion service and calls into that existing transform to perform its intended operation. A registered URN can be used later in an expansion request for indicating an expansion target.
 
 **Defining the Python module**
@@ -8506,21 +8549,26 @@ Beam's expansion service in which case an expansion service will be auto-started
 
 #### 13.2.3. Using cross-language transforms in a Go pipeline
 
-If a Go-specific wrapper for a cross-language is available, use that. Otherwise, you have to use the
-lower-level [CrossLanguage](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage)
-function to access the transform.
+Users have three options to use cross-language transforms in a Go pipeline. At the highest level of abstraction, some popular Java and Python transforms are accessible through dedicated Go wrapper packages. For example, the Go SDK provides Java I/O wrappers such as [`kafkaio`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/io/xlang/kafkaio) as well as Python wrappers such as [`dataframe`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe) (which uses the Python SDK's `DataframeTransform`) and [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) (which uses the Python SDK's `RunInference`). When an SDK-specific wrapper is not available for a target Python transform, you can use [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) with [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) by specifying the fully qualified name of the Python transform. If you want to use external transforms from SDKs other than Python, or Python transforms registered under a custom URN, you can also use the lower-level [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) function directly.
 
 **Expansion Services**
 
-The Go SDK supports automatically starting Java expansion services if an expansion address is not provided, although this is slower than
-providing a persistent expansion service. Many wrapped Java transforms manage perform this automatically; if you wish to do this manually, use the `xlangx` package's
-[UseAutomatedJavaExpansionService()](https://pkg.go.dev/github.com/apache/beam/sdks/v2@v2.40.0/go/pkg/beam/core/runtime/xlangx#UseAutomatedJavaExpansionService) function. In order to use Python cross-language transforms, you must manually start any necessary expansion
-services on your local machine and ensure they are accessible to your code during pipeline construction.
+The Go SDK supports automatically starting both Java and Python expansion services if an expansion address is not provided, although this is slower than providing a persistent expansion service. Many wrapped Java and Python transforms do this automatically when no expansion address is specified. If you want to configure an automated expansion service directly:
+
+* For Java transforms, use [`xlangx.UseAutomatedJavaExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedJavaExpansionService) (with optional [`xlangx.AddClasspaths`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddClasspaths)).
+* For Python transforms, use [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) with [`python.ExpansionServiceModule`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#ExpansionServiceModule) (and optional [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to install extra PyPI packages into the automated Python expansion service virtual environment). Automated Python expansion requires a local Python installation (configured via `PYTHON_PATH`, or `python`/`python3` on your `PATH`).
+
+Alternatively, you can start a persistent Python expansion service manually and pass its address (such as `"localhost:<PORT>"`) to the wrapper's `WithExpansionAddr` option or directly to `beam.CrossLanguage`:
+
+{{< highlight >}}
+$ python -m apache_beam.runners.portability.expansion_service_main -p <PORT> --fully_qualified_name_glob="*"
+{{< /highlight >}}
 
 **Using an SDK wrapper**
 
-To use a cross-language transform through an SDK wrapper, import the package for the SDK wrapper
-and call it from your pipeline as shown in the example:
+To use a cross-language transform through an SDK wrapper, import the package for the SDK wrapper and call it from your pipeline.
+
+For example, to use the Java `KafkaIO` wrapper:
 
 ```go
 import (
@@ -8537,11 +8585,93 @@ kafkaRecords := kafkaio.Read(
     kafkaio.ConsumerConfigs(map[string]string{"auto.offset.reset": "earliest"}))
 ```
 
+To use a Python cross-language transform wrapper such as [`dataframe.Transform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe#Transform):
+
+```go
+import (
+    "reflect"
+
+    "github.com/apache/beam/sdks/v2/go/pkg/beam"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe"
+)
+
+type MyRow struct {
+    A int64 `beam:"a"`
+    B int32 `beam:"b"`
+}
+
+func init() {
+    beam.RegisterType(reflect.TypeOf((*MyRow)(nil)).Elem())
+}
+
+// Dataframe Transform using an automated Python expansion service.
+// Pass dataframe.WithExpansionAddr("localhost:<PORT>") to use a pre-started service.
+outCol := dataframe.Transform(
+    s,
+    "lambda df: df.groupby('a').sum()",
+    input,
+    reflect.TypeOf((*MyRow)(nil)).Elem(),
+    dataframe.WithIndexes())
+```
+
+Similarly, you can run scikit-learn inference through the [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) wrapper, which automatically includes `scikit-learn` and `pandas` when using the automated Python expansion service:
+
+```go
+import (
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference"
+)
+
+predictions := inference.SklearnModel(modelURI).RunInference(s, input)
+```
+
+**Using the python.NewExternalTransform function**
+
+When an SDK-specific wrapper is not available for a Python transform, you can access it by specifying its fully qualified name and constructor arguments with [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) and passing the encoded payload to [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) with the URN `"beam:transforms:python:fully_qualified_named"`.
+
+The generic type parameters `[A, K]` specify the Go struct types for positional arguments (`WithArgs`) and keyword arguments (`WithKwargs`), respectively; use `struct{}` when none are needed. Use `beam:"..."` struct tags so keyword argument names match the Python constructor parameters, and use [`python.CallableSource`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#CallableSource) for Python callable arguments such as lambdas or function definitions.
+
+```go
+import (
+    "reflect"
+
+    "github.com/apache/beam/sdks/v2/go/pkg/beam"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/core/typex"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python"
+)
+
+type dfKwargs struct {
+    Func           python.CallableSource `beam:"func"`
+    IncludeIndexes bool                  `beam:"include_indexes"`
+}
+
+pet := python.NewExternalTransform[struct{}, dfKwargs](
+    "apache_beam.dataframe.transforms.DataframeTransform")
+pet.WithKwargs(dfKwargs{
+    Func:           python.CallableSource("lambda df: df.groupby('a').sum()"),
+    IncludeIndexes: true,
+})
+
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(python.ExpansionServiceModule)
+outputType := beam.UnnamedOutput(typex.New(reflect.TypeOf((*MyRow)(nil)).Elem()))
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    beam.UnnamedInput(input),
+    outputType)
+outCol := res[beam.UnnamedOutputTag()]
+```
+
+If the target Python transform depends on additional PyPI packages, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to `xlangx.UseAutomatedPythonExpansionService` to install them into the automated expansion service virtual environment. If the Python expansion service requires an explicit output coder request so the Go SDK can decode the output `PCollection` (as in the [`inference`](https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/transforms/xlang/inference/inference.go) wrapper, which maps an input type to a distinct output `reflect.Type` such as `outputT`), import `"github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang"` and pass `map[string]typex.FullType{xlang.SetOutputCoder: typex.New(outputT)}` using [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) as the output types argument to `beam.CrossLanguage`; the output is still retrieved via `res[beam.UnnamedOutputTag()]`.
+
 **Using the CrossLanguage function**
 
-When an SDK-specific wrapper isn't available, you will have to access the cross-language transform through the `beam.CrossLanguage` function.
+When an SDK-specific wrapper isn't available and you are calling a transform registered by URN, access the cross-language transform directly through the `beam.CrossLanguage` function.
 
-1. Make sure you have the appropriate expansion service running. See the expansion service section for details.
+1. Make sure you have the appropriate expansion service running, or configure an automated expansion service address. See the **Expansion Services** section for details.
 2. Make sure the transform you're trying to use is available and can be used by the expansion service.
    Refer to [Creating cross-language transforms](#create-x-lang-transforms) for details.
 3. Use the `beam.CrossLanguage` function in your pipeline as appropriate. Reference the URN, payload,
@@ -8553,8 +8683,14 @@ When an SDK-specific wrapper isn't available, you will have to access the cross-
    functions as shortcuts for single, unnamed inputs/outputs or define a map for named ones.
 
    ```go
+   import (
+       "github.com/apache/beam/sdks/v2/go/pkg/beam"
+       "github.com/apache/beam/sdks/v2/go/pkg/beam/core/typex"
+       "github.com/apache/beam/sdks/v2/go/pkg/beam/core/util/reflectx"
+   )
+
    type prefixPayload struct {
-      Data string `beam:"data"`
+       Data string `beam:"data"`
    }
    urn := "beam:transforms:xlang:test:prefix"
    payload := beam.CrossLanguagePayload(prefixPayload{Data: prefix})
@@ -8563,8 +8699,8 @@ When an SDK-specific wrapper isn't available, you will have to access the cross-
    res := beam.CrossLanguage(s, urn, payload, expansionAddr, beam.UnnamedInput(inputPCol), outT)
    ```
 
-4. After the job has been submitted to the Beam runner, shutdown the expansion service by
-   terminating the expansion service process.
+4. If you started an expansion service manually, shut it down after the job has been submitted to
+   the Beam runner by terminating the expansion service process.
 
 #### 13.2.4. Using cross-language transforms in a Typescript pipeline
 
