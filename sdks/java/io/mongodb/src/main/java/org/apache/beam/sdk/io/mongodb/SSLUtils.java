@@ -50,16 +50,12 @@ class SSLUtils {
       };
 
   /**
-   * register ssl contects to accept all issue certificates.
+   * Create an SSLContext that accepts all certificates.
    *
    * @return SSLContext
    */
   static SSLContext ignoreSSLCertificate() {
     try {
-      // Install the all-trusting trust manager
-      SSLContext sc = SSLContext.getInstance("TLS");
-      sc.init(null, trustAllCerts, new java.security.SecureRandom());
-
       KeyStore ks =
           Preconditions.checkStateNotNull(KeyStore.getInstance("JKS"), "Keystore 'JKS' not found");
       ClassLoader classLoader =
@@ -79,7 +75,6 @@ class SSLUtils {
       kmf.init(ks, "changeit".toCharArray());
       SSLContext ctx = SSLContext.getInstance("TLS");
       ctx.init(kmf.getKeyManagers(), trustAllCerts, null);
-      SSLContext.setDefault(ctx);
       return ctx;
     } catch (Exception e) {
       throw new RuntimeException(e);
