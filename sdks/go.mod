@@ -25,7 +25,7 @@ go 1.26.0
 toolchain go1.26.10
 
 require (
-	cloud.google.com/go/bigquery v1.86.5
+	cloud.google.com/go/bigquery v1.87.0
 	cloud.google.com/go/bigtable v1.60.1
 	cloud.google.com/go/datastore v1.28.1
 	cloud.google.com/go/profiler v0.7.2
@@ -83,7 +83,7 @@ require (
 	cloud.google.com/go/auth v0.24.7 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/monitoring v1.32.1 // indirect
-	cloud.google.com/go/pubsub/v2 v2.9.0
+	cloud.google.com/go/pubsub/v2 v2.10.0
 	dario.cat/mergo v1.0.2 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/GoogleCloudPlatform/grpc-gcp-go/grpcgcp v1.6.0 // indirect

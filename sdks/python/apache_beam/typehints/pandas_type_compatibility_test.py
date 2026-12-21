@@ -26,6 +26,7 @@ import pandas as pd
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.typehints import pandas_type_compatibility
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.batch import BatchConverter
@@ -56,7 +57,7 @@ from apache_beam.typehints.batch import BatchConverter
                 ('bar', float),
                 ('baz', str),
             ],
-            field_options={'an_index': [('beam:dataframe:index', None)]},
+            field_options={'an_index': [('beam:dataframe:index', True)]},
         ),
         'match_index': True,
         'batch': pd.DataFrame({
@@ -77,8 +78,8 @@ from apache_beam.typehints.batch import BatchConverter
                 ('baz', str),
             ],
             field_options={
-                'an_index': [('beam:dataframe:index', None)],
-                'another_index': [('beam:dataframe:index', None)],
+                'an_index': [('beam:dataframe:index', True)],
+                'another_index': [('beam:dataframe:index', True)],
             }),
         'match_index': True,
         'batch': pd.DataFrame({
@@ -230,6 +231,142 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, error_regex):
       BatchConverter.from_typehints(
           element_type=element_typehint, batch_type=batch_typehint)
+
+  @parameterized.expand([
+      (True, pandas_type_compatibility.DataFrameBatchConverterKeepIndex),
+      (None, pandas_type_compatibility.DataFrameBatchConverterKeepIndex),
+      (False, pandas_type_compatibility.DataFrameBatchConverterDropIndex),
+  ])
+  def test_index_option_values(self, option_value, expected_converter_cls):
+    element_typehint = row_type.RowTypeConstraint.from_fields(
+        [
+            ('an_index', int),
+            ('foo', int),
+        ],
+        field_options={'an_index': [('beam:dataframe:index', option_value)]},
+    )
+    converter = BatchConverter.from_typehints(
+        element_type=element_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(converter, expected_converter_cls)
+
+  def test_index_option_multi_field_precedence_and_equality(self):
+    fields = [('an_index', int), ('foo', int)]
+    keep_typehint = row_type.RowTypeConstraint.from_fields(
+        fields,
+        field_options={
+            'an_index': [('beam:dataframe:index', True)],
+            'foo': [('beam:dataframe:index', False)],
+        })
+    keep_converter = BatchConverter.from_typehints(
+        element_type=keep_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        keep_converter,
+        pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(keep_converter._index_columns, ['an_index'])
+
+    legacy_keep_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={'an_index': [('beam:dataframe:index', None)]}),
+        batch_type=pd.DataFrame)
+    self.assertEqual(keep_converter, legacy_keep_converter)
+    self.assertEqual(hash(keep_converter), hash(legacy_keep_converter))
+
+    override_keep_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'an_index': [
+                    ('beam:dataframe:index', False),
+                    ('beam:dataframe:index', True),
+                ],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertEqual(keep_converter, override_keep_converter)
+    self.assertEqual(hash(keep_converter), hash(override_keep_converter))
+
+    drop_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'an_index': [
+                    ('beam:dataframe:index', True),
+                    ('beam:dataframe:index', False),
+                ],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        drop_converter,
+        pandas_type_compatibility.DataFrameBatchConverterDropIndex)
+
+    legacy_override_drop = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'an_index': [
+                    ('beam:dataframe:index', None),
+                    ('beam:dataframe:index', False),
+                ],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        legacy_override_drop,
+        pandas_type_compatibility.DataFrameBatchConverterDropIndex)
+    self.assertEqual(drop_converter, legacy_override_drop)
+
+    other_keep_typehint = row_type.RowTypeConstraint.from_fields(
+        fields,
+        field_options={
+            'foo': [
+                ('beam:dataframe:index', False),
+                ('beam:dataframe:index', True),
+            ],
+        })
+    other_keep_converter = BatchConverter.from_typehints(
+        element_type=other_keep_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        other_keep_converter,
+        pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(other_keep_converter._index_columns, ['foo'])
+
+    # Verify non-leading index column does not swap fields on roundtrip.
+    elem = other_keep_typehint.user_type(an_index=1, foo=2)
+    batch = other_keep_converter.produce_batch([elem])
+    self.assertEqual(list(other_keep_converter.explode_batch(batch)), [elem])
+
+    # Verify _fields ordering and ignoring unknown field_options keys.
+    ordered_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields(
+            fields,
+            field_options={
+                'foo': [('beam:dataframe:index', True)],
+                'an_index': [('beam:dataframe:index', True)],
+                'unknown': [('beam:dataframe:index', True)],
+            }),
+        batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        ordered_converter,
+        pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(ordered_converter._index_columns, ['an_index', 'foo'])
+
+    self.assertNotEqual(keep_converter, drop_converter)
+    self.assertNotEqual(keep_converter, other_keep_converter)
+    base_converter = BatchConverter(pd.DataFrame, keep_typehint)
+    self.assertNotEqual(keep_converter, base_converter)
+    self.assertNotEqual(drop_converter, base_converter)
+    series_converter = BatchConverter.from_typehints(
+        element_type=keep_typehint, batch_type=pd.Series)
+    self.assertEqual(series_converter.batch_type, pd.Series)
+    self.assertNotEqual(keep_converter, series_converter)
+    self.assertNotEqual(series_converter, keep_converter)
+    self.assertNotEqual(drop_converter, series_converter)
+    self.assertNotEqual(series_converter, drop_converter)
+
+    # Verify DropIndex._get_series respects self._columns order.
+    reordered_batch = pd.DataFrame({'foo': [2], 'an_index': [1]})
+    self.assertEqual(
+        list(drop_converter.explode_batch(reordered_batch)),
+        [drop_converter.element_type.user_type(an_index=1, foo=2)])
 
 
 if __name__ == '__main__':
