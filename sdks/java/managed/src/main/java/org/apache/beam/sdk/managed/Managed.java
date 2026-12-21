@@ -23,9 +23,11 @@ import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.beam.model.pipeline.v1.ExternalTransforms;
 import org.apache.beam.sdk.coders.RowCoder;
@@ -128,6 +130,12 @@ public class Managed {
           .put(
               ICEBERG_ADD_FILES,
               getUrn(ExternalTransforms.ManagedTransforms.Urns.ICEBERG_ADD_FILES))
+          .build();
+
+  static final Set<String> SUPPORTED_TRANSFORM_IDENTIFIERS =
+      ImmutableSet.<String>builder()
+          .addAll(READ_TRANSFORMS.values())
+          .addAll(WRITE_TRANSFORMS.values())
           .build();
 
   /**

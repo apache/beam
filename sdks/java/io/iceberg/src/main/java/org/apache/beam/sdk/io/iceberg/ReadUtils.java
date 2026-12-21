@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.iceberg.util.SnapshotUtil.ancestorsOf;
 
 import com.google.common.base.MoreObjects;
@@ -26,7 +27,9 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
 import org.apache.hadoop.conf.Configuration;
@@ -300,6 +303,36 @@ public class ReadUtils {
     }
     Types.StructType missing = TypeUtil.select(tableSchema, missingIds).asStruct();
     return new Schema(withFields(projection.asStruct(), missing).fields());
+  }
+
+  /**
+   * Finds a top-level field in the table's current schema, or else in the newest older schema that
+   * has it. An equality delete still applies after its column is dropped, so the delete filter
+   * needs that column. It gets a new name, because a later column may have taken its name and a
+   * schema can't have two fields with the same name. Nested fields are left out: the filter would
+   * add one as a top-level column, which reads as null in both data and delete files and so matches
+   * every row.
+   */
+  public static Function<Integer, Types.NestedField> fieldLookup(Table table) {
+    Schema current = table.schema();
+    return id -> {
+      Types.NestedField field = current.asStruct().field(id);
+      if (field != null) {
+        return field;
+      }
+      Types.NestedField dropped =
+          checkArgumentNotNull(
+              table.schemas().values().stream()
+                  .sorted(Comparator.comparingInt(Schema::schemaId).reversed())
+                  .map(schema -> schema.asStruct().field(id))
+                  .filter(Objects::nonNull)
+                  .findFirst()
+                  .orElse(null),
+              "Cannot find top-level field %s in any schema of table %s",
+              id,
+              table.name());
+      return Types.NestedField.from(dropped).withName(dropped.name() + "_dropped_" + id).build();
+    };
   }
 
   /** Adds the fields of {@code extra} that {@code struct} lacks, recursing into shared structs. */

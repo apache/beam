@@ -19,6 +19,9 @@
 # not receive a label. These should generally be more experienced committers.
 # Priority determines which label is used to select a reviewer when a PR has multiple labels
 # (lower number = higher priority).
+# trustedContributors lists trusted external contributors who share committer pr-bot
+# privileges (e.g., reviewer override commands). Keep in sync with .asf.yaml
+# creation_cap bypass_users where appropriate.
 labels:
   - name: Go
     priority: 2
@@ -50,6 +53,7 @@ labels:
     reviewers:
       - chamikaramj
       - jrmccluskey
+      - jonathan-lemos
       - kennknowles
       - prodriguezdefino
     exclusionList: []
@@ -74,6 +78,8 @@ labels:
     reviewers:
       - ahmedabu98
       - chamikaramj
+      - claudevdm
+      - jrmccluskey
     exclusionList: []
   - name: yaml
     priority: 1
@@ -107,3 +113,17 @@ fallbackReviewers:
   - ahmedabu98
   - claudevdm
   - derrickaw
+trustedContributors:
+  - aIbrahiim
+  - AMOOOMA
+  - jk-shah
+  - bvolpato
+  - acrites
+  - arunpandianp
+  - tarun-google
+  - tkaymak
+  - junaiddshaukat
+  - sjvanrossum
+  - mutianf
+  - prodriguezdefino
+  - iht

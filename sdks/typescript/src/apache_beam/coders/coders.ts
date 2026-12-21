@@ -139,40 +139,17 @@ export interface Coder<T> {
   toProto(pipelineContext: ProtoContext): runnerApi.Coder;
 }
 
-function writeByteCallback(
-  val: number,
-  buf: { [x: string]: number },
-  pos: number,
-) {
-  buf[pos] = val & 0xff;
-}
-
-/** @internal */
-export interface HackedWriter extends Writer {
-  _push?(...args: unknown[]);
-}
-
 /**
  * Write a single byte, as an unsigned integer, directly to the writer.
  */
-export function writeRawByte(b: unknown, writer: HackedWriter) {
-  writer._push?.(writeByteCallback, 1, b);
-}
-
-function writeBytesCallback(
-  val: number[],
-  buf: { [x: string]: number },
-  pos: number,
-) {
-  for (let i = 0; i < val.length; ++i) {
-    buf[pos + i] = val[i];
-  }
+export function writeRawByte(b: number, writer: Writer) {
+  writer.raw(Uint8Array.of(b & 0xff));
 }
 
 /**
  * Writes a sequence of bytes, as unsigned integers, directly to the writer,
  * without a prefixing with the length of the bytes that writer.bytes() does.
  */
-export function writeRawBytes(value: Uint8Array, writer: HackedWriter) {
-  writer._push?.(writeBytesCallback, value.length, value);
+export function writeRawBytes(value: Uint8Array, writer: Writer) {
+  writer.raw(value);
 }

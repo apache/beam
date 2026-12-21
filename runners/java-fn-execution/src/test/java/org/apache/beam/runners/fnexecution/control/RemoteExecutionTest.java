@@ -67,6 +67,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.beam.fn.harness.Caches;
 import org.apache.beam.fn.harness.FnHarness;
+import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.LogEntry.Severity;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleProgressResponse;
@@ -242,8 +243,9 @@ public class RemoteExecutionTest implements Serializable {
                     loggingServer.getApiServiceDescriptor(),
                     controlServer.getApiServiceDescriptor(),
                     null,
-                    ManagedChannelFactory.createInProcess(),
-                    OutboundObserverFactory.clientDirect(),
+                    HarnessStreamFactories.uniform(
+                        ManagedChannelFactory.createInProcess(),
+                        OutboundObserverFactory.clientDirect()),
                     Caches.eternal());
               } catch (Exception e) {
                 throw new RuntimeException(e);

@@ -184,6 +184,8 @@ public class IcebergCdcReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "SQL-like predicate to filter data at scan time. Example: \"id > 5 AND status = 'ACTIVE'\". "
+            + "As in SQL, a row where a column is null does not match a comparison, IN or NOT IN on "
+            + "that column. "
             + "Uses Apache Calcite syntax: https://calcite.apache.org/docs/reference.html")
     @Nullable
     abstract String getFilter();

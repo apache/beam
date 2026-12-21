@@ -42,6 +42,8 @@ import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.PartitionMap;
@@ -67,6 +69,8 @@ import org.slf4j.LoggerFactory;
  *       {@code changelog.scan.include-delete-files} opt-in defaults to true.
  *   <li>Task specs carry the table schema, as in {@code ManifestGroup}, since the residual and
  *       partition fields may reference columns outside the projection.
+ *   <li>Delete indexes get every table schema, as in {@code DataScan}, so an equality delete still
+ *       applies after its column is dropped.
  * </ul>
  */
 @SuppressWarnings("nullness")
@@ -319,8 +323,14 @@ public class BeamBaseIncrementalChangelogScan
       return EMPTY;
     }
     Snapshot fromSnapshot = table().snapshot(fromSnapshotIdExclusive);
-    Preconditions.checkState(
-        fromSnapshot != null, "Cannot find starting snapshot: %s", fromSnapshotIdExclusive);
+    // the exclusive start may be the expired parent of the oldest snapshot the table keeps
+    if (fromSnapshot == null) {
+      LOG.warn(
+          "Snapshot {} has expired, so the deletes committed up to it cannot be read. The changes"
+              + " read from it may report a row as deleted again.",
+          fromSnapshotIdExclusive);
+      return EMPTY;
+    }
 
     List<ManifestFile> deleteManifests = fromSnapshot.deleteManifests(table().io());
     if (deleteManifests.isEmpty()) {
@@ -347,6 +357,7 @@ public class BeamBaseIncrementalChangelogScan
     DeleteFileIndex.Builder builder =
         DeleteFileIndex.builderFor(table().io(), deleteManifests)
             .specsById(table().specs())
+            .schemasById(schemas())
             .caseSensitive(isCaseSensitive())
             .filterData(filter());
 
@@ -450,6 +461,7 @@ public class BeamBaseIncrementalChangelogScan
                       ? EMPTY
                       : DeleteFileIndex.builderFor(added)
                           .specsById(table().specs())
+                          .schemasById(schemas())
                           .caseSensitive(isCaseSensitive())
                           .build());
               removedBySnapshot.put(snapshotId, removed);
@@ -788,7 +800,8 @@ public class BeamBaseIncrementalChangelogScan
    * Deletes with global reach disable this pruning upstream (null scope for existing deletes; an
    * empty partition set for per-snapshot data manifest pruning).
    */
-  private List<ManifestFile> pruneManifestsByAffectedPartitions(
+  // Visible for testing
+  List<ManifestFile> pruneManifestsByAffectedPartitions(
       List<ManifestFile> manifests, PartitionSet affectedPartitions) {
     if (affectedPartitions.isEmpty()) {
       return manifests;
@@ -844,7 +857,7 @@ public class BeamBaseIncrementalChangelogScan
    */
   private Map<Integer, Expression> buildAffectedPartitionExpressions(
       PartitionSet affectedPartitions) {
-    Map<Integer, Expression> exprsBySpec = Maps.newHashMap();
+    Map<Integer, List<Expression>> tuplesBySpec = Maps.newHashMap();
 
     for (Pair<Integer, StructLike> pair : affectedPartitions) {
       int specId = pair.first();
@@ -857,22 +870,56 @@ public class BeamBaseIncrementalChangelogScan
       StructLike partition = pair.second();
       Expression tupleExpr = Expressions.alwaysTrue();
       for (int pos = 0; pos < spec.fields().size(); pos++) {
-        String name = spec.partitionType().fields().get(pos).name();
+        Types.NestedField field = spec.partitionType().fields().get(pos);
+        String name = field.name();
         Object value = partition.get(pos, Object.class);
         if (value == null) {
           tupleExpr = Expressions.and(tupleExpr, Expressions.isNull(name));
         } else if (isNaN(value)) {
           // NaN cannot be expressed as an equality predicate
           return null;
+        } else if (field.type().typeId() == Type.TypeID.TIMESTAMP_NANO) {
+          // a plain long literal is read as micros when bound to timestamp_ns
+          Expression equalsNanos =
+              Expressions.predicate(Expression.Operation.EQ, name, Expressions.nanos((Long) value));
+          tupleExpr = Expressions.and(tupleExpr, equalsNanos);
         } else {
           tupleExpr = Expressions.and(tupleExpr, Expressions.equal(name, value));
         }
       }
 
-      exprsBySpec.merge(specId, tupleExpr, Expressions::or);
+      List<Expression> tuples = tuplesBySpec.get(specId);
+      if (tuples == null) {
+        tuples = Lists.newArrayList();
+        tuplesBySpec.put(specId, tuples);
+      }
+      tuples.add(tupleExpr);
     }
 
+    Map<Integer, Expression> exprsBySpec = Maps.newHashMap();
+    for (Map.Entry<Integer, List<Expression>> entry : tuplesBySpec.entrySet()) {
+      exprsBySpec.put(entry.getKey(), anyOf(entry.getValue()));
+    }
     return exprsBySpec;
+  }
+
+  /**
+   * ORs the expressions pairwise, level by level, so the tree is only log2(n) deep: Iceberg binds
+   * and evaluates expressions recursively, and a chain of many partitions overflows the stack.
+   */
+  private static Expression anyOf(List<Expression> expressions) {
+    List<Expression> level = expressions;
+    while (level.size() > 1) {
+      List<Expression> next = Lists.newArrayListWithCapacity(level.size() / 2 + 1);
+      for (int i = 0; i + 1 < level.size(); i += 2) {
+        next.add(Expressions.or(level.get(i), level.get(i + 1)));
+      }
+      if (level.size() % 2 == 1) {
+        next.add(level.get(level.size() - 1));
+      }
+      level = next;
+    }
+    return level.get(0);
   }
 
   private static boolean isNaN(Object value) {
@@ -1014,6 +1061,7 @@ public class BeamBaseIncrementalChangelogScan
 
       return DeleteFileIndex.builderFor(deleteFiles)
           .specsById(table().specs())
+          .schemasById(schemas())
           .caseSensitive(isCaseSensitive())
           .build();
     }

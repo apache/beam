@@ -65,6 +65,7 @@ import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -1040,6 +1041,57 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     assertThat(
         returnedRecords,
         containsInAnyOrder(expectedRows.stream().map(RECORD_FUNC::apply).toArray()));
+  }
+
+  /** An Iceberg v3 unknown column reads as nulls, and a write creates one in a new table. */
+  @Test
+  public void testWriteReadUnknownColumns() throws IOException {
+    // Hive can't create unknown columns.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema nullSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addNullableField("always_null", Schema.FieldType.logicalType(new NullType()))
+            .build();
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(i -> Row.withSchema(nullSchema).addValues(i, null).build())
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "always_null", Types.UnknownType.get())),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "unknown.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    PCollection<Row> read =
+        pipeline
+            .apply("read", Managed.read(ICEBERG).withConfig(managedIcebergConfig(tableId())))
+            .getSinglePCollection();
+    assertEquals(nullSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.UnknownType.get(), written.schema().findType("always_null"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
   }
 
   /**

@@ -371,6 +371,9 @@ class WriteRename
                     jobService.startCopyJob(jobRef, copyConfig, reservation);
                   }
                 } catch (IOException | InterruptedException e) {
+                  if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                  }
                   LOG.warn("Copy job {} failed.", jobRef, e);
                   throw new RuntimeException(e);
                 }
@@ -386,6 +389,7 @@ class WriteRename
                 try {
                   return jobService.pollJob(jobRef, BatchLoads.LOAD_JOB_POLL_MAX_RETRIES);
                 } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
                   throw new RuntimeException(e);
                 }
               },
@@ -399,6 +403,9 @@ class WriteRename
                 try {
                   return jobService.getJob(jobRef);
                 } catch (InterruptedException | IOException e) {
+                  if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                  }
                   throw new RuntimeException(e);
                 }
               },
