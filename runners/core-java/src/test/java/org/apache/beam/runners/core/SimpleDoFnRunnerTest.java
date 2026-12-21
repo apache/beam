@@ -53,6 +53,7 @@ import java.util.Map;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.InstantCoder;
+import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
@@ -1163,6 +1164,50 @@ public class SimpleDoFnRunnerTest {
         .output();
     assertThat(
         captured, contains(WindowedValues.of("hello", ts, GlobalWindow.INSTANCE, earlyPane)));
+  }
+
+  @Test
+  @SuppressWarnings("nullness")
+  public void testFinishBundleSideRowWithNullMainTag() {
+    Schema schema = Schema.builder().addStringField("val").build();
+    Row row = Row.withSchema(schema).addValue("side").build();
+    TupleTag<Row> side = new TupleTag<>("side");
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(WindowedMultiOutputReceiver out) {
+            out.getRowReceiver(side)
+                .builder(
+                    row,
+                    Instant.EPOCH,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    PaneInfo.NO_FIRING)
+                .output();
+          }
+        };
+    ListOutputManager manager = new ListOutputManager();
+    DoFnRunner<String, String> runner =
+        new SimpleDoFnRunner<>(
+            null,
+            fn,
+            NullSideInputReader.empty(),
+            manager,
+            null,
+            Collections.singletonList(side),
+            mockStepContext,
+            null,
+            ImmutableMap.of(side, RowCoder.of(schema)),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    runner.startBundle();
+    runner.finishBundle();
+    assertThat(
+        manager.outputs.get(side),
+        contains(WindowedValues.of(row, Instant.EPOCH, GlobalWindow.INSTANCE, PaneInfo.NO_FIRING)));
   }
 
   @Test

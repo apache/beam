@@ -112,6 +112,7 @@ import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
+import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.util.construction.Timer;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
@@ -238,7 +239,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private final ProcessBundleContextBase processContext;
   private final OnTimerContext<?> onTimerContext;
   private final OnWindowExpirationContext<?> onWindowExpirationContext;
-  private final FinishBundleArgumentProvider finishBundleArgumentProvider;
+  private final DoFnInvoker.ArgumentProvider<InputT, OutputT> finishBundleArgumentProvider;
   private final Duration allowedLateness;
   private final String workCompletedShortId;
   private final String workRemainingShortId;
@@ -460,6 +461,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     final FnDataReceiver<WindowedValue> mainInputConsumer;
     switch (pTransform.getSpec().getUrn()) {
       case PTransformTranslation.PAR_DO_TRANSFORM_URN:
+        this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
         if (doFnSignature.processElement().observesWindow() || !sideInputMapping.isEmpty()) {
           mainInputConsumer = this::processElementForWindowObservingParDo;
           this.processContext = new WindowObservingProcessBundleContext();
@@ -469,6 +471,12 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
         }
         break;
       case PTransformTranslation.SPLITTABLE_PROCESS_SIZED_ELEMENTS_AND_RESTRICTIONS_URN:
+        this.finishBundleArgumentProvider =
+            SplittableParDo.finishBundleArguments(
+                pipelineOptions,
+                bundleFinalizer,
+                "FnApiDoFnRunner/FinishBundle",
+                "Splittable DoFn can only output from @ProcessElement");
         // TODO(BEAM-10303): Create a variant which is optimized to not observe the windows when
         // neither the DoFn nor its side inputs observe them.
         mainInputConsumer =
@@ -485,7 +493,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
     addPCollectionConsumer.accept(pTransform.getInputsOrThrow(mainInput), mainInputConsumer);
 
-    this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
     addFinishFunction.accept(this::finishBundle);
     addTearDownFunction.accept(this::tearDown);
 

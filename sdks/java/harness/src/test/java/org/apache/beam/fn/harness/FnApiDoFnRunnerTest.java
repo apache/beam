@@ -32,6 +32,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -1687,6 +1688,46 @@ public class FnApiDoFnRunnerTest implements Serializable {
       fail("Expected registrar not found.");
     }
 
+    private static class FinishBundleSplittableDoFn extends WindowObservingTestSplittableDoFn {
+      FinishBundleSplittableDoFn(PCollectionView<String> view) {
+        super(view);
+      }
+
+      @FinishBundle
+      public void finishBundle(
+          FinishBundleContext context,
+          WindowedOutputReceiver<String> main,
+          WindowedOutputReceiver<Row> rows,
+          WindowedMultiOutputReceiver tagged,
+          BundleFinalizer finalizer) {
+        assertThat(finalizer, notNullValue());
+        TupleTag<String> side = new TupleTag<>("side");
+        GlobalWindow window = GlobalWindow.INSTANCE;
+        assertThrows(
+            UnsupportedOperationException.class, () -> context.output("x", Instant.EPOCH, window));
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> context.output(side, "x", Instant.EPOCH, window));
+        assertOutputRejected(main, "x");
+        assertOutputRejected(tagged.get(side), "x");
+        Row row = Row.withSchema(Schema.builder().build()).build();
+        assertOutputRejected(rows, row);
+        assertOutputRejected(tagged.getRowReceiver(side), row);
+      }
+
+      private static <T> void assertOutputRejected(WindowedOutputReceiver<T> out, T value) {
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                out.builder(
+                        value,
+                        Instant.EPOCH,
+                        Collections.singletonList(GlobalWindow.INSTANCE),
+                        PaneInfo.NO_FIRING)
+                    .output());
+      }
+    }
+
     @Test
     public void testProcessElementForSizedElementAndRestriction() throws Exception {
       Pipeline p = Pipeline.create();
@@ -1696,7 +1737,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       PCollection<String> valuePCollection = p.apply(Create.of("unused"));
       PCollectionView<String> singletonSideInputView = valuePCollection.apply(View.asSingleton());
       WindowObservingTestSplittableDoFn doFn =
-          new WindowObservingTestSplittableDoFn(singletonSideInputView);
+          new FinishBundleSplittableDoFn(singletonSideInputView);
       valuePCollection.apply(
           TEST_TRANSFORM_ID, ParDo.of(doFn).withSideInputs(singletonSideInputView));
 

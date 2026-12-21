@@ -523,7 +523,7 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
 
         @Override
         public <T> WindowedOutputReceiver<Row> getRowReceiver(@Nullable TupleTag<T> tag) {
-          if (tag == null || mainOutputTag.equals(tag)) {
+          if (tag == null || Objects.equals(mainOutputTag, tag)) {
             return windowedOutputRowReceiver(doFn);
           }
           @SuppressWarnings("unchecked")

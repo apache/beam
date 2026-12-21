@@ -47,6 +47,7 @@ import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverride;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
@@ -115,6 +116,16 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
   @Internal
   public static <InputT, OutputT> ArgumentProvider<InputT, OutputT> finishBundleArguments(
       DoFn<?, OutputT>.FinishBundleContext context, String errorContext, String outputError) {
+    return finishBundleArguments(context.getPipelineOptions(), null, errorContext, outputError);
+  }
+
+  /** Allows runners that support bundle finalization to provide their finalizer. */
+  @Internal
+  public static <InputT, OutputT> ArgumentProvider<InputT, OutputT> finishBundleArguments(
+      PipelineOptions options,
+      @Nullable BundleFinalizer finalizer,
+      String errorContext,
+      String outputError) {
     return new BaseArgumentProvider<InputT, OutputT>() {
       @Override
       public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
@@ -122,7 +133,7 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
         return doFn.new FinishBundleContext() {
           @Override
           public PipelineOptions getPipelineOptions() {
-            return context.getPipelineOptions();
+            return options;
           }
 
           @Override
@@ -171,7 +182,12 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
 
       @Override
       public PipelineOptions pipelineOptions() {
-        return context.getPipelineOptions();
+        return options;
+      }
+
+      @Override
+      public BundleFinalizer bundleFinalizer() {
+        return finalizer != null ? finalizer : super.bundleFinalizer();
       }
 
       @Override
