@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Java and Managed I/O) IcebergIO can now overwrite entire tables or just the partitions in a bounded input. <!-- no-issue-link: No tracking issue for IcebergIO overwrite -->
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 
 ## Improvements

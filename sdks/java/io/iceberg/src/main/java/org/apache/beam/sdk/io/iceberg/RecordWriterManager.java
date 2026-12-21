@@ -280,7 +280,9 @@ class RecordWriterManager implements AutoCloseable {
       }
     }
     return TableCache.getAndRefreshIfStale(
-        catalogConfig, identifier, () -> loadOrCreateTable(destination, dataSchema));
+        catalogConfig,
+        identifier,
+        () -> loadOrCreateTable(catalogConfig.catalog(), destination, dataSchema));
   }
 
   @VisibleForTesting
@@ -288,8 +290,8 @@ class RecordWriterManager implements AutoCloseable {
     return getOrCreateTable(destination, dataSchema, this.sideInputTableSpecs);
   }
 
-  private Table loadOrCreateTable(IcebergDestination destination, Schema dataSchema) {
-    Catalog catalog = catalogConfig.catalog();
+  static Table loadOrCreateTable(
+      Catalog catalog, IcebergDestination destination, Schema dataSchema) {
     TableIdentifier identifier = destination.getTableIdentifier();
     Namespace namespace = identifier.namespace();
     @Nullable IcebergTableCreateConfig createConfig = destination.getTableCreateConfig();
