@@ -95,6 +95,7 @@ public class StatefulParDoStreamingTest implements Serializable {
   private static final String TAG_TAGGED_OUTPUT = "stateful-tagged-output";
   private static final String TAG_ADDITIONAL_ONLY = "stateful-additional-only";
   private static final String TAG_LATE_FIRST_VISIT = "stateful-late-first-visit";
+  private static final String TAG_HELD_TIMER_OUTPUT = "stateful-held-timer-output";
   private static final String TAG_SIDE_INPUT = "stateful-side-input";
 
   @After
@@ -248,6 +249,7 @@ public class StatefulParDoStreamingTest implements Serializable {
   /**
    * A key's first visit filters late data against the previous batch's watermark, not the minimum
    * watermark, so an element for a new key whose window expired batches ago is dropped (#40446).
+   * One whose window ends between the previous and the current batch watermark is kept.
    */
   @Test
   public void testFirstVisitKeyDropsDataLateForPreviousBatch() throws Exception {
@@ -271,6 +273,37 @@ public class StatefulParDoStreamingTest implements Serializable {
         collected.contains(
             TestUnboundedSource.element(
                 TAG_LATE_FIRST_VISIT, 0, LateFirstVisitKeySelectorFn.LATE)));
+    assertTrue(
+        collected.contains(
+            TestUnboundedSource.element(
+                TAG_LATE_FIRST_VISIT, 0, LateFirstVisitKeySelectorFn.BOUNDARY)));
+  }
+
+  /**
+   * An upstream timer's output timestamp can be behind the previous batch's watermark, since Spark
+   * holds no watermark for pending Beam timers. Below a stateful operator a new key keeps such an
+   * element.
+   */
+  @Test
+  public void testHeldTimerOutputKeptForNewDownstreamKey() throws Exception {
+    String collectorId = StreamingTestUtils.newCollectorId(TAG_HELD_TIMER_OUTPUT);
+    SparkStructuredStreamingPipelineOptions options =
+        StreamingTestUtils.streamingOptions(tempFolder);
+    options.setMaxRecordsPerBatch(1L);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("Read", Read.from(new TestUnboundedSource(TAG_HELD_TIMER_OUTPUT, 1, 8)))
+        .apply("WithKey", WithKeys.of("k1"))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+        .apply("HeldTimer", ParDo.of(new HeldTimerFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+        .apply("Window", Window.into(FixedWindows.of(Duration.millis(1000))))
+        .apply("Downstream", ParDo.of(new DownstreamFn()))
+        .apply("Collect", ParDo.of(new StreamingTestUtils.CollectDoFn<>(collectorId)));
+
+    assertEquals(PipelineResult.State.DONE, StreamingTestUtils.run(pipeline).getState());
+    Set<String> collected = StreamingTestUtils.collected(collectorId);
+    assertTrue(collected.contains("held-output"));
   }
 
   @Test
@@ -524,6 +557,27 @@ public class StatefulParDoStreamingTest implements Serializable {
     }
   }
 
+  /** Sets a timer at element 0 that fires batches later with element 0's timestamp. */
+  private static final class HeldTimerFn extends DoFn<KV<String, String>, KV<String, String>> {
+    @TimerId("t")
+    private final TimerSpec timer = TimerSpecs.timer(TimeDomain.EVENT_TIME);
+
+    @ProcessElement
+    public void process(
+        @Element KV<String, String> element, @Timestamp Instant ts, @TimerId("t") Timer timer) {
+      if (TestUnboundedSource.indexOf(element.getValue()) == 0) {
+        timer
+            .withOutputTimestamp(ts)
+            .set(ts.plus(Duration.millis(4 * TestUnboundedSource.INTERVAL_MILLIS)));
+      }
+    }
+
+    @OnTimer("t")
+    public void onTimer(@Timestamp Instant ts, OutputReceiver<KV<String, String>> out) {
+      out.outputWithTimestamp(KV.of("from-timer", "held-output"), ts);
+    }
+  }
+
   private static final class ExpiryKeySelectorFn extends DoFn<String, KV<String, String>> {
     @ProcessElement
     public void process(@Element String element, OutputReceiver<KV<String, String>> out) {
@@ -534,15 +588,26 @@ public class StatefulParDoStreamingTest implements Serializable {
     }
   }
 
-  /** Keys every element by "k1", except element LATE, which gets a new key and a past timestamp. */
+  /**
+   * Keys every element by "k1", except element LATE, which gets a new key and a timestamp batches
+   * back, and element BOUNDARY, which gets a new key and a timestamp in the window that ends
+   * between the previous and the current batch watermark.
+   */
   private static final class LateFirstVisitKeySelectorFn extends DoFn<String, KV<String, String>> {
     static final int LATE = 6;
+    static final int BOUNDARY = 4;
 
     @ProcessElement
-    public void process(@Element String element, OutputReceiver<KV<String, String>> out) {
-      if (TestUnboundedSource.indexOf(element) == LATE) {
+    public void process(
+        @Element String element, @Timestamp Instant ts, OutputReceiver<KV<String, String>> out) {
+      int i = TestUnboundedSource.indexOf(element);
+      if (i == LATE) {
         out.outputWithTimestamp(
             KV.of("late", element), new Instant(TestUnboundedSource.BASE_MILLIS));
+      } else if (i == BOUNDARY) {
+        out.outputWithTimestamp(
+            KV.of("boundary", element),
+            ts.minus(Duration.millis(2 * TestUnboundedSource.INTERVAL_MILLIS)));
       } else {
         out.output(KV.of("k1", element));
       }

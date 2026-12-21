@@ -31,10 +31,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.spark.SparkCommonPipelineOptions;
 import org.apache.beam.runners.spark.structuredstreaming.SparkStructuredStreamingPipelineOptions;
 import org.apache.beam.runners.spark.structuredstreaming.translation.streaming.state.BeamStatefulProcessor;
+import org.apache.beam.runners.spark.structuredstreaming.translation.streaming.state.PreviousBatchWatermark;
 import org.apache.beam.runners.spark.structuredstreaming.translation.utils.ScalaInterop;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.annotations.Internal;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
@@ -45,8 +48,11 @@ import org.apache.spark.sql.streaming.StreamingQuery;
 import org.apache.spark.sql.streaming.StreamingQueryException;
 import org.apache.spark.sql.streaming.StreamingQueryListener;
 import org.apache.spark.sql.streaming.Trigger;
+import org.apache.spark.util.SerializableConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import scala.reflect.ClassTag;
+import scala.runtime.BoxedUnit;
 
 /**
  * Starts one Spark Structured Streaming query per leaf dataset and blocks until all of them reach a
@@ -167,6 +173,11 @@ public class StreamingEvaluationContext extends EvaluationContext {
               : Dataset$.MODULE$.ofRows(
                   (org.apache.spark.sql.classic.SparkSession) dataset.sparkSession(),
                   copyStatefulProcessors(dataset.queryExecution().logical()));
+      String checkpointLocation =
+          new Path(checkpointBaseDir, Integer.toString(leafIndex)).toString();
+      bindPreviousBatchWatermark(
+          queryDataset.queryExecution().logical(),
+          new PreviousBatchWatermark(checkpointLocation, hadoopConf(queryDataset.sparkSession())));
       // TODO(https://github.com/apache/beam/issues/41297): SPARK-60862, a stateful operator above a
       // reused exchange gets no watermark. Remove once the runner uses Spark 4.4.0 or later.
       queryDataset.sparkSession().conf().set("spark.sql.exchange.reuse", "false");
@@ -174,15 +185,45 @@ public class StreamingEvaluationContext extends EvaluationContext {
           .writeStream()
           .format("noop")
           .outputMode("append")
-          .option(
-              "checkpointLocation",
-              new Path(checkpointBaseDir, Integer.toString(leafIndex)).toString())
+          .option("checkpointLocation", checkpointLocation)
           .trigger(Trigger.ProcessingTime(options.getMaxBatchDurationMillis()))
           .start();
     } catch (TimeoutException e) {
       throw new RuntimeException(
           "Failed to start streaming query for leaf dataset index " + leafIndex, e);
     }
+  }
+
+  /**
+   * Bounds late data by the previous batch's watermark in every {@link BeamStatefulProcessor} with
+   * no stateful operator upstream. Below one, an upstream timer may emit an element that is on time
+   * for Beam but behind that watermark, since Spark holds no watermark for pending Beam timers.
+   */
+  private static void bindPreviousBatchWatermark(
+      LogicalPlan plan, PreviousBatchWatermark watermark) {
+    plan.foreach(
+        ScalaInterop.fun1(
+            node -> {
+              if (node instanceof TransformWithState) {
+                TransformWithState tws = (TransformWithState) node;
+                Object processor = tws.statefulProcessor();
+                boolean statefulUpstream =
+                    tws.child().exists(ScalaInterop.fun1(n -> n instanceof TransformWithState));
+                if (processor instanceof BeamStatefulProcessor && !statefulUpstream) {
+                  ((BeamStatefulProcessor<?, ?, ?>) processor).boundLateDataBy(watermark);
+                }
+              }
+              return BoxedUnit.UNIT;
+            }));
+  }
+
+  private static Broadcast<SerializableConfiguration> hadoopConf(SparkSession session) {
+    Configuration conf =
+        ((org.apache.spark.sql.classic.SparkSession) session).sessionState().newHadoopConf();
+    return session
+        .sparkContext()
+        .broadcast(
+            new SerializableConfiguration(conf), ClassTag.apply(SerializableConfiguration.class));
   }
 
   /**
