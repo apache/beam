@@ -19,6 +19,7 @@ package org.apache.beam.gradle.rust.workspace
 
 import groovy.transform.CompileStatic
 import groovy.transform.PackageScope
+import org.apache.beam.gradle.rust.CargoWorkspace
 import org.apache.beam.gradle.rust.RustSdkBuild
 import org.gradle.api.GradleException
 import org.gradle.api.Task
@@ -211,12 +212,24 @@ class RustTestTasks {
     return cmd
   }
 
-  private static void validateSelectedPkg(RustSdkBuild build) {
-    String pkg = build.selectedPkg
-    if (pkg != null && !build.workspace.crateDir.containsKey(pkg)) {
-      throw new GradleException("Unknown Rust workspace package '${pkg}'. " +
-          "Available packages: ${build.workspace.packages.join(', ')}")
+  /** Returns whether {@code testDoctests} should run for the selected scope and options. */
+  static boolean shouldRunDoctests(
+      String nextestFilter,
+      String selectedPkg,
+      boolean onlyFeaturesWithoutPkg,
+      CargoWorkspace workspace,
+      Collection<String> benchmarkPackages) {
+    if (onlyFeaturesWithoutPkg || (selectedPkg != null && !workspace.crateDir.containsKey(selectedPkg))) {
+      // Run doLast on invalid options or packages so validateScope reports the error.
+      return true
     }
+    if (nextestFilter != null) {
+      return false
+    }
+    if (selectedPkg != null) {
+      return workspace.hasDoctests(selectedPkg)
+    }
+    return workspace.hasAnyDoctests(benchmarkPackages)
   }
 
   private static void registerTestWorkspace(RustSdkBuild build) {
@@ -227,7 +240,7 @@ class RustTestTasks {
       task.mustRunAfter(PRE_TEST_TASKS)
       task.outputs.upToDateWhen { false }
       task.doLast {
-        validateSelectedPkg(build)
+        build.validateScope()
         Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
         String runnerMode = parseTestRunner(build.project.findProperty('testRunner'))
         boolean nextestAvailable = RustSdkBuild.isCargoSubcommandAvailable('nextest', build.rustDir)
@@ -262,19 +275,16 @@ class RustTestTasks {
       task.mustRunAfter(PRE_TEST_TASKS)
       task.mustRunAfter('testWorkspace')
       task.onlyIf {
-        if (build.nextestFilter != null) {
-          return false
-        }
-        if (build.selectedPkg != null) {
-          // Run doLast on unknown packages so validateSelectedPkg reports the error.
-          return !build.workspace.crateDir.containsKey(build.selectedPkg) ||
-              build.workspace.hasDoctests(build.selectedPkg)
-        }
-        return build.workspace.hasAnyDoctests(build.benchmarkPackages())
+        shouldRunDoctests(
+            build.nextestFilter,
+            build.selectedPkg,
+            build.onlyFeaturesWithoutPkg,
+            build.workspace,
+            build.benchmarkPackages())
       }
       task.outputs.upToDateWhen { false }
       task.doLast {
-        validateSelectedPkg(build)
+        build.validateScope()
         Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
         List<String> cmd = buildDoctestCommand(
             build.selectedPkg,
@@ -295,7 +305,7 @@ class RustTestTasks {
       task.description = 'Run tests (workspace or -Ppkg=<crate>; -PnextestFilter=<expr> for nextest filtersets; ' +
           '-PtestArgs=<args> after --; -PtestConcurrency=<n>; -PtestRunner=auto|nextest|cargo; --continue)'
       task.dependsOn('testWorkspace', 'testDoctests')
-      task.doFirst { validateSelectedPkg(build) }
+      task.doFirst { build.validateScope() }
     }
   }
 }

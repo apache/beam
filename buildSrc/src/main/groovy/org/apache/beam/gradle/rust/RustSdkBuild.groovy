@@ -23,6 +23,7 @@ import java.util.regex.Pattern
 import javax.inject.Inject
 import org.gradle.api.Action
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileTree
 import org.gradle.api.provider.Provider
@@ -66,6 +67,8 @@ class RustSdkBuild {
 
   /** The crate of {@code -Ppkg=<crate>}, or null for the workspace. */
   final String selectedPkg
+  /** Whether {@code -PonlyFeatures} was passed without {@code -Ppkg}. */
+  final boolean onlyFeaturesWithoutPkg
   final List<String> workspaceScope = ['--workspace']
   final List<String> featureScope
   /** The cargo arguments that select the crate of {@code -Ppkg}, or the workspace. */
@@ -90,10 +93,15 @@ class RustSdkBuild {
         } as Action<BuildServiceSpec<BuildServiceParameters.None>>)
     rustDir = new File(project.rootDir, 'sdks/rust')
 
-    selectedPkg = (project.findProperty('pkg') ?: project.findProperty('package'))?.toString()
-    String onlyFeatures = project.findProperty('onlyFeatures')?.toString()
-    featureScope = (selectedPkg != null && onlyFeatures != null)
-        ? (onlyFeatures.trim().isEmpty()
+    Object rawPkg = project.hasProperty('pkg')
+        ? project.property('pkg')
+        : (project.hasProperty('package') ? project.property('package') : null)
+    selectedPkg = rawPkg != null ? rawPkg.toString().trim() : null
+    boolean hasOnlyFeatures = project.hasProperty('onlyFeatures')
+    String onlyFeatures = hasOnlyFeatures ? (project.property('onlyFeatures')?.toString() ?: '').trim() : null
+    onlyFeaturesWithoutPkg = hasOnlyFeatures && selectedPkg == null
+    featureScope = (selectedPkg != null && hasOnlyFeatures)
+        ? (onlyFeatures.isEmpty()
             ? ['--no-default-features']
             : ['--no-default-features', '--features', onlyFeatures])
         : new ArrayList<String>()
@@ -108,6 +116,23 @@ class RustSdkBuild {
     memberTomls.include('**/Cargo.toml')
     memberTomls.exclude('Cargo.toml', 'target/**', 'container/**', 'build/**', 'examples/build/**')
     workspace = new CargoWorkspace(memberTomls.files)
+  }
+
+  /** Checks {@code -Ppkg} and {@code -PonlyFeatures} at task execution time. */
+  void validateScope() {
+    if (onlyFeaturesWithoutPkg) {
+      throw new GradleException("'-PonlyFeatures' requires '-Ppkg=<crate>'")
+    }
+    if (selectedPkg != null) {
+      if (selectedPkg.isEmpty()) {
+        throw new GradleException("Empty Rust workspace package in '-Ppkg'. " +
+            "Available packages: ${workspace.packages.join(', ')}")
+      }
+      if (!workspace.crateDir.containsKey(selectedPkg)) {
+        throw new GradleException("Unknown Rust workspace package '${selectedPkg}'. " +
+            "Available packages: ${workspace.packages.join(', ')}")
+      }
+    }
   }
 
   /** Registers an Exec task that runs {@code cargo <args>} in the workspace root. */

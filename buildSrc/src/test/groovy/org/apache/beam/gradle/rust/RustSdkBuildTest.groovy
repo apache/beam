@@ -24,11 +24,13 @@ import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
 
 import groovy.transform.CompileStatic
+import org.apache.beam.gradle.rust.workspace.RustLintTasks
 import org.apache.beam.gradle.rust.workspace.RustTestTasks
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
-import org.gradle.api.internal.TaskInternal
+import org.gradle.api.services.BuildServiceRegistration
+import org.gradle.api.tasks.Exec
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.Rule
 import org.junit.Test
@@ -174,24 +176,29 @@ class RustSdkBuildTest {
     assertEquals('C:\\jdk', fromWindows['JAVA_HOME'])
   }
 
-  private Project createWorkspaceProject(File repo, Map<String, Object> props, List<String> benchmarks = []) {
+  private RustSdkBuild createWorkspaceBuild(File repo, Map<String, ?> props, List<String> benchmarks = []) {
     Project project = ProjectBuilder.builder().withProjectDir(repo).build()
     project.extensions.extraProperties.set('sdk_version', '2.80.0.dev')
     props.each { String k, Object v -> project.extensions.extraProperties.set(k, v) }
     RustSdkExtension ext = project.extensions.create('rustSdk', RustSdkExtension)
     ext.benchmarkPackages.set(benchmarks)
     RustSdkBuild build = new RustSdkBuild(project, ext)
+    RustLintTasks.register(build)
     RustTestTasks.register(build)
-    return project
+    return build
   }
 
-  private static boolean isDoctestsEnabled(Project project) {
-    TaskInternal task = (TaskInternal) project.tasks.named('testDoctests').get()
-    return task.onlyIf.isSatisfiedBy(task)
+  private static boolean isDoctestsEnabled(RustSdkBuild build) {
+    return RustTestTasks.shouldRunDoctests(
+        build.nextestFilter,
+        build.selectedPkg,
+        build.onlyFeaturesWithoutPkg,
+        build.workspace,
+        build.benchmarkPackages())
   }
 
   @Test
-  void testTaskGuardsSkipUnneededDoctestsAndDeferPackageValidation() {
+  void testTaskGuardsSkipUnneededDoctestsAndDeferScopeValidation() {
     File repo = tempDir.newFolder('test-guards-repo')
     new File(repo, 'sdks/rust/crate-lib/src').mkdirs()
     new File(repo, 'sdks/rust/crate-lib/Cargo.toml').setText('[package]\nname = "crate-lib"\n', 'UTF-8')
@@ -207,21 +214,107 @@ class RustSdkBuildTest {
     new File(repo, 'sdks/rust/crate-bin/src/main.rs').setText('fn main() {}\n', 'UTF-8')
 
     // Unrelated -Ppackage (used by Java tasks) must configure cleanly and fail only at execution time.
-    Project unknownPkg = createWorkspaceProject(repo, ['package': 'org.apache.beam.sdk'])
+    RustSdkBuild unknownPkg = createWorkspaceBuild(repo, ['package': 'org.apache.beam.sdk'])
     assertTrue(isDoctestsEnabled(unknownPkg))
-    ['test', 'testWorkspace', 'testDoctests'].each { String taskName ->
-      Task task = unknownPkg.tasks.named(taskName).get()
+    ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+      Task task = unknownPkg.project.tasks.named(taskName).get()
       GradleException ex = assertThrows(GradleException) {
         task.actions.each { it.execute(task) }
       }
       assertTrue(ex.message.contains("Unknown Rust workspace package 'org.apache.beam.sdk'"))
     }
 
-    assertTrue(isDoctestsEnabled(createWorkspaceProject(repo, ['pkg': 'crate-lib'])))
-    assertFalse(isDoctestsEnabled(createWorkspaceProject(repo, ['pkg': 'crate-nodoc'])))
-    assertFalse(isDoctestsEnabled(createWorkspaceProject(repo, ['pkg': 'crate-bin'])))
-    assertFalse(isDoctestsEnabled(createWorkspaceProject(repo, ['nextestFilter': 'package(=crate-lib)'])))
-    assertTrue(isDoctestsEnabled(createWorkspaceProject(repo, [:], [])))
-    assertFalse(isDoctestsEnabled(createWorkspaceProject(repo, [:], ['crate-lib'])))
+    // Empty or whitespace -Ppkg must not fall through to -Ppackage and must fail at execution time.
+    [
+      ['pkg': '', 'package': 'crate-lib'],
+      ['pkg': '   '],
+      ['pkg': '', 'onlyFeatures': 'foo'],
+    ].each { Map<String, String> props ->
+      RustSdkBuild emptyPkg = createWorkspaceBuild(repo, props)
+      assertEquals('', emptyPkg.selectedPkg)
+      assertTrue(isDoctestsEnabled(emptyPkg))
+      ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+        Task task = emptyPkg.project.tasks.named(taskName).get()
+        GradleException ex = assertThrows(GradleException) {
+          task.actions.each { it.execute(task) }
+        }
+        assertTrue(ex.message.contains("Empty Rust workspace package in '-Ppkg'"))
+      }
+    }
+
+    // -PonlyFeatures (empty or non-empty) without -Ppkg configures cleanly and fails at execution time.
+    [['onlyFeatures': 'foo'], ['onlyFeatures': '']].each { Map<String, String> props ->
+      RustSdkBuild onlyFeaturesOnly = createWorkspaceBuild(repo, props, ['crate-lib'])
+      assertTrue(onlyFeaturesOnly.onlyFeaturesWithoutPkg)
+      assertTrue(isDoctestsEnabled(onlyFeaturesOnly))
+      ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+        Task task = onlyFeaturesOnly.project.tasks.named(taskName).get()
+        GradleException ex = assertThrows(GradleException) {
+          task.actions.each { it.execute(task) }
+        }
+        assertTrue(ex.message.contains("'-PonlyFeatures' requires '-Ppkg=<crate>'"))
+      }
+    }
+
+    // Invalid -Ppkg combined with -PnextestFilter keeps testDoctests enabled so validateScope fails.
+    assertTrue(isDoctestsEnabled(
+        createWorkspaceBuild(repo, ['pkg': 'typo', 'nextestFilter': 'package(=crate-lib)'])))
+    assertTrue(isDoctestsEnabled(
+        createWorkspaceBuild(repo, ['pkg': '', 'nextestFilter': 'package(=crate-lib)'])))
+
+    assertTrue(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': ' crate-lib '])))
+    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': 'crate-nodoc'])))
+    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': 'crate-bin'])))
+    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['nextestFilter': 'package(=crate-lib)'])))
+    assertTrue(isDoctestsEnabled(createWorkspaceBuild(repo, [:], [])))
+    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, [:], ['crate-lib'])))
+  }
+
+  @Test
+  void lintTaskRegistrationConfiguresCommandsOrderingAndCargoLock() {
+    File repo = tempDir.newFolder('lint-register-repo')
+    new File(repo, 'sdks/rust/crate-a/src').mkdirs()
+    new File(repo, 'sdks/rust/crate-a/Cargo.toml').setText('[package]\nname = "crate-a"\n', 'UTF-8')
+    new File(repo, 'sdks/rust/crate-b/src').mkdirs()
+    new File(repo, 'sdks/rust/crate-b/Cargo.toml').setText('[package]\nname = "crate-b"\n', 'UTF-8')
+
+    RustSdkBuild build = createWorkspaceBuild(repo, [:])
+    Project project = build.project
+    // Register lifecycle 'clean' so mustRunAfter dependency resolution succeeds.
+    project.tasks.register('clean')
+
+    assertEquals(['cargo', 'build', '--workspace'], ((Exec) project.tasks.named('buildWorkspace').get()).commandLine)
+    assertEquals(['cargo', 'fmt'], ((Exec) project.tasks.named('fmt').get()).commandLine)
+    assertEquals(['cargo', 'fmt', '--check'], ((Exec) project.tasks.named('fmtCheck').get()).commandLine)
+    assertEquals(
+        ['cargo', 'clean', '-p', 'crate-a', '-p', 'crate-b'],
+        ((Exec) project.tasks.named('cleanWorkspace').get()).commandLine)
+    assertEquals(['cargo', 'clean'], ((Exec) project.tasks.named('cleanSdk').get()).commandLine)
+
+    assertTrue(project.tasks.named('clippy').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
+
+    Task clippyTask = project.tasks.named('clippy').get()
+    Set<String> clippyAfter = clippyTask.mustRunAfter.getDependencies(clippyTask).collect { Task t -> t.name } as Set
+    assertTrue(clippyAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'cleanWorkspace', 'cleanSdk']))
+
+    Task buildTask = project.tasks.named('buildWorkspace').get()
+    Set<String> buildAfter = buildTask.mustRunAfter.getDependencies(buildTask).collect { Task t -> t.name } as Set
+    assertTrue(buildAfter.containsAll(['clippy', 'clippyFix', 'clippyLintReport', 'fmt']))
+
+    Task cleanSdkTask = project.tasks.named('cleanSdk').get()
+    Set<String> cleanSdkAfter =
+        cleanSdkTask.mustRunAfter.getDependencies(cleanSdkTask).collect { Task t -> t.name } as Set
+    assertTrue(cleanSdkAfter.contains('cleanWorkspace'))
+
+    String lockName = "rustCargoLock_${project.path.replace(':', '_')}".toString()
+    BuildServiceRegistration<?, ?> lockReg = project.gradle.sharedServices.registrations.named(lockName).get()
+    assertEquals(Integer.valueOf(1), lockReg.maxParallelUsages.get())
+
+    RustSdkBuild singlePkg = createWorkspaceBuild(repo, ['pkg': 'crate-a', 'onlyFeatures': 'f1'])
+    assertEquals(
+        ['cargo', 'build', '-p', 'crate-a', '--no-default-features', '--features', 'f1'],
+        ((Exec) singlePkg.project.tasks.named('buildWorkspace').get()).commandLine)
   }
 }

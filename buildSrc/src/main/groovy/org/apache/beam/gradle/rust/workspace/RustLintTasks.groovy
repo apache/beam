@@ -54,6 +54,7 @@ class RustLintTasks {
         'Compile all crates in the Rust workspace (or one crate with -Ppkg=<crate>)',
         ['build'] + build.cargoScope).configure { Exec task ->
           task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport')
+          task.doFirst { build.validateScope() }
         }
   }
 
@@ -65,12 +66,13 @@ class RustLintTasks {
         }
   }
 
-  private static List<List<String>> clippyPassCommands(
-      RustSdkBuild build, List<String> extraFlags, List<String> rustcArgs) {
-    List<String> pass1 = ['cargo', 'clippy'] + build.workspaceScope +
+  @PackageScope
+  static List<List<String>> clippyPassCommands(
+      List<String> workspaceScope, List<String> extraFlags, List<String> rustcArgs) {
+    List<String> pass1 = ['cargo', 'clippy'] + workspaceScope +
         ['--lib', '--bins', '--examples'] + extraFlags +
         (rustcArgs.isEmpty() ? new ArrayList<String>() : ['--'] + rustcArgs)
-    List<String> pass2 = ['cargo', 'clippy'] + build.workspaceScope +
+    List<String> pass2 = ['cargo', 'clippy'] + workspaceScope +
         ['--tests', '--benches'] + extraFlags + ['--'] + rustcArgs + TEST_CLIPPY_ALLOWS
     return [pass1, pass2]
   }
@@ -84,7 +86,7 @@ class RustLintTasks {
       task.outputs.upToDateWhen { false }
       task.doLast {
         Map<String, String> env = build.versions.cargoEnv()
-        clippyPassCommands(build, new ArrayList<String>(), ['-D', 'warnings']).each { List<String> cmd ->
+        clippyPassCommands(build.workspaceScope, new ArrayList<String>(), ['-D', 'warnings']).each { List<String> cmd ->
           task.execCargo(build.rustDir, env, cmd)
         }
       }
@@ -101,7 +103,7 @@ class RustLintTasks {
       task.doLast {
         Map<String, String> env = build.versions.cargoEnv()
         List<String> fixFlags = ['--fix', '--allow-dirty', '--allow-staged', '--allow-no-vcs']
-        clippyPassCommands(build, fixFlags, new ArrayList<String>()).each { List<String> cmd ->
+        clippyPassCommands(build.workspaceScope, fixFlags, new ArrayList<String>()).each { List<String> cmd ->
           task.execCargo(build.rustDir, env, cmd)
         }
       }
@@ -265,10 +267,23 @@ class RustLintTasks {
     logger.lifecycle("Report: ${report}")
   }
 
+  @PackageScope
+  static List<String> cleanWorkspaceArgs(Collection<String> packages) {
+    return ['clean'] + packages.collectMany { String pkg -> ['-p', pkg] }
+  }
+
+  @PackageScope
+  static boolean shouldRunCleanWorkspace(Collection<String> packages) {
+    return !packages.isEmpty()
+  }
+
   private static void registerCleanTasks(RustSdkBuild build) {
+    List<String> packages = build.workspace.packages
     build.cargoTask('cleanWorkspace', 'Build',
         'Remove compiled workspace crate artifacts while keeping dependency caches',
-        ['clean', '--workspace'])
+        cleanWorkspaceArgs(packages)).configure { Exec task ->
+          task.onlyIf { shouldRunCleanWorkspace(packages) }
+        }
     build.cargoTask('cleanSdk', 'Build', 'Remove the cargo target directory', ['clean']).configure { Exec task ->
       task.mustRunAfter('cleanWorkspace')
     }

@@ -131,4 +131,47 @@ class RustLintTasksTest {
       assertFalse(report.exists())
     }
   }
+
+  @Test
+  void cleanWorkspaceHelpersBuildPackageFlagsAndGuardEmptyWorkspace() {
+    assertEquals(['clean', '-p', 'crate-a', '-p', 'crate-b'], RustLintTasks.cleanWorkspaceArgs(['crate-a', 'crate-b']))
+    assertEquals(['clean'], RustLintTasks.cleanWorkspaceArgs([]))
+    assertTrue(RustLintTasks.shouldRunCleanWorkspace(['crate-a']))
+    assertFalse(RustLintTasks.shouldRunCleanWorkspace([]))
+  }
+
+  @Test
+  void clippyPassCommandsSplitProductionAndTestTargetsWithTestAllows() {
+    List<List<String>> checkCmds = RustLintTasks.clippyPassCommands(['--workspace'], [], ['-D', 'warnings'])
+    assertEquals(
+        ['cargo', 'clippy', '--workspace', '--lib', '--bins', '--examples', '--', '-D', 'warnings'],
+        checkCmds[0])
+    assertEquals(
+        [
+          'cargo',
+          'clippy',
+          '--workspace',
+          '--tests',
+          '--benches',
+          '--',
+          '-D',
+          'warnings',
+          '-A',
+          'clippy::unwrap_used',
+          '-A',
+          'clippy::expect_used',
+          '-A',
+          'clippy::panic',
+          '-A',
+          'clippy::missing_panics_doc',
+        ],
+        checkCmds[1])
+
+    List<List<String>> fixCmds = RustLintTasks.clippyPassCommands(['--workspace'], ['--fix', '--allow-dirty'], [])
+    assertEquals(
+        ['cargo', 'clippy', '--workspace', '--lib', '--bins', '--examples', '--fix', '--allow-dirty'],
+        fixCmds[0])
+    assertTrue(fixCmds[1].contains('--fix'))
+    assertTrue(fixCmds[1].contains('clippy::unwrap_used'))
+  }
 }

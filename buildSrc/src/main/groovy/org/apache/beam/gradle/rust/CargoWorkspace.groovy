@@ -68,6 +68,7 @@ class CargoWorkspace {
   private static class MemberState {
     String pkgName
     boolean hasLibTable
+    boolean autolibDisabled
     boolean doctestDisabled
   }
 
@@ -80,6 +81,9 @@ class CargoWorkspace {
     StringBuilder pending = new StringBuilder()
     int depth = 0
     String content = toml.getText('UTF-8')
+    if (content.startsWith('\uFEFF')) {
+      content = content.substring(1)
+    }
     int len = content.length()
     int i = 0
     while (i <= len) {
@@ -157,7 +161,8 @@ class CargoWorkspace {
     if (state.pkgName != null) {
       File dir = toml.parentFile
       crateDir[state.pkgName] = dir
-      if ((state.hasLibTable || new File(dir, 'src/lib.rs').isFile()) && !state.doctestDisabled) {
+      boolean hasImplicitLib = !state.autolibDisabled && new File(dir, 'src/lib.rs').isFile()
+      if ((state.hasLibTable || hasImplicitLib) && !state.doctestDisabled) {
         doctestPackages.add(state.pkgName)
       }
     }
@@ -185,6 +190,8 @@ class CargoWorkspace {
     }
     if (state.pkgName == null && fullPath == ['package', 'name']) {
       state.pkgName = parseQuotedScalar(val)
+    } else if (fullPath == ['package', 'autolib'] && val == 'false') {
+      state.autolibDisabled = true
     } else if (fullPath.size() == 2 && fullPath[0] == 'lib') {
       state.hasLibTable = true
       if (fullPath[1] == 'doctest' && val == 'false') {
