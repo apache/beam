@@ -44,8 +44,8 @@ cloud.google.com/go/bigquery v1.4.0/go.mod h1:S8dzgnTigyfTmLBfrtrhyYhwRxG72rYxvf
 cloud.google.com/go/bigquery v1.5.0/go.mod h1:snEHRnqQbz117VIFhE8bmtwIDY80NLUZUMb4Nv6dBIg=
 cloud.google.com/go/bigquery v1.7.0/go.mod h1://okPTzCYNXSlb24MZs83e2Do+h+VXtc4gLoIoXIAPc=
 cloud.google.com/go/bigquery v1.8.0/go.mod h1:J5hqkt3O0uAFnINi6JXValWIb1v0goeZM77hZzJN/fQ=
-cloud.google.com/go/bigquery v1.86.5 h1:Py1bdq5+JPDpLUw9MIcOjkFci7sjUflEDxNSYbKm2DA=
-cloud.google.com/go/bigquery v1.86.5/go.mod h1:gZp6y+Nr+T6kOdNGUS7twiBvpmdPQJFNndXy4V9dZS4=
+cloud.google.com/go/bigquery v1.87.0 h1:aKi+VkJZpgMo3cHPQPLbwM//xv1v/HUJPWGKGVsu0Ac=
+cloud.google.com/go/bigquery v1.87.0/go.mod h1:Y2FIPqg8HOgnniXCXpPi/rOeZeMgkudtfOZnqCdFjUg=
 cloud.google.com/go/bigtable v1.60.1 h1:xgCdPNvE9jf0a5ofE7mTwSHZ07czcdi8jGFYNvyt8Mk=
 cloud.google.com/go/bigtable v1.60.1/go.mod h1:Pv7ptDpHBqBjB3fXc8an0GGmEQmspBH1qI0Kd+ixBTg=
 cloud.google.com/go/compute v0.1.0/go.mod h1:GAesmwr110a34z04OlxYkATPBEfVhkymfTBXtfbBFow=
