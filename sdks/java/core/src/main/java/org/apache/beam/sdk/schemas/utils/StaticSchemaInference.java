@@ -40,6 +40,7 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.joda.time.ReadableInstant;
 
@@ -99,6 +100,11 @@ public class StaticSchemaInference {
       TypeDescriptor<?> typeDescriptor,
       FieldValueTypeSupplier fieldValueTypeSupplier,
       Map<TypeDescriptor<?>, Schema> alreadyVisitedSchemas) {
+    if (typeDescriptor.getRawType().equals(Variant.class)) {
+      throw new UnsupportedOperationException(
+          "Schema inference is not supported for Variant fields yet. Declare the field with"
+              + " SqlTypes.VARIANT in an explicit schema.");
+    }
     if (alreadyVisitedSchemas.containsKey(typeDescriptor)) {
       Schema existingSchema = alreadyVisitedSchemas.get(typeDescriptor);
       if (existingSchema == null) {
@@ -194,6 +200,11 @@ public class StaticSchemaInference {
       return FieldType.logicalType(new NanosInstant());
     } else if (type.getRawType().equals(UUID.class)) {
       return FieldType.logicalType(SqlTypes.UUID);
+    } else if (type.getRawType().equals(Variant.class)) {
+      // Without this check the class would be inferred as an empty row and its data dropped.
+      throw new UnsupportedOperationException(
+          "Schema inference is not supported for Variant fields yet. Declare the field with"
+              + " SqlTypes.VARIANT in an explicit schema.");
     } else if (type.isSubtypeOf(TypeDescriptor.of(ByteBuffer.class))) {
       return FieldType.BYTES;
     } else if (type.isSubtypeOf(TypeDescriptor.of(Iterable.class))) {

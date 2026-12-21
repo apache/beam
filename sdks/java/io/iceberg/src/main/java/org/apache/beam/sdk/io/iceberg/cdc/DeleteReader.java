@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import org.apache.iceberg.Accessor;
 import org.apache.iceberg.DeleteFile;
@@ -81,7 +82,7 @@ public abstract class DeleteReader<T> {
   protected DeleteReader(
       String filePath,
       List<DeleteFile> deletes,
-      Schema tableSchema,
+      Function<Integer, Types.NestedField> fieldLookup,
       Schema expectedSchema,
       boolean needRowPosCol,
       PreloadedDeletes preloadedDeletes) {
@@ -109,7 +110,7 @@ public abstract class DeleteReader<T> {
     this.posDeletes = posDeleteBuilder.build();
     this.eqDeletes = eqDeleteBuilder.build();
     this.requiredSchema =
-        fileProjection(tableSchema, expectedSchema, posDeletes, eqDeletes, needRowPosCol);
+        fileProjection(fieldLookup, expectedSchema, posDeletes, eqDeletes, needRowPosCol);
     this.posAccessor = requiredSchema.accessorForField(MetadataColumns.ROW_POSITION.fieldId());
   }
 
@@ -262,7 +263,7 @@ public abstract class DeleteReader<T> {
   }
 
   private static Schema fileProjection(
-      Schema tableSchema,
+      Function<Integer, Types.NestedField> fieldLookup,
       Schema requestedSchema,
       List<DeleteFile> posDeletes,
       List<DeleteFile> eqDeletes,
@@ -297,7 +298,7 @@ public abstract class DeleteReader<T> {
         continue; // add _pos and _deleted at the end
       }
 
-      Types.NestedField field = tableSchema.asStruct().field(fieldId);
+      Types.NestedField field = fieldLookup.apply(fieldId);
       Preconditions.checkArgument(field != null, "Cannot find required field for ID %s", fieldId);
 
       columns.add(field);

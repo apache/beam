@@ -95,9 +95,10 @@ If your pipeline uses packages that are not available publicly (e.g. packages th
 
 If your pipeline relies on one or more individual Python files or non-Python data files that do not need to be packaged as a full Python package, you can stage them individually to the remote workers.
 
-To stage individual files, run your pipeline with the `--files_to_stage` (or `--file_to_stage`) pipeline option. This option accepts a list of local file paths:
+To stage individual files, run your pipeline with the `--files_to_stage` (or `--file_to_stage`) pipeline option:
 
-        --files_to_stage="/path/to/my_module.py,/path/to/data_config.json"
+        --files_to_stage="/path/to/my_module.py" \
+        --files_to_stage="/path/to/data_config.json"
 
 When the pipeline runs, the runner uploads these files and makes them available on the workers in the worker's staged files directory.
 
@@ -109,10 +110,11 @@ Staged files are downloaded onto the worker:
 
       import my_module
 
-* **Data or configuration files**: If you staged non-Python files (such as a JSON config), they are downloaded to the staged files directory. You can locate this directory on the worker by reading the `SEMI_PERSISTENT_DIRECTORY` environment variable, or look for `/tmp/staged` which is the default location for staged files on containerized runners:
+* **Data or configuration files**: If you staged non-Python files (such as a JSON config), they are downloaded to the `$SEMI_PERSISTENT_DIRECTORY/staged` directory. You can locate this directory on the worker by reading the `SEMI_PERSISTENT_DIRECTORY` environment variable, or looking for `/tmp/staged` which is the default location for staged files on containerized runners:
 
       import os
-      staged_dir = os.environ.get('SEMI_PERSISTENT_DIRECTORY', '/tmp/staged')
+      staged_dir = os.path.join(
+          os.environ.get('SEMI_PERSISTENT_DIRECTORY', '/tmp'), 'staged')
       config_path = os.path.join(staged_dir, 'data_config.json')
 
 ### Importing Plugins on Worker Startup

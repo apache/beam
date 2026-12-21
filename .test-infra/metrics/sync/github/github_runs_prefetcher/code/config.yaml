@@ -150,7 +150,7 @@ categories:
     - "PostCommit Java Examples Dataflow ARM"
     - "PostCommit Java ValidatesRunner Dataflow V2 Streaming"
     - "PostCommit Java ValidatesRunner Dataflow JavaVersions"
-    - "PostCommit Java Examples Dataflow Java"
+    - "PostCommit Java Examples Dataflow"
     - "PostCommit Java Examples Dataflow V2 Java"
     - "PostCommit Java Jpms Dataflow Java11"
     - "PostCommit Java Jpms Dataflow Java17"
