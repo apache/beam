@@ -23,6 +23,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -35,6 +36,7 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDataFile;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
 import org.apache.beam.sdk.io.iceberg.SnapshotInfo;
@@ -90,6 +92,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   private final IcebergCatalogConfig catalogConfig;
   private final String sinkId;
+  private final @Nullable String branch;
   private final String runId;
   private final Map<String, String> snapshotProperties;
   private final CommitToken token;
@@ -139,21 +142,20 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   OrderedCommitFn(
       IcebergCatalogConfig catalogConfig,
-      String sinkId,
+      CdcWriteConfig config,
       String runId,
-      Map<String, String> snapshotProperties,
-      long heartbeatMillis,
       Clock clock,
       boolean streaming) {
     this.catalogConfig = catalogConfig;
-    this.sinkId = sinkId;
+    this.sinkId = config.getSinkId();
+    this.branch = config.getBranch();
     this.runId = runId;
-    this.snapshotProperties = snapshotProperties;
-    this.heartbeatMillis = heartbeatMillis;
+    this.snapshotProperties = firstNonNull(config.getSnapshotProperties(), Collections.emptyMap());
+    this.heartbeatMillis = streaming ? firstNonNull(config.getTokenHeartbeatMillis(), 0L) : 0L;
     this.clock = clock;
     this.streaming = streaming;
     this.token =
-        new CommitToken(sinkId, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry);
+        new CommitToken(config, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry);
     this.pendingSpec = StateSpecs.bag(CommitDeltas.windowedCommitCoder());
   }
 
@@ -395,8 +397,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   /**
    * Pairs a just-committed window with the snapshot carrying its token, records its metrics, and
-   * returns its {@link SnapshotInfo}. We match by token because there could be concurrent foreign
-   * writers that overwrite {@code currentSnapshot()}.
+   * returns its {@link SnapshotInfo}. Another writer may have advanced the branch since our commit.
    */
   private SnapshotInfo identifyCommitted(
       Table table, String dest, WindowedCommit wc, CommitSummary summary) {
@@ -469,7 +470,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     token.writeTo(op, windowEndMs, files.maxSequenceNumber, stampSpecId);
     // Parallelize manifest scanning on Iceberg's process-global worker pool.
     op.scanManifestsWith(ThreadPools.getWorkerPool());
-    op.commit();
+    IcebergUtils.commitToBranch(table, op, branch);
   }
 
   /** Records a successful commit's volume/latency/liveness metrics, from data already in hand. */
@@ -651,7 +652,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
       @Nullable Integer pin = runId.equals(pinnedRunId.read()) ? pinnedSpecId.read() : null;
       long maxCommittedSeq = firstNonNull(lastMaxSeq.read(), Long.MIN_VALUE);
       token.writeHeartbeatTo(append, lastCommitted, maxCommittedSeq, pin);
-      append.commit();
+      IcebergUtils.commitToBranch(table, append, branch);
 
       metrics.heartbeatCommits.inc();
       LOG.info(

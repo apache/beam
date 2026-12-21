@@ -28,6 +28,7 @@ import java.util.UUID;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DeleteFiles;
 import org.apache.iceberg.Table;
@@ -49,6 +50,21 @@ public class AppendFilesToTablesTest implements Serializable {
 
   @Rule
   public transient TestDataWarehouse warehouse = new TestDataWarehouse(TEMPORARY_FOLDER, "default");
+
+  @Test
+  public void committedSnapshotIsNotTheNextWritersBranchHead() {
+    Table table =
+        warehouse.createTable(TableIdentifier.of("default", "events"), TestFixtures.SCHEMA);
+    table.manageSnapshots().createBranch("audit").commit();
+    for (AppendFiles append : ImmutableList.of(table.newAppend(), table.newFastAppend())) {
+      IcebergUtils.commitToBranch(table, append, "audit");
+      long committed = table.snapshot("audit").snapshotId();
+      table.newFastAppend().toBranch("audit").commit();
+      assertThat(
+          IcebergUtils.committedSnapshot(table, append, "audit").snapshotId(),
+          Matchers.equalTo(committed));
+    }
+  }
 
   @Test
   public void testAppendAfterDelete() throws Exception {

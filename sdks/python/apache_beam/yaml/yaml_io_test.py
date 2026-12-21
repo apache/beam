@@ -25,6 +25,7 @@ import unittest
 
 import fastavro
 import mock
+import yaml
 
 import apache_beam as beam
 from apache_beam.coders.row_coder import RowCoder
@@ -983,6 +984,20 @@ class YamlDicomSearchTest(unittest.TestCase):
                   '''
                   type: DicomSearch
                   '''))
+
+
+class YamlIcebergTest(unittest.TestCase):
+  def test_branch_in_managed_config(self):
+    from apache_beam.yaml import yaml_io
+    for wrapper in (yaml_io.read_from_iceberg, yaml_io.write_to_iceberg):
+      with self.subTest(transform=wrapper.__name__):
+        transform = wrapper(table='db.events', branch='audit')
+        config = yaml.safe_load(transform._yaml_config)
+        self.assertEqual(config['table'], 'db.events')
+        self.assertEqual(config['branch'], 'audit')
+
+        default = wrapper(table='db.events')
+        self.assertIsNone(yaml.safe_load(default._yaml_config).get('branch'))
 
 
 class YamlDeltaTest(unittest.TestCase):

@@ -78,6 +78,12 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
     public abstract String getTable();
 
     @SchemaFieldDescription(
+        "The Iceberg branch to append to. Defaults to 'main'. Any other branch must already exist"
+            + " on every destination table. Tags are read-only. Schema changes and name mappings"
+            + " apply to the whole table.")
+    public abstract @Nullable String getBranch();
+
+    @SchemaFieldDescription(
         "A rule that routes each file to a destination table, read from the file's own path."
             + " Without it, every file is registered in the single table named by 'table'. The"
             + " rule is a glob over the whole file path, with '{name}' placeholders that each"
@@ -156,7 +162,7 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
             + " that is not allowed is incompatible; see incompatible_schema_handling. Only"
             + " Parquet files can be checked: ORC and Avro files are sent to the error output"
             + " unless unverifiable_file_handling is ACCEPT. Files sent to the error output are"
-            + " dropped unless error_handling is set. If the table does not exist it is created"
+            + " dropped unless error_handling is set. On 'main', a missing table is created"
             + " from the union of the Parquet schemas; with none, every file goes to the error"
             + " output. Batch pipelines only; streaming pipelines cannot use schema evolution"
             + " yet.")
@@ -215,6 +221,8 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
     @AutoValue.Builder
     public abstract static class Builder {
       public abstract Builder setTable(String table);
+
+      public abstract Builder setBranch(@Nullable String branch);
 
       public abstract Builder setPathPattern(String pathPattern);
 
@@ -358,15 +366,16 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
 
       AddFiles addFiles =
           new AddFiles(
-              configuration.getIcebergCatalog(),
-              configuration.getTable(),
-              configuration.getLocationPrefix(),
-              configuration.getPartitionFields(),
-              configuration.getSortFields(),
-              configuration.getTableProperties(),
-              configuration.getManifestFileSize(),
-              frequency != null ? Duration.standardSeconds(frequency) : null,
-              configuration.getSchemaEvolution());
+                  configuration.getIcebergCatalog(),
+                  configuration.getTable(),
+                  configuration.getLocationPrefix(),
+                  configuration.getPartitionFields(),
+                  configuration.getSortFields(),
+                  configuration.getTableProperties(),
+                  configuration.getManifestFileSize(),
+                  frequency != null ? Duration.standardSeconds(frequency) : null,
+                  configuration.getSchemaEvolution())
+              .withBranch(configuration.getBranch());
 
       String pathPattern = configuration.getPathPattern();
       if (pathPattern != null) {

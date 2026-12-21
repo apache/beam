@@ -20,7 +20,6 @@ package org.apache.beam.sdk.io.iceberg.cdc.sink;
 import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -66,9 +65,7 @@ class CommitDeltas
   @VisibleForTesting static volatile @Nullable BiConsumer<Long, List<Long>> onFireForTest = null;
 
   private final IcebergCatalogConfig catalogConfig;
-  private final String sinkId;
-  private final Map<String, String> snapshotProperties;
-  private final long heartbeatMillis;
+  private final CdcWriteConfig config;
 
   /** The expansion's runId. */
   private final String runId;
@@ -94,17 +91,26 @@ class CommitDeltas
         UUID.randomUUID().toString());
   }
 
+  @VisibleForTesting
   CommitDeltas(
       IcebergCatalogConfig catalogConfig,
       String sinkId,
       @Nullable Map<String, String> snapshotProperties,
       @Nullable Long tokenHeartbeatMillis,
       String runId) {
+    this(
+        catalogConfig,
+        CdcWriteConfig.builder()
+            .setSinkId(sinkId)
+            .setSnapshotProperties(snapshotProperties)
+            .setTokenHeartbeatMillis(tokenHeartbeatMillis)
+            .build(),
+        runId);
+  }
+
+  CommitDeltas(IcebergCatalogConfig catalogConfig, CdcWriteConfig config, String runId) {
     this.catalogConfig = catalogConfig;
-    this.sinkId = sinkId;
-    this.snapshotProperties =
-        snapshotProperties == null ? Collections.emptyMap() : snapshotProperties;
-    this.heartbeatMillis = tokenHeartbeatMillis == null ? 0L : tokenHeartbeatMillis;
+    this.config = config;
     this.runId = runId;
   }
 
@@ -129,15 +135,7 @@ class CommitDeltas
         .apply("ToGlobalWindow", Window.into(new GlobalWindows()))
         .apply(
             "OrderedCommit",
-            ParDo.of(
-                new OrderedCommitFn(
-                    catalogConfig,
-                    sinkId,
-                    runId,
-                    snapshotProperties,
-                    heartbeatMillis,
-                    clock,
-                    streaming)))
+            ParDo.of(new OrderedCommitFn(catalogConfig, config, runId, clock, streaming)))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), snapshotInfoCoder()));
   }
 

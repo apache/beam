@@ -40,32 +40,17 @@ class WriteGroupedRowsToFiles
   private final long maxBytesPerFile;
 
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
-  private final String filePrefix;
-  private final @Nullable Map<String, String> writeProperties;
+  private final RecordWriterManager.Config config;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
   WriteGroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.Config config,
       DynamicDestinations dynamicDestinations,
-      String filePrefix,
       long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
-  }
-
-  WriteGroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.config = config;
     this.dynamicDestinations = dynamicDestinations;
-    this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
-    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
   }
 
@@ -75,12 +60,7 @@ class WriteGroupedRowsToFiles
     ParDo.SingleOutput<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> parDo =
         ParDo.of(
             new WriteGroupedRowsToFilesDoFn(
-                catalogConfig,
-                dynamicDestinations,
-                maxBytesPerFile,
-                filePrefix,
-                writeProperties,
-                metadataView));
+                config, dynamicDestinations, maxBytesPerFile, metadataView));
     if (metadataView != null) {
       parDo = parDo.withSideInputs(metadataView);
     }
@@ -91,33 +71,18 @@ class WriteGroupedRowsToFiles
       extends DoFn<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> {
 
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
-    private final String filePrefix;
+    private final RecordWriterManager.Config config;
     private final long maxFileSize;
-    private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
     WriteGroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.Config config,
         DynamicDestinations dynamicDestinations,
         long maxFileSize,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties) {
-      this(catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null);
-    }
-
-    WriteGroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
-        DynamicDestinations dynamicDestinations,
-        long maxFileSize,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.config = config;
       this.dynamicDestinations = dynamicDestinations;
-      this.filePrefix = filePrefix;
       this.maxFileSize = maxFileSize;
-      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
     }
 
@@ -137,13 +102,7 @@ class WriteGroupedRowsToFiles
           metadataView != null ? c.sideInput(metadataView) : null;
       RecordWriterManager writer;
       try (RecordWriterManager openWriter =
-          new RecordWriterManager(
-              catalogConfig,
-              filePrefix,
-              maxFileSize,
-              Integer.MAX_VALUE,
-              writeProperties,
-              sideInputs)) {
+          new RecordWriterManager(config, maxFileSize, Integer.MAX_VALUE, sideInputs)) {
         writer = openWriter;
         for (Row e : element.getValue()) {
           writer.write(windowedDestination, e);

@@ -162,8 +162,12 @@ final class TableSetup implements Serializable {
   private Dest resolve(String destString, Schema dataSchema) {
     TableIdentifier identifier = IcebergUtils.parseTableIdentifier(destString);
     Table table =
-        TableCache.getAndRefreshIfStale(
-            catalogConfig, identifier, () -> loadOrCreateTable(identifier, destString, dataSchema));
+        IcebergUtils.isMainBranch(config.getBranch())
+            ? TableCache.getAndRefreshIfStale(
+                catalogConfig,
+                identifier,
+                () -> loadOrCreateTable(identifier, destString, dataSchema))
+            : TableCache.getRefreshed(catalogConfig, identifier);
 
     int formatVersion = TableUtil.formatVersion(table);
     if (formatVersion < 2) {
@@ -219,7 +223,7 @@ final class TableSetup implements Serializable {
    * run. Otherwise, falls back to the live {@code table.spec()}.
    */
   private PartitionSpec runSpec(Table table) {
-    @Nullable Integer stamped = CommitToken.readRunSpec(table, config.getSinkId(), runId);
+    @Nullable Integer stamped = CommitToken.readRunSpec(table, config, runId);
     if (stamped != null) {
       @Nullable PartitionSpec pinned = table.specs().get(stamped);
       if (pinned != null) {

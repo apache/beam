@@ -41,6 +41,8 @@ abstract class CdcWriteConfig implements Serializable {
 
   static final int DEFAULT_SORTER_MEMORY_MB = 100;
 
+  abstract @Nullable String getBranch();
+
   /**
    * Columns that define a row's identity (the Iceberg equality-delete fields). If unspecified, will
    * try to use the destination table's identifier fields.
@@ -202,6 +204,8 @@ abstract class CdcWriteConfig implements Serializable {
 
   @AutoValue.Builder
   abstract static class Builder {
+
+    abstract Builder setBranch(@Nullable String branch);
 
     abstract Builder setEqualityColumns(@Nullable List<String> equalityColumns);
 

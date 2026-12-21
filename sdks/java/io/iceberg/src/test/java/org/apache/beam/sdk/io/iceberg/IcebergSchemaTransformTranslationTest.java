@@ -97,6 +97,7 @@ public class IcebergSchemaTransformTranslationTest {
   private static final Row WRITE_CONFIG_ROW =
       Row.withSchema(WRITE_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("branch", "audit")
           .withFieldValue("catalog_name", "test-name")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
           .withFieldValue("config_properties", CONFIG_PROPERTIES)
@@ -107,6 +108,7 @@ public class IcebergSchemaTransformTranslationTest {
   private static final Row WRITE_CDC_CONFIG_ROW =
       Row.withSchema(WRITE_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("branch", "audit")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
           .withFieldValue("mode", "merge-on-read")
           .withFieldValue("change_type_column", "op")
@@ -118,6 +120,7 @@ public class IcebergSchemaTransformTranslationTest {
   private static final Row READ_CONFIG_ROW =
       Row.withSchema(READ_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("branch", "audit")
           .withFieldValue("catalog_name", "test-name")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
           .withFieldValue("config_properties", CONFIG_PROPERTIES)
@@ -126,6 +129,7 @@ public class IcebergSchemaTransformTranslationTest {
   private static final Row READ_CDC_CONFIG_ROW =
       Row.withSchema(READ_CDC_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("branch", "audit")
           .withFieldValue("catalog_name", "test-name")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
           .withFieldValue("config_properties", CONFIG_PROPERTIES)
@@ -141,6 +145,7 @@ public class IcebergSchemaTransformTranslationTest {
   private static final Row ADD_FILES_CONFIG_ROW =
       Row.withSchema(ADD_FILES_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("branch", "audit")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
           .withFieldValue("partition_fields", Collections.singletonList("id"))
           .withFieldValue("manifest_file_size", 100)
@@ -251,7 +256,9 @@ public class IcebergSchemaTransformTranslationTest {
     // First build a pipeline
     Pipeline p = Pipeline.create();
     String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
-    warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+    Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+    table.newFastAppend().commit();
+    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
 
     Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
     properties.put("warehouse", warehouse.location);
@@ -334,6 +341,7 @@ public class IcebergSchemaTransformTranslationTest {
                 table.schema(),
                 Collections.singletonList(record(1L, "keep", 123L))))
         .commit();
+    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
 
     Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
     properties.put("warehouse", warehouse.location);
@@ -401,6 +409,7 @@ public class IcebergSchemaTransformTranslationTest {
                 .withConfig(
                     ImmutableMap.<String, Object>builder()
                         .put("table", "test_table_identifier")
+                        .put("branch", "audit")
                         .put("catalog_properties", CATALOG_PROPERTIES)
                         .put("partition_fields", Collections.singletonList("id"))
                         .put("manifest_file_size", 100)

@@ -539,6 +539,7 @@ def read_from_iceberg(
     catalog_name: Optional[str] = None,
     catalog_properties: Optional[Mapping[str, str]] = None,
     config_properties: Optional[Mapping[str, str]] = None,
+    branch: Optional[str] = None,
 ):
   # TODO(robertwb): It'd be nice to derive this list of parameters, along with
   # their types and docs, programmatically from the iceberg (or managed)
@@ -565,6 +566,7 @@ def read_from_iceberg(
       CatalogUtil in the Apache Iceberg documentation.
     config_properties: An optional set of Hadoop configuration properties.
       For more information, see CatalogUtil in the Apache Iceberg documentation.
+    branch: The existing Iceberg branch to read from. Defaults to `main`.
   """
   return beam.managed.Read(
       "iceberg",
@@ -575,7 +577,8 @@ def read_from_iceberg(
           keep=keep,
           drop=drop,
           catalog_properties=catalog_properties,
-          config_properties=config_properties))
+          config_properties=config_properties,
+          branch=branch))
 
 
 def read_from_delta(
@@ -665,6 +668,7 @@ def write_to_iceberg(
     snapshot_properties: Optional[Mapping[str, str]] = None,
     error_handling: Optional[Mapping[str, Any]] = None,
     sorter_memory_mb: Optional[int] = None,
+    branch: Optional[str] = None,
 ):
   # TODO(robertwb): It'd be nice to derive this list of parameters, along with
   # their types and docs, programmatically from the iceberg (or managed)
@@ -768,6 +772,8 @@ def write_to_iceberg(
     sorter_memory_mb: The in-memory buffer size (MB) for the pre-write sort.
       Groups larger than this spill to disk. Default: 100MB. Currently only
       relevant in 'merge-on-read' mode.
+    branch: The Iceberg branch to write to. It must already exist on each
+      destination table. Defaults to `main`.
   """
   return beam.managed.Write(
       "iceberg",
@@ -797,7 +803,8 @@ def write_to_iceberg(
           token_heartbeat_seconds=token_heartbeat_seconds,
           snapshot_properties=snapshot_properties,
           error_handling=error_handling,
-          sorter_memory_mb=sorter_memory_mb))
+          sorter_memory_mb=sorter_memory_mb,
+          branch=branch))
 
 
 def io_providers():

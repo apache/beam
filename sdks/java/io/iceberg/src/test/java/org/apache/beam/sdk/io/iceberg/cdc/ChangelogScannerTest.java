@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -40,7 +41,6 @@ import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.OutputBuilder;
-import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.iceberg.AddedRowsScanTask;
 import org.apache.iceberg.ChangelogOperation;
 import org.apache.iceberg.ChangelogScanTask;
@@ -62,7 +62,6 @@ import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
-import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -226,7 +225,7 @@ public class ChangelogScannerTest {
   public void taskBatcherFlushesAtSplitBoundariesWithoutEmptyBatches() {
     CapturingOutputReceiver out = new CapturingOutputReceiver();
     ChangelogScanner.TaskBatcher batcher =
-        new ChangelogScanner.TaskBatcher("default.table", 1234L, 100L, out);
+        new ChangelogScanner.TaskBatcher("default.table", 100L, out);
     SerializableChangelogTask first = serializableTask("first", 40L);
     SerializableChangelogTask second = serializableTask("second", 60L);
     SerializableChangelogTask third = serializableTask("third", 1L);
@@ -241,7 +240,6 @@ public class ChangelogScannerTest {
 
     assertEquals(2, out.values.size());
     assertEquals(2, batcher.totalSplits);
-    assertEquals(new Instant(1234L), out.values.get(0).getTimestamp());
     assertThat(tasksInOutput(out, 0), contains(first, second));
     assertThat(tasksInOutput(out, 1), contains(third));
   }
@@ -250,7 +248,7 @@ public class ChangelogScannerTest {
   public void taskBatcherAllowsOversizeSingleTaskWithoutEmittingEmptyBatch() {
     CapturingOutputReceiver out = new CapturingOutputReceiver();
     ChangelogScanner.TaskBatcher batcher =
-        new ChangelogScanner.TaskBatcher("default.table", 1234L, 100L, out);
+        new ChangelogScanner.TaskBatcher("default.table", 100L, out);
     SerializableChangelogTask oversize = serializableTask("oversize", 150L);
 
     batcher.add(oversize, 1L, 150L);
@@ -277,7 +275,7 @@ public class ChangelogScannerTest {
 
   private static List<SerializableChangelogTask> tasksInOutput(
       CapturingOutputReceiver out, int index) {
-    return out.values.get(index).getValue().getValue();
+    return out.values.get(index).getValue();
   }
 
   private static DataFile dataFile(String name, long lower, long upper) {
@@ -458,23 +456,18 @@ public class ChangelogScannerTest {
 
   private static final class CapturingOutputReceiver
       implements DoFn.OutputReceiver<KV<ChangelogDescriptor, List<SerializableChangelogTask>>> {
-    private final ImmutableList.Builder<
-            TimestampedValue<KV<ChangelogDescriptor, List<SerializableChangelogTask>>>>
-        builder = ImmutableList.builder();
-    private List<TimestampedValue<KV<ChangelogDescriptor, List<SerializableChangelogTask>>>>
-        values = ImmutableList.of();
+    private final List<KV<ChangelogDescriptor, List<SerializableChangelogTask>>> values =
+        new ArrayList<>();
 
     @Override
     public OutputBuilder<KV<ChangelogDescriptor, List<SerializableChangelogTask>>> builder(
         KV<ChangelogDescriptor, List<SerializableChangelogTask>> value) {
-      throw new UnsupportedOperationException("Use outputWithTimestamp in this test receiver.");
+      throw new UnsupportedOperationException("Task batches must inherit the input timestamp");
     }
 
     @Override
-    public void outputWithTimestamp(
-        KV<ChangelogDescriptor, List<SerializableChangelogTask>> value, Instant timestamp) {
-      builder.add(TimestampedValue.of(value, timestamp));
-      values = builder.build();
+    public void output(KV<ChangelogDescriptor, List<SerializableChangelogTask>> value) {
+      values.add(value);
     }
   }
 }

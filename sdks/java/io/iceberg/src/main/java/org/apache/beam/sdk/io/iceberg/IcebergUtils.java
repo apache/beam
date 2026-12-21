@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
@@ -59,11 +60,17 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.construction.TransformUpgrader;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.events.CreateSnapshotEvent;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -75,6 +82,58 @@ import org.joda.time.Instant;
 /** Utilities for converting between Beam and Iceberg types, made public for user's convenience. */
 public class IcebergUtils {
   private IcebergUtils() {}
+
+  @Internal
+  public static boolean isMainBranch(@Nullable String branch) {
+    return branch == null || SnapshotRef.MAIN_BRANCH.equals(branch);
+  }
+
+  @Internal
+  public static void validateBranchName(@Nullable String branch) {
+    checkArgument(branch == null || !branch.isBlank(), "Iceberg branch name cannot be blank");
+  }
+
+  /** Returns the branch head, or null if main has no snapshots yet. */
+  @Internal
+  public static @Nullable Snapshot branchHead(Table table, @Nullable String branch) {
+    if (branch == null || SnapshotRef.MAIN_BRANCH.equals(branch)) {
+      return table.currentSnapshot();
+    }
+    SnapshotRef ref =
+        checkArgumentNotNull(
+            table.refs().get(branch),
+            "Branch '%s' does not exist on table %s",
+            branch,
+            table.name());
+    checkArgument(ref.isBranch(), "'%s' is a tag, not a branch on table %s", branch, table.name());
+    return checkStateNotNull(
+        table.snapshot(ref.snapshotId()),
+        "Cannot load snapshot %s for branch '%s' on table %s",
+        ref.snapshotId(),
+        branch,
+        table.name());
+  }
+
+  @Internal
+  public static void commitToBranch(
+      Table table, SnapshotUpdate<?> update, @Nullable String branch) {
+    if (branch != null && !isMainBranch(branch)) {
+      update.toBranch(branch);
+      // Iceberg can recreate a missing branch from main. Check after each metadata refresh,
+      // including retries, in case someone dropped the branch while we were writing.
+      update.validateWith(ancestors -> branchHead(table, branch) != null);
+    }
+    update.commit();
+  }
+
+  static Snapshot committedSnapshot(Table table, AppendFiles append, @Nullable String branch) {
+    // Another writer may have advanced the branch before commit() returned.
+    Object event = append.updateEvent();
+    if (event instanceof CreateSnapshotEvent) {
+      return checkStateNotNull(table.snapshot(((CreateSnapshotEvent) event).snapshotId()));
+    }
+    return checkStateNotNull(branchHead(table, branch));
+  }
 
   private static final Map<Schema.TypeName, Type> BEAM_TYPES_TO_ICEBERG_TYPES =
       ImmutableMap.<Schema.TypeName, Type>builder()

@@ -45,6 +45,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matchers;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -215,26 +216,59 @@ public class AddFilesSchemaTransformProviderTest {
     DataFile file =
         warehouse.writeRecords("data.parquet", TestFixtures.SCHEMA, TestFixtures.FILE1SNAPSHOT1);
 
-    Schema inputSchema = Schema.builder().addStringField("file").build();
-    PCollectionRowTuple output =
-        pipeline
-            .apply(Create.of(Row.withSchema(inputSchema).addValue(file.location()).build()))
-            .setRowSchema(inputSchema)
-            .apply(
-                Managed.write(Managed.ICEBERG_ADD_FILES)
-                    .withConfig(
-                        ImmutableMap.<String, Object>builder()
-                            .put("table", tableId.toString())
-                            .put(
-                                "catalog_properties",
-                                ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
-                            .put("error_handling", ImmutableMap.of("output", "errors"))
-                            .build()));
+    PCollectionRowTuple output = managedAddFiles(tableId, file, null);
     PAssert.that(output.get("errors")).empty();
     pipeline.run().waitUntilFinish();
 
     Table table = warehouse.loadTable(tableId);
     List<Record> records = ImmutableList.copyOf(IcebergGenerics.read(table).build());
     assertThat(records, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
+  public void testManagedAddFilesEmitsBranchSnapshot() throws IOException {
+    TableIdentifier tableId = TableIdentifier.of("default", "managed_branch");
+    Table table = warehouse.createTable(tableId, TestFixtures.SCHEMA);
+    table.newFastAppend().commit();
+    long mainId = table.currentSnapshot().snapshotId();
+    table.manageSnapshots().createBranch("audit", mainId).commit();
+    DataFile file =
+        warehouse.writeRecords("data.parquet", TestFixtures.SCHEMA, TestFixtures.FILE1SNAPSHOT1);
+
+    PCollectionRowTuple output = managedAddFiles(tableId, file, "audit");
+    PAssert.that(output.get("errors")).empty();
+    PAssert.thatSingleton(output.get("snapshots"))
+        .satisfies(
+            row -> {
+              assertEquals(Long.valueOf(mainId), row.getInt64("parent_id"));
+              return null;
+            });
+    pipeline.run().waitUntilFinish();
+
+    table.refresh();
+    assertEquals(mainId, table.currentSnapshot().snapshotId());
+    List<Record> records =
+        ImmutableList.copyOf(
+            IcebergGenerics.read(table).useSnapshot(table.snapshot("audit").snapshotId()).build());
+    assertThat(records, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
+  private PCollectionRowTuple managedAddFiles(
+      TableIdentifier tableId, DataFile file, @Nullable String branch) {
+    ImmutableMap.Builder<String, Object> config =
+        ImmutableMap.<String, Object>builder()
+            .put("table", tableId.toString())
+            .put(
+                "catalog_properties",
+                ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
+            .put("error_handling", ImmutableMap.of("output", "errors"));
+    if (branch != null) {
+      config.put("branch", branch);
+    }
+    Schema inputSchema = Schema.builder().addStringField("file").build();
+    return pipeline
+        .apply(Create.of(Row.withSchema(inputSchema).addValue(file.location()).build()))
+        .setRowSchema(inputSchema)
+        .apply(Managed.write(Managed.ICEBERG_ADD_FILES).withConfig(config.build()));
   }
 }

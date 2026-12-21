@@ -26,6 +26,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
@@ -81,6 +82,40 @@ public class WatchForSnapshotsSdfTest {
 
   @Rule public TestDataWarehouse warehouse = new TestDataWarehouse(TEMPORARY_FOLDER, "default");
   @Rule public TestName testName = new TestName();
+
+  @Test
+  public void latestAndSubsequentPollsFollowTheBranch() {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    table.newFastAppend().commit();
+    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    table.newFastAppend().toBranch("audit").commit();
+    Snapshot first = table.snapshot("audit");
+    table.newFastAppend().commit();
+
+    WatchForSnapshotsSdf sdf =
+        new WatchForSnapshotsSdf(
+            scanConfigBuilder(table, tableId).setBranch("audit").setStreaming(true).build());
+    OffsetRange restriction = sdf.initialRestriction();
+    assertEquals(first.sequenceNumber(), restriction.getFrom());
+    RestrictionTracker<OffsetRange, Long> tracker = sdf.newTracker(restriction);
+    ManualWatermarkEstimator<Instant> watermark =
+        sdf.newWatermarkEstimator(sdf.initialWatermarkState());
+    CapturingOutputReceiver out = new CapturingOutputReceiver();
+    assertTrue(sdf.process(tracker, watermark, out).shouldResume());
+    tracker = checkpoint(sdf, tracker);
+
+    table.newFastAppend().toBranch("audit").commit();
+    table.newFastAppend().commit();
+    assertTrue(sdf.process(tracker, watermark, out).shouldResume());
+    assertThat(
+        out.values.stream().map(TimestampedValue::getValue).collect(Collectors.toList()),
+        contains(first.snapshotId(), table.snapshot("audit").snapshotId()));
+
+    RestrictionTracker<OffsetRange, Long> next = checkpoint(sdf, tracker);
+    table.manageSnapshots().removeBranch("audit").commit();
+    assertThrows(IllegalArgumentException.class, () -> sdf.process(next, watermark, out));
+  }
 
   @Test
   public void earliestStreamingRestrictionEmitsSnapshotsInSequenceOrder() throws Exception {

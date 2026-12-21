@@ -362,6 +362,40 @@ public class IcebergIOReadTest {
   }
 
   @Test
+  public void testReadBranch() throws IOException {
+    TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
+    Table table = warehouse.createTable(tableId, schemaForMode(TestFixtures.SCHEMA, 1));
+    table
+        .newFastAppend()
+        .appendFile(
+            warehouse.writeRecords("base.parquet", table.schema(), TestFixtures.FILE3SNAPSHOT3))
+        .commit();
+    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    table
+        .newFastAppend()
+        .toBranch("audit")
+        .appendFile(
+            warehouse.writeRecords("branch.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
+        .commit();
+    table
+        .newFastAppend()
+        .appendFile(
+            warehouse.writeRecords("main.parquet", table.schema(), TestFixtures.FILE2SNAPSHOT2))
+        .commit();
+
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig()).from(tableId).withBranch("audit");
+    PCollection<Row> output = testPipeline.apply(useIncrementalScan ? read.withCdc() : read);
+    PAssert.that(output)
+        .containsInAnyOrder(
+            TestFixtures.asRows(
+                ImmutableList.<Record>builder()
+                    .addAll(TestFixtures.FILE3SNAPSHOT3)
+                    .addAll(TestFixtures.FILE1SNAPSHOT1)
+                    .build()));
+    testPipeline.run().waitUntilFinish();
+  }
+
+  @Test
   public void testSimpleScan() throws Exception {
     TableIdentifier tableId =
         TableIdentifier.of(

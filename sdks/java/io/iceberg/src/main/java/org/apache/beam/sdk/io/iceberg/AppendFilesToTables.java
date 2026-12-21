@@ -50,6 +50,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,10 +59,12 @@ class AppendFilesToTables
   private static final Logger LOG = LoggerFactory.getLogger(AppendFilesToTables.class);
   private final IcebergCatalogConfig catalogConfig;
   private final String manifestFilePrefix;
+  private final @Nullable String branch;
 
-  AppendFilesToTables(IcebergCatalogConfig catalogConfig, String manifestFilePrefix) {
-    this.catalogConfig = catalogConfig;
-    this.manifestFilePrefix = manifestFilePrefix;
+  AppendFilesToTables(RecordWriterManager.Config config) {
+    this.catalogConfig = config.catalogConfig;
+    this.manifestFilePrefix = config.filePrefix;
+    this.branch = config.branch;
   }
 
   @Override
@@ -81,7 +84,7 @@ class AppendFilesToTables
         .apply("Group metadata updates by table", GroupByKey.create())
         .apply(
             "Append metadata updates to tables",
-            ParDo.of(new AppendFilesToTablesDoFn(catalogConfig, manifestFilePrefix)))
+            ParDo.of(new AppendFilesToTablesDoFn(catalogConfig, manifestFilePrefix, branch)))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), SnapshotInfo.getCoder()));
   }
 
@@ -96,12 +99,15 @@ class AppendFilesToTables
 
     private final IcebergCatalogConfig catalogConfig;
     private final String manifestFilePrefix;
+    private final @Nullable String branch;
 
     private transient @MonotonicNonNull Catalog catalog;
 
-    private AppendFilesToTablesDoFn(IcebergCatalogConfig catalogConfig, String manifestFilePrefix) {
+    private AppendFilesToTablesDoFn(
+        IcebergCatalogConfig catalogConfig, String manifestFilePrefix, @Nullable String branch) {
       this.catalogConfig = catalogConfig;
       this.manifestFilePrefix = manifestFilePrefix;
+      this.branch = branch;
     }
 
     private Catalog getCatalog() {
@@ -134,18 +140,16 @@ class AppendFilesToTables
         return;
       }
 
-      // vast majority of the time, we will simply append data files.
-      // in the rare case we get a batch that contains multiple partition specs, we
-      // will group
-      // data into manifest files and append.
-      // note: either way, we must use a single commit operation for atomicity.
+      AppendFiles update = table.newAppend();
+      // Files written across a partition spec change need separate manifests in the same commit.
       if (containsMultiplePartitionSpecs(fileWriteResults)) {
-        appendManifestFiles(table, fileWriteResults);
+        appendManifestFiles(table, update, fileWriteResults);
       } else {
-        appendDataFiles(table, fileWriteResults);
+        appendDataFiles(table, update, fileWriteResults);
       }
 
-      Snapshot snapshot = table.currentSnapshot();
+      IcebergUtils.commitToBranch(table, update, branch);
+      Snapshot snapshot = IcebergUtils.committedSnapshot(table, update, branch);
       LOG.info("Created new snapshot for table '{}': {}", tableStringIdentifier, snapshot);
       snapshotsCreated.inc();
       out.outputWithTimestamp(
@@ -153,28 +157,18 @@ class AppendFilesToTables
     }
 
     // This works only when all files are using the same partition spec.
-    private void appendDataFiles(Table table, Iterable<FileWriteResult> fileWriteResults) {
-      AppendFiles update = table.newAppend();
+    private void appendDataFiles(
+        Table table, AppendFiles update, Iterable<FileWriteResult> fileWriteResults) {
       for (FileWriteResult result : fileWriteResults) {
         DataFile dataFile = result.getDataFile(table.specs());
         update.appendFile(dataFile);
         committedDataFileByteSize.update(dataFile.fileSizeInBytes());
         committedDataFileRecordCount.update(dataFile.recordCount());
       }
-      update.commit();
     }
 
-    // When a user updates their table partition spec during runtime, we can end up
-    // with
-    // a batch of files where some are written with the old spec and some are
-    // written with the new
-    // spec.
-    // A table commit is limited to a single partition spec.
-    // To handle this, we create a manifest file for each partition spec, and group
-    // data files
-    // accordingly.
-    // Afterward, we append all manifests using a single commit operation.
-    private void appendManifestFiles(Table table, Iterable<FileWriteResult> fileWriteResults)
+    private void appendManifestFiles(
+        Table table, AppendFiles update, Iterable<FileWriteResult> fileWriteResults)
         throws IOException {
       String uuid = UUID.randomUUID().toString();
       Map<Integer, PartitionSpec> specs = table.specs();
@@ -185,7 +179,6 @@ class AppendFilesToTables
         dataFilesBySpec.computeIfAbsent(dataFile.specId(), i -> new ArrayList<>()).add(dataFile);
       }
 
-      AppendFiles update = table.newAppend();
       for (Map.Entry<Integer, List<DataFile>> entry : dataFilesBySpec.entrySet()) {
         int specId = entry.getKey();
         List<DataFile> files = entry.getValue();
@@ -199,7 +192,6 @@ class AppendFilesToTables
         writer.close();
         update.appendManifest(writer.toManifestFile());
       }
-      update.commit();
     }
 
     @SuppressWarnings("argument")
@@ -231,7 +223,8 @@ class AppendFilesToTables
     // this stateful, but that is update incompatible.
     // TODO(ahmedabu98): add load test pipelines with intentional periodic crashing
     private boolean shouldSkip(Table table, Iterable<FileWriteResult> fileWriteResults) {
-      if (table.currentSnapshot() == null) {
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, branch);
+      if (head == null) {
         return false;
       }
       if (!fileWriteResults.iterator().hasNext()) {
@@ -241,7 +234,7 @@ class AppendFilesToTables
       // Check if the current batch is identical to the most recently committed batch.
       // Upstream GBK means we always get the same batch of files on retry,
       // so a single overlapping file means the whole batch is identical.
-      Iterable<DataFile> addedDataFiles = table.currentSnapshot().addedDataFiles(table.io());
+      Iterable<DataFile> addedDataFiles = head.addedDataFiles(table.io());
       if (!addedDataFiles.iterator().hasNext()) {
         return false;
       }

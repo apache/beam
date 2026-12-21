@@ -38,38 +38,22 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 class WritePartitionedRowsToFiles
     extends PTransform<PCollection<KV<Row, Iterable<Row>>>, PCollection<FileWriteResult>> {
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
-  private final String filePrefix;
-  private final @Nullable Map<String, String> writeProperties;
+  private final RecordWriterManager.Config config;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
   WritePartitionedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.Config config,
       DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, writeProperties, null);
-  }
-
-  WritePartitionedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.config = config;
     this.dynamicDestinations = dynamicDestinations;
-    this.filePrefix = filePrefix;
-    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
   }
 
   @Override
   public PCollection<FileWriteResult> expand(PCollection<KV<Row, Iterable<Row>>> input) {
     ParDo.SingleOutput<KV<Row, Iterable<Row>>, FileWriteResult> parDo =
-        ParDo.of(
-            new WriteDoFn(
-                catalogConfig, dynamicDestinations, filePrefix, writeProperties, metadataView));
+        ParDo.of(new WriteDoFn(config, dynamicDestinations, metadataView));
     if (metadataView != null) {
       parDo = parDo.withSideInputs(metadataView);
     }
@@ -79,21 +63,15 @@ class WritePartitionedRowsToFiles
   private static class WriteDoFn extends DoFn<KV<Row, Iterable<Row>>, FileWriteResult> {
 
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
-    private final String filePrefix;
-    private final @Nullable Map<String, String> writeProperties;
+    private final RecordWriterManager.Config config;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
     WriteDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.Config config,
         DynamicDestinations dynamicDestinations,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.config = config;
       this.dynamicDestinations = dynamicDestinations;
-      this.filePrefix = filePrefix;
-      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
     }
 
@@ -115,13 +93,7 @@ class WritePartitionedRowsToFiles
 
       RecordWriterManager writer;
       try (RecordWriterManager openWriter =
-          new RecordWriterManager(
-              catalogConfig,
-              filePrefix,
-              DEFAULT_BYTES_PER_FILE,
-              Integer.MAX_VALUE,
-              writeProperties,
-              sideInputs)) {
+          new RecordWriterManager(config, DEFAULT_BYTES_PER_FILE, Integer.MAX_VALUE, sideInputs)) {
         writer = openWriter;
         for (Row row : element.getValue()) {
           writer.write(windowedDestination, row);

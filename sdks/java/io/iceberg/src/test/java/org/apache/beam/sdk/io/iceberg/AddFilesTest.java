@@ -176,6 +176,56 @@ public class AddFilesTest {
   }
 
   @Test
+  public void testBlankBranchRejected() {
+    assertThrows(IllegalArgumentException.class, () -> addFiles(null).withBranch("  "));
+  }
+
+  @Test
+  public void testNonMainBranchDoesNotCreateTable() throws IOException {
+    pipeline
+        .apply(Create.of(writeOneRecord("data.parquet")))
+        .apply(addFiles(null).withBranch("audit"));
+
+    Exception failure = assertThrows(Exception.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(failure.getMessage(), containsString(tableId.toString()));
+    assertFalse(catalog.tableExists(tableId));
+  }
+
+  @Test
+  public void testMissingBranchDoesNotEvolveTable() throws IOException {
+    Table table = catalog.createTable(tableId, icebergSchema);
+    pipeline
+        .apply(Create.of(writeWider("wide.parquet")))
+        .apply(addFiles(ADDITIONS).withBranch("audit"));
+
+    Exception failure = assertThrows(Exception.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(failure.getMessage(), containsString("audit"));
+    table.refresh();
+    assertNull(table.schema().findField("email"));
+    assertNull(table.properties().get(TableProperties.DEFAULT_NAME_MAPPING));
+    assertFalse(table.refs().containsKey("audit"));
+    assertNull(table.currentSnapshot());
+  }
+
+  @Test
+  public void testRetryChecksOnlyTargetBranchHistory() {
+    Table table = catalog.createTable(tableId, icebergSchema);
+    table.newFastAppend().commit();
+    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    table.newFastAppend().set("beam.add-files-commit-id", "main-only").commit();
+    table.newFastAppend().toBranch("audit").set("beam.add-files-commit-id", "audit-only").commit();
+    table.newFastAppend().toBranch("audit").commit();
+
+    AddFiles.CommitManifestFilesDoFn commit =
+        new AddFiles.CommitManifestFilesDoFn(catalogConfig, "audit");
+    assertTrue(commit.shouldSkip(table, "audit-only", 0L));
+    table.newFastAppend().toBranch("audit").set("beam.add-files-commit-id", "latest").commit();
+    assertTrue(commit.shouldSkip(table, "latest", null));
+    assertTrue(commit.shouldSkip(table, "latest", table.snapshot("audit").timestampMillis()));
+    assertFalse(commit.shouldSkip(table, "main-only", 0L));
+  }
+
+  @Test
   public void testAddPartitionedFiles() throws Exception {
     testAddFilesWithPartitionPath(true);
   }
@@ -1898,7 +1948,13 @@ public class AddFilesTest {
             .apply(
                 ParDo.of(
                         new AddFiles.ConvertToDataFile(
-                            catalogConfig, false, null, null, null, null, config))
+                            catalogConfig,
+                            false,
+                            null,
+                            new CommitSchemaUnion.Settings(
+                                config,
+                                config.incompatibleSchemaHandlingFor(PCollection.IsBounded.BOUNDED),
+                                new CommitSchemaUnion.NewTableSettings(null, null, null))))
                     .withOutputTags(
                         AddFiles.ConvertToDataFile.DATA_FILES,
                         TupleTagList.of(AddFiles.ConvertToDataFile.ERRORS)));

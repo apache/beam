@@ -69,34 +69,19 @@ class WriteUngroupedRowsToFiles
   private static final TupleTag<KV<ShardedKey<String>, Row>> SPILLED_ROWS_TAG =
       new TupleTag<KV<ShardedKey<String>, Row>>("spilledRows") {};
 
-  private final String filePrefix;
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
+  private final RecordWriterManager.Config config;
   private final long maxBytesPerFile;
-  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
   WriteUngroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.Config config,
       DynamicDestinations dynamicDestinations,
-      String filePrefix,
       long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
-  }
-
-  WriteUngroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.config = config;
     this.dynamicDestinations = dynamicDestinations;
-    this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
-    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
   }
 
@@ -106,12 +91,10 @@ class WriteUngroupedRowsToFiles
     ParDo.MultiOutput<KV<String, Row>, FileWriteResult> parDo =
         ParDo.of(
                 new WriteUngroupedRowsToFilesDoFn(
-                    catalogConfig,
+                    config,
                     dynamicDestinations,
-                    filePrefix,
                     DEFAULT_MAX_WRITERS_PER_BUNDLE,
                     maxBytesPerFile,
-                    writeProperties,
                     metadataView))
             .withOutputTags(
                 WRITTEN_FILES_TAG,
@@ -209,55 +192,30 @@ class WriteUngroupedRowsToFiles
 
     // When we spill records, shard the output keys to prevent hotspots.
     private static final int SPILLED_RECORD_SHARDING_FACTOR = 10;
-    private final String filename;
     private final int maxWritersPerBundle;
     private final long maxFileSize;
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
-    private final @Nullable Map<String, String> writeProperties;
+    private final RecordWriterManager.Config config;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
     private transient @Nullable RecordWriterManager recordWriterManager;
     private int spilledShardNumber;
 
     public WriteUngroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.Config config,
         DynamicDestinations dynamicDestinations,
-        String filename,
         int maximumWritersPerBundle,
         long maxFileSize,
-        @Nullable Map<String, String> writeProperties) {
-      this(
-          catalogConfig,
-          dynamicDestinations,
-          filename,
-          maximumWritersPerBundle,
-          maxFileSize,
-          writeProperties,
-          null);
-    }
-
-    public WriteUngroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
-        DynamicDestinations dynamicDestinations,
-        String filename,
-        int maximumWritersPerBundle,
-        long maxFileSize,
-        @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.config = config;
       this.dynamicDestinations = dynamicDestinations;
-      this.filename = filename;
       this.maxWritersPerBundle = maximumWritersPerBundle;
       this.maxFileSize = maxFileSize;
-      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
     }
 
     @StartBundle
     public void startBundle() {
-      recordWriterManager =
-          new RecordWriterManager(
-              catalogConfig, filename, maxFileSize, maxWritersPerBundle, writeProperties);
+      recordWriterManager = new RecordWriterManager(config, maxFileSize, maxWritersPerBundle, null);
       this.spilledShardNumber = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
     }
 

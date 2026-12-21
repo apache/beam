@@ -41,7 +41,6 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
-import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.util.PropertyUtil;
@@ -106,14 +105,24 @@ final class CommitSchemaUnion {
     final IncompatibleSchemaHandling handling;
 
     final NewTableSettings newTable;
+    final @Nullable String branch;
 
     Settings(
         SchemaEvolutionConfig config,
         IncompatibleSchemaHandling handling,
         NewTableSettings newTable) {
+      this(config, handling, newTable, null);
+    }
+
+    Settings(
+        SchemaEvolutionConfig config,
+        IncompatibleSchemaHandling handling,
+        NewTableSettings newTable,
+        @Nullable String branch) {
       this.config = config;
       this.handling = handling;
       this.newTable = newTable;
+      this.branch = branch;
     }
   }
 
@@ -159,6 +168,7 @@ final class CommitSchemaUnion {
     return withRetry(
         catalog,
         tableId,
+        settings.branch,
         sleeper,
         table -> commitOnce(catalog, tableId, table, schemas, settings, committer));
   }
@@ -205,15 +215,14 @@ final class CommitSchemaUnion {
    * flaky catalog is a different problem, handled in {@link #tryCommit}.
    */
   private static <T> T withRetry(
-      Catalog catalog, TableIdentifier tableId, Sleeper sleeper, Attempt<T> once) {
+      Catalog catalog,
+      TableIdentifier tableId,
+      @Nullable String branch,
+      Sleeper sleeper,
+      Attempt<T> once) {
     @Nullable BackOff backoff = null;
     for (int attempt = 1; ; attempt++) {
-      @Nullable Table table;
-      try {
-        table = catalog.loadTable(tableId);
-      } catch (NoSuchTableException e) {
-        table = null;
-      }
+      @Nullable Table table = AddFiles.loadTable(catalog, tableId, branch);
       try {
         return once.run(table);
       } catch (CommitFailedException | AlreadyExistsException e) {
@@ -280,6 +289,7 @@ final class CommitSchemaUnion {
     return withRetry(
         catalog,
         tableId,
+        settings.branch,
         Sleeper.DEFAULT,
         table -> SchemaPlan.compute(catalog, tableId, table, schemas, settings));
   }
