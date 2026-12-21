@@ -516,15 +516,20 @@ public class SimpleDoFnRunner<InputT, OutputT> implements DoFnRunner<InputT, Out
     public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return new WindowedMultiOutputReceiver() {
         @Override
-        public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
-          return finishBundleOutputReceiver(tag);
+        @SuppressWarnings("unchecked")
+        public <T> WindowedOutputReceiver<T> get(@Nullable TupleTag<T> tag) {
+          return finishBundleOutputReceiver(tag == null ? (TupleTag<T>) mainOutputTag : tag);
         }
 
         @Override
-        public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+        public <T> WindowedOutputReceiver<Row> getRowReceiver(@Nullable TupleTag<T> tag) {
+          if (tag == null || mainOutputTag.equals(tag)) {
+            return windowedOutputRowReceiver(doFn);
+          }
           @SuppressWarnings("unchecked")
-          Coder<T> outputCoder = (Coder<T>) checkNotNull(outputCoders).get(tag);
-          checkStateNotNull(outputCoder, "No output tag for %s ", tag);
+          Coder<T> outputCoder =
+              (Coder<T>) checkStateNotNull(outputCoders, "No output coders").get(tag);
+          checkStateNotNull(outputCoder, "No output tag for %s", tag);
           Preconditions.checkState(
               outputCoder instanceof SchemaCoder,
               "Output with tag %s must have a schema in order to call getRowReceiver",

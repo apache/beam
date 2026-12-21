@@ -513,6 +513,23 @@ public class DoFnSignaturesTest {
   }
 
   @Test
+  public void testFinishBundleWithRowOutputNeedsNoConversion() {
+    DoFnSignature sig =
+        DoFnSignatures.getSignature(
+            new DoFn<String, Row>() {
+              @ProcessElement
+              public void processElement() {}
+
+              @FinishBundle
+              public void finishBundle(WindowedOutputReceiver<Row> receiver) {}
+            }.getClass());
+    assertThat(
+        ((WindowedOutputReceiverParameter) sig.finishBundle().extraParameters().get(0))
+            .isRowReceiver(),
+        is(false));
+  }
+
+  @Test
   public void testFinishBundleWithBadOutputReceiverType() {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage("WindowedOutputReceiver should be parameterized by");

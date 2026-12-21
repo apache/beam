@@ -33,6 +33,7 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.ParDoPayload;
 import org.apache.beam.model.pipeline.v1.RunnerApi.SideInput;
 import org.apache.beam.model.pipeline.v1.RunnerApi.StateSpec;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
@@ -46,6 +47,8 @@ import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverride;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -77,6 +80,7 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PCollectionViews;
 import org.apache.beam.sdk.values.PValue;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -107,6 +111,76 @@ import org.joda.time.Instant;
 })
 public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorStateT>
     extends PTransform<PCollection<InputT>, PCollectionTuple> {
+  /** Binds finish-bundle parameters but prohibits output outside SDF processing. */
+  @Internal
+  public static <InputT, OutputT> ArgumentProvider<InputT, OutputT> finishBundleArguments(
+      DoFn<?, OutputT>.FinishBundleContext context, String errorContext, String outputError) {
+    return new BaseArgumentProvider<InputT, OutputT>() {
+      @Override
+      public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
+          DoFn<InputT, OutputT> doFn) {
+        return doFn.new FinishBundleContext() {
+          @Override
+          public PipelineOptions getPipelineOptions() {
+            return context.getPipelineOptions();
+          }
+
+          @Override
+          public void output(OutputT output, Instant timestamp, BoundedWindow window) {
+            throw new UnsupportedOperationException(outputError);
+          }
+
+          @Override
+          public <T> void output(
+              TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
+            throw new UnsupportedOperationException(outputError);
+          }
+        };
+      }
+
+      private <T> WindowedOutputReceiver<T> unsupportedReceiver() {
+        return (value, timestamp, windows, pane) -> {
+          throw new UnsupportedOperationException(outputError);
+        };
+      }
+
+      @Override
+      public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+        return unsupportedReceiver();
+      }
+
+      @Override
+      public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+        return unsupportedReceiver();
+      }
+
+      @Override
+      public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+        return new WindowedMultiOutputReceiver() {
+          @Override
+          public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
+            return unsupportedReceiver();
+          }
+
+          @Override
+          public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+            return unsupportedReceiver();
+          }
+        };
+      }
+
+      @Override
+      public PipelineOptions pipelineOptions() {
+        return context.getPipelineOptions();
+      }
+
+      @Override
+      public String getErrorContext() {
+        return errorContext;
+      }
+    };
+  }
+
   /**
    * A {@link PTransformOverrideFactory} that overrides a <a
    * href="https://s.apache.org/splittable-do-fn">Splittable DoFn</a> with {@link SplittableParDo}.

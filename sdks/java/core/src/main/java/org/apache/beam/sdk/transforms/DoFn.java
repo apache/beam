@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.auto.value.AutoValue;
 import java.io.Serializable;
 import java.lang.annotation.Documented;
@@ -434,6 +436,12 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
    * FinishBundle @FinishBundle}).
    */
   public interface WindowedOutputReceiver<T> {
+    /**
+     * Returns an output builder initialized with the supplied value and metadata.
+     *
+     * @throws NullPointerException if {@code timestamp}, {@code windows}, or {@code paneInfo} is
+     *     null
+     */
     OutputBuilder<T> builder(
         T value, Instant timestamp, Collection<? extends BoundedWindow> windows, PaneInfo paneInfo);
   }
@@ -448,6 +456,9 @@ public abstract class DoFn<InputT extends @Nullable Object, OutputT extends @Nul
         Instant timestamp,
         Collection<? extends BoundedWindow> windows,
         PaneInfo paneInfo) {
+      checkNotNull(timestamp, "Timestamp must not be null");
+      checkNotNull(windows, "Windows must not be null");
+      checkNotNull(paneInfo, "PaneInfo must not be null");
       return builder(value).setTimestamp(timestamp).setWindows(windows).setPaneInfo(paneInfo);
     }
 

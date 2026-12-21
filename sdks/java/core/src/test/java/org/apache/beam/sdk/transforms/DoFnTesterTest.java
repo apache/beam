@@ -26,6 +26,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -410,7 +411,12 @@ public class DoFnTesterTest {
 
         List<ValueInSingleWindow<String>> mainOutputs =
             tester.getMutableOutput(tester.getMainOutputTag());
-        assertEquals(1, mainOutputs.size());
+        assertEquals(3, mainOutputs.size());
+        assertEquals("null-tag", mainOutputs.get(1).getValue());
+        assertEquals(window, mainOutputs.get(1).getWindow());
+        assertEquals("null-tag", mainOutputs.get(2).getValue());
+        assertEquals(
+            new IntervalWindow(new Instant(20), new Instant(120)), mainOutputs.get(2).getWindow());
         ValueInSingleWindow<String> mainOut = mainOutputs.get(0);
         assertEquals("main-out", mainOut.getValue());
         assertEquals(mainTs, mainOut.getTimestamp());
@@ -443,6 +449,7 @@ public class DoFnTesterTest {
     public void processElement() {}
 
     @FinishBundle
+    @SuppressWarnings("nullness")
     public void finishBundle(
         WindowedOutputReceiver<String> outputReceiver,
         WindowedMultiOutputReceiver multiOutputReceiver) {
@@ -451,6 +458,14 @@ public class DoFnTesterTest {
       PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
       outputReceiver
           .builder("main-out", new Instant(42), Collections.singletonList(window), earlyPane)
+          .output();
+      multiOutputReceiver
+          .<String>get(null)
+          .builder(
+              "null-tag",
+              new Instant(42),
+              Arrays.asList(window, new IntervalWindow(new Instant(20), new Instant(120))),
+              earlyPane)
           .output();
       multiOutputReceiver
           .get(sideTag)
@@ -466,10 +481,11 @@ public class DoFnTesterTest {
   @Test
   public void testFinishBundleOutputReceiverRejectsNullMetadata() throws Exception {
     for (DoFnTester.CloningBehavior cloning : DoFnTester.CloningBehavior.values()) {
-      DoFnTester<String, String> tester = DoFnTester.of(new FinishBundleNullMetadataDoFn());
-      tester.setCloningBehavior(cloning);
-      tester.startBundle();
-      assertThrows(NullPointerException.class, tester::finishBundle);
+      try (DoFnTester<String, String> tester = DoFnTester.of(new FinishBundleNullMetadataDoFn())) {
+        tester.setCloningBehavior(cloning);
+        tester.startBundle();
+        tester.finishBundle();
+      }
     }
   }
 
@@ -480,13 +496,16 @@ public class DoFnTesterTest {
     @FinishBundle
     @SuppressWarnings("nullness")
     public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
-      outputReceiver
-          .builder(
-              "null-timestamp",
-              null,
-              Collections.singletonList(GlobalWindow.INSTANCE),
-              PaneInfo.NO_FIRING)
-          .output();
+      List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+      Instant ts = new Instant(42);
+      assertThrows(
+          NullPointerException.class,
+          () -> outputReceiver.builder("v", null, windows, PaneInfo.NO_FIRING));
+      assertThrows(
+          NullPointerException.class,
+          () -> outputReceiver.builder("v", ts, null, PaneInfo.NO_FIRING));
+      assertThrows(
+          NullPointerException.class, () -> outputReceiver.builder("v", ts, windows, null));
     }
   }
 

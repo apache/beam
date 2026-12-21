@@ -3054,6 +3054,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       public void processElement() {}
 
       @FinishBundle
+      @SuppressWarnings("nullness")
       public void finishBundle(
           WindowedOutputReceiver<String> outputReceiver,
           WindowedMultiOutputReceiver multiOutputReceiver) {
@@ -3062,6 +3063,10 @@ public class FnApiDoFnRunnerTest implements Serializable {
         PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
         outputReceiver
             .builder("main-out", new Instant(42), Collections.singletonList(window), earlyPane)
+            .output();
+        multiOutputReceiver
+            .<String>get(null)
+            .builder("null-tag", new Instant(42), Collections.singletonList(window), earlyPane)
             .output();
         multiOutputReceiver
             .get(additionalOutput)
@@ -3128,7 +3133,10 @@ public class FnApiDoFnRunnerTest implements Serializable {
       Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
 
       assertThat(
-          mainOutputValues, contains(WindowedValues.of("main-out", mainTs, window, earlyPane)));
+          mainOutputValues,
+          contains(
+              WindowedValues.of("main-out", mainTs, window, earlyPane),
+              WindowedValues.of("null-tag", mainTs, window, earlyPane)));
       assertThat(
           additionalOutputValues,
           contains(
@@ -3153,13 +3161,14 @@ public class FnApiDoFnRunnerTest implements Serializable {
       @FinishBundle
       @SuppressWarnings("nullness")
       public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
-        outputReceiver
-            .builder(
-                "null-timestamp",
-                null,
-                Collections.singletonList(GlobalWindow.INSTANCE),
-                PaneInfo.NO_FIRING)
-            .output();
+        List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        assertThrows(
+            NullPointerException.class,
+            () -> outputReceiver.builder("null-windows", Instant.EPOCH, null, PaneInfo.NO_FIRING));
+        assertThrows(
+            NullPointerException.class,
+            () -> outputReceiver.builder("null-pane", Instant.EPOCH, windows, null));
+        outputReceiver.builder("null-timestamp", null, windows, PaneInfo.NO_FIRING).output();
       }
     }
 
@@ -3220,19 +3229,21 @@ public class FnApiDoFnRunnerTest implements Serializable {
       public void processElement() {}
 
       @FinishBundle
+      @SuppressWarnings("nullness")
       public void finishBundle(
           WindowedOutputReceiver<Row> mainRowReceiver,
           WindowedMultiOutputReceiver multiOutputReceiver) {
         Instant ts = new Instant(55);
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
-        mainRowReceiver
-            .builder(
-                row("mainRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+        List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        mainRowReceiver.builder(row("mainRow"), ts, windows, earlyPane).output();
+        multiOutputReceiver
+            .getRowReceiver(null)
+            .builder(row("nullTagRow"), ts, windows, earlyPane)
             .output();
         multiOutputReceiver
             .getRowReceiver(additionalOutput)
-            .builder(
-                row("taggedRow"), ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+            .builder(row("taggedRow"), ts, windows, earlyPane)
             .output();
       }
     }
@@ -3295,7 +3306,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
       PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
       assertThat(
           mainOutputValues,
-          contains(WindowedValues.of("mainRow", ts, GlobalWindow.INSTANCE, earlyPane)));
+          contains(
+              WindowedValues.of("mainRow", ts, GlobalWindow.INSTANCE, earlyPane),
+              WindowedValues.of("nullTagRow", ts, GlobalWindow.INSTANCE, earlyPane)));
       assertThat(
           additionalOutputValues,
           contains(WindowedValues.of(row("taggedRow"), ts, GlobalWindow.INSTANCE, earlyPane)));

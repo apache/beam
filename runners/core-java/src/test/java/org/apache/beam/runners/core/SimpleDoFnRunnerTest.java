@@ -1047,11 +1047,16 @@ public class SimpleDoFnRunnerTest {
           public void processElement() {}
 
           @FinishBundle
+          @SuppressWarnings("nullness")
           public void finishBundle(
               WindowedOutputReceiver<String> outputReceiver,
               WindowedMultiOutputReceiver multiOutputReceiver) {
             outputReceiver
                 .builder("main-out", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
+            multiOutputReceiver
+                .<String>get(null)
+                .builder("null-tag", mainTs, Collections.singletonList(window), earlyPane)
                 .output();
             multiOutputReceiver
                 .get(sideTag)
@@ -1085,7 +1090,9 @@ public class SimpleDoFnRunnerTest {
 
     assertThat(
         outputManager.outputs.get(mainTag),
-        contains(WindowedValues.of("main-out", mainTs, window, earlyPane)));
+        contains(
+            WindowedValues.of("main-out", mainTs, window, earlyPane),
+            WindowedValues.of("null-tag", mainTs, window, earlyPane)));
     assertThat(
         outputManager.outputs.get(sideTag),
         contains(
@@ -1112,13 +1119,14 @@ public class SimpleDoFnRunnerTest {
           @FinishBundle
           @SuppressWarnings("nullness")
           public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
-            outputReceiver
-                .builder(
-                    "null-timestamp",
-                    null,
-                    Collections.singletonList(GlobalWindow.INSTANCE),
-                    PaneInfo.NO_FIRING)
-                .output();
+            List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+            Instant ts = new Instant(42);
+            assertThrows(
+                NullPointerException.class,
+                () -> outputReceiver.builder("v", ts, null, PaneInfo.NO_FIRING));
+            assertThrows(
+                NullPointerException.class, () -> outputReceiver.builder("v", ts, windows, null));
+            outputReceiver.builder("v", null, windows, PaneInfo.NO_FIRING);
           }
         };
 
@@ -1177,12 +1185,21 @@ public class SimpleDoFnRunnerTest {
           public void processElement() {}
 
           @FinishBundle
+          @SuppressWarnings("nullness")
           public void finishBundle(
               WindowedOutputReceiver<Row> mainRowReceiver,
               WindowedMultiOutputReceiver multiOutputReceiver) {
             mainRowReceiver
                 .builder(
                     Row.withSchema(schema).addValue("main-row").build(),
+                    ts,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    earlyPane)
+                .output();
+            multiOutputReceiver
+                .getRowReceiver(null)
+                .builder(
+                    Row.withSchema(schema).addValue("null-tag-row").build(),
                     ts,
                     Collections.singletonList(GlobalWindow.INSTANCE),
                     earlyPane)
@@ -1219,7 +1236,9 @@ public class SimpleDoFnRunnerTest {
 
     assertThat(
         outputManager.outputs.get(mainTag),
-        contains(WindowedValues.of("main-row", ts, GlobalWindow.INSTANCE, earlyPane)));
+        contains(
+            WindowedValues.of("main-row", ts, GlobalWindow.INSTANCE, earlyPane),
+            WindowedValues.of("null-tag-row", ts, GlobalWindow.INSTANCE, earlyPane)));
     assertThat(
         outputManager.outputs.get(sideTag),
         contains(WindowedValues.of("side-row", ts, GlobalWindow.INSTANCE, earlyPane)));

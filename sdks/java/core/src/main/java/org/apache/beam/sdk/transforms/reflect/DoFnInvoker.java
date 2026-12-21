@@ -421,6 +421,24 @@ public interface DoFnInvoker<InputT, OutputT> {
     }
 
     @Override
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedOutputReceiver unsupported in %s", getErrorContext()));
+    }
+
+    @Override
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedOutputReceiver<Row> unsupported in %s", getErrorContext()));
+    }
+
+    @Override
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedMultiOutputReceiver unsupported in %s", getErrorContext()));
+    }
+
+    @Override
     public Object restriction() {
       throw new UnsupportedOperationException(
           String.format("Restriction unsupported in %s", getErrorContext()));

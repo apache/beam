@@ -28,6 +28,7 @@ import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.Serializable;
@@ -770,8 +771,18 @@ public class SplittableParDoProcessFnTest {
     }
 
     @FinishBundle
-    public void finishBundle() {
+    public void finishBundle(WindowedOutputReceiver<String> receiver) {
       assertEquals(State.INSIDE_BUNDLE, state);
+      UnsupportedOperationException error =
+          assertThrows(
+              UnsupportedOperationException.class,
+              () ->
+                  receiver.builder(
+                      "value",
+                      Instant.EPOCH,
+                      Collections.singletonList(GlobalWindow.INSTANCE),
+                      PaneInfo.NO_FIRING));
+      assertEquals("KWI Splittable DoFn can only output from @ProcessElement", error.getMessage());
       state = State.OUTSIDE_BUNDLE;
     }
   }

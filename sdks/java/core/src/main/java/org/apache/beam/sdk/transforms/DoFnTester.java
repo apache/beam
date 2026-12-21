@@ -602,8 +602,9 @@ public class DoFnTester<InputT, OutputT> implements AutoCloseable {
     public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return new WindowedMultiOutputReceiver() {
         @Override
-        public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
-          return finishBundleOutputReceiver(tag);
+        @SuppressWarnings("unchecked")
+        public <T> WindowedOutputReceiver<T> get(@Nullable TupleTag<T> tag) {
+          return finishBundleOutputReceiver(tag == null ? (TupleTag<T>) mainOutputTag : tag);
         }
 
         @Override
