@@ -162,8 +162,12 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   private @Nullable Reader takeIdleReader(byte[] checkpoint) {
     AtomicReference<Source.Reader<?>> entry =
         readerCache == null ? null : readerCache.getIfPresent(this);
+    if (entry == null) {
+      return null;
+    }
     // Only one of the task and the expiration listener may take ownership of the reader.
-    Reader reader = entry == null ? null : (Reader) entry.getAndSet(null);
+    Reader reader = (Reader) entry.getAndSet(null);
+    readerCache.invalidate(this);
     if (reader == null) {
       return null;
     }
@@ -178,6 +182,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       return null;
     }
     reader.currentSource = this;
+    reader.checkedOut = true;
     return reader;
   }
 
@@ -191,18 +196,22 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     synchronized (readerLock()) {
       initReaderCache((long) readerCacheInterval);
       Reader reader = takeIdleReader(checkpoint);
-      return reader != null ? reader : new Reader(source.createReader(options, checkpointMark));
+      if (reader == null) {
+        reader = new Reader(source.createReader(options, checkpointMark));
+        reader.checkedOut = true;
+      }
+      return reader;
     }
   }
 
   /**
    * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
-   * reader unstarted, so callers must not query its watermark or checkpoint. Direct callers own the
-   * returned reader and must close it when finished.
+   * reader unstarted, so callers must not query its watermark or checkpoint. Direct callers get a
+   * standalone reader at the requested checkpoint and must close it when finished.
    */
   public Source.Reader<T> getOrCreateReader(
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
-    return checkoutReader(options, checkpointMark, null);
+    return new Reader(source.createReader(options, checkpointMark));
   }
 
   @Override
@@ -268,12 +277,20 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
     private boolean started;
+    private boolean checkedOut;
     private byte[] committedCheckpoint;
 
     /** Transfer ownership to the idle cache only after Spark accepts the state update. */
     public void cacheAfterCommit(byte[] checkpoint) {
-      committedCheckpoint = checkpoint == null ? null : checkpoint.clone();
-      readerCache.put(currentSource, new AtomicReference<>(this));
+      synchronized (currentSource.readerLock()) {
+        // A second put would evict and close the reader we just returned.
+        if (!checkedOut) {
+          return;
+        }
+        checkedOut = false;
+        committedCheckpoint = checkpoint == null ? null : checkpoint.clone();
+        readerCache.put(currentSource, new AtomicReference<>(this));
+      }
     }
 
     private Reader(final UnboundedSource.UnboundedReader<T> unboundedReader) {
@@ -410,6 +427,11 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
         throw new RuntimeException(e);
       }
     }
+  }
+
+  @VisibleForTesting
+  boolean hasCacheEntry() {
+    return readerCache != null && readerCache.asMap().containsKey(this);
   }
 
   @VisibleForTesting

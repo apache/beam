@@ -172,7 +172,7 @@ public class MicrobatchSourceTest {
       StateSpecFunctions.<Long, CountingSource.CounterMark>mapSourceFunction(
               new SerializablePipelineOptions(options), "idle")
           .apply(batch(0, 1), Option.empty(), state);
-      Source.Reader<Long> next = batch(1, 2).getOrCreateReader(options, null);
+      Source.Reader<Long> next = batch(1, 2).checkoutReader(options, null, null);
       assertSame(first, next);
       assertTrue(next.start());
       assertEquals(Long.valueOf(1), next.getCurrent());
@@ -185,12 +185,61 @@ public class MicrobatchSourceTest {
           .apply(batch(0, 4), Option.empty(), state);
       Source.Reader<Long> resumed =
           batch(1, 5)
-              .getOrCreateReader(options, new CountingSource.CounterMark(42L, new Instant(1234L)));
+              .checkoutReader(
+                  options, new CountingSource.CounterMark(42L, new Instant(1234L)), null);
       assertNotSame(first, resumed);
       assertTrue(resumed.start());
       assertEquals(Long.valueOf(43), resumed.getCurrent());
       assertFalse(resumed.advance());
       resumed.close();
+    } finally {
+      MicrobatchSource.clearCache();
+    }
+  }
+
+  @Test
+  public void directReaderUsesItsCheckpointWithoutDisturbingIdleReader() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    CountingSource.CounterMark mark = new CountingSource.CounterMark(42L, new Instant(1234L));
+    for (byte[] checkpoint : new byte[][] {null, {1}}) {
+      try {
+        MicrobatchSource<Long, CountingSource.CounterMark>.Reader idle =
+            batch(1, 0).checkoutReader(options, null, null);
+        idle.cacheAfterCommit(checkpoint);
+        MicrobatchSource<Long, CountingSource.CounterMark> next = batch(1, 1);
+        try (Source.Reader<Long> direct = next.getOrCreateReader(options, mark)) {
+          assertNotSame(idle, direct);
+          assertTrue(direct.start());
+          assertEquals(Long.valueOf(43), direct.getCurrent());
+        }
+        try (Source.Reader<Long> reused = next.checkoutReader(options, null, checkpoint)) {
+          assertSame(idle, reused);
+          assertFalse(next.hasCacheEntry());
+        }
+      } finally {
+        MicrobatchSource.clearCache();
+      }
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void duplicateCommitDoesNotCloseOrReplaceTheCachedReader() throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    UnboundedSource.UnboundedReader<Long> delegate = mock(UnboundedSource.UnboundedReader.class);
+    MicrobatchSource<Long, CountingSource.CounterMark> source =
+        new MicrobatchSource<>(
+            sourceAt41(delegate), Duration.standardSeconds(5), 1, 1, 0, 1, 60000, 5);
+    try {
+      MicrobatchSource<Long, CountingSource.CounterMark>.Reader reader =
+          source.checkoutReader(options, null, null);
+      reader.cacheAfterCommit(new byte[] {1});
+      reader.cacheAfterCommit(new byte[] {2});
+      verify(delegate, never()).close();
+      try (Source.Reader<Long> next = batch(1, 6).checkoutReader(options, null, new byte[] {1})) {
+        assertSame(reader, next);
+      }
+      verify(delegate).close();
     } finally {
       MicrobatchSource.clearCache();
     }
@@ -422,6 +471,7 @@ public class MicrobatchSourceTest {
       UnboundedSource.UnboundedReader<Long> reader =
           cacheReaderWithCloseFailure(new IOException("close failed"));
       readAt(batch(0, 6), stateAt(42));
+      assertFalse(batch(0, 6).hasCacheEntry());
       verify(reader).close();
       assertNextOffset(7);
     } finally {
