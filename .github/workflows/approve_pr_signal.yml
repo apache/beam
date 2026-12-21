@@ -13,12 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Recurring workflow that auto-approves pending "PR Signal" workflow runs for
-# external fork PRs so downstream workflow_run automation (LabelPrs, pr-bot,
-# Gemini code review) can execute without waiting for manual approval.
-#
-# Safety: Only approves .github/workflows/pr_signal.yml runs (never test/CI
-# workflows) and verifies the fork PR has not modified .github/workflows/pr_signal.yml.
+# Recurring workflow that auto-approves:
+# 1. Pending "PR Signal" workflow runs for external fork PRs so downstream
+#    workflow_run automation (LabelPrs, pr-bot, Gemini code review) can run
+#    without manual approval (only when .github/workflows/pr_signal.yml is unchanged).
+# 2. Pending CI runs on ready-for-review fork PRs targeting master from users
+#    explicitly listed in trustedContributors in .github/REVIEWERS.yml, only
+#    when protected workflow/action/config paths are unchanged.
 
 name: Approve PR Signal
 
@@ -48,6 +49,7 @@ jobs:
         with:
           ref: master
           sparse-checkout: |
+            .github/REVIEWERS.yml
             .github/workflows/pr_signal.yml
             .test-infra/actions/*
           sparse-checkout-cone-mode: false
@@ -61,3 +63,12 @@ jobs:
             const path = require('path');
             const approvePrSignal = require(path.resolve('.test-infra/actions/approve_pr_signal.js'));
             await approvePrSignal({ github, context, core });
+
+      - name: Approve safe pending CI runs for trusted contributors
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const approveTrustedRuns = require(path.resolve('.test-infra/actions/approve_trusted_contributor_runs.js'));
+            await approveTrustedRuns({ github, context, core });
