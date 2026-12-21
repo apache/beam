@@ -260,6 +260,7 @@ public class ServerFactoryTest {
                     ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
                     ApiServiceDescriptor.newBuilder().setUrl("localhost:0").build()));
 
+    assertTrue(acceptsConnections(listenAddress(server), server.getPort()));
     assertFalse(acceptsConnections(nonLoopbackAddress, server.getPort()));
   }
 
