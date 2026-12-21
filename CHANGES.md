@@ -67,6 +67,7 @@
 ## Bugfixes
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
+* (Java) Fixed `InfluxDbIO.read()` ignoring `withFromDateTime`/`withToDateTime`: a sharded read returned every point of the metric, and an unsharded read used inverted time bounds and returned nothing. Either bound can now also be set on its own ([#42389](https://github.com/apache/beam/issues/42389)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
