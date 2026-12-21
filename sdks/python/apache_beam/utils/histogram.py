@@ -169,24 +169,25 @@ class Histogram(object):
   def __eq__(self, other):
     if not isinstance(other, Histogram):
       return False
-
-    def nonzero_buckets(buckets):
-      return {k: v for k, v in buckets.items() if v != 0}
-
     return (
         self._bucket_type == other._bucket_type and
         self._num_records == other._num_records and
         self._num_top_records == other._num_top_records and
         self._num_bot_records == other._num_bot_records and
-        nonzero_buckets(self._buckets) == nonzero_buckets(other._buckets))
+        self._nonzero_buckets() == other._nonzero_buckets())
 
   def __hash__(self):
+    # Hash the same bucket view that __eq__ compares, so that histograms
+    # which only differ in zero-count buckets also hash the same.
     return hash((
         self._bucket_type,
         self._num_records,
         self._num_top_records,
         self._num_bot_records,
-        frozenset(self._buckets.items())))
+        frozenset(self._nonzero_buckets().items())))
+
+  def _nonzero_buckets(self):
+    return {k: v for k, v in self._buckets.items() if v != 0}
 
   def to_runner_api(self) -> metrics_pb2.HistogramValue:
     return metrics_pb2.HistogramValue(
