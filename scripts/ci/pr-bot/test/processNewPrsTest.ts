@@ -28,6 +28,7 @@ const {
   processPull,
   sortPullsByPriority,
 } = require("../processNewPrs");
+const { processCommand } = require("../shared/userCommand");
 
 class FakeStateClient {
   public states: Map<number, any> = new Map();
@@ -990,6 +991,101 @@ describe("processNewPrs gating", function () {
 
     assert.deepEqual(closedPrs, [412]);
     assert.equal(comments.length, 1);
+  });
+
+  it("preserves committer requirement across queued committer opt-out and subsequent processPull queue drain", async function () {
+    const stateClient = new FakeStateClient({
+      413: {
+        reviewersAssignedForLabels: { Python: "committer1" },
+        committerAssigned: true,
+      },
+    });
+    stateClient.reviewerAssignments.recordAssignment("committer1", 413, NOW - 1000);
+    // committer2 is capped during opt-out; non-committer and prior-approver have free capacity.
+    stateClient.reviewerAssignments.recordAssignment("committer2", 999, NOW - 1000);
+
+    const config = {
+      getReviewersForLabel: (_label: string, exclude: string[]) =>
+        ["committer1", "prior-approver", "non-committer", "committer2"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      getReviewersForLabels: (_labels: any[], exclude: string[]) => ({
+        Python: ["committer1", "prior-approver", "non-committer", "committer2"].filter(
+          (r) => !exclude.some((e) => e.toLowerCase() === r.toLowerCase())
+        ),
+      }),
+      getFallbackReviewers: () => [],
+      getRateLimitConfig: () => ({
+        maxReviewsPerWindow: 1,
+        windowDays: 10,
+        reviewerOverrides: {},
+      }),
+    };
+    const isCommitterFn = async (u: string) =>
+      u === "committer1" || u === "committer2";
+
+    // Step 1: committer1 opts out while committer2 is capped -> queues with needsCommitter=true.
+    await processCommand(
+      {
+        sender: { login: "committer1" },
+        issue: {
+          number: 413,
+          user: { login: "ext-author" },
+          labels: [{ name: "Python" }, { name: "ready-for-human" }],
+        },
+      },
+      "committer1",
+      "assign to next reviewer",
+      stateClient,
+      config,
+      {
+        nowMs: NOW,
+        isCommitterFn,
+        addPrCommentFn: async () => {},
+        removeRequestedReviewersFn: async () => {},
+        addLabelsFn: async () => {},
+        removeLabelFn: async () => {},
+      }
+    );
+    const queuedState = await stateClient.getPrState(413);
+    assert.equal(queuedState.needsCommitter, true);
+    assert.equal(queuedState.committerAssigned, false);
+
+    // Step 2: Next sweep while committer2 is still capped must NOT assign non-committer or prior-approver.
+    const requested: string[][] = [];
+    const pull = makePull({
+      number: 413,
+      user: { login: "ext-author", type: "User" },
+      labels: [
+        { name: "Python" },
+        { name: "ready-for-human" },
+        { name: "pending-review-queue" },
+      ],
+      requested_reviewers: [],
+    });
+    const commonDeps = {
+      isCommitterFn,
+      approvedByFn: async () => ["prior-approver"],
+      getChecksStatusFn: async () => ({ completed: true, succeeded: true }),
+      addPrCommentFn: async () => {},
+      requestPrReviewersFn: async (_pr: number, reviewers: string[]) => {
+        requested.push(reviewers);
+      },
+      addLabelsFn: async () => {},
+      removeLabelFn: async () => {},
+      nextActionReviewersFn: async () => {},
+    };
+    await processPull(pull, config, stateClient, { ...commonDeps, nowMs: NOW });
+    assert.deepEqual(requested, []);
+
+    // Step 3: Once committer2's cap frees up, processPull drains to committer2 and clears needsCommitter.
+    stateClient.reviewerAssignments.removeAssignment("committer2", 999);
+    await processPull(pull, config, stateClient, { ...commonDeps, nowMs: NOW });
+    assert.deepEqual(requested, [["committer2"]]);
+    const drainedState = await stateClient.getPrState(413);
+    assert.equal(drainedState.committerAssigned, true);
+    assert.equal(drainedState.needsCommitter, false);
+    assert.equal(drainedState.queuedAt, 0);
   });
 
   it("clears stale pending-review-queue labels in processOpenPulls for WIP, awaiting-triage, draft, and already-assigned PRs", async function () {
