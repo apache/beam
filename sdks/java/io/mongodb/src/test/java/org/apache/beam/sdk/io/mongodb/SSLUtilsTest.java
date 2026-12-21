@@ -36,6 +36,7 @@ public class SSLUtilsTest {
     SSLContext defaultBefore = SSLContext.getDefault();
     SSLContext ctx = SSLUtils.ignoreSSLCertificate();
     assertNotNull(ctx);
+    assertNotNull(ctx.getSocketFactory());
     assertNotSame(defaultBefore, ctx);
     assertSame(defaultBefore, SSLContext.getDefault());
   }

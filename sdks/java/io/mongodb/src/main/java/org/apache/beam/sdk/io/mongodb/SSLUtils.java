@@ -28,7 +28,7 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Utility class for registration of ssl context, and to allow all certificate requests. */
+/** Utility class for creating an SSLContext that allows all certificate requests. */
 class SSLUtils {
   private static final Logger LOG = LoggerFactory.getLogger(SSLUtils.class);
 
