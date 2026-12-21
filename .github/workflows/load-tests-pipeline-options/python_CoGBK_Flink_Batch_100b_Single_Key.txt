@@ -16,10 +16,10 @@
 
 --publish_to_big_query=true
 --metrics_dataset=load_test
---metrics_table=python_flink_batch_cogbk_1_cal_r1
---influx_measurement=python_batch_cogbk_1_cal_r1
---input_options=''{\\"num_records\\":1000000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":1,\\"hot_key_fraction\\":1}''
---co_input_options=''{\\"num_records\\":100000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":100,\\"hot_key_fraction\\":1}''
+--metrics_table=python_flink_batch_cogbk_1_cal_r2
+--influx_measurement=python_batch_cogbk_1_cal_r2
+--input_options=''{\\"num_records\\":2000000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":1,\\"hot_key_fraction\\":1}''
+--co_input_options=''{\\"num_records\\":200000,\\"key_size\\":10,\\"value_size\\":90,\\"num_hot_keys\\":200,\\"hot_key_fraction\\":1}''
 --iterations=1
 --parallelism=5
 --runner=PortableRunner
