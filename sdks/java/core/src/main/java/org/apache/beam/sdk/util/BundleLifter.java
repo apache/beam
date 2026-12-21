@@ -252,7 +252,9 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
             buffer.elements.size(),
             buffer.sizeBytes,
             smallBatchTag.getId());
-        emit(buffer, small);
+        for (BufferedElement<T> e : buffer.elements) {
+          small.builder(e.value, e.timestamp, Collections.singletonList(e.window), e.pane).output();
+        }
         buffer.elements.clear();
       }
       checkStateNotNull(this.liftedKeys).clear();
@@ -292,11 +294,10 @@ public class BundleLifter<T> extends PTransform<PCollection<T>, PCollectionTuple
       }
     }
 
-    private static <T> void emit(KeyBuffer<T> buffer, WindowedOutputReceiver<T> receiver) {
+    private static <T> void emit(KeyBuffer<T> buffer, OutputReceiver<T> receiver) {
       for (BufferedElement<T> e : buffer.elements) {
-        receiver
-            .builder(e.value, e.timestamp, Collections.singletonList(e.window), e.pane)
-            .output();
+        receiver.outputWindowedValue(
+            e.value, e.timestamp, Collections.singletonList(e.window), e.pane);
       }
     }
   }
