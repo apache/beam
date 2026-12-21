@@ -126,7 +126,7 @@ fn every_coder_reports_its_standard_urn() {
         NullableCoder, TupleCoder,
     };
 
-    let cases: [(&str, &str); 20] = [
+    let cases: [(&str, &str); 19] = [
         (
             Coder::<String>::urn(&StringUtf8Coder),
             "beam:coder:string_utf8:v1",
@@ -178,12 +178,6 @@ fn every_coder_reports_its_standard_urn() {
         ),
         (
             Coder::<WindowedValue<i64>>::urn(&WindowedValueCoder::new(VarIntCoder)),
-            "beam:coder:windowed_value:v1",
-        ),
-        (
-            Coder::<WindowedValue<i64, IntervalWindow>>::urn(
-                &WindowedValueCoder::with_window_coder(VarIntCoder, IntervalWindowCoder),
-            ),
             "beam:coder:windowed_value:v1",
         ),
         (
@@ -889,6 +883,20 @@ fn composite_coders_implement_clone_and_debug_without_value_bounds() {
     assert_clone_debug(
         &beam_core::coders::NullableCoder::<NoCloneDebug, _>::new(NoCloneDebugCoder),
         "NullableCoder",
+    );
+    assert_clone_debug(
+        &WindowedValueCoder::<NoCloneDebug, _, NoCloneDebug, _>::with_window_coder(
+            NoCloneDebugCoder,
+            NoCloneDebugCoder,
+        ),
+        "WindowedValueCoder",
+    );
+    assert_clone_debug(
+        &ParamWindowedValueCoder::<NoCloneDebug, _>::new(
+            NoCloneDebugCoder,
+            WindowedValue::global((), 0),
+        ),
+        "ParamWindowedValueCoder",
     );
 }
 

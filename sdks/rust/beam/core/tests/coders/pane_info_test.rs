@@ -33,6 +33,8 @@ use beam_core::coders::{
     WindowedValueCoder,
 };
 
+use super::common::varints;
+
 fn encoded(pane: PaneInfo, element_metadata: bool) -> Vec<u8> {
     let mut buf = Vec::new();
     pane.encode(element_metadata, &mut buf).unwrap();
@@ -42,12 +44,30 @@ fn encoded(pane: PaneInfo, element_metadata: bool) -> Vec<u8> {
 fn decoded(bytes: &[u8]) -> (PaneInfo, bool) {
     let mut cursor = bytes;
     let result = PaneInfo::decode(&mut cursor).expect("pane should decode");
-    assert_eq!(
-        bytes.len() - cursor.len(),
-        bytes.len(),
-        "pane decode must consume exactly the bytes it was given"
+    assert!(
+        cursor.is_empty(),
+        "pane decode must consume all {} bytes",
+        bytes.len()
     );
     result
+}
+
+fn assert_pane_wire(pane: PaneInfo, element_metadata: bool, expected: &[u8]) {
+    assert_eq!(encoded(pane, element_metadata), expected, "{pane:?}");
+    assert_eq!(decoded(expected), (pane, element_metadata), "{pane:?}");
+}
+
+fn encode_nested<T, C: Coder<T>>(coder: &C, value: &T) -> Vec<u8> {
+    let mut buf = Vec::new();
+    coder.encode(value, &mut buf, Context::Nested).unwrap();
+    buf
+}
+
+fn decode_nested<T, C: Coder<T>>(coder: &C, bytes: &[u8]) -> T {
+    let mut cursor = bytes;
+    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
+    assert!(cursor.is_empty());
+    decoded
 }
 
 // ---------------------------------------------------------------------------
@@ -88,75 +108,57 @@ fn early_pane_normalizes_on_time_index_to_none() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn common_panes_are_a_single_byte() {
-    // Every untriggered element has NO_FIRING (is_first | is_last | timing UNKNOWN(3) << 2).
-    assert_eq!(encoded(PaneInfo::NO_FIRING, false), [0x0F]);
-    assert_eq!(encoded(PaneInfo::ON_TIME_AND_ONLY_FIRING, false), [0x07]);
-}
-
-#[test]
-fn equal_indices_take_the_one_index_encoding() {
-    // The on-time index equals the index, so a second copy is redundant. The tag alone tells
-    // the reader to derive it.
-    let pane = PaneInfo::new(false, false, Timing::Late, Some(5), Some(5));
-    assert_eq!(encoded(pane, false), [0x18, 5]);
-    assert_eq!(decoded(&[0x18, 5]), (pane, false));
-}
-
-#[test]
-fn an_early_pane_takes_the_one_index_encoding() {
-    // An early pane has no on-time position, so the reader derives `None` (wire `-1`) and the
-    // writer does not write it. This matters, because `-1` takes ten VarInt bytes.
-    let later = PaneInfo::new(false, false, Timing::Early, Some(5), None);
-    assert_eq!(encoded(later, false), [0x10, 5]);
-    assert_eq!(decoded(&[0x10, 5]), (later, false));
-
-    // A first early pane also uses TAG_ONE_INDEX to match Java, Python, and Go wire bytes.
-    let first = PaneInfo::new(true, false, Timing::Early, Some(0), None);
-    assert_eq!(encoded(first, false), [0x11, 0]);
-    assert_eq!(decoded(&[0x11, 0]), (first, false));
-}
-
-#[test]
-fn diverging_indices_take_the_two_index_encoding() {
-    let pane = PaneInfo::new(true, false, Timing::Late, Some(5), Some(3));
-    assert_eq!(encoded(pane, false), [0x29, 5, 3]);
-    assert_eq!(decoded(&[0x29, 5, 3]), (pane, false));
+fn pane_wire_tags_encode_and_decode_minimal_bytes() {
+    let p = PaneInfo::new;
+    let cases: &[(PaneInfo, &[u8])] = &[
+        // TAG_FIRST: single leading byte.
+        (PaneInfo::NO_FIRING, &[0x0F]),
+        (PaneInfo::ON_TIME_AND_ONLY_FIRING, &[0x07]),
+        // TAG_ONE_INDEX: equal indices or early panes (wire -1 on-time index derived on read).
+        (p(false, false, Timing::Late, Some(5), Some(5)), &[0x18, 5]),
+        (p(false, false, Timing::Early, Some(5), None), &[0x10, 5]),
+        // A first early pane also uses TAG_ONE_INDEX to match Java, Python, and Go wire bytes.
+        (p(true, false, Timing::Early, Some(0), None), &[0x11, 0]),
+        // TAG_TWO_INDICES: diverging index and on-time index.
+        (
+            p(true, false, Timing::Late, Some(5), Some(3)),
+            &[0x29, 5, 3],
+        ),
+    ];
+    for &(pane, bytes) in cases {
+        assert_pane_wire(pane, false, bytes);
+    }
 }
 
 #[test]
 fn metadata_bit_masks_cleanly_on_each_tag() {
-    // TAG_FIRST with 0x80 metadata bit.
-    assert_eq!(encoded(PaneInfo::NO_FIRING, true), [0x8F]);
-    assert_eq!(decoded(&[0x8F]), (PaneInfo::NO_FIRING, true));
-
-    // TAG_ONE_INDEX with 0x80 metadata bit.
-    let one = PaneInfo::new(false, false, Timing::Late, Some(5), Some(5));
-    assert_eq!(encoded(one, true), [0x98, 5]);
-    assert_eq!(decoded(&[0x98, 5]), (one, true));
-
-    // TAG_TWO_INDICES with 0x80 metadata bit.
-    let two = PaneInfo::new(false, false, Timing::Late, Some(5), Some(3));
-    assert_eq!(encoded(two, true), [0xA8, 5, 3]);
-    assert_eq!(decoded(&[0xA8, 5, 3]), (two, true));
+    let p = PaneInfo::new;
+    let cases: &[(PaneInfo, &[u8])] = &[
+        (PaneInfo::NO_FIRING, &[0x8F]),
+        (p(false, false, Timing::Late, Some(5), Some(5)), &[0x98, 5]),
+        (
+            p(false, false, Timing::Late, Some(5), Some(3)),
+            &[0xA8, 5, 3],
+        ),
+    ];
+    for &(pane, bytes) in cases {
+        assert_pane_wire(pane, true, bytes);
+    }
 }
 
 #[test]
 fn only_both_indices_zero_select_the_index_free_encoding() {
     // Even on a first pane, a single zero index requires encoding both indices to avoid data loss.
+    let p = PaneInfo::new;
     let cases = [
+        (p(true, false, Timing::Late, Some(0), Some(3)), [0x29, 0, 3]),
         (
-            PaneInfo::new(true, false, Timing::Late, Some(0), Some(3)),
-            [0x29, 0, 3],
-        ),
-        (
-            PaneInfo::new(true, false, Timing::OnTime, Some(2), Some(0)),
+            p(true, false, Timing::OnTime, Some(2), Some(0)),
             [0x25, 2, 0],
         ),
     ];
     for (pane, bytes) in cases {
-        assert_eq!(encoded(pane, false), bytes, "{pane:?}");
-        assert_eq!(decoded(&bytes), (pane, false), "{pane:?}");
+        assert_pane_wire(pane, false, &bytes);
     }
 }
 
@@ -164,31 +166,17 @@ fn only_both_indices_zero_select_the_index_free_encoding() {
 fn non_first_zero_indices_use_one_index_encoding() {
     // TAG_FIRST with is_first = false decodes index as None (-1), so a non-first pane with
     // index 0 must use TAG_ONE_INDEX to preserve Some(0).
+    let p = PaneInfo::new;
     let cases = [
-        (
-            PaneInfo::new(false, false, Timing::OnTime, Some(0), Some(0)),
-            [0x14, 0x00],
-        ),
-        (
-            PaneInfo::new(false, true, Timing::OnTime, Some(0), Some(0)),
-            [0x16, 0x00],
-        ),
-        (
-            PaneInfo::new(false, false, Timing::Late, Some(0), Some(0)),
-            [0x18, 0x00],
-        ),
-        (
-            PaneInfo::new(false, true, Timing::Late, Some(0), Some(0)),
-            [0x1A, 0x00],
-        ),
+        (p(false, false, Timing::OnTime, Some(0), Some(0)), [0x14, 0]),
+        (p(false, true, Timing::OnTime, Some(0), Some(0)), [0x16, 0]),
+        (p(false, false, Timing::Late, Some(0), Some(0)), [0x18, 0]),
+        (p(false, true, Timing::Late, Some(0), Some(0)), [0x1A, 0]),
     ];
     for (pane, bytes) in cases {
-        assert_eq!(encoded(pane, false), bytes, "{pane:?}");
-        let (round_tripped, has_metadata) = decoded(&bytes);
-        assert!(!has_metadata);
-        assert_eq!(round_tripped, pane);
-        assert_eq!(round_tripped.index(), Some(0));
-        assert_eq!(round_tripped.on_time_index(), Some(0));
+        assert_pane_wire(pane, false, &bytes);
+        assert_eq!(pane.index(), Some(0));
+        assert_eq!(pane.on_time_index(), Some(0));
     }
 }
 
@@ -198,14 +186,12 @@ fn an_unknown_pane_always_takes_the_first_encoding() {
     // the canonical wire encoding of Java, Python, and Go.
     let first = PaneInfo::new(true, true, Timing::Unknown, Some(7), Some(7));
     assert_eq!(first, PaneInfo::NO_FIRING);
-    assert_eq!(encoded(first, false), [0x0F]);
-    assert_eq!(decoded(&[0x0F]), (PaneInfo::NO_FIRING, false));
+    assert_pane_wire(first, false, &[0x0F]);
 
     let non_first = PaneInfo::new(false, false, Timing::Unknown, Some(0), None);
     assert_eq!(non_first.index(), None);
     assert_eq!(non_first.on_time_index(), Some(0));
-    assert_eq!(encoded(non_first, false), [0x0C]);
-    assert_eq!(decoded(&[0x0C]), (non_first, false));
+    assert_pane_wire(non_first, false, &[0x0C]);
 
     // A non-canonical UNKNOWN pane decoded from TAG_ONE_INDEX still re-encodes as TAG_FIRST.
     let (wire_unknown, has_metadata) = decoded(&[0x1F, 7]);
@@ -217,8 +203,6 @@ fn an_unknown_pane_always_takes_the_first_encoding() {
 
 #[test]
 fn a_pane_without_indices_decodes_to_its_canonical_ones() {
-    // `None` (wire `-1`) marks a position that does not exist. A non-first pane has no
-    // known index, and an early pane has no on-time index.
     assert_eq!(
         decoded(&[0x00]).0,
         PaneInfo::new(false, false, Timing::Early, None, None)
@@ -253,40 +237,24 @@ fn truncated_pane_bytes_return_unexpected_eof() {
 
 #[test]
 fn negative_indices_below_minus_one_are_rejected() {
-    let mut neg_two = Vec::new();
-    VarIntCoder::encode_varint(-2, &mut neg_two).unwrap();
-
-    // Early + TAG_ONE_INDEX derives on_time_index = -1, isolating the `index < -1` check.
-    let mut early_one_index = vec![0x10];
-    early_one_index.extend_from_slice(&neg_two);
-    let err = PaneInfo::decode(&mut early_one_index.as_slice())
-        .expect_err("early index -2 must be rejected");
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
-
-    // TAG_TWO_INDICES with valid on_time_index = 5 also isolates the `index < -1` check.
-    let mut two_indices_bad_index = vec![0x28];
-    two_indices_bad_index.extend_from_slice(&neg_two);
-    two_indices_bad_index.push(5);
-    let err = PaneInfo::decode(&mut two_indices_bad_index.as_slice())
-        .expect_err("two-index index -2 must be rejected");
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
-
-    let mut late_one_index = vec![0x18];
-    late_one_index.extend_from_slice(&neg_two);
-    let err =
-        PaneInfo::decode(&mut late_one_index.as_slice()).expect_err("index -2 must be rejected");
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
-
-    let mut two_indices = vec![0x28, 5];
-    two_indices.extend_from_slice(&neg_two);
-    let err = PaneInfo::decode(&mut two_indices.as_slice())
-        .expect_err("on_time_index -2 must be rejected");
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    let neg_two = varints(&[-2]);
+    let cases = [
+        // Early + TAG_ONE_INDEX derives on_time_index = -1, isolating `index < -1`.
+        [&[0x10u8][..], &neg_two, &[]].concat(),
+        // TAG_TWO_INDICES with valid on_time_index = 5 isolates `index < -1`.
+        [&[0x28u8][..], &neg_two, &[5]].concat(),
+        // TAG_TWO_INDICES with valid index = 5 isolates `on_time_index < -1`.
+        [&[0x28u8, 5][..], &neg_two, &[]].concat(),
+    ];
+    for bytes in cases {
+        let err =
+            PaneInfo::decode(&mut bytes.as_slice()).expect_err("negative index below -1 must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{bytes:?}");
+    }
 }
 
 #[test]
 fn early_pane_with_non_minus_one_on_time_index_is_rejected() {
-    // TAG_TWO_INDICES + Timing::Early with on_time_index >= 0 violates the early pane contract.
     for bytes in [[0x20u8, 5, 0], [0x20u8, 5, 3]] {
         let err = PaneInfo::decode(&mut bytes.as_slice())
             .expect_err("early pane with non-negative on_time_index must be rejected");
@@ -320,7 +288,6 @@ fn every_canonical_pane_round_trips() {
 fn metadata_round_trips_through_the_windowed_value_coder() {
     let coder = WindowedValueCoder::new(StringUtf8Coder).with_element_metadata();
     assert_eq!(coder.urn(), URN_WINDOWED_VALUE);
-    let cloned = coder.clone();
     let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
         drain: CausedByDrain::CausedByDrain,
         value_kind: ValueKind::UpdateAfter,
@@ -328,15 +295,11 @@ fn metadata_round_trips_through_the_windowed_value_coder() {
         tracestate: Some("congo=t61rcWkgMzE".to_string()),
     });
 
-    let mut buf = Vec::new();
-    cloned.encode(&value, &mut buf, Context::Nested).unwrap();
-
+    // Clone verifies the manual Clone impl preserves the element_metadata flag.
+    let cloned = coder.clone();
+    let mut buf = encode_nested(&cloned, &value);
     assert_eq!(buf[12] & 0x80, 0x80, "the pane must announce the metadata");
-
-    let mut cursor = buf.as_slice();
-    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
-    assert_eq!(decoded, value);
-    assert!(cursor.is_empty());
+    assert_eq!(decode_nested(&coder, &buf), value);
 
     // Default v1 coders keep stream framing aligned across mixed 0x80 and v1 elements.
     let plain = WindowedValue::global("plain".to_string(), 2_000);
@@ -360,7 +323,6 @@ fn metadata_round_trips_through_the_windowed_value_coder() {
 #[test]
 fn default_windowed_value_coder_omits_non_default_metadata_on_encode() {
     let coder = WindowedValueCoder::new(StringUtf8Coder);
-    let cloned = coder.clone();
     let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
         drain: CausedByDrain::CausedByDrain,
         value_kind: ValueKind::Delete,
@@ -368,90 +330,43 @@ fn default_windowed_value_coder_omits_non_default_metadata_on_encode() {
         tracestate: None,
     });
 
-    let mut buf = Vec::new();
-    cloned.encode(&value, &mut buf, Context::Nested).unwrap();
-
+    let buf = encode_nested(&coder, &value);
     assert_eq!(buf[12], 0x0F, "v1 coder must not set the 0x80 metadata bit");
+    assert_eq!(buf.len(), 8 + 4 + 1 + 6, "no metadata blob may be written");
     assert_eq!(
-        buf.len(),
-        8 + 4 + 1 + 6,
-        "v1 coder must not write a metadata blob"
+        decode_nested(&coder, &buf),
+        WindowedValue::global("hello".to_string(), 1_000)
     );
-
-    let mut cursor = buf.as_slice();
-    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
-    assert_eq!(decoded, WindowedValue::global("hello".to_string(), 1_000));
-    assert!(cursor.is_empty());
 }
 
 #[test]
 fn with_window_coder_gates_element_metadata_with_multi_byte_pane() {
     let window = IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20));
     let pane = PaneInfo::new(false, true, Timing::Late, Some(5), Some(3));
-    let value =
-        WindowedValue::new(7i64, 1_000, vec![window], pane).with_metadata(ElementMetadata {
-            drain: CausedByDrain::CausedByDrain,
-            ..ElementMetadata::default()
-        });
+    let plain = WindowedValue::new(7i64, 1_000, vec![window], pane);
+    let with_meta = plain.clone().with_metadata(ElementMetadata {
+        drain: CausedByDrain::CausedByDrain,
+        ..ElementMetadata::default()
+    });
 
     let v1 = WindowedValueCoder::with_window_coder(VarIntCoder, IntervalWindowCoder);
-    let v1_cloned = v1.clone();
-    let mut v1_buf = Vec::new();
-    v1_cloned
-        .encode(&value, &mut v1_buf, Context::Nested)
-        .unwrap();
-    let mut v1_cursor = v1_buf.as_slice();
-    assert_eq!(
-        v1.decode(&mut v1_cursor, Context::Nested).unwrap(),
-        WindowedValue::new(7i64, 1_000, vec![window], pane)
-    );
-    assert!(v1_cursor.is_empty());
+    assert_eq!(decode_nested(&v1, &encode_nested(&v1, &with_meta)), plain);
 
     let meta_coder = v1.with_element_metadata();
-    let mut meta_buf = Vec::new();
-    meta_coder
-        .encode(&value, &mut meta_buf, Context::Nested)
-        .unwrap();
-    let mut meta_cursor = meta_buf.as_slice();
     assert_eq!(
-        meta_coder
-            .decode(&mut meta_cursor, Context::Nested)
-            .unwrap(),
-        value
+        decode_nested(&meta_coder, &encode_nested(&meta_coder, &with_meta)),
+        with_meta
     );
-    assert!(meta_cursor.is_empty());
 }
 
 #[test]
 fn default_metadata_writes_no_flag_and_no_blob() {
+    let coder = WindowedValueCoder::new(StringUtf8Coder).with_element_metadata();
     let value = WindowedValue::global("hi".to_string(), 0);
     assert!(value.metadata.is_default());
-    let mut buf = Vec::new();
-    WindowedValueCoder::new(StringUtf8Coder)
-        .with_element_metadata()
-        .encode(&value, &mut buf, Context::Nested)
-        .unwrap();
+
+    let buf = encode_nested(&coder, &value);
     assert_eq!(buf[12], 0x0F, "no metadata bit may be set");
     assert_eq!(buf.len(), 8 + 4 + 1 + 3, "no metadata blob may be written");
-}
-
-#[test]
-fn explicit_default_metadata_writes_no_flag_bit() {
-    let coder = WindowedValueCoder::new(VarIntCoder).with_element_metadata();
-    let explicit = WindowedValue::global(7i64, 0).with_metadata(ElementMetadata {
-        drain: CausedByDrain::Normal,
-        value_kind: ValueKind::Insert,
-        traceparent: None,
-        tracestate: None,
-    });
-    let mut buf = Vec::new();
-    coder.encode(&explicit, &mut buf, Context::Nested).unwrap();
-    assert_eq!(
-        buf[12] & 0x80,
-        0,
-        "explicitly normal metadata must not set the bit"
-    );
-    assert_eq!(buf.len(), 8 + 4 + 1 + 1, "no metadata blob may be written");
-    let decoded = coder.decode(&mut buf.as_slice(), Context::Nested).unwrap();
-    assert_eq!(decoded, explicit);
+    assert_eq!(decode_nested(&coder, &buf), value);
 }

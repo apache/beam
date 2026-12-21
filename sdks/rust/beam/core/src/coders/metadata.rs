@@ -29,28 +29,28 @@ use prost::Message;
 use super::standard::{VarIntCoder, take_bytes};
 use super::traits::CoderError;
 
-/// Tells if an element was produced during a drain: sources stop and the rest of the pipeline
-/// finishes the elements in flight. A DoFn can use it to decide not to schedule more work.
+/// Marks whether an element comes from a drain: sources stop and the pipeline finishes in-flight
+/// elements. A DoFn can read this flag to avoid scheduling more work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CausedByDrain {
     /// Normal processing.
     #[default]
     Normal,
-    /// The element is processed as part of a drain.
+    /// The pipeline processes this element during a drain.
     CausedByDrain,
 }
 
 /// The change-data-capture operation an element represents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ValueKind {
-    /// A new record was created in the source system. An absent kind also means insert.
+    /// The source system created a new record. An absent kind also means insert.
     #[default]
     Insert,
     /// The state of a record immediately before an update.
     UpdateBefore,
     /// The state of a record immediately after an update.
     UpdateAfter,
-    /// An existing record was removed from the source system.
+    /// The source system removed an existing record.
     Delete,
 }
 
@@ -58,7 +58,7 @@ pub enum ValueKind {
 /// the value. The `0x80` pane bit marks it, and a reader can skip contents it cannot interpret.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementMetadata {
-    /// Whether this element is processed as part of a pipeline drain.
+    /// Whether the pipeline processes this element during a drain.
     pub drain: CausedByDrain,
     /// Change-data-capture operation represented by this element.
     pub value_kind: ValueKind,
@@ -74,7 +74,7 @@ impl ElementMetadata {
         self == &Self::default()
     }
 
-    /// Returns true if this element was produced during a drain.
+    /// Returns true if this element comes from a drain.
     pub fn is_draining(&self) -> bool {
         self.drain == CausedByDrain::CausedByDrain
     }
@@ -92,8 +92,8 @@ impl ElementMetadata {
             ValueKind::Delete => Some(value_kind::Enum::Delete as i32),
         };
         if self.traceparent.is_none() && self.tracestate.is_none() {
-            // Drain (field 1) and value_kind (field 4) encode in at most 4 proto bytes, so the
-            // 1-byte length prefix plus body fits on the stack with no heap allocation.
+            // Drain (field 1) and value_kind (field 4) fit in 4 proto bytes, so length plus body
+            // stay on the stack with no allocation.
             let proto = ElementMetadataProto {
                 drain,
                 traceparent: None,
@@ -128,9 +128,10 @@ impl ElementMetadata {
 
     /// Reads a length-prefixed metadata proto. An unknown value kind is an error.
     pub fn decode(input: &mut &[u8]) -> Result<Self, CoderError> {
-        let len = VarIntCoder::decode_varint(input)?;
-        let len = usize::try_from(len)
-            .map_err(|_| CoderError::Format(format!("element metadata declares {len} bytes")))?;
+        let raw_len = VarIntCoder::decode_varint(input)?;
+        let len = usize::try_from(raw_len).map_err(|_| {
+            CoderError::Format(format!("element metadata declares {raw_len} bytes"))
+        })?;
         let proto = ElementMetadataProto::decode(take_bytes(input, len)?)
             .map_err(|e| CoderError::Format(format!("malformed element metadata: {e}")))?;
 

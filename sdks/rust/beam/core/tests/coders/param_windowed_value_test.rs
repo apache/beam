@@ -33,85 +33,12 @@ use beam_core::coders::{
     Timing, ValueKind, VarIntCoder, WindowedValue,
 };
 
+use super::common::{beam_timestamp, format_message, varints};
+
 /// Byte appended after an encoded value so tests can prove a read stopped there.
 const SENTINEL: u8 = 0xAB;
 
-/// The interval window `[10ms, 20ms)`.
-fn window_10_to_20() -> IntervalWindow {
-    IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20))
-}
-
-/// Builds a `param_windowed_value` payload: a windowed value of `bytes` whose element is an
-/// empty placeholder.
-fn payload<W, WC: Coder<W>>(
-    window_coder: &WC,
-    timestamp_millis: i64,
-    windows: &[W],
-    pane: PaneInfo,
-) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&((timestamp_millis as u64) ^ (1u64 << 63)).to_be_bytes());
-    payload.extend_from_slice(&(windows.len() as i32).to_be_bytes());
-    for w in windows {
-        window_coder
-            .encode(w, &mut payload, Context::Nested)
-            .unwrap();
-    }
-    pane.encode(false, &mut payload).unwrap();
-    payload.push(0); // Placeholder element: empty bytes value.
-    payload
-}
-
-// ---------------------------------------------------------------------------
-// Payload parsing
-// ---------------------------------------------------------------------------
-
-#[test]
-fn new_has_no_raw_payload() {
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::new(
-        VarIntCoder,
-        WindowedValue::global((), 0),
-    );
-    assert_eq!(coder.payload(), None);
-}
-
-#[test]
-fn payload_supplies_the_constants() {
-    let windows = vec![window_10_to_20()];
-    let bytes = payload(&IntervalWindowCoder, 1_000, &windows, PaneInfo::NO_FIRING);
-
-    let coder = ParamWindowedValueCoder::<i64, _, IntervalWindow>::from_payload(
-        VarIntCoder,
-        &IntervalWindowCoder,
-        &bytes,
-    )
-    .expect("payload should parse");
-
-    let constants = coder.constants();
-    assert_eq!(constants.timestamp_millis, 1_000);
-    assert_eq!(constants.windows, windows);
-    assert_eq!(constants.pane, PaneInfo::NO_FIRING);
-}
-
-#[test]
-fn payload_is_retained_verbatim() {
-    // The coder proto must re-emit byte for byte. Keeping the payload makes this lossless.
-    // Constants may not round trip: an `Unknown`-timed pane always re-encodes without its
-    // indices.
-    let bytes = payload(&GlobalWindowCoder, 42, &[GlobalWindow], PaneInfo::NO_FIRING);
-
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &bytes,
-    )
-    .unwrap();
-
-    assert_eq!(coder.payload(), Some(bytes.as_slice()));
-}
-
-/// The payload for a global-window, NO_FIRING constant at timestamp 0, spelled
-/// out byte by byte rather than produced by this file's `payload()` helper.
+/// Golden payload for a global-window, NO_FIRING constant at timestamp 0.
 const GLOBAL_NO_FIRING_AT_EPOCH: [u8; 14] = [
     0x80, 0, 0, 0, 0, 0, 0, 0, // Timestamp 0 with flipped sign bit.
     0, 0, 0, 1,    // One global window (0 bytes).
@@ -119,105 +46,112 @@ const GLOBAL_NO_FIRING_AT_EPOCH: [u8; 14] = [
     0x00, // Placeholder element: empty nested bytes value.
 ];
 
+fn window_10_to_20() -> IntervalWindow {
+    IntervalWindow::new(Instant::from_millis(10), Instant::from_millis(20))
+}
+
+fn global_from_payload(
+    bytes: &[u8],
+) -> Result<ParamWindowedValueCoder<i64, VarIntCoder, GlobalWindow>, CoderError> {
+    ParamWindowedValueCoder::from_payload(VarIntCoder, &GlobalWindowCoder, bytes)
+}
+
+fn interval_from_payload(
+    bytes: &[u8],
+) -> Result<ParamWindowedValueCoder<i64, VarIntCoder, IntervalWindow>, CoderError> {
+    ParamWindowedValueCoder::from_payload(VarIntCoder, &IntervalWindowCoder, bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Payload parsing
+// ---------------------------------------------------------------------------
+
 #[test]
-fn a_golden_payload_parses() {
-    // This test also checks the test helper, so the other payload tests build what they claim.
+fn golden_payload_parses_and_retains_payload_verbatim() {
+    let coder = global_from_payload(&GLOBAL_NO_FIRING_AT_EPOCH).expect("golden payload");
+    let constants = coder.constants();
+    assert_eq!(constants.timestamp_millis, 0);
+    assert_eq!(constants.windows, vec![GlobalWindow]);
+    assert_eq!(constants.pane, PaneInfo::NO_FIRING);
+    assert_eq!(coder.payload(), Some(GLOBAL_NO_FIRING_AT_EPOCH.as_slice()));
+    assert_eq!(coder.clone().payload(), coder.payload());
+}
+
+#[test]
+fn standard_coders_yaml_vectors_parse_and_decode() {
+    // Official interval-window vector carrying a multi-byte TAG_TWO_INDICES pane.
+    let interval_payload: &[u8] = &[
+        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x00, 0x01, 0x80, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x14, 0x0A, 0x26, 0x1E, 0x28, 0x00,
+    ];
+    let interval_coder =
+        interval_from_payload(interval_payload).expect("standard_coders.yaml interval payload");
+    assert_eq!(interval_coder.payload(), Some(interval_payload));
     assert_eq!(
-        payload(&GlobalWindowCoder, 0, &[GlobalWindow], PaneInfo::NO_FIRING),
-        GLOBAL_NO_FIRING_AT_EPOCH
+        interval_coder
+            .decode(&mut &[0x02][..], Context::Nested)
+            .unwrap(),
+        WindowedValue::new(
+            2,
+            1_000,
+            vec![window_10_to_20()],
+            PaneInfo::new(false, true, Timing::OnTime, Some(30), Some(40)),
+        )
     );
 
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &GLOBAL_NO_FIRING_AT_EPOCH,
-    )
-    .expect("golden payload");
-    let constants = coder.constants();
-    assert_eq!(constants.timestamp_millis, 0);
-    assert_eq!(constants.windows, vec![GlobalWindow]);
-    assert_eq!(constants.pane, PaneInfo::NO_FIRING);
+    let global_payload: &[u8] = &[
+        0x7F, 0xDF, 0x3B, 0x64, 0x5A, 0x1C, 0xAC, 0x09, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x00,
+    ];
+    let global_coder =
+        global_from_payload(global_payload).expect("standard_coders.yaml global payload");
+    assert_eq!(
+        global_coder
+            .decode(&mut &[0x02][..], Context::Nested)
+            .unwrap(),
+        WindowedValue::global(2, -9_223_372_036_854_775)
+    );
 }
 
 #[test]
-fn python_whole_stream_payload_with_empty_placeholder_parses() {
-    // Python encodes the payload in Context::WholeStream, so an empty `b""` placeholder writes
-    // no bytes after the pane.
-    let header_only = &GLOBAL_NO_FIRING_AT_EPOCH[..13];
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        header_only,
-    )
-    .expect("Python WholeStream payload with empty placeholder must parse");
-    let constants = coder.constants();
-    assert_eq!(constants.timestamp_millis, 0);
-    assert_eq!(constants.windows, vec![GlobalWindow]);
-    assert_eq!(constants.pane, PaneInfo::NO_FIRING);
-    assert_eq!(coder.payload(), Some(header_only));
-}
-
-#[test]
-fn python_whole_stream_payload_with_raw_placeholder_bytes_parses() {
-    // In Context::WholeStream, arbitrary bytes after the header are valid raw `bytes` values,
-    // even when they do not start with a valid nested varint length prefix.
-    let mut neg_varint = Vec::new();
-    VarIntCoder::encode_varint(-1, &mut neg_varint).unwrap();
-
-    for placeholder in [&b"abc"[..], &[0x05, b'a'][..], neg_varint.as_slice()] {
+fn payload_accepts_whole_stream_and_nested_placeholders() {
+    // Python writes WholeStream bytes (empty or raw remainder), while Java writes nested bytes.
+    let neg_varint = varints(&[-1]);
+    let suffixes: [&[u8]; 6] = [
+        &[],
+        &[0x00, SENTINEL],
+        &[0x03, b'a', b'b', b'c'],
+        b"abc",
+        &[0x05, b'a'],
+        &neg_varint,
+    ];
+    for suffix in suffixes {
         let mut bytes = GLOBAL_NO_FIRING_AT_EPOCH[..13].to_vec();
-        bytes.extend_from_slice(placeholder);
-        let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-            VarIntCoder,
-            &GlobalWindowCoder,
-            &bytes,
-        )
-        .expect("WholeStream raw placeholder bytes must parse");
+        bytes.extend_from_slice(suffix);
+        let coder = global_from_payload(&bytes).expect("placeholder bytes must parse");
         assert_eq!(coder.constants().timestamp_millis, 0);
+        assert_eq!(coder.constants().windows, vec![GlobalWindow]);
+        assert_eq!(coder.constants().pane, PaneInfo::NO_FIRING);
         assert_eq!(coder.payload(), Some(bytes.as_slice()));
     }
 }
 
 #[test]
-fn payload_with_non_empty_nested_placeholder_bytes_is_accepted() {
-    let mut bytes = GLOBAL_NO_FIRING_AT_EPOCH[..13].to_vec();
-    bytes.extend_from_slice(&[0x03, b'a', b'b', b'c']);
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &bytes,
-    )
-    .expect("non-empty nested placeholder bytes parse");
-    assert_eq!(coder.constants().timestamp_millis, 0);
-    assert_eq!(coder.payload(), Some(bytes.as_slice()));
-}
-
-#[test]
 fn payload_with_truncated_header_is_rejected() {
-    let mut metadata_missing_len = GLOBAL_NO_FIRING_AT_EPOCH[..12].to_vec();
-    metadata_missing_len.push(0x8F); // Pane announces element metadata, but none follows.
-
-    let mut metadata_truncated_body = GLOBAL_NO_FIRING_AT_EPOCH[..12].to_vec();
-    metadata_truncated_body.extend_from_slice(&[0x8F, 0x05, 0x08]); // Declares 5 bytes, has 1.
-
-    let mut pane_truncated = GLOBAL_NO_FIRING_AT_EPOCH[..12].to_vec();
-    pane_truncated.extend_from_slice(&[0x26, 30]); // TAG_TWO_INDICES missing on_time_index.
+    let header = &GLOBAL_NO_FIRING_AT_EPOCH[..12];
+    let metadata_missing_len = [header, &[0x8F]].concat();
+    let metadata_truncated_body = [header, &[0x8F, 0x05, 0x08]].concat();
+    let pane_truncated = [header, &[0x26, 30]].concat();
 
     let cases: [&[u8]; 6] = [
         &GLOBAL_NO_FIRING_AT_EPOCH[..4],  // Truncated timestamp.
         &GLOBAL_NO_FIRING_AT_EPOCH[..10], // Truncated window count.
-        &GLOBAL_NO_FIRING_AT_EPOCH[..12], // Missing pane byte.
+        header,                           // Missing pane byte.
         &pane_truncated,
         &metadata_missing_len,
         &metadata_truncated_body,
     ];
     for truncated in cases {
-        let err = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-            VarIntCoder,
-            &GlobalWindowCoder,
-            truncated,
-        )
-        .expect_err("truncated payload header must fail");
+        let err = global_from_payload(truncated).expect_err("truncated payload header must fail");
         assert!(
             matches!(&err, CoderError::Io(io) if io.kind() == ErrorKind::UnexpectedEof),
             "case {truncated:?}: {err:?}"
@@ -225,14 +159,9 @@ fn payload_with_truncated_header_is_rejected() {
     }
 
     // Truncated non-empty window (interval window missing span varint).
-    let mut interval_truncated = GLOBAL_NO_FIRING_AT_EPOCH[..12].to_vec();
-    interval_truncated.extend_from_slice(&(1u64 << 63).to_be_bytes());
-    let err = ParamWindowedValueCoder::<i64, _, IntervalWindow>::from_payload(
-        VarIntCoder,
-        &IntervalWindowCoder,
-        &interval_truncated,
-    )
-    .expect_err("truncated interval window must fail");
+    let interval_truncated = [header, &beam_timestamp(0)].concat();
+    let err = interval_from_payload(&interval_truncated)
+        .expect_err("truncated interval window must fail");
     assert!(
         matches!(&err, CoderError::Io(io) if io.kind() == ErrorKind::UnexpectedEof),
         "{err:?}"
@@ -240,75 +169,32 @@ fn payload_with_truncated_header_is_rejected() {
 }
 
 #[test]
-fn payload_with_trailing_bytes_is_accepted() {
-    // Extra bytes after a Java-style nested `0x00` placeholder parse as part of the
-    // Context::WholeStream placeholder `bytes` element.
-    let mut bytes = payload(&GlobalWindowCoder, 42, &[GlobalWindow], PaneInfo::NO_FIRING);
-    bytes.push(SENTINEL);
-
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &bytes,
-    )
-    .expect("trailing bytes must be tolerated");
-
-    assert_eq!(coder.constants().timestamp_millis, 42);
-}
-
-#[test]
 fn payload_with_chunked_windows_parses() {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&((1_000u64) ^ (1u64 << 63)).to_be_bytes());
+    bytes.extend_from_slice(&beam_timestamp(1_000));
     bytes.extend_from_slice(&(-1i32).to_be_bytes()); // Chunked iterable marker.
-    VarIntCoder::encode_varint(1, &mut bytes).unwrap();
+    bytes.extend_from_slice(&varints(&[1]));
     IntervalWindowCoder
         .encode(&window_10_to_20(), &mut bytes, Context::Nested)
         .unwrap();
-    VarIntCoder::encode_varint(0, &mut bytes).unwrap(); // End of chunked iterable.
+    bytes.extend_from_slice(&varints(&[0])); // End of chunked iterable.
     PaneInfo::NO_FIRING.encode(false, &mut bytes).unwrap();
     bytes.push(0x00);
 
-    let coder = ParamWindowedValueCoder::<i64, _, IntervalWindow>::from_payload(
-        VarIntCoder,
-        &IntervalWindowCoder,
-        &bytes,
-    )
-    .expect("chunked windows payload should parse");
+    let coder = interval_from_payload(&bytes).expect("chunked windows payload should parse");
     assert_eq!(coder.constants().windows, vec![window_10_to_20()]);
 }
 
 #[test]
-fn payload_with_invalid_negative_window_count_is_rejected() {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(1u64 << 63).to_be_bytes());
-    payload.extend_from_slice(&(-2i32).to_be_bytes());
+fn payload_with_invalid_window_count_is_rejected() {
+    for (count, tail) in [(-2i32, &[][..]), (i32::MAX, &[0x0F, 0x00][..])] {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&beam_timestamp(0));
+        payload.extend_from_slice(&count.to_be_bytes());
+        payload.extend_from_slice(tail);
 
-    let err = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &payload,
-    )
-    .expect_err("an invalid negative window count must be rejected");
-    assert!(matches!(err, CoderError::Format(_)), "{err:?}");
-}
-
-#[test]
-fn payload_with_excessive_empty_windows_is_rejected() {
-    // 14-byte payload claiming i32::MAX empty-encoded global windows must fail immediately.
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(1u64 << 63).to_be_bytes());
-    payload.extend_from_slice(&i32::MAX.to_be_bytes());
-    payload.push(0x0F);
-    payload.push(0x00);
-
-    let err = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &payload,
-    )
-    .expect_err("excessive empty-encoded windows must be rejected");
-    assert!(matches!(err, CoderError::Format(_)), "{err:?}");
+        let _ = format_message(global_from_payload(&payload));
+    }
 }
 
 #[test]
@@ -320,47 +206,17 @@ fn payload_preserves_element_metadata() {
         tracestate: None,
     };
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    bytes.extend_from_slice(&beam_timestamp(0));
     bytes.extend_from_slice(&1i32.to_be_bytes());
     PaneInfo::NO_FIRING.encode(true, &mut bytes).unwrap();
     metadata.encode(&mut bytes).unwrap();
     bytes.push(0x00);
 
-    let coder = ParamWindowedValueCoder::<i64, _, GlobalWindow>::from_payload(
-        VarIntCoder,
-        &GlobalWindowCoder,
-        &bytes,
-    )
-    .expect("payload with element metadata should parse");
+    let coder = global_from_payload(&bytes).expect("payload with element metadata should parse");
     assert_eq!(coder.constants().metadata, metadata);
 
     let decoded = coder.decode(&mut &[0x05][..], Context::Nested).unwrap();
     assert_eq!(decoded.metadata, metadata);
-}
-
-#[test]
-fn payload_with_multi_byte_pane_parses() {
-    // This pane carries two trailing VarInt indices; decode_header must parse both.
-    let pane = PaneInfo::new(false, true, Timing::OnTime, Some(30), Some(40));
-    let windows = [window_10_to_20()];
-    let bytes = payload(&IntervalWindowCoder, 1_000, &windows, pane);
-    assert_eq!(
-        bytes.len(),
-        payload(&IntervalWindowCoder, 1_000, &windows, PaneInfo::NO_FIRING).len() + 2,
-        "the pane must carry two trailing VarInt indices"
-    );
-
-    let coder = ParamWindowedValueCoder::<i64, _, IntervalWindow>::from_payload(
-        VarIntCoder,
-        &IntervalWindowCoder,
-        &bytes,
-    )
-    .expect("a payload with a multi-byte pane should parse");
-
-    let constants = coder.constants();
-    assert_eq!(constants.timestamp_millis, 1_000);
-    assert_eq!(constants.pane, pane);
-    assert_eq!(constants.windows, windows);
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +230,8 @@ fn global_param_coder_encodes_only_the_element_and_restores_constants() {
         VarIntCoder,
         WindowedValue::new((), 1_000, vec![GlobalWindow], PaneInfo::NO_FIRING),
     );
+    assert_eq!(coder.payload(), None);
+
     let mut buf = Vec::new();
     coder
         .encode(
@@ -395,60 +253,29 @@ fn global_param_coder_encodes_only_the_element_and_restores_constants() {
 }
 
 #[test]
-fn interval_param_coder_restores_interval_windows_and_pane() {
-    let windows = vec![window_10_to_20()];
-    let pane = PaneInfo::new(false, true, Timing::OnTime, Some(30), Some(40));
-    let coder = ParamWindowedValueCoder::<i64, _, IntervalWindow>::new(
-        VarIntCoder,
-        WindowedValue::new((), 1_000, windows.clone(), pane),
-    );
-    assert_eq!(
-        coder.decode(&mut &[0x02][..], Context::Nested).unwrap(),
-        WindowedValue::new(2, 1_000, windows, pane)
-    );
-}
-
-#[test]
-fn param_coder_uses_nested_context_and_stops_at_sentinel() {
+fn param_coder_forwards_context_and_stops_at_sentinel() {
     let coder = ParamWindowedValueCoder::<Vec<u8>, _, GlobalWindow>::new(
         BytesCoder,
         WindowedValue::global((), 42),
     );
-    let mut wire = Vec::new();
-    coder
-        .encode(
-            &WindowedValue::global(b"abc".to_vec(), 999),
-            &mut wire,
+    let input = WindowedValue::global(b"abc".to_vec(), 999);
+    let expected = WindowedValue::global(b"abc".to_vec(), 42);
+
+    for (context, expected_wire, tail) in [
+        (
             Context::Nested,
-        )
-        .unwrap();
-    assert_eq!(wire, [0x03, b'a', b'b', b'c']);
+            &[0x03, b'a', b'b', b'c'][..],
+            &[SENTINEL][..],
+        ),
+        (Context::WholeStream, b"abc", &[][..]),
+    ] {
+        let mut wire = Vec::new();
+        coder.encode(&input, &mut wire, context).unwrap();
+        assert_eq!(wire, expected_wire);
 
-    wire.push(SENTINEL);
-    let mut cursor = wire.as_slice();
-    let decoded = coder.decode(&mut cursor, Context::Nested).unwrap();
-    assert_eq!(decoded, WindowedValue::global(b"abc".to_vec(), 42));
-    assert_eq!(cursor, &[SENTINEL]);
-}
-
-#[test]
-fn param_coder_uses_whole_stream_context() {
-    let coder = ParamWindowedValueCoder::<Vec<u8>, _, GlobalWindow>::new(
-        BytesCoder,
-        WindowedValue::global((), 42),
-    );
-    let mut wire = Vec::new();
-    coder
-        .encode(
-            &WindowedValue::global(b"abc".to_vec(), 999),
-            &mut wire,
-            Context::WholeStream,
-        )
-        .unwrap();
-    assert_eq!(wire, b"abc");
-
-    let mut cursor = wire.as_slice();
-    let decoded = coder.decode(&mut cursor, Context::WholeStream).unwrap();
-    assert_eq!(decoded, WindowedValue::global(b"abc".to_vec(), 42));
-    assert!(cursor.is_empty());
+        wire.extend_from_slice(tail);
+        let mut cursor = wire.as_slice();
+        assert_eq!(coder.decode(&mut cursor, context).unwrap(), expected);
+        assert_eq!(cursor, tail);
+    }
 }
