@@ -21,7 +21,6 @@ For internal use only, no backward compatibility guarantees.
 """
 
 # ruff: noqa: UP006
-import datetime
 from functools import partial
 from typing import Dict
 from typing import List
@@ -35,11 +34,13 @@ from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.typehints.schemas import Date
+from apache_beam.typehints.schemas import DateTimeLogicalType
 from apache_beam.typehints.schemas import MicrosInstant
 from apache_beam.typehints.schemas import MillisInstant
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import proto_utils
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
 __all__ = []
@@ -118,6 +119,7 @@ def _beam_fieldtype_from_arrow_field(
 
 def _beam_fieldtype_from_arrow_type(
     arrow_type: pa.DataType) -> schema_pb2.FieldType:
+  _check_no_nested_timestamps(arrow_type)
   if arrow_type in PYARROW_TO_ATOMIC_TYPE:
     return schema_pb2.FieldType(atomic_type=PYARROW_TO_ATOMIC_TYPE[arrow_type])
   elif isinstance(arrow_type, pa.ListType):
@@ -128,11 +130,14 @@ def _beam_fieldtype_from_arrow_type(
   elif isinstance(arrow_type, pa.MapType):
     return schema_pb2.FieldType(map_type=_arrow_map_to_beam_map(arrow_type))
   elif pa.types.is_timestamp(arrow_type):
-    # Like Java's ArrowConversion: any timestamp is read as an instant, and a
-    # timestamp without a time zone is taken to be UTC.
-    return typing_to_runner_api(Timestamp)
+    # A timestamp with a time zone is an instant. One without is a wall-clock
+    # date and time, like Avro's local-timestamp-*. Any unit is accepted; values
+    # are converted to microseconds (see normalize_arrow_table).
+    if arrow_type.tz:
+      return typing_to_runner_api(MicrosInstant())
+    return typing_to_runner_api(DateTimeLogicalType())
   elif pa.types.is_date(arrow_type):
-    return typing_to_runner_api(datetime.date)
+    return typing_to_runner_api(Date())
   elif isinstance(arrow_type, pa.StructType):
     return schema_pb2.FieldType(
         row_type=schema_pb2.RowType(
@@ -298,6 +303,9 @@ def _arrow_type_from_beam_fieldtype(
       MicrosInstant.urn(), MillisInstant.urn()):
     output_arrow_type = _ARROW_TIMESTAMP
   elif (type_info == "logical_type" and
+        beam_fieldtype.logical_type.urn == DateTimeLogicalType.urn()):
+    output_arrow_type = _ARROW_DATETIME
+  elif (type_info == "logical_type" and
         beam_fieldtype.logical_type.urn == Date.urn()):
     output_arrow_type = pa.date32()
   elif type_info == "logical_type":
@@ -309,28 +317,72 @@ def _arrow_type_from_beam_fieldtype(
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
 
+  _check_no_nested_timestamps(output_arrow_type)
   return output_arrow_type
 
 
+# Timestamp is an instant, so it is stored in UTC. DateTime has no time zone.
 _ARROW_TIMESTAMP = pa.timestamp('us', tz='UTC')
+_ARROW_DATETIME = pa.timestamp('us')
+_MICROS_PER_DAY = 86_400_000_000
 
 
-def _is_timestamp_field(field: pa.Field) -> bool:
-  return pa.types.is_timestamp(field.type)
+def _contains_timestamp(arrow_type: pa.DataType) -> bool:
+  return pa.types.is_timestamp(arrow_type) or any(
+      _contains_timestamp(arrow_type.field(i).type)
+      for i in range(arrow_type.num_fields))
 
 
-def _timestamps_from_arrow(column) -> List[Optional[Timestamp]]:
-  # A safe cast, so nanoseconds that do not fit in microseconds raise rather
-  # than being dropped.
-  micros = column.cast(pa.timestamp('us', column.type.tz)).cast(pa.int64())
-  return [
-      None if value is None else Timestamp(micros=value)
-      for value in micros.to_pylist()
-  ]
+def _check_no_nested_timestamps(arrow_type: pa.DataType):
+  # TODO(https://github.com/apache/beam/issues/23817): Convert timestamps inside
+  # arrays, maps and rows too. The batch converters only convert top-level ones.
+  if pa.types.is_nested(arrow_type) and _contains_timestamp(arrow_type):
+    raise NotImplementedError(
+        "Timestamp and DateTime fields inside an array, map or row are not "
+        f"supported yet, only top-level ones: {arrow_type}")
 
 
-# shortcut: only top-level Timestamp fields are converted; Timestamps nested in
-# rows, arrays or maps still fail, convert them too if users need it.
+def _canonical_arrow_type(arrow_type: pa.DataType) -> pa.DataType:
+  if pa.types.is_timestamp(arrow_type):
+    return _ARROW_TIMESTAMP if arrow_type.tz else _ARROW_DATETIME
+  if pa.types.is_date64(arrow_type):
+    return pa.date32()
+  return arrow_type
+
+
+def normalize_arrow_table(table: pa.Table) -> pa.Table:
+  """Casts top-level timestamp and date columns to the Arrow types that Beam
+  schemas map to: ``timestamp[us, tz=UTC]`` for instants, ``timestamp[us]``
+  for times without a time zone, and ``date32``.
+
+  The cast is safe: a timestamp with digits finer than a microsecond raises
+  instead of being truncated.
+  """
+  for i, field in enumerate(table.schema):
+    target = _canonical_arrow_type(field.type)
+    if target != field.type:
+      table = table.set_column(
+          i, field.with_type(target), table.column(i).cast(target))
+  return table
+
+
+def _to_arrow_micros(value):
+  if value is None:
+    return None
+  if isinstance(value, DateTime):
+    value = value.to_precision(DateTime.MICROS_PRECISION)
+    return value.epoch_day() * _MICROS_PER_DAY + value.time_of_day()
+  return value.micros
+
+
+def _from_arrow_timestamps(array) -> List:
+  tz = array.type.tz
+  micros = array.cast(pa.timestamp('us', tz)).cast(pa.int64()).to_pylist()
+  if tz:
+    return [None if v is None else Timestamp(micros=v) for v in micros]
+  return [None if v is None else DateTime(0, v) for v in micros]
+
+
 class PyarrowBatchConverter(BatchConverter):
   def __init__(self, element_type: RowTypeConstraint):
     super().__init__(pa.Table, element_type)
@@ -359,15 +411,15 @@ class PyarrowBatchConverter(BatchConverter):
     for name, _ in self._element_type._fields:
       field = self._arrow_schema.field(name)
       values = [getattr(el, name) for el in elements]
-      if _is_timestamp_field(field):
-        values = [None if v is None else v.micros for v in values]
+      if pa.types.is_timestamp(field.type):
+        values = [_to_arrow_micros(v) for v in values]
       arrays.append(pa.array(values, type=field.type))
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
     """Convert an instance of B to Generator[E]."""
     columns = [
-        _timestamps_from_arrow(column)
+        _from_arrow_timestamps(column)
         if pa.types.is_timestamp(column.type) else column.to_pylist()
         for column in batch.columns
     ]
@@ -411,10 +463,15 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
+    if pa.types.is_timestamp(self._arrow_type):
+      elements = [_to_arrow_micros(el) for el in elements]
     return pa.array(list(elements), type=self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
+    if pa.types.is_timestamp(batch.type):
+      yield from _from_arrow_timestamps(batch)
+      return
     for val in batch:
       yield val.as_py()
 

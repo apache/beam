@@ -28,13 +28,17 @@ import pytest
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.arrow_type_compatibility import arrow_schema_from_beam_schema
 from apache_beam.typehints.arrow_type_compatibility import beam_schema_from_arrow_schema
+from apache_beam.typehints.arrow_type_compatibility import normalize_arrow_table
 from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.batch_test import temp_seed
+from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas_test import get_test_beam_schemas_protos
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
 
@@ -47,6 +51,81 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
         arrow_schema_from_beam_schema(beam_schema))
 
     self.assertEqual(beam_schema, roundtripped)
+
+  def test_timestamp_and_date_types(self):
+    arrow_schema = pa.schema([
+        ('utc', pa.timestamp('us', tz='UTC')),
+        ('ny_ns', pa.timestamp('ns', tz='America/New_York')),
+        ('naive_s', pa.timestamp('s')),
+        ('day32', pa.date32()),
+        ('day64', pa.date64()),
+    ])
+    element_type = typing_from_runner_api(
+        schema_pb2.FieldType(
+            row_type=schema_pb2.RowType(
+                schema=beam_schema_from_arrow_schema(arrow_schema))))
+    self.assertEqual([t for _, t in element_type._fields],
+                     [
+                         Optional[Timestamp],
+                         Optional[Timestamp],
+                         Optional[DateTime],
+                         Optional[datetime.date],
+                         Optional[datetime.date],
+                     ])
+    self.assertEqual(
+        arrow_schema_from_beam_schema(
+            beam_schema_from_arrow_schema(arrow_schema)).types,
+        [
+            pa.timestamp('us', tz='UTC'),
+            pa.timestamp('us', tz='UTC'),
+            pa.timestamp('us'),
+            pa.date32(),
+            pa.date32(),
+        ])
+
+  @parameterized.expand([
+      (pa.list_(pa.timestamp('us', tz='UTC')), ),
+      (pa.map_(pa.string(), pa.timestamp('ms')), ),
+      (pa.struct([('t', pa.timestamp('ns'))]), ),
+      (pa.list_(pa.struct([('t', pa.timestamp('us'))])), ),
+  ])
+  def test_nested_timestamp_raises(self, arrow_type):
+    with self.assertRaisesRegex(NotImplementedError, 'only top-level'):
+      beam_schema_from_arrow_schema(pa.schema([('x', arrow_type)]))
+
+  def test_nested_timestamp_in_beam_schema_raises(self):
+    with self.assertRaisesRegex(NotImplementedError, 'only top-level'):
+      BatchConverter.from_typehints(
+          element_type=row_type.RowTypeConstraint.from_fields([
+              ('ts', list[Timestamp])
+          ]),
+          batch_type=pa.Table)
+
+  def test_normalize_arrow_table(self):
+    table = pa.table({
+        'ny_ns': pa.array([1_000, None],
+                          pa.timestamp('ns', tz='America/New_York')),
+        'naive_s': pa.array([1, None], pa.timestamp('s')),
+        'day64': pa.array([86_400_000, None], pa.date64()),
+        'n': pa.array([1, 2], pa.int64()),
+    })
+    normalized = normalize_arrow_table(table)
+    self.assertEqual(
+        normalized.schema.types,
+        [
+            pa.timestamp('us', tz='UTC'),
+            pa.timestamp('us'),
+            pa.date32(),
+            pa.int64(),
+        ])
+    self.assertEqual(
+        normalized.to_pydict(),
+        table.to_pydict() | {'day64': [datetime.date(1970, 1, 2), None]})
+
+  def test_normalize_arrow_table_rejects_sub_microsecond_values(self):
+    table = pa.table({'t': pa.array([1_001], pa.timestamp('ns'))})
+    with self.assertRaises(pa.ArrowInvalid):
+      normalize_arrow_table(table)
 
 
 @parameterized_class([
@@ -101,9 +180,36 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
         }),
     },
     {
+        'batch_typehint': pa.Table,
+        'element_typehint': row_type.RowTypeConstraint.from_fields([
+            ('dt', Optional[DateTime]),
+        ]),
+        'batch': pa.Table.from_pydict({
+            'dt': pa.array([
+                None if i % 9 == 0 else (i - 50) * 1_000_001
+                for i in range(100)
+            ],
+                           type=pa.timestamp('us')),
+        }),
+    },
+    {
         'batch_typehint': pa.Array,
         'element_typehint': int,
         'batch': pa.array(range(100), type=pa.int64()),
+    },
+    {
+        'batch_typehint': pa.Array,
+        'element_typehint': Optional[Timestamp],
+        'batch': pa.array(
+            [None if i % 9 == 0 else i * 1_000_001 for i in range(100)],
+            type=pa.timestamp('us', tz='UTC')),
+    },
+    {
+        'batch_typehint': pa.Array,
+        'element_typehint': Optional[DateTime],
+        'batch': pa.array(
+            [None if i % 9 == 0 else (i - 50) * 1_000_001 for i in range(100)],
+            type=pa.timestamp('us')),
     },
     {
         'batch_typehint': pa.Array,

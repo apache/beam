@@ -55,6 +55,7 @@ from apache_beam.testing.util import equal_to
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.util import LogElements
+from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
 try:
@@ -446,9 +447,11 @@ class TestParquet(unittest.TestCase):
             readback,
             equal_to([
                 (
-                    Timestamp(micros=1709287200123000),
+                    DateTime.from_datetime(
+                        datetime(2024, 3, 1, 10, 0, 0, 123000)),
                     Timestamp(0),
-                    Timestamp(micros=1700000000123456),
+                    DateTime.from_datetime(
+                        datetime(2023, 11, 14, 22, 13, 20, 123456)),
                     datetime(2024, 3, 1).date()),
                 (None, None, None, None),
             ]))
@@ -459,6 +462,7 @@ class TestParquet(unittest.TestCase):
       rows = [
           beam.Row(
               t=Timestamp(micros=1700000000123456),
+              dt=DateTime.from_datetime(datetime(2023, 11, 14, 22, 13, 20)),
               d=datetime(2023, 11, 14).date()),
       ]
       with TestPipeline() as p:
@@ -469,6 +473,56 @@ class TestParquet(unittest.TestCase):
             | ReadFromParquet(path + '*', as_rows=True)
             | Map(lambda row: tuple(row)))
         assert_that(readback, equal_to([tuple(r) for r in rows]))
+
+  def test_schema_read_then_write_non_canonical_columns(self):
+    # ReadFromParquet(as_rows=True) | WriteToParquet can hand the read batch
+    # straight to the sink, so the columns must already have the sink's types.
+    table = pa.table({
+        'ny_ms': pa.array([1_700_000_000_123, None],
+                          pa.timestamp('ms', tz='America/New_York')),
+        'pandas_ns': pa.array([1_700_000_000_123_456_000, None],
+                              pa.timestamp('ns')),
+        'naive_s': pa.array([1_700_000_000, None], pa.timestamp('s')),
+        'day64': pa.array([1_700_006_400_000, None], pa.date64()),
+    })
+    expected = [
+        (
+            Timestamp(micros=1700000000123000),
+            DateTime.from_datetime(datetime(2023, 11, 14, 22, 13, 20, 123456)),
+            DateTime.from_datetime(datetime(2023, 11, 14, 22, 13, 20)),
+            datetime(2023, 11, 15).date()),
+        (None, None, None, None),
+    ]
+    with TemporaryDirectory() as tmp_dirname:
+      src = os.path.join(tmp_dirname, 'src')
+      dst = os.path.join(tmp_dirname, 'dst')
+      pq.write_table(table, src)
+      with TestPipeline() as p:
+        _ = p | ReadFromParquet(src, as_rows=True) | WriteToParquet(dst)
+      written = pq.read_table(glob.glob(dst + '*')[0])
+      self.assertEqual(
+          written.schema.types,
+          [
+              pa.timestamp('us', tz='UTC'),
+              pa.timestamp('us'),
+              pa.timestamp('us'),
+              pa.date32(),
+          ])
+      with TestPipeline() as p:
+        readback = (
+            p
+            | ReadFromParquet(dst + '*', as_rows=True)
+            | Map(lambda row: tuple(row)))
+        assert_that(readback, equal_to(expected))
+
+  def test_schema_read_rejects_sub_microsecond_timestamps(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      pq.write_table(
+          pa.table({'t': pa.array([1_001], pa.timestamp('ns'))}), path)
+      with self.assertRaisesRegex(Exception, 'would lose data'):
+        with TestPipeline() as p:
+          _ = p | ReadFromParquet(path, as_rows=True)
 
   def test_write_with_nullable_fields_missing_data(self):
     """Test WriteToParquet with nullable fields where some fields are missing.
