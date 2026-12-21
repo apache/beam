@@ -49,8 +49,6 @@ public class IcebergFilter implements BeamSqlTableFilter {
   private static final ImmutableSet<SqlTypeName> SUPPORTED_SEARCH_COLUMN_TYPES =
       ImmutableSet.of(
           SqlTypeName.BOOLEAN,
-          SqlTypeName.TINYINT,
-          SqlTypeName.SMALLINT,
           SqlTypeName.INTEGER,
           SqlTypeName.BIGINT,
           SqlTypeName.FLOAT,

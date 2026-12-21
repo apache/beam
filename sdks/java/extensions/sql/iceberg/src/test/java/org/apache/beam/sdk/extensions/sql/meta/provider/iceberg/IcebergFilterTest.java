@@ -28,6 +28,9 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +46,8 @@ import org.apache.beam.sdk.io.iceberg.FilterUtils;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.calcite.v1_40_0.com.google.common.collect.ImmutableRangeSet;
@@ -63,13 +68,17 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUtil;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.DateString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.NlsString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.TimeString;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.TimestampString;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
-import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -230,6 +239,10 @@ public class IcebergFilterTest {
     assertThat(
         pointsWithNullExpr.toString().toLowerCase(),
         containsString("ref(name=\"name\") in (\"a\", \"b\")"));
+    Evaluator pointsWithNullEval = new Evaluator(icebergSchema.asStruct(), pointsWithNullExpr);
+    assertTrue(pointsWithNullEval.eval(structLike(1, null, true)));
+    assertTrue(pointsWithNullEval.eval(structLike(1, "a", true)));
+    assertFalse(pointsWithNullEval.eval(structLike(1, "c", true)));
 
     // 2. Complemented point-set Sarg (name NOT IN ('a', 'b')) -> supported.
     Sarg<NlsString> complementedPoints =
@@ -258,6 +271,10 @@ public class IcebergFilterTest {
     assertThat(
         complementedExpr.toString().toLowerCase(),
         containsString("ref(name=\"name\") not in (\"a\", \"b\")"));
+    Evaluator complementedEval = new Evaluator(icebergSchema.asStruct(), complementedExpr);
+    assertFalse(complementedEval.eval(structLike(1, null, true)));
+    assertFalse(complementedEval.eval(structLike(1, "a", true)));
+    assertTrue(complementedEval.eval(structLike(1, "c", true)));
 
     // 2b. Empty-range Sarg with nullAs == TRUE unparses to invalid "IS NULL OR IN ()" ->
     // unsupported.
@@ -298,6 +315,11 @@ public class IcebergFilterTest {
     assertThat(
         complementedWithNullExpr.toString().toLowerCase(),
         containsString("ref(name=\"name\") not in (\"a\", \"b\")"));
+    Evaluator complementedWithNullEval =
+        new Evaluator(icebergSchema.asStruct(), complementedWithNullExpr);
+    assertTrue(complementedWithNullEval.eval(structLike(1, null, true)));
+    assertFalse(complementedWithNullEval.eval(structLike(1, "a", true)));
+    assertTrue(complementedWithNullEval.eval(structLike(1, "c", true)));
 
     // 2d. Single-point and single-complemented-point Sargs (= / <>).
     RexNode singlePointCall =
@@ -430,7 +452,8 @@ public class IcebergFilterTest {
     assertFalse(
         new IcebergFilter(Collections.singletonList(nonSargLiteral)).getNotSupported().isEmpty());
 
-    // 10. SEARCH on BINARY/VARBINARY column -> unsupported (FilterUtils doesn't support BINARY).
+    // 10. SEARCH on BINARY/VARBINARY, TINYINT, or SMALLINT column -> unsupported (Iceberg has no
+    // 8/16-bit integer types and FilterUtils doesn't support BINARY).
     RelDataType varbinaryType =
         typeFactory.createTypeWithNullability(
             typeFactory.createSqlType(SqlTypeName.VARBINARY), true);
@@ -449,6 +472,144 @@ public class IcebergFilterTest {
             rexBuilder.makeSearchArgumentLiteral(binarySarg, varbinaryType));
     assertFalse(
         new IcebergFilter(Collections.singletonList(binarySearchCall)).getNotSupported().isEmpty());
+
+    Sarg<BigDecimal> intPointsSarg =
+        Sarg.of(
+            RexUnknownAs.UNKNOWN,
+            ImmutableRangeSet.<BigDecimal>builder()
+                .add(Range.singleton(BigDecimal.ONE))
+                .add(Range.singleton(BigDecimal.valueOf(2)))
+                .build());
+    for (SqlTypeName unsupportedIntType :
+        ImmutableList.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT)) {
+      RelDataType sqlType = typeFactory.createSqlType(unsupportedIntType);
+      RexNode unsupportedRef = rexBuilder.makeInputRef(sqlType, 0);
+      RexNode unsupportedSearch =
+          rexBuilder.makeCall(
+              SqlStdOperatorTable.SEARCH,
+              unsupportedRef,
+              rexBuilder.makeSearchArgumentLiteral(intPointsSarg, sqlType));
+      assertFalse(
+          "Expected SEARCH on " + unsupportedIntType + " to be unsupported",
+          new IcebergFilter(Collections.singletonList(unsupportedSearch))
+              .getNotSupported()
+              .isEmpty());
+    }
+  }
+
+  @Test
+  public void testNonStringSearchSargRoundTrip() {
+    Schema typedSchema =
+        Schema.builder()
+            .addBooleanField("b")
+            .addInt32Field("i")
+            .addInt64Field("l")
+            .addFloatField("f")
+            .addDoubleField("d")
+            .addLogicalTypeField("dec", FixedPrecisionNumeric.of(10, 2))
+            .addLogicalTypeField("dt", SqlTypes.DATE)
+            .addLogicalTypeField("tm", SqlTypes.TIME)
+            .addLogicalTypeField("ts", SqlTypes.DATETIME)
+            .build();
+    org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(typedSchema);
+
+    RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
+    RexBuilder rexBuilder = new RexBuilder(typeFactory);
+
+    Object[] matchingRow =
+        new Object[] {
+          true,
+          10,
+          100L,
+          1.5f,
+          2.5d,
+          new BigDecimal("12.34"),
+          DateTimeUtil.daysFromDate(LocalDate.of(2026, 1, 2)),
+          DateTimeUtil.microsFromTime(LocalTime.of(10, 30, 0)),
+          DateTimeUtil.microsFromTimestamp(LocalDateTime.of(2026, 1, 2, 10, 30, 0))
+        };
+    Object[] nonMatchingRow =
+        new Object[] {
+          false,
+          99,
+          999L,
+          9.5f,
+          9.5d,
+          new BigDecimal("99.99"),
+          DateTimeUtil.daysFromDate(LocalDate.of(2026, 12, 31)),
+          DateTimeUtil.microsFromTime(LocalTime.of(23, 59, 0)),
+          DateTimeUtil.microsFromTimestamp(LocalDateTime.of(2026, 12, 31, 23, 59, 0))
+        };
+
+    RelDataType floatType = typeFactory.createSqlType(SqlTypeName.FLOAT);
+    RelDataType doubleType = typeFactory.createSqlType(SqlTypeName.DOUBLE);
+    RelDataType decimalType = typeFactory.createSqlType(SqlTypeName.DECIMAL, 10, 2);
+
+    ImmutableList<RexNode> searchPredicates =
+        ImmutableList.of(
+            rexBuilder.makeCall(
+                SqlStdOperatorTable.SEARCH,
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.BOOLEAN), 0),
+                rexBuilder.makeSearchArgumentLiteral(
+                    Sarg.of(RexUnknownAs.UNKNOWN, ImmutableRangeSet.of(Range.singleton(true))),
+                    typeFactory.createSqlType(SqlTypeName.BOOLEAN))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.INTEGER), 1),
+                ImmutableList.of(
+                    rexBuilder.makeExactLiteral(BigDecimal.valueOf(10)),
+                    rexBuilder.makeExactLiteral(BigDecimal.valueOf(20)))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.BIGINT), 2),
+                ImmutableList.of(
+                    rexBuilder.makeBigintLiteral(BigDecimal.valueOf(100)),
+                    rexBuilder.makeBigintLiteral(BigDecimal.valueOf(200)))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(floatType, 3),
+                ImmutableList.of(
+                    rexBuilder.makeLiteral(1.5d, floatType),
+                    rexBuilder.makeLiteral(3.5d, floatType))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(doubleType, 4),
+                ImmutableList.of(
+                    rexBuilder.makeLiteral(2.5d, doubleType),
+                    rexBuilder.makeLiteral(4.5d, doubleType))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(decimalType, 5),
+                ImmutableList.of(
+                    rexBuilder.makeExactLiteral(new BigDecimal("12.34"), decimalType),
+                    rexBuilder.makeExactLiteral(new BigDecimal("56.78"), decimalType))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.DATE), 6),
+                ImmutableList.of(
+                    rexBuilder.makeDateLiteral(new DateString(2026, 1, 2)),
+                    rexBuilder.makeDateLiteral(new DateString(2026, 1, 3)))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.TIME), 7),
+                ImmutableList.of(
+                    rexBuilder.makeTimeLiteral(new TimeString(10, 30, 0), 0),
+                    rexBuilder.makeTimeLiteral(new TimeString(11, 30, 0), 0))),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.TIMESTAMP), 8),
+                ImmutableList.of(
+                    rexBuilder.makeTimestampLiteral(new TimestampString(2026, 1, 2, 10, 30, 0), 0),
+                    rexBuilder.makeTimestampLiteral(
+                        new TimestampString(2026, 1, 3, 10, 30, 0), 0))));
+
+    for (RexNode predicate : searchPredicates) {
+      assertThat(
+          "Expected SEARCH node, got: " + predicate, predicate.getKind(), equalTo(SqlKind.SEARCH));
+      IcebergFilter filter = new IcebergFilter(Collections.singletonList(predicate));
+      assertTrue("Expected supported predicate: " + predicate, filter.getNotSupported().isEmpty());
+      Map<String, Object> readConfig = new HashMap<>();
+      IcebergTable.putFilter(readConfig, typedSchema, filter);
+      String expr = (String) readConfig.get("filter");
+      assertThat(expr, notNullValue());
+      Expression converted = FilterUtils.convert(expr, icebergSchema);
+      Evaluator evaluator = new Evaluator(icebergSchema.asStruct(), converted);
+      assertTrue("Expected match for expr: " + expr, evaluator.eval(structLike(matchingRow)));
+      assertFalse(
+          "Expected non-match for expr: " + expr, evaluator.eval(structLike(nonMatchingRow)));
+    }
   }
 
   @Test
@@ -494,18 +655,34 @@ public class IcebergFilterTest {
     Evaluator evaluator = new Evaluator(icebergSchema.asStruct(), converted);
 
     for (String matching : ImmutableList.of("José", "Anne", "O'Brien", "a\\b", "a\"b", "日本語")) {
-      GenericRecord rec = GenericRecord.create(icebergSchema);
-      rec.setField("id", 1);
-      rec.setField("name", matching);
-      assertTrue("Expected match for " + matching + " in expr: " + expr, evaluator.eval(rec));
+      assertTrue(
+          "Expected match for " + matching + " in expr: " + expr,
+          evaluator.eval(structLike(1, matching)));
     }
     for (String nonMatching : ImmutableList.of("Jose", "Jos\\u00E9", "Other")) {
-      GenericRecord rec = GenericRecord.create(icebergSchema);
-      rec.setField("id", 1);
-      rec.setField("name", nonMatching);
       assertFalse(
-          "Expected non-match for " + nonMatching + " in expr: " + expr, evaluator.eval(rec));
+          "Expected non-match for " + nonMatching + " in expr: " + expr,
+          evaluator.eval(structLike(1, nonMatching)));
     }
+  }
+
+  private static StructLike structLike(Object... values) {
+    return new StructLike() {
+      @Override
+      public int size() {
+        return values.length;
+      }
+
+      @Override
+      public <T> T get(int pos, Class<T> javaClass) {
+        return javaClass.cast(values[pos]);
+      }
+
+      @Override
+      public <T> void set(int pos, T value) {
+        throw new UnsupportedOperationException();
+      }
+    };
   }
 
   private static boolean containsSearchNode(RexNode node) {
