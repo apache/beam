@@ -482,6 +482,17 @@ def _normalize_legacy_schema_options(
   return copied
 
 
+def _normalize_legacy_field_type_options(
+    field_type: schema_pb2.FieldType) -> schema_pb2.FieldType:
+  """Returns field_type with legacy typeless Option protos normalized to True."""
+  if not _field_type_has_typeless_option(field_type):
+    return field_type
+  copied = schema_pb2.FieldType()
+  copied.CopyFrom(field_type)
+  _normalize_legacy_field_type_in_place(copied)
+  return copied
+
+
 class SchemaTranslation(object):
   def __init__(self, schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY):
     self.schema_registry = schema_registry
@@ -494,11 +505,15 @@ class SchemaTranslation(object):
       pass
 
     if isinstance(type_, schema_pb2.Schema):
-      return schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=type_))
+      return schema_pb2.FieldType(
+          row_type=schema_pb2.RowType(
+              schema=_normalize_legacy_schema_options(type_)))
 
     if hasattr(type_, '_beam_schema_proto') and type_._beam_schema_proto.obj:
       return schema_pb2.FieldType(
-          row_type=schema_pb2.RowType(schema=type_._beam_schema_proto.obj))
+          row_type=schema_pb2.RowType(
+              schema=_normalize_legacy_schema_options(
+                  type_._beam_schema_proto.obj)))
 
     if isinstance(type_, row_type.RowTypeConstraint):
       if type_.schema_id is None:
@@ -533,7 +548,9 @@ class SchemaTranslation(object):
             ],
         )
         self.schema_registry.add(type_.user_type, schema)
-      return schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=schema))
+      return schema_pb2.FieldType(
+          row_type=schema_pb2.RowType(
+              schema=_normalize_legacy_schema_options(schema)))
     else:
       # See if this is coercible to a RowTypeConstraint (e.g. a NamedTuple or
       # dataclass)
@@ -795,7 +812,7 @@ class SchemaTranslation(object):
           self.typing_from_runner_api(fieldtype_proto.map_type.key_type),
           self.typing_from_runner_api(fieldtype_proto.map_type.value_type)]
     elif type_info == "row_type":
-      schema = fieldtype_proto.row_type.schema
+      schema = _normalize_legacy_schema_options(fieldtype_proto.row_type.schema)
       schema_options = [
           self.option_from_runner_api(option_proto)
           for option_proto in schema.options
@@ -834,11 +851,12 @@ class SchemaTranslation(object):
             field_options=field_options)
 
     elif type_info == "logical_type":
-      if fieldtype_proto.logical_type.urn == PYTHON_ANY_URN:
+      logical_type = _normalize_legacy_field_type_options(
+          fieldtype_proto).logical_type
+      if logical_type.urn == PYTHON_ANY_URN:
         return Any
       else:
-        return LogicalType.from_runner_api(
-            fieldtype_proto.logical_type).language_type()
+        return LogicalType.from_runner_api(logical_type).language_type()
 
     elif type_info == "iterable_type":
       return Sequence[self.typing_from_runner_api(

@@ -729,7 +729,8 @@ class SchemaTest(unittest.TestCase):
     self.assertEqual(coder, roundtrip_coder)
     self.assertEqual(hash(coder), hash(roundtrip_coder))
 
-    # Recursive normalization across map_type and logical_type representation.
+    # Recursive normalization across map_type, iterable_type, logical_type
+    # (representation + argument_type), and nested option.type.
     map_val_schema = schema_pb2.Schema(
         id='a-legacy-map-val-schema',
         fields=[
@@ -737,6 +738,16 @@ class SchemaTest(unittest.TestCase):
                 name='v',
                 type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
                 options=[schema_pb2.Option(name='legacy_map_val_flag')],
+            ),
+        ],
+    )
+    iter_elem_schema = schema_pb2.Schema(
+        id='a-legacy-iter-elem-schema',
+        fields=[
+            schema_pb2.Field(
+                name='e',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='legacy_iter_elem_flag')],
             ),
         ],
     )
@@ -750,8 +761,35 @@ class SchemaTest(unittest.TestCase):
             ),
         ],
     )
+    logical_arg_schema = schema_pb2.Schema(
+        id='a-legacy-logical-arg-schema',
+        fields=[
+            schema_pb2.Field(
+                name='a0',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.STRING),
+                options=[schema_pb2.Option(name='legacy_logical_arg_flag')],
+            ),
+        ],
+    )
+    opt_type_schema = schema_pb2.Schema(
+        id='a-legacy-opt-type-schema',
+        fields=[
+            schema_pb2.Field(
+                name='o0',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='legacy_opt_type_flag')],
+            ),
+        ],
+    )
     nested_container_schema = schema_pb2.Schema(
         id='a-legacy-nested-container-schema',
+        options=[
+            schema_pb2.Option(
+                name='structured_opt',
+                type=schema_pb2.FieldType(
+                    row_type=schema_pb2.RowType(schema=opt_type_schema)),
+            ),
+        ],
         fields=[
             schema_pb2.Field(
                 name='m',
@@ -764,37 +802,86 @@ class SchemaTest(unittest.TestCase):
                                 schema=map_val_schema)))),
             ),
             schema_pb2.Field(
+                name='it',
+                type=schema_pb2.FieldType(
+                    iterable_type=schema_pb2.IterableType(
+                        element_type=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=iter_elem_schema)))),
+            ),
+            schema_pb2.Field(
                 name='lt',
                 type=schema_pb2.FieldType(
                     logical_type=schema_pb2.LogicalType(
                         urn=schemas.FIXED_TUPLE_URN,
                         representation=schema_pb2.FieldType(
                             row_type=schema_pb2.RowType(
-                                schema=logical_repr_schema)))),
+                                schema=logical_repr_schema)),
+                        argument_type=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=logical_arg_schema)))),
             ),
         ],
     )
-    normalized_containers = schemas._normalize_legacy_schema_options(
-        nested_container_schema)
-    self.assertEqual(
-        list(
-            normalized_containers.fields[0].type.map_type.value_type.row_type.
-            schema.fields[0].options),
-        [_bool_flag_option('legacy_map_val_flag')])
-    self.assertEqual(
-        list(
-            normalized_containers.fields[1].type.logical_type.representation.
-            row_type.schema.fields[0].options),
-        [_bool_flag_option('legacy_logical_flag')])
+    # typing_to_runner_api on raw schema_pb2.Schema and _beam_schema_proto
+    # normalizes without mutating caller protos.
+    to_runner_api_containers = typing_to_runner_api(nested_container_schema)
+    self.assertFalse(
+        nested_container_schema.options[0].type.row_type.schema.fields[0].
+        options[0].HasField('type'))
+    self.assertFalse(
+        nested_container_schema.fields[1].type.iterable_type.element_type.
+        row_type.schema.fields[0].options[0].HasField('type'))
 
-    # Malformed option with populated value and missing type must raise.
+    class _ProtoHolder:
+      _beam_schema_proto = type('_Ref', (), {'obj': nested_container_schema})()
+
+    holder_containers = typing_to_runner_api(_ProtoHolder)
+    for normalized_containers in (
+        to_runner_api_containers.row_type.schema,
+        holder_containers.row_type.schema,
+    ):
+      self.assertEqual(
+          list(
+              normalized_containers.options[0].type.row_type.schema.fields[0].
+              options), [_bool_flag_option('legacy_opt_type_flag')])
+      self.assertEqual(
+          list(
+              normalized_containers.fields[0].type.map_type.value_type.row_type.
+              schema.fields[0].options),
+          [_bool_flag_option('legacy_map_val_flag')])
+      self.assertEqual(
+          list(
+              normalized_containers.fields[1].type.iterable_type.element_type.
+              row_type.schema.fields[0].options),
+          [_bool_flag_option('legacy_iter_elem_flag')])
+      self.assertEqual(
+          list(
+              normalized_containers.fields[2].type.logical_type.representation.
+              row_type.schema.fields[0].options),
+          [_bool_flag_option('legacy_logical_flag')])
+      self.assertEqual(
+          list(
+              normalized_containers.fields[2].type.logical_type.argument_type.
+              row_type.schema.fields[0].options),
+          [_bool_flag_option('legacy_logical_arg_flag')])
+
+    # Malformed option with populated value (atomic or empty container) and
+    # missing type must raise across all decode/encode entry points.
     malformed_opt = schema_pb2.Option(
         name='timeout',
         value=schema_pb2.FieldValue(
             atomic_value=schema_pb2.AtomicTypeValue(int64=30)))
+    malformed_empty_row_opt = schema_pb2.Option(
+        name='empty_row_opt',
+        value=schema_pb2.FieldValue(row_value=schema_pb2.Row()))
     with self.assertRaisesRegex(
         ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
       schemas.option_from_runner_api(malformed_opt)
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Malformed schema option 'empty_row_opt'.*without a FieldType"):
+      schemas.option_from_runner_api(malformed_empty_row_opt)
 
     malformed_schema = schema_pb2.Schema(
         id='a-malformed-typeless-option-schema',
@@ -813,6 +900,35 @@ class SchemaTest(unittest.TestCase):
     with self.assertRaisesRegex(
         ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
       row_coder.RowCoder(malformed_schema)
+
+    # typing_from_runner_api rejects malformed nested options even on an
+    # already-registered row_type or inside a logical_type representation.
+    malformed_nested_row_schema = schema_pb2.Schema(
+        id=legacy_schema.id,
+        fields=[
+            schema_pb2.Field(
+                name='nested',
+                type=schema_pb2.FieldType(
+                    row_type=schema_pb2.RowType(schema=malformed_schema)),
+            ),
+        ],
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+      typing_from_runner_api(
+          schema_pb2.FieldType(
+              row_type=schema_pb2.RowType(schema=malformed_nested_row_schema)),
+          schema_registry=shared_registry)
+
+    malformed_logical_ft = schema_pb2.FieldType(
+        logical_type=schema_pb2.LogicalType(
+            urn=schemas.FIXED_TUPLE_URN,
+            representation=schema_pb2.FieldType(
+                row_type=schema_pb2.RowType(schema=malformed_schema))))
+    with self.assertRaisesRegex(
+        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+      typing_from_runner_api(
+          malformed_logical_ft, schema_registry=shared_registry)
     self.assertFalse(malformed_schema.options[0].HasField('type'))
     self.assertEqual(malformed_schema.options[0].value.atomic_value.int64, 30)
 
