@@ -264,6 +264,10 @@
 
 [comment]: # "changes that affect existing streaming pipeline upgrade compatibility but not launching new pipeline compiled with new Beam version"
 * (Java) `HL7v2MessageCoder` now includes parsed message data in its encoded representation. The wire format is not compatible with previous versions; existing streaming pipelines using HL7v2IO or this coder may require a fresh deployment rather than an in-place update ([#20452](https://github.com/apache/beam/issues/20452)).
+* (Python) `beam.combiners.ToList()` and `beam.combiners.ToDict()` now raise a `ValueError` when applied with defaults enabled (without `.without_defaults()`) to an unbounded `PCollection`, even when globally windowed. Because this changes the internal transform graph, updating an existing streaming pipeline that uses `ToList()` or `ToDict()` from Beam < 2.79.0 is update-incompatible unless you pass `--update_compatibility_version=2.78.0` (or an earlier version) to retain the previous `CombineGlobally` expansion ([#41054](https://github.com/apache/beam/pull/41054)).
+* (Java) Unvendored Guava across Beam Java SDKs and runners. References to vendored Guava packages (`org.apache.beam.vendor.guava.v32_1_2_jre.*`) migrated to `com.google.common.*` ([#41862](https://github.com/apache/beam/pull/41862)).
+  * `SerializableCoder` and `SerializableUtils` remap vendored Guava class descriptors during deserialization. However, in-place streaming updates can still fail at runtime when serialized state uses `Serializable` Beam or user classes without an explicit `serialVersionUID` that previously referenced vendored Guava types (e.g., `SpannerIO`'s `MutationGroup`). For user classes, pinning `serialVersionUID` to the pre-2.79.0 value preserves compatibility.
+  * Serialized arrays of vendored Guava types, custom coders, or runner/third-party serializers are not upgrade compatible.
 
 ## Deprecations
 
