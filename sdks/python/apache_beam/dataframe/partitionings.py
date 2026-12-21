@@ -80,14 +80,20 @@ class Index(Partitioning):
     else:
       return 'Index'
 
+  def _level_keys(self):
+    # True and 1 compare equal, but only 1 selects a level by position.
+    if self._levels is None:
+      return None
+    return tuple(
+        (pd.api.types.is_integer(level), level) for level in self._levels)
+
   def __eq__(self, other):
-    return type(self) == type(other) and self._levels == other._levels
+    if type(self) != type(other):
+      return False
+    return self._level_keys() == other._level_keys()
 
   def __hash__(self):
-    if self._levels:
-      return hash(tuple(sorted(self._levels)))
-    else:
-      return hash(type(self))
+    return hash(self._level_keys())
 
   def is_subpartitioning_of(self, other):
     if isinstance(other, Singleton):
@@ -98,7 +104,7 @@ class Index(Partitioning):
       elif other._levels is None:
         return False
       else:
-        return all(level in self._levels for level in other._levels)
+        return set(other._level_keys()).issubset(self._level_keys())
     elif isinstance(other, (Arbitrary, JoinIndex)):
       return False
     else:

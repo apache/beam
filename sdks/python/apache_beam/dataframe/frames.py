@@ -4518,7 +4518,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
   @frame_base.with_docs_from(DataFrameGroupBy)
   def apply(self, func, *args, **kwargs):
     """During pipeline construction Beam calls ``func`` on an empty pandas
-    object and may probe a one-row sample for group statistics. Take care if
+    object and may probe a one-row sample to infer result dtypes. Take care if
     ``func`` has a side effect.
 
     When called with an empty pandas object, ``func`` is expected to return an
@@ -4550,20 +4550,26 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         result.index is fn_input.index or
         (result.empty and result.index is not fn_input.columns and
          result.index.equals(fn_input.index)))
-    # Empty reductions can give integer zero for a string sum or
-    # floating-point NaN for an integer minimum. Probe scalar and named
-    # statistics without replacing the index of a row-wise result.
-    if pd.api.types.is_scalar(result) or (
-        isinstance(result, pd.Series) and not result.empty and not row_series):
+    # An empty reduction can change the dtype even in row-wise results
+    # like s - s.min(). Keep the original row index and column labels.
+    if pd.api.types.is_scalar(result) or isinstance(
+        result, (pd.Series, pd.DataFrame)):
       sample = _groupby_sample(fn_input)
       if sample is not None:
         try:
           stats = func(sample, *args, **func_kwargs)
-          if isinstance(result, pd.Series):
-            if isinstance(stats, pd.Series) and stats.index.equals(result.index):
-              result = stats
-          elif pd.api.types.is_scalar(stats):
+          if pd.api.types.is_scalar(result) and pd.api.types.is_scalar(stats):
             result = stats
+          elif isinstance(result, pd.Series) and isinstance(stats, pd.Series):
+            if not result.empty and stats.index.equals(result.index):
+              result = stats
+            elif result.empty and stats.index.equals(sample.index):
+              result = stats.iloc[:0].set_axis(result.index).rename(result.name)
+          elif (isinstance(result, pd.DataFrame) and result.empty and
+                isinstance(stats, pd.DataFrame) and
+                stats.index.equals(sample.index) and
+                stats.columns.equals(result.columns)):
+            result = stats.iloc[:0].set_axis(result.index)
         except (ArithmeticError, AttributeError, LookupError, TypeError,
                 ValueError):
           pass
@@ -4659,7 +4665,8 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       # column-wise evaluation, including for mixed or duplicate columns.
       sample = _groupby_sample(fn_input)
       if sample is not None:
-        return sample.groupby(level=0).transform(fn, *args, **kwargs).iloc[:0]
+        grouped = sample.groupby(np.array([0]))
+        return grouped.transform(fn, *args, **kwargs).iloc[:0]
       return None
 
     try:
@@ -4686,8 +4693,13 @@ class DeferredGroupBy(frame_base.DeferredFrame):
           proxy = result.iloc[:0].copy()
       elif proxy is None:
         if isinstance(fn_input, pd.Series):
-          if result is pd.NA and isinstance(
-              fn_input.dtype, pd.api.extensions.ExtensionDtype):
+          dtype = fn_input.dtype
+          nullable = result is pd.NA and isinstance(
+              dtype, pd.api.extensions.ExtensionDtype)
+          temporal = result is pd.NaT and (
+              pd.api.types.is_datetime64_any_dtype(dtype) or
+              pd.api.types.is_timedelta64_dtype(dtype))
+          if nullable or temporal:
             proxy = fn_input.copy()
           else:
             proxy = pd.Series([result]).iloc[:0]
@@ -4704,8 +4716,15 @@ class DeferredGroupBy(frame_base.DeferredFrame):
                 value = result.iloc[i]
               else:
                 continue
-            # A reduction across mixed nullable columns has a common
-            # dtype, but pd.NA carries no information about this column.
+            if value is pd.NaT:
+              # pandas broadcasts scalar frame results at nanosecond
+              # resolution without a timezone. NaT alone cannot tell
+              # a duration from a timestamp.
+              dtype = (result.dtype if isinstance(result, pd.Series) and
+                       result.dtype != object else fn_input.iloc[:, i].dtype)
+              if pd.api.types.is_timedelta64_dtype(dtype):
+                proxy.isetitem(i, pd.Series([], dtype='timedelta64[ns]'))
+                continue
             if value is pd.NA:
               if isinstance(fn_input.iloc[:, i].dtype,
                             pd.api.extensions.ExtensionDtype):
@@ -5013,12 +5032,24 @@ def _groupby_sample(fn_input):
       return pd.Series(['0'], dtype=object, name=column.name)
     return _proxy_sample(column)
 
+  # Callbacks such as idxmax return index values, so the synthetic group
+  # needs the same level types and names as a real group.
+  levels = [sample_column(level) for level in _index_to_arrays(fn_input.index)]
+  if any(level is None for level in levels):
+    return None
+  if isinstance(fn_input.index, pd.MultiIndex):
+    index = pd.MultiIndex.from_arrays(levels, names=fn_input.index.names)
+  else:
+    index = pd.Index(levels[0], name=fn_input.index.name)
+
   if isinstance(fn_input, pd.Series):
-    return sample_column(fn_input)
+    sample = sample_column(fn_input)
+    return sample.set_axis(index) if sample is not None else None
   columns = [sample_column(c) for _, c in fn_input.items()]
   if not columns or any(c is None for c in columns):
     return None
-  return pd.concat(columns, axis=1).set_axis(fn_input.columns, axis=1)
+  sample = pd.concat(columns, axis=1).set_axis(fn_input.columns, axis=1)
+  return sample.set_axis(index)
 
 
 def _proxy_sample(proxy):

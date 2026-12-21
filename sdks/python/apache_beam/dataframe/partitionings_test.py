@@ -45,6 +45,16 @@ class PartitioningsTest(unittest.TestCase):
             hashes.tolist(),
             pd.util.hash_array(pd.Index(expected).values).tolist())
 
+  def test_boolean_labels_are_distinct_from_positions(self):
+    for label, position in [(True, 1), (False, 0)]:
+      named = Index([label])
+      positional = Index([position])
+      self.assertNotEqual(named, positional)
+      self.assertEqual(len({named, positional}), 2)
+      self.assertFalse(named.is_subpartitioning_of(positional))
+      self.assertFalse(positional.is_subpartitioning_of(named))
+      self.assertTrue(Index([label, 'grp']).is_subpartitioning_of(named))
+
   def test_index_is_subpartition(self):
     ordered_list = [
         Singleton(),

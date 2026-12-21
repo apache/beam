@@ -2383,6 +2383,44 @@ class GroupByTest(_AbstractFrameTest):
       with self.subTest(column=column, func=func):
         self._run_test(lambda d: d.groupby('k')[column].apply(func), df)
 
+  def test_groupby_callbacks_use_original_index(self):
+    dates = pd.DatetimeIndex(['2020-01-01', '2020-01-03', '2020-01-04'],
+                             tz='UTC',
+                             name='when')
+    labels = pd.Index(['a', 'b', 'c'], name='row')
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    for index in (dates, labels):
+      df.index = index
+      with self.subTest(index=index.dtype, op='apply'):
+        self._run_test(
+            lambda d: d.groupby('k').apply(
+                lambda g: g.index.max()
+                if len(g) else None, include_groups=False),
+            df)
+      with self.subTest(index=index.dtype, op='transform'):
+        self._run_test(
+            lambda d: d.groupby('k')['v'].transform(lambda s: s.idxmax()), df)
+
+    df.index = pd.MultiIndex.from_arrays([labels, dates])
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(
+            lambda s: s.index.get_level_values('when').max()),
+        df)
+
+  def test_groupby_apply_shape_preserving_reductions(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+
+    def center(group):
+      return group - group.min()
+
+    self._run_test(lambda d: d.groupby('k')['v'].apply(center), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(center, include_groups=False), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: center(g.v), include_groups=False),
+        df)
+
   def test_groupby_apply_timezone_dropped_key(self):
     df = pd.DataFrame({
         'k': ['a', 'b', np.nan],
@@ -2583,6 +2621,31 @@ class GroupByTest(_AbstractFrameTest):
         lambda d: d.groupby('k').transform(
             lambda s: pd.to_datetime(s.min(), format='%Y%m%d', utc=True)),
         df)
+
+  def test_groupby_transform_nat_fallback(self):
+    def minimum(s):
+      if not s.empty and s.min().value == 0:
+        raise ValueError('Expected a nonzero timestamp or duration')
+      return s.min()
+
+    for dtype in ('datetime64[s]', 'datetime64[ns, UTC]', 'timedelta64[ms]'):
+      df = pd.DataFrame({
+          'k': [1, 1, 2], 'v': pd.Series([2, 1, 3]).astype(dtype)
+      })
+      with self.subTest(dtype=dtype):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(minimum), df)
+        self._run_test(lambda d: d.groupby('k').transform(minimum), df)
+
+    def parse_duration(s):
+      if not s.empty and (s == '0').any():
+        raise ValueError('Expected durations')
+      return pd.to_timedelta(s.min())
+
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'v': pd.Series(['2 days', '1 day', '3 days'], dtype='string')
+    })
+    self._run_test(lambda d: d.groupby('k').transform(parse_duration), df)
 
   def test_groupby_projection_copies_list(self):
     df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
