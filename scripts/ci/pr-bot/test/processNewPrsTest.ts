@@ -206,7 +206,8 @@ describe("processNewPrs gating", function () {
     assert.equal(requested.length, 1);
   });
 
-  it("holds human PRs until ready-for-human label is applied and reminds weekly once reviewed-by-gemini is present", async function () {
+  it("holds human PRs until ready-for-human label is applied, honoring 2-hour grace window before reminding weekly", async function () {
+    const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
     const stateClient = new FakeStateClient({});
     const comments: string[] = [];
     const requested: string[][] = [];
@@ -227,37 +228,51 @@ describe("processNewPrs gating", function () {
       nextActionReviewersFn: async () => {},
     };
 
-    // Gemini review still pending (no reviewed-by-gemini label) -> hold silently without commenting.
+    // Gemini review still pending (no reviewed-by-gemini label) -> hold silently and record firstAwaitingAutomatedReviewAt.
     await processPull(pull, fakeReviewerConfig, stateClient, {
       ...baseDeps,
       nowMs: NOW,
     });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 0);
+    assert.equal(
+      (await stateClient.getPrState(303)).firstAwaitingAutomatedReviewAt,
+      NOW
+    );
 
-    // Gemini reviewed with blocking findings (reviewed-by-gemini present, ready-for-human absent) -> comment.
+    // Even if reviewed-by-gemini is present (e.g., from a prior draft review),
+    // hold silently during the 2-hour grace window so automatic Gemini review can run.
     pull.labels.push({ name: "reviewed-by-gemini" });
     await processPull(pull, fakeReviewerConfig, stateClient, {
       ...baseDeps,
-      nowMs: NOW,
+      nowMs: NOW + 60 * 60 * 1000,
+    });
+    assert.deepEqual(requested, []);
+    assert.equal(comments.length, 0);
+
+    // Once the 2-hour grace window elapses with reviewed-by-gemini present -> post blocking-findings comment.
+    const AFTER_GRACE = NOW + TWO_HOURS_MS;
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      nowMs: AFTER_GRACE,
     });
     assert.deepEqual(requested, []);
     assert.equal(comments.length, 1);
     assert(comments[0].includes("ready-for-human"));
     assert.equal(
       (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
-      NOW
+      AFTER_GRACE
     );
 
     // Subsequent sweep within 7 days does not duplicate the notice.
     await processPull(pull, fakeReviewerConfig, stateClient, {
       ...baseDeps,
-      nowMs: NOW + 6 * ONE_DAY_MS,
+      nowMs: AFTER_GRACE + 6 * ONE_DAY_MS,
     });
     assert.equal(comments.length, 1);
 
     // Sweep after 7 days posts a weekly reminder.
-    const WEEK_LATER = NOW + 7 * ONE_DAY_MS;
+    const WEEK_LATER = AFTER_GRACE + 7 * ONE_DAY_MS;
     await processPull(pull, fakeReviewerConfig, stateClient, {
       ...baseDeps,
       nowMs: WEEK_LATER,
@@ -268,15 +283,33 @@ describe("processNewPrs gating", function () {
       WEEK_LATER
     );
 
-    // Adding ready-for-human unblocks assignment and resets the timestamp.
+    // Marking a PR ready_for_review resets the 2-hour grace timer so it does not comment immediately
+    // even when reviewed-by-gemini is already present and the weekly reminder interval has elapsed.
+    const READY_AGAIN = WEEK_LATER + 7 * ONE_DAY_MS;
+    await processPull(pull, fakeReviewerConfig, stateClient, {
+      ...baseDeps,
+      resetAutomatedReviewGraceTimer: true,
+      nowMs: READY_AGAIN,
+    });
+    assert.equal(comments.length, 2);
+    assert.equal(
+      (await stateClient.getPrState(303)).firstAwaitingAutomatedReviewAt,
+      READY_AGAIN
+    );
+
+    // Adding ready-for-human unblocks assignment and resets the timestamps.
     pull.labels.push({ name: "ready-for-human" });
     await processPull(pull, fakeReviewerConfig, stateClient, {
       ...baseDeps,
-      nowMs: WEEK_LATER + 1000,
+      nowMs: READY_AGAIN + 1000,
     });
     assert.equal(requested.length, 1);
     assert.equal(
       (await stateClient.getPrState(303)).lastAutomatedReviewCommentAt,
+      0
+    );
+    assert.equal(
+      (await stateClient.getPrState(303)).firstAwaitingAutomatedReviewAt,
       0
     );
 
@@ -308,7 +341,7 @@ describe("processNewPrs gating", function () {
 
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000,
+      nowMs: NOW + TWO_HOURS_MS,
     });
     assert.equal(stalledComments.length, 1);
     assert(stalledComments[0].includes("/gemini review"));
@@ -316,21 +349,22 @@ describe("processNewPrs gating", function () {
     // Duplicate fallback notice is suppressed within 7 days and re-sent after 7 days.
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 6 * ONE_DAY_MS,
+      nowMs: NOW + TWO_HOURS_MS + 6 * ONE_DAY_MS,
     });
     assert.equal(stalledComments.length, 1);
 
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS,
+      nowMs: NOW + TWO_HOURS_MS + 7 * ONE_DAY_MS,
     });
     assert.equal(stalledComments.length, 2);
 
     // Falling back behind Gate 1 clears firstAwaitingAutomatedReviewAt and lastAutomatedReviewFallbackCommentAt.
     stalledPull.body = UNATTESTED_BODY;
+    const AFTER_GATE1 = NOW + TWO_HOURS_MS + 7 * ONE_DAY_MS + 1000;
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 1000,
+      nowMs: AFTER_GATE1,
     });
     assert.equal(
       (await stateClient.getPrState(304)).firstAwaitingAutomatedReviewAt,
@@ -341,12 +375,21 @@ describe("processNewPrs gating", function () {
       0
     );
 
-    // Re-attesting starts a fresh Gate 2 hold timer, and once reviewed-by-gemini arrives with blocking findings, posts blocking-findings notice.
+    // Re-attesting starts a fresh 2-hour Gate 2 hold timer (holds silently at first,
+    // then posts blocking-findings notice once 2h elapses with reviewed-by-gemini present).
     stalledPull.body = ATTESTED_BODY;
     stalledPull.labels.push({ name: "reviewed-by-gemini" });
+    const REATTESTED = AFTER_GATE1 + 1000;
+    const beforeReattestCount = stalledComments.length;
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 2000,
+      nowMs: REATTESTED,
+    });
+    assert.equal(stalledComments.length, beforeReattestCount);
+
+    await processPull(stalledPull, fakeReviewerConfig, stateClient, {
+      ...stalledDeps,
+      nowMs: REATTESTED + TWO_HOURS_MS,
     });
     assert(
       stalledComments[stalledComments.length - 1].includes(
@@ -358,7 +401,7 @@ describe("processNewPrs gating", function () {
     stalledPull.labels.push({ name: "ready-for-human" });
     await processPull(stalledPull, fakeReviewerConfig, stateClient, {
       ...stalledDeps,
-      nowMs: NOW + 2 * 60 * 60 * 1000 + 7 * ONE_DAY_MS + 3000,
+      nowMs: REATTESTED + TWO_HOURS_MS + 1000,
     });
     const cleared304 = await stateClient.getPrState(304);
     assert.equal(cleared304.firstAwaitingAutomatedReviewAt, 0);
