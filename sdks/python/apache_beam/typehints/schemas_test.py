@@ -658,6 +658,8 @@ class SchemaTest(unittest.TestCase):
     # Cold typing_from_runner_api roundtrip (user_type is None branch).
     cold_nested_id = 'a-legacy-cold-nested-typeless-flag-schema'
     cold_schema_id = 'a-legacy-cold-typeless-flag-schema'
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, cold_schema_id, None)
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, cold_nested_id, None)
     cold_schema = schema_pb2.Schema()
     cold_schema.CopyFrom(legacy_schema)
     cold_schema.id = cold_schema_id
