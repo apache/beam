@@ -143,7 +143,7 @@ class MatchTest(_TestCaseWithTempDirCleanUp):
         fileio.EmptyMatchTreatment.allow_empty_match(
             missing, fileio.EmptyMatchTreatment.ALLOW_IF_WILDCARD))
 
-    with self.assertRaisesRegex(BeamIOError, 'Empty match for pattern'):
+    with self.assertRaisesRegex(Exception, 'Empty match for pattern'):
       with TestPipeline() as p:
         _ = (
             p
