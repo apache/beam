@@ -655,35 +655,164 @@ class SchemaTest(unittest.TestCase):
         list(reencoded_nested.fields[0].options),
         [_bool_flag_option('legacy_nested_field_flag')])
 
+    # Cold typing_from_runner_api roundtrip (user_type is None branch).
+    cold_nested_id = 'a-legacy-cold-nested-typeless-flag-schema'
+    cold_schema_id = 'a-legacy-cold-typeless-flag-schema'
+    cold_schema = schema_pb2.Schema()
+    cold_schema.CopyFrom(legacy_schema)
+    cold_schema.id = cold_schema_id
+    cold_schema.fields[1].type.array_type.element_type.row_type.schema.id = (
+        cold_nested_id)
+    cold_registry = SchemaTypeRegistry()
+    cold_rtc = typing_from_runner_api(
+        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=cold_schema)),
+        schema_registry=cold_registry)
+    self.assertEqual(cold_rtc.schema_options, [('legacy_schema_flag', True)])
+    self.assertEqual(
+        cold_rtc.field_options('foo'), [('legacy_field_flag', True)])
+    cold_reencoded = typing_to_runner_api(
+        cold_rtc, schema_registry=cold_registry)
+    self.assertEqual(
+        list(cold_reencoded.row_type.schema.options),
+        [_bool_flag_option('legacy_schema_flag')])
+    self.assertEqual(
+        list(cold_reencoded.row_type.schema.fields[0].options),
+        [_bool_flag_option('legacy_field_flag')])
+    cold_reencoded_nested = (
+        cold_reencoded.row_type.schema.fields[1].type.array_type.element_type.
+        row_type.schema)
+    self.assertEqual(
+        list(cold_reencoded_nested.options),
+        [_bool_flag_option('legacy_nested_schema_flag')])
+    self.assertEqual(
+        list(cold_reencoded_nested.fields[0].options),
+        [_bool_flag_option('legacy_nested_field_flag')])
+
     # RowCoder(legacy_schema) normalizes self.schema, wire proto, and equality.
     from apache_beam.coders import row_coder
     coder_schema_id = 'a-legacy-row-coder-typeless-flag-schema'
+    coder_nested_id = 'a-legacy-row-coder-nested-typeless-flag-schema'
     self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, coder_schema_id, None)
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, coder_nested_id, None)
     coder_legacy_schema = schema_pb2.Schema()
     coder_legacy_schema.CopyFrom(legacy_schema)
     coder_legacy_schema.id = coder_schema_id
+    coder_legacy_schema.fields[
+        1].type.array_type.element_type.row_type.schema.id = (
+            coder_nested_id)
     coder = row_coder.RowCoder(coder_legacy_schema)
     self.assertFalse(coder_legacy_schema.options[0].HasField('type'))
-    self.assertEqual(
-        list(coder.schema.options), [_bool_flag_option('legacy_schema_flag')])
-    self.assertEqual(
-        list(coder.schema.fields[0].options),
-        [_bool_flag_option('legacy_field_flag')])
+    self.assertFalse(
+        coder_legacy_schema.fields[1].type.array_type.element_type.row_type.
+        schema.options[0].HasField('type'))
     _, wire_schema, _ = coder.to_runner_api_parameter(None)
-    self.assertEqual(
-        list(wire_schema.options), [_bool_flag_option('legacy_schema_flag')])
     reencoded_coder_schema = schemas.schema_from_element_type(
         coder.to_type_hint())
-    self.assertEqual(
-        list(reencoded_coder_schema.options),
-        [_bool_flag_option('legacy_schema_flag')])
-    self.assertEqual(
-        list(reencoded_coder_schema.fields[0].options),
-        [_bool_flag_option('legacy_field_flag')])
+    for normalized in (coder.schema, wire_schema, reencoded_coder_schema):
+      self.assertEqual(
+          list(normalized.options), [_bool_flag_option('legacy_schema_flag')])
+      self.assertEqual(
+          list(normalized.fields[0].options),
+          [_bool_flag_option('legacy_field_flag')])
+      nested_norm = (
+          normalized.fields[1].type.array_type.element_type.row_type.schema)
+      self.assertEqual(
+          list(nested_norm.options),
+          [_bool_flag_option('legacy_nested_schema_flag')])
+      self.assertEqual(
+          list(nested_norm.fields[0].options),
+          [_bool_flag_option('legacy_nested_field_flag')])
     roundtrip_coder = row_coder.RowCoder.from_type_hint(
         coder.to_type_hint(), None)
     self.assertEqual(coder, roundtrip_coder)
     self.assertEqual(hash(coder), hash(roundtrip_coder))
+
+    # Recursive normalization across map_type and logical_type representation.
+    map_val_schema = schema_pb2.Schema(
+        id='a-legacy-map-val-schema',
+        fields=[
+            schema_pb2.Field(
+                name='v',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='legacy_map_val_flag')],
+            ),
+        ],
+    )
+    logical_repr_schema = schema_pb2.Schema(
+        id='a-legacy-logical-repr-schema',
+        fields=[
+            schema_pb2.Field(
+                name='f0',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.STRING),
+                options=[schema_pb2.Option(name='legacy_logical_flag')],
+            ),
+        ],
+    )
+    nested_container_schema = schema_pb2.Schema(
+        id='a-legacy-nested-container-schema',
+        fields=[
+            schema_pb2.Field(
+                name='m',
+                type=schema_pb2.FieldType(
+                    map_type=schema_pb2.MapType(
+                        key_type=schema_pb2.FieldType(
+                            atomic_type=schema_pb2.STRING),
+                        value_type=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=map_val_schema)))),
+            ),
+            schema_pb2.Field(
+                name='lt',
+                type=schema_pb2.FieldType(
+                    logical_type=schema_pb2.LogicalType(
+                        urn=schemas.FIXED_TUPLE_URN,
+                        representation=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=logical_repr_schema)))),
+            ),
+        ],
+    )
+    normalized_containers = schemas._normalize_legacy_schema_options(
+        nested_container_schema)
+    self.assertEqual(
+        list(
+            normalized_containers.fields[0].type.map_type.value_type.row_type.
+            schema.fields[0].options),
+        [_bool_flag_option('legacy_map_val_flag')])
+    self.assertEqual(
+        list(
+            normalized_containers.fields[1].type.logical_type.representation.
+            row_type.schema.fields[0].options),
+        [_bool_flag_option('legacy_logical_flag')])
+
+    # Malformed option with populated value and missing type must raise.
+    malformed_opt = schema_pb2.Option(
+        name='timeout',
+        value=schema_pb2.FieldValue(
+            atomic_value=schema_pb2.AtomicTypeValue(int64=30)))
+    with self.assertRaisesRegex(
+        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+      schemas.option_from_runner_api(malformed_opt)
+
+    malformed_schema = schema_pb2.Schema(
+        id='a-malformed-typeless-option-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+            ),
+        ],
+        options=[malformed_opt],
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+      schemas.named_tuple_from_schema(
+          malformed_schema, schema_registry=SchemaTypeRegistry())
+    with self.assertRaisesRegex(
+        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+      row_coder.RowCoder(malformed_schema)
+    self.assertFalse(malformed_schema.options[0].HasField('type'))
+    self.assertEqual(malformed_schema.options[0].value.atomic_value.int64, 30)
 
   def test_row_type_constraint_to_schema_with_field_descriptions(self):
     row_type_with_options = row_type.RowTypeConstraint.from_fields(

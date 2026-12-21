@@ -427,9 +427,17 @@ def _schema_has_typeless_option(schema: schema_pb2.Schema) -> bool:
   return False
 
 
+def _validate_typeless_option(opt: schema_pb2.Option) -> None:
+  if opt.HasField("value") and opt.value.WhichOneof("field_value") is not None:
+    raise ValueError(
+        f"Malformed schema option {opt.name!r}: option has a value without a "
+        "FieldType.")
+
+
 def _normalize_legacy_options_in_place(options) -> None:
   for opt in options:
     if not opt.HasField("type"):
+      _validate_typeless_option(opt)
       opt.type.atomic_type = schema_pb2.BOOLEAN
       opt.value.atomic_value.boolean = True
     else:
@@ -732,6 +740,7 @@ class SchemaTranslation(object):
   def option_from_runner_api(
       self, option_proto: schema_pb2.Option) -> tuple[str, Any]:
     if not option_proto.HasField('type'):
+      _validate_typeless_option(option_proto)
       # Older Python SDKs emitted flag options without type/value. Normalize
       # them to boolean True per schema.proto so decoded schemas stay valid
       # when re-encoded.
