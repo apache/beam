@@ -63,6 +63,9 @@ const jobManager = {
         const path = PATH.CANCEL
         const request = {
             method: HTTP_POST,
+            headers: {
+                'Content-Type': 'application/json'
+            },
             body: JSON.stringify(new CancelJobRequest(jobId))
         }
         fetch(path, request)

@@ -27,6 +27,8 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"mime"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -384,6 +386,11 @@ func (h *jobCancelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get(kContentType))
+	if err != nil || mediaType != kApplicationJson {
+		http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
+		return
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		err = fmt.Errorf("could not read request body: %w", err)
@@ -412,6 +419,7 @@ func (h *jobCancelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		err = fmt.Errorf("error Cancel(%+v) = %w", cancelRequest, err)
 		http.Error(w, err.Error(), httpCode)
+		return
 	}
 
 	w.Header().Add(kContentType, kApplicationJson)
@@ -422,8 +430,34 @@ func (h *jobCancelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Initialize the web client to talk to the given Job Management Client.
-func Initialize(ctx context.Context, port int, jobcli jobpb.JobServiceClient) error {
+func isLoopbackHost(hostPort string) bool {
+	if hostPort == "" {
+		return false
+	}
+	host := hostPort
+	if h, _, err := net.SplitHostPort(hostPort); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(hostPort, "]"), "[")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func localHostMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newHandler(jobcli jobpb.JobServiceClient) http.Handler {
 	assetsFs := http.FileServer(http.FS(assets))
 	mux := http.NewServeMux()
 
@@ -433,9 +467,15 @@ func Initialize(ctx context.Context, port int, jobcli jobpb.JobServiceClient) er
 	mux.Handle("/debugz", &debugzHandler{})
 	mux.Handle("/", &jobsConsoleHandler{Jobcli: jobcli})
 
+	csrf := http.NewCrossOriginProtection()
+	return localHostMiddleware(csrf.Handler(mux))
+}
+
+// Initialize the web client to talk to the given Job Management Client.
+func Initialize(ctx context.Context, port int, jobcli jobpb.JobServiceClient) error {
 	endpoint := fmt.Sprintf("localhost:%d", port)
 
 	slog.Info("Serving WebUI", slog.String("endpoint", "http://"+endpoint))
-	go http.ListenAndServe(endpoint, mux)
+	go http.ListenAndServe(endpoint, newHandler(jobcli))
 	return nil
 }
