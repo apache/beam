@@ -592,6 +592,12 @@ class VLLMCompletionsModelHandler(ModelHandler[str,
   def share_model_across_processes(self) -> bool:
     return True
 
+  def should_spawn_model_process(self) -> bool:
+    # _VLLMModelServer already runs vLLM in a separate subprocess and publishes
+    # num_loaded_models_<tag> to process-wide metrics, so it must stay in an
+    # SDK worker process rather than an isolated spawned process.
+    return False
+
 
 class VLLMChatModelHandler(ModelHandler[Sequence[OpenAIChatMessage],
                                         PredictionResult,
@@ -774,3 +780,9 @@ class VLLMChatModelHandler(ModelHandler[Sequence[OpenAIChatMessage],
 
   def share_model_across_processes(self) -> bool:
     return True
+
+  def should_spawn_model_process(self) -> bool:
+    # _VLLMModelServer already runs vLLM in a separate subprocess and publishes
+    # num_loaded_models_<tag> to process-wide metrics, so it must stay in an
+    # SDK worker process rather than an isolated spawned process.
+    return False

@@ -17,8 +17,13 @@
  */
 package org.apache.beam.sdk.transforms;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.base.Objects;
+import com.google.common.base.Optional;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -41,12 +46,6 @@ import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.HasDisplayData;
 import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Objects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Optional;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Static utility methods that create combine function instances. */
@@ -164,6 +163,8 @@ public class CombineFns {
    * <p>See {@link #compose()} for details.
    */
   public static class CoCombineResult implements Serializable {
+    // Preserves Java serialization / SerializableCoder compatibility across Beam versions.
+    private static final long serialVersionUID = -9079187514282743533L;
 
     private enum NullValue {
       INSTANCE
@@ -174,21 +175,32 @@ public class CombineFns {
     /**
      * The constructor of {@link CoCombineResult}.
      *
-     * <p>Null values should have been filtered out from the {@code valuesMap}. {@link TupleTag
-     * TupleTags} that associate with null values doesn't exist in the key set of {@code valuesMap}.
+     * <p>Null values in {@code valuesMap} are stored internally using a sentinel so {@link
+     * #get(TupleTag)} distinguishes present {@code null} results from missing tags.
      *
-     * @throws NullPointerException if any key or value in {@code valuesMap} is null
+     * @throws NullPointerException if {@code valuesMap} or any key in {@code valuesMap} is null
      */
     CoCombineResult(Map<TupleTag<?>, Object> valuesMap) {
-      ImmutableMap.Builder<TupleTag<?>, Object> builder = ImmutableMap.builder();
+      ImmutableMap.Builder<TupleTag<?>, Object> builder =
+          ImmutableMap.builderWithExpectedSize(valuesMap.size());
       for (Entry<TupleTag<?>, Object> entry : valuesMap.entrySet()) {
-        if (entry.getValue() != null) {
-          builder.put(entry);
-        } else {
-          builder.put(entry.getKey(), NullValue.INSTANCE);
-        }
+        builder.put(entry.getKey(), sentinelForNull(entry.getValue()));
       }
       this.valuesMap = builder.build();
+    }
+
+    private CoCombineResult(ImmutableMap<TupleTag<?>, Object> encodedValuesMap, Void unused) {
+      this.valuesMap = encodedValuesMap;
+    }
+
+    /** Creates a {@link CoCombineResult} from an already sentinel-encoded {@link ImmutableMap}. */
+    private static CoCombineResult fromEncodedValues(
+        ImmutableMap<TupleTag<?>, Object> encodedValuesMap) {
+      return new CoCombineResult(encodedValuesMap, null);
+    }
+
+    private static Object sentinelForNull(@Nullable Object value) {
+      return value != null ? value : NullValue.INSTANCE;
     }
 
     /**
@@ -198,9 +210,10 @@ public class CombineFns {
      */
     @SuppressWarnings("unchecked")
     public @Nullable <V> V get(TupleTag<V> tag) {
-      checkArgument(
-          valuesMap.keySet().contains(tag), "TupleTag " + tag + " is not in the CoCombineResult");
       Object value = valuesMap.get(tag);
+      if (value == null) {
+        throw new IllegalArgumentException("TupleTag " + tag + " is not in the CoCombineResult");
+      }
       if (value == NullValue.INSTANCE) {
         return null;
       } else {
@@ -403,11 +416,13 @@ public class CombineFns {
 
     @Override
     public CoCombineResult extractOutput(Object[] accumulator) {
-      Map<TupleTag<?>, Object> valuesMap = Maps.newHashMap();
+      ImmutableMap.Builder<TupleTag<?>, Object> builder =
+          ImmutableMap.builderWithExpectedSize(combineFnCount);
       for (int i = 0; i < combineFnCount; ++i) {
-        valuesMap.put(outputTags.get(i), combineFns.get(i).extractOutput(accumulator[i]));
+        Object value = combineFns.get(i).extractOutput(accumulator[i]);
+        builder.put(outputTags.get(i), CoCombineResult.sentinelForNull(value));
       }
-      return new CoCombineResult(valuesMap);
+      return CoCombineResult.fromEncodedValues(builder.build());
     }
 
     @Override
@@ -576,12 +591,13 @@ public class CombineFns {
 
     @Override
     public CoCombineResult extractOutput(Object[] accumulator, CombineWithContext.Context c) {
-      Map<TupleTag<?>, Object> valuesMap = Maps.newHashMap();
+      ImmutableMap.Builder<TupleTag<?>, Object> builder =
+          ImmutableMap.builderWithExpectedSize(combineFnCount);
       for (int i = 0; i < combineFnCount; ++i) {
-        valuesMap.put(
-            outputTags.get(i), combineFnWithContexts.get(i).extractOutput(accumulator[i], c));
+        Object value = combineFnWithContexts.get(i).extractOutput(accumulator[i], c);
+        builder.put(outputTags.get(i), CoCombineResult.sentinelForNull(value));
       }
-      return new CoCombineResult(valuesMap);
+      return CoCombineResult.fromEncodedValues(builder.build());
     }
 
     @Override

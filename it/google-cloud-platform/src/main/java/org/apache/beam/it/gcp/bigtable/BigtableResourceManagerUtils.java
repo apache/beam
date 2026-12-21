@@ -20,10 +20,10 @@ package org.apache.beam.it.gcp.bigtable;
 import static org.apache.beam.it.common.utils.ResourceManagerUtils.generateResourceId;
 
 import com.google.cloud.bigtable.admin.v2.models.StorageType;
+import com.google.common.collect.ImmutableList;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.regex.Pattern;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** Utilities for {@link BigtableResourceManager} implementations. */
 public final class BigtableResourceManagerUtils {

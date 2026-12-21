@@ -19,6 +19,7 @@ package org.apache.beam.sdk.util.construction;
 
 import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
+import com.google.common.base.Strings;
 import java.io.IOException;
 import java.io.Serializable;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
@@ -47,7 +48,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.util.Durations;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.util.Timestamps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.joda.time.Duration;
 
 /** Utilities for working with {@link WindowingStrategy WindowingStrategies}. */

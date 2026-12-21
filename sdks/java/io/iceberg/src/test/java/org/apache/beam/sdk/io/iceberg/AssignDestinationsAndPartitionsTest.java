@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.coders.KvCoder;
@@ -31,7 +32,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -120,7 +120,7 @@ public class AssignDestinationsAndPartitionsTest implements Serializable {
   public void testAssignDestinationsWithMetadataViewHit() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_table_view_hit");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -165,7 +165,7 @@ public class AssignDestinationsAndPartitionsTest implements Serializable {
 
     TableIdentifier otherId = TableIdentifier.of("default", "test_other_table");
     SerializableTableSpec otherSpec =
-        SerializableTableSpec.fromTable(tableId, getCatalog().loadTable(tableId));
+        TestFixtures.tableSpec(tableId, getCatalog().loadTable(tableId));
     String otherIdString = IcebergUtils.tableIdentifierToString(otherId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);

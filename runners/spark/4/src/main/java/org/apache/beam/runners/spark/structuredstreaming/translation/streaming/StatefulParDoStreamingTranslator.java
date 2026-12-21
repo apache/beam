@@ -21,6 +21,7 @@ import static org.apache.beam.runners.spark.structuredstreaming.translation.help
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.spark.sql.functions.col;
 
+import com.google.common.collect.Maps;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.runners.core.SideInputReader;
@@ -42,7 +43,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.spark.api.java.function.MapFunction;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoder;

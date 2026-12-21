@@ -17,8 +17,8 @@
  */
 package org.apache.beam.sdk.io.aws2.kinesis;
 
+import com.google.common.collect.Ordering;
 import java.io.Serializable;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Ordering;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 

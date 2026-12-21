@@ -36,7 +36,7 @@ dependencies {
   implementation "com.google.api-ads:google-ads:48.1.0"
   implementation "com.google.api-ads:google-ads-stubs-v26:48.1.0"
   implementation library.java.joda_time
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
   testImplementation project(path: ":sdks:java:io:common")
   testImplementation library.java.mockito_core

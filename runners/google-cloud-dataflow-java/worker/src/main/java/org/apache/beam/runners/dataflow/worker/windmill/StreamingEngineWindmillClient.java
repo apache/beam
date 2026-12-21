@@ -17,12 +17,12 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.net.HostAndPort;
 import java.util.Set;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream;
 import org.apache.beam.runners.dataflow.worker.windmill.work.WorkItemReceiver;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 
 /** Client for WindmillService via Streaming Engine. */
 @Internal
