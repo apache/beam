@@ -25,6 +25,7 @@ import org.apache.beam.sdk.transforms.Contextful.Fn;
 import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.HasDisplayData;
+import org.apache.beam.sdk.util.NameUtils.NameOverride;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
@@ -149,12 +150,18 @@ public class MapElements<InputT, OutputT>
     }
   }
 
-  private class SimpleMapDoFn extends MapDoFn implements DirectWindowedElementFn<InputT, OutputT> {
+  private class SimpleMapDoFn extends MapDoFn
+      implements DirectWindowedElementFn<InputT, OutputT>, NameOverride {
     private final ProcessFunction<InputT, OutputT> mapFn;
 
     @SuppressWarnings("unchecked")
     private SimpleMapDoFn() {
       this.mapFn = (ProcessFunction<InputT, OutputT>) checkNotNull(fn);
+    }
+
+    @Override
+    public String getNameOverride() {
+      return "Anonymous";
     }
 
     @ProcessElement

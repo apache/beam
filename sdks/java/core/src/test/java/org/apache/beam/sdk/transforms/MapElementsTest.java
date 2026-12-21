@@ -26,11 +26,22 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.BeamParallelJunit4Runner;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
@@ -42,11 +53,18 @@ import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.transforms.WithFailures.Result;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.DisplayDataEvaluator;
+import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.beam.sdk.values.ValueKind;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
+import org.joda.time.Instant;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -636,5 +654,82 @@ public class MapElementsTest implements Serializable {
         hasDisplayItem("exceptionHandler.class", exceptionHandler.getClass()));
     assertThat(DisplayData.from(mapWithFailures), hasDisplayItem("foo", "baz"));
     assertThat(DisplayData.from(mapWithFailures), hasDisplayItem("bar", "buz"));
+  }
+
+  @Test
+  public void testMapElementsDirectWindowedElementFnAndNames() throws Exception {
+    Pipeline p = Pipeline.create();
+    p.apply(Create.of(0, 7))
+        .apply(
+            "MyMap",
+            MapElements.into(TypeDescriptors.strings())
+                .via((Integer i) -> i == 0 ? null : "v" + i));
+
+    List<String> compositeNames = new ArrayList<>();
+    AtomicReference<String> primitiveName = new AtomicReference<>();
+    AtomicReference<DoFn<?, ?>> capturedDoFn = new AtomicReference<>();
+    p.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyMap/")) {
+              compositeNames.add(node.getFullName());
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyMap/")
+                && node.getTransform() instanceof ParDo.MultiOutput) {
+              primitiveName.set(node.getFullName());
+              capturedDoFn.set(((ParDo.MultiOutput<?, ?>) node.getTransform()).getFn());
+            }
+          }
+        });
+
+    assertThat(compositeNames, hasItem("MyMap/Map"));
+    assertEquals("MyMap/Map/ParMultiDo(Anonymous)", primitiveName.get());
+    assertThat(capturedDoFn.get(), instanceOf(DirectWindowedElementFn.class));
+
+    @SuppressWarnings("unchecked")
+    DirectWindowedElementFn<Integer, String> directFn =
+        (DirectWindowedElementFn<Integer, String>) capturedDoFn.get();
+    Context otel = Context.root().with(ContextKey.named("k"), "v");
+    WindowedValue<Integer> elem =
+        WindowedValues.of(
+            7,
+            new Instant(12345L),
+            Collections.singletonList(new IntervalWindow(new Instant(0L), new Instant(60_000L))),
+            PaneInfo.createPane(true, false, PaneInfo.Timing.ON_TIME, 0, 0),
+            "rec-1",
+            42L,
+            CausedByDrain.CAUSED_BY_DRAIN,
+            otel,
+            ValueKind.DELETE);
+
+    WindowedValue<String> out = directFn.processElementDirect(elem);
+    assertNotNull(out);
+    assertEquals("v7", out.getValue());
+    assertEquals(elem.getTimestamp(), out.getTimestamp());
+    assertEquals(new ArrayList<>(elem.getWindows()), new ArrayList<>(out.getWindows()));
+    assertEquals(elem.getPaneInfo(), out.getPaneInfo());
+    assertEquals(elem.getRecordId(), out.getRecordId());
+    assertEquals(elem.getRecordOffset(), out.getRecordOffset());
+    assertEquals(elem.causedByDrain(), out.causedByDrain());
+    assertEquals(elem.getOpenTelemetryContext(), out.getOpenTelemetryContext());
+    assertEquals(elem.getValueKind(), out.getValueKind());
+
+    WindowedValue<String> nullValueOut = directFn.processElementDirect(elem.withValue(0));
+    assertNotNull(nullValueOut);
+    assertNull(nullValueOut.getValue());
+    assertEquals(elem.getTimestamp(), nullValueOut.getTimestamp());
+    assertEquals(new ArrayList<>(elem.getWindows()), new ArrayList<>(nullValueOut.getWindows()));
+    assertEquals(elem.getPaneInfo(), nullValueOut.getPaneInfo());
+    assertEquals(elem.getRecordId(), nullValueOut.getRecordId());
+    assertEquals(elem.getRecordOffset(), nullValueOut.getRecordOffset());
+    assertEquals(elem.causedByDrain(), nullValueOut.causedByDrain());
+    assertEquals(elem.getOpenTelemetryContext(), nullValueOut.getOpenTelemetryContext());
+    assertEquals(elem.getValueKind(), nullValueOut.getValueKind());
   }
 }

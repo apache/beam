@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.transforms;
 
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.util.NameUtils.NameOverride;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -205,8 +206,14 @@ public class Filter<T> extends PTransform<PCollection<T>, PCollection<T>> {
     return input.apply(ParDo.of(new FilterDoFn())).setCoder(input.getCoder());
   }
 
-  private class FilterDoFn extends DoFn<T, T> implements DirectWindowedElementFn<T, T> {
+  private class FilterDoFn extends DoFn<T, T>
+      implements DirectWindowedElementFn<T, T>, NameOverride {
     private final ProcessFunction<T, Boolean> pred = predicate;
+
+    @Override
+    public String getNameOverride() {
+      return "Anonymous";
+    }
 
     @ProcessElement
     public void processElement(@Element T element, OutputReceiver<T> r) throws Exception {
