@@ -261,8 +261,7 @@ public class PrecombineGroupingTable<K, InputT, AccumT>
     }
   }
 
-  @VisibleForTesting
-  static class GroupingTableEntry<K, InputT, AccumT> implements Weighted {
+  private static final class GroupingTableEntry<K, InputT, AccumT> implements Weighted {
     private final Collection<? extends BoundedWindow> windows;
     private final K userKey;
     // The PGBK output will inherit the timestamp of one of its inputs.

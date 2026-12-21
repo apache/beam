@@ -557,13 +557,13 @@ public class PrecombineGroupingTableTest {
       assertEquals(2, estimator.calls);
 
       // Hit: 0 key estimates + 1 accumulator estimate.
-      table.put(valueInGlobalWindow(KV.of("A", 2)), receiver);
+      table.put(valueInGlobalWindow(KV.of("A", 7)), receiver);
       assertEquals(3, estimator.calls);
 
-      // Flush outputs and discards entry: 0 accumulator re-estimates during output compaction.
+      // Flush outputs and discards entry: compacts without re-estimating accumulator size.
       table.flush(receiver);
       assertEquals(3, estimator.calls);
-      assertThat(receiver.outputElems, containsInAnyOrder(valueInGlobalWindow(KV.of("A", 3L))));
+      assertThat(receiver.outputElems, containsInAnyOrder(valueInGlobalWindow(KV.of("A", 8L / 4))));
     }
   }
 
@@ -710,9 +710,6 @@ public class PrecombineGroupingTableTest {
     @Override
     public long estimateSize(Object element) {
       calls++;
-      if (element instanceof PrecombineGroupingTable.GroupingTableEntry) {
-        element = ((PrecombineGroupingTable.GroupingTableEntry) element).getAccumulator();
-      }
       if (element instanceof String) {
         return (long) Math.pow(10, ((String) element).length());
       } else if (element instanceof Long) {
