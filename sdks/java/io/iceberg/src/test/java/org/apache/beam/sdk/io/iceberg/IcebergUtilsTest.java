@@ -56,6 +56,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.Geography;
 import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NullType;
+import org.apache.beam.sdk.schemas.logicaltypes.SchemaLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
@@ -889,6 +890,14 @@ public class IcebergUtilsTest {
           ByteBuffer.wrap(padded, 1, 4),
           Schema.FieldType.logicalType(Geography.of()),
           bytes);
+      // a BYTES logical type gets its own Java type back
+      SchemaLogicalType schemaType = new SchemaLogicalType();
+      Schema schema = Schema.builder().addInt64Field("id").build();
+      checkRecordValueToRowValue(
+          Types.BinaryType.get(),
+          ByteBuffer.wrap(schemaType.toBaseType(schema)),
+          Schema.FieldType.logicalType(schemaType),
+          schema);
     }
 
     @Test

@@ -994,7 +994,11 @@ public class IcebergUtils {
         && type.isLogicalType(SqlTypes.DATE.getIdentifier())) {
       return DateTimeUtil.dateFromDays((Integer) icebergValue);
     } else if (icebergValue instanceof ByteBuffer) {
-      return ByteBuffers.toByteArray((ByteBuffer) icebergValue);
+      // Iceberg's binary value is the base value of a BYTES logical type, like a geometry
+      @SuppressWarnings("unchecked")
+      Schema.LogicalType<Object, byte[]> bytesType =
+          (Schema.LogicalType<Object, byte[]>) checkStateNotNull(type.getLogicalType());
+      return bytesType.toInputType(ByteBuffers.toByteArray((ByteBuffer) icebergValue));
     } else if (icebergValue instanceof OffsetDateTime) {
       OffsetDateTime odt = (OffsetDateTime) icebergValue;
       if (type.isLogicalType(SqlTypes.DATETIME.getIdentifier())) {
