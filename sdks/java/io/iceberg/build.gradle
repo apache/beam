@@ -63,16 +63,16 @@ dependencies {
     implementation "org.apache.iceberg:iceberg-parquet:$iceberg_version"
     implementation "org.apache.iceberg:iceberg-orc:$iceberg_version"
     implementation "org.apache.iceberg:iceberg-data:$iceberg_version"
-    implementation "org.apache.hadoop:hadoop-common:3.3.6"
+    implementation library.java.hadoop_common
     // Reading Parquet loads FileInputFormat, which parquet-hadoop leaves for its users to provide
-    implementation("org.apache.hadoop:hadoop-mapreduce-client-core:3.3.6") {
+    implementation(library.java.hadoop_mapreduce_client_core) {
       exclude group: "org.apache.hadoop", module: "hadoop-yarn-client"
       exclude group: "org.apache.hadoop", module: "hadoop-yarn-common"
       exclude group: "org.apache.hadoop", module: "hadoop-hdfs-client"
       exclude group: "com.google.inject.extensions", module: "guice-servlet"
       exclude group: "io.netty", module: "netty"
     }
-    permitUnusedDeclared "org.apache.hadoop:hadoop-mapreduce-client-core:3.3.6"
+    permitUnusedDeclared library.java.hadoop_mapreduce_client_core
     // TODO(https://github.com/apache/beam/issues/21156): Determine how to build without this dependency
     provided "org.immutables:value:2.8.8"
     permitUnusedDeclared "org.immutables:value:2.8.8"
@@ -82,13 +82,13 @@ dependencies {
     runtimeOnly "org.apache.iceberg:iceberg-aws-bundle:$iceberg_version"
     runtimeOnly "org.apache.iceberg:iceberg-azure:$iceberg_version"
     runtimeOnly "org.apache.iceberg:iceberg-azure-bundle:$iceberg_version"
-    runtimeOnly library.java.bigdataoss_gcs_connector
-    runtimeOnly library.java.bigdataoss_util_hadoop
+    runtimeOnly "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+    runtimeOnly "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
     runtimeOnly library.java.hadoop_client
 
     testImplementation project(":sdks:java:managed")
-    testImplementation library.java.bigdataoss_gcsio
-    testImplementation library.java.bigdataoss_util_hadoop
+    testImplementation "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+    testImplementation "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
     testImplementation "org.apache.parquet:parquet-avro:$parquet_version"
     testImplementation "org.apache.iceberg:iceberg-data:$iceberg_version"
     testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
@@ -140,15 +140,11 @@ configurations.all {
   // this PR zero-behavior-change. Bump parquet_version in a separate PR.
   resolutionStrategy.force 'org.apache.parquet:parquet-avro:1.16.0'
   resolutionStrategy.force 'org.apache.parquet:parquet-hadoop:1.16.0'
-  // TODO(https://github.com/apache/beam/issues/38515):
-  //  Remove below pins when parquet-hadoop upgrades to hadoop-common:3.4.2
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-common:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs-client:3.3.6'
-  // Delta Kernel (test only) needs the shaded client jars; keep them on the same Hadoop line.
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client-api:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client-runtime:3.3.6'
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
 }
 
 hadoopVersions.each {kv ->
@@ -162,6 +158,22 @@ hadoopVersions.each {kv ->
             force "org.apache.hadoop:hadoop-hdfs-client:$kv.value"
         }
     }
+}
+
+test {
+    // Gradle 8.14's ASM bytecode scanner cannot inspect Java 25 classfiles (major version 69) and
+    // falls back to filename matching against BeamModulePlugin's "**/Test*.class" and
+    // "**/*TestCase.class" includes. Exclude only these non-test helper/fixture classes until
+    // Beam upgrades to Gradle 9+ (ASM 9.8+).
+    exclude 'org/apache/beam/sdk/io/iceberg/TestDataWarehouse.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/TestFixtures.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/TestKms.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/catalog/hiveutils/TestHiveMetastore.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/cdc/TestChangelogTasks.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/maintenance/TestCatalog.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/maintenance/TestCatalog$*.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/maintenance/TestFileIO.class'
+    exclude 'org/apache/beam/sdk/io/iceberg/**/*$*TestCase.class'
 }
 
 task hadoopVersionsTest(group: "Verification") {

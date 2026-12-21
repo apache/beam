@@ -49,13 +49,13 @@ dependencies {
   runtimeOnly "org.apache.iceberg:iceberg-aws-bundle:$iceberg_version"
   runtimeOnly "org.apache.iceberg:iceberg-azure:$iceberg_version"
   runtimeOnly "org.apache.iceberg:iceberg-azure-bundle:$iceberg_version"
-  runtimeOnly library.java.bigdataoss_gcs_connector
-  runtimeOnly library.java.bigdataoss_util_hadoop
+  runtimeOnly "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  runtimeOnly "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
   runtimeOnly library.java.hadoop_client
 
   testImplementation project(":sdks:java:managed")
-  testImplementation library.java.bigdataoss_gcsio
-  testImplementation library.java.bigdataoss_util_hadoop
+  testImplementation "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  testImplementation "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
   testImplementation "org.apache.parquet:parquet-avro:$parquet_version"
   testImplementation "org.apache.iceberg:iceberg-data:$iceberg_version"
   testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
@@ -106,12 +106,11 @@ dependencies {
 configurations.all {
   // iceberg-core needs avro:1.12.0
   resolutionStrategy.force 'org.apache.avro:avro:1.12.0'
-  // TODO(https://github.com/apache/beam/issues/38515):
-  //  Remove below pins when parquet-hadoop upgrades to hadoop-common:3.4.2
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-common:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs-client:3.3.6'
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
 }
 
 hadoopVersions.each {kv ->
