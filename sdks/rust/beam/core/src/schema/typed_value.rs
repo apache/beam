@@ -165,8 +165,8 @@ impl TypedValue {
     ///
     /// # Errors
     ///
-    /// Returns an error if `value` does not match `field_type`, including inside nested arrays,
-    /// maps, and rows.
+    /// Returns an error if `value` is null for a non-nullable type or does not match
+    /// `field_type`, including inside nested arrays, maps, and rows.
     pub fn new(field_type: FieldType, value: Option<FieldValue>) -> Result<Self, SchemaError> {
         let proto_value = match value {
             Some(v) => Some(value_to_proto(&field_type, v)?),
@@ -187,8 +187,8 @@ impl TypedValue {
     ///
     /// # Errors
     ///
-    /// Returns an error if the stored proto value does not match `field_type` or overflows its
-    /// target numeric type.
+    /// Returns an error if the stored proto value violates `field_type` (wrong type, unexpected
+    /// null, row field count mismatch, or null map key) or overflows its target numeric type.
     pub fn value(&self) -> Result<Option<FieldValue>, SchemaError> {
         value_from_proto(&self.field_type, self.value.as_ref())
     }

@@ -19,12 +19,12 @@
 
 use std::sync::Arc;
 
-use beam_core::schema::{
-    AtomicType, FieldType, FieldValue, Row, Schema, SchemaError, SchemaOption, TypeInfo, TypedValue,
-};
+use beam_core::schema::{AtomicType, FieldType, FieldValue, Row, Schema, TypeInfo, TypedValue};
 use beam_model::pipeline as proto;
 
-use super::common::{decode_option_value, proto_atomic_type};
+use super::common::{
+    decode_option_value, nan_option_schema, proto_atomic_type, unexpected_null, value_mismatch,
+};
 
 #[test]
 fn typed_value_round_trips_all_atomic_types_and_integer_bounds() {
@@ -51,47 +51,53 @@ fn typed_value_round_trips_all_atomic_types_and_integer_bounds() {
 
 #[test]
 fn typed_value_rejects_mismatched_atomic_type_with_short_label() {
-    assert_eq!(
-        TypedValue::new(FieldType::int32(), Some(FieldValue::Int64(1))),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "INT32".to_string(),
-            actual: "INT64".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(FieldType::string(), Some(FieldValue::Bytes(vec![1, 2, 3]))),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "STRING".to_string(),
-            actual: "BYTES".to_string(),
-        })
-    );
+    let cases = [
+        (FieldType::int32(), FieldValue::Int64(1), "INT32", "INT64"),
+        (
+            FieldType::string(),
+            FieldValue::Bytes(vec![1, 2, 3]),
+            "STRING",
+            "BYTES",
+        ),
+        (
+            FieldType::int32(),
+            FieldValue::Array(Vec::new()),
+            "INT32",
+            "ARRAY",
+        ),
+        (
+            FieldType::int32(),
+            FieldValue::Map(Vec::new()),
+            "INT32",
+            "MAP",
+        ),
+    ];
+    for (field_type, value, expected, actual) in cases {
+        assert_eq!(
+            TypedValue::new(field_type, Some(value)),
+            Err(value_mismatch(expected, actual))
+        );
+    }
 }
 
 #[test]
 fn typed_value_handles_nullable_and_rejects_non_nullable_null() {
-    let nullable_int = FieldType::nullable_atomic(AtomicType::Int64);
-    let tv = TypedValue::new(nullable_int, None).expect("nullable accepts None");
+    let tv = TypedValue::new(FieldType::nullable_atomic(AtomicType::Int64), None)
+        .expect("nullable accepts None");
     assert_eq!(tv.value(), Ok(None));
 
     assert_eq!(
         TypedValue::new(FieldType::int64(), None),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64".to_string(),
-        })
+        Err(unexpected_null("INT64"))
     );
 
     let from_proto_null =
         decode_option_value(proto_atomic_type(proto::AtomicType::Int64, false), None);
-    assert_eq!(
-        from_proto_null.value(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64".to_string(),
-        })
-    );
+    assert_eq!(from_proto_null.value(), Err(unexpected_null("INT64")));
 }
 
 #[test]
-fn typed_value_round_trips_array_and_iterable_and_rejects_wrong_element() {
+fn typed_value_round_trips_array_and_iterable_and_rejects_invalid_values() {
     let element = FieldType::int32().with_nullable(true);
     let items = FieldValue::Array(vec![
         Some(FieldValue::Int32(1)),
@@ -103,58 +109,44 @@ fn typed_value_round_trips_array_and_iterable_and_rejects_wrong_element() {
         TypedValue::new(FieldType::array(element.clone()), Some(items.clone())).expect("array");
     assert_eq!(array_tv.value(), Ok(Some(items.clone())));
 
-    let iter_type = FieldType::new(TypeInfo::Iterable(Box::new(element)), false);
-    let iter_tv = TypedValue::new(iter_type, Some(items.clone())).expect("iterable");
+    let iter_tv = TypedValue::new(
+        FieldType::new(TypeInfo::Iterable(Box::new(element)), false),
+        Some(items.clone()),
+    )
+    .expect("iterable");
     assert_eq!(iter_tv.value(), Ok(Some(items)));
 
-    assert_eq!(
-        TypedValue::new(
+    let req_iter = FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false);
+    let cases = [
+        (
             FieldType::array(FieldType::string()),
-            Some(FieldValue::Int32(5)),
+            FieldValue::Int32(5),
+            value_mismatch("ARRAY<STRING>", "INT32"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "ARRAY<STRING>".to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
+        (
             FieldType::array(FieldType::string()),
-            Some(FieldValue::Array(vec![Some(FieldValue::Boolean(true))])),
+            FieldValue::Array(vec![Some(FieldValue::Boolean(true))]),
+            value_mismatch("STRING", "BOOLEAN"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "STRING".to_string(),
-            actual: "BOOLEAN".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
+        (
             FieldType::array(FieldType::int32()),
-            Some(FieldValue::Array(vec![None])),
+            FieldValue::Array(vec![None]),
+            unexpected_null("INT32"),
         ),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
-            FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
-            Some(FieldValue::Int32(5)),
+        (
+            req_iter.clone(),
+            FieldValue::Int32(5),
+            value_mismatch("ITERABLE<INT32>", "INT32"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "ITERABLE<INT32>".to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
-            FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
-            Some(FieldValue::Array(vec![None])),
+        (
+            req_iter,
+            FieldValue::Array(vec![None]),
+            unexpected_null("INT32"),
         ),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32".to_string(),
-        })
-    );
+    ];
+    for (field_type, value, expected_err) in cases {
+        assert_eq!(TypedValue::new(field_type, Some(value)), Err(expected_err));
+    }
 }
 
 #[test]
@@ -167,55 +159,35 @@ fn typed_value_round_trips_map_and_rejects_invalid_entries() {
     let tv = TypedValue::new(map_type, Some(map_val.clone())).expect("map");
     assert_eq!(tv.value(), Ok(Some(map_val)));
 
-    assert_eq!(
-        TypedValue::new(
-            FieldType::map(FieldType::string(), FieldType::int64()),
-            Some(FieldValue::Map(vec![(FieldValue::from("a"), None)])),
+    let req_map = FieldType::map(FieldType::string(), FieldType::int64());
+    let cases = [
+        (
+            FieldValue::Map(vec![(FieldValue::from("a"), None)]),
+            unexpected_null("INT64"),
         ),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
-            FieldType::map(FieldType::string(), FieldType::int64()),
-            Some(FieldValue::Map(vec![(
-                FieldValue::Int32(1),
-                Some(FieldValue::Int64(2)),
-            )])),
+        (
+            FieldValue::Map(vec![(FieldValue::Int32(1), Some(FieldValue::Int64(2)))]),
+            value_mismatch("STRING", "INT32"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "STRING".to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
-            FieldType::map(FieldType::string(), FieldType::int64()),
-            Some(FieldValue::Map(vec![(
-                FieldValue::from("k"),
-                Some(FieldValue::from("v")),
-            )])),
+        (
+            FieldValue::Map(vec![(FieldValue::from("k"), Some(FieldValue::from("v")))]),
+            value_mismatch("INT64", "STRING"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "INT64".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(
-            FieldType::map(FieldType::string(), FieldType::int64()),
-            Some(FieldValue::from("not-a-map")),
+        (
+            FieldValue::from("not-a-map"),
+            value_mismatch("MAP<STRING, INT64>", "STRING"),
         ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "MAP<STRING, INT64>".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
+    ];
+    for (value, expected_err) in cases {
+        assert_eq!(
+            TypedValue::new(req_map.clone(), Some(value)),
+            Err(expected_err)
+        );
+    }
 }
 
 #[test]
-fn typed_value_round_trips_nested_row_and_rejects_schema_or_field_mismatch() {
+fn typed_value_round_trips_nested_row_and_rejects_invalid_rows() {
     let inner = Arc::new(
         Schema::builder()
             .field("precision", FieldType::int32())
@@ -227,100 +199,70 @@ fn typed_value_round_trips_nested_row_and_rejects_schema_or_field_mismatch() {
         .with_null()
         .build()
         .expect("row");
-    let tv = TypedValue::new(
-        FieldType::row(Arc::clone(&inner)),
-        Some(FieldValue::Row(row.clone())),
-    )
-    .expect("row typed value");
-    assert_eq!(tv.value(), Ok(Some(FieldValue::Row(row.clone()))));
 
-    // A distinct Arc with an equal Schema must also match by structural equality.
-    let equal_schema = Arc::new((*inner).clone());
-    let tv_structural = TypedValue::new(
-        FieldType::row(equal_schema),
-        Some(FieldValue::Row(row.clone())),
+    // Matches both shared Arc<Schema> and a distinct Arc holding an equal Schema.
+    for target in [Arc::clone(&inner), Arc::new((*inner).clone())] {
+        let tv = TypedValue::new(FieldType::row(target), Some(FieldValue::Row(row.clone())))
+            .expect("row typed value");
+        assert_eq!(tv.value(), Ok(Some(FieldValue::Row(row.clone()))));
+    }
+
+    let nan_schema = nan_option_schema();
+    let nan_row = Row::builder(Arc::clone(&nan_schema))
+        .with_value(42i64)
+        .build()
+        .expect("row");
+    let nan_tv = TypedValue::new(
+        FieldType::row(nan_schema),
+        Some(FieldValue::Row(nan_row.clone())),
     )
-    .expect("equal distinct Arc<Schema> matches");
-    assert_eq!(tv_structural.value(), Ok(Some(FieldValue::Row(row))));
+    .expect("shared Arc<Schema> with NaN option must match by pointer");
+    assert_eq!(nan_tv.value(), Ok(Some(FieldValue::Row(nan_row))));
 
     let other_schema = Arc::new(Schema::builder().field("x", FieldType::int64()).build());
     let wrong_row = Row::builder(other_schema)
         .with_value(1i64)
         .build()
         .expect("other row");
-    let expected_row_type = FieldType::row(Arc::clone(&inner));
-    assert_eq!(
-        TypedValue::new(expected_row_type.clone(), Some(FieldValue::Row(wrong_row))),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: expected_row_type.to_string(),
-            actual: "ROW".to_string(),
-        })
-    );
-    assert_eq!(
-        TypedValue::new(expected_row_type.clone(), Some(FieldValue::Int32(1))),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: expected_row_type.to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
-
     let mismatched_inner = Row::new(
         Arc::clone(&inner),
         vec![Some(FieldValue::from("bad")), None],
     )
     .expect("Row::new");
-    assert_eq!(
-        TypedValue::new(
-            FieldType::row(Arc::clone(&inner)),
-            Some(FieldValue::Row(mismatched_inner)),
-        ),
-        Err(SchemaError::ValueTypeMismatch {
-            expected: "INT32".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-
     let null_inner = Row::new(Arc::clone(&inner), vec![None, None]).expect("Row::new");
-    assert_eq!(
-        TypedValue::new(FieldType::row(inner), Some(FieldValue::Row(null_inner))),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32".to_string(),
-        })
-    );
-}
 
-#[test]
-fn typed_value_nested_row_accepts_shared_arc_schema_with_nan_option() {
-    let nan_opt = SchemaOption::new(
-        "nan",
-        TypedValue::new(FieldType::double(), Some(FieldValue::Double(f64::NAN))).expect("nan"),
-    );
-    let schema = Arc::new(
-        Schema::builder()
-            .field("id", FieldType::int64())
-            .option(nan_opt)
-            .build(),
-    );
-    let row = Row::builder(Arc::clone(&schema))
-        .with_value(42i64)
-        .build()
-        .expect("row");
-    let tv = TypedValue::new(FieldType::row(schema), Some(FieldValue::Row(row.clone())))
-        .expect("shared Arc<Schema> with NaN option must match by pointer");
-    assert_eq!(tv.value(), Ok(Some(FieldValue::Row(row))));
+    let expected_row_type = FieldType::row(inner);
+    let cases = [
+        (
+            FieldValue::Row(wrong_row),
+            value_mismatch(&expected_row_type.to_string(), "ROW"),
+        ),
+        (
+            FieldValue::Int32(1),
+            value_mismatch(&expected_row_type.to_string(), "INT32"),
+        ),
+        (
+            FieldValue::Row(mismatched_inner),
+            value_mismatch("INT32", "STRING"),
+        ),
+        (FieldValue::Row(null_inner), unexpected_null("INT32")),
+    ];
+    for (value, expected_err) in cases {
+        assert_eq!(
+            TypedValue::new(expected_row_type.clone(), Some(value)),
+            Err(expected_err)
+        );
+    }
 }
 
 #[test]
 fn typed_value_round_trips_nested_logical_and_row_representation() {
-    let simple_logical = FieldType::logical(
+    let simple = FieldType::logical(
         "beam:logical_type:fixed_char:v1",
         Vec::new(),
         FieldType::string(),
     );
-    let tv = TypedValue::new(simple_logical, Some(FieldValue::from("abc"))).expect("logical");
-    assert_eq!(tv.value(), Ok(Some(FieldValue::from("abc"))));
-
-    let nested_logical = FieldType::logical(
+    let nested = FieldType::logical(
         "beam:logical_type:outer:v1",
         Vec::new(),
         FieldType::logical(
@@ -329,8 +271,14 @@ fn typed_value_round_trips_nested_logical_and_row_representation() {
             FieldType::string(),
         ),
     );
-    let tv_nested = TypedValue::new(nested_logical, Some(FieldValue::from("deep"))).expect("nest");
-    assert_eq!(tv_nested.value(), Ok(Some(FieldValue::from("deep"))));
+    for (field_type, text) in [(simple.clone(), "abc"), (nested, "deep")] {
+        let tv = TypedValue::new(field_type, Some(FieldValue::from(text))).expect("logical");
+        assert_eq!(tv.value(), Ok(Some(FieldValue::from(text))));
+    }
+    assert_eq!(
+        TypedValue::new(simple, Some(FieldValue::Int32(1))),
+        Err(value_mismatch("STRING", "INT32"))
+    );
 
     let repr_schema = Arc::new(
         Schema::builder()

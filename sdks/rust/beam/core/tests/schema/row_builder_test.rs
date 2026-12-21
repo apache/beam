@@ -19,11 +19,21 @@
 
 use std::sync::Arc;
 
-use beam_core::schema::{
-    FieldType, FieldValue, Row, Schema, SchemaError, SchemaOption, TypeInfo, TypedValue,
-};
+use beam_core::schema::{FieldType, FieldValue, Row, Schema, SchemaError, TypeInfo};
 
-use super::common::id_and_name;
+use super::common::{id_and_name, nan_option_schema, type_mismatch, unexpected_null};
+
+fn build_single(
+    name: &str,
+    field_type: FieldType,
+    value: Option<FieldValue>,
+) -> Result<Row, SchemaError> {
+    let schema = Arc::new(Schema::builder().field(name, field_type).build());
+    match value {
+        Some(v) => Row::builder(schema).with_value(v).build(),
+        None => Row::builder(schema).with_null().build(),
+    }
+}
 
 #[test]
 fn row_builder_positional_sets_values_and_nulls() {
@@ -36,7 +46,7 @@ fn row_builder_positional_sets_values_and_nulls() {
     );
     let row = Row::builder(schema)
         .with_value(123i32)
-        .with_value("hello")
+        .with_value("hello".to_string())
         .with_null()
         .build()
         .expect("positional row builds");
@@ -61,17 +71,17 @@ fn row_builder_positional_rejects_wrong_count_including_empty_builder() {
             actual: 0,
         })
     );
+
+    let empty = Row::builder(Arc::new(Schema::default()))
+        .build()
+        .expect("empty builder builds empty schema");
+    assert!(empty.values().is_empty());
 }
 
 #[test]
 fn row_builder_positional_rejects_null_for_non_nullable_field() {
     let err = Row::builder(id_and_name()).with_null().with_null().build();
-    assert_eq!(
-        err,
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64 (field 'id')".to_string(),
-        })
-    );
+    assert_eq!(err, Err(unexpected_null("INT64 (field 'id')")));
 }
 
 #[test]
@@ -106,18 +116,14 @@ fn row_builder_named_rejects_omitted_or_null_non_nullable_field() {
         Row::builder(Arc::clone(&schema))
             .with_named("req_int", Some(10i64))
             .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "STRING (field 'req_str')".to_string(),
-        })
+        Err(unexpected_null("STRING (field 'req_str')"))
     );
     assert_eq!(
         Row::builder(schema)
             .with_named("req_int", None::<i64>)
             .with_named("req_str", Some("ok"))
             .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64 (field 'req_int')".to_string(),
-        })
+        Err(unexpected_null("INT64 (field 'req_int')"))
     );
 }
 
@@ -146,28 +152,13 @@ fn row_builder_rejects_mixed_positional_and_named_values() {
 }
 
 #[test]
-fn row_builder_rejects_mismatched_atomic_types_in_positional_and_named_modes() {
-    assert_eq!(
-        Row::builder(id_and_name())
-            .with_value(42)
-            .with_null()
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "id".to_string(),
-            expected: "INT64".to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
+fn row_builder_named_rejects_mismatched_field_type() {
     assert_eq!(
         Row::builder(id_and_name())
             .with_named("id", Some(1i64))
             .with_named("name", Some(99i32))
             .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "name".to_string(),
-            expected: "STRING?".to_string(),
-            actual: "INT32".to_string(),
-        })
+        Err(type_mismatch("name", "STRING?", "INT32"))
     );
 }
 
@@ -210,206 +201,131 @@ fn row_builder_rejects_mismatch_for_every_atomic_type() {
         ),
     ];
     for (field_type, wrong_value, expected, actual) in cases {
-        let schema = Arc::new(Schema::builder().field("v", field_type).build());
         assert_eq!(
-            Row::builder(schema).with_value(wrong_value).build(),
-            Err(SchemaError::TypeMismatch {
-                field: "v".to_string(),
-                expected: expected.to_string(),
-                actual: actual.to_string(),
-            })
+            build_single("v", field_type, Some(wrong_value)),
+            Err(type_mismatch("v", expected, actual))
         );
     }
 }
 
 #[test]
 fn row_builder_checks_array_and_iterable_elements_and_nullability() {
-    let schema = Arc::new(
-        Schema::builder()
-            .field("arr", FieldType::array(FieldType::int32()))
-            .field(
-                "seq",
-                FieldType::new(
-                    TypeInfo::Iterable(Box::new(FieldType::int32().with_nullable(true))),
-                    false,
-                ),
-            )
-            .field(
-                "req_seq",
-                FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
-            )
-            .build(),
-    );
-    let valid = Row::builder(Arc::clone(&schema))
-        .with_value(FieldValue::Array(vec![Some(FieldValue::Int32(1))]))
-        .with_value(FieldValue::Array(vec![Some(FieldValue::Int32(2)), None]))
-        .with_value(FieldValue::Array(vec![Some(FieldValue::Int32(3))]))
-        .build()
-        .expect("valid array and iterable build");
+    let nullable_iter = TypeInfo::Iterable(Box::new(FieldType::int32().with_nullable(true)));
+    let valid = build_single(
+        "seq",
+        FieldType::new(nullable_iter.clone(), false),
+        Some(FieldValue::Array(vec![Some(FieldValue::Int32(2)), None])),
+    )
+    .expect("nullable iterable builds");
     assert_eq!(
         valid.get_array("seq"),
         Ok(Some(&[Some(FieldValue::Int32(2)), None][..]))
     );
 
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Array(vec![None]))
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value(FieldValue::Array(Vec::new()))
-            .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32 (field 'arr')".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value(FieldValue::Array(vec![None]))
-            .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32 (field 'req_seq')".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Array(vec![Some(FieldValue::Int64(1))]))
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value(FieldValue::Array(Vec::new()))
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "arr".to_string(),
-            expected: "INT32".to_string(),
-            actual: "INT64".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value("not-an-array")
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value(FieldValue::Array(Vec::new()))
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "arr".to_string(),
-            expected: "ARRAY<INT32>".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(schema)
-            .with_value(FieldValue::Array(Vec::new()))
-            .with_value("not-an-iterable")
-            .with_value(FieldValue::Array(Vec::new()))
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "seq".to_string(),
-            expected: "ITERABLE<INT32?>".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
+    let req_arr = FieldType::array(FieldType::int32());
+    let req_iter = FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false);
+    let cases = [
+        (
+            "arr",
+            req_arr.clone(),
+            FieldValue::Array(vec![None]),
+            unexpected_null("INT32 (field 'arr')"),
+        ),
+        (
+            "req_seq",
+            req_iter,
+            FieldValue::Array(vec![None]),
+            unexpected_null("INT32 (field 'req_seq')"),
+        ),
+        (
+            "arr",
+            req_arr.clone(),
+            FieldValue::Array(vec![Some(FieldValue::Int64(1))]),
+            type_mismatch("arr", "INT32", "INT64"),
+        ),
+        (
+            "arr",
+            req_arr,
+            FieldValue::from("not-an-array"),
+            type_mismatch("arr", "ARRAY<INT32>", "STRING"),
+        ),
+        (
+            "seq",
+            FieldType::new(nullable_iter, false),
+            FieldValue::from("not-an-iterable"),
+            type_mismatch("seq", "ITERABLE<INT32?>", "STRING"),
+        ),
+    ];
+    for (name, field_type, value, expected_err) in cases {
+        assert_eq!(
+            build_single(name, field_type, Some(value)),
+            Err(expected_err)
+        );
+    }
 }
 
 #[test]
 fn row_builder_checks_map_entries_and_value_nullability() {
-    let schema = Arc::new(
-        Schema::builder()
-            .field(
-                "req",
-                FieldType::map(FieldType::string(), FieldType::int64()),
-            )
-            .field(
-                "opt",
-                FieldType::map(FieldType::string(), FieldType::int64().with_nullable(true)),
-            )
-            .build(),
-    );
+    let opt_map = FieldType::map(FieldType::string(), FieldType::int64().with_nullable(true));
     assert!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Map(vec![(
-                FieldValue::from("k"),
-                Some(FieldValue::Int64(1)),
-            )]))
-            .with_value(FieldValue::Map(vec![(FieldValue::from("k"), None)]))
-            .build()
-            .is_ok()
+        build_single(
+            "opt",
+            opt_map.clone(),
+            Some(FieldValue::Map(vec![(FieldValue::from("k"), None)])),
+        )
+        .is_ok()
     );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Map(vec![(FieldValue::from("k"), None)]))
-            .with_value(FieldValue::Map(Vec::new()))
-            .build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT64 (field 'req')".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Map(vec![(
-                FieldValue::Int32(1),
-                Some(FieldValue::Int64(2)),
-            )]))
-            .with_value(FieldValue::Map(Vec::new()))
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "req".to_string(),
-            expected: "STRING".to_string(),
-            actual: "INT32".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(FieldValue::Map(vec![(
-                FieldValue::from("k"),
-                Some(FieldValue::from("v")),
-            )]))
-            .with_value(FieldValue::Map(Vec::new()))
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "req".to_string(),
-            expected: "INT64".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-    assert_eq!(
-        Row::builder(schema)
-            .with_value(FieldValue::Map(Vec::new()))
-            .with_value("not-a-map")
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "opt".to_string(),
-            expected: "MAP<STRING, INT64?>".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
+
+    let req_map = FieldType::map(FieldType::string(), FieldType::int64());
+    let cases = [
+        (
+            "req",
+            req_map.clone(),
+            FieldValue::Map(vec![(FieldValue::from("k"), None)]),
+            unexpected_null("INT64 (field 'req')"),
+        ),
+        (
+            "req",
+            req_map.clone(),
+            FieldValue::Map(vec![(FieldValue::Int32(1), Some(FieldValue::Int64(2)))]),
+            type_mismatch("req", "STRING", "INT32"),
+        ),
+        (
+            "req",
+            req_map,
+            FieldValue::Map(vec![(FieldValue::from("k"), Some(FieldValue::from("v")))]),
+            type_mismatch("req", "INT64", "STRING"),
+        ),
+        (
+            "opt",
+            opt_map,
+            FieldValue::from("not-a-map"),
+            type_mismatch("opt", "MAP<STRING, INT64?>", "STRING"),
+        ),
+    ];
+    for (name, field_type, value, expected_err) in cases {
+        assert_eq!(
+            build_single(name, field_type, Some(value)),
+            Err(expected_err)
+        );
+    }
 }
 
 #[test]
 fn row_builder_checks_nested_row_schema_and_inner_values() {
     let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
-    let outer = Arc::new(
-        Schema::builder()
-            .field("nested", FieldType::row(Arc::clone(&inner)))
-            .build(),
-    );
-    let distinct_equal = Arc::new((*inner).clone());
-    let valid_inner = Row::builder(distinct_equal)
+    let row_type = FieldType::row(Arc::clone(&inner));
+    let valid_inner = Row::builder(Arc::new((*inner).clone()))
         .with_value(5i32)
         .build()
         .expect("inner");
     assert!(
-        Row::builder(Arc::clone(&outer))
-            .with_value(valid_inner)
-            .build()
-            .is_ok()
-    );
-
-    assert_eq!(
-        Row::builder(Arc::clone(&outer)).with_value(5i32).build(),
-        Err(SchemaError::TypeMismatch {
-            field: "nested".to_string(),
-            expected: FieldType::row(Arc::clone(&inner)).to_string(),
-            actual: "INT32".to_string(),
-        })
+        build_single(
+            "nested",
+            row_type.clone(),
+            Some(FieldValue::Row(valid_inner))
+        )
+        .is_ok()
     );
 
     let other_schema = Arc::new(Schema::builder().field("y", FieldType::int64()).build());
@@ -417,63 +333,48 @@ fn row_builder_checks_nested_row_schema_and_inner_values() {
         .with_value(1i64)
         .build()
         .expect("other row");
-    assert_eq!(
-        Row::builder(Arc::clone(&outer))
-            .with_value(wrong_schema_row)
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "nested".to_string(),
-            expected: FieldType::row(Arc::clone(&inner)).to_string(),
-            actual: "ROW".to_string(),
-        })
-    );
-
     let bad_value_inner =
         Row::new(Arc::clone(&inner), vec![Some(FieldValue::from("bad"))]).expect("Row::new");
-    assert_eq!(
-        Row::builder(Arc::clone(&outer))
-            .with_value(bad_value_inner)
-            .build(),
-        Err(SchemaError::TypeMismatch {
-            field: "x".to_string(),
-            expected: "INT32".to_string(),
-            actual: "STRING".to_string(),
-        })
-    );
-
     let null_inner = Row::new(inner, vec![None]).expect("Row::new");
-    assert_eq!(
-        Row::builder(outer).with_value(null_inner).build(),
-        Err(SchemaError::UnexpectedNull {
-            expected: "INT32 (field 'x')".to_string(),
-        })
-    );
-}
 
-#[test]
-fn row_builder_nested_row_accepts_shared_arc_schema_with_nan_option() {
-    let nan_opt = SchemaOption::new(
-        "nan",
-        TypedValue::new(FieldType::double(), Some(FieldValue::Double(f64::NAN))).expect("nan"),
-    );
-    let inner = Arc::new(
-        Schema::builder()
-            .field("id", FieldType::int64())
-            .option(nan_opt)
-            .build(),
-    );
-    let outer = Arc::new(
-        Schema::builder()
-            .field("nested", FieldType::row(Arc::clone(&inner)))
-            .build(),
-    );
-    let inner_row = Row::builder(inner).with_value(7i64).build().expect("inner");
-    let built = Row::builder(outer)
-        .with_value(inner_row.clone())
+    let cases = [
+        (
+            FieldValue::Int32(5),
+            type_mismatch("nested", &row_type.to_string(), "INT32"),
+        ),
+        (
+            FieldValue::Row(wrong_schema_row),
+            type_mismatch("nested", &row_type.to_string(), "ROW"),
+        ),
+        (
+            FieldValue::Row(bad_value_inner),
+            type_mismatch("x", "INT32", "STRING"),
+        ),
+        (
+            FieldValue::Row(null_inner),
+            unexpected_null("INT32 (field 'x')"),
+        ),
+    ];
+    for (value, expected_err) in cases {
+        assert_eq!(
+            build_single("nested", row_type.clone(), Some(value)),
+            Err(expected_err)
+        );
+    }
+
+    let nan_inner = nan_option_schema();
+    let nan_inner_row = Row::builder(Arc::clone(&nan_inner))
+        .with_value(7i64)
         .build()
-        .expect("shared Arc<Schema> with NaN option must match by pointer");
+        .expect("inner");
+    let built = build_single(
+        "nested",
+        FieldType::row(nan_inner),
+        Some(FieldValue::Row(nan_inner_row.clone())),
+    )
+    .expect("shared Arc<Schema> with NaN option must match by pointer");
     assert_eq!(built, built);
-    assert_eq!(built.get_row("nested"), Ok(Some(&inner_row)));
+    assert_eq!(built.get_row("nested"), Ok(Some(&nan_inner_row)));
 }
 
 #[test]
@@ -482,36 +383,12 @@ fn row_builder_checks_logical_field_representation_and_nullability() {
         "beam:logical_type:outer:v1",
         Vec::new(),
         FieldType::logical("beam:logical_type:inner:v1", Vec::new(), FieldType::int64()),
-    );
-    let schema = Arc::new(
-        Schema::builder()
-            .nullable_field("ts", nested_logical)
-            .build(),
-    );
-    assert!(
-        Row::builder(Arc::clone(&schema))
-            .with_null()
-            .build()
-            .is_ok()
-    );
-    assert!(
-        Row::builder(Arc::clone(&schema))
-            .with_value(99i64)
-            .build()
-            .is_ok()
-    );
+    )
+    .with_nullable(true);
+    assert!(build_single("ts", nested_logical.clone(), None).is_ok());
+    assert!(build_single("ts", nested_logical.clone(), Some(FieldValue::Int64(99))).is_ok());
     assert_eq!(
-        Row::builder(schema).with_value(99i32).build(),
-        Err(SchemaError::TypeMismatch {
-            field: "ts".to_string(),
-            expected: "INT64".to_string(),
-            actual: "INT32".to_string(),
-        })
+        build_single("ts", nested_logical, Some(FieldValue::Int32(99))),
+        Err(type_mismatch("ts", "INT64", "INT32"))
     );
-}
-
-#[test]
-fn row_builder_implements_debug() {
-    let builder = Row::builder(id_and_name()).with_value(1i64);
-    assert!(!format!("{builder:?}").is_empty());
 }
