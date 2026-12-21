@@ -59,6 +59,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UnknownLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
@@ -396,6 +397,10 @@ public class SchemaTranslationTest {
           .add(simpleRow(FieldType.logicalType(new PortableNullArgLogicalType()), "str"))
           .add(simpleRow(FieldType.logicalType(new DateTime()), LocalDateTime.of(2000, 1, 3, 3, 1)))
           .add(simpleRow(FieldType.logicalType(SqlTypes.DATE), LocalDate.of(2000, 1, 3)))
+          .add(
+              simpleRow(
+                  FieldType.logicalType(SqlTypes.VARIANT),
+                  Variant.of(new byte[] {0x01, 0x00, 0x00}, new byte[] {0x0c, 42})))
           .add(simpleNullRow(FieldType.STRING))
           .add(simpleNullRow(FieldType.INT32))
           .add(simpleNullRow(FieldType.map(FieldType.STRING, FieldType.INT32)))
@@ -403,6 +408,7 @@ public class SchemaTranslationTest {
           .add(simpleNullRow(FieldType.row(row.getSchema())))
           .add(simpleNullRow(FieldType.logicalType(new PortableNullArgLogicalType())))
           .add(simpleNullRow(FieldType.logicalType(new DateTime())))
+          .add(simpleNullRow(FieldType.logicalType(SqlTypes.VARIANT)))
           .add(simpleNullRow(FieldType.DECIMAL))
           .add(simpleNullRow(FieldType.DATETIME))
           .build();
@@ -516,6 +522,7 @@ public class SchemaTranslationTest {
           .add(FieldType.logicalType(Geography.of("EPSG:4326")))
           .add(FieldType.logicalType(Geography.of("EPSG:4326", Geography.EdgeAlgorithm.VINCENTY)))
           .add(FieldType.logicalType(new NullType()))
+          .add(FieldType.logicalType(SqlTypes.VARIANT))
           .add(FieldType.logicalType(new PortableNullArgLogicalType()))
           .add(FieldType.logicalType(new NullArgumentLogicalType()))
           .build();
