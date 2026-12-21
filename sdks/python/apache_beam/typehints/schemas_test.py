@@ -130,6 +130,14 @@ class ComplexSchema(NamedTuple):
   var_tuple: tuple[np.int64, ...]
 
 
+def _bool_flag_option(name: str) -> schema_pb2.Option:
+  return schema_pb2.Option(
+      name=name,
+      type=schema_pb2.FieldType(atomic_type=schema_pb2.BOOLEAN),
+      value=schema_pb2.FieldValue(
+          atomic_value=schema_pb2.AtomicTypeValue(boolean=True)))
+
+
 def get_test_beam_fieldtype_protos():
   all_nonoptional_primitives = [
       schema_pb2.FieldType(atomic_type=typ)
@@ -212,7 +220,7 @@ def get_test_beam_fieldtype_protos():
                       for i, typ in enumerate(all_primitives)
                   ],
                   options=[
-                      schema_pb2.Option(name='a_flag'),
+                      _bool_flag_option('a_flag'),
                       schema_pb2.Option(
                           name='a_byte',
                           type=schema_pb2.FieldType(
@@ -302,7 +310,7 @@ def get_test_beam_fieldtype_protos():
                           name='field%d' % i,
                           type=typ,
                           options=[
-                              schema_pb2.Option(name='a_flag'),
+                              _bool_flag_option('a_flag'),
                               schema_pb2.Option(
                                   name='a_str',
                                   type=schema_pb2.FieldType(
@@ -324,14 +332,13 @@ def get_test_beam_fieldtype_protos():
                                                   atomic_type=schema_pb2.INT64,
                                               ),
                                               options=[
-                                                  schema_pb2.Option(
-                                                      name='a_nested_field_flag'
-                                                  ),
+                                                  _bool_flag_option(
+                                                      'a_nested_field_flag'),
                                               ]),
                                       ],
                                       options=[
-                                          schema_pb2.Option(
-                                              name='a_nested_schema_flag'),
+                                          _bool_flag_option(
+                                              'a_nested_schema_flag'),
                                           schema_pb2.Option(
                                               name='a_str',
                                               type=schema_pb2.FieldType(
@@ -527,7 +534,7 @@ class SchemaTest(unittest.TestCase):
                                                field_options={
                                                    'foo': [
                                                        ('some_metadata', 123),
-                                                       ('some_flag', None)
+                                                       ('some_flag', True)
                                                    ]
                                                }))
 
@@ -543,9 +550,140 @@ class SchemaTest(unittest.TestCase):
             value=schema_pb2.FieldValue(
                 atomic_value=schema_pb2.AtomicTypeValue(int64=123)),
         ),
-        schema_pb2.Option(name='some_flag')
+        schema_pb2.Option(
+            name='some_flag',
+            type=schema_pb2.FieldType(atomic_type=schema_pb2.BOOLEAN),
+            value=schema_pb2.FieldValue(
+                atomic_value=schema_pb2.AtomicTypeValue(boolean=True)),
+        )
     ]
     self.assertEqual(list(field.options), expected)
+
+  def test_option_none_value_rejected(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Schema option 'some_flag' cannot have value None.*pass a boolean "
+        r"value instead \(e\.g\. \('some_flag', True\)\)"):
+      schemas.option_to_runner_api(('some_flag', None))
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Schema option 'schema_flag' cannot have value None.*'schema_flag', "
+        r"True"):
+      row_type.RowTypeConstraint.from_fields([('foo', np.int8)],
+                                             schema_options=[
+                                                 ('schema_flag', None)
+                                             ])
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Schema option 'field_flag' cannot have value None.*'field_flag', "
+        r"True"):
+      row_type.RowTypeConstraint.from_fields(
+          [('foo', np.int8)], field_options={'foo': [('field_flag', None)]})
+
+  def test_legacy_typeless_option_from_runner_api_normalized_to_true(self):
+    self.assertEqual(
+        schemas.option_from_runner_api(schema_pb2.Option(name='legacy_flag')),
+        ('legacy_flag', True))
+
+    nested_schema = schema_pb2.Schema(
+        id='a-legacy-nested-typeless-flag-schema',
+        fields=[
+            schema_pb2.Field(
+                name='inner',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.STRING),
+                options=[schema_pb2.Option(name='legacy_nested_field_flag')],
+            ),
+        ],
+        options=[schema_pb2.Option(name='legacy_nested_schema_flag')],
+    )
+    legacy_schema = schema_pb2.Schema(
+        id='a-legacy-typeless-flag-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='legacy_field_flag')],
+            ),
+            schema_pb2.Field(
+                name='items',
+                type=schema_pb2.FieldType(
+                    array_type=schema_pb2.ArrayType(
+                        element_type=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=nested_schema)))),
+            ),
+        ],
+        options=[schema_pb2.Option(name='legacy_schema_flag')],
+    )
+    legacy_schema_proto = schema_pb2.FieldType(
+        row_type=schema_pb2.RowType(schema=legacy_schema))
+
+    # Shared-registry roundtrip when named_tuple_from_schema runs first.
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, legacy_schema.id, None)
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, nested_schema.id, None)
+    shared_registry = SchemaTypeRegistry()
+    schemas.named_tuple_from_schema(
+        legacy_schema, schema_registry=shared_registry)
+    # Caller proto must not be mutated in place.
+    self.assertFalse(legacy_schema.options[0].HasField('type'))
+    self.assertFalse(legacy_schema.fields[0].options[0].HasField('type'))
+    self.assertFalse(
+        legacy_schema.fields[1].type.array_type.element_type.row_type.schema.
+        options[0].HasField('type'))
+
+    rtc = typing_from_runner_api(
+        legacy_schema_proto, schema_registry=shared_registry)
+    self.assertEqual(rtc.schema_options, [('legacy_schema_flag', True)])
+    self.assertEqual(rtc.field_options('foo'), [('legacy_field_flag', True)])
+
+    reencoded = typing_to_runner_api(rtc, schema_registry=shared_registry)
+    self.assertEqual(
+        list(reencoded.row_type.schema.options),
+        [_bool_flag_option('legacy_schema_flag')])
+    self.assertEqual(
+        list(reencoded.row_type.schema.fields[0].options),
+        [_bool_flag_option('legacy_field_flag')])
+    reencoded_nested = (
+        reencoded.row_type.schema.fields[1].type.array_type.element_type.
+        row_type.schema)
+    self.assertEqual(
+        list(reencoded_nested.options),
+        [_bool_flag_option('legacy_nested_schema_flag')])
+    self.assertEqual(
+        list(reencoded_nested.fields[0].options),
+        [_bool_flag_option('legacy_nested_field_flag')])
+
+    # RowCoder(legacy_schema) normalizes self.schema, wire proto, and equality.
+    from apache_beam.coders import row_coder
+    coder_schema_id = 'a-legacy-row-coder-typeless-flag-schema'
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, coder_schema_id, None)
+    coder_legacy_schema = schema_pb2.Schema()
+    coder_legacy_schema.CopyFrom(legacy_schema)
+    coder_legacy_schema.id = coder_schema_id
+    coder = row_coder.RowCoder(coder_legacy_schema)
+    self.assertFalse(coder_legacy_schema.options[0].HasField('type'))
+    self.assertEqual(
+        list(coder.schema.options), [_bool_flag_option('legacy_schema_flag')])
+    self.assertEqual(
+        list(coder.schema.fields[0].options),
+        [_bool_flag_option('legacy_field_flag')])
+    _, wire_schema, _ = coder.to_runner_api_parameter(None)
+    self.assertEqual(
+        list(wire_schema.options), [_bool_flag_option('legacy_schema_flag')])
+    reencoded_coder_schema = schemas.schema_from_element_type(
+        coder.to_type_hint())
+    self.assertEqual(
+        list(reencoded_coder_schema.options),
+        [_bool_flag_option('legacy_schema_flag')])
+    self.assertEqual(
+        list(reencoded_coder_schema.fields[0].options),
+        [_bool_flag_option('legacy_field_flag')])
+    roundtrip_coder = row_coder.RowCoder.from_type_hint(
+        coder.to_type_hint(), None)
+    self.assertEqual(coder, roundtrip_coder)
+    self.assertEqual(hash(coder), hash(roundtrip_coder))
 
   def test_row_type_constraint_to_schema_with_field_descriptions(self):
     row_type_with_options = row_type.RowTypeConstraint.from_fields(

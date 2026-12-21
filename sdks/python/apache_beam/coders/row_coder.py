@@ -43,6 +43,7 @@ from apache_beam.typehints import row_type
 from apache_beam.typehints.schemas import PYTHON_ANY_URN
 from apache_beam.typehints.schemas import LogicalType
 from apache_beam.typehints.schemas import _downgrade_proto_schema
+from apache_beam.typehints.schemas import _normalize_legacy_schema_options
 from apache_beam.typehints.schemas import named_tuple_from_schema
 from apache_beam.typehints.schemas import schema_from_element_type
 from apache_beam.utils import proto_utils
@@ -63,7 +64,7 @@ class RowCoder(FastCoder):
         representation of the schema of the data that the RowCoder will be used
         to encode/decode.
     """
-    self.schema = schema
+    self.schema = _normalize_legacy_schema_options(schema)
 
     # Eagerly generate type hint to escalate any issues with the Schema proto
     self._type_hint = named_tuple_from_schema(self.schema)
