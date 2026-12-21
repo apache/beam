@@ -58,11 +58,11 @@ public interface SchemaTransformProvider {
    *
    * <p>{@link TypedSchemaTransformProvider#from(Row)} automatically attaches this provider's
    * identifier and configuration {@link Row} via {@link
-   * SchemaTransform#withSchemaTransformMetadata(String, Row)} so pipeline translation preserves the
-   * {@code SchemaTransformPayload}. Direct {@link SchemaTransformProvider} implementations that do
-   * not register a dedicated {@link SchemaTransformTranslation.SchemaTransformPayloadTranslator}
-   * may call {@link SchemaTransform#withSchemaTransformMetadata(String, Row)} on the returned
-   * transform for the same behavior in direct Java pipelines.
+   * SchemaTransform#setTransformMetadata(String, Row)} so pipeline translation preserves the {@code
+   * SchemaTransformPayload}. Direct {@link SchemaTransformProvider} implementations that do not
+   * register a dedicated {@link SchemaTransformTranslation.SchemaTransformPayloadTranslator} may
+   * call {@link SchemaTransform#setTransformMetadata(String, Row)} on the returned transform for
+   * the same behavior in direct Java pipelines.
    */
   SchemaTransform from(Row configuration);
 

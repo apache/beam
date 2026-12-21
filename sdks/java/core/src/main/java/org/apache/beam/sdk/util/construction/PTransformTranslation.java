@@ -607,8 +607,8 @@ public class PTransformTranslation {
 
   /**
    * Fallback translator for {@link SchemaTransform} instances that have provider metadata attached
-   * (via {@link SchemaTransform#withSchemaTransformMetadata(String, Row)}) and do not have an
-   * explicitly registered {@link TransformPayloadTranslator}.
+   * (via {@link SchemaTransform#setTransformMetadata(String, Row)}) and do not have an explicitly
+   * registered {@link TransformPayloadTranslator}.
    */
   private static class DefaultSchemaTransformTranslator
       implements TransformTranslator<SchemaTransform> {

@@ -137,7 +137,7 @@ public abstract class TypedSchemaTransformProvider<ConfigT> implements SchemaTra
         && !id.isEmpty()
         && transform.getSchemaTransformIdentifier() == null
         && transform.getSchemaTransformConfigurationRow() == null) {
-      transform.withSchemaTransformMetadata(id, configuration);
+      transform.setTransformMetadata(id, configuration);
     }
     return transform;
   }

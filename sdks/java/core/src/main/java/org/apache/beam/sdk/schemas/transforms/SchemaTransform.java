@@ -70,7 +70,7 @@ public abstract class SchemaTransform extends PTransform<PCollectionRowTuple, PC
    * other {@code TransformPayloadTranslator}) is registered for this transform class, that
    * translator takes precedence.
    */
-  public SchemaTransform withSchemaTransformMetadata(String identifier, Row configurationRow) {
+  public SchemaTransform setTransformMetadata(String identifier, Row configurationRow) {
     this.schemaTransformIdentifier = checkNotNull(identifier, "identifier");
     this.schemaTransformConfigurationRow = checkNotNull(configurationRow, "configurationRow");
     return this;

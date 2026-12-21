@@ -147,7 +147,7 @@ public class ExpansionServiceSchemaTransformProvider
         && !identifier.isEmpty()
         && transform.getSchemaTransformIdentifier() == null
         && transform.getSchemaTransformConfigurationRow() == null) {
-      transform.withSchemaTransformMetadata(identifier, configRow);
+      transform.setTransformMetadata(identifier, configRow);
     }
     return transform;
   }
