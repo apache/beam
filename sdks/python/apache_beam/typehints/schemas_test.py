@@ -943,7 +943,9 @@ class SchemaTest(unittest.TestCase):
         ],
         options=[empty_type_opt],
     )
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Malformed schema option 'empty_type_opt'.*empty FieldType"):
       schemas.option_from_runner_api(empty_type_opt)
     with self.assertRaisesRegex(
         ValueError,

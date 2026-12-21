@@ -765,6 +765,11 @@ class SchemaTranslation(object):
       # when re-encoded.
       return option_proto.name, True
 
+    if option_proto.type.WhichOneof("type_info") is None:
+      raise ValueError(
+          f"Malformed schema option {option_proto.name!r}: option has an empty "
+          "FieldType without type_info.")
+
     value = self.value_from_runner_api(option_proto.type, option_proto.value)
     return option_proto.name, value
 
