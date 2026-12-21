@@ -570,8 +570,10 @@ class SchemaTest(unittest.TestCase):
         ValueError,
         r"Schema option 'schema_flag' cannot have value None.*'schema_flag', "
         r"True"):
-      row_type.RowTypeConstraint.from_fields(
-          [('foo', np.int8)], schema_options=[('schema_flag', None)])
+      row_type.RowTypeConstraint.from_fields([('foo', np.int8)],
+                                             schema_options=[
+                                                 ('schema_flag', None)
+                                             ])
 
     with self.assertRaisesRegex(
         ValueError,
@@ -585,30 +587,52 @@ class SchemaTest(unittest.TestCase):
         schemas.option_from_runner_api(schema_pb2.Option(name='legacy_flag')),
         ('legacy_flag', True))
 
+    legacy_schema = schema_pb2.Schema(
+        id='a-legacy-typeless-flag-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='legacy_field_flag')],
+            ),
+        ],
+        options=[schema_pb2.Option(name='legacy_schema_flag')],
+    )
     legacy_schema_proto = schema_pb2.FieldType(
-        row_type=schema_pb2.RowType(
-            schema=schema_pb2.Schema(
-                id='a-legacy-typeless-flag-schema',
-                fields=[
-                    schema_pb2.Field(
-                        name='foo',
-                        type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
-                        options=[schema_pb2.Option(name='legacy_field_flag')],
-                    ),
-                ],
-                options=[schema_pb2.Option(name='legacy_schema_flag')],
-            )))
+        row_type=schema_pb2.RowType(schema=legacy_schema))
+
+    # Shared-registry roundtrip when named_tuple_from_schema runs first.
+    shared_registry = SchemaTypeRegistry()
+    schemas.named_tuple_from_schema(
+        legacy_schema, schema_registry=shared_registry)
     rtc = typing_from_runner_api(
-        legacy_schema_proto, schema_registry=SchemaTypeRegistry())
+        legacy_schema_proto, schema_registry=shared_registry)
     self.assertEqual(rtc.schema_options, [('legacy_schema_flag', True)])
     self.assertEqual(rtc.field_options('foo'), [('legacy_field_flag', True)])
 
-    reencoded = typing_to_runner_api(rtc, schema_registry=SchemaTypeRegistry())
+    reencoded = typing_to_runner_api(rtc, schema_registry=shared_registry)
     self.assertEqual(
         list(reencoded.row_type.schema.options),
         [_bool_flag_option('legacy_schema_flag')])
     self.assertEqual(
         list(reencoded.row_type.schema.fields[0].options),
+        [_bool_flag_option('legacy_field_flag')])
+
+    # RowCoder(legacy_schema) + schema_from_element_type roundtrip.
+    from apache_beam.coders import row_coder
+    coder_schema_id = 'a-legacy-row-coder-typeless-flag-schema'
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, coder_schema_id, None)
+    coder_legacy_schema = schema_pb2.Schema()
+    coder_legacy_schema.CopyFrom(legacy_schema)
+    coder_legacy_schema.id = coder_schema_id
+    coder = row_coder.RowCoder(coder_legacy_schema)
+    reencoded_coder_schema = schemas.schema_from_element_type(
+        coder.to_type_hint())
+    self.assertEqual(
+        list(reencoded_coder_schema.options),
+        [_bool_flag_option('legacy_schema_flag')])
+    self.assertEqual(
+        list(reencoded_coder_schema.fields[0].options),
         [_bool_flag_option('legacy_field_flag')])
 
   def test_row_type_constraint_to_schema_with_field_descriptions(self):
