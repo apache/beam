@@ -24,10 +24,10 @@ All commands are case insensitive.
 
 | Command      | Description |
 | ----------- | ----------- |
-| `r: @username` | Ask someone for a review. This will disable the bot for the PR since it assumes you are able to find a reviewer. |
-| `assign to next reviewer` | If someone has been assigned to a PR by the bot, this unassigns them and picks a new reviewer. Useful if you don't have the bandwitdth or context to review. |
-| `stop reviewer notifications` | This will disable the bot for the PR. |
+| `r: @username` | Ask someone for a review (restricted to Beam committers and `trustedContributors` in `.github/REVIEWERS.yml`). This will disable the bot for the PR since it assumes you are able to find a reviewer. |
+| `assign to next reviewer` | If someone has been assigned to a PR by the bot, this unassigns them and picks a new reviewer. Useful if you don't have the bandwidth or context to review. |
+| `stop reviewer notifications` | Disable the bot for the PR (restricted to Beam committers and `trustedContributors` in `.github/REVIEWERS.yml`). |
 | `remind me after tests pass` | This will comment after all checks complete and tag the person who commented the command. |
 | `waiting on author` | This shifts the attention set to the author. The author can shift the attention set back to the reviewer by commenting anywhere or pushing. |
-| `assign set of reviewers` | If the bot has not yet assigned a set of reviewers to the PR, this command will trigger that happening. |
+| `assign set of reviewers` | If the bot has not yet assigned a set of reviewers to the PR, trigger reviewer assignment (restricted to Beam committers and `trustedContributors` in `.github/REVIEWERS.yml`). |
 | `/gemini review` | Triggers an automated Gemini code review on the PR (handled by `gemini_code_review.yml`). |
