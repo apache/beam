@@ -110,8 +110,6 @@ public class IcebergUtils {
           .put(SqlTypes.TIME.getIdentifier(), LocalTime.class)
           .put(SqlTypes.DATETIME.getIdentifier(), LocalDateTime.class)
           .put(Timestamp.IDENTIFIER, java.time.Instant.class)
-          .put(Geometry.IDENTIFIER, byte[].class)
-          .put(Geography.IDENTIFIER, byte[].class)
           .build();
 
   private static final DateTimeFormatter TIMESTAMP_SPACE_FORMATTER =
@@ -927,6 +925,11 @@ public class IcebergUtils {
         @SuppressWarnings("unchecked")
         Schema.LogicalType<Object, Object> logicalType =
             (Schema.LogicalType<Object, Object>) checkStateNotNull(type.getLogicalType());
+        if (icebergValue instanceof ByteBuffer
+            && logicalType.getBaseType().getTypeName() == Schema.TypeName.BYTES) {
+          // Iceberg's binary value is the base value of a BYTES logical type, like a geometry
+          return logicalType.toInputType(ByteBuffers.toByteArray((ByteBuffer) icebergValue));
+        }
         @Nullable Class<?> valueClass = LOGICAL_TYPE_VALUE_CLASSES.get(logicalType.getIdentifier());
         return valueClass != null
             ? valueClass.cast(logicalValue)
@@ -993,12 +996,6 @@ public class IcebergUtils {
     } else if (icebergValue instanceof Integer
         && type.isLogicalType(SqlTypes.DATE.getIdentifier())) {
       return DateTimeUtil.dateFromDays((Integer) icebergValue);
-    } else if (icebergValue instanceof ByteBuffer) {
-      // Iceberg's binary value is the base value of a BYTES logical type, like a geometry
-      @SuppressWarnings("unchecked")
-      Schema.LogicalType<Object, byte[]> bytesType =
-          (Schema.LogicalType<Object, byte[]>) checkStateNotNull(type.getLogicalType());
-      return bytesType.toInputType(ByteBuffers.toByteArray((ByteBuffer) icebergValue));
     } else if (icebergValue instanceof OffsetDateTime) {
       OffsetDateTime odt = (OffsetDateTime) icebergValue;
       if (type.isLogicalType(SqlTypes.DATETIME.getIdentifier())) {
