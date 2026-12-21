@@ -35,6 +35,7 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUnknownAs;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Sarg;
@@ -54,7 +55,6 @@ public class IcebergFilter implements BeamSqlTableFilter {
           SqlTypeName.FLOAT,
           SqlTypeName.REAL,
           SqlTypeName.DOUBLE,
-          SqlTypeName.DECIMAL,
           SqlTypeName.CHAR,
           SqlTypeName.VARCHAR,
           SqlTypeName.DATE,
@@ -192,9 +192,11 @@ public class IcebergFilter implements BeamSqlTableFilter {
     List<RexNode> operands = searchCall.getOperands();
     if (operands.size() != 2
         || !(operands.get(0) instanceof RexInputRef)
-        || !SUPPORTED_SEARCH_COLUMN_TYPES.contains(operands.get(0).getType().getSqlTypeName())
         || !(operands.get(1) instanceof RexLiteral)
-        || ((RexLiteral) operands.get(1)).getTypeName() != SqlTypeName.SARG) {
+        || ((RexLiteral) operands.get(1)).getTypeName() != SqlTypeName.SARG
+        || !isCompatibleSearchType(
+            operands.get(0).getType().getSqlTypeName(),
+            operands.get(1).getType().getSqlTypeName())) {
       return Pair.of(false, 0);
     }
     Sarg<?> sarg = ((RexLiteral) operands.get(1)).getValueAs(Sarg.class);
@@ -205,5 +207,21 @@ public class IcebergFilter implements BeamSqlTableFilter {
             && (sarg.isPoints()
                 || (!sarg.rangeSet.complement().isEmpty() && sarg.isComplementedPoints()));
     return Pair.of(sargSupported, 1);
+  }
+
+  private static boolean isCompatibleSearchType(SqlTypeName columnType, SqlTypeName sargType) {
+    if (!SUPPORTED_SEARCH_COLUMN_TYPES.contains(columnType)
+        || !SUPPORTED_SEARCH_COLUMN_TYPES.contains(sargType)) {
+      return false;
+    }
+    if (columnType == sargType) {
+      return true;
+    }
+    if (columnType.getFamily() == SqlTypeFamily.CHARACTER
+        && sargType.getFamily() == SqlTypeFamily.CHARACTER) {
+      return true;
+    }
+    return (columnType == SqlTypeName.FLOAT || columnType == SqlTypeName.REAL)
+        && (sargType == SqlTypeName.FLOAT || sargType == SqlTypeName.REAL);
   }
 }

@@ -46,7 +46,6 @@ import org.apache.beam.sdk.io.iceberg.FilterUtils;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.Row;
@@ -182,6 +181,25 @@ public class IcebergFilterTest {
           new IcebergFilter(
               ((BeamCalcRel) beamRelNode).getProgram().split().right, ImmutableBitSet.of(0, 1));
 
+      assertThat("Query: '" + sql + "'", filter.getNotSupported().isEmpty() == query.getRight());
+    }
+
+    // Verify pushableColumns gating on normalized SEARCH(Sarg) predicates.
+    ImmutableList<Pair<String, Boolean>> searchQueries =
+        ImmutableList.of(
+            Pair.of("select * from TEST where id in (1, 2) or unused1>100", true),
+            Pair.of("select * from TEST where name in ('a', 'b') or id=2", false));
+    for (Pair<String, Boolean> query : searchQueries) {
+      String sql = query.getLeft();
+      BeamCalcRel calcRel = (BeamCalcRel) sqlEnv.parseQuery(sql);
+      RexBuilder rexBuilder = calcRel.getCluster().getRexBuilder();
+      RexSimplify simplify =
+          new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, RexUtil.EXECUTOR);
+      List<RexNode> predicates = calcRel.getProgram().normalize(rexBuilder, simplify).split().right;
+      assertTrue(
+          "Expected SEARCH(Sarg) node for query '" + sql + "', got: " + predicates,
+          predicates.stream().anyMatch(IcebergFilterTest::containsSearchNode));
+      IcebergFilter filter = new IcebergFilter(predicates, ImmutableBitSet.of(0, 1));
       assertThat("Query: '" + sql + "'", filter.getNotSupported().isEmpty() == query.getRight());
     }
   }
@@ -452,8 +470,8 @@ public class IcebergFilterTest {
     assertFalse(
         new IcebergFilter(Collections.singletonList(nonSargLiteral)).getNotSupported().isEmpty());
 
-    // 10. SEARCH on BINARY/VARBINARY, TINYINT, or SMALLINT column -> unsupported (Iceberg has no
-    // 8/16-bit integer types and FilterUtils doesn't support BINARY).
+    // 10. SEARCH on unsupported column types (VARBINARY, TINYINT, SMALLINT, DECIMAL,
+    // TIMESTAMP_WITH_LOCAL_TIME_ZONE) -> unsupported.
     RelDataType varbinaryType =
         typeFactory.createTypeWithNullability(
             typeFactory.createSqlType(SqlTypeName.VARBINARY), true);
@@ -480,9 +498,12 @@ public class IcebergFilterTest {
                 .add(Range.singleton(BigDecimal.ONE))
                 .add(Range.singleton(BigDecimal.valueOf(2)))
                 .build());
-    for (SqlTypeName unsupportedIntType :
-        ImmutableList.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT)) {
-      RelDataType sqlType = typeFactory.createSqlType(unsupportedIntType);
+    for (SqlTypeName unsupportedNumType :
+        ImmutableList.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT, SqlTypeName.DECIMAL)) {
+      RelDataType sqlType =
+          unsupportedNumType == SqlTypeName.DECIMAL
+              ? typeFactory.createSqlType(SqlTypeName.DECIMAL, 10, 2)
+              : typeFactory.createSqlType(unsupportedNumType);
       RexNode unsupportedRef = rexBuilder.makeInputRef(sqlType, 0);
       RexNode unsupportedSearch =
           rexBuilder.makeCall(
@@ -490,11 +511,62 @@ public class IcebergFilterTest {
               unsupportedRef,
               rexBuilder.makeSearchArgumentLiteral(intPointsSarg, sqlType));
       assertFalse(
-          "Expected SEARCH on " + unsupportedIntType + " to be unsupported",
+          "Expected SEARCH on " + unsupportedNumType + " to be unsupported",
           new IcebergFilter(Collections.singletonList(unsupportedSearch))
               .getNotSupported()
               .isEmpty());
     }
+
+    RelDataType tsLtzType = typeFactory.createSqlType(SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+    RexNode tsLtzRef = rexBuilder.makeInputRef(tsLtzType, 0);
+    RexNode tsLtzSearch =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            tsLtzRef,
+            rexBuilder.makeSearchArgumentLiteral(
+                Sarg.of(
+                    RexUnknownAs.UNKNOWN,
+                    ImmutableRangeSet.<TimestampString>builder()
+                        .add(Range.singleton(new TimestampString(2026, 1, 2, 10, 30, 0)))
+                        .add(Range.singleton(new TimestampString(2026, 1, 3, 10, 30, 0)))
+                        .build()),
+                tsLtzType));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(tsLtzSearch)).getNotSupported().isEmpty());
+
+    // 11. SEARCH with mismatched/widened or unsupported Sarg element type -> unsupported.
+    RelDataType bigintType = typeFactory.createSqlType(SqlTypeName.BIGINT);
+    RelDataType doubleType = typeFactory.createSqlType(SqlTypeName.DOUBLE);
+    RexNode widenedBigintSearch =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH,
+            idRef,
+            rexBuilder.makeSearchArgumentLiteral(intPointsSarg, bigintType));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(widenedBigintSearch))
+            .getNotSupported()
+            .isEmpty());
+    RexNode doubleSargLiteral =
+        ((RexCall)
+                rexBuilder.makeIn(
+                    rexBuilder.makeInputRef(doubleType, 0),
+                    ImmutableList.of(
+                        rexBuilder.makeLiteral(1.5d, doubleType),
+                        rexBuilder.makeLiteral(2.5d, doubleType))))
+            .getOperands()
+            .get(1);
+    RexNode widenedDoubleSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, idRef, doubleSargLiteral);
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(widenedDoubleSearch))
+            .getNotSupported()
+            .isEmpty());
+    RexNode tsRef = rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.TIMESTAMP), 0);
+    RexNode tsColWithLtzSarg =
+        rexBuilder.makeCall(
+            SqlStdOperatorTable.SEARCH, tsRef, ((RexCall) tsLtzSearch).getOperands().get(1));
+    assertFalse(
+        new IcebergFilter(Collections.singletonList(tsColWithLtzSarg)).getNotSupported().isEmpty());
   }
 
   @Test
@@ -505,11 +577,11 @@ public class IcebergFilterTest {
             .addInt32Field("i")
             .addInt64Field("l")
             .addFloatField("f")
+            .addFloatField("r")
             .addDoubleField("d")
-            .addLogicalTypeField("dec", FixedPrecisionNumeric.of(10, 2))
             .addLogicalTypeField("dt", SqlTypes.DATE)
             .addLogicalTypeField("tm", SqlTypes.TIME)
-            .addLogicalTypeField("ts", SqlTypes.DATETIME)
+            .addDateTimeField("ts")
             .build();
     org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(typedSchema);
 
@@ -522,8 +594,8 @@ public class IcebergFilterTest {
           10,
           100L,
           1.5f,
+          1.25f,
           2.5d,
-          new BigDecimal("12.34"),
           DateTimeUtil.daysFromDate(LocalDate.of(2026, 1, 2)),
           DateTimeUtil.microsFromTime(LocalTime.of(10, 30, 0)),
           DateTimeUtil.microsFromTimestamp(LocalDateTime.of(2026, 1, 2, 10, 30, 0))
@@ -534,16 +606,16 @@ public class IcebergFilterTest {
           99,
           999L,
           9.5f,
+          9.25f,
           9.5d,
-          new BigDecimal("99.99"),
           DateTimeUtil.daysFromDate(LocalDate.of(2026, 12, 31)),
           DateTimeUtil.microsFromTime(LocalTime.of(23, 59, 0)),
           DateTimeUtil.microsFromTimestamp(LocalDateTime.of(2026, 12, 31, 23, 59, 0))
         };
 
     RelDataType floatType = typeFactory.createSqlType(SqlTypeName.FLOAT);
+    RelDataType realType = typeFactory.createSqlType(SqlTypeName.REAL);
     RelDataType doubleType = typeFactory.createSqlType(SqlTypeName.DOUBLE);
-    RelDataType decimalType = typeFactory.createSqlType(SqlTypeName.DECIMAL, 10, 2);
 
     ImmutableList<RexNode> searchPredicates =
         ImmutableList.of(
@@ -569,15 +641,26 @@ public class IcebergFilterTest {
                     rexBuilder.makeLiteral(1.5d, floatType),
                     rexBuilder.makeLiteral(3.5d, floatType))),
             rexBuilder.makeIn(
-                rexBuilder.makeInputRef(doubleType, 4),
+                rexBuilder.makeInputRef(realType, 4),
+                ImmutableList.of(
+                    rexBuilder.makeLiteral(1.25d, realType),
+                    rexBuilder.makeLiteral(3.25d, realType))),
+            rexBuilder.makeCall(
+                SqlStdOperatorTable.SEARCH,
+                rexBuilder.makeInputRef(floatType, 3),
+                ((RexCall)
+                        rexBuilder.makeIn(
+                            rexBuilder.makeInputRef(realType, 4),
+                            ImmutableList.of(
+                                rexBuilder.makeLiteral(1.5d, realType),
+                                rexBuilder.makeLiteral(3.5d, realType))))
+                    .getOperands()
+                    .get(1)),
+            rexBuilder.makeIn(
+                rexBuilder.makeInputRef(doubleType, 5),
                 ImmutableList.of(
                     rexBuilder.makeLiteral(2.5d, doubleType),
                     rexBuilder.makeLiteral(4.5d, doubleType))),
-            rexBuilder.makeIn(
-                rexBuilder.makeInputRef(decimalType, 5),
-                ImmutableList.of(
-                    rexBuilder.makeExactLiteral(new BigDecimal("12.34"), decimalType),
-                    rexBuilder.makeExactLiteral(new BigDecimal("56.78"), decimalType))),
             rexBuilder.makeIn(
                 rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.DATE), 6),
                 ImmutableList.of(
