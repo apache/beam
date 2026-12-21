@@ -88,6 +88,7 @@
 
 ## I/Os
 
+* (Java) IcebergIO and Managed Iceberg writes support atomic, bounded replacement by an explicit row filter, including empty replacements, with optional snapshot-based conflict validation ([#42419](https://github.com/apache/beam/issues/42419)).
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 

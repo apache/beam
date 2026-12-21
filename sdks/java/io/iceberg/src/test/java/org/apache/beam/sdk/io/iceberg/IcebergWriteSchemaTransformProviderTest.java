@@ -140,6 +140,196 @@ public class IcebergWriteSchemaTransformProviderTest {
   }
 
   @Test
+  public void testOverwritePipelineValidation() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    Configuration.Builder requiredOptions =
+        Configuration.builder().setTable("default.table").setMode("overwrite");
+    // Overwrite requires a filter, but a baseline snapshot is optional
+    assertThrows(IllegalArgumentException.class, () -> provider.from(requiredOptions.build()));
+    assertNotNull(provider.from(requiredOptions.setOverwriteFilter("id = 1").build()));
+    // A baseline snapshot without a filter is invalid
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            provider.from(
+                Configuration.builder()
+                    .setTable("default.table")
+                    .setMode("overwrite")
+                    .setValidateFromSnapshotId(123L)
+                    .build()));
+    for (String blank : asList("", " ", "\t\n")) {
+      // Empty or whitespace-only filters are invalid even with a baseline snapshot
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              provider.from(
+                  requiredOptions
+                      .setOverwriteFilter(blank)
+                      .setValidateFromSnapshotId(123L)
+                      .build()));
+    }
+    assertNotNull(provider.from(requiredOptions.setOverwriteFilter("id = 1").build()));
+    for (String mode : asList("append", "merge-on-read")) {
+      Configuration.Builder builder =
+          Configuration.builder().setTable("default.table").setMode(mode);
+      // Overwrite filters are not supported in append or merge-on-read mode
+      IllegalArgumentException filterError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> provider.from(builder.setOverwriteFilter("id = 1").build()));
+      assertThat(filterError.getMessage(), Matchers.containsString("overwrite_filter"));
+      // Overwrite baseline snapshots are not supported in append or merge-on-read mode
+      IllegalArgumentException snapshotError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  provider.from(
+                      Configuration.builder()
+                          .setTable("default.table")
+                          .setMode(mode)
+                          .setValidateFromSnapshotId(123L)
+                          .build()));
+      assertThat(snapshotError.getMessage(), Matchers.containsString("validate_from_snapshot_id"));
+    }
+    // Omitting the mode defaults to append, which rejects overwrite options
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            provider.from(
+                Configuration.builder()
+                    .setTable("default.table")
+                    .setOverwriteFilter("id = 1")
+                    .setValidateFromSnapshotId(123L)
+                    .build()));
+    for (String table :
+        asList("default.table_{id}", "default.{nested.id}", "default.table_{$YYYY}")) {
+      // Overwrite does not support dynamic destinations
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable(table)
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setValidateFromSnapshotId(123L)
+                              .build()));
+      assertThat(error.getMessage(), Matchers.containsString("fixed table identifier"));
+    }
+    Configuration.Builder builder =
+        Configuration.builder()
+            .setTable("default.table")
+            .setMode("OVERWRITE")
+            .setOverwriteFilter("id = 1")
+            .setValidateFromSnapshotId(123L)
+            .setDirectWriteByteLimit(1024)
+            .setDistributionMode("hash")
+            .setAutosharding(true)
+            .setWriteProperties(ImmutableMap.of("write.parquet.compression-codec", "gzip"))
+            .setUseSideInputTableCache(true)
+            .setTableCacheRefreshIntervalSeconds(60)
+            .setMaximumTableCacheSize(100)
+            .setTableCachePollingBuckets(2);
+    new IcebergWriteSchemaTransformProvider().from(builder.build());
+    // Overwrite accepts append writer options but rejects CDC-only options
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new IcebergWriteSchemaTransformProvider()
+                    .from(builder.setUpsert(true).setNumShards(4).setSinkId("sink").build()));
+    assertThat(error.getMessage(), Matchers.containsString("[upsert, num_shards, sink_id]"));
+  }
+
+  @Test
+  public void testOverwriteUsingManagedTransform() throws Exception {
+    writeOverwriteUsingManagedTransform(null);
+  }
+
+  @Test
+  public void testOverwriteWithDrop() throws Exception {
+    writeOverwriteUsingManagedTransform("drop");
+  }
+
+  @Test
+  public void testOverwriteWithKeep() throws Exception {
+    writeOverwriteUsingManagedTransform("keep");
+  }
+
+  @Test
+  public void testOverwriteWithOnly() throws Exception {
+    writeOverwriteUsingManagedTransform("only");
+  }
+
+  @Test
+  public void testOverwriteWithoutBaselineUsingManagedTransform() throws Exception {
+    writeOverwriteUsingManagedTransform(null, false);
+  }
+
+  private void writeOverwriteUsingManagedTransform(@Nullable String projection) throws Exception {
+    writeOverwriteUsingManagedTransform(projection, true);
+  }
+
+  private void writeOverwriteUsingManagedTransform(@Nullable String projection, boolean validate)
+      throws Exception {
+    String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
+    Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+    table
+        .newAppend()
+        .appendFile(
+            warehouse.writeRecords("replace.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
+        .appendFile(
+            warehouse.writeRecords("retain.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT2))
+        .commit();
+    long baseSnapshot = table.currentSnapshot().snapshotId();
+    Map<String, Object> config = new HashMap<>();
+    config.put("table", identifier);
+    config.put(
+        "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
+    config.put("mode", "overwrite");
+    config.put("overwrite_filter", "id < 3");
+    if (validate) {
+      config.put("validate_from_snapshot_id", baseSnapshot);
+    }
+    config.put("distribution_mode", distributionMode.name());
+    config.put("use_side_input_table_cache", true);
+    config.put("maximum_table_cache_size", 10);
+    config.put("write_properties", ImmutableMap.of("write.parquet.compression-codec", "gzip"));
+    Schema dataSchema = IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+    Row replacement = Row.withSchema(dataSchema).addValues(0L, "replacement").build();
+    Row input = replacement;
+    if ("only".equals(projection)) {
+      Schema inputSchema =
+          Schema.builder().addRowField("record", dataSchema).addStringField("extra").build();
+      input = Row.withSchema(inputSchema).addValues(replacement, "discard").build();
+      config.put("only", "record");
+    } else if (projection != null) {
+      Schema inputSchema =
+          Schema.builder().addFields(dataSchema.getFields()).addStringField("extra").build();
+      input = Row.withSchema(inputSchema).addValues(0L, "replacement", "discard").build();
+      config.put(projection, "drop".equals(projection) ? asList("extra") : asList("id", "data"));
+    }
+    PCollection<Row> snapshots =
+        testPipeline
+            .apply(Create.of(input).withRowSchema(input.getSchema()))
+            .apply(Managed.write(Managed.ICEBERG).withConfig(config))
+            .get(SNAPSHOTS_TAG);
+    PAssert.that(snapshots)
+        .satisfies(new VerifyOutputs(Collections.singletonList(identifier), "overwrite"));
+    testPipeline.run().waitUntilFinish();
+
+    table.refresh();
+    List<Record> expected = new ArrayList<>(TestFixtures.FILE1SNAPSHOT2);
+    expected.add(IcebergUtils.beamRowToIcebergRecord(table.schema(), replacement));
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(table).build()),
+        Matchers.containsInAnyOrder(expected.toArray()));
+    assertEquals(baseSnapshot, table.currentSnapshot().parentId().longValue());
+  }
+
+  @Test
   public void testSimpleAppend() {
     String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
 

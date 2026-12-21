@@ -308,6 +308,84 @@ pipeline:
         catalog_properties: *catalog_props
 {{< /highlight >}}
 
+### Replace partitions in a bounded pipeline
+
+Regular writes append by default. To rerun or backfill a partition without retaining its
+previous rows, configure an explicit overwrite filter. Optionally supply a baseline
+table snapshot to enable conflict validation, as in this example:
+
+{{< highlight java >}}
+TableIdentifier tableId = TableIdentifier.of("my_db", "events");
+Table table = catalogConfig.catalog().loadTable(tableId);
+table.refresh();
+long baselineSnapshot = table.currentSnapshot().snapshotId();
+
+// replacementRows must contain the complete intended contents of the selected day.
+replacementRows.apply(
+    IcebergIO.writeRows(catalogConfig)
+        .to(tableId)
+        .withOverwriteByRowFilter("event_date = DATE '2026-12-11'")
+        .withValidateFromSnapshot(baselineSnapshot));
+{{< /highlight >}}
+
+Managed Iceberg writes expose the same operation through `mode: overwrite`,
+`overwrite_filter`, and optional `validate_from_snapshot_id`. For example, add these fields to
+an existing Managed write configuration:
+
+{{< highlight yaml >}}
+mode: overwrite
+overwrite_filter: "event_date = DATE '2026-12-11'"
+validate_from_snapshot_id: 123456789 # Optional: actual baseline snapshot ID for conflict validation.
+{{< /highlight >}}
+
+The target must be an existing table. Without `withValidateFromSnapshot` or
+`validate_from_snapshot_id`, overwrite logs a warning and skips concurrent-change
+validation, matching Spark's default unchecked replacement behavior. Intervening
+changes within the filter may be replaced, including data from concurrent appends,
+overwrites, or deletes. Use this mode only when that behavior is acceptable.
+
+To enable conflict validation, supply an existing baseline snapshot captured before
+computing replacement data, especially if the computation reads the target table.
+The snapshot ID selects the starting point for conflict validation, not a snapshot
+to read or restore. Keep that baseline unchanged for retries. With a baseline,
+Iceberg's serializable conflict checks reject conflicting data additions and deletions
+within the filter since the baseline. Disjoint concurrent writes can still commit.
+Neither mode pins upstream reads to a snapshot or creates a transaction covering
+upstream reads or other transforms.
+
+Overwrite mode collects all output files and commits their additions and the removal
+of matching files in one atomic table operation. An empty replacement still removes
+the selected data. Atomicity does not extend across tables or separate write transforms.
+Only bounded, globally windowed input with the default trigger and zero allowed
+lateness is supported. Streaming writes, dynamic destinations, and custom windowing
+or triggers are rejected.
+
+The filter uses the same SQL expression syntax as read filters and refers to table
+columns, not physical partition paths. Iceberg must prove that each existing file it
+removes and each replacement file is wholly within the filter. A partially matching
+file causes the operation to fail; this is not arbitrary row-level `DELETE`, `MERGE`,
+or CDC processing. Older partition specifications can leave files spanning a larger
+scope than the requested replacement, so partition evolution can also cause this
+validation to fail. All replacement files must use the same partition specification;
+a table specification change during file writing that produces mixed-spec additions
+causes the commit to fail. The writer does not broaden the filter or rewrite unaffected
+rows. Use a narrow filter: an expression covering the whole table replaces the whole table.
+
+This differs from dynamic partition overwrite (`ReplacePartitions`), which selects
+physical partitions from the incoming files and cannot identify an empty partition
+to clear. Dynamic partition overwrite is not supported by this option.
+
+Worker retries search retained current-main snapshot history for an operation marker
+to recover an earlier commit, including when a later writer has committed. Retain
+operation-marker snapshots until the pipeline finishes and recovery is no longer needed.
+Without a baseline, expired markers can cause retries to reapply the overwrite, and
+concurrent attempts of the same operation can produce multiple commits; this mode does
+not guarantee exactly-once commits. With a baseline, retain that snapshot and subsequent
+history; unavailable baseline history causes failure. Unresolvable commit outcomes are
+propagated as failures. A newly submitted pipeline is a new operation, not an automatic
+replay of an earlier job. Recompute from a fresh baseline after a conflict; do not simply
+advance the baseline while reusing stale replacement data.
+
 ### View Namespaces and Tables
 
 If you're on Beam SQL, you can view the newly created resources:

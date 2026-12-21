@@ -50,6 +50,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
   private final boolean autoSharding;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable OverwriteFilesToTable overwriteCommitter;
 
   WriteToPartitions(
       IcebergCatalogConfig catalogConfig,
@@ -73,6 +74,24 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
       boolean autoSharding,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        triggeringFrequency,
+        autoSharding,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteToPartitions(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      @Nullable Duration triggeringFrequency,
+      boolean autoSharding,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable OverwriteFilesToTable overwriteCommitter) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
@@ -81,6 +100,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     this.autoSharding = autoSharding;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.overwriteCommitter = overwriteCommitter;
   }
 
   private PCollection<KV<Row, Iterable<Row>>> groupByPartition(PCollection<KV<Row, Row>> input) {
@@ -135,7 +155,9 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+        overwriteCommitter == null
+            ? writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix))
+            : writtenFiles.apply(overwriteCommitter);
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }

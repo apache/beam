@@ -46,10 +46,12 @@ import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.SimpleFunction;
+import org.apache.beam.sdk.util.RowFilter;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -78,9 +80,10 @@ public class IcebergWriteSchemaTransformProvider
 
   @Override
   public String description() {
-    return "Writes Beam Rows to Iceberg, appending them by default. Set mode to 'merge-on-read' to "
-        + "apply them as a stream of row-level changes (INSERT/UPDATE_BEFORE/UPDATE_AFTER/DELETE) "
-        + "by primary key instead.\n"
+    return "Writes Beam Rows to Iceberg, appending them by default. Set mode to 'overwrite' with"
+        + " overwrite_filter and validate_from_snapshot_id to replace matching rows in a fixed"
+        + " table. Set mode to 'merge-on-read' to apply them as a stream of row-level"
+        + " changes (INSERT/UPDATE_BEFORE/UPDATE_AFTER/DELETE) by primary key instead.\n"
         + "Returns a 'snapshots' PCollection representing the snapshots produced in the process, "
         + "with the following schema:\n"
         + "{\"table\" (str), \"operation\" (str), \"summary\" (map[str, str]), \"manifestListLocation\" (str)}\n"
@@ -120,8 +123,24 @@ public class IcebergWriteSchemaTransformProvider
     @SchemaFieldDescription(
         "Controls how rows are written. 'append' (default) appends every row as new data. "
             + "'merge-on-read' treats each row as a change (INSERT, UPDATE_BEFORE, UPDATE_AFTER, "
-            + "or DELETE) applied to the table by primary key.")
+            + "or DELETE) applied to the table by primary key. 'overwrite' replaces rows matching"
+            + " overwrite_filter; requires a fixed table. If validate_from_snapshot_id is set,"
+            + " conflicting data additions and deletions within the filter since that snapshot"
+            + " cause failure. Otherwise, a warning is logged and concurrent changes may be"
+            + " replaced without conflict detection. This does not create a transaction covering"
+            + " upstream reads or other transforms.")
     public abstract @Nullable String getMode();
+
+    @SchemaFieldDescription(
+        "Overwrite only. Required nonblank SQL row filter identifying rows to replace.")
+    public abstract @Nullable String getOverwriteFilter();
+
+    @SchemaFieldDescription(
+        "Overwrite only. Optional existing baseline snapshot ID, captured before computing"
+            + " replacement data. Used to validate conflicting data additions and deletions within"
+            + " overwrite_filter, not to select a snapshot to read or restore. Keep fixed on"
+            + " retries.")
+    public abstract @Nullable Long getValidateFromSnapshotId();
 
     @SchemaFieldDescription(
         "Merge-on-read only. The required column name representing the monotonic sequence number used to "
@@ -327,6 +346,10 @@ public class IcebergWriteSchemaTransformProvider
 
       public abstract Builder setMode(String mode);
 
+      public abstract Builder setOverwriteFilter(String overwriteFilter);
+
+      public abstract Builder setValidateFromSnapshotId(Long validateFromSnapshotId);
+
       public abstract Builder setSequenceNumberColumn(String sequenceNumberColumn);
 
       public abstract Builder setChangeTypeColumn(String changeTypeColumn);
@@ -366,6 +389,7 @@ public class IcebergWriteSchemaTransformProvider
 
     enum Mode {
       APPEND("append"),
+      OVERWRITE("overwrite"),
       MERGE_ON_READ("merge-on-read");
 
       /** The value users set {@code mode} to. */
@@ -382,13 +406,19 @@ public class IcebergWriteSchemaTransformProvider
       if (mode == null || mode.equalsIgnoreCase(Mode.APPEND.optionValue)) {
         return Mode.APPEND;
       }
+      if (mode.equalsIgnoreCase(Mode.OVERWRITE.optionValue)) {
+        return Mode.OVERWRITE;
+      }
       if (mode.equalsIgnoreCase(Mode.MERGE_ON_READ.optionValue)) {
         return Mode.MERGE_ON_READ;
       }
       throw new IllegalArgumentException(
           String.format(
-              "Unknown mode '%s'; expected '%s' or '%s'.",
-              mode, Mode.APPEND.optionValue, Mode.MERGE_ON_READ.optionValue));
+              "Unknown mode '%s'; expected '%s', '%s', or '%s'.",
+              mode,
+              Mode.APPEND.optionValue,
+              Mode.OVERWRITE.optionValue,
+              Mode.MERGE_ON_READ.optionValue));
     }
 
     /** Rejects every set option that the selected mode does not support. */
@@ -396,6 +426,9 @@ public class IcebergWriteSchemaTransformProvider
       // Resolve the mode first so an unknown value fails here, not only once an option trips it.
       Mode mode = mode();
       List<String> unsupported = new ArrayList<>();
+      requireMode(Mode.OVERWRITE, "overwrite_filter", getOverwriteFilter(), unsupported);
+      requireMode(
+          Mode.OVERWRITE, "validate_from_snapshot_id", getValidateFromSnapshotId(), unsupported);
       // Merge-on-read only: the change-stream contract.
       requireMode(
           Mode.MERGE_ON_READ, "sequence_number_column", getSequenceNumberColumn(), unsupported);
@@ -414,25 +447,40 @@ public class IcebergWriteSchemaTransformProvider
       requireMode(Mode.MERGE_ON_READ, "snapshot_properties", getSnapshotProperties(), unsupported);
       requireMode(Mode.MERGE_ON_READ, "error_handling", getErrorHandling(), unsupported);
       requireMode(Mode.MERGE_ON_READ, "sorter_memory_mb", getSorterMemoryMb(), unsupported);
-      // Append only: merge-on-read has neither a direct-write path nor a side-input table cache.
-      requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
-      requireMode(Mode.APPEND, "distribution_mode", getDistributionMode(), unsupported);
-      requireMode(Mode.APPEND, "autosharding", getAutosharding(), unsupported);
-      requireMode(Mode.APPEND, "write_properties", getWriteProperties(), unsupported);
-      requireMode(
-          Mode.APPEND, "using_side_input_table_cache", getUseSideInputTableCache(), unsupported);
-      requireMode(
-          Mode.APPEND,
-          "table_refresh_interval_seconds",
-          getTableCacheRefreshIntervalSeconds(),
-          unsupported);
-      requireMode(Mode.APPEND, "maximum_cache_size", getMaximumTableCacheSize(), unsupported);
-      requireMode(Mode.APPEND, "polling_buckets", getTableCachePollingBuckets(), unsupported);
+      // Append and overwrite share the file-writing path and its options.
+      if (mode == Mode.MERGE_ON_READ) {
+        requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
+        requireMode(Mode.APPEND, "distribution_mode", getDistributionMode(), unsupported);
+        requireMode(Mode.APPEND, "autosharding", getAutosharding(), unsupported);
+        requireMode(Mode.APPEND, "write_properties", getWriteProperties(), unsupported);
+        requireMode(
+            Mode.APPEND, "using_side_input_table_cache", getUseSideInputTableCache(), unsupported);
+        requireMode(
+            Mode.APPEND,
+            "table_refresh_interval_seconds",
+            getTableCacheRefreshIntervalSeconds(),
+            unsupported);
+        requireMode(Mode.APPEND, "maximum_cache_size", getMaximumTableCacheSize(), unsupported);
+        requireMode(Mode.APPEND, "polling_buckets", getTableCachePollingBuckets(), unsupported);
+      }
       if (!unsupported.isEmpty()) {
         throw new IllegalArgumentException(
             String.format(
                 "The following options are not supported in '%s' mode yet: %s",
                 mode.optionValue, unsupported));
+      }
+      if (mode == Mode.OVERWRITE) {
+        @Nullable String filter = getOverwriteFilter();
+        if (filter == null || filter.trim().isEmpty()) {
+          throw new IllegalArgumentException(
+              "Overwrite mode requires a nonblank overwrite_filter.");
+        }
+        String table = IcebergUtils.parseTableIdentifier(getTable()).toString();
+        if (table.contains("{") || table.contains("}")) {
+          throw new IllegalArgumentException(
+              "Overwrite mode requires a fixed table identifier, not a dynamic destination"
+                  + " template.");
+        }
       }
     }
 
@@ -492,23 +540,52 @@ public class IcebergWriteSchemaTransformProvider
       PCollection<Row> rows = input.get(INPUT_TAG);
       return configuration.mode() == Configuration.Mode.MERGE_ON_READ
           ? expandCdc(rows)
-          : expandAppend(rows);
+          : expandWriteRows(rows);
     }
 
-    private PCollectionRowTuple expandAppend(PCollection<Row> rows) {
-      IcebergIO.WriteRows writeTransform =
-          IcebergIO.writeRows(configuration.getIcebergCatalog())
-              .to(
-                  new PortableIcebergDestinations(
-                      configuration.getTable(),
-                      FileFormat.PARQUET.toString(),
-                      rows.getSchema(),
-                      configuration.getPartitionFields(),
-                      configuration.getSortFields(),
-                      configuration.getTableProperties(),
-                      configuration.getDrop(),
-                      configuration.getKeep(),
-                      configuration.getOnly()));
+    private PCollectionRowTuple expandWriteRows(PCollection<Row> rows) {
+      IcebergIO.WriteRows writeTransform = IcebergIO.writeRows(configuration.getIcebergCatalog());
+      if (configuration.mode() == Configuration.Mode.OVERWRITE) {
+        RowFilter filter = new RowFilter(rows.getSchema());
+        @Nullable List<String> drop = configuration.getDrop();
+        @Nullable List<String> keep = configuration.getKeep();
+        @Nullable String only = configuration.getOnly();
+        if (drop != null) {
+          filter = filter.drop(drop);
+        }
+        if (keep != null) {
+          filter = filter.keep(keep);
+        }
+        if (only != null) {
+          filter = filter.only(only);
+        }
+        rows =
+            rows.apply(
+                    "Filter overwrite fields",
+                    MapElements.into(TypeDescriptors.rows()).via(filter::filter))
+                .setRowSchema(filter.outputSchema());
+        writeTransform =
+            writeTransform
+                .to(IcebergUtils.parseTableIdentifier(configuration.getTable()))
+                .withOverwriteByRowFilter(checkStateNotNull(configuration.getOverwriteFilter()));
+        @Nullable Long validationSnapshot = configuration.getValidateFromSnapshotId();
+        if (validationSnapshot != null) {
+          writeTransform = writeTransform.withValidateFromSnapshot(validationSnapshot);
+        }
+      } else {
+        writeTransform =
+            writeTransform.to(
+                new PortableIcebergDestinations(
+                    configuration.getTable(),
+                    FileFormat.PARQUET.toString(),
+                    rows.getSchema(),
+                    configuration.getPartitionFields(),
+                    configuration.getSortFields(),
+                    configuration.getTableProperties(),
+                    configuration.getDrop(),
+                    configuration.getKeep(),
+                    configuration.getOnly()));
+      }
 
       Integer trigFreq = configuration.getTriggeringFrequencySeconds();
       if (trigFreq != null) {
@@ -565,7 +642,6 @@ public class IcebergWriteSchemaTransformProvider
         }
       }
 
-      // TODO: support dynamic destinations
       IcebergWriteResult result = rows.apply(writeTransform);
 
       PCollection<Row> snapshots =
