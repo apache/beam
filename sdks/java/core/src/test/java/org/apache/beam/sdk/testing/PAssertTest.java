@@ -26,6 +26,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -53,7 +54,9 @@ import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.GenerateSequence;
@@ -672,7 +675,7 @@ public class PAssertTest implements Serializable {
   }
 
   @Test
-  @Category(NeedsRunner.class)
+  @Category(ValidatesRunner.class)
   public void testThatMap() {
     PCollection<KV<String, Integer>> pcollection =
         pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
@@ -682,7 +685,7 @@ public class PAssertTest implements Serializable {
   }
 
   @Test
-  @Category(NeedsRunner.class)
+  @Category(ValidatesRunner.class)
   public void testThatMapNotEqualFails() {
     PCollection<KV<String, Integer>> pcollection =
         pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
@@ -692,7 +695,7 @@ public class PAssertTest implements Serializable {
   }
 
   @Test
-  @Category(NeedsRunner.class)
+  @Category({ValidatesRunner.class, UsesFailureMessage.class})
   public void testThatMapDuplicateKeysFails() {
     PCollection<KV<String, Integer>> pcollection =
         pipeline.apply(Create.of(KV.of("a", 1), KV.of("a", 2)));
@@ -703,7 +706,7 @@ public class PAssertTest implements Serializable {
   }
 
   @Test
-  @Category(NeedsRunner.class)
+  @Category(ValidatesRunner.class)
   public void testThatMultimap() {
     PCollection<KV<String, Integer>> pcollection =
         pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2), KV.of("a", 3)));
@@ -721,7 +724,7 @@ public class PAssertTest implements Serializable {
 
   /** Keys are matched by their encoded form, like {@link View#asMap()}, not by {@code equals}. */
   @Test
-  @Category(NeedsRunner.class)
+  @Category(ValidatesRunner.class)
   public void testThatMapAndMultimapWithByteArrayKeys() {
     PCollection<KV<byte[], Integer>> pcollection =
         pipeline.apply(
@@ -738,6 +741,7 @@ public class PAssertTest implements Serializable {
             map -> {
               assertEquals(Integer.valueOf(1), map.get(new byte[] {1}));
               assertEquals(Integer.valueOf(2), map.get(new byte[] {2}));
+              assertNull(map.get(new byte[] {3}));
               return null;
             });
     PAssert.thatMultimap(repeatedKeys)
@@ -745,6 +749,45 @@ public class PAssertTest implements Serializable {
             multimap -> {
               assertEquals(1, multimap.size());
               assertThat(multimap.get(new byte[] {1}), containsInAnyOrder(1, 3));
+              assertNull(multimap.get(new byte[] {3}));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** Maps keyed by a coder that is not consistent with equals still compare by their entries. */
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMapWithKeysNotConsistentWithEquals() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(
+            Create.of(KV.of("a", 1), KV.of("b", 2))
+                .withCoder(KvCoder.of(SerializableCoder.of(String.class), VarIntCoder.of())));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 2));
+    PAssert.thatMap(pcollection).notEqualTo(ImmutableMap.of("a", 1, "b", 3));
+    pipeline.run();
+  }
+
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMultimapWithNullKeysAndValues() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(
+            Create.of(
+                    KV.<String, Integer>of(null, 1),
+                    KV.<String, Integer>of(null, null),
+                    KV.<String, Integer>of("a", null))
+                .withCoder(
+                    KvCoder.of(
+                        NullableCoder.of(StringUtf8Coder.of()),
+                        NullableCoder.of(VarIntCoder.of()))));
+
+    PAssert.thatMultimap(pcollection)
+        .satisfies(
+            multimap -> {
+              assertThat(multimap.get(null), containsInAnyOrder(1, null));
+              assertThat(multimap.get("a"), containsInAnyOrder((Integer) null));
               return null;
             });
     pipeline.run();
