@@ -17,18 +17,28 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
 import org.apache.beam.sdk.coders.DoubleCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Rule;
 import org.junit.Test;
@@ -115,5 +125,44 @@ public class MapValuesTest {
     PAssert.that(output).empty();
 
     p.run();
+  }
+
+  @Test
+  public void testMapValuesDirectWindowedElementFnAndNames() throws Exception {
+    Pipeline pipeline = Pipeline.create();
+    pipeline
+        .apply(
+            Create.of(TABLE)
+                .withCoder(KvCoder.of(StringUtf8Coder.of(), BigEndianIntegerCoder.of())))
+        .apply(
+            "MyMapValues",
+            MapValues.into(TypeDescriptors.doubles())
+                .via((SerializableFunction<Integer, Double>) i -> i * 2d))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), DoubleCoder.of()));
+
+    AtomicReference<String> primitiveName = new AtomicReference<>();
+    AtomicReference<DoFn<?, ?>> capturedDoFn = new AtomicReference<>();
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyMapValues/")
+                && node.getTransform() instanceof ParDo.MultiOutput) {
+              primitiveName.set(node.getFullName());
+              capturedDoFn.set(((ParDo.MultiOutput<?, ?>) node.getTransform()).getFn());
+            }
+          }
+        });
+
+    assertEquals("MyMapValues/MapValues/Map/ParMultiDo(Anonymous)", primitiveName.get());
+    assertThat(capturedDoFn.get(), instanceOf(DirectWindowedElementFn.class));
+
+    @SuppressWarnings("unchecked")
+    DirectWindowedElementFn<KV<String, Integer>, KV<String, Double>> directFn =
+        (DirectWindowedElementFn<KV<String, Integer>, KV<String, Double>>) capturedDoFn.get();
+    WindowedValue<KV<String, Double>> out =
+        directFn.processElementDirect(WindowedValues.valueInGlobalWindow(KV.of("three", 3)));
+    assertNotNull(out);
+    assertEquals(KV.of("three", 6.0d), out.getValue());
   }
 }
