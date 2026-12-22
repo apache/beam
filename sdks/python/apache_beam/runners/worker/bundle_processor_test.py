@@ -719,6 +719,21 @@ class RuntimeStateCommitTest(unittest.TestCase):
     callable_state.commit()
     self.assertEqual(state_handler.extend.call_args[0][2], [[6]])
 
+    # 6. read() does not deepcopy the accumulator on every call.
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    set_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.ToSetCombineFn())
+    for v in range(10):
+      set_state.add(v)
+    with mock.patch.object(
+        bundle_processor.copy, 'deepcopy',
+        wraps=bundle_processor.copy.deepcopy) as mock_deepcopy:
+      self.assertEqual(set_state.read(), set(range(10)))
+      self.assertEqual(set_state.read(), set(range(10)))
+      mock_deepcopy.assert_not_called()
+
 
 class OrderedListStateTest(unittest.TestCase):
   class NoStateCache(StateCache):
