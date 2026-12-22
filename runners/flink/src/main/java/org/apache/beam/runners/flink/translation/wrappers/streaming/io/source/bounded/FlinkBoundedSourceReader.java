@@ -69,6 +69,17 @@ public class FlinkBoundedSourceReader<T> extends FlinkSourceReaderBase<T, Window
     currentSplitId = -1;
   }
 
+  public FlinkBoundedSourceReader(
+      String stepName,
+      SourceReaderContext context,
+      PipelineOptions pipelineOptions,
+      @Nullable Function<WindowedValue<T>, Long> timestampExtractor,
+      long idleTimeoutMs) {
+
+    super(stepName, context, pipelineOptions, timestampExtractor, idleTimeoutMs);
+    currentSplitId = -1;
+  }
+
   @Override
   protected FlinkSourceSplit<T> getReaderCheckpoint(int splitId, ReaderAndOutput readerAndOutput)
       throws CoderException {

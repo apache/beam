@@ -88,7 +88,8 @@ public abstract class FlinkSource<T, OutputT>
         serializablePipelineOptions,
         Boundedness.BOUNDED,
         1,
-        record -> Watermark.MAX_WATERMARK.getTimestamp());
+        record -> Watermark.MAX_WATERMARK.getTimestamp(),
+        0L);
   }
 
   // ------ Common implementations for both bounded and unbounded source ---------
