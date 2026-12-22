@@ -23,6 +23,7 @@ import random
 import sys
 import unittest
 from collections import defaultdict
+from decimal import Decimal
 
 import hamcrest as hc
 from parameterized import parameterized
@@ -725,6 +726,54 @@ class ApproximateQuantilesBufferTest(unittest.TestCase):
     self.assertLessEqual((b - 2) * (1 << (b - 2)) + 0.5, (epsilon * n),
                          '(b-2)2^(b-2) + 1/2 <= eN')
     self.assertGreaterEqual((k * 2)**(b - 1), n, 'k2^(b-1) >= N')
+
+  def test_extract_output_does_not_mutate_accumulator(self):
+    # Unweighted: unsorted inputs spanning buffers and unbuffered_elements.
+    fn = ApproximateQuantilesCombineFn(
+        num_quantiles=3, buffer_size=4, num_buffers=2)
+    acc = fn.create_accumulator()
+    for elem, expected in [
+        (30, [30, 30, 30]),
+        (10, [10, 10, 30]),
+        (40, [10, 30, 40]),
+        (20, [10, 20, 40]),
+        (25, [10, 25, 40]),
+        (5, [5, 20, 40]),
+    ]:
+      acc = fn.add_input(acc, elem)
+      buffers_before = [(list(b.elements), list(b.weights), b.level)
+                        for b in acc.buffers]
+      unbuffered_before = list(acc.unbuffered_elements)
+      self.assertEqual(fn.extract_output(acc), expected)
+      self.assertEqual([(list(b.elements), list(b.weights), b.level)
+                        for b in acc.buffers],
+                       buffers_before)
+      self.assertEqual(acc.unbuffered_elements, unbuffered_before)
+
+    # Weighted: unsorted inputs with non-float (int and Decimal) weights
+    # spanning both buffers and unbuffered_elements.
+    w_fn = ApproximateQuantilesCombineFn(
+        num_quantiles=3, buffer_size=4, num_buffers=2, weighted=True)
+    w_acc = w_fn.create_accumulator()
+    for elem, expected in [
+        ((30, Decimal('2')), [30, 30, 30]),
+        ((10, 1), [10, 30, 30]),
+        ((40, Decimal('3')), [10, 30, 40]),
+        ((20, 2), [10, 30, 40]),
+        ((25, Decimal('4')), [10, 25, 40]),
+        ((5, 10), [5, 10, 40]),
+    ]:
+      w_acc = w_fn.add_input(w_acc, elem)
+      buffers_before = [(list(b.elements), list(b.weights), b.level)
+                        for b in w_acc.buffers]
+      unbuffered_elems_before = list(w_acc.unbuffered_elements)
+      unbuffered_weights_before = list(w_acc.unbuffered_weights)
+      self.assertEqual(w_fn.extract_output(w_acc), expected)
+      self.assertEqual([(list(b.elements), list(b.weights), b.level)
+                        for b in w_acc.buffers],
+                       buffers_before)
+      self.assertEqual(w_acc.unbuffered_elements, unbuffered_elems_before)
+      self.assertEqual(w_acc.unbuffered_weights, unbuffered_weights_before)
 
 
 if __name__ == '__main__':

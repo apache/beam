@@ -735,7 +735,8 @@ class RuntimeStateCommitTest(unittest.TestCase):
       mock_deepcopy.assert_not_called()
 
     # 7. Repeated read() / add() calls with ApproximateQuantilesCombineFn
-    # do not corrupt _QuantileState buffers or weights.
+    # (unsorted inputs spanning both buffers and unbuffered_elements) do not
+    # corrupt _QuantileState buffers or weights.
     state_handler.clear.reset_mock()
     state_handler.extend.reset_mock()
     state_handler.blocking_get.return_value = []
@@ -745,19 +746,24 @@ class RuntimeStateCommitTest(unittest.TestCase):
         num_quantiles=3, buffer_size=4, num_buffers=2)
     quantiles_state = bundle_processor.CombiningValueRuntimeState(
         bag_state, quantiles_fn)
-    quantiles_state.add(10)
-    self.assertEqual(quantiles_state.read(), [10, 10, 10])
-    quantiles_state.add(20)
-    self.assertEqual(quantiles_state.read(), [10, 10, 20])
     quantiles_state.add(30)
-    self.assertEqual(quantiles_state.read(), [10, 20, 30])
+    self.assertEqual(quantiles_state.read(), [30, 30, 30])
+    quantiles_state.add(10)
+    self.assertEqual(quantiles_state.read(), [10, 10, 30])
     quantiles_state.add(40)
+    self.assertEqual(quantiles_state.read(), [10, 30, 40])
+    quantiles_state.add(20)
     self.assertEqual(quantiles_state.read(), [10, 20, 40])
+    # 5th element exercises read() while both buffers and unbuffered_elements
+    # are simultaneously non-empty.
+    quantiles_state.add(25)
+    self.assertEqual(quantiles_state.read(), [10, 25, 40])
     quantiles_state.commit()
     persisted_qs, = state_handler.extend.call_args[0][2]
     self.assertEqual(len(persisted_qs.buffers), 1)
     self.assertEqual(persisted_qs.buffers[0].elements, [10, 20, 30, 40])
     self.assertEqual(persisted_qs.buffers[0].weights, [1])
+    self.assertEqual(persisted_qs.unbuffered_elements, [25])
 
 
 class OrderedListStateTest(unittest.TestCase):

@@ -607,37 +607,47 @@ class _QuantileState(object):
 
     self.collapse_if_needed(offset_fn)
 
-  def finalize(self):
-    # type: () -> None
+  def finalized_buffers(self):
+    # type: () -> list[_QuantileBuffer]
 
     """
-    Creates a new buffer using all unbuffered elements. Called before
-    extracting an output. Note that the buffer doesn't have to be put in a
-    proper position since _collapse is not going to be called after.
+    Returns all buffers including a temporary sorted buffer for any unbuffered
+    elements, without mutating this state.
     """
-    if self.unbuffered_elements and self.spec.weighted:
-      argsort_key = self.spec.get_argsort_key(self.unbuffered_elements)
-      argsort = sorted(
-          range(len(self.unbuffered_elements)),
-          key=argsort_key,
+    if self.spec.weighted:
+      # Use float weights to find the quantiles. Decimal weights can't be
+      # mixed with the float tolerance in extract_output, and numpy float32
+      # weights would round it away.
+      all_elems = [
+          _QuantileBuffer(
+              buffer.elements, [float(w) for w in buffer.weights],
+              weighted=True,
+              level=buffer.level,
+              min_val=buffer.min_val,
+              max_val=buffer.max_val) for buffer in self.buffers
+      ]
+      if self.unbuffered_elements:
+        argsort_key = self.spec.get_argsort_key(self.unbuffered_elements)
+        argsort = sorted(
+            range(len(self.unbuffered_elements)),
+            key=argsort_key,
+            reverse=self.spec.reverse)
+        sorted_elements = [self.unbuffered_elements[idx] for idx in argsort]
+        sorted_weights = [
+            float(self.unbuffered_weights[idx]) for idx in argsort
+        ]
+        all_elems.append(
+            _QuantileBuffer(sorted_elements, sorted_weights, weighted=True))
+      return all_elems
+    all_elems = list(self.buffers)
+    if self.unbuffered_elements:
+      sorted_elements = sorted(
+          self.unbuffered_elements,
+          key=self.spec.key,
           reverse=self.spec.reverse)
-      self.unbuffered_elements = [
-          self.unbuffered_elements[idx] for idx in argsort
-      ]
-      self.unbuffered_weights = [
-          self.unbuffered_weights[idx] for idx in argsort
-      ]
-      self.buffers.append(
-          _QuantileBuffer(
-              self.unbuffered_elements, self.unbuffered_weights, weighted=True))
-      self.unbuffered_weights = []
-    elif self.unbuffered_elements:
-      self.unbuffered_elements.sort(
-          key=self.spec.key, reverse=self.spec.reverse)
-      self.buffers.append(
-          _QuantileBuffer(
-              self.unbuffered_elements, weights=[1], weighted=False))
-    self.unbuffered_elements = []
+      all_elems.append(
+          _QuantileBuffer(sorted_elements, weights=[1], weighted=False))
+    return all_elems
 
   def collapse_if_needed(self, offset_fn):
     # type: (Any) -> None
@@ -973,43 +983,9 @@ class ApproximateQuantilesCombineFn(CombineFn):
     """
     if accumulator.is_empty():
       return []
-    all_elems = list(accumulator.buffers)
-    if accumulator.unbuffered_elements:
-      if self._spec.weighted:
-        argsort_key = self._spec.get_argsort_key(
-            accumulator.unbuffered_elements)
-        argsort = sorted(
-            range(len(accumulator.unbuffered_elements)),
-            key=argsort_key,
-            reverse=self._spec.reverse)
-        sorted_elements = [
-            accumulator.unbuffered_elements[idx] for idx in argsort
-        ]
-        sorted_weights = [
-            accumulator.unbuffered_weights[idx] for idx in argsort
-        ]
-        all_elems.append(
-            _QuantileBuffer(sorted_elements, sorted_weights, weighted=True))
-      else:
-        sorted_elements = sorted(
-            accumulator.unbuffered_elements,
-            key=self._spec.key,
-            reverse=self._spec.reverse)
-        all_elems.append(
-            _QuantileBuffer(sorted_elements, weights=[1], weighted=False))
+    all_elems = accumulator.finalized_buffers()
     total_weight = 0
     if self._spec.weighted:
-      # Use float weights to find the quantiles. Decimal weights can't be
-      # mixed with the float tolerance below, and numpy float32 weights would
-      # round it away.
-      all_elems = [
-          _QuantileBuffer(
-              buffer.elements, [float(w) for w in buffer.weights],
-              weighted=True,
-              level=buffer.level,
-              min_val=buffer.min_val,
-              max_val=buffer.max_val) for buffer in all_elems
-      ]
       for buffer_elem in all_elems:
         total_weight += sum(buffer_elem.weights)
     else:

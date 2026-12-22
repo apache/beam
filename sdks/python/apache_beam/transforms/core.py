@@ -1189,9 +1189,9 @@ class CombineFn(WithTypeHints, HasDisplayData, urns.RunnerApiFn):
         input key or PCollection. When used in ``CombinePerKey`` or
         ``CombineGlobally`` with discarding panes, this is the final
         accumulator and may be modified for efficiency. When used with
-        ``CombiningValueStateSpec``, ``extract_output`` may be called multiple
-        times interleaved with ``add_input`` and must not mutate
-        ``accumulator`` in place.
+        ``CombiningValueStateSpec`` or with accumulating panes,
+        ``extract_output`` may be called multiple times interleaved with
+        ``add_input`` and must not mutate ``accumulator`` in place.
       *args: Additional arguments and side inputs.
       **kwargs: Additional arguments and side inputs.
     """
