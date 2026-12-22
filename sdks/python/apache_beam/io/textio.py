@@ -456,12 +456,15 @@ class _TextSink(filebasedsink.FileBasedSink):
     """Initialize a _TextSink.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix. In most cases,
         only this argument is specified and num_shards, shard_name_template, and
         file_name_suffix use default values.
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       append_trailing_newlines: indicate whether this sink should write an
         additional newline char after writing each element.
       num_shards: The number of files (shards) used for output. If not set, the
@@ -870,7 +873,9 @@ class WriteToText(PTransform):
         **file_name_suffix**. In most cases, only this argument is specified and
         **num_shards**, **shard_name_template**, and **file_name_suffix** use
         default values.
-      file_name_suffix (str): Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string, an
+        :class:`os.PathLike` object, or a
+        :class:`~apache_beam.options.value_provider.ValueProvider`.
       append_trailing_newlines (bool): indicate whether this sink should write
         an additional newline char after writing each element.
       num_shards (int): The number of files (shards) used for output.

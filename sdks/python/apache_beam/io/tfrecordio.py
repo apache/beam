@@ -341,11 +341,14 @@ class WriteToTFRecord(PTransform):
     """Initialize WriteToTFRecord transform.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix.
       coder: Coder used to encode each record.
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       num_shards: The number of files (shards) used for output. If not set, the
         default value will be used.
         In streaming if not set, the service will write a file per bundle.
