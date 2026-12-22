@@ -75,6 +75,10 @@ jobs:
         IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         IMAGE_COMMIT: ${{ github.sha }}
       run: |
+        if [[ "${IMAGE_DIGEST}" != sha256:* ]]; then
+          echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
+          exit 1
+        fi
         {
           echo "Pinned image reference for \`release-runner-2404\`:"
           echo ""
