@@ -1349,56 +1349,66 @@ Perhaps parts of this guide can be clarified.
 If we have specific ideas, please start a discussion on the dev@ mailing list and/or propose a pull request to update this guide.
 Thanks!
 
-# Emergency Patch Releases
+# Patch Releases
 
-While Beam normally releases on a 6 week cadence, with a minor version bump for each release, it is sometimes necessary to make an emergency patch release. One of the following criteria must be met to consider a patch release:
+While Beam makes minor releases on a 6 week cadence, Beam also performs **regular patch releases** (`2.XX.1`, etc.) on the latest active release branch (`release-2.XX`) approximately **every two weeks** after the previous release (minor or patch) is finalized, up until the next minor release is finalized. If no `P1` (or human-triaged `P0`) candidates have landed since the previous release—for example, if only `P2` candidates exist—the scheduled patch release is skipped for that term.
 
-- A significant new bug was released in the last release. This could include major losses of functionality for a runner, an SDK bug breaking a feature, or a transform/IO which no longer works under certain conditions. Regressions which have been around for multiple releases do not meet this bar.
-- A major bug was discovered in a previous release which causes data corruption or loss
-- A critical vulnerability was discovered which exposes users to significant security risk.
+In addition to regular biweekly patch releases, the community may still trigger an **out-of-band (emergency) patch release** at any time when a human-triaged `P0` issue—such as a critical security vulnerability, data corruption/loss bug, or severe regression—cannot wait for the next scheduled patch release.
 
-Additionally, a committer must be willing to sponsor/run the release. To kick off a patch release, send an email to dev@beam.apache.org with the following content:
+## Patch Release Inclusion Criteria
 
-```
-From: Proposer
-To: dev@beam.apache.org
-Subject: [Proposal] Release 2.XX.1, patch release
+Only commits already merged to `master` (`HEAD`) after the `2.XX.0` release branch cut (and not already included in an earlier `2.XX.y` patch) are eligible to be cherry-picked onto `release-2.XX`. Candidates must meet one of the following criteria:
 
-Hi everyone,
-We have discovered an issue in the most recent version of the Beam release: <describe issue>
+- **Bug fixes affecting `2.XX.0`**: Checked-in bug fixes merged after `2.XX.0` that could affect `2.XX.0`. Bugs newly introduced in recent Beam versions (recent regressions) are prioritized. Long-standing bugs that have existed across multiple prior releases should generally go through the regular minor release cycle unless they cause severe impact (e.g., data corruption or loss).
+- **Vulnerability fixes**: Checked-in security or vulnerability fixes—either in third-party dependencies or in Beam itself—that could affect the current minor release (`2.XX.x`).
 
-I would like to <volunteer | ask for a committer to volunteer> to run this patch release. I believe this meets the bar [1] required for performing a patch release because <describe justification>.
+New features, breaking changes, and broad or high-risk refactors should not be cherry-picked into patch releases.
 
-Thanks,
-Proposer
-```
+### Priority Tiers
 
-At this point, any committer (possibly the proposer) may volunteer to kick off the patch release.
-If the committer has not run release before, they may need to go through the [initial setup steps](#prepare-accounts-etc) before volunteering.
-To drive down time to resolution, this can happen in parallel to any discussion the community may have about the necessity of the patch release.
+Candidate cherry-picks are categorized into three priority tiers aligned with Beam's priority labels:
 
+- **`P0` (Critical — reserved for human triage):** Critical issues deserving an out-of-band emergency patch release (such as critical vulnerabilities, data corruption/loss, or major breakage). `P0` is never auto-assigned by the agentic workflow and is reserved for human triage.
+- **`P1` (High — triggers a scheduled patch release):** `P1` bugs affecting core Beam SDK components, significant performance regressions of a recent Beam release, and high-impact security/vulnerability fixes affecting `2.XX.x`.
+- **`P2` (Standard — rides along only):** Other qualifying bug fixes and regressions. `P2` fixes may be included once a patch release is triggered, but if the candidate set contains only `P2` fixes, the patch release is skipped for that term.
+
+## Candidate Selection Workflow
+
+To reduce manual triage overhead and apply inclusion criteria consistently, an **agentic triage workflow** evaluates PRs merged to `master` since the `release-2.XX` branch cut (or the previous patch release) against the criteria above:
+
+<!-- TODO: setup the open cherry-pick workflow as a GitHub workflow, triggered weekly and workflow_dispatch -->
+
+1. The workflow scans merged PRs on `master` and identifies candidate bug fixes and vulnerability fixes affecting `2.XX.x`, prioritizing recent regressions and security fixes than long-standing ones.
+2. The workflow scores each qualifying candidate into one of two tiers—**`P1`** or **`P2`**—opens a cherry-pick PR targeting `release-2.XX`, applying the corresponding priority label, with brief rationale and risk notes.
+
+When at least one `P1` (or `P0`) candidate is present, the Release Manager reviews the proposed cherry-pick PRs (including any `P2` candidates that may ride along). Community members may also nominate additional qualifying PRs or raise objections.
 
 ## Patch Release Process
 
-The above document assumes a minor version bump cut off of the master branch. If you want to do a patch release cut off of a previous release branch, use the following steps instead:
+A committer must volunteer to run the patch release (typically the Release Manager of `2.XX.0` or another volunteering committer). If the committer has not run a release before, they should go through the [initial setup steps](#prepare-accounts-etc) first.
 
-- Add a PR to bump the Dataflow containers versions on the release branch (`release-2.XX`) - [example PR](https://github.com/apache/beam/pull/30827)
-- Create PRs to cherry-pick any desired commits to the release branch
-- Follow the normal release steps, starting with [release branch stabilization](#stabilize-the-release-branch), to build/vote/validate/finalize the release candidate that are listed above. See Voting and Finalization of a Patch Release to see differences in the voting process.
-- Depending on the nature of the issue, certain post-release finalization steps may be skipped. For example, if an issue doesn’t dramatically impact the Beam Playground, consider skipping that step
+The main sections of this guide assume a minor version bump cut off of the `master` branch. A patch release is instead built directly on the existing minor release branch (`release-2.XX`) using the following steps:
+
+- Review the cherry-pick PRs opened and priority-labeled (`P1`/`P2`) by the agentic triage workflow targeting `release-2.XX` (or trigger the workflow manually). Confirm at least one `P1` (or human-triaged `P0`) fix is present; if only `P2` candidates exist, skip the patch release for this term.
+- Add a PR to bump the Dataflow container versions on the release branch (`release-2.XX`) - [example PR](https://github.com/apache/beam/pull/30827).
+- Review, approve, and merge the selected cherry-pick PRs targeting `release-2.XX` (and close or defer any rejected candidates).
+- Ensure `CHANGES.md` (and the patch release notes) accurately lists the cherry-picked fixes under `# [2.XX.Y]` and that those items are not duplicated under the next unreleased minor version on `master`.
+- Follow the normal release steps, starting with [release branch stabilization](#stabilize-the-release-branch) (one can reuse the release verification PR by closing and re-opening the PR to re-trigger all tests)
+- Once release verification done, build, validate, vote on, and finalize the release candidate. See [Voting and Finalization of a Patch Release](#voting-and-finalization-of-a-patch-release) for voting timelines.
+- Depending on the scope of the patch, certain post-release finalization steps may be skipped. For example, if the patch does not materially impact Beam Playground, consider skipping that step.
 
 ## Voting and Finalization of a Patch Release
 
-Because of the time-sensitive nature of emergency patch releases, voting does not require a 3 day finalization period. However, it does still require the following:
+- **Regular (scheduled) patch releases** follow the standard ASF release voting process: the vote remains open for at least **72 hours**, requiring at least 3 approving binding (PMC) votes and no unresolved disapproving votes.
+- **Emergency (out-of-band) patch releases** do not require a 72-hour waiting period due to their time-sensitive nature, provided the following requirements are met:
+  - 3 approving binding (PMC) votes
+  - 0 disapproving (binding or non-binding) votes, or explicit acknowledgement from the binding voters that it is safe to ignore the disapproving votes.
 
-- 3 approving binding (PMC) votes
-- 0 disapproving (binding or non-binding) votes, or explicit acknowledgement from the binding voters that it is safe to ignore the disapproving votes.
-
-There are no minimum time requirements on how long the vote must be open, however the releaser must include their target timeline in their release candidate email so that voters can respond accordingly; for example:
+For an emergency patch release, the Release Manager must include their target timeline in the release candidate vote email so that voters can respond accordingly; for example:
 
 ```
 Hi everyone,
-Please review and vote on the release candidate #1 for the version 2.XX.1. Given the time sensitive nature of patch releases, I will finalize the release as soon as I have 3 binding approvals.
+Please review and vote on the release candidate #1 for the version 2.XX.Y. Given the time sensitive nature of this patch release, I will finalize the release as soon as I have 3 binding approvals.
 …
 ```
 
@@ -1406,7 +1416,7 @@ Or:
 
 ```
 Hi everyone,
-Please review and vote on the release candidate #1 for the version 2.XX.1. Given the time sensitive nature of patch releases, I will finalize the release as soon as I have 3 binding approvals AND at least 24 hours have passed.
+Please review and vote on the release candidate #1 for the version 2.XX.Y. Given the time sensitive nature of this patch release, I will finalize the release as soon as I have 3 binding approvals AND at least 24 hours have passed.
 …
 ```
 
