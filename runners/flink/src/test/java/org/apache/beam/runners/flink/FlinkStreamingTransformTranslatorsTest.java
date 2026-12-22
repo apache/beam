@@ -250,12 +250,17 @@ public class FlinkStreamingTransformTranslatorsTest {
         enumerator.start();
         enumContext.getExecutorService().triggerAll();
         enumContext.registerReader(0, "reader-0");
+        enumContext.registerReader(1, "reader-1");
         enumerator.addReader(0);
+        enumerator.addReader(1);
         enumerator.handleSplitRequest(0, "reader-0");
         enumerator.handleSplitRequest(0, "reader-0");
+        enumerator.handleSplitRequest(1, "reader-1");
 
         assertEquals(1, enumContext.getSplitAssignments().get(0).getAssignedSplits().size());
         assertTrue(enumContext.getSplitAssignments().get(0).hasReceivedNoMoreSplitsSignal());
+        assertEquals(0, enumContext.getSplitAssignments().get(1).getAssignedSplits().size());
+        assertTrue(enumContext.getSplitAssignments().get(1).hasReceivedNoMoreSplitsSignal());
       }
     }
   }
