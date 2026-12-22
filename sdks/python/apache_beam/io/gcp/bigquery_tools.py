@@ -325,11 +325,11 @@ def _encode_insert_row_value(obj):
     # on python 3 base64-encoded bytes are decoded to strings
     # before being sent to BigQuery
     return obj.decode('utf-8')
-  elif isinstance(obj, datetime.datetime):
+  elif isinstance(obj, (datetime.datetime, datetime.time)):
     if obj.tzinfo is not None and obj.utcoffset() == datetime.timedelta(0):
       return obj.replace(tzinfo=None).isoformat() + 'Z'
     return obj.isoformat()
-  elif isinstance(obj, (datetime.date, datetime.time)):
+  elif isinstance(obj, datetime.date):
     return obj.isoformat()
   elif isinstance(obj, uuid.UUID):
     return str(obj)
@@ -371,11 +371,25 @@ def _json_round_trip(row):
   documented types above for cross-backend portability.
   """
   if _pydantic_core is not None:
+    fallback_type_error = None
+
+    def _pydantic_fallback(obj):
+      nonlocal fallback_type_error
+      try:
+        return _encode_insert_row_value(obj)
+      except TypeError as exc:
+        fallback_type_error = (obj, exc)
+        raise
+
     try:
       return _pydantic_core.from_json(
           _pydantic_core.to_json(
-              row, fallback=_encode_insert_row_value, inf_nan_mode='null'))
+              row, fallback=_pydantic_fallback, inf_nan_mode='null'))
     except _pydantic_core.PydanticSerializationError as e:
+      if fallback_type_error is not None:
+        bad_obj, exc = fallback_type_error
+        _LOGGER.error("Unable to serialize %r to JSON", bad_obj)
+        raise exc from None
       if 'Circular reference' in str(e):
         raise ValueError('Circular reference detected') from e
       return _json_round_trip_stdlib(row)

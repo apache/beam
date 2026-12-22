@@ -828,8 +828,16 @@ class TestBigQueryWrapper(unittest.TestCase):
   @parameterized.expand([('pydantic_core', True), ('stdlib_json', False)])
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_insert_rows_json_normalization(self, _, use_pydantic_core):
-    if use_pydantic_core and bigquery_tools._pydantic_core is None:
-      self.skipTest('pydantic_core is not installed')
+    if use_pydantic_core:
+      try:
+        import pydantic_core
+      except ImportError:
+        self.skipTest('pydantic_core is not installed')
+      try:
+        pydantic_core.to_json(float('nan'), inf_nan_mode='null')
+      except TypeError:
+        self.skipTest('installed pydantic_core does not support inf_nan_mode')
+      self.assertIs(bigquery_tools._pydantic_core, pydantic_core)
 
     class PlainEnum(enum.Enum):
       STR_VAL = 'alpha'
@@ -871,6 +879,9 @@ class TestBigQueryWrapper(unittest.TestCase):
         'bytes': b'hello \xc3\xa9',
         'date': datetime.date(2026, 12, 22),
         'time': datetime.time(14, 30, 5),
+        'time_utc': datetime.time(14, 30, 5, tzinfo=datetime.timezone.utc),
+        'time_off': datetime.time(
+            14, 30, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=-5))),
         'dt_naive': datetime.datetime(2026, 12, 22, 14, 30, 5),
         'dt_utc': datetime.datetime(
             2026, 12, 22, 14, 30, 5, tzinfo=datetime.timezone.utc),
@@ -924,6 +935,8 @@ class TestBigQueryWrapper(unittest.TestCase):
       self.assertEqual(inserted['bytes'], 'hello é')
       self.assertEqual(inserted['date'], '2026-12-22')
       self.assertEqual(inserted['time'], '14:30:05')
+      self.assertEqual(inserted['time_utc'], '14:30:05Z')
+      self.assertEqual(inserted['time_off'], '14:30:05-05:00')
       self.assertEqual(inserted['dt_naive'], '2026-12-22T14:30:05')
       self.assertEqual(inserted['dt_utc'], '2026-12-22T14:30:05Z')
       self.assertEqual(inserted['dt_off'], '2026-12-22T14:30:05-05:00')
@@ -971,11 +984,19 @@ class TestBigQueryWrapper(unittest.TestCase):
       nested_cyclic = CyclicNode(name='nested')
       nested_cyclic.nxt = [nested_cyclic]
       for cyc in (cyclic, nested_cyclic):
-        with self.assertRaisesRegex(ValueError, 'Circular reference'):
-          wrapper.insert_rows(
-              "my_project", "my_dataset", "my_table", [{
-                  'c': cyc
-              }])
+        with mock.patch.object(
+            bigquery_tools,
+            '_json_round_trip_stdlib',
+            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
+          with self.assertRaisesRegex(ValueError, 'Circular reference'):
+            wrapper.insert_rows(
+                "my_project", "my_dataset", "my_table", [{
+                    'c': cyc
+                }])
+          if use_pydantic_core:
+            mock_stdlib.assert_not_called()
+          else:
+            mock_stdlib.assert_called_once()
 
       with self.assertRaises(UnicodeDecodeError):
         wrapper.insert_rows(
@@ -984,17 +1005,34 @@ class TestBigQueryWrapper(unittest.TestCase):
             }])
 
       for bad_value in (object(), Inner):
-        with self.assertLogs(bigquery_tools._LOGGER, level='ERROR') as logs:
-          with self.assertRaises(TypeError):
-            wrapper.insert_rows(
-                "my_project", "my_dataset", "my_table", [{
-                    'bad': bad_value
-                }])
+        with mock.patch.object(
+            bigquery_tools,
+            '_json_round_trip_stdlib',
+            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
+          with self.assertLogs(bigquery_tools._LOGGER, level='ERROR') as logs:
+            with self.assertRaises(TypeError):
+              wrapper.insert_rows(
+                  "my_project", "my_dataset", "my_table", [{
+                      'bad': bad_value
+                  }])
+          if use_pydantic_core:
+            mock_stdlib.assert_not_called()
+          else:
+            mock_stdlib.assert_called_once()
         self.assertEqual(len(logs.output), 1)
         self.assertIn('Unable to serialize', logs.output[0])
 
   def test_supports_pydantic_core_json_probe(self):
     self.assertFalse(bigquery_tools._supports_pydantic_core_json(None))
+
+    good_module = mock.Mock()
+    good_module.to_json.return_value = b'null'
+    good_module.from_json.return_value = None
+    self.assertTrue(bigquery_tools._supports_pydantic_core_json(good_module))
+    good_module.to_json.assert_called_once()
+    self.assertEqual(
+        good_module.to_json.call_args.kwargs, {'inf_nan_mode': 'null'})
+    good_module.from_json.assert_called_once_with(b'null')
 
     old_module = mock.Mock()
     old_module.to_json.side_effect = TypeError(
