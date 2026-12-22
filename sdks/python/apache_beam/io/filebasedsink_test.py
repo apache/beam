@@ -252,7 +252,7 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
       return MyFileBasedSink(
           'output', coder=coders.ToBytesCoder(), num_shards=count)
 
-    for count in (True, False, None, '3', 1.5):
+    for count in (True, False, '3', 1.5):
       with self.subTest(count=count):
         with self.assertRaisesRegex(TypeError, 'num_shards must be an int'):
           make_sink(count)
@@ -260,6 +260,15 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
       make_sink(-1)
     self.assertEqual(make_sink(0).num_shards, 0)
     self.assertEqual(make_sink(3).num_shards, 3)
+    self.assertEqual(make_sink(None).num_shards, 0)
+
+  def test_file_sink_num_shards_none_with_empty_template(self):
+    sink = MyFileBasedSink(
+        'output',
+        coder=coders.ToBytesCoder(),
+        num_shards=None,
+        shard_name_template='')
+    self.assertEqual(sink.num_shards, 1)
 
   def test_empty_write(self):
     temp_path = tempfile.NamedTemporaryFile().name
