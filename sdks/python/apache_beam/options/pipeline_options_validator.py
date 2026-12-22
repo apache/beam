@@ -27,6 +27,7 @@ import string
 from urllib.parse import urlparse
 
 from apache_beam.internal import pickler
+from apache_beam.options.pipeline_options import AzureOptions
 from apache_beam.options.pipeline_options import DebugOptions
 from apache_beam.options.pipeline_options import GoogleCloudOptions
 from apache_beam.options.pipeline_options import PortableOptions
@@ -53,6 +54,7 @@ class PipelineOptionsValidator(object):
 
   # Validator will call validate on these subclasses of PipelineOptions
   OPTIONS = [
+      AzureOptions,
       DebugOptions,
       GoogleCloudOptions,
       PortableOptions,

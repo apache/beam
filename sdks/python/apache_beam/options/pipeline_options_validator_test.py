@@ -777,6 +777,47 @@ class SetupTest(unittest.TestCase):
           (' '.join(options), ' '.join(validation_errors)))
     self.assertEqual(errors, [], expected_error_args)
 
+  def test_azure_options_mutual_exclusion(self):
+    options = PipelineOptions([
+        '--azure_connection_string=AccountName=acct;AccountKey=key;',
+        '--blob_service_endpoint=https://acct.blob.core.windows.net',
+    ])
+    validator = PipelineOptionsValidator(options, MockRunners.OtherRunner())
+    errors = validator.validate()
+    self.assertTrue(any('mutually exclusive' in e for e in errors), errors)
+
+  @parameterized.expand([
+      ('DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=key;', False),
+      (
+          'BlobEndpoint=http://acct.blob.core.windows.net;AccountName=acct;',
+          False),
+      ('DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=key;', True),
+      ('UseDevelopmentStorage=true', True),
+  ])
+  def test_azure_connection_string_validation(self, conn_str, valid):
+    options = PipelineOptions(['--azure_connection_string=' + conn_str])
+    validator = PipelineOptionsValidator(options, MockRunners.OtherRunner())
+    errors = validator.validate()
+    if valid:
+      self.assertEqual(errors, [])
+    else:
+      self.assertTrue(any('https' in e for e in errors), errors)
+
+  @parameterized.expand([
+      ('http://acct.blob.core.windows.net', False),
+      ('http://example.com\\@localhost', False),
+      ('https://acct.blob.core.windows.net', True),
+      ('http://127.0.0.1:10000/devstoreaccount1', True),
+  ])
+  def test_azure_blob_service_endpoint_validation(self, endpoint, valid):
+    options = PipelineOptions(['--blob_service_endpoint=' + endpoint])
+    validator = PipelineOptionsValidator(options, MockRunners.OtherRunner())
+    errors = validator.validate()
+    if valid:
+      self.assertEqual(errors, [])
+    else:
+      self.assertTrue(any('https' in e for e in errors), errors)
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
