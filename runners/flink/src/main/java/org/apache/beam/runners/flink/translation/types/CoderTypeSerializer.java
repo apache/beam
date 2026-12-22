@@ -27,6 +27,8 @@ import org.apache.beam.runners.flink.translation.wrappers.DataOutputViewWrapper;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.util.CoderUtils;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
 import org.apache.flink.core.memory.DataInputView;
@@ -102,7 +104,7 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
 
   @Override
   public T copy(T t) {
-    if (fasterCopy) {
+    if (fasterCopy || hasDiskBackedValues(t)) {
       return t;
     }
     try {
@@ -110,6 +112,15 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
     } catch (CoderException e) {
       throw new RuntimeException("Could not clone.", e);
     }
+  }
+
+  /** Whether {@code record} is an output of a GroupByKey whose values are on disk. */
+  private static boolean hasDiskBackedValues(Object record) {
+    if (!(record instanceof WindowedValue)) {
+      return false;
+    }
+    Object value = ((WindowedValue<?>) record).getValue();
+    return value instanceof KV && ((KV<?, ?>) value).getValue() instanceof DiskBackedIterable;
   }
 
   @Override
