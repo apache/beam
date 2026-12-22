@@ -1161,7 +1161,9 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
             '  def load_model(self):\n'
             '    return {"scale": self._scale}\n'
             '  def run_inference(self, batch, model, inference_args=None):\n'
-            '    return [x * model["scale"] for x in batch]\n'
+            '    assert type(model).__name__ == "_AutoProxyWrapper", (\n'
+            '        f"Expected MultiProcessShared proxy, got {type(model)}")\n'
+            '    return [x * model.get("scale") for x in batch]\n'
             'def make_handler(scale=1, large_model=False):\n'
             '  return _ScaleHandler(scale=scale, large_model=large_model)\n')
       with beam.Pipeline(options=ml_opts) as p:
@@ -1188,8 +1190,8 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
             equal_to([beam.Row(x=2, y=8), beam.Row(x=5, y=20)]),
             label='CheckLargeModelCustom')
 
-      # OpenAI declarative provider with input_field and large_model preserves
-      # typed output schema (Optional[str]) offline without importing openai.
+      # OpenAI declarative provider with input_field preserves typed output
+      # schema (Optional[str]) offline without importing openai.
       with test_utils.block_imports('openai') as attempted_openai:
         pipeline = beam.Pipeline(options=ml_opts)
         out = pipeline | YamlTransform(
@@ -1208,7 +1210,6 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
                     model_name: gpt-4o-mini
                   input_field: question
                   output_field: answer
-                  large_model: true
             ''')
         self.assertEqual(
             out.element_type,
@@ -1219,6 +1220,200 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
         beam.Pipeline.from_runner_api(
             pipeline.to_runner_api(), pipeline.runner, pipeline.options)
       self.assertEqual(attempted_openai, [])
+
+  def test_review_edge_cases_and_validations(self):
+    from apache_beam.ml.inference.base import ModelHandler
+    from apache_beam.yaml import yaml_ml
+    ml_opts = _ml_options()
+
+    # Overwriting a non-trailing input field must preserve field order.
+    with beam.Pipeline(options=ml_opts) as p:
+      in_pcoll = p | 'CreateOverwriteOrder' >> beam.Create([
+          beam.Row(score=0.0, id=1, text='hello'),
+      ])
+      out = in_pcoll | YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: "lambda x: float(len(x))"
+            input_field: text
+            output_field: score
+            output_type: float
+          ''')
+      self.assertEqual([name for name, _ in out.element_type._fields],
+                       ['score', 'id', 'text'])
+      assert_that(
+          out,
+          equal_to([beam.Row(score=5.0, id=1, text='hello')]),
+          label='CheckOverwriteNonTrailingOrder')
+
+    # Legacy model_handler mode with output_type unwraps PredictionResult.
+    with beam.Pipeline(options=ml_opts) as p:
+      in_pcoll = p | 'CreateLegacyOutType' >> beam.Create([
+          beam.Row(text='hi'),
+      ])
+      out = in_pcoll | YamlTransform(
+          '''
+          type: RunInference
+          config:
+            model_handler:
+              type: Custom
+              config:
+                inference_fn: "lambda x: x.upper()"
+                input_field: text
+            output_field: pred
+            output_type: str
+          ''')
+      assert_that(
+          out,
+          equal_to([beam.Row(text='hi', pred='HI')]),
+          label='CheckLegacyOutputTypeUnwrap')
+
+    # _FunctionModelHandler dispatch with default parameters.
+    def _batch_with_default(batch, model=None):
+      return [f'{model}:{x}' for x in batch]
+
+    def _per_elem_with_defaults(x, scale=2, bias=0):
+      return len(x) * scale + bias
+
+    fn_batch = yaml_ml._FunctionModelHandler(
+        inference_fn=_batch_with_default, load_model_fn=lambda: 'M')
+    self.assertEqual(
+        list(fn_batch.run_inference(['a', 'b'], fn_batch.load_model())),
+        ['M:a', 'M:b'])
+    fn_elem = yaml_ml._FunctionModelHandler(
+        inference_fn=_per_elem_with_defaults)
+    self.assertEqual(
+        list(
+            fn_elem.run_inference(['a', 'bb'],
+                                  None,
+                                  inference_args={'unused': 1})), [2, 4])
+
+    # _LazyYamlModelHandler honors its own large_model/model_copies, sets
+    # env_vars before _handler_factory(), and forwards update_model_paths and
+    # set_model_identifier properly.
+    import os
+    seen_env = {}
+    calls = {}
+
+    class _TrackingHandler(ModelHandler):
+      def __init__(self):
+        super().__init__()
+        seen_env['val'] = os.environ.get('BEAM_YAML_LAZY_ENV_TEST')
+
+      def load_model(self):
+        return 'm'
+
+      def run_inference(self, batch, model, inference_args=None):
+        return list(batch)
+
+      def update_model_paths(self, model, model_paths=None):
+        calls['update_model_paths'] = (model, model_paths)
+
+      def set_model_identifier(self, model_identifier):
+        calls['model_id'] = model_identifier
+
+    lazy_h = yaml_ml._LazyYamlModelHandler(
+        _TrackingHandler,
+        large_model=True,
+        model_copies=3,
+        env_vars={'BEAM_YAML_LAZY_ENV_TEST': 'ok'})
+    self.assertTrue(lazy_h.share_model_across_processes())
+    self.assertTrue(lazy_h.should_spawn_model_process())
+    self.assertEqual(lazy_h.model_copies(), 3)
+    self.assertIsNone(lazy_h._underlying)
+    lazy_h.set_model_identifier('id-1')
+    self.assertEqual(seen_env.get('val'), 'ok')
+    self.assertEqual(lazy_h._model_identifier, 'id-1')
+    self.assertEqual(calls.get('model_id'), 'id-1')
+    lazy_h.update_model_paths('m', model_paths='p')
+    self.assertEqual(calls.get('update_model_paths'), ('m', 'p'))
+    os.environ.pop('BEAM_YAML_LAZY_ENV_TEST', None)
+
+    # Custom factory forwards model_kwargs batching keys and large_model.
+    custom_p = yaml_ml.CustomModelHandlerProvider(
+        callable=lambda min_batch_size=1, large_model=False: _TrackingHandler(),
+        model_kwargs={'min_batch_size': 4},
+        input_field='x',
+        large_model=True)
+    self.assertEqual(
+        custom_p.underlying_handler().batch_elements_kwargs(),
+        {'min_batch_size': 4})
+    self.assertTrue(
+        custom_p.underlying_handler().share_model_across_processes())
+
+    # Eager validation checks for Custom, VertexAI, OpenAI, flatten output_type,
+    # and model_config without provider.
+    with self.assertRaisesRegex(ValueError, 'Unexpected parameters'):
+      yaml_ml.CustomModelHandlerProvider(
+          inference_fn='lambda x: x', bogus_kwarg=1)
+    with self.assertRaisesRegex(ValueError, 'must be a mapping'):
+      yaml_ml.CustomModelHandlerProvider(
+          callable='lambda: None', model_kwargs=['not', 'a', 'mapping'])
+    with self.assertRaisesRegex(ValueError, "Invalid 'callable'"):
+      yaml_ml.CustomModelHandlerProvider(callable={'bad': 'dict'})
+    with self.assertRaisesRegex(ValueError, 'large_model'):
+      yaml_ml.VertexAIModelHandlerJSONProvider(
+          endpoint_id='ep', project='proj', location='loc', large_model=True)
+    with self.assertRaisesRegex(ValueError, 'Unsupported parameters'):
+      yaml_ml.VertexAIModelHandlerJSONProvider(
+          endpoint_id='ep', project='proj', location='loc', model_copies=2)
+    with self.assertRaisesRegex(ValueError, 'large_model'):
+      yaml_ml.OpenAIModelHandlerProvider(
+          model_name='gpt-4o-mini',
+          request_type='chat_completion',
+          input_field='text',
+          large_model=True)
+    with self.assertRaisesRegex(ValueError, 'must not be empty'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | 'CreateEmptyMap' >> beam.Create([beam.Row(text='a')])
+            | YamlTransform(
+                '''
+                type: RunInference
+                config:
+                  provider: Custom
+                  model_config:
+                    inference_fn: "lambda x: {'a': 1}"
+                  input_field: text
+                  flatten_predictions: true
+                  output_type: {}
+                '''))
+    with self.assertRaisesRegex(ValueError, 'Unsupported output_type'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | 'CreateBadFlatType' >> beam.Create([beam.Row(text='a')])
+            | YamlTransform(
+                '''
+                type: RunInference
+                config:
+                  provider: Custom
+                  model_config:
+                    inference_fn: "lambda x: {'a': 1}"
+                  input_field: text
+                  flatten_predictions: true
+                  output_type: flaot
+                '''))
+    with self.assertRaisesRegex(ValueError, 'model_config.*without.*provider'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | 'CreateBadModelCfg' >> beam.Create([beam.Row(text='a')])
+            | YamlTransform(
+                '''
+                type: RunInference
+                config:
+                  model_handler:
+                    type: Custom
+                    config:
+                      inference_fn: "lambda x: x"
+                  model_config:
+                    extra: 1
+                '''))
 
   def test_openai_model_handler_does_not_use_openai(self):
     # openai should only be needed when executing the pipeline (for example, on
