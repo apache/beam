@@ -37,6 +37,63 @@ buildscript {
 task check {
   doLast {
     def workflowDoc = new File("${project.projectDir}/workflows/README.md").text
+    Set<String> releasePoolAllowedWorkflows = [
+      'beam_Release_NightlySnapshot.yml',
+      'beam_Release_Python_NightlySnapshot.yml',
+      'build_release_candidate.yml',
+      'build_wheels.yml',
+      'deploy_release_candidate_pypi.yaml',
+      'finalize_release.yml',
+      'republish_released_docker_containers.yml',
+    ] as Set
+    Set<String> allowedPoolLabels = [
+      'main',
+      'small',
+      'highmem',
+      'highmem22',
+      'release',
+    ] as Set
+
+    def validateRunnerLabels = { String fname, String jobName, List<String> labels, List<String> errs ->
+      if (!labels.contains('self-hosted')) {
+        return
+      }
+      boolean hasPoolLabel = labels.any { String l ->
+        allowedPoolLabels.contains(l) ||
+          l.startsWith('windows-') ||
+          (l.contains('${{') && allowedPoolLabels.any { p -> l.contains("'${p}'") || l.contains("\"${p}\"") })
+      }
+      if (!hasPoolLabel) {
+        errs.add("Error validating ${fname} (job '${jobName}'): self-hosted runner labels ${labels} must specify an explicit pool label (${allowedPoolLabels.sort().join(', ')}) so jobs cannot accidentally match the dedicated release pool.")
+      }
+      boolean usesReleasePool = labels.any { String l ->
+        l == 'release' ||
+          (l.contains('${{') && (l.contains("'release'") || l.contains('"release"')))
+      }
+      if (usesReleasePool && !releasePoolAllowedWorkflows.contains(fname)) {
+        errs.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool (${releasePoolAllowedWorkflows.sort().join(', ')}).")
+      }
+    }
+
+    def collectMatrixRunnerSpecs
+    collectMatrixRunnerSpecs = { Object node, List<Object> out ->
+      if (node instanceof List) {
+        if (node.every { it instanceof String }) {
+          out.add(node)
+        } else {
+          node.each { collectMatrixRunnerSpecs(it, out) }
+        }
+      } else if (node instanceof Map) {
+        node.each { k, v ->
+          if (v instanceof String && v == 'self-hosted') {
+            out.add(v)
+          } else {
+            collectMatrixRunnerSpecs(v, out)
+          }
+        }
+      }
+    }
+
     List<String> errors = []
     fileTree("${project.projectDir}/workflows").matching {
       include "*.yml"
@@ -45,6 +102,43 @@ task check {
       def fname = it.getName()
       // attempt load yml to make sure its valid
       def workflow = new org.yaml.snakeyaml.Yaml().load(it.newInputStream())
+
+      // Validate self-hosted runner pool labels across all jobs
+      if (workflow instanceof Map && workflow.jobs instanceof Map) {
+        workflow.jobs.each { jobName, jobSpec ->
+          if (!(jobSpec instanceof Map)) {
+            return
+          }
+          def runsOn = jobSpec['runs-on']
+          if (runsOn instanceof String) {
+            if (runsOn == 'self-hosted') {
+              validateRunnerLabels(fname, jobName.toString(), [runsOn], errors)
+            } else if (runsOn.contains('${{')) {
+              if (runsOn.contains("'release'") || runsOn.contains('"release"')) {
+                if (!releasePoolAllowedWorkflows.contains(fname)) {
+                  errors.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool.")
+                }
+              }
+              if (jobSpec.strategy instanceof Map && jobSpec.strategy.matrix != null) {
+                List<Object> matrixSpecs = []
+                collectMatrixRunnerSpecs(jobSpec.strategy.matrix, matrixSpecs)
+                matrixSpecs.each { spec ->
+                  if (spec instanceof String) {
+                    validateRunnerLabels(fname, jobName.toString(), [spec], errors)
+                  } else if (spec instanceof List) {
+                    validateRunnerLabels(fname, jobName.toString(), spec.collect { it.toString() }, errors)
+                  }
+                }
+              }
+            }
+          } else if (runsOn instanceof List) {
+            validateRunnerLabels(fname, jobName.toString(), runsOn.collect { it.toString() }, errors)
+          } else if (runsOn instanceof Map && runsOn.labels != null) {
+            def labels = runsOn.labels instanceof List ? runsOn.labels.collect { it.toString() } : [runsOn.labels.toString()]
+            validateRunnerLabels(fname, jobName.toString(), labels, errors)
+          }
+        }
+      }
 
       // additional guards to ensure tests configured in same way
       if ( fname.startsWith("beam_PreCommit") || fname.startsWith("beam_PostCommit") ) {

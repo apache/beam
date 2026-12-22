@@ -41,7 +41,7 @@ permissions:
 jobs:
 
   build:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +108,7 @@ jobs:
           --no-parallel
 
   publish_python_wheels:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 120
     steps:
       - name: Checkout
