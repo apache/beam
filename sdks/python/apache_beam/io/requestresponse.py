@@ -18,6 +18,7 @@
 """``PTransform`` for reading from and writing to Web APIs."""
 import abc
 import collections
+import collections.abc
 import concurrent.futures
 import contextlib
 import enum
@@ -399,12 +400,14 @@ def _reattach_window_metadata(
      identity match on ``id(request)`` against unconsumed batched requests
      (exact fast path for enrichment handlers that return the original request
      object).
-  2. If identity fails, fall back to safe equality (``==``) over unconsumed
-     batched requests in FIFO order so reconstructed values such as new
-     ``beam.Row`` instances still match.
-  3. If an unconsumed match is exhausted, consult the first element seen for
-     ``id(request)`` so 1-to-N fan-out callers emitting multiple
-     ``(request, response)`` tuples for the same request retain its timestamp.
+  2. If unconsumed identity matches are exhausted for ``id(request)``, consult
+     the first element seen for ``id(request)`` so 1-to-N fan-out callers
+     emitting multiple ``(request, response)`` tuples for the same request
+     retain its timestamp instead of stealing a distinct equal request's
+     timestamp.
+  3. Otherwise, fall back to safe equality (``==``) over unconsumed batched
+     requests in FIFO order so reconstructed values such as new ``beam.Row``
+     instances still match.
   4. Any other response (plain non-tuple items, added/merged outputs, or
      unmatched tuples) receives the batch's original metadata (matching
      ``BatchElements`` on master) rather than guessing positionally.
@@ -427,6 +430,10 @@ def _reattach_window_metadata(
       if batch_timestamp is not None else fallback_windows[0].max_timestamp())
   fallback_pane = (
       batch_pane_info if batch_pane_info is not None else w0.pane_info)
+
+  if raw_responses is None:
+    raise TypeError(
+        'Batched Caller returned None; expected an iterable response.')
 
   if not isinstance(raw_responses, collections.abc.Iterable) or isinstance(
       raw_responses, (bytes, str, beam.Row)):
@@ -460,16 +467,16 @@ def _reattach_window_metadata(
       if cand_id in by_id and by_id[cand_id]:
         matched_w = by_id[cand_id].popleft()
         remaining.pop(id(matched_w), None)
+      elif cand_id in first_by_id:
+        matched_w = first_by_id[cand_id]
       else:
-        for rem_key, rem_w in list(remaining.items()):
+        for rem_key, rem_w in remaining.items():
           if _safe_equals(rem_w.value, req_candidate):
             matched_w = remaining.pop(rem_key)
             rem_val_id = id(matched_w.value)
             if rem_val_id in by_id and matched_w in by_id[rem_val_id]:
               by_id[rem_val_id].remove(matched_w)
             break
-        if matched_w is None and cand_id in first_by_id:
-          matched_w = first_by_id[cand_id]
     if matched_w is not None:
       wrapped.append(
           _WindowedElement(

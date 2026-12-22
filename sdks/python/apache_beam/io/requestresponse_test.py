@@ -354,6 +354,25 @@ class TestCaller(unittest.TestCase):
     self.assertEqual([float(m.timestamp) for m in fanout],
                      [100.0, 100.0, 200.0])
 
+    # 1-to-N fan-out with distinct equal request objects must keep each
+    # request's own timestamp rather than stealing the other equal request's
+    # timestamp.
+    eq_req1 = beam.Row(id=1)
+    eq_req2 = beam.Row(id=1)
+    eq_w1 = _WindowedElement(eq_req1, Timestamp(100), (GlobalWindow(), ))
+    eq_w2 = _WindowedElement(eq_req2, Timestamp(200), (GlobalWindow(), ))
+    eq_fanout = _reattach_window_metadata(
+        [eq_w1, eq_w2],
+        [(eq_req1, 'a'), (eq_req1, 'b'), (eq_req2, 'c')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in eq_fanout],
+                     [100.0, 100.0, 200.0])
+
+    # None response from batched Caller must fail fast with TypeError.
+    with self.assertRaises(TypeError):
+      _reattach_window_metadata([w1], None, batch_timestamp=batch_ts)
+
     # Duplicate equal requests with distinct timestamps match in FIFO order.
     dup_a = _WindowedElement(
         beam.Row(id=1), Timestamp(100), (GlobalWindow(), ))
@@ -402,6 +421,50 @@ class TestCaller(unittest.TestCase):
 
     self.assertEqual(
         list(FlattenBatch().process(['raw_a', 'raw_b'])), ['raw_a', 'raw_b'])
+
+  def test_batched_caller_stateful_key_fn_preserves_timestamps(self):
+    from apache_beam.testing.util import assert_that
+    from apache_beam.testing.util import equal_to
+    from apache_beam.transforms.enrichment import Enrichment
+    from apache_beam.transforms.enrichment import EnrichmentSourceHandler
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _StatefulKeyedHandler(EnrichmentSourceHandler):
+      def batch_elements_kwargs(self):
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 4,
+            'max_batch_duration_secs': 5,
+            'key_fn': lambda row: row.group,
+        }
+
+      def __call__(self, requests, *args, **kwargs):
+        return [(req, beam.Row(tag=f'{req.group}_{req.id}'))
+                for req in reversed(requests)]
+
+    inputs = [
+        TimestampedValue(beam.Row(id=1, group='a'), 100.0),
+        TimestampedValue(beam.Row(id=2, group='a'), 120.0),
+        TimestampedValue(beam.Row(id=3, group='b'), 200.0),
+        TimestampedValue(beam.Row(id=4, group='b'), 240.0),
+    ]
+    with TestPipeline() as p:
+      out = (
+          p
+          | beam.Create(inputs)
+          | Enrichment(_StatefulKeyedHandler())
+          | beam.Map(
+              lambda row, ts=beam.DoFn.TimestampParam:
+              (row.id, row.tag, float(ts))))
+      assert_that(
+          out,
+          equal_to([
+              (1, 'a_1', 100.0),
+              (2, 'a_2', 120.0),
+              (3, 'b_3', 200.0),
+              (4, 'b_4', 240.0),
+          ]),
+      )
 
 
 if __name__ == '__main__':
