@@ -46,6 +46,7 @@ single_use_lifetimes = "warn"
 unreachable_pub = "warn"
 # Allow `unsafe` only for FFI or OS calls without a safe API, with `#[expect(unsafe_code, ...)]`.
 unsafe_code = "deny"
+missing_debug_implementations = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
@@ -90,8 +91,10 @@ float_cmp = "warn"
 lossy_float_literal = "warn"
 string_slice = "warn"
 # Style, functional iterators, and control flow.
+explicit_iter_loop = "warn"
 filter_map_next = "warn"
 map_unwrap_or = "warn"
+ref_option = "warn"
 return_self_not_must_use = "warn"
 match_bool = "warn"
 match_wildcard_for_single_variants = "warn"
@@ -100,6 +103,10 @@ if_not_else = "warn"
 uninlined_format_args = "warn"
 manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
+# Manifest and feature hygiene.
+negative_feature_names = "warn"
+redundant_feature_names = "warn"
+wildcard_dependencies = "warn"
 
 [workspace.dependencies]
 prost = "0.14"
