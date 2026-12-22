@@ -202,7 +202,7 @@ class ReadFromDebezium(PTransform):
                                      table's CDC capture instance is added or
                                      replaced, and never a DROP. They don't
                                      capture the DDL statement, so their
-                                     ``ddl`` is null for snapshot records and
+                                     ``ddl`` is None for snapshot records and
                                      ``"N/A"`` for live changes. The records
                                      keep ``metadata``, ``before`` and
                                      ``after``. Debezium emits these records
