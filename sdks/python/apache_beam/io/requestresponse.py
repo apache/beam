@@ -371,7 +371,7 @@ def _adapt_batching_kwargs(
     batching_kwargs: Mapping[str, Any]) -> dict[str, Any]:
   adapted = dict(batching_kwargs)
   for fn_key in ('element_size_fn', 'length_fn', 'key_fn'):
-    if fn_key in adapted and adapted[fn_key] is not None:
+    if fn_key in adapted and callable(adapted[fn_key]):
       orig_fn = adapted[fn_key]
       adapted[fn_key] = (
           lambda el, _fn=orig_fn: _fn(
@@ -379,64 +379,97 @@ def _adapt_batching_kwargs(
   return adapted
 
 
+def _safe_equals(a: Any, b: Any) -> bool:
+  try:
+    return bool(a == b)
+  except Exception:
+    return False
+
+
 def _reattach_window_metadata(
     windowed_elements: list[_WindowedElement],
-    raw_responses: Any) -> list[_WindowedElement]:
-  """Pair caller responses with the pre-batch window metadata.
+    raw_responses: Any,
+    batch_timestamp: Any = None,
+    batch_windows: Optional[tuple[Any, ...]] = None,
+    batch_pane_info: Any = None) -> list[_WindowedElement]:
+  """Pair caller responses with pre-batch windowing metadata.
 
-  Matching heuristics for iterable responses (checked in order):
-  1. If a response item is a ``(request, response)`` tuple, prefer an
-     identity match on ``id(request)`` against the original batched
-     requests (fast path for handlers that return the same objects).
-  2. If identity fails, fall back to equality (``==``) so reconstructed
-     values such as new ``beam.Row`` instances still match.
-  3. Otherwise (plain response items, or no match), use positional
-     alignment only when ``len(resp_list) == len(windowed_elements)``.
-     If the response count differs from the batch size, unmatched items
-     fall back to ``window.max_timestamp()`` (matching ``BatchElements``)
-     instead of borrowing another element's event-time timestamp.
+  Matching order for iterable responses:
+  1. If a response item is a ``(request, response)`` 2-tuple, prefer an O(1)
+     identity match on ``id(request)`` against unconsumed batched requests
+     (exact fast path for enrichment handlers that return the original request
+     object).
+  2. If identity fails, fall back to safe equality (``==``) over unconsumed
+     batched requests in FIFO order so reconstructed values such as new
+     ``beam.Row`` instances still match.
+  3. If an unconsumed match is exhausted, consult the first element seen for
+     ``id(request)`` so 1-to-N fan-out callers emitting multiple
+     ``(request, response)`` tuples for the same request retain its timestamp.
+  4. Any other response (plain non-tuple items, added/merged outputs, or
+     unmatched tuples) receives the batch's original metadata (matching
+     ``BatchElements`` on master) rather than guessing positionally.
 
   A non-iterable / scalar response (including ``bytes``, ``str``, and
-  ``beam.Row``) is wrapped with the single element's metadata when the
-  batch has size 1, or ``window.max_timestamp()`` for larger batches.
+  ``beam.Row``) keeps the batch's original metadata unless the batch had size 1.
+
+  Note on streaming stateful batching: when ``BatchElements`` is configured
+  with stateful options (such as ``max_batch_duration_secs`` or ``key_fn``),
+  the timer output watermark is held at the first buffered element's timestamp
+  (or window end). If out-of-order elements with earlier timestamps arrive
+  after the watermark has advanced, restoring their earlier event-time
+  timestamps may cause downstream transforms with ``allowed_lateness=0`` to
+  treat them as late data.
   """
   w0 = windowed_elements[0]
-  fallback_ts = w0.windows[0].max_timestamp()
+  fallback_windows = batch_windows if batch_windows is not None else w0.windows
+  fallback_ts = (
+      batch_timestamp
+      if batch_timestamp is not None else fallback_windows[0].max_timestamp())
+  fallback_pane = (
+      batch_pane_info if batch_pane_info is not None else w0.pane_info)
+
   if not isinstance(raw_responses, collections.abc.Iterable) or isinstance(
       raw_responses, (bytes, str, beam.Row)):
-    scalar_ts = w0.timestamp if len(windowed_elements) == 1 else fallback_ts
+    if len(windowed_elements) == 1:
+      return [
+          _WindowedElement(
+              raw_responses, w0.timestamp, w0.windows, w0.pane_info)
+      ]
     return [
-        _WindowedElement(raw_responses, scalar_ts, w0.windows, w0.pane_info)
+        _WindowedElement(
+            raw_responses, fallback_ts, fallback_windows, fallback_pane)
     ]
 
   resp_list = list(raw_responses)
-  allow_positional = len(resp_list) == len(windowed_elements)
   by_id: dict[int, collections.deque[_WindowedElement]] = (
       collections.defaultdict(collections.deque))
+  first_by_id: dict[int, _WindowedElement] = {}
+  remaining: dict[int, _WindowedElement] = {}
   for w in windowed_elements:
-    by_id[id(w.value)].append(w)
-  remaining: list[_WindowedElement] = list(windowed_elements)
+    val_id = id(w.value)
+    by_id[val_id].append(w)
+    first_by_id.setdefault(val_id, w)
+    remaining[id(w)] = w
 
   wrapped: list[_WindowedElement] = []
-  for idx, resp_item in enumerate(resp_list):
+  for resp_item in resp_list:
     matched_w: Optional[_WindowedElement] = None
     if isinstance(resp_item, tuple) and len(resp_item) == 2:
       req_candidate = resp_item[0]
       cand_id = id(req_candidate)
       if cand_id in by_id and by_id[cand_id]:
         matched_w = by_id[cand_id].popleft()
-        for r_idx, rem_w in enumerate(remaining):
-          if rem_w is matched_w:
-            remaining.pop(r_idx)
-            break
+        remaining.pop(id(matched_w), None)
       else:
-        for r_idx, rem_w in enumerate(remaining):
-          if rem_w.value == req_candidate:
-            matched_w = remaining.pop(r_idx)
-            rem_id = id(matched_w.value)
-            if rem_id in by_id and matched_w in by_id[rem_id]:
-              by_id[rem_id].remove(matched_w)
+        for rem_key, rem_w in list(remaining.items()):
+          if _safe_equals(rem_w.value, req_candidate):
+            matched_w = remaining.pop(rem_key)
+            rem_val_id = id(matched_w.value)
+            if rem_val_id in by_id and matched_w in by_id[rem_val_id]:
+              by_id[rem_val_id].remove(matched_w)
             break
+        if matched_w is None and cand_id in first_by_id:
+          matched_w = first_by_id[cand_id]
     if matched_w is not None:
       wrapped.append(
           _WindowedElement(
@@ -444,14 +477,10 @@ def _reattach_window_metadata(
               matched_w.timestamp,
               matched_w.windows,
               matched_w.pane_info))
-    elif allow_positional:
-      pos_w = windowed_elements[idx]
-      wrapped.append(
-          _WindowedElement(
-              resp_item, pos_w.timestamp, pos_w.windows, pos_w.pane_info))
     else:
       wrapped.append(
-          _WindowedElement(resp_item, fallback_ts, w0.windows, w0.pane_info))
+          _WindowedElement(
+              resp_item, fallback_ts, fallback_windows, fallback_pane))
   return wrapped
 
 
@@ -473,7 +502,12 @@ class _CallDoFn(beam.DoFn):
     self._repeater = repeater
     self._throttler = throttler
 
-  def process(self, request: RequestT, *args, **kwargs):
+  def process(
+      self,
+      request: RequestT,
+      timestamp=beam.DoFn.TimestampParam,
+      window=beam.DoFn.WindowParam,
+      pane_info=beam.DoFn.PaneInfoParam):
     self._metrics_collector.requests.inc(1)
 
     is_throttled_request = False
@@ -504,13 +538,17 @@ class _CallDoFn(beam.DoFn):
         self._throttler.throttler.successful_request(req_time * MSEC_TO_SEC)
       if is_windowed_batch:
         windowed_batch: list[_WindowedElement] = request  # type: ignore[assignment]
-        wrapped_response = _reattach_window_metadata(windowed_batch, response)
-        min_ts = min(w.timestamp for w in windowed_batch)
+        wrapped_response = _reattach_window_metadata(
+            windowed_batch,
+            response,
+            batch_timestamp=timestamp,
+            batch_windows=(window, ),
+            batch_pane_info=pane_info)
+        min_ts = (
+            min(w.timestamp
+                for w in wrapped_response) if wrapped_response else timestamp)
         yield windowed_value.WindowedValue(
-            wrapped_response,
-            min_ts,
-            windowed_batch[0].windows,
-            windowed_batch[0].pane_info)
+            wrapped_response, min_ts, (window, ), pane_info)
       else:
         yield response
     except Exception as e:
