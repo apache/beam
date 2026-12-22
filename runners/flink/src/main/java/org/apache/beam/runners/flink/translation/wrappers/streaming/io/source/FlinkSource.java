@@ -71,6 +71,15 @@ public abstract class FlinkSource<T, OutputT>
     return new FlinkUnboundedSource<>(stepName, source, serializablePipelineOptions, numSplits);
   }
 
+  /**
+   * @deprecated Use {@link #boundedImpulse(SerializablePipelineOptions)} so deserializing the
+   *     source preserves the pipeline's options.
+   */
+  @Deprecated
+  public static FlinkBoundedSource<byte[]> boundedImpulse() {
+    return boundedImpulse(new SerializablePipelineOptions(FlinkPipelineOptions.defaults()));
+  }
+
   public static FlinkBoundedSource<byte[]> boundedImpulse(
       SerializablePipelineOptions serializablePipelineOptions) {
     return new FlinkBoundedSource<>(

@@ -152,16 +152,13 @@ public class FlinkStreamingTransformTranslatorsTest {
     FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
     options.setJobName("batch-impulse-options-test");
 
-    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    env.setParallelism(2);
-
     Object sourceTransform =
         applyTransform(
             PTransformTranslation.IMPULSE_TRANSFORM_URN,
             Impulse.create(),
             ByteArrayCoder.of(),
             PCollection.IsBounded.BOUNDED,
-            env,
+            StreamExecutionEnvironment.getExecutionEnvironment(),
             options,
             false);
 
