@@ -114,9 +114,10 @@ class CombiningValueStateSpec(StateSpec):
     When used with ``CombiningValueStateSpec``, ``combine_fn.extract_output()``
     may be called multiple times interleaved with ``add()`` and must not mutate
     its accumulator in place. Furthermore, for combiners whose
-    ``extract_output()`` returns the accumulator directly (such as
+    ``extract_output()`` returns the accumulator directly (or in a container
+    such as ``TupleCombineFn`` or ``SingleInputTupleCombineFn`` composing
     ``ToListCombineFn``, ``ConcatListCombineFn``, ``ToDictCombineFn``, or
-    ``ToSetCombineFn``), ``state.read()`` may return a live mutable reference
+    ``ToSetCombineFn``), ``state.read()`` may return live mutable references
     to the underlying accumulator; callers must not mutate the returned object
     in place, retain it across subsequent ``add()`` calls or bundle boundaries,
     or emit/yield it directly without copying (as fused downstream transforms

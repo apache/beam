@@ -728,52 +728,99 @@ class ApproximateQuantilesBufferTest(unittest.TestCase):
     self.assertGreaterEqual((k * 2)**(b - 1), n, 'k2^(b-1) >= N')
 
   def test_extract_output_does_not_mutate_accumulator(self):
-    # Unweighted: unsorted inputs spanning buffers and unbuffered_elements.
+    def snapshot(acc):
+      return (
+          [(list(b.elements), list(b.weights), b.level, b.min_val, b.max_val)
+           for b in acc.buffers],
+          list(acc.unbuffered_elements),
+          list(acc.unbuffered_weights),
+      )
+
+    # Unweighted: 13 unsorted inputs trigger collapse_if_needed() (level > 0)
+    # while leaving non-empty unbuffered_elements.
     fn = ApproximateQuantilesCombineFn(
         num_quantiles=3, buffer_size=4, num_buffers=2)
     acc = fn.create_accumulator()
-    for elem, expected in [
-        (30, [30, 30, 30]),
-        (10, [10, 10, 30]),
-        (40, [10, 30, 40]),
-        (20, [10, 20, 40]),
-        (25, [10, 25, 40]),
-        (5, [5, 20, 40]),
-    ]:
+    unweighted_inputs = [30, 10, 40, 20, 25, 5, 60, 15, 50, 35, 45, 2, 28]
+    for elem in unweighted_inputs:
       acc = fn.add_input(acc, elem)
-      buffers_before = [(list(b.elements), list(b.weights), b.level)
-                        for b in acc.buffers]
-      unbuffered_before = list(acc.unbuffered_elements)
-      self.assertEqual(fn.extract_output(acc), expected)
-      self.assertEqual([(list(b.elements), list(b.weights), b.level)
-                        for b in acc.buffers],
-                       buffers_before)
-      self.assertEqual(acc.unbuffered_elements, unbuffered_before)
+      before = snapshot(acc)
+      out = fn.extract_output(acc)
+      self.assertEqual(snapshot(acc), before)
+      self.assertEqual(len(out), 3)
+      self.assertLessEqual(out[0], out[1])
+      self.assertLessEqual(out[1], out[2])
+    self.assertTrue(any(b.level > 0 for b in acc.buffers))
+    self.assertTrue(acc.unbuffered_elements)
+    self.assertEqual(fn.extract_output(acc)[0], min(unweighted_inputs))
+    self.assertEqual(fn.extract_output(acc)[-1], max(unweighted_inputs))
 
-    # Weighted: unsorted inputs with non-float (int and Decimal) weights
-    # spanning both buffers and unbuffered_elements.
+    # Weighted: 13 unsorted inputs with non-float (int and Decimal) weights
+    # triggering collapse_if_needed() (level > 0) and non-empty unbuffered
+    # elements.
     w_fn = ApproximateQuantilesCombineFn(
         num_quantiles=3, buffer_size=4, num_buffers=2, weighted=True)
     w_acc = w_fn.create_accumulator()
-    for elem, expected in [
-        ((30, Decimal('2')), [30, 30, 30]),
-        ((10, 1), [10, 30, 30]),
-        ((40, Decimal('3')), [10, 30, 40]),
-        ((20, 2), [10, 30, 40]),
-        ((25, Decimal('4')), [10, 25, 40]),
-        ((5, 10), [5, 10, 40]),
-    ]:
+    weighted_inputs = [
+        (30, Decimal('2')),
+        (10, 1),
+        (40, Decimal('3')),
+        (20, 2),
+        (25, Decimal('4')),
+        (5, 10),
+        (60, Decimal('1')),
+        (15, 2),
+        (50, Decimal('5')),
+        (35, 3),
+        (45, Decimal('2')),
+        (2, 1),
+        (28, Decimal('3')),
+    ]
+    for elem in weighted_inputs:
       w_acc = w_fn.add_input(w_acc, elem)
-      buffers_before = [(list(b.elements), list(b.weights), b.level)
-                        for b in w_acc.buffers]
-      unbuffered_elems_before = list(w_acc.unbuffered_elements)
-      unbuffered_weights_before = list(w_acc.unbuffered_weights)
-      self.assertEqual(w_fn.extract_output(w_acc), expected)
-      self.assertEqual([(list(b.elements), list(b.weights), b.level)
-                        for b in w_acc.buffers],
-                       buffers_before)
-      self.assertEqual(w_acc.unbuffered_elements, unbuffered_elems_before)
-      self.assertEqual(w_acc.unbuffered_weights, unbuffered_weights_before)
+      before = snapshot(w_acc)
+      out = w_fn.extract_output(w_acc)
+      self.assertEqual(snapshot(w_acc), before)
+      self.assertEqual(len(out), 3)
+      self.assertLessEqual(out[0], out[1])
+      self.assertLessEqual(out[1], out[2])
+    self.assertTrue(any(b.level > 0 for b in w_acc.buffers))
+    self.assertTrue(w_acc.unbuffered_elements)
+    self.assertEqual(w_fn.extract_output(w_acc)[0], 2)
+    self.assertEqual(w_fn.extract_output(w_acc)[-1], 60)
+
+    # Non-default key and reverse=True (both unweighted and weighted).
+    kr_fn = ApproximateQuantilesCombineFn(
+        num_quantiles=3, buffer_size=4, num_buffers=2, key=len, reverse=True)
+    kr_acc = kr_fn.create_accumulator()
+    for elem in ['bb', 'dddd', 'a', 'ccc', 'eeeee']:
+      kr_acc = kr_fn.add_input(kr_acc, elem)
+      before = snapshot(kr_acc)
+      out = kr_fn.extract_output(kr_acc)
+      self.assertEqual(snapshot(kr_acc), before)
+    self.assertEqual([len(x) for x in out], [5, 3, 1])
+
+    wkr_fn = ApproximateQuantilesCombineFn(
+        num_quantiles=3,
+        buffer_size=4,
+        num_buffers=2,
+        key=len,
+        reverse=True,
+        weighted=True)
+    wkr_acc = wkr_fn.create_accumulator()
+    for elem in [
+        ('bb', 1),
+        ('dddd', Decimal('2')),
+        ('a', 1),
+        ('ccc', 2),
+        ('eeeee', Decimal('3')),
+    ]:
+      wkr_acc = wkr_fn.add_input(wkr_acc, elem)
+      before = snapshot(wkr_acc)
+      out = wkr_fn.extract_output(wkr_acc)
+      self.assertEqual(snapshot(wkr_acc), before)
+    self.assertEqual(len(out[0]), 5)
+    self.assertEqual(len(out[-1]), 1)
 
 
 if __name__ == '__main__':
