@@ -75,7 +75,7 @@ jobs:
         IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         IMAGE_COMMIT: ${{ github.sha }}
       run: |
-        if [[ "${IMAGE_DIGEST}" != sha256:* ]]; then
+        if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
           echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
           exit 1
         fi
