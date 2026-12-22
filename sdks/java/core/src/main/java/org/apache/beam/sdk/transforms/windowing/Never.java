@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.transforms.windowing;
 
+import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.windowing.Trigger.OnceTrigger;
@@ -28,9 +29,6 @@ import org.joda.time.Instant;
  * <p>Using this trigger will only produce output when the watermark passes the end of the {@link
  * BoundedWindow window} plus the {@link Window#withAllowedLateness allowed lateness}.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public final class Never {
   /**
    * Returns a trigger which never fires. Output will be produced from the using {@link GroupByKey}
@@ -44,7 +42,7 @@ public final class Never {
   /** The actual trigger class for {@link Never} triggers. */
   public static class NeverTrigger extends OnceTrigger {
     private NeverTrigger() {
-      super(null);
+      super(Collections.emptyList());
     }
 
     @Override
