@@ -87,6 +87,9 @@ jobs:
       - name: Start Flink with parallelism 5
         env:
           FLINK_NUM_WORKERS: 5
+          HIGH_MEM_MACHINE: n1-highmem-2
+          FLINK_TM_PROCESS_SIZE: 4096m
+          FLINK_TM_MANAGED_FRACTION: '0.1'
         run: |
           cd ${{ github.workspace }}/.test-infra/dataproc; ./flink_cluster.sh create
       - name: Set current datetime
@@ -107,6 +110,11 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.co_group_by_key_test \
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Flink_Batch_test_arguments_1 }} --job_name=load-tests-python-flink-batch-cogbk-1-${{ steps.datetime.outputs.datetime }}' \
+      - name: Inspect Flink after load_test_1
+        if: ${{ !cancelled() && steps.load_test_1.outcome == 'failure' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: run CoGBK with multiple hot keys
         timeout-minutes: 35
         id: load_test_2
@@ -120,6 +128,11 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.co_group_by_key_test \
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Flink_Batch_test_arguments_2 }} --job_name=load-tests-python-flink-batch-cogbk-2-${{ steps.datetime.outputs.datetime }}' \
+      - name: Inspect Flink after load_test_2
+        if: ${{ !cancelled() && steps.load_test_2.outcome == 'failure' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: run CoGBK with 4 iterations
         timeout-minutes: 35
         id: load_test_3
@@ -133,6 +146,11 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.co_group_by_key_test \
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_CoGBK_Flink_Batch_test_arguments_3 }} --job_name=load-tests-python-flink-batch-cogbk-3-${{ steps.datetime.outputs.datetime }}' \
+      - name: Inspect Flink after load_test_3
+        if: ${{ !cancelled() && steps.load_test_3.outcome == 'failure' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: Check load test results
         if: >-
           ${{ !cancelled() &&
