@@ -236,6 +236,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     self.assertEqual(schema['flag'], bool)
     self.assertEqual(schema['score'], float)
     self.assertEqual(schema['tags'], list[str])
+    self.assertIs(schema['empty_col'], Any)
 
     json_path = self._write_json(
         'single.json',
@@ -602,6 +603,138 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       _, r2 = multi_pq(beam.Row(id=2))
       self.assertEqual(r1, beam.Row(a='x', b=None))
       self.assertEqual(r2, beam.Row(a='y', b=10))
+
+    # Dotted nested column ('user.tags'), list with inner None elements,
+    # dictionary/fixed-size Arrow types, and empty 0-row-group Parquet shard.
+    nested_pq = os.path.join(self.temp_dir.name, 'nested_types.parquet')
+    pq.write_table(
+        pa.table({
+            'id': [1, 2],
+            'user.tags': [['a'], None],
+            'inner_nulls': [['a', None], ['b']],
+            'cat': pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int8()), pa.array(['x', 'y'])),
+            'fixed_bin': pa.array([b'ab', b'cd'], type=pa.binary(2)),
+        }),
+        nested_pq,
+    )
+    nested_handler = FileEnrichmentHandler(path=nested_pq, join_key='id')
+    nested_peeked = nested_handler.get_output_schema()
+    with nested_handler:
+      self.assertEqual(nested_peeked, nested_handler._table.schema)
+      nested_map = dict(nested_peeked)
+      self.assertEqual(nested_map['user.tags'], Optional[list[str]])
+      self.assertEqual(nested_map['inner_nulls'], list[Optional[str]])
+      self.assertEqual(nested_map['cat'], str)
+      self.assertEqual(nested_map['fixed_bin'], bytes)
+
+    # Empty 0-row-group Parquet shard alongside a non-null shard must NOT
+    # mark non-null columns Optional in _peek_schema().
+    empty_pq = os.path.join(self.temp_dir.name, 'epart1.parquet')
+    nonempty_pq = os.path.join(self.temp_dir.name, 'epart2.parquet')
+    pq.write_table(
+        pa.table({
+            'id': pa.array([], type=pa.int64()),
+            'val': pa.array([], type=pa.string()),
+        }),
+        empty_pq,
+    )
+    pq.write_table(pa.table({'id': [1], 'val': ['ok']}), nonempty_pq)
+    empty_shard_handler = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'epart*.parquet'), join_key='id')
+    self.assertEqual(empty_shard_handler.get_output_schema(), [('val', str)])
+
+  def test_pickle_shared_numeric_keys_directory_single_json_and_pipeline(self):
+    import pickle
+    from unittest import mock
+
+    import numpy as np
+
+    # Single JSON object file + lazy __call__ without __enter__.
+    single_obj_path = os.path.join(self.temp_dir.name, 'single_obj.json')
+    with open(single_obj_path, 'w', encoding='utf-8') as f:
+      f.write('{"id": 1, "name": "solo"}')
+    lazy_h = FileEnrichmentHandler(path=single_obj_path, join_key='id')
+    _, lazy_resp = lazy_h(beam.Row(id=1))
+    self.assertEqual(lazy_resp, beam.Row(name='solo'))
+
+    # Pickling strips _table; two unpickled instances share a single load.
+    self.assertIsNone(pickle.loads(pickle.dumps(lazy_h))._table)
+    fresh_h = FileEnrichmentHandler(path=single_obj_path, join_key='id')
+    p1 = pickle.loads(pickle.dumps(fresh_h))
+    p2 = pickle.loads(pickle.dumps(fresh_h))
+    orig_load = FileEnrichmentHandler._load_lookup_table
+    with mock.patch.object(FileEnrichmentHandler,
+                           '_load_lookup_table',
+                           autospec=True,
+                           side_effect=orig_load) as load_spy:
+      with p1, p2:
+        self.assertIs(p1._table, p2._table)
+        self.assertEqual(load_spy.call_count, 1)
+
+    # Numeric cross-type (1 vs 1.0, np.int64(1) prefers int row over str '1'),
+    # Decimal('NaN'), np.float32('nan'), np.bool_(True) isolation.
+    num_path = self._write_jsonl(
+        'numeric_keys.jsonl',
+        [
+            {
+                'id': 1, 'v': 'int_row'
+            },
+            {
+                'id': '1', 'v': 'str_row'
+            },
+            {
+                'id': 2.0, 'v': 'float_row'
+            },
+            {
+                'id': True, 'v': 'bool_row'
+            },
+            {
+                'id': 'nan', 'v': 'literal_nan'
+            },
+        ],
+    )
+    num_h = FileEnrichmentHandler(
+        path=num_path, join_key='id', exception_level=ExceptionLevel.QUIET)
+    with num_h:
+      self.assertEqual(num_h(beam.Row(id=np.int64(1)))[1].v, 'int_row')
+      self.assertEqual(num_h(beam.Row(id=1.0))[1].v, 'int_row')
+      self.assertEqual(num_h(beam.Row(id=2))[1].v, 'float_row')
+      self.assertEqual(num_h(beam.Row(id=np.bool_(True)))[1].v, 'bool_row')
+      self.assertEqual(num_h(beam.Row(id=np.float32('nan')))[1], beam.Row())
+      self.assertEqual(
+          num_h(beam.Row(id=decimal.Decimal('NaN')))[1], beam.Row())
+
+    # Local directory path without trailing slash expands files cleanly.
+    sub_dir = os.path.join(self.temp_dir.name, 'ref_dir')
+    os.makedirs(sub_dir)
+    with open(os.path.join(sub_dir, 'part.csv'), 'w', encoding='utf-8') as f:
+      f.write('id,label\n1,from_dir\n')
+    dir_h = FileEnrichmentHandler(
+        path=sub_dir, join_key='id', file_format='csv')
+    with dir_h:
+      self.assertEqual(dir_h(beam.Row(id=1))[1], beam.Row(label='from_dir'))
+
+    # Explicit delimiter=',' with file_format='tsv' is preserved.
+    tsv_comma = self._write_csv('explicit.tsv', 'id,label\n1,comma_tsv\n')
+    tsv_comma_h = FileEnrichmentHandler(
+        path=tsv_comma, join_key='id', file_format='tsv', delimiter=',')
+    with tsv_comma_h:
+      self.assertEqual(
+          tsv_comma_h(beam.Row(id=1))[1], beam.Row(label='comma_tsv'))
+
+    # End-to-end Enrichment pipeline with missing keys (QUIET).
+    with beam.Pipeline() as p:
+      res = (
+          p
+          | beam.Create([beam.Row(id=1), beam.Row(id=999)])
+          | Enrichment(
+              FileEnrichmentHandler(
+                  path=single_obj_path,
+                  join_key='id',
+                  exception_level=ExceptionLevel.QUIET)))
+      assert_that(
+          res, equal_to([beam.Row(id=1, name='solo'), beam.Row(id=999)]))
 
 
 if __name__ == '__main__':
