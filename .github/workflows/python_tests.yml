@@ -153,9 +153,11 @@ jobs:
     name: Python 3.14 tests on Windows ARM64
     needs: prepare_windows_arm64_source
     runs-on: windows-11-arm
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
+      GRPC_ENABLE_FORK_SUPPORT: '0'
       PYTHONNOUSERSITE: '1'
+      RUN_SKIPPED_PY3_TESTS: '0'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -176,26 +178,51 @@ jobs:
             throw 'Micromamba SHA-256 mismatch.'
           }
 
-          # Conda provides native gRPC and PyArrow; use the sdist's generated stubs.
+          # Conda provides CPython 3.14 ARM64 builds missing from PyPI.
           & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --name beam-arm64 `
-            'python=3.14' 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' pip
+            'python=3.14' 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' `
+            'pandas=2.3.3' 'psycopg2=2.9.12' 'crcmod=1.7' 'numpy>=1.23.2,<2.6.0' pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Keep version operators out of the cmd.exe invocation used by micromamba run.
-          $requirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-test-requirements.txt'
+          $buildRequirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-build-requirements.txt'
           @'
           setuptools
           wheel
           packaging
           cython>=3.2.6,<4
-          numpy>=1.23.2,<2.6.0
-          pytest>=7.1.2,<10
-          pytest-timeout>=2.1.0,<3
-          pyhamcrest>=1.9,!=1.10.0,<3
-          parameterized>=0.7.1,<0.10.0
-          '@ | Set-Content -LiteralPath $requirements
-          & $mamba --no-rc run --name beam-arm64 python -m pip install --only-binary=:all: --requirement $requirements
+          '@ | Set-Content -LiteralPath $buildRequirements
+          & $mamba --no-rc run --name beam-arm64 python -m pip install --only-binary=:all: --requirement $buildRequirements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $mamba --no-rc run --name beam-arm64 python -m pip install --no-build-isolation --only-binary=:all: $source[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Use the same extras as Windows tox, substituting only the unavailable builds.
+          $testRequirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-test-requirements.txt'
+          @'
+          from configparser import ConfigParser
+          from importlib.metadata import requires
+
+          from packaging.requirements import Requirement
+
+          tox = ConfigParser(interpolation=None)
+          with open('sdks/python/tox.ini', encoding='utf-8') as config:
+              tox.read_file(config)
+          extras = [extra.strip() for extra in tox['testenv']['extras'].split(',')]
+          overrides = {
+              'scikit-learn': 'scikit-learn==1.8.0',
+              'psycopg2-binary': 'psycopg2==2.9.12',
+          }
+          for spec in requires('apache-beam'):
+              requirement = Requirement(spec)
+              marker = requirement.marker
+              if marker and not marker.evaluate({'extra': ''}) and any(
+                  marker.evaluate({'extra': extra}) for extra in extras
+              ):
+                  requirement.marker = None
+                  print(overrides.get(requirement.name, str(requirement)))
+          '@ | & $mamba --no-rc run --name beam-arm64 python - | Set-Content -LiteralPath $testRequirements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mamba --no-rc run --name beam-arm64 python -m pip install --pre --requirement $testRequirements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $mamba --no-rc run --name beam-arm64 python -m pip check
       - name: Run WordCount Direct Runner
@@ -206,17 +233,18 @@ jobs:
           & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
             --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
       - name: Run unit tests
-        # The full Windows tox suite requires extras that are not available on ARM64.
+        working-directory: ./sdks/python
         run: |
           $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-          & $mamba --no-rc run --name beam-arm64 python -m pytest --import-mode=importlib --junitxml=pytest-windows-11-arm-3.14.xml `
-            sdks/python/apache_beam/runners/direct/direct_runner_test.py sdks/python/apache_beam/utils/windowed_value_test.py
+          & $mamba --no-rc run --name beam-arm64 python apache_beam/examples/complete/autocomplete_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mamba --no-rc run --name beam-arm64 bash scripts/run_pytest.sh py314-win-arm64
       - name: Upload test logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
           name: pytest-windows-11-arm-3.14
-          path: pytest-windows-11-arm-3.14.xml
+          path: sdks/python/pytest_py314-win-arm64*.xml
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
