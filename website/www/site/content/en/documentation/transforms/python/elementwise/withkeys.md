@@ -47,7 +47,7 @@ If you pass a function, `WithKeys` calls it on each element and uses the result 
 
 ## Related transforms
 
-* [Keys](/documentation/transforms/python/elementwise/keys) for extracting the key of each component.
+* [Keys](/documentation/transforms/python/elementwise/keys) for extracting the key of each element.
 * [Values](/documentation/transforms/python/elementwise/values) for extracting the value of each element.
 * [KvSwap](/documentation/transforms/python/elementwise/kvswap) swaps the key and value of each element.
 
