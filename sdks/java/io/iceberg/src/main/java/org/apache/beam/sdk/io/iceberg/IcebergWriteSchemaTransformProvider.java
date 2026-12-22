@@ -427,34 +427,34 @@ public class IcebergWriteSchemaTransformProvider
       // Resolve the mode first so an unknown value fails here, not only once an option trips it.
       Mode mode = mode();
       List<String> unsupported = new ArrayList<>();
-      requireMode("overwrite_filter", getOverwriteFilter(), unsupported, Mode.OVERWRITE);
+      requireMode(Mode.OVERWRITE, "overwrite_filter", getOverwriteFilter(), unsupported);
       requireMode(
-          "validate_from_snapshot_id", getValidateFromSnapshotId(), unsupported, Mode.OVERWRITE);
+          Mode.OVERWRITE, "validate_from_snapshot_id", getValidateFromSnapshotId(), unsupported);
       // Merge-on-read only: the change-stream contract.
       requireMode(
-          "sequence_number_column", getSequenceNumberColumn(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("change_type_column", getChangeTypeColumn(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("change_type_map", getChangeTypeMap(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("upsert", getUpsert(), unsupported, Mode.MERGE_ON_READ);
+          Mode.MERGE_ON_READ, "sequence_number_column", getSequenceNumberColumn(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "change_type_column", getChangeTypeColumn(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "change_type_map", getChangeTypeMap(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "upsert", getUpsert(), unsupported);
       // Merge-on-read only, until the append write grows these features.
-      requireMode("equality_columns", getEqualityColumns(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("num_shards", getNumShards(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("shards_per_partition", getShardsPerPartition(), unsupported, Mode.MERGE_ON_READ);
+      requireMode(Mode.MERGE_ON_READ, "equality_columns", getEqualityColumns(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "num_shards", getNumShards(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "shards_per_partition", getShardsPerPartition(), unsupported);
       requireMode(
-          "allowed_lateness_seconds", getAllowedLatenessSeconds(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("sink_id", getSinkId(), unsupported, Mode.MERGE_ON_READ);
+          Mode.MERGE_ON_READ, "allowed_lateness_seconds", getAllowedLatenessSeconds(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "sink_id", getSinkId(), unsupported);
       requireMode(
-          "token_heartbeat_seconds", getTokenHeartbeatSeconds(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("snapshot_properties", getSnapshotProperties(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("error_handling", getErrorHandling(), unsupported, Mode.MERGE_ON_READ);
-      requireMode("sorter_memory_mb", getSorterMemoryMb(), unsupported, Mode.MERGE_ON_READ);
+          Mode.MERGE_ON_READ, "token_heartbeat_seconds", getTokenHeartbeatSeconds(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "snapshot_properties", getSnapshotProperties(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "error_handling", getErrorHandling(), unsupported);
+      requireMode(Mode.MERGE_ON_READ, "sorter_memory_mb", getSorterMemoryMb(), unsupported);
       requireMode(
           "triggering_frequency_seconds",
           getTriggeringFrequencySeconds(),
           unsupported,
           Mode.APPEND,
           Mode.MERGE_ON_READ);
-      requireMode("direct_write_byte_limit", getDirectWriteByteLimit(), unsupported, Mode.APPEND);
+      requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
       requireMode(
           "partition_fields", getPartitionFields(), unsupported, Mode.APPEND, Mode.MERGE_ON_READ);
       requireMode("sort_fields", getSortFields(), unsupported, Mode.APPEND, Mode.MERGE_ON_READ);
@@ -472,10 +472,10 @@ public class IcebergWriteSchemaTransformProvider
           Mode.APPEND,
           Mode.OVERWRITE);
       requireMode(
+          Mode.APPEND,
           "table_cache_refresh_interval_seconds",
           getTableCacheRefreshIntervalSeconds(),
-          unsupported,
-          Mode.APPEND);
+          unsupported);
       requireMode(
           "maximum_cache_size",
           getMaximumTableCacheSize(),
@@ -520,7 +520,12 @@ public class IcebergWriteSchemaTransformProvider
       }
     }
 
-    /** Records {@code option} as unsupported when it is set outside its supported modes. */
+    /** Records {@code option} as unsupported when it is set under a mode other than its own. */
+    private void requireMode(
+        Mode supported, String option, @Nullable Object value, List<String> unsupported) {
+      requireMode(option, value, unsupported, supported);
+    }
+
     private void requireMode(
         String option, @Nullable Object value, List<String> unsupported, Mode... supportedModes) {
       if (value != null && !Arrays.asList(supportedModes).contains(mode())) {

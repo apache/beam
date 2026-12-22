@@ -787,7 +787,7 @@ public class IcebergIO {
       }
 
       if (getOverwriteByRowFilter() != null) {
-        destinations = new ExistingTableDynamicDestinations(destinations);
+        destinations = DynamicDestinations.existingDestination(destinations);
       }
 
       // Assign destinations before re-windowing to global in WriteToDestinations because

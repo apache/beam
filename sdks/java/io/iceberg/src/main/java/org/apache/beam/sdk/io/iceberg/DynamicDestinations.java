@@ -35,6 +35,40 @@ public interface DynamicDestinations extends Serializable {
 
   String getTableStringIdentifier(ValueInSingleWindow<Row> element);
 
+  /**
+   * A wrapper around a DynamicDestination which asserts at instantiation that its delegate must
+   * already exist.
+   */
+  static DynamicDestinations existingDestination(DynamicDestinations delegate) {
+    return new DynamicDestinations() {
+      @Override
+      public Schema getDataSchema() {
+        return delegate.getDataSchema();
+      }
+
+      @Override
+      public Row getData(Row element) {
+        return delegate.getData(element);
+      }
+
+      @Override
+      public String getTableStringIdentifier(ValueInSingleWindow<Row> element) {
+        return delegate.getTableStringIdentifier(element);
+      }
+
+      @Override
+      public IcebergDestination instantiateDestination(String destination) {
+        IcebergDestination resolved = delegate.instantiateDestination(destination);
+        return IcebergDestination.builder()
+            .setTableIdentifier(resolved.getTableIdentifier())
+            .setFileFormat(resolved.getFileFormat())
+            .setTableCreateConfig(resolved.getTableCreateConfig())
+            .setRequireExistingTable(true)
+            .build();
+      }
+    };
+  }
+
   static DynamicDestinations singleTable(TableIdentifier tableId, Schema inputSchema) {
     return new OneTableDynamicDestinations(tableId, inputSchema, null, null);
   }

@@ -360,6 +360,7 @@ public class FilterUtils {
         ((SqlNodeList) value)
             .getList().stream().filter(Objects::nonNull).collect(Collectors.toList());
     checkArgument(list.stream().allMatch(o -> o instanceof SqlLiteral));
+    // SQL NOT IN with a NULL member is never TRUE, so it selects no rows.
     if (op == Operation.NOT_IN
         && list.stream().anyMatch(o -> ((SqlLiteral) o).getTypeName() == SqlTypeName.NULL)) {
       return Expressions.alwaysFalse();

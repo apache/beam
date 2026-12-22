@@ -62,18 +62,23 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
+import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DistributionMode;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Metrics;
@@ -97,6 +102,7 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -300,6 +306,41 @@ public class IcebergIOOverwriteTest {
 
   @RunWith(JUnit4.class)
   public static class WriteOptions {
+    @Test
+    public void existingDestinationPreservesDelegateBehavior() {
+      DynamicDestinations delegate =
+          new PortableIcebergDestinations(
+              "default.table_{category}",
+              "AVRO",
+              ROW_SCHEMA,
+              ImmutableList.of("id"),
+              ImmutableList.of("id desc"),
+              ImmutableMap.of("format-version", "2"),
+              null,
+              ImmutableList.of("id"),
+              null);
+      DynamicDestinations wrapped = DynamicDestinations.existingDestination(delegate);
+      Row row = Row.withSchema(ROW_SCHEMA).addValues(1L, "a").build();
+      ValueInSingleWindow<Row> element =
+          ValueInSingleWindow.of(row, Instant.EPOCH, GlobalWindow.INSTANCE, PaneInfo.NO_FIRING);
+      String destination = "default.table_a";
+      IcebergDestination original = delegate.instantiateDestination(destination);
+
+      for (DynamicDestinations routing :
+          ImmutableList.of(wrapped, SerializableUtils.clone(wrapped))) {
+        assertEquals(delegate.getDataSchema(), routing.getDataSchema());
+        assertEquals(
+            Row.withSchema(delegate.getDataSchema()).addValue(1L).build(), routing.getData(row));
+        assertEquals(destination, routing.getTableStringIdentifier(element));
+        IcebergDestination resolved = routing.instantiateDestination(destination);
+        assertEquals(original.getTableIdentifier(), resolved.getTableIdentifier());
+        assertEquals(FileFormat.AVRO, resolved.getFileFormat());
+        assertEquals(original.getTableCreateConfig(), resolved.getTableCreateConfig());
+        assertTrue(resolved.getRequireExistingTable());
+      }
+      assertFalse(original.getRequireExistingTable());
+    }
+
     @Test
     public void appendIsTheDefault() {
       IcebergIO.WriteRows write = IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID);
