@@ -379,10 +379,21 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
-    public void rejectsInvalidFilterSyntaxEagerly() {
-      assertThrows(
-          IllegalArgumentException.class,
-          () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter("id ="));
+    public void rejectsUnsupportedFiltersEagerly() {
+      for (String filter :
+          Arrays.asList(
+              "id =",
+              "NOT (id = 1)",
+              "event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-07'",
+              "category LIKE 'a%'",
+              "TRUE",
+              "1 = 1",
+              "id = 1 OR category LIKE 'a%'")) {
+        assertThrows(
+            filter,
+            IllegalArgumentException.class,
+            () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter(filter));
+      }
     }
 
     @Test

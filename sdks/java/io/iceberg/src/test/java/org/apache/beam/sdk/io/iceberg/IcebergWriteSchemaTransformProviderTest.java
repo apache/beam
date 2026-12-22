@@ -278,9 +278,20 @@ public class IcebergWriteSchemaTransformProviderTest {
   }
 
   @Test
-  public void testOverwriteRejectsMalformedFilterEagerly() {
-    for (String filter : asList("id =", "(id = 1", "id IN (1, )")) {
+  public void testOverwriteRejectsUnsupportedFiltersEagerly() {
+    for (String filter :
+        asList(
+            "id =",
+            "(id = 1",
+            "id IN (1, )",
+            "NOT (id = 1)",
+            "event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-07'",
+            "category LIKE 'a%'",
+            "TRUE",
+            "1 = 1",
+            "id = 1 OR category LIKE 'a%'")) {
       assertThrows(
+          filter,
           IllegalArgumentException.class,
           () ->
               new IcebergWriteSchemaTransformProvider()

@@ -36,8 +36,8 @@ public interface DynamicDestinations extends Serializable {
   String getTableStringIdentifier(ValueInSingleWindow<Row> element);
 
   /**
-   * A wrapper around a DynamicDestination which asserts at instantiation that its delegate must
-   * already exist.
+   * Wraps a {@link DynamicDestinations} so instantiated {@link IcebergDestination}s require the
+   * target table to already exist instead of auto-creating it during writes.
    */
   static DynamicDestinations existingDestination(DynamicDestinations delegate) {
     return new DynamicDestinations() {

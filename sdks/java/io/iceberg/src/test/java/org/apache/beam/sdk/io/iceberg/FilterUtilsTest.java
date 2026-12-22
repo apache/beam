@@ -38,6 +38,7 @@ import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTimestamp;
 import static org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamp;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -74,6 +75,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.ExpressionParser;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.UnboundPredicate;
@@ -734,6 +736,7 @@ public class FilterUtilsTest {
             "10:30:05.123456",
             "10:30:05.123456789",
             "23:59:59.999999",
+            "23:59:59.999999001",
             "23:59:59.999999999")) {
       long nanos = LocalTime.parse(time).toNanoOfDay();
       long below = nanos / 1000;
@@ -744,7 +747,14 @@ public class FilterUtilsTest {
                 reversed
                     ? literal + " " + operators.get(i) + " clock"
                     : "clock " + operators.get(i) + " " + literal;
-            Evaluator evaluator = new Evaluator(schema.asStruct(), convert(filter, schema));
+            Expression converted = convert(filter, schema);
+            Expression bound = Binder.bind(schema.asStruct(), converted, true);
+            String json = ExpressionParser.toJson(bound);
+            Expression roundTrip = ExpressionParser.fromJson(json, schema);
+            Expression rebound = Binder.bind(schema.asStruct(), roundTrip, true);
+            assertTrue(filter, bound.isEquivalentTo(rebound));
+            assertEquals(filter, json, ExpressionParser.toJson(rebound));
+            Evaluator evaluator = new Evaluator(schema.asStruct(), roundTrip);
             for (Long micros :
                 Arrays.asList(null, 0L, 1L, Math.max(0L, below - 1), below, below + 1)) {
               if (micros != null && micros >= 86_400_000_000L) {
@@ -903,6 +913,9 @@ public class FilterUtilsTest {
           assertThrows(RuntimeException.class, () -> convert(filter, schema));
       assertTrue(exception.getCause() instanceof SqlParseException);
       assertTrue(exception.getCause().getMessage().contains("Bang equal '!=' is not allowed"));
+      IllegalArgumentException syntaxException =
+          assertThrows(IllegalArgumentException.class, () -> FilterUtils.validateSyntax(filter));
+      assertTrue(syntaxException.getCause() instanceof SqlParseException);
     }
   }
 
@@ -1075,14 +1088,89 @@ public class FilterUtilsTest {
   }
 
   @Test
+  public void testUnknownColumnsHaveClearErrors() {
+    Schema schema =
+        new Schema(
+            optional(1, "Enabled", Types.BooleanType.get()),
+            optional(
+                2, "Nested", Types.StructType.of(optional(3, "Leaf", Types.IntegerType.get()))));
+    for (String column : Arrays.asList("\"Missing\"", "\"Nested\".\"Missing\"")) {
+      for (String filter :
+          Arrays.asList(
+              column,
+              column + " IS NULL",
+              column + " IS NOT NULL",
+              column + " IN (1, NULL)",
+              column + " NOT IN (NULL)",
+              column + " < 1",
+              "1 > " + column,
+              column + " = NULL",
+              "NULL <> " + column,
+              "enabled AND (" + column + " = 1 OR nested.leaf IS NULL)")) {
+        RuntimeException exception =
+            assertThrows(RuntimeException.class, () -> convert(filter, schema));
+        assertTrue(exception.getMessage().contains(filter));
+        assertTrue(
+            filter + ": " + exception.getCause(),
+            exception.getCause() instanceof IllegalArgumentException);
+        assertEquals(
+            "Unknown filter column: " + column.replace("\"", ""),
+            exception.getCause().getMessage());
+      }
+    }
+  }
+
+  @Test
   public void testValidateSyntaxAcceptsExpressionsWithoutSchemaValidation() {
     for (String filter :
         Arrays.asList(
-            "missing_field > 1",
+            "missing_field",
             "\"Nested\".\"Enabled\"",
             "clock IN (TIME '10:30:05.123456789', NULL)",
-            "(a = 1 AND b IS NULL) OR c <> 'value'")) {
+            "category NOT IN ('a', 'b', NULL)",
+            "missing_field IS NOT NULL",
+            "(a = 1 AND b IS NULL) OR c <> 'value'",
+            "enabled AND (nested.enabled OR other)")) {
       FilterUtils.validateSyntax(filter);
+    }
+    for (String operator : Arrays.asList("=", "<>", "<", "<=", ">", ">=")) {
+      for (String literal : Arrays.asList("-1", "TRUE", "NULL", "'value'", "DATE '2025-05-03'")) {
+        FilterUtils.validateSyntax("missing_field " + operator + " " + literal);
+        FilterUtils.validateSyntax(literal + " " + operator + " missing_field");
+      }
+    }
+  }
+
+  @Test
+  public void testValidateSyntaxRejectsUnsupportedGrammarRecursively() {
+    for (String unsupported :
+        Arrays.asList(
+            "NOT enabled",
+            "n BETWEEN 1 AND 2",
+            "category LIKE 'a%'",
+            "ABS(n) = 1",
+            "CAST(n AS INTEGER) = 1",
+            "n + 1 = 2",
+            "n = other",
+            "1 = 1",
+            "n IN (other)",
+            "n NOT IN (1, 2 + 3)",
+            "1 IN (1, 2)",
+            "n IN (SELECT n FROM t)",
+            "(n = 1) IS NULL",
+            "NULL IS NOT NULL",
+            "TRUE")) {
+      for (String filter :
+          Arrays.asList(
+              unsupported,
+              "enabled AND (" + unsupported + ")",
+              "(" + unsupported + ") OR enabled",
+              "enabled OR (n = 1 AND (" + unsupported + "))")) {
+        IllegalArgumentException exception =
+            assertThrows(
+                filter, IllegalArgumentException.class, () -> FilterUtils.validateSyntax(filter));
+        assertNull(filter, exception.getCause());
+      }
     }
   }
 
