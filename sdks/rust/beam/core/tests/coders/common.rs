@@ -33,13 +33,13 @@ pub(super) fn state_backed_iterable(inline: &[i64], token: &[u8]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend((-1i32).to_be_bytes());
     if !inline.is_empty() {
-        VarIntCoder::encode_varint(inline.len() as i64, &mut buf).unwrap();
+        VarIntCoder::encode_varint(i64::try_from(inline.len()).unwrap(), &mut buf).unwrap();
         for value in inline {
             VarIntCoder::encode_varint(*value, &mut buf).unwrap();
         }
     }
     VarIntCoder::encode_varint(-1, &mut buf).unwrap();
-    VarIntCoder::encode_varint(token.len() as i64, &mut buf).unwrap();
+    VarIntCoder::encode_varint(i64::try_from(token.len()).unwrap(), &mut buf).unwrap();
     buf.extend(token);
     buf
 }

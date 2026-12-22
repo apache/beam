@@ -20,3 +20,18 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Ban low-level memory shortcuts outside documented FFI boundaries.
+# Suppress with `#[expect(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+    { path = "std::mem::transmute", reason = "avoid transmute; use safe conversions or #[expect] at a documented FFI boundary" },
+    { path = "std::mem::transmute_copy", reason = "avoid transmute_copy; use safe conversions or #[expect] at a documented FFI boundary" },
+    { path = "std::mem::forget", reason = "avoid mem::forget; use ManuallyDrop at FFI boundaries" },
+    { path = "std::mem::zeroed", reason = "avoid mem::zeroed; use Default or MaybeUninit at FFI boundaries" },
+    { path = "std::mem::uninitialized", reason = "mem::uninitialized is UB; use MaybeUninit at FFI boundaries" },
+]
+
+# Suppress with `#[expect(clippy::disallowed_types, reason = "...")]`.
+disallowed-types = [
+    { path = "std::cell::UnsafeCell", reason = "avoid UnsafeCell outside documented FFI or sync primitives" },
+]

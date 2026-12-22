@@ -38,7 +38,10 @@ tonic-prost = { workspace = true }
 [build-dependencies]
 tonic-prost-build = { workspace = true }
 
-# No [lints] workspace opt-in: this crate is entirely tonic/prost generated code.
+# Opt out of [workspace.lints] and suppress rustdoc warnings from upstream proto comments in
+# generated tonic/prost code.
+[lints.rustdoc]
+all = "allow"
 
 # These are used by the generated code `tonic::include_proto!` pulls in from OUT_DIR,
 # which cargo-machete does not scan.

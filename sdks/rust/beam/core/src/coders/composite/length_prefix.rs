@@ -74,9 +74,19 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C>
             output.truncate(start);
             return Err(err);
         }
-        let payload_len = output.len() - start - 1;
+        let Some(payload_len) = output.len().checked_sub(start + 1) else {
+            return Err(CoderError::Format(
+                "length-prefixed inner encoder truncated output buffer".to_string(),
+            ));
+        };
+        let Ok(wire_len) = i64::try_from(payload_len) else {
+            output.truncate(start);
+            return Err(CoderError::Format(format!(
+                "length {payload_len} exceeds the i64 wire limit"
+            )));
+        };
         let mut len_bytes = [0u8; 10];
-        let len_size = VarIntCoder::encode_varint_bytes(payload_len as i64, &mut len_bytes);
+        let len_size = VarIntCoder::encode_varint_bytes(wire_len, &mut len_bytes);
         if len_size == 1 {
             output[start] = len_bytes[0];
         } else {
