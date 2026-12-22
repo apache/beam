@@ -717,6 +717,60 @@ class TriggerPipelineTest(unittest.TestCase):
 
       assert_that(results, equal_to(expected))
 
+  def test_early_after_processing_time_keeps_window_open(self):
+    test_options = PipelineOptions(flags=['--streaming'])
+    with TestPipeline(runner='BundleBasedDirectRunner',
+                      options=test_options) as p:
+      # yapf: disable
+      test_stream = (TestStream()
+          # The processing time clock is already past the end of the window.
+          .advance_processing_time(100)
+          .add_elements([TimestampedValue(('key', 1), 1)])
+          .advance_processing_time(6)
+          .add_elements([TimestampedValue(('key', 2), 5)])
+          .advance_watermark_to(20)
+          .advance_watermark_to_infinity())
+      # yapf: enable
+
+      results = (
+          p
+          | test_stream
+          | beam.WindowInto(
+              FixedWindows(10),
+              trigger=AfterWatermark(early=AfterProcessingTime(5)),
+              accumulation_mode=AccumulationMode.ACCUMULATING)
+          | beam.GroupByKey()
+          | beam.Map(lambda x: sorted(x[1])))
+
+      assert_that(results, equal_to([[1], [1, 2]]))
+
+  def test_after_all_processing_time_and_watermark(self):
+    test_options = PipelineOptions(
+        flags=['--streaming', '--allow_unsafe_triggers'])
+    with TestPipeline(runner='BundleBasedDirectRunner',
+                      options=test_options) as p:
+      # yapf: disable
+      test_stream = (TestStream()
+          .advance_processing_time(100)
+          .add_elements([TimestampedValue(('key', 1), 1)])
+          .advance_processing_time(6)
+          .add_elements([TimestampedValue(('key', 2), 5)])
+          .advance_watermark_to(20)
+          .advance_watermark_to_infinity())
+      # yapf: enable
+
+      results = (
+          p
+          | test_stream
+          | beam.WindowInto(
+              FixedWindows(10),
+              trigger=AfterAll(AfterWatermark(), AfterProcessingTime(5)),
+              accumulation_mode=AccumulationMode.ACCUMULATING)
+          | beam.GroupByKey()
+          | beam.Map(lambda x: sorted(x[1])))
+
+      assert_that(results, equal_to([[1, 2]]))
+
   def test_after_count(self):
     test_options = PipelineOptions(flags=['--allow_unsafe_triggers'])
     with TestPipeline(options=test_options) as p:
