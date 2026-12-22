@@ -8305,7 +8305,7 @@ res := beam.CrossLanguage(
 lines := res[beam.UnnamedOutputTag()]
 ```
 
-If your transform exists in an external PyPI package, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) to install the extra PyPI packages into the automated Python expansion service virtual environment. If the Python transform requires an explicit output coder request so the Go SDK can decode its output, tag the output type with [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) instead of `beam.UnnamedOutput`:
+If your transform exists in an external PyPI package, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) to install the extra PyPI packages into the local expansion-time virtual environment. If the Python transform requires an explicit output coder request so the Go SDK can decode its output, tag the output type with [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) instead of `beam.UnnamedOutput`:
 
 ```go
 pet := python.NewExternalTransform[struct{}, struct{}]("my_python_package.BeamReadPTransform")
@@ -8324,7 +8324,9 @@ res := beam.CrossLanguage(
 lines := res[beam.UnnamedOutputTag()]
 ```
 
-See [Using cross-language transforms in a Go pipeline](#1323-using-cross-language-transforms-in-a-go-pipeline) for full import paths and additional examples.
+> **Note:** Unlike Java's `PythonExternalTransform.withExtraPackages`, Go's `xlangx.AddExtraPackages` **only** installs packages into the local expansion-time virtual environment and does **not** stage or distribute them to execution-time Python SDK harness workers. Unless those packages are also available at execution time, Python workers fail with `ModuleNotFoundError`. To supply runtime dependencies to Python workers, either include the packages in a custom Python SDK harness container image or start `apache_beam.runners.portability.expansion_service_main` manually with `--requirements_file` or `--extra_package`.
+
+See [Using cross-language transforms in a Go pipeline](#1323-using-cross-language-transforms-in-a-go-pipeline) for full import paths, `xlang.SetOutputCoder` limitations, and additional examples.
 
 Alternatively, you may want to create a Python module that registers an existing Python transform as a cross-language transform for use with the Python expansion service and calls into that existing transform to perform its intended operation. A registered URN can be used later in an expansion request for indicating an expansion target.
 
@@ -8556,13 +8558,15 @@ Users have three options to use cross-language transforms in a Go pipeline. At t
 The Go SDK supports automatically starting both Java and Python expansion services if an expansion address is not provided, although this is slower than providing a persistent expansion service. Many wrapped Java and Python transforms do this automatically when no expansion address is specified. If you want to configure an automated expansion service directly:
 
 * For Java transforms, use [`xlangx.UseAutomatedJavaExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedJavaExpansionService) (with optional [`xlangx.AddClasspaths`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddClasspaths)).
-* For Python transforms, use [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) with [`python.ExpansionServiceModule`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#ExpansionServiceModule) (and optional [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to install extra PyPI packages into the automated Python expansion service virtual environment). Automated Python expansion requires a local Python installation (configured via `PYTHON_PATH`, or `python`/`python3` on your `PATH`).
+* For Python transforms, use [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) with [`python.ExpansionServiceModule`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#ExpansionServiceModule), and optional [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to install extra PyPI packages into the local expansion-time virtual environment. Automated Python expansion requires a local Python installation (configured via `PYTHON_PATH`, or `python`/`python3` on your `PATH`). Note that `xlangx.AddExtraPackages` does not stage packages to execution-time Python SDK harness workers; runtime dependencies must be pre-installed in a custom Python SDK harness container image or staged via a manually started expansion service using `--requirements_file` or `--extra_package`.
 
 Alternatively, you can start a persistent Python expansion service manually and pass its address (such as `"localhost:<PORT>"`) to the wrapper's `WithExpansionAddr` option or directly to `beam.CrossLanguage`:
 
 {{< highlight >}}
 $ python -m apache_beam.runners.portability.expansion_service_main -p <PORT> --fully_qualified_name_glob="*"
 {{< /highlight >}}
+
+> **Note:** `expansion_service_main` listens with an insecure gRPC server on `0.0.0.0:<PORT>`, and `--fully_qualified_name_glob` is the only allowlist restricting which Python modules and callables (including `__callable__` and `__constructor__` source evaluation) clients can invoke. For persistent or network-reachable expansion services, narrow `--fully_qualified_name_glob` to only the required module prefix (such as `'apache_beam.*'` or `'my_python_package.*'`) instead of `'*'`.
 
 **Using an SDK wrapper**
 
@@ -8614,7 +8618,7 @@ outCol := dataframe.Transform(
     dataframe.WithIndexes())
 ```
 
-Similarly, you can run scikit-learn inference through the [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) wrapper, which automatically includes `scikit-learn` and `pandas` when using the automated Python expansion service:
+Similarly, you can run scikit-learn inference through the [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) wrapper, which automatically installs `scikit-learn` and `pandas` into the automated Python expansion service virtual environment via `xlangx.AddExtraPackages` when no expansion address is provided:
 
 ```go
 import (
@@ -8665,7 +8669,14 @@ res := beam.CrossLanguage(
 outCol := res[beam.UnnamedOutputTag()]
 ```
 
-If the target Python transform depends on additional PyPI packages, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to `xlangx.UseAutomatedPythonExpansionService` to install them into the automated expansion service virtual environment. If the Python expansion service requires an explicit output coder request so the Go SDK can decode the output `PCollection` (as in the [`inference`](https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/transforms/xlang/inference/inference.go) wrapper, which maps an input type to a distinct output `reflect.Type` such as `outputT`), import `"github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang"` and pass `map[string]typex.FullType{xlang.SetOutputCoder: typex.New(outputT)}` using [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) as the output types argument to `beam.CrossLanguage`; the output is still retrieved via `res[beam.UnnamedOutputTag()]`.
+If the target Python transform depends on additional PyPI packages, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to `xlangx.UseAutomatedPythonExpansionService` to install them into the local expansion-time virtual environment. As noted in **Expansion Services** above, `xlangx.AddExtraPackages` does not stage packages to execution-time Python workers; provide runtime dependencies via a custom Python SDK harness container image or a manually started expansion service with `--requirements_file` or `--extra_package`.
+
+If the Python expansion service requires an explicit output coder request so the Go SDK can decode the output `PCollection` (as in the [`inference`](https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/transforms/xlang/inference/inference.go) wrapper, which maps an input type to a distinct output `reflect.Type` such as `outputT`), import `"github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang"` and pass `map[string]typex.FullType{xlang.SetOutputCoder: typex.New(outputT)}` using [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) as the output types argument to `beam.CrossLanguage`; the output is still retrieved via `res[beam.UnnamedOutputTag()]`.
+
+Note two current SDK limitations when using `xlang.SetOutputCoder`:
+
+* **Single unnamed output only:** `xlang.SetOutputCoder` supports only one unnamed output. When `xlang.SetOutputCoder` is present, the Go SDK uses only that entry and replaces the output map with `beam.UnnamedOutputTag()` (dropping any other output tags), and the Python expansion service rejects multiple output coder requests with `ValueError`.
+* **Output coder must differ from input coders and their component coders:** Due to a known Go SDK coder-namespacing issue, if the requested output type has the same coder as an input `PCollection` (for example, `string` to `string`) or any component coder of an input `PCollection` (for example, `[]string` to `string`), expansion fails in the Python expansion service with a `KeyError`.
 
 **Using the CrossLanguage function**
 
