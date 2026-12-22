@@ -37,6 +37,8 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -67,6 +69,8 @@ public class BeamRowWrapperTest {
           .addRowField("row_field", NESTED_BEAM_SCHEMA)
           .addInt32Field("pass_through_field")
           .addLogicalTypeField("timestamp_field", Timestamp.MICROS)
+          .addLogicalTypeField("geometry_field", Geometry.of())
+          .addLogicalTypeField("geography_field", Geography.of())
           .build();
   private static final Types.StructType ICEBERG_STRUCT =
       Types.StructType.of(
@@ -88,7 +92,9 @@ public class BeamRowWrapperTest {
               Types.StructType.of(
                   Types.NestedField.required(1, "nested_int", Types.IntegerType.get()))),
           Types.NestedField.required(14, "pass_through_field", Types.IntegerType.get()),
-          Types.NestedField.required(15, "timestamp_field", Types.TimestampType.withZone()));
+          Types.NestedField.required(15, "timestamp_field", Types.TimestampType.withZone()),
+          Types.NestedField.required(16, "geometry_field", Types.GeometryType.crs84()),
+          Types.NestedField.required(17, "geography_field", Types.GeographyType.crs84()));
   private static final UUID TEST_UUID = UUID.randomUUID();
   private static final Instant TEST_MICROS_INSTANT =
       Instant.ofEpochSecond(1_609_459_200L, 123_456_000);
@@ -113,14 +119,16 @@ public class BeamRowWrapperTest {
               new BigDecimal("567.89"),
               NESTED_ROW,
               888,
-              TEST_MICROS_INSTANT)
+              TEST_MICROS_INSTANT,
+              TestFixtures.wkbPoint(1, 2),
+              TestFixtures.wkbPoint(3, 4))
           .build();
   private static final BeamRowWrapper WRAPPER =
       new BeamRowWrapper(BEAM_SCHEMA, ICEBERG_STRUCT).wrap(ROW);
 
   @Test
   public void testSize() {
-    assertEquals("Size should match the schema field count", 15, WRAPPER.size());
+    assertEquals("Size should match the schema field count", 17, WRAPPER.size());
   }
 
   @Test
@@ -168,6 +176,8 @@ public class BeamRowWrapperTest {
   @Test
   public void testBytesToByteBufferConversion() {
     assertEquals(ByteBuffer.wrap(ROW.getBytes(3)), WRAPPER.get(3, ByteBuffer.class));
+    assertEquals(ByteBuffer.wrap(ROW.getBytes(15)), WRAPPER.get(15, ByteBuffer.class));
+    assertEquals(ByteBuffer.wrap(ROW.getBytes(16)), WRAPPER.get(16, ByteBuffer.class));
   }
 
   @Test

@@ -97,6 +97,7 @@ dependencies {
     testImplementation library.java.hamcrest
     testImplementation project(path: ":sdks:java:extensions:avro")
     testImplementation 'org.awaitility:awaitility:4.2.0'
+    testImplementation "org.locationtech.jts:jts-core:1.20.0"
 
     // Hive catalog test dependencies
     testImplementation project(path: ":sdks:java:io:iceberg:hive")
