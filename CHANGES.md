@@ -67,7 +67,6 @@
 ## Bugfixes
 
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
-* (Java) Fixed `Managed` configs failing with a `ClassCastException` when a map field such as `consumer_config_updates` or `catalog_properties` has an unquoted number or boolean value ([#41532](https://github.com/apache/beam/issues/41532)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -157,6 +156,7 @@
 * (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Python) Fixed vLLM `RunInference` handlers silently dropping their `num_loaded_models_<tag>` GPU autoscaling signal after `#40816` began spawning shared models in dedicated processes, by keeping the vLLM server coordinator in the owning SDK worker process via `ModelHandler.should_spawn_model_process()` ([#42308](https://github.com/apache/beam/pull/42308)).
+* (Java) Fixed `Managed` configs failing with a `ClassCastException` when a map field such as `consumer_config_updates` or `catalog_properties` has an unquoted number or boolean value ([#41532](https://github.com/apache/beam/issues/41532)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

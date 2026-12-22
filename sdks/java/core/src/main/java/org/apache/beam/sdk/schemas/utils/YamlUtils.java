@@ -17,7 +17,6 @@
  */
 package org.apache.beam.sdk.schemas.utils;
 
-import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.sdk.values.Row.toRow;
 
@@ -31,9 +30,11 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
@@ -153,11 +154,18 @@ public class YamlUtils {
       } else if (fieldType.getTypeName() == Schema.TypeName.MAP) {
         FieldType keyType = checkStateNotNull(fieldType.getMapKeyType());
         FieldType valueType = checkStateNotNull(fieldType.getMapValueType());
-        Map<Object, @Nullable Object> beamMap = new LinkedHashMap<>();
-        for (Map.Entry<Object, Object> entry : ((Map<Object, Object>) yamlValue).entrySet()) {
+        Map<@Nullable Object, @Nullable Object> beamMap = new LinkedHashMap<>();
+        Set<@Nullable Object> beamKeys = new HashSet<>();
+        for (Map.Entry<@Nullable Object, @Nullable Object> entry :
+            ((Map<@Nullable Object, @Nullable Object>) yamlValue).entrySet()) {
+          Object key =
+              toBeamValue(field.withType(keyType), entry.getKey(), convertNamesToCamelCase);
+          if (!beamKeys.add(key)) {
+            throw new IllegalArgumentException(
+                "Received duplicate key \"" + key + "\" for map field \"" + field.getName() + "\"");
+          }
           beamMap.put(
-              checkArgumentNotNull(
-                  toBeamValue(field.withType(keyType), entry.getKey(), convertNamesToCamelCase)),
+              key,
               toBeamValue(field.withType(valueType), entry.getValue(), convertNamesToCamelCase));
         }
         return beamMap;
