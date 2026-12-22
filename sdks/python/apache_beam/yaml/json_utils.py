@@ -20,6 +20,8 @@
 For internal use, no backward compatibility guarantees.
 """
 
+import datetime
+import decimal
 import json
 from collections.abc import Callable
 from typing import Any
@@ -28,6 +30,8 @@ from typing import Optional
 import apache_beam as beam
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import DateTime
+from apache_beam.utils.timestamp import Timestamp
 
 try:
   import jsonschema
@@ -280,8 +284,27 @@ class _PicklableFromConstructor:
     return {'_constructor': self._constructor, '_value': None}
 
 
+def _logical_value_to_json(value: Any) -> Any:
+  """Converts date, time and decimal values to Json, like Java's RowJson."""
+  if isinstance(value, Timestamp):
+    return value.to_rfc3339()
+  elif isinstance(value, (DateTime, datetime.date, datetime.time)):
+    return value.isoformat()
+  elif isinstance(value, decimal.Decimal):
+    return float(value)
+  else:
+    return value
+
+
 def row_to_json(beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
   """Returns a callable converting rows of the given type to Json objects."""
+  if beam_type.nullable:
+    non_null_type = schema_pb2.FieldType()
+    non_null_type.CopyFrom(beam_type)
+    non_null_type.nullable = False
+    non_null_converter = row_to_json(non_null_type)
+    return lambda value: None if value is None else non_null_converter(value)
+
   type_info = beam_type.WhichOneof("type_info")
   if type_info == "atomic_type":
     return lambda value: value
@@ -310,7 +333,7 @@ def row_to_json(beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
         if (converted := convert(getattr(row, name, None))) is not None
     }
   elif type_info == "logical_type":
-    return lambda value: value
+    return _logical_value_to_json
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
 

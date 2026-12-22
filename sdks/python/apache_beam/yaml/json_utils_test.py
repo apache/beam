@@ -15,11 +15,41 @@
 # limitations under the License.
 #
 
+import datetime
+import decimal
+import json
 import unittest
+from collections.abc import Mapping
+from collections.abc import Sequence
+from typing import NamedTuple
+from typing import Optional
 
 import apache_beam as beam
 from apache_beam.portability.api import schema_pb2
+from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import DateTime
+from apache_beam.utils.timestamp import Timestamp
 from apache_beam.yaml import json_utils
+
+try:
+  import jsonschema
+except ImportError:
+  jsonschema = None
+
+
+class Nested(NamedTuple):
+  time: Optional[Timestamp]
+
+
+class Event(NamedTuple):
+  id: int
+  time: Optional[Timestamp] = None
+  local_time: Optional[DateTime] = None
+  day: Optional[datetime.date] = None
+  price: Optional[decimal.Decimal] = None
+  history: Optional[Sequence[Timestamp]] = None
+  by_name: Optional[Mapping[str, datetime.date]] = None
+  nested: Optional[Nested] = None
 
 
 class JsonUtilsTest(unittest.TestCase):
@@ -298,6 +328,67 @@ class JsonUtilsTest(unittest.TestCase):
     self.assertFalse(nullable_obj.row_type.schema.fields[0].type.nullable)
     with self.assertRaisesRegex(ValueError, 'Unable to convert'):
       json_utils.json_type_to_beam_type({'type': ['string', 'integer']})
+
+  def _event_to_json(self, event):
+    formatter = json_utils.json_formater(
+        schemas.schema_from_element_type(Event))
+    return json.loads(formatter(event))
+
+  def test_json_formater_logical_types(self):
+    time = Timestamp.from_rfc3339('2024-01-02T03:04:05.678Z')
+    day = datetime.date(2024, 1, 2)
+    event = Event(
+        id=1,
+        time=time,
+        local_time=DateTime.from_datetime(
+            datetime.datetime(2024, 1, 2, 3, 4, 5)),
+        day=day,
+        price=decimal.Decimal('1.25'),
+        history=[time],
+        by_name={'a': day},
+        nested=Nested(time=time))
+    self.assertEqual(
+        self._event_to_json(event),
+        {
+            'id': 1,
+            'time': '2024-01-02T03:04:05.678000Z',
+            'local_time': '2024-01-02T03:04:05',
+            'day': '2024-01-02',
+            'price': 1.25,
+            'history': ['2024-01-02T03:04:05.678000Z'],
+            'by_name': {
+                'a': '2024-01-02'
+            },
+            'nested': {
+                'time': '2024-01-02T03:04:05.678000Z'
+            },
+        })
+
+  def test_json_formater_null_fields(self):
+    self.assertEqual(self._event_to_json(Event(id=1)), {'id': 1})
+
+  @unittest.skipIf(jsonschema is None, "Yaml dependencies not installed")
+  def test_row_validator_null_and_logical_fields(self):
+    validate = json_utils.row_validator(
+        schemas.schema_from_element_type(Event),
+        {
+            'type': 'object',
+            'properties': {
+                'id': {
+                    'type': 'integer'
+                },
+                'time': {
+                    'type': 'string'
+                },
+                'history': {
+                    'type': 'array', 'items': {
+                        'type': 'string'
+                    }
+                },
+            }
+        })
+    validate(Event(id=1))
+    validate(Event(id=1, time=Timestamp(0), history=[Timestamp(0)]))
 
 
 if __name__ == '__main__':
