@@ -147,6 +147,7 @@ class EnrichmentTransformTest(unittest.TestCase):
     self.temp_dir = tempfile.TemporaryDirectory()
     self.addCleanup(self.temp_dir.cleanup)
     yaml_provider.standard_providers.cache_clear()
+    self.addCleanup(yaml_provider.standard_providers.cache_clear)
 
   def _require_file_handler(self):
     if FileEnrichmentHandler is None:
@@ -346,7 +347,7 @@ class EnrichmentTransformTest(unittest.TestCase):
                   handler_config:
                     join_key: sku_id
                     fail_key: TIMEOUT
-                  timeout: 0.01
+                  timeout: 10
                   error_handling:
                     output: failed_enrichment
             output:
@@ -373,25 +374,36 @@ class EnrichmentTransformTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'gcp dependencies'):
           _ = pcoll | 'MissingEnrichment' >> enrichment_transform(
               enrichment_handler='BigTable', handler_config={})
-      with mock.patch(
-          'apache_beam.yaml.yaml_enrichment.FeastFeatureStoreEnrichmentHandler',
-          None):
-        with self.assertRaisesRegex(ValueError, 'feast'):
-          _ = pcoll | 'MissingFeast' >> enrichment_transform(
-              enrichment_handler='FeastFeatureStore', handler_config={})
-      with self.assertRaisesRegex(ValueError, 'Unknown enrichment source'):
-        _ = pcoll | 'Unknown' >> enrichment_transform(
-            enrichment_handler='UnknownSource', handler_config={})
-      with mock.patch('apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
-                      None):
-        with self.assertRaisesRegex(ValueError, 'File enrichment handler'):
-          _ = pcoll | 'MissingFile' >> enrichment_transform(
-              enrichment_handler='File', handler_config={})
-      with mock.patch(
-          'apache_beam.yaml.yaml_enrichment.BigTableEnrichmentHandler', None):
-        with self.assertRaisesRegex(ValueError, 'gcp dependencies'):
-          _ = pcoll | 'MissingDep' >> enrichment_transform(
-              enrichment_handler='BigTable', handler_config={})
+      with mock.patch('apache_beam.yaml.yaml_enrichment.Enrichment',
+                      _BasicMockEnrichment):
+        with mock.patch('apache_beam.yaml.yaml_enrichment.'
+                        'FeastFeatureStoreEnrichmentHandler',
+                        None):
+          with self.assertRaisesRegex(ValueError, 'feast'):
+            _ = pcoll | 'MissingFeast' >> enrichment_transform(
+                enrichment_handler='FeastFeatureStore', handler_config={})
+        with self.assertRaisesRegex(ValueError, 'Unknown enrichment source'):
+          _ = pcoll | 'Unknown' >> enrichment_transform(
+              enrichment_handler='UnknownSource', handler_config={})
+        with mock.patch(
+            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler', None):
+          with self.assertRaisesRegex(ValueError, 'File enrichment handler'):
+            _ = pcoll | 'MissingFile' >> enrichment_transform(
+                enrichment_handler='File', handler_config={})
+        with mock.patch(
+            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
+            None), mock.patch(
+                'apache_beam.yaml.yaml_enrichment.'
+                '_FILE_ENRICHMENT_IMPORT_ERROR',
+                ImportError('missing pyarrow')):
+          with self.assertRaisesRegex(ValueError, 'missing pyarrow'):
+            _ = pcoll | 'MissingFileDep' >> enrichment_transform(
+                enrichment_handler='File', handler_config={})
+        with mock.patch(
+            'apache_beam.yaml.yaml_enrichment.BigTableEnrichmentHandler', None):
+          with self.assertRaisesRegex(ValueError, 'gcp dependencies'):
+            _ = pcoll | 'MissingDep' >> enrichment_transform(
+                enrichment_handler='BigTable', handler_config={})
 
   def test_yaml_enrichment_unsupported_on_miss_and_prefix_errors(self):
     from apache_beam.yaml.yaml_enrichment import enrichment_transform
@@ -417,6 +429,13 @@ class EnrichmentTransformTest(unittest.TestCase):
                   'path': 'catalog.csv', 'join_key': 'sku_id'
               },
               prefix='sku_')
+        with self.assertRaisesRegex(ValueError, 'error_handling.*#41356'):
+          _ = pcoll | 'UnsupportedErrorHandling' >> enrichment_transform(
+              enrichment_handler='File',
+              handler_config={
+                  'path': 'catalog.csv', 'join_key': 'sku_id'
+              },
+              error_handling={'output': 'failed_enrichment'})
         res = pcoll | 'DefaultArgs' >> enrichment_transform(
             enrichment_handler='File',
             handler_config={
@@ -473,6 +492,26 @@ class EnrichmentTransformTest(unittest.TestCase):
             result['dlq'] | beam.Map(lambda r: r.element),
             equal_to([Row(sku_id='MISSING')]),
             label='CheckMockDLQ',
+        )
+
+        # Unquoted YAML `on_miss: null` parses as None and normalizes to 'null'.
+        null_result = input_pcoll | 'EnrichUnquotedNull' >> YamlTransform(
+            '''
+            type: Enrichment
+            config:
+              enrichment_handler: File
+              handler_config:
+                path: 'catalog.parquet'
+                join_key: sku_id
+              on_miss: null
+            ''')
+        assert_that(
+            null_result,
+            equal_to([
+                Row(sku_id='SKU-1', category='electronics'),
+                Row(sku_id='MISSING', category=None),
+            ]),
+            label='CheckUnquotedNullOnMiss',
         )
 
 

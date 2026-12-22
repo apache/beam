@@ -28,10 +28,12 @@ try:
 except ImportError:
   Enrichment = None  # type: ignore
 
+_FILE_ENRICHMENT_IMPORT_ERROR: Optional[ImportError] = None
 try:
   from apache_beam.transforms.enrichment_handlers.file import FileEnrichmentHandler
-except ImportError:
+except ImportError as err:
   FileEnrichmentHandler = None  # type: ignore
+  _FILE_ENRICHMENT_IMPORT_ERROR = err
 
 try:
   from apache_beam.transforms.enrichment_handlers.bigquery import BigQueryEnrichmentHandler
@@ -127,6 +129,16 @@ def enrichment_transform(
 
   if handler_map[enrichment_handler] is None:
     if enrichment_handler == 'File':
+      if (isinstance(_FILE_ENRICHMENT_IMPORT_ERROR, ModuleNotFoundError) and
+          _FILE_ENRICHMENT_IMPORT_ERROR.name
+          == 'apache_beam.transforms.enrichment_handlers.file'):
+        raise ValueError(
+            "File enrichment handler is not available in this Beam version.")
+      if _FILE_ENRICHMENT_IMPORT_ERROR is not None:
+        raise ValueError(
+            f"Unable to import File enrichment handler: "
+            f"{_FILE_ENRICHMENT_IMPORT_ERROR}") from (
+                _FILE_ENRICHMENT_IMPORT_ERROR)
       raise ValueError(
           "File enrichment handler is not available in this Beam version.")
     raise ValueError(
@@ -142,7 +154,7 @@ def enrichment_transform(
   }
   enrich_params = inspect.signature(Enrichment.__init__).parameters
   if 'on_miss' in enrich_params:
-    enrich_kwargs['on_miss'] = on_miss
+    enrich_kwargs['on_miss'] = 'null' if on_miss is None else on_miss
   elif on_miss not in (None, 'null'):
     raise ValueError(
         "Enrichment does not support on_miss yet (tracked in #41356).")
@@ -151,4 +163,9 @@ def enrichment_transform(
   elif prefix:
     raise ValueError(
         "Enrichment does not support prefix yet (tracked in #41356).")
-  return pcoll | Enrichment(**enrich_kwargs)
+  enrich_transform = Enrichment(**enrich_kwargs)
+  if (isinstance(getattr(pcoll, '_pvalue', None), beam.core._PValueWithErrors)
+      and not hasattr(enrich_transform, 'with_exception_handling')):
+    raise ValueError(
+        "Enrichment does not support error_handling yet (tracked in #41356).")
+  return pcoll | enrich_transform
