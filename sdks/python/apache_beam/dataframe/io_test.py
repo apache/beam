@@ -466,6 +466,53 @@ X     , c1, c2
         assert_frame_equal(
             expected, pd.concat([read_truncated_csv(0, split), mid, right]))
 
+  @parameterized.expand([
+      ('empty', '', {}),
+      ('blank_lines', '\n\n\n', {}),
+      ('short_header', 'a,b\n', dict(header=2)),
+      (
+          'short_header_keep_blank',
+          'a,b\n\n',
+          dict(header=2, skip_blank_lines=False)),
+  ])
+  @pytest.mark.timeout(60)
+  def test_csv_splitter_header_at_eof(self, name, contents, kwargs):
+    # https://github.com/apache/beam/issues/42387: read_header must stop at EOF
+    # rather than loop forever when the header is never completed.
+    splitter = io._TextFileSplitter((), kwargs)
+    header, rest = splitter.read_header(BytesIO(contents.encode('ascii')))
+    self.assertEqual(header, contents.encode('ascii'))
+    self.assertEqual(rest, b'')
+
+  @parameterized.expand([
+      ('empty', 'x,y\n1,2\n', '', {}, 'No columns to parse'),
+      ('blank_lines', 'x,y\n1,2\n', '\n\n\n', {}, 'No columns to parse'),
+      (
+          'short_header',
+          'c1\nc2\nx,y\n1,2\n',
+          'x,y\n',
+          dict(header=2),
+          'header=2 but only 1 lines'),
+  ])
+  @pytest.mark.timeout(60)
+  def test_read_csv_with_incomplete_file(
+      self, name, first, second, kwargs, error):
+    # https://github.com/apache/beam/issues/42387: a splittable read should
+    # fail like a non-splittable one instead of hanging.
+    # Only the first matched file is sampled at construction time, so the
+    # incomplete file is placed in a subdirectory to ensure it is listed after
+    # the valid one and is read by the DoFn rather than by the sampling step.
+    input = self.temp_dir({'a.csv': first})
+    os.mkdir(input + 'sub')
+    with open(os.path.join(input, 'sub', 'b.csv'), 'w') as fout:
+      fout.write(second)
+    for splittable in (False, True):
+      with self.subTest(splittable=splittable):
+        with self.assertRaisesRegex(Exception, error):
+          with beam.Pipeline() as p:
+            df = p | io.read_csv(input + '**', splittable=splittable, **kwargs)
+            _ = convert.to_pcollection(df)
+
   def test_file_not_found(self):
     with self.assertRaisesRegex(FileNotFoundError, r'/tmp/fake_dir/\*\*'):
       with beam.Pipeline() as p:
