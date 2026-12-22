@@ -496,7 +496,7 @@ class TestQdrantWriteFnRetries(unittest.TestCase):
         mock_sleep.assert_not_called()
 
   def test_retry_on_server_error_and_request_timeout(self):
-    for status_code in (408, 500, 503):
+    for status_code in (None, 408, 500, 503):
       with self.subTest(status_code=status_code):
         self.setUp()
         self.fn._client.upsert.side_effect = [
@@ -509,7 +509,16 @@ class TestQdrantWriteFnRetries(unittest.TestCase):
         mock_sleep.assert_called_once_with(2)
 
   def test_no_retry_on_non_retryable_grpc_error(self):
-    for code in (grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.NOT_FOUND):
+    for code in (
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.ALREADY_EXISTS,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.UNAUTHENTICATED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.UNIMPLEMENTED,
+    ):
       with self.subTest(code=code):
         self.setUp()
         self.fn._client.upsert.side_effect = [_FakeRpcError(code), None]
