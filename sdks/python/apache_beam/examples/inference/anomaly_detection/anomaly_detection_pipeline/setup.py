@@ -31,10 +31,10 @@ from setuptools import find_packages
 REQUIREMENTS = [
     "apache-beam[gcp]>=2.60.0",
     "hdbscan>=0.8.40",
-    "scikit-learn>=1.7.1",
+    "scikit-learn>=1.7.1,<1.8.0",
     "transformers==5.25.0",
     "torch==2.13.0",
-    "pandas>=2.0.0",
+    "pandas>=2.2.2,<2.4",
     "yagmail==0.15.283",
 ]
 
