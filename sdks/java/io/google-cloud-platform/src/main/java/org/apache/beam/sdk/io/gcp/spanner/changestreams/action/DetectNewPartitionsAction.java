@@ -188,19 +188,22 @@ public class DetectNewPartitionsAction {
       OutputReceiver<PartitionMetadata> receiver,
       Timestamp minWatermark,
       List<PartitionMetadata> batchPartitions,
-      Timestamp scheduledAt) {
+      Timestamp batchScheduledAt) {
     for (PartitionMetadata partition : batchPartitions) {
       final Timestamp createdAt = partition.getCreatedAt();
-      // On retry, updateToScheduled skips partitions that were already scheduled.
-      final PartitionMetadata updatedPartition =
-          partition.getScheduledAt() == null
-              ? partition.toBuilder().setScheduledAt(scheduledAt).build()
-              : partition;
+      // On retry, updateToScheduled skips rows that have already left CREATED.
+      Timestamp scheduledAt = partition.getScheduledAt();
+      PartitionMetadata updatedPartition = partition;
+      if (scheduledAt == null) {
+        scheduledAt = batchScheduledAt;
+        updatedPartition =
+            partition.toBuilder().setState(State.SCHEDULED).setScheduledAt(scheduledAt).build();
+      }
 
       LOG.info(
           "[{}] Outputting partition at {} with start time {}, end time {}, creation time {} and output timestamp {}",
           updatedPartition.getPartitionToken(),
-          updatedPartition.getScheduledAt(),
+          scheduledAt,
           updatedPartition.getStartTimestamp(),
           updatedPartition.getEndTimestamp(),
           createdAt,

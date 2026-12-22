@@ -152,40 +152,60 @@ public class DetectNewPartitionsActionTest {
     order
         .verify(receiver)
         .outputWithTimestamp(
-            partition1.toBuilder().setScheduledAt(partitionScheduledAt).build(),
+            partition1.toBuilder()
+                .setState(PartitionMetadata.State.SCHEDULED)
+                .setScheduledAt(partitionScheduledAt)
+                .build(),
             minWatermarkInstant);
     order
         .verify(receiver)
         .outputWithTimestamp(
-            partition2.toBuilder().setScheduledAt(partitionScheduledAt).build(),
+            partition2.toBuilder()
+                .setState(PartitionMetadata.State.SCHEDULED)
+                .setScheduledAt(partitionScheduledAt)
+                .build(),
             minWatermarkInstant);
     verify(tracker, never()).tryClaim(createdAt1);
   }
 
   @Test
-  public void testPreservesScheduledAtWhenRetryingAnAlreadyScheduledPartition() {
-    final Timestamp from = Timestamp.ofTimeMicroseconds(10L);
-    final Timestamp createdAt = Timestamp.ofTimeMicroseconds(15L);
-    final Timestamp minWatermark = Timestamp.ofTimeMicroseconds(20L);
-    final PartitionMetadata partition =
-        newPartition("token", createdAt).toBuilder()
+  public void testUsesEachPartitionsScheduleTimeForOutputAndMetricsOnRetry() {
+    final Timestamp from = Timestamp.ofTimeMicroseconds(10_000L);
+    final Timestamp createdAt = Timestamp.ofTimeMicroseconds(15_000L);
+    final Timestamp minWatermark = Timestamp.ofTimeMicroseconds(20_000L);
+    final Instant minWatermarkInstant = new Instant(minWatermark.toSqlTimestamp());
+    final Timestamp batchScheduledAt = Timestamp.ofTimeMicroseconds(40_000L);
+    final PartitionMetadata alreadyScheduled =
+        newPartition("token1", createdAt).toBuilder()
             .setTvfName("tvf1")
             .setState(PartitionMetadata.State.SCHEDULED)
-            .setScheduledAt(Timestamp.ofTimeMicroseconds(30L))
+            .setScheduledAt(Timestamp.ofTimeMicroseconds(30_000L))
             .build();
+    final PartitionMetadata created = newPartition("token2", createdAt);
     final ResultSet resultSet = mock(ResultSet.class);
     when(restriction.getFrom()).thenReturn(from);
     when(cache.getUnfinishedMinWatermark()).thenReturn(minWatermark);
     when(dao.getAllPartitionsCreatedAfter(from)).thenReturn(resultSet);
-    when(resultSet.next()).thenReturn(true, false);
-    when(mapper.from(any())).thenReturn(partition);
+    when(resultSet.next()).thenReturn(true, true, false);
+    when(mapper.from(any())).thenReturn(alreadyScheduled, created);
     when(tracker.tryClaim(createdAt)).thenReturn(true);
-    when(dao.updateToScheduled(Arrays.asList("token#tvf1")))
-        .thenReturn(Timestamp.ofTimeMicroseconds(40L));
+    when(dao.updateToScheduled(Arrays.asList("token1#tvf1", "token2")))
+        .thenReturn(batchScheduledAt);
 
     action.run(tracker, receiver, watermarkEstimator);
 
-    verify(receiver).outputWithTimestamp(partition, new Instant(minWatermark.toSqlTimestamp()));
+    InOrder order = inOrder(receiver, metrics);
+    order.verify(receiver).outputWithTimestamp(alreadyScheduled, minWatermarkInstant);
+    order.verify(metrics).updatePartitionCreatedToScheduled(Duration.millis(15L));
+    order
+        .verify(receiver)
+        .outputWithTimestamp(
+            created.toBuilder()
+                .setState(PartitionMetadata.State.SCHEDULED)
+                .setScheduledAt(batchScheduledAt)
+                .build(),
+            minWatermarkInstant);
+    order.verify(metrics).updatePartitionCreatedToScheduled(Duration.millis(25L));
   }
 
   @Test
