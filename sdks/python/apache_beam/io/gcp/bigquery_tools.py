@@ -363,9 +363,9 @@ def _json_round_trip(row):
   (for example, on dataclasses with unset ``init=False`` fields).
 
   Supported non-JSON value types across both backends: ``enum.Enum``,
-  ``decimal.Decimal``, UTF-8 ``bytes``, ``datetime.datetime`` (RFC 3339, with
-  ``'Z'`` for UTC), ``datetime.date``, ``datetime.time``, ``uuid.UUID``, and
-  ``dataclass`` instances. ``pydantic_core`` may natively serialize additional
+  ``decimal.Decimal``, UTF-8 ``bytes``, ``datetime.datetime`` and
+  ``datetime.time`` (RFC 3339, with ``'Z'`` for UTC), ``datetime.date``,
+  ``uuid.UUID``, and ``dataclass`` instances. ``pydantic_core`` may natively serialize additional
   Python types (such as ``set`` or ``datetime.timedelta``) that the stdlib
   fallback and ``RowAsDictJsonCoder`` do not support; callers should use the
   documented types above for cross-backend portability.

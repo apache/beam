@@ -834,8 +834,11 @@ class TestBigQueryWrapper(unittest.TestCase):
       except ImportError:
         self.skipTest('pydantic_core is not installed')
       try:
-        pydantic_core.to_json(float('nan'), inf_nan_mode='null')
-      except TypeError:
+        supported = pydantic_core.from_json(
+            pydantic_core.to_json(float('nan'), inf_nan_mode='null')) is None
+      except (TypeError, AttributeError, ValueError):
+        supported = False
+      if not supported:
         self.skipTest('installed pydantic_core does not support inf_nan_mode')
       self.assertIs(bigquery_tools._pydantic_core, pydantic_core)
 
@@ -979,11 +982,29 @@ class TestBigQueryWrapper(unittest.TestCase):
                 'x': unset_dc.x
             }})
 
+      wrapper.insert_rows(
+          "my_project",
+          "my_dataset",
+          "my_table", [{
+              'dc': CyclicNode(name='acyclic', nxt={'child': Inner(x=10)})
+          }])
+      self.assertEqual(
+          client.insert_rows_json.call_args.kwargs['json_rows'][0],
+          {'dc': {
+              'name': 'acyclic', 'nxt': {
+                  'child': {
+                      'x': 10
+                  }
+              }
+          }})
+
       cyclic = CyclicNode(name='root')
       cyclic.nxt = cyclic
       nested_cyclic = CyclicNode(name='nested')
       nested_cyclic.nxt = [nested_cyclic]
-      for cyc in (cyclic, nested_cyclic):
+      dict_cyclic = CyclicNode(name='dict_nested')
+      dict_cyclic.nxt = {'self': dict_cyclic}
+      for cyc in (cyclic, nested_cyclic, dict_cyclic):
         with mock.patch.object(
             bigquery_tools,
             '_json_round_trip_stdlib',
