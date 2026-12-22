@@ -116,6 +116,30 @@ terraform plan -var-file=environments/environment_name.env
 terraform apply -var-file=environments/environment_name.env
 ```
 
+## Updating the Pinned Release Runner Image
+
+Unlike the other ARC pools (which track `beam-arc-runner:latest`), `release-runner-2404` pins `runner_image` in `environments/beam.env` to an immutable Artifact Registry digest (`@sha256:...`). To roll it forward to a newer runner image:
+
+1. Obtain the target image digest either from the `Print pinned image reference` summary of a `master` run of `.github/workflows/build_runner_image.yml`, or via:
+```
+gcloud artifacts docker images describe \
+  us-central1-docker.pkg.dev/apache-beam-testing/beam-github-actions/beam-arc-runner:latest \
+  --project=apache-beam-testing \
+  --format='value(image_summary.fully_qualified_digest)'
+```
+2. Open a PR updating `runner_image` (and the accompanying source-commit comment) for `release-runner-2404` in `environments/beam.env`.
+3. After the PR is merged, run a targeted `terraform plan` and `terraform apply` for the release deployment so unrelated state drift is not touched, then verify new pods run the expected digest:
+```
+terraform plan -var-file=environments/beam.env \
+  -target='kubectl_manifest.arc_deployment_additional["release-runner-2404"]'
+terraform apply -var-file=environments/beam.env \
+  -target='kubectl_manifest.arc_deployment_additional["release-runner-2404"]'
+kubectl -n arc get pods -l runner-deployment-name=release-runner-2404 \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[0].image}{"\n"}{end}'
+```
+
+> **Note:** If Artifact Registry cleanup policies are enabled on `beam-github-actions` in the future, ensure the currently pinned release digest is exempted from deletion so scale-up pods can always pull it.
+
 # Maintanance
 
 - To access the ARC k8s cluster call the `get_kubeconfig_command` terraform output and run the command

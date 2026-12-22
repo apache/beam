@@ -28,7 +28,7 @@ Currently, we have both GitHub-hosted and self-hosted runners for running the Gi
 ### Getting Started with self-hosted runners
 * Refer to [this README](./gh-actions-self-hosted-runners/README.md) for the steps for creating your own self-hosted runners for testing your workflows.
 * Depending on your workflow's needs, it must specify the following `runs-on` tags to run in the specified operating system:
-  * Ubuntu 24.04 self-hosted runner: `[self-hosted, ubuntu-24.04, main]` (also `small`, `highmem`, or `highmem22` pool labels as needed)
+  * Ubuntu 24.04 self-hosted runner: `[self-hosted, ubuntu-24.04, main]` (also `small`, `highmem`, or `highmem22` pool labels as needed; always include an explicit pool label and never use bare `self-hosted`. The `release` pool is restricted exclusively to allowlisted release artifact-building/publishing workflows.)
   * Windows Server 2019 self-hosted runner: `[self-hosted, windows-server-2019]`
   * MacOS GitHub-hosted runner: `macos-latest`
 * Every workflow that tests the source code needs to have the workflow trigger `pull_request`.

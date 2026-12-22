@@ -69,3 +69,14 @@ jobs:
         tags: |
           ${{env.docker_registry}}/${{env.docker_repo}}:latest
           ${{env.docker_registry}}/${{env.docker_repo}}:${{ github.sha }}
+    - name: Print pinned image reference
+      if: github.ref == 'refs/heads/master'
+      env:
+        IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
+        IMAGE_COMMIT: ${{ github.sha }}
+      run: |
+        {
+          echo "Pinned image reference for \`release-runner-2404\`:"
+          echo ""
+          echo "\`${docker_registry}/${docker_repo}@${IMAGE_DIGEST}\` (commit \`${IMAGE_COMMIT}\`)"
+        } >> "$GITHUB_STEP_SUMMARY"
