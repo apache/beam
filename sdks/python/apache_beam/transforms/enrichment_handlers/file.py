@@ -83,8 +83,8 @@ def _read_all_bytes(file_obj: Any) -> bytes:
 
 
 class _ReadableStreamAdapter(io.RawIOBase):
-  """Adapts Beam CompressedFile (which lacks writable/seekable) for
-  io.TextIOWrapper."""
+  """Adapts Beam CompressedFile (which lacks writable and exposes
+  seekable/closed as non-standard attributes) for io.TextIOWrapper."""
   def __init__(self, wrapped: Any):
     self._wrapped = wrapped
 
@@ -107,14 +107,16 @@ class _ReadableStreamAdapter(io.RawIOBase):
 
 
 def _open_text_stream(file_obj: Any, encoding: str) -> io.TextIOWrapper:
-  raw = file_obj if hasattr(file_obj,
-                            'writable') else _ReadableStreamAdapter(file_obj)
+  raw: Any = (
+      file_obj if hasattr(file_obj, 'writable') else io.BufferedReader(
+          _ReadableStreamAdapter(file_obj)))
   return io.TextIOWrapper(raw, encoding=encoding, newline='')
 
 
 def _as_seekable_binary(file_obj: Any) -> Any:
-  if getattr(file_obj, 'seekable', lambda: False)() and hasattr(file_obj,
-                                                                'closed'):
+  seekable = getattr(file_obj, 'seekable', None)
+  if (callable(seekable) and seekable() and
+      isinstance(getattr(file_obj, 'closed', None), bool)):
     return file_obj
   return io.BytesIO(_read_all_bytes(file_obj))
 
@@ -124,7 +126,7 @@ class _LookupTable:
   def __init__(
       self,
       records: dict[tuple[type, Any], dict[str, Any]],
-      str_records: dict[str, dict[str, Any]],
+      str_records: dict[str, tuple[type, Any]],
       schema: list[tuple[str, Any]],
   ):
     self.records = records
@@ -146,7 +148,7 @@ class _LookupTable:
     if not isinstance(key, str) and (str, str_key) in self.records:
       return self.records[(str, str_key)]
     if str_key in self.str_records:
-      return self.str_records[str_key]
+      return self.records.get(self.str_records[str_key])
     return None
 
 
@@ -325,8 +327,9 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     self._path = path
     self._join_key = join_key or (row_key or "")
     self._row_key = row_key or self._join_key
-    self._select_fields = list(
-        select_fields) if select_fields is not None else None
+    self._select_fields = (
+        list(dict.fromkeys(select_fields))
+        if select_fields is not None else None)
     raw_format = file_format or self._infer_format(path)
     normalized_format = _FORMAT_ALIASES.get(raw_format.lower())
     if not normalized_format:
@@ -391,7 +394,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
   def _insert_record(
       self,
       records: dict[tuple[type, Any], dict[str, Any]],
-      str_records: dict[str, dict[str, Any]],
+      str_records: dict[str, tuple[type, Any]],
       key: Any,
       projected: dict[str, Any],
       file_path: str,
@@ -399,18 +402,19 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
   ) -> None:
     if key is None or _is_nan(key):
       return
+    typed_key = (type(key), key)
     try:
-      records[(type(key), key)] = projected
+      records[typed_key] = projected
     except TypeError as e:
       raise TypeError(
           f"Unhashable join_key '{self._join_key}' value of type "
           f"{type(key).__name__} in '{file_path}': {e}") from e
     if not isinstance(key, (str, bool, bytes)):
-      str_records[str(key)] = projected
+      str_records[str(key)] = typed_key
     if raw_str_key is not None and raw_str_key.strip() != '' and not isinstance(
         key, (bool, bytes)):
       if not (isinstance(key, str) and raw_str_key == key):
-        str_records[raw_str_key] = projected
+        str_records[raw_str_key] = typed_key
 
   def _load_parquet(self, file_paths: list[str]) -> _LookupTable:
     if pa is None or pq is None:
@@ -444,7 +448,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
 
     rows = combined.to_pylist()
     records: dict[tuple[type, Any], dict[str, Any]] = {}
-    str_records: dict[str, dict[str, Any]] = {}
+    str_records: dict[str, tuple[type, Any]] = {}
 
     for row in rows:
       key = row.get(self._join_key)
@@ -507,7 +511,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       schema.append((c, col_type))
 
     records: dict[tuple[type, Any], dict[str, Any]] = {}
-    str_records: dict[str, dict[str, Any]] = {}
+    str_records: dict[str, tuple[type, Any]] = {}
     for idx, key in enumerate(typed_keys):
       projected = {c: typed_cols[c][idx] for c in target_cols}
       self._insert_record(
@@ -542,7 +546,18 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           f"Expected JSON object or array of objects in '{file_path}', got "
           f"{type(parsed).__name__}.")
     except json.JSONDecodeError:
-      return [json.loads(line) for line in stripped.split('\n') if line.strip()]
+      decoder = json.JSONDecoder()
+      rows: list[dict[str, Any]] = []
+      idx = 0
+      length = len(stripped)
+      while idx < length:
+        while idx < length and stripped[idx].isspace():
+          idx += 1
+        if idx >= length:
+          break
+        obj, idx = decoder.raw_decode(stripped, idx)
+        rows.append(obj)
+      return rows
 
   @staticmethod
   def _sample_json_stream(
@@ -654,7 +669,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
 
     target_cols = self._determine_target_columns(all_columns)
     records: dict[tuple[type, Any], dict[str, Any]] = {}
-    str_records: dict[str, dict[str, Any]] = {}
+    str_records: dict[str, tuple[type, Any]] = {}
     col_values: dict[str, list[Any]] = {c: [] for c in target_cols}
 
     for row in raw_rows:
@@ -699,32 +714,46 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           pf = pq.ParquetFile(source)
           arrow_schema = pf.schema_arrow
           meta = pf.metadata
-        arrow_schemas.append(arrow_schema)
-        file_col_set = set(arrow_schema.names)
-        per_file_names.append(file_col_set)
-        if meta is None or meta.num_row_groups == 0:
-          for name in arrow_schema.names:
-            if arrow_schema.field(name).nullable:
-              null_cols[name] = True
-            else:
-              null_cols.setdefault(name, False)
-        else:
-          for rg_idx in range(meta.num_row_groups):
-            rg = meta.row_group(rg_idx)
-            for col_idx in range(rg.num_columns):
-              col = rg.column(col_idx)
-              top_col = col.path_in_schema.split('.')[0]
-              stats = col.statistics
-              if stats is not None and getattr(stats, 'has_null_count', True):
-                if (stats.null_count or 0) > 0:
-                  null_cols[top_col] = True
-                else:
-                  null_cols.setdefault(top_col, False)
-              elif top_col in file_col_set:
-                if arrow_schema.field(top_col).nullable:
-                  null_cols[top_col] = True
-                else:
-                  null_cols.setdefault(top_col, False)
+          arrow_schemas.append(arrow_schema)
+          file_col_set = set(arrow_schema.names)
+          per_file_names.append(file_col_set)
+          if meta is None or meta.num_row_groups == 0:
+            for name in arrow_schema.names:
+              if arrow_schema.field(name).nullable:
+                null_cols[name] = True
+              else:
+                null_cols.setdefault(name, False)
+          else:
+            nested_cols_to_verify: set[str] = set()
+            for rg_idx in range(meta.num_row_groups):
+              rg = meta.row_group(rg_idx)
+              for col_idx in range(rg.num_columns):
+                col = rg.column(col_idx)
+                is_flat = col.path_in_schema in file_col_set
+                top_col = (
+                    col.path_in_schema
+                    if is_flat else col.path_in_schema.split('.')[0])
+                stats = col.statistics
+                if stats is not None and getattr(stats, 'has_null_count', True):
+                  if (stats.null_count or 0) > 0:
+                    if not is_flat and top_col in file_col_set:
+                      nested_cols_to_verify.add(top_col)
+                    else:
+                      null_cols[top_col] = True
+                  else:
+                    null_cols.setdefault(top_col, False)
+                elif top_col in file_col_set:
+                  if arrow_schema.field(top_col).nullable:
+                    null_cols[top_col] = True
+                  else:
+                    null_cols.setdefault(top_col, False)
+            for col_name in nested_cols_to_verify:
+              if null_cols.get(col_name):
+                continue
+              if pf.read(columns=[col_name]).column(col_name).null_count > 0:
+                null_cols[col_name] = True
+              else:
+                null_cols.setdefault(col_name, False)
 
       unified_schema = (
           pa.unify_schemas(arrow_schemas, promote_options='default')
@@ -745,6 +774,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       seen_fieldnames: set[str] = set()
       per_file_cols: list[set[str]] = []
       sample_rows: list[dict[str, Optional[str]]] = []
+      per_file_sample_limit = max(1, 100 // max(1, len(file_paths)))
       for file_path in file_paths:
         with FileSystems.open(file_path) as f:
           text_stream = _open_text_stream(f, text_encoding)
@@ -757,9 +787,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
               if col not in seen_fieldnames:
                 seen_fieldnames.add(col)
                 fieldnames.append(col)
-            remaining = max(0, 100 - len(sample_rows))
-            if remaining > 0:
-              sample_rows.extend(itertools.islice(reader, remaining))
+            sample_rows.extend(itertools.islice(reader, per_file_sample_limit))
       if not fieldnames:
         raise ValueError(
             f"No CSV header or records found in reference file(s): "

@@ -116,7 +116,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       res = p | beam.Create(inputs) | Enrichment(handler)
       assert_that(res, equal_to(expected))
 
-  def test_csv_enrichment_type_inference_and_prefix(self):
+  def test_csv_enrichment_type_inference(self):
     path = self._write_csv(
         'merchants.csv',
         'merchant_id,tier,fee_pct,active\n'
@@ -194,6 +194,19 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     with csv_handler:
       _, resp = csv_handler(beam.Row(sku_id='SKU-1'))
       self.assertEqual(resp, beam.Row(category='electronics'))
+
+    pretty_path = os.path.join(self.temp_dir.name, 'pretty_concat.jsonl')
+    with open(pretty_path, 'w', encoding='utf-8') as f:
+      f.write(
+          '{\n  "id": 1,\n  "label": "first"\n}\n'
+          '{\n  "id": 2,\n  "label": "second"\n}\n')
+    pretty_handler = FileEnrichmentHandler(path=pretty_path, join_key='id')
+    self.assertEqual(pretty_handler.get_output_schema(), [('label', str)])
+    with pretty_handler:
+      _, r1 = pretty_handler(beam.Row(id=1))
+      _, r2 = pretty_handler(beam.Row(id=2))
+      self.assertEqual(r1, beam.Row(label='first'))
+      self.assertEqual(r2, beam.Row(label='second'))
 
   def test_schema_inference_json_jsonl_and_arrow_types(self):
     jsonl_path = self._write_jsonl(
@@ -489,6 +502,106 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     schema = dict(multi_j.get_output_schema())
     self.assertIn('extra', schema)
     self.assertEqual(schema['extra'], Optional[str])
+
+  def test_duplicate_keys_select_fields_tsv_delimiter_and_parse_csv_types(self):
+    # Duplicate CSV join_key with differing raw text ('1' vs '1.0'):
+    # last-write-wins must apply atomically across typed and string lookups.
+    dup_csv = self._write_csv(
+        'dup_keys.csv',
+        'id,label\n1,old\n1.0,new\n',
+    )
+    dup_handler = FileEnrichmentHandler(path=dup_csv, join_key='id')
+    with dup_handler:
+      for query_key in (1, 1.0, '1', '1.0'):
+        _, resp = dup_handler(beam.Row(id=query_key))
+        self.assertEqual(resp, beam.Row(label='new'))
+
+    # Duplicate select_fields are deduplicated while preserving order.
+    dedup_handler = FileEnrichmentHandler(
+        path=dup_csv, join_key='id', select_fields=['label', 'label'])
+    self.assertEqual(dedup_handler.get_output_schema(), [('label', str)])
+    with dedup_handler:
+      _, resp = dedup_handler(beam.Row(id=1.0))
+      self.assertEqual(resp, beam.Row(label='new'))
+
+    # parse_csv_types=False preserves all values as strings.
+    raw_csv = self._write_csv('raw_types.csv', 'id,count,flag\n1,42,true\n')
+    raw_handler = FileEnrichmentHandler(
+        path=raw_csv, join_key='id', parse_csv_types=False)
+    self.assertEqual(
+        raw_handler.get_output_schema(), [('count', str), ('flag', str)])
+    with raw_handler:
+      _, resp = raw_handler(beam.Row(id='1'))
+      self.assertEqual(resp, beam.Row(count='42', flag='true'))
+
+    # TSV format and custom delimiter.
+    tsv_path = self._write_csv('items.tsv', 'id\tname\n1\twidget\n')
+    tsv_handler = FileEnrichmentHandler(path=tsv_path, join_key='id')
+    with tsv_handler:
+      _, resp = tsv_handler(beam.Row(id=1))
+      self.assertEqual(resp, beam.Row(name='widget'))
+
+    pipe_path = self._write_csv('items.csv', 'id|name\n1|gadget\n')
+    pipe_handler = FileEnrichmentHandler(
+        path=pipe_path, join_key='id', delimiter='|')
+    with pipe_handler:
+      _, resp = pipe_handler(beam.Row(id=1))
+      self.assertEqual(resp, beam.Row(name='gadget'))
+
+    # Multi-file CSV where shard 1 has > 100 rows and shard 2 widens type.
+    shard1 = 'id,val\n' + ''.join(f'{i},{i}\n' for i in range(120))
+    shard2 = 'id,val,extra\n999,3.5,hello\n'
+    self._write_csv('cpart1.csv', shard1)
+    self._write_csv('cpart2.csv', shard2)
+    multi_csv = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'cpart*.csv'), join_key='id')
+    csv_schema = dict(multi_csv.get_output_schema())
+    self.assertEqual(csv_schema['val'], float)
+    self.assertEqual(csv_schema['extra'], Optional[str])
+
+  @unittest.skipIf(pa is None or pq is None, 'pyarrow is not installed')
+  def test_compressed_parquet_dotted_columns_and_multifile_parquet(self):
+    # Compressed Parquet (.parquet.gz) via FileSystems CompressedFile.
+    raw_pq = os.path.join(self.temp_dir.name, 'raw.parquet')
+    pq.write_table(
+        pa.table({
+            'id': [1, 2],
+            'user.name': ['alice', None],
+            'tags': [['a'], []],
+            'opt_tags': [['x'], None],
+        }),
+        raw_pq,
+    )
+    gz_pq = os.path.join(self.temp_dir.name, 'compressed.parquet.gz')
+    with open(raw_pq, 'rb') as src, gzip.open(gz_pq, 'wb') as dst:
+      dst.write(src.read())
+
+    gz_handler = FileEnrichmentHandler(path=gz_pq, join_key='id')
+    peeked = gz_handler.get_output_schema()
+    with gz_handler:
+      loaded_schema = gz_handler._table.schema
+      self.assertEqual(peeked, loaded_schema)
+      self.assertEqual(dict(peeked)['user.name'], Optional[str])
+      self.assertEqual(dict(peeked)['tags'], list[str])
+      self.assertEqual(dict(peeked)['opt_tags'], Optional[list[str]])
+      _, r1 = gz_handler(beam.Row(id=1))
+      self.assertEqual(getattr(r1, 'user.name'), 'alice')
+      self.assertEqual(r1.tags, ['a'])
+
+    # Multi-file Parquet with differing columns.
+    p1 = os.path.join(self.temp_dir.name, 'mpart1.parquet')
+    p2 = os.path.join(self.temp_dir.name, 'mpart2.parquet')
+    pq.write_table(pa.table({'id': [1], 'a': ['x']}), p1)
+    pq.write_table(pa.table({'id': [2], 'a': ['y'], 'b': [10]}), p2)
+    multi_pq = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'mpart*.parquet'), join_key='id')
+    self.assertEqual(
+        multi_pq.get_output_schema(), [('a', str), ('b', Optional[int])])
+    with multi_pq:
+      _, r1 = multi_pq(beam.Row(id=1))
+      _, r2 = multi_pq(beam.Row(id=2))
+      self.assertEqual(r1, beam.Row(a='x', b=None))
+      self.assertEqual(r2, beam.Row(a='y', b=10))
 
 
 if __name__ == '__main__':
