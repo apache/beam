@@ -156,6 +156,7 @@
 * (Java) Fixed IcebergIO batch and CDC reads failing once a column used by equality deletes was dropped from the table ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Java) Fixed IcebergIO batch reads failing on encrypted tables with equality deletes ([#42166](https://github.com/apache/beam/pull/42166)).
 * (Python) Fixed vLLM `RunInference` handlers silently dropping their `num_loaded_models_<tag>` GPU autoscaling signal after `#40816` began spawning shared models in dedicated processes, by keeping the vLLM server coordinator in the owning SDK worker process via `ModelHandler.should_spawn_model_process()` ([#42308](https://github.com/apache/beam/pull/42308)).
+* (Java) Fixed the Flink runner's batch DataStream `Impulse` source wrapping default `PipelineOptions` instead of the pipeline's options, which could race with other operators on TaskManager startup and overwrite JVM-wide `FileSystems` options ([#42449](https://github.com/apache/beam/pull/42449)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes

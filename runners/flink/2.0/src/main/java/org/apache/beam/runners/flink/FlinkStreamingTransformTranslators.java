@@ -326,7 +326,9 @@ class FlinkStreamingTransformTranslators {
                 .addSource(new ImpulseSourceFunction(shutdownAfterIdleSourcesMs), "Impulse")
                 .returns(typeInfo);
       } else {
-        FlinkBoundedSource<byte[]> impulseSource = FlinkSource.boundedImpulse();
+        FlinkBoundedSource<byte[]> impulseSource =
+            FlinkSource.boundedImpulse(
+                new SerializablePipelineOptions(context.getPipelineOptions()));
         impulseOperator =
             context
                 .getExecutionEnvironment()
