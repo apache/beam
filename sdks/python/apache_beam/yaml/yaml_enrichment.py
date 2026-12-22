@@ -97,11 +97,13 @@ def enrichment_transform(
             - [VertexAIFeatureStoreEnrichmentHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.transforms.enrichment_handlers.vertex_ai_feature_store.html#apache_beam.transforms.enrichment_handlers.vertex_ai_feature_store.VertexAIFeatureStoreEnrichmentHandler)
         timeout (float): Timeout for source requests in seconds. Defaults to 30
           seconds.
-        on_miss (str): Behavior when a lookup key is not found: `"null"`
-          (left join, default), `"drop"` (inner join), `"dlq"` (route to
-          `error_handling` output), or `"fail"` (raise error).
-        prefix (str): Optional string prefix prepended to enriched field names
-          to avoid column collisions.
+        on_miss (str): Reserved for upcoming miss-handling modes (tracked in
+          #41356; not yet supported on ``Enrichment``). Passing a value other
+          than ``None`` or ``"null"`` raises ``ValueError`` until that support
+          lands.
+        prefix (str): Reserved for upcoming enriched-field prefixing (tracked
+          in #41356; not yet supported on ``Enrichment``). Passing a non-empty
+          value raises ``ValueError`` until that support lands.
     """
   options.YamlOptions.check_enabled(pcoll.pipeline, 'Enrichment')
 
@@ -145,27 +147,29 @@ def enrichment_transform(
         f"gcp dependencies not installed. Cannot use {enrichment_handler} "
         f"handler. Please install using 'pip install apache-beam[gcp]'.")
 
-  handler = handler_map[enrichment_handler](**handler_config)
-  # Pass on_miss/prefix only when Enrichment.__init__ supports them so this
-  # transform remains compatible before that follow-up lands.
-  enrich_kwargs: dict[str, Any] = {
-      'source_handler': handler,
-      'timeout': timeout,
-  }
+  # Validate option compatibility before instantiating the handler so handlers
+  # that perform I/O in __init__ do not run for unsupported options.
   enrich_params = inspect.signature(Enrichment.__init__).parameters
+  extra_enrich_kwargs: dict[str, Any] = {}
   if 'on_miss' in enrich_params:
-    enrich_kwargs['on_miss'] = 'null' if on_miss is None else on_miss
+    extra_enrich_kwargs['on_miss'] = 'null' if on_miss is None else on_miss
   elif on_miss not in (None, 'null'):
     raise ValueError(
         "Enrichment does not support on_miss yet (tracked in #41356).")
   if 'prefix' in enrich_params:
-    enrich_kwargs['prefix'] = prefix
-  elif prefix:
+    extra_enrich_kwargs['prefix'] = prefix
+  elif prefix not in (None, ''):
     raise ValueError(
         "Enrichment does not support prefix yet (tracked in #41356).")
-  enrich_transform = Enrichment(**enrich_kwargs)
   if (isinstance(getattr(pcoll, '_pvalue', None), beam.core._PValueWithErrors)
-      and not hasattr(enrich_transform, 'with_exception_handling')):
+      and not hasattr(Enrichment, 'with_exception_handling')):
     raise ValueError(
         "Enrichment does not support error_handling yet (tracked in #41356).")
-  return pcoll | enrich_transform
+
+  handler = handler_map[enrichment_handler](**handler_config)
+  enrich_kwargs: dict[str, Any] = {
+      'source_handler': handler,
+      'timeout': timeout,
+      **extra_enrich_kwargs,
+  }
+  return pcoll | Enrichment(**enrich_kwargs)

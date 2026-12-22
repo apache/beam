@@ -112,6 +112,8 @@ class _BasicMockEnrichment(beam.PTransform):
 class _FullMockEnrichment(beam.PTransform):
   """Mock Enrichment supporting on_miss, prefix, and with_exception_handling."""
   def __init__(self, source_handler, timeout=30, on_miss='null', prefix=None):
+    if on_miss not in ('null', 'drop', 'dlq', 'fail'):
+      raise ValueError(f'Invalid on_miss: {on_miss!r}')
     self._source_handler = source_handler
     self._timeout = timeout
     self._on_miss = on_miss
@@ -328,42 +330,44 @@ class EnrichmentTransformTest(unittest.TestCase):
         Row(sku_id='TIMEOUT'),
     ]
 
-    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
-        ['--yaml_experimental_features=Enrichment'])) as p:
-      with mock.patch('apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
-                      _TimeoutMockHandler):
-        input_pcoll = p | 'CreateInput' >> beam.Create(input_data)
-        result = input_pcoll | YamlTransform(
-            '''
-            type: composite
-            input:
-              events: input
-            transforms:
-              - type: Enrichment
-                name: EnrichEvents
-                input: events
-                config:
-                  enrichment_handler: File
-                  handler_config:
-                    join_key: sku_id
-                    fail_key: TIMEOUT
-                  timeout: 10
-                  error_handling:
-                    output: failed_enrichment
-            output:
-              enriched: EnrichEvents
-              dlq: EnrichEvents.failed_enrichment
-            ''')
-        assert_that(
-            result['enriched'],
-            equal_to([Row(sku_id='SKU-1', category='books', unit_cost=15.0)]),
-            label='CheckGood',
-        )
-        assert_that(
-            result['dlq'] | beam.Map(lambda r: r.element),
-            equal_to([Row(sku_id='TIMEOUT')]),
-            label='CheckTimeoutDLQ',
-        )
+    with mock.patch('apache_beam.utils.retry.Clock.sleep'):
+      with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+          ['--yaml_experimental_features=Enrichment'])) as p:
+        with mock.patch(
+            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
+            _TimeoutMockHandler):
+          input_pcoll = p | 'CreateInput' >> beam.Create(input_data)
+          result = input_pcoll | YamlTransform(
+              '''
+              type: composite
+              input:
+                events: input
+              transforms:
+                - type: Enrichment
+                  name: EnrichEvents
+                  input: events
+                  config:
+                    enrichment_handler: File
+                    handler_config:
+                      join_key: sku_id
+                      fail_key: TIMEOUT
+                    timeout: 10
+                    error_handling:
+                      output: failed_enrichment
+              output:
+                enriched: EnrichEvents
+                dlq: EnrichEvents.failed_enrichment
+              ''')
+          assert_that(
+              result['enriched'],
+              equal_to([Row(sku_id='SKU-1', category='books', unit_cost=15.0)]),
+              label='CheckGood',
+          )
+          assert_that(
+              result['dlq'] | beam.Map(lambda r: r.element),
+              equal_to([Row(sku_id='TIMEOUT')]),
+              label='CheckTimeoutDLQ',
+          )
 
   def test_yaml_enrichment_unknown_and_missing_handler_errors(self):
     from apache_beam.yaml.yaml_enrichment import enrichment_transform
@@ -436,6 +440,18 @@ class EnrichmentTransformTest(unittest.TestCase):
                   'path': 'catalog.csv', 'join_key': 'sku_id'
               },
               error_handling={'output': 'failed_enrichment'})
+        handler_cls = mock.MagicMock(side_effect=_FakeFileHandler)
+        with mock.patch(
+            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
+            handler_cls):
+          with self.assertRaisesRegex(ValueError, 'prefix.*#41356'):
+            _ = pcoll | 'UnsupportedFalsyPrefix' >> enrichment_transform(
+                enrichment_handler='File',
+                handler_config={
+                    'path': 'catalog.csv', 'join_key': 'sku_id'
+                },
+                prefix=0)
+          handler_cls.assert_not_called()
         res = pcoll | 'DefaultArgs' >> enrichment_transform(
             enrichment_handler='File',
             handler_config={
