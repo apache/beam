@@ -416,7 +416,7 @@ public class SortedBatchCombineOperatorTest {
       assertThat(spillFiles != null && spillFiles.length >= 1, is(true));
 
       Iterable<Iterable<String>> result = combiner.finish(opts);
-      // Must be sequentially re-iterable (required by --reIterableGroupByKeyResult).
+      // Must be sequentially re-iterable (required by Beam's GroupByKey contract).
       for (int pass = 0; pass < 2; pass++) {
         List<List<String>> actual = new ArrayList<>();
         for (Iterable<String> batch : result) {
