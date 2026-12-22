@@ -16,6 +16,9 @@
  * limitations under the License.
  */
 
+import java.util.regex.Matcher
+import java.util.regex.Pattern
+
 buildscript {
   repositories {
     def mirrorUrl = project.findProperty("mavenCentralMirrorUrl")
@@ -33,105 +36,1172 @@ buildscript {
   }
 }
 
-/** check that yml are valid */
-task check {
-  doLast {
-    def workflowDoc = new File("${project.projectDir}/workflows/README.md").text
-    Set<String> releasePoolAllowedWorkflows = [
-      'beam_Release_NightlySnapshot.yml',
-      'beam_Release_Python_NightlySnapshot.yml',
-      'build_release_candidate.yml',
-      'build_wheels.yml',
-      'deploy_release_candidate_pypi.yaml',
-      'finalize_release.yml',
-      'republish_released_docker_containers.yml',
-    ] as Set
-    Set<String> allowedPoolLabels = [
-      'main',
-      'small',
-      'highmem',
-      'highmem22',
-      'release',
-    ] as Set
+class RunnerPoolValidator {
+  static final Set<String> RELEASE_POOL_ALLOWED_WORKFLOWS = [
+    'beam_Release_NightlySnapshot.yml',
+    'beam_Release_Python_NightlySnapshot.yml',
+    'build_release_candidate.yml',
+    'build_wheels.yml',
+    'deploy_release_candidate_pypi.yaml',
+    'finalize_release.yml',
+    'republish_released_docker_containers.yml',
+  ] as Set
 
-    def isJobGuardedAgainstPullRequest = { Object jobIf ->
-      if (jobIf == null) {
-        return false
-      }
-      String expr = jobIf.toString().replaceAll(/\s+/, ' ').trim()
-      if (expr.isEmpty() || expr.contains('||')) {
-        return false
-      }
-      return (expr ==~ /.*github\.event_name\s*!=\s*['"]pull_request['"].*/) ||
-        (expr ==~ /.*github\.event_name\s*==\s*['"](push|schedule|workflow_dispatch)['"].*/)
+  static final Set<String> NON_RELEASE_POOL_LABELS = [
+    'main',
+    'small',
+    'highmem',
+    'highmem22',
+  ] as Set
+
+  static final Set<String> ALLOWED_POOL_LABELS = (NON_RELEASE_POOL_LABELS + ['release']) as Set
+
+  static final Set<String> RELEASE_POOL_ALLOWED_TRIGGERS = [
+    'workflow_dispatch',
+    'schedule',
+    'push',
+    'pull_request',
+  ] as Set
+
+  private static final Pattern PURE_MATRIX_EXPR = Pattern.compile(
+    /^\$\{\{\s*(matrix(?:\.[A-Za-z0-9_-]+|\['[^']+'\]|\["[^"]+"\])+)\s*\}\}$/,
+    Pattern.CASE_INSENSITIVE
+  )
+
+  private static final Pattern MATRIX_REF_PATTERN = Pattern.compile(
+    /(?<![A-Za-z0-9_])matrix((?:\.[A-Za-z0-9_-]+|\['[^']+'\]|\["[^"]+"\])+)/,
+    Pattern.CASE_INSENSITIVE
+  )
+
+  private static final Pattern MATRIX_SEGMENT_PATTERN = Pattern.compile(
+    /\.([A-Za-z0-9_-]+)|\['([^']+)'\]|\["([^"]+)"\]/
+  )
+
+  private static final Pattern QUOTED_LITERAL_PATTERN = Pattern.compile(
+    /^'([^']*)'$/
+  )
+
+  static String norm(Object value) {
+    if (value == null) {
+      return ''
     }
+    return value.toString().replaceAll(/\s+/, ' ').trim().toLowerCase(Locale.ROOT)
+  }
 
-    def labelRoutesPullRequestAwayFromRelease = { String label ->
-      if (!label.contains('${{')) {
-        return false
-      }
-      return (label ==~ /.*github\.event_name\s*==\s*['"]pull_request['"]\s*&&\s*['"](main|small|highmem|highmem22)['"]\s*\|\|\s*['"]release['"].*/) ||
-        (label ==~ /.*github\.event_name\s*!=\s*['"]pull_request['"]\s*&&\s*['"]release['"]\s*\|\|\s*['"](main|small|highmem|highmem22)['"].*/)
+  static String collapseWhitespace(Object value) {
+    if (value == null) {
+      return ''
     }
+    return value.toString().replaceAll(/\s+/, ' ').trim()
+  }
 
-    def validateRunnerLabels = { String fname, String jobName, Map jobSpec, boolean hasPullRequestTrigger, boolean hasPullRequestTargetTrigger, List<String> labels, List<String> errs ->
-      if (!labels.contains('self-hosted')) {
-        return
-      }
-      boolean hasPoolLabel = labels.any { String l ->
-        allowedPoolLabels.contains(l) ||
-          l.startsWith('windows-') ||
-          (l.contains('${{') && allowedPoolLabels.any { p -> l.contains("'${p}'") || l.contains("\"${p}\"") })
-      }
-      if (!hasPoolLabel) {
-        errs.add("Error validating ${fname} (job '${jobName}'): self-hosted runner labels ${labels} must specify an explicit pool label (${allowedPoolLabels.sort().join(', ')}) so jobs cannot accidentally match the dedicated release pool.")
-      }
-      List<String> releaseLabels = labels.findAll { String l ->
-        l == 'release' ||
-          (l.contains('${{') && (l.contains("'release'") || l.contains('"release"')))
-      }
-      if (!releaseLabels.isEmpty()) {
-        if (!releasePoolAllowedWorkflows.contains(fname)) {
-          errs.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool (${releasePoolAllowedWorkflows.sort().join(', ')}).")
-        }
-        if (hasPullRequestTargetTrigger) {
-          errs.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool must never define a 'pull_request_target' trigger.")
-        }
-        if (hasPullRequestTrigger) {
-          boolean guardedByIf = isJobGuardedAgainstPullRequest(jobSpec['if'])
-          boolean guardedByLabels = releaseLabels.every { String l -> labelRoutesPullRequestAwayFromRelease(l) }
-          if (!guardedByIf && !guardedByLabels) {
-            errs.add("Error validating ${fname} (job '${jobName}'): job uses the 'release' runner pool in a workflow with a 'pull_request' trigger and must either exclude 'pull_request' in its job-level 'if' condition or route 'pull_request' to a non-release pool in 'runs-on'.")
+  /**
+   * If {@code raw} is a single {@code ${{ ... }}} expression spanning the entire string,
+   * returns its trimmed inner expression; otherwise returns null.
+   */
+  static String extractSingleExpr(String raw) {
+    String s = collapseWhitespace(raw)
+    if (!s.startsWith('${{') || !s.endsWith('}}')) {
+      return null
+    }
+    String inner = s.substring(3, s.length() - 2)
+    boolean inSingle = false
+    boolean inDouble = false
+    for (int i = 0; i < inner.length(); i++) {
+      char ch = inner.charAt(i)
+      if (inSingle) {
+        if (ch == ('\'' as char)) {
+          if (i + 1 < inner.length() && inner.charAt(i + 1) == ('\'' as char)) {
+            i++
+          } else {
+            inSingle = false
           }
         }
+      } else if (inDouble) {
+        if (ch == ('\\' as char) && i + 1 < inner.length()) {
+          i++
+        } else if (ch == ('"' as char)) {
+          inDouble = false
+        }
+      } else {
+        if (ch == ('\'' as char)) {
+          inSingle = true
+        } else if (ch == ('"' as char)) {
+          inDouble = true
+        } else if (ch == ('}' as char) && i + 1 < inner.length() && inner.charAt(i + 1) == ('}' as char)) {
+          return null
+        }
       }
     }
+    if (inSingle || inDouble) {
+      return null
+    }
+    return inner.trim()
+  }
 
-    def collectMatrixRunnerSpecs
-    collectMatrixRunnerSpecs = { Object node, List<Object> out ->
-      if (node instanceof List) {
-        if (node.every { it instanceof String }) {
-          out.add(node)
-        } else {
-          node.each { item ->
-            if (item instanceof String && item == 'self-hosted') {
-              out.add(item)
+  /**
+   * Strips redundant balanced outer parentheses, e.g. {@code ((a == b))} -> {@code a == b}.
+   * Does not strip negated expressions such as {@code !(a == b)}.
+   */
+  static String stripOuterParens(String raw) {
+    String s = raw == null ? '' : raw.trim()
+    while (s.startsWith('(') && s.endsWith(')')) {
+      int depth = 0
+      boolean inSingle = false
+      boolean inDouble = false
+      boolean wrapsWhole = true
+      for (int i = 0; i < s.length(); i++) {
+        char ch = s.charAt(i)
+        if (inSingle) {
+          if (ch == ('\'' as char)) {
+            if (i + 1 < s.length() && s.charAt(i + 1) == ('\'' as char)) {
+              i++
             } else {
-              collectMatrixRunnerSpecs(item, out)
+              inSingle = false
+            }
+          }
+        } else if (inDouble) {
+          if (ch == ('\\' as char) && i + 1 < s.length()) {
+            i++
+          } else if (ch == ('"' as char)) {
+            inDouble = false
+          }
+        } else {
+          if (ch == ('\'' as char)) {
+            inSingle = true
+          } else if (ch == ('"' as char)) {
+            inDouble = true
+          } else if (ch == ('(' as char)) {
+            depth++
+          } else if (ch == (')' as char)) {
+            depth--
+            if (depth == 0 && i < s.length() - 1) {
+              wrapsWhole = false
+              break
+            }
+            if (depth < 0) {
+              return s
             }
           }
         }
-      } else if (node instanceof Map) {
-        node.each { k, v ->
-          if (v instanceof String && v == 'self-hosted') {
-            out.add(v)
-          } else {
-            collectMatrixRunnerSpecs(v, out)
+      }
+      if (!wrapsWhole || depth != 0 || inSingle || inDouble) {
+        break
+      }
+      s = s.substring(1, s.length() - 1).trim()
+    }
+    return s
+  }
+
+  /**
+   * Splits an expression on top-level occurrences of {@code op} (outside quotes and parentheses).
+   * Returns null if quotes or parentheses are unbalanced.
+   */
+  static List<String> splitTopLevel(String expr, String op) {
+    List<String> parts = []
+    int depth = 0
+    boolean inSingle = false
+    boolean inDouble = false
+    int start = 0
+    int i = 0
+    while (i < expr.length()) {
+      char ch = expr.charAt(i)
+      if (inSingle) {
+        if (ch == ('\'' as char)) {
+          if (i + 1 < expr.length() && expr.charAt(i + 1) == ('\'' as char)) {
+            i += 2
+            continue
+          }
+          inSingle = false
+        }
+        i++
+      } else if (inDouble) {
+        if (ch == ('\\' as char) && i + 1 < expr.length()) {
+          i += 2
+          continue
+        }
+        if (ch == ('"' as char)) {
+          inDouble = false
+        }
+        i++
+      } else {
+        if (ch == ('\'' as char)) {
+          inSingle = true
+          i++
+        } else if (ch == ('"' as char)) {
+          inDouble = true
+          i++
+        } else if (ch == ('(' as char)) {
+          depth++
+          i++
+        } else if (ch == (')' as char)) {
+          depth--
+          if (depth < 0) {
+            return null
+          }
+          i++
+        } else if (depth == 0 && expr.startsWith(op, i)) {
+          parts.add(expr.substring(start, i).trim())
+          i += op.length()
+          start = i
+        } else {
+          i++
+        }
+      }
+    }
+    if (depth != 0 || inSingle || inDouble) {
+      return null
+    }
+    parts.add(expr.substring(start).trim())
+    return parts
+  }
+
+  static boolean isJobGuardedAgainstPullRequest(Object jobIf) {
+    if (jobIf == null) {
+      return false
+    }
+    String raw = collapseWhitespace(jobIf)
+    if (raw.isEmpty()) {
+      return false
+    }
+    String expr = raw
+    if (raw.contains('${{')) {
+      String unwrapped = extractSingleExpr(raw)
+      if (unwrapped == null) {
+        return false
+      }
+      expr = unwrapped
+    }
+    return isExpressionGuardedAgainstPullRequest(expr)
+  }
+
+  private static boolean isExpressionGuardedAgainstPullRequest(String expr) {
+    String stripped = stripOuterParens(expr)
+    if (stripped.isEmpty()) {
+      return false
+    }
+    List<String> orParts = splitTopLevel(stripped, '||')
+    if (orParts == null || orParts.size() != 1) {
+      return false
+    }
+    List<String> andParts = splitTopLevel(stripped, '&&')
+    if (andParts == null || andParts.isEmpty() || andParts.any { it.isEmpty() }) {
+      return false
+    }
+    return andParts.any { String conjunct ->
+      String c = stripOuterParens(conjunct)
+      if (c.isEmpty() || c.startsWith('!')) {
+        return false
+      }
+      String lower = c.toLowerCase(Locale.ROOT)
+      if ((lower ==~ /^github\.event_name\s*!=\s*'pull_request'$/) ||
+          (lower ==~ /^'pull_request'\s*!=\s*github\.event_name$/) ||
+          (lower ==~ /^github\.event_name\s*==\s*'(push|schedule|workflow_dispatch)'$/) ||
+          (lower ==~ /^'(push|schedule|workflow_dispatch)'\s*==\s*github\.event_name$/)) {
+        return true
+      }
+      // Handle parenthesized nested conjunctions, e.g. (a && github.event_name != 'pull_request')
+      if (c != conjunct) {
+        return isExpressionGuardedAgainstPullRequest(c)
+      }
+      return false
+    }
+  }
+
+  static boolean labelRoutesPullRequestAwayFromRelease(String rawLabel) {
+    String inner = extractSingleExpr(rawLabel)
+    if (inner == null) {
+      return false
+    }
+    String stripped = stripOuterParens(inner)
+    List<String> orParts = splitTopLevel(stripped, '||')
+    if (orParts == null || orParts.size() != 2) {
+      return false
+    }
+    String lhs = stripOuterParens(orParts[0])
+    String falseBranch = stripOuterParens(orParts[1]).toLowerCase(Locale.ROOT)
+    List<String> andParts = splitTopLevel(lhs, '&&')
+    if (andParts == null || andParts.size() != 2) {
+      return false
+    }
+    String cond = stripOuterParens(andParts[0]).toLowerCase(Locale.ROOT)
+    String trueBranch = stripOuterParens(andParts[1]).toLowerCase(Locale.ROOT)
+
+    String truePool = extractQuotedLiteral(trueBranch)
+    String falsePool = extractQuotedLiteral(falseBranch)
+    if (truePool == null || falsePool == null) {
+      return false
+    }
+
+    boolean isEqPullRequest =
+      (cond ==~ /^github\.event_name\s*==\s*'pull_request'$/) ||
+      (cond ==~ /^'pull_request'\s*==\s*github\.event_name$/)
+    boolean isNePullRequest =
+      (cond ==~ /^github\.event_name\s*!=\s*'pull_request'$/) ||
+      (cond ==~ /^'pull_request'\s*!=\s*github\.event_name$/)
+
+    if (isEqPullRequest && NON_RELEASE_POOL_LABELS.contains(truePool) && falsePool == 'release') {
+      return true
+    }
+    if (isNePullRequest && truePool == 'release' && NON_RELEASE_POOL_LABELS.contains(falsePool)) {
+      return true
+    }
+    return false
+  }
+
+  private static String extractQuotedLiteral(String lowerExpr) {
+    Matcher m = QUOTED_LITERAL_PATTERN.matcher(lowerExpr)
+    return m.matches() ? m.group(1) : null
+  }
+
+  private static boolean expressionAlwaysResolvesToAllowedPool(String expr) {
+    String stripped = stripOuterParens(expr)
+    if (stripped.isEmpty()) {
+      return false
+    }
+    String literal = extractQuotedLiteral(stripped.toLowerCase(Locale.ROOT))
+    if (literal != null) {
+      return ALLOWED_POOL_LABELS.contains(literal)
+    }
+
+    List<String> orParts = splitTopLevel(stripped, '||')
+    if (orParts == null || orParts.size() < 2 || orParts.any { it.isEmpty() }) {
+      return false
+    }
+
+    // All branches before the final fallback must resolve to an allowed pool (or empty string '')
+    for (int i = 0; i < orParts.size() - 1; i++) {
+      String part = stripOuterParens(orParts[i])
+      if (part == "''") {
+        // Empty string is always falsy in GitHub Actions expressions and falls through to RHS.
+        continue
+      }
+      List<String> andParts = splitTopLevel(part, '&&')
+      if (andParts == null || andParts.isEmpty() || andParts.any { it.isEmpty() }) {
+        return false
+      }
+      if (andParts.size() >= 2) {
+        // In `cond && value || fallback`, truthy evaluation yields the final `&&` operand.
+        if (!expressionAlwaysResolvesToAllowedPool(andParts.last())) {
+          return false
+        }
+      } else {
+        // Bare `lhs || rhs` without `&&`: lhs itself must always resolve to an allowed pool.
+        if (!expressionAlwaysResolvesToAllowedPool(part)) {
+          return false
+        }
+      }
+    }
+    return expressionAlwaysResolvesToAllowedPool(orParts.last())
+  }
+
+  static boolean isAlwaysAllowedPoolLabel(String rawLabel) {
+    String lower = norm(rawLabel)
+    if (ALLOWED_POOL_LABELS.contains(lower)) {
+      return true
+    }
+    if (!lower.contains('${{')) {
+      return false
+    }
+    String inner = extractSingleExpr(rawLabel)
+    if (inner == null) {
+      return false
+    }
+    return expressionAlwaysResolvesToAllowedPool(inner)
+  }
+
+  static boolean labelReferencesToken(String rawLabel, String token) {
+    String lower = norm(rawLabel)
+    if (lower == token) {
+      return true
+    }
+    if (lower.contains('${{')) {
+      return lower.contains("'${token}'") || lower.contains("\"${token}\"")
+    }
+    return false
+  }
+
+  private static List<String> parseMatrixSegments(String suffix) {
+    List<String> segs = []
+    Matcher m = MATRIX_SEGMENT_PATTERN.matcher(suffix)
+    while (m.find()) {
+      String seg = m.group(1) ?: m.group(2) ?: m.group(3)
+      segs.add(seg.toLowerCase(Locale.ROOT))
+    }
+    return segs
+  }
+
+  private static void collectMatrixRootKeys(Object node, Set<String> rootKeys) {
+    if (node instanceof String) {
+      String s = collapseWhitespace(node)
+      if (s.contains('${{')) {
+        Matcher m = MATRIX_REF_PATTERN.matcher(s)
+        while (m.find()) {
+          List<String> segs = parseMatrixSegments(m.group(1))
+          if (!segs.isEmpty()) {
+            rootKeys.add(segs[0])
+          }
+        }
+      }
+    } else if (node instanceof List) {
+      node.each { collectMatrixRootKeys(it, rootKeys) }
+    } else if (node instanceof Map) {
+      node.each { k, v -> collectMatrixRootKeys(v, rootKeys) }
+    }
+  }
+
+  private static List<Map<String, Object>> expandMatrixEnvironments(Map matrix, Set<String> rootKeys) {
+    if (rootKeys.isEmpty()) {
+      return [[:]]
+    }
+    Map<String, Object> matrixLower = [:]
+    matrix.each { k, v ->
+      if (k != null) {
+        matrixLower[k.toString().toLowerCase(Locale.ROOT)] = v
+      }
+    }
+
+    Set<String> allBaseKeys = matrixLower.keySet().findAll { it != 'include' && it != 'exclude' } as Set
+    List<String> relevantBaseKeys = rootKeys.findAll { allBaseKeys.contains(it) } as List
+
+    List<Map<String, Object>> baseCombos = [[:]]
+    relevantBaseKeys.each { String key ->
+      Object rawVal = matrixLower[key]
+      List<Object> vals = rawVal instanceof List ? rawVal : [rawVal]
+      List<Map<String, Object>> next = []
+      baseCombos.each { Map<String, Object> combo ->
+        vals.each { Object val ->
+          Map<String, Object> copy = new LinkedHashMap<>(combo)
+          copy[key] = val
+          next.add(copy)
+        }
+      }
+      baseCombos = next
+    }
+
+    List<Map<String, Object>> includeEntries = []
+    Object includeRaw = matrixLower['include']
+    if (includeRaw instanceof List) {
+      includeRaw.each { Object entry ->
+        if (entry instanceof Map) {
+          Map<String, Object> incLower = [:]
+          entry.each { k, v ->
+            if (k != null) {
+              incLower[k.toString().toLowerCase(Locale.ROOT)] = v
+            }
+          }
+          if (rootKeys.any { incLower.containsKey(it) }) {
+            includeEntries.add(incLower)
           }
         }
       }
     }
 
+    List<Map<String, Object>> results = []
+    if (!relevantBaseKeys.isEmpty()) {
+      baseCombos.each { Map<String, Object> base ->
+        boolean completelyAugmented = false
+        includeEntries.each { Map<String, Object> inc ->
+          boolean matchesSharedBase = relevantBaseKeys.every { bk ->
+            !inc.containsKey(bk) || inc[bk] == base[bk]
+          }
+          if (matchesSharedBase) {
+            Map<String, Object> merged = new LinkedHashMap<>(base)
+            merged.putAll(inc)
+            results.add(merged)
+            boolean constrainsOtherBaseKey = inc.keySet().any { k ->
+              allBaseKeys.contains(k) && !relevantBaseKeys.contains(k)
+            }
+            if (!constrainsOtherBaseKey && relevantBaseKeys.any { inc.containsKey(it) }) {
+              completelyAugmented = true
+            }
+          }
+        }
+        if (!completelyAugmented) {
+          results.add(base)
+        }
+      }
+    }
+
+    // Include entries can also define standalone rows independent of base dimensions.
+    includeEntries.each { Map<String, Object> inc ->
+      results.add(inc)
+    }
+
+    if (results.isEmpty()) {
+      return [[:]]
+    }
+    return results.unique()
+  }
+
+  private static Map<String, Object> lookupPath(Map<String, Object> env, List<String> segs) {
+    Object curr = env
+    for (String seg : segs) {
+      if (!(curr instanceof Map)) {
+        return [found: false, value: null]
+      }
+      Map currMap = (Map) curr
+      boolean matched = false
+      Object nextVal = null
+      for (Map.Entry e : currMap.entrySet()) {
+        if (e.key != null && e.key.toString().toLowerCase(Locale.ROOT) == seg) {
+          matched = true
+          nextVal = e.value
+          break
+        }
+      }
+      if (!matched) {
+        return [found: false, value: null]
+      }
+      curr = nextVal
+    }
+    return [found: true, value: curr]
+  }
+
+  private static String formatValueForExpr(Object val) {
+    if (val == null) {
+      return "''"
+    }
+    if (val instanceof String) {
+      return "'${val.replace("'", "''")}'"
+    }
+    if (val instanceof Boolean || val instanceof Number) {
+      return val.toString()
+    }
+    if (val instanceof List) {
+      return '[' + val.collect { formatValueForExpr(it) }.join(', ') + ']'
+    }
+    return "'${val.toString().replace("'", "''")}'"
+  }
+
+  private static Object resolveRunsOnNode(Object node, Map<String, Object> env) {
+    if (node instanceof String) {
+      String collapsed = collapseWhitespace(node)
+      Matcher pureMatcher = PURE_MATRIX_EXPR.matcher(collapsed)
+      if (pureMatcher.matches()) {
+        String ref = pureMatcher.group(1)
+        List<String> segs = parseMatrixSegments(ref.substring('matrix'.length()))
+        Map<String, Object> res = lookupPath(env, segs)
+        if (res.found) {
+          return res.value == null ? '' : res.value
+        }
+        return node
+      }
+      if (collapsed.contains('${{') && MATRIX_REF_PATTERN.matcher(collapsed).find()) {
+        Matcher m = MATRIX_REF_PATTERN.matcher(collapsed)
+        StringBuffer sb = new StringBuffer()
+        while (m.find()) {
+          List<String> segs = parseMatrixSegments(m.group(1))
+          Map<String, Object> res = lookupPath(env, segs)
+          if (res.found) {
+            m.appendReplacement(sb, Matcher.quoteReplacement(formatValueForExpr(res.value)))
+          } else {
+            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)))
+          }
+        }
+        m.appendTail(sb)
+        return sb.toString()
+      }
+      return node
+    } else if (node instanceof List) {
+      List<Object> resolved = []
+      node.each { Object elem ->
+        Object r = resolveRunsOnNode(elem, env)
+        if (r instanceof List) {
+          resolved.addAll(r)
+        } else if (r != null) {
+          resolved.add(r)
+        }
+      }
+      return resolved
+    } else if (node instanceof Map) {
+      Map<String, Object> resolvedMap = [:]
+      node.each { k, v ->
+        resolvedMap[k.toString()] = resolveRunsOnNode(v, env)
+      }
+      return resolvedMap
+    }
+    return node
+  }
+
+  private static void validateRunnerLabels(
+      String fname,
+      String jobName,
+      Map jobSpec,
+      Set<String> triggerNames,
+      List<String> labels,
+      boolean requirePoolLabel,
+      List<String> errs) {
+
+    List<String> releaseLabels = labels.findAll { String l ->
+      labelReferencesToken(l, 'release')
+    }
+    if (!releaseLabels.isEmpty()) {
+      if (!RELEASE_POOL_ALLOWED_WORKFLOWS.contains(fname)) {
+        errs.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool (${RELEASE_POOL_ALLOWED_WORKFLOWS.sort().join(', ')}).")
+      }
+      List<String> disallowedTriggers = triggerNames.findAll { !RELEASE_POOL_ALLOWED_TRIGGERS.contains(it) }.sort()
+      if (!disallowedTriggers.isEmpty()) {
+        errs.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool may only use allowed triggers (${RELEASE_POOL_ALLOWED_TRIGGERS.sort().join(', ')}); found disallowed trigger(s): ${disallowedTriggers.join(', ')}.")
+      }
+      if (triggerNames.isEmpty()) {
+        errs.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool must define an explicit allowed trigger (${RELEASE_POOL_ALLOWED_TRIGGERS.sort().join(', ')}).")
+      }
+      if (triggerNames.contains('pull_request')) {
+        boolean guardedByIf = isJobGuardedAgainstPullRequest(jobSpec['if'])
+        boolean guardedByLabels = releaseLabels.every { String l -> labelRoutesPullRequestAwayFromRelease(l) }
+        if (!guardedByIf && !guardedByLabels) {
+          errs.add("Error validating ${fname} (job '${jobName}'): job uses the 'release' runner pool in a workflow with a 'pull_request' trigger and must either exclude 'pull_request' in its job-level 'if' condition or route 'pull_request' to a non-release pool in 'runs-on'.")
+        }
+      }
+    }
+
+    boolean hasSelfHosted = labels.any { String l ->
+      labelReferencesToken(l, 'self-hosted')
+    }
+    if (hasSelfHosted || requirePoolLabel) {
+      boolean hasPoolLabel = labels.any { String l -> isAlwaysAllowedPoolLabel(l) }
+      if (!hasPoolLabel) {
+        errs.add("Error validating ${fname} (job '${jobName}'): self-hosted/group runner specification ${labels} must specify an explicit pool label (${ALLOWED_POOL_LABELS.sort().join(', ')}) so jobs cannot accidentally match the dedicated release pool.")
+      }
+    }
+  }
+
+  private static void validateResolvedRunsOn(
+      String fname,
+      String jobName,
+      Map jobSpec,
+      Set<String> triggerNames,
+      Object runsOn,
+      List<String> errs) {
+    if (runsOn == null) {
+      return
+    }
+    if (runsOn instanceof String) {
+      validateRunnerLabels(fname, jobName, jobSpec, triggerNames, [runsOn], false, errs)
+    } else if (runsOn instanceof List) {
+      List<String> labels = runsOn.collect { it == null ? '' : it.toString() }
+      validateRunnerLabels(fname, jobName, jobSpec, triggerNames, labels, false, errs)
+    } else if (runsOn instanceof Map) {
+      Map runsOnMap = (Map) runsOn
+      Object groupVal = null
+      Object labelsVal = null
+      runsOnMap.each { k, v ->
+        String kl = k == null ? '' : k.toString().toLowerCase(Locale.ROOT)
+        if (kl == 'group') {
+          groupVal = v
+        } else if (kl == 'labels') {
+          labelsVal = v
+        }
+      }
+      boolean hasGroup = groupVal != null && !norm(groupVal).isEmpty()
+      List<String> labels = []
+      if (labelsVal instanceof List) {
+        labels = labelsVal.collect { it == null ? '' : it.toString() }
+      } else if (labelsVal != null) {
+        labels = [labelsVal.toString()]
+      }
+      validateRunnerLabels(fname, jobName, jobSpec, triggerNames, labels, hasGroup, errs)
+    }
+  }
+
+  private static void expandAndValidateRunsOn(
+      String fname,
+      String jobName,
+      Map jobSpec,
+      Set<String> triggerNames,
+      Object runsOn,
+      Map matrix,
+      int depth,
+      List<String> errs) {
+    Set<String> matrixRootKeys = [] as Set
+    collectMatrixRootKeys(runsOn, matrixRootKeys)
+    if (depth < 3 && !matrixRootKeys.isEmpty() && matrix != null) {
+      List<Map<String, Object>> envs = expandMatrixEnvironments(matrix, matrixRootKeys)
+      envs.each { Map<String, Object> env ->
+        Object resolved = resolveRunsOnNode(runsOn, env)
+        if (resolved == runsOn) {
+          validateResolvedRunsOn(fname, jobName, jobSpec, triggerNames, resolved, errs)
+        } else {
+          expandAndValidateRunsOn(fname, jobName, jobSpec, triggerNames, resolved, matrix, depth + 1, errs)
+        }
+      }
+    } else {
+      validateResolvedRunsOn(fname, jobName, jobSpec, triggerNames, runsOn, errs)
+    }
+  }
+
+  static List<String> validateWorkflow(String fname, Object workflow) {
+    List<String> errs = []
+    if (!(workflow instanceof Map) || !(workflow.jobs instanceof Map)) {
+      return errs
+    }
+    def triggers = workflow.containsKey(true) ? workflow.getAt(true) : workflow['on']
+    Set<String> triggerNames = [] as Set
+    if (triggers instanceof String) {
+      triggerNames.add(norm(triggers))
+    } else if (triggers instanceof List) {
+      triggers.each { triggerNames.add(norm(it)) }
+    } else if (triggers instanceof Map) {
+      triggers.keySet().each { triggerNames.add(norm(it)) }
+    }
+
+    workflow.jobs.each { jobName, jobSpec ->
+      if (!(jobSpec instanceof Map)) {
+        return
+      }
+      def runsOn = jobSpec['runs-on']
+      if (runsOn == null) {
+        return
+      }
+      Map matrix = (jobSpec.strategy instanceof Map && jobSpec.strategy.matrix instanceof Map)
+        ? (Map) jobSpec.strategy.matrix
+        : null
+      expandAndValidateRunsOn(fname, jobName.toString(), (Map) jobSpec, triggerNames, runsOn, matrix, 0, errs)
+    }
+    return errs
+  }
+
+  static List<String> validateWorkflowYaml(String fname, String yamlContent) {
+    Object parsed = new org.yaml.snakeyaml.Yaml().load(yamlContent)
+    return validateWorkflow(fname, parsed)
+  }
+}
+
+/** Unit tests for RunnerPoolValidator */
+task testRunnerPoolValidator {
+  doLast {
+    def expectPass = { String name, String fname, String yaml ->
+      List<String> errs = RunnerPoolValidator.validateWorkflowYaml(fname, yaml)
+      if (!errs.isEmpty()) {
+        throw new GradleException("Unit test '${name}' expected pass, but got errors:\n" + errs.join('\n'))
+      }
+    }
+    def expectFail = { String name, String fname, String yaml, String expectedSubstr ->
+      List<String> errs = RunnerPoolValidator.validateWorkflowYaml(fname, yaml)
+      if (errs.isEmpty()) {
+        throw new GradleException("Unit test '${name}' expected failure containing '${expectedSubstr}', but passed.")
+      }
+      if (!errs.any { it.contains(expectedSubstr) }) {
+        throw new GradleException("Unit test '${name}' failed with unexpected error(s):\n" + errs.join('\n') + "\nExpected substring: ${expectedSubstr}")
+      }
+    }
+
+    // --- Positive cases ---
+    expectPass('standard self-hosted pools', 'some_workflow.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+  j2:
+    runs-on: [self-hosted, ubuntu-24.04, small]
+  j3:
+    runs-on: [self-hosted, ubuntu-24.04, highmem]
+  j4:
+    runs-on: [self-hosted, ubuntu-24.04, highmem22]
+  j5:
+    runs-on: [Self-Hosted, Ubuntu-24.04, Main]
+''')
+
+    expectPass('github-hosted runners and reusable workflow call', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+  j2:
+    runs-on: [ubuntu-24.04]
+  j3:
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    strategy:
+      matrix:
+        language: [java, swift]
+  j4:
+    uses: ./.github/workflows/other.yml
+''')
+
+    expectPass('valid object-form runs-on with group and explicit pool', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  j1:
+    runs-on:
+      group: beam
+      labels: [self-hosted, ubuntu-24.04, main]
+  j2:
+    runs-on:
+      group: beam
+      labels: main
+''')
+
+    expectPass('allowlisted release workflow with allowed triggers', 'finalize_release.yml', '''
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+  push:
+    tags: ['v*']
+jobs:
+  release_job:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
+    expectPass('allowlisted yaml release workflow', 'deploy_release_candidate_pypi.yaml', '''
+on: workflow_dispatch
+jobs:
+  deploy:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
+    expectPass('allowlisted release workflow with pull_request and valid if guards', 'build_wheels.yml', '''
+on: [push, pull_request, schedule, workflow_dispatch]
+jobs:
+  j1:
+    if: needs.check.outputs.set == 'true' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  j2:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  j3:
+    if: github.repository_owner == 'apache' && github.event_name == 'schedule'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  j4:
+    if: (needs.a.result == 'success' || needs.b.result == 'success') && github.event_name != 'pull_request'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  j5:
+    if: |
+      needs.check.outputs.set == 'true' &&
+      github.event_name != 'pull_request'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
+    expectPass('allowlisted release workflow with pull_request and valid ternary routing', 'build_wheels.yml', '''
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+  j2:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name != 'pull_request' && 'release' || 'highmem' }}"]
+  j3:
+    runs-on:
+      - self-hosted
+      - ubuntu-24.04
+      - |
+        ${{
+          github.event_name == 'pull_request' && 'main'
+          || 'release'
+        }}
+  j4:
+    runs-on: ${{ matrix.os_python.runner }}
+    strategy:
+      matrix:
+        os_python:
+          - os: ubuntu-24.04
+            runner: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+          - os: macos-15
+            runner: macos-15
+''')
+
+    expectPass('valid matrix multi-label and pool interpolation', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  j1:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [[self-hosted, ubuntu-24.04, main], macos-latest]
+  j2:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool || 'main' }}"]
+    strategy:
+      matrix:
+        pool: [main, highmem, '']
+''')
+
+    // --- Negative cases ---
+    expectFail('bare self-hosted string', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: self-hosted
+''', 'explicit pool label')
+
+    expectFail('bare self-hosted list without pool', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04]
+''', 'explicit pool label')
+
+    expectFail('case variant bare Self-Hosted', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: Self-Hosted
+''', 'explicit pool label')
+
+    expectFail('runs-on release without self-hosted', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: release
+''', 'only allowlisted release workflows')
+
+    expectFail('runs-on [ubuntu-24.04, release] without self-hosted', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('case variant RELEASE without self-hosted', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [ubuntu-24.04, RELEASE]
+''', 'only allowlisted release workflows')
+
+    expectFail('object-form { labels: [ubuntu-24.04, release] }', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      labels: [ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('object-form { group: beam } without labels', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      group: beam
+''', 'explicit pool label')
+
+    expectFail('object-form { group: beam, labels: [] }', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      group: beam
+      labels: []
+''', 'explicit pool label')
+
+    expectFail('object-form { group: beam, labels: [ubuntu-24.04] }', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      group: beam
+      labels: [ubuntu-24.04]
+''', 'explicit pool label')
+
+    expectFail('bare self-hosted in string expression', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: "${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}"
+''', 'explicit pool label')
+
+    expectFail('hasPoolLabel partial-branch bypass', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'push' && 'main' || 'ubuntu-24.04' }}"]
+''', 'explicit pool label')
+
+    expectFail('hasPoolLabel missing fallback branch', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'push' && 'main' }}"]
+''', 'explicit pool label')
+
+    expectFail('non-allowlisted release workflow', 'some_workflow.yml', '''
+on: workflow_dispatch
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('allowlisted workflow with unguarded pull_request', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('negated if guard !(github.event_name != pull_request)', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    if: "!(github.event_name != 'pull_request')"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('negated if guard !(github.event_name == push)', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    if: "!(github.event_name == 'push')"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('disjunction bypass in if guard', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    if: "github.event_name != 'pull_request' || true"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('unanchored ternary bypass in label routing', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ false && github.event_name == 'pull_request' && 'main' || 'release' }}"]
+''', "exclude 'pull_request'")
+
+    expectFail('inverted ternary in label routing', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'release' || 'main' }}"]
+''', "exclude 'pull_request'")
+
+    expectFail('disallowed pull_request_target trigger on release workflow', 'finalize_release.yml', '''
+on: [workflow_dispatch, pull_request_target]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'disallowed trigger(s): pull_request_target')
+
+    expectFail('disallowed workflow_call trigger on release workflow', 'finalize_release.yml', '''
+on:
+  workflow_dispatch:
+  workflow_call:
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'disallowed trigger(s): workflow_call')
+
+    expectFail('disallowed workflow_run and issue_comment triggers on release workflow', 'finalize_release.yml', '''
+on: [workflow_run, issue_comment]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'disallowed trigger(s): issue_comment, workflow_run')
+
+    expectFail('flat matrix List<String> with bare self-hosted', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [self-hosted, main]
+''', 'explicit pool label')
+
+    expectFail('list runs-on with matrix pool interpolation to release', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool || 'main' }}"]
+    strategy:
+      matrix:
+        pool: [release]
+''', 'only allowlisted release workflows')
+
+    expectFail('allowlisted workflow with matrix pool interpolation to release on pull_request', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool || 'main' }}"]
+    strategy:
+      matrix:
+        pool: [release]
+''', "exclude 'pull_request'")
+
+    expectFail('list runs-on with matrix pool interpolation to non-pool label', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool || 'main' }}"]
+    strategy:
+      matrix:
+        pool: [ubuntu-24.04]
+''', 'explicit pool label')
+
+    expectFail('map runs-on with matrix pool interpolation to release', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      group: beam
+      labels: [self-hosted, ubuntu-24.04, "${{ matrix.pool }}"]
+    strategy:
+      matrix:
+        pool: [release]
+''', 'only allowlisted release workflows')
+
+    expectFail('matrix include with scalar release', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: release
+''', 'only allowlisted release workflows')
+
+    expectFail('mixed matrix list with scalar release', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [[self-hosted, ubuntu-24.04, main], release]
+''', 'only allowlisted release workflows')
+
+    expectFail('matrix include with object-form group without labels', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner:
+              group: beam
+''', 'explicit pool label')
+
+    expectFail('nested matrix reference resolving to release', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - [ubuntu-24.04, "${{ matrix.pool }}"]
+        pool: [release]
+''', 'only allowlisted release workflows')
+
+    expectFail('dynamic fromJSON matrix pool fails closed', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool }}"]
+    strategy:
+      matrix:
+        pool: ${{ fromJSON(needs.prep.outputs.pools) }}
+''', 'explicit pool label')
+  }
+}
+
+/** check that yml are valid */
+task check {
+  dependsOn testRunnerPoolValidator
+  doLast {
+    def workflowDoc = new File("${project.projectDir}/workflows/README.md").text
     List<String> errors = []
     fileTree("${project.projectDir}/workflows").matching {
       include "*.yml"
@@ -142,59 +1212,7 @@ task check {
       def workflow = new org.yaml.snakeyaml.Yaml().load(it.newInputStream())
 
       // Validate self-hosted runner pool labels across all jobs
-      if (workflow instanceof Map && workflow.jobs instanceof Map) {
-        def triggers = workflow.containsKey(true) ? workflow.getAt(true) : workflow['on']
-        Set<String> triggerNames = [] as Set
-        if (triggers instanceof String) {
-          triggerNames.add(triggers)
-        } else if (triggers instanceof List) {
-          triggers.each { triggerNames.add(it.toString()) }
-        } else if (triggers instanceof Map) {
-          triggers.keySet().each { triggerNames.add(it.toString()) }
-        }
-        boolean hasPullRequestTrigger = triggerNames.contains('pull_request')
-        boolean hasPullRequestTargetTrigger = triggerNames.contains('pull_request_target')
-
-        workflow.jobs.each { jobName, jobSpec ->
-          if (!(jobSpec instanceof Map)) {
-            return
-          }
-          def runsOn = jobSpec['runs-on']
-          if (runsOn instanceof String) {
-            if (runsOn == 'self-hosted') {
-              validateRunnerLabels(fname, jobName.toString(), jobSpec, hasPullRequestTrigger, hasPullRequestTargetTrigger, [runsOn], errors)
-            } else if (runsOn.contains('${{')) {
-              if (runsOn.contains("'release'") || runsOn.contains('"release"')) {
-                if (!releasePoolAllowedWorkflows.contains(fname)) {
-                  errors.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool.")
-                }
-                if (hasPullRequestTargetTrigger) {
-                  errors.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool must never define a 'pull_request_target' trigger.")
-                }
-                if (hasPullRequestTrigger && !isJobGuardedAgainstPullRequest(jobSpec['if']) && !labelRoutesPullRequestAwayFromRelease(runsOn)) {
-                  errors.add("Error validating ${fname} (job '${jobName}'): job uses the 'release' runner pool in a workflow with a 'pull_request' trigger and must exclude 'pull_request'.")
-                }
-              }
-              if (jobSpec.strategy instanceof Map && jobSpec.strategy.matrix != null) {
-                List<Object> matrixSpecs = []
-                collectMatrixRunnerSpecs(jobSpec.strategy.matrix, matrixSpecs)
-                matrixSpecs.each { spec ->
-                  if (spec instanceof String) {
-                    validateRunnerLabels(fname, jobName.toString(), jobSpec, hasPullRequestTrigger, hasPullRequestTargetTrigger, [spec], errors)
-                  } else if (spec instanceof List) {
-                    validateRunnerLabels(fname, jobName.toString(), jobSpec, hasPullRequestTrigger, hasPullRequestTargetTrigger, spec.collect { it.toString() }, errors)
-                  }
-                }
-              }
-            }
-          } else if (runsOn instanceof List) {
-            validateRunnerLabels(fname, jobName.toString(), jobSpec, hasPullRequestTrigger, hasPullRequestTargetTrigger, runsOn.collect { it.toString() }, errors)
-          } else if (runsOn instanceof Map && runsOn.labels != null) {
-            def labels = runsOn.labels instanceof List ? runsOn.labels.collect { it.toString() } : [runsOn.labels.toString()]
-            validateRunnerLabels(fname, jobName.toString(), jobSpec, hasPullRequestTrigger, hasPullRequestTargetTrigger, labels, errors)
-          }
-        }
-      }
+      errors.addAll(RunnerPoolValidator.validateWorkflow(fname, workflow))
 
       // additional guards to ensure tests configured in same way
       if ( fname.startsWith("beam_PreCommit") || fname.startsWith("beam_PostCommit") ) {
