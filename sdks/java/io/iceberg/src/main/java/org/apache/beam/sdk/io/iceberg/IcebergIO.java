@@ -204,25 +204,14 @@ import org.joda.time.Duration;
  * <h3>Replacing data</h3>
  *
  * <p>By default, Beam appends rows. For bounded input, set {@code mode} to {@code overwrite} to
- * replace all rows in each destination table. An empty input clears a named table. With a table
+ * replace all rows in each destination table. An empty input will simply clear the table. With a table
  * template, Beam only replaces tables that receive rows.
  *
- * <p>Use {@code overwrite-partitions} to replace just the partitions in the input. For example, if
+ * <p>Use {@code overwrite-partitions} to replace just the partitions represented by the input data.
+ * For example, if
  * you partition by day and send rows for Monday, include all the rows you want to keep for Monday.
  * Other days stay unchanged. The table must be partitioned and all live data files must use its
- * current partition spec. Empty input leaves every partition unchanged.
- *
- * <p>Beam routes a row once for each window it belongs to. With overlapping windows, the same row
- * can reach a table more than once. Both modes commit all windows in one snapshot per table. Tables
- * commit independently.
- *
- * <p>Avoid concurrent writes or table changes during an overwrite. Beam checks for conflicts
- * starting when it prepares each table's commit. For dynamic destinations and partition overwrites,
- * this happens after Beam writes the data files.
- *
- * <p>If Beam retries the same prepared commit, it uses the commit ID to recognize a successful
- * overwrite. If the runner recomputes the plan or you rerun the pipeline, Beam starts a new
- * overwrite that can replace data written in the meantime.
+ * current partition spec. An empty input will NOT replace any partitions.
  *
  * <h3>Creating Tables</h3>
  *

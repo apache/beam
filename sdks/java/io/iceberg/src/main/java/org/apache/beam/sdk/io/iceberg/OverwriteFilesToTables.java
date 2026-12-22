@@ -121,7 +121,7 @@ class OverwriteFilesToTables
               .apply("Tables with new files", Distinct.create());
     }
 
-    // Flink batch can supply a single-use iterable. Group tagged inputs so the committer reads
+    // Group tagged inputs so the committer reads
     // each file once, even if the plan is the last item in the group.
     TypeDescriptor<CommitInput> type = TypeDescriptor.of(CommitInput.class);
     PCollection<CommitInput> plans =
