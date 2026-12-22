@@ -233,11 +233,13 @@ class TextSourceTest(unittest.TestCase):
       def __fspath__(self):
         return b'pathlike.txt'
 
-    # An empty os.PathLike fails like an empty string instead of
-    # becoming './' and matching every file in the working directory.
+    # An empty os.PathLike stays empty and fails like an empty string, instead
+    # of becoming './' and matching every file in the working directory.
+    self.assertEqual(
+        ReadFromText(EmptyPath(), validate=False)._source._pattern.get(), '')
     with self.assertRaisesRegex(OSError, 'No files found'):
       ReadFromText(EmptyPath())
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_pattern must be'):
       ReadFromText(BytesPath(), validate=False)
 
   def test_read_from_text_with_value_provider(self):

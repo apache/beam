@@ -164,9 +164,9 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
     self.assertEqual(pathlib.Path(shard2).read_text(), '[start][x][y][z][end]')
 
   def test_file_sink_invalid_path_type(self):
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_path_prefix must be'):
       MyFileBasedSink(123, coder=coders.ToBytesCoder())
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_name_suffix must be'):
       MyFileBasedSink(
           'prefix', file_name_suffix=123, coder=coders.ToBytesCoder())
 
@@ -174,9 +174,9 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
       def __fspath__(self):
         return b'prefix'
 
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_path_prefix must be'):
       MyFileBasedSink(BytesPath(), coder=coders.ToBytesCoder())
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_name_suffix must be'):
       MyFileBasedSink(
           'prefix', file_name_suffix=BytesPath(), coder=coders.ToBytesCoder())
 

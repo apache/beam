@@ -294,7 +294,7 @@ class TestFileBasedSource(unittest.TestCase):
       def __fspath__(self):
         return b'pattern'
 
-    with self.assertRaises(TypeError):
+    with self.assertRaisesRegex(TypeError, 'file_pattern must be'):
       FileBasedSource(BytesPath())
 
   def test_validation_file_exists(self):
