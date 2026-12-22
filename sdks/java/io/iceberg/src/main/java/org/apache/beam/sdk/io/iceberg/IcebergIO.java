@@ -30,6 +30,7 @@ import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.Read;
 import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
 import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
+import org.apache.beam.sdk.io.iceberg.maintenance.DeleteOrphanFiles;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -435,6 +436,24 @@ public class IcebergIO {
    */
   public static WriteCdcRows writeCdcRows(IcebergCatalogConfig catalog) {
     return WriteCdcRows.of(catalog);
+  }
+
+  /**
+   * Returns a {@link DeleteOrphanFiles} transform, which deletes the files under the locations of
+   * the tables named by a bounded {@code PCollection<String>} of table identifiers that table
+   * metadata does not reference.
+   *
+   * <pre>{@code
+   * DeleteOrphanFiles.Output output =
+   *     pipeline
+   *         .apply(Create.of("db.events"))
+   *         .apply(IcebergIO.deleteOrphanFiles(catalogConfig).dryRun(true));
+   * }</pre>
+   *
+   * <p>See {@link DeleteOrphanFiles} for the options and failure semantics.
+   */
+  public static DeleteOrphanFiles deleteOrphanFiles(IcebergCatalogConfig catalogConfig) {
+    return DeleteOrphanFiles.of(catalogConfig);
   }
 
   @AutoValue
