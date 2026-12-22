@@ -847,6 +847,16 @@ class TestBigQueryWrapper(unittest.TestCase):
       x: int
       unset: str = dataclasses.field(init=False)
 
+    @dataclasses.dataclass(slots=True)
+    class SlottedWithUnset:
+      x: int
+      unset: str = dataclasses.field(init=False)
+
+    @dataclasses.dataclass
+    class CyclicNode:
+      name: str
+      nxt: object = None
+
     @dataclasses.dataclass
     class Outer:
       inner: Inner
@@ -855,6 +865,7 @@ class TestBigQueryWrapper(unittest.TestCase):
       rate: DecimalMixinEnum
 
     row_uuid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    shared_inner = Inner(x=9)
     row = {
         'dec': decimal.Decimal('12.340'),
         'bytes': b'hello \xc3\xa9',
@@ -880,6 +891,7 @@ class TestBigQueryWrapper(unittest.TestCase):
             amount=decimal.Decimal('9.9'),
             nan_val=float('nan'),
             rate=DecimalMixinEnum.RATE),
+        'shared_dc': [shared_inner, shared_inner],
         'nan': float('nan'),
         'inf': float('inf'),
         'neg_inf': float('-inf'),
@@ -913,9 +925,7 @@ class TestBigQueryWrapper(unittest.TestCase):
       self.assertEqual(inserted['date'], '2026-12-22')
       self.assertEqual(inserted['time'], '14:30:05')
       self.assertEqual(inserted['dt_naive'], '2026-12-22T14:30:05')
-      self.assertIn(
-          inserted['dt_utc'],
-          ('2026-12-22T14:30:05+00:00', '2026-12-22T14:30:05Z'))
+      self.assertEqual(inserted['dt_utc'], '2026-12-22T14:30:05Z')
       self.assertEqual(inserted['dt_off'], '2026-12-22T14:30:05-05:00')
       self.assertEqual(inserted['uuid'], str(row_uuid))
       self.assertEqual(inserted['plain_enum_str'], 'alpha')
@@ -930,6 +940,7 @@ class TestBigQueryWrapper(unittest.TestCase):
               'nan_val': None,
               'rate': '1.5',
           })
+      self.assertEqual(inserted['shared_dc'], [{'x': 9}, {'x': 9}])
       self.assertIsNone(inserted['nan'])
       self.assertIsNone(inserted['inf'])
       self.assertIsNone(inserted['neg_inf'])
@@ -939,22 +950,62 @@ class TestBigQueryWrapper(unittest.TestCase):
               'unicode': 'café 🎉',
           })
 
-      wrapper.insert_rows(
-          "my_project", "my_dataset", "my_table", [{
-              'dc': InnerWithUnset(x=7)
-          }])
-      self.assertEqual(
-          client.insert_rows_json.call_args.kwargs['json_rows'][0],
-          {'dc': {
-              'x': 7
-          }})
-
-      for bad_value in (object(), Inner):
-        with self.assertRaises(TypeError):
+      for unset_dc in (InnerWithUnset(x=7), SlottedWithUnset(x=8)):
+        with mock.patch.object(
+            bigquery_tools,
+            '_json_round_trip_stdlib',
+            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
           wrapper.insert_rows(
               "my_project", "my_dataset", "my_table", [{
-                  'bad': bad_value
+                  'dc': unset_dc
               }])
+          mock_stdlib.assert_called_once()
+        self.assertEqual(
+            client.insert_rows_json.call_args.kwargs['json_rows'][0],
+            {'dc': {
+                'x': unset_dc.x
+            }})
+
+      cyclic = CyclicNode(name='root')
+      cyclic.nxt = cyclic
+      nested_cyclic = CyclicNode(name='nested')
+      nested_cyclic.nxt = [nested_cyclic]
+      for cyc in (cyclic, nested_cyclic):
+        with self.assertRaisesRegex(ValueError, 'Circular reference'):
+          wrapper.insert_rows(
+              "my_project", "my_dataset", "my_table", [{
+                  'c': cyc
+              }])
+
+      with self.assertRaises(UnicodeDecodeError):
+        wrapper.insert_rows(
+            "my_project", "my_dataset", "my_table", [{
+                'b': b'\xff'
+            }])
+
+      for bad_value in (object(), Inner):
+        with self.assertLogs(bigquery_tools._LOGGER, level='ERROR') as logs:
+          with self.assertRaises(TypeError):
+            wrapper.insert_rows(
+                "my_project", "my_dataset", "my_table", [{
+                    'bad': bad_value
+                }])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('Unable to serialize', logs.output[0])
+
+  def test_supports_pydantic_core_json_probe(self):
+    self.assertFalse(bigquery_tools._supports_pydantic_core_json(None))
+
+    old_module = mock.Mock()
+    old_module.to_json.side_effect = TypeError(
+        "unexpected keyword argument 'inf_nan_mode'")
+    self.assertFalse(bigquery_tools._supports_pydantic_core_json(old_module))
+
+    bad_nan_module = mock.Mock()
+    bad_nan_module.to_json.return_value = b'NaN'
+    bad_nan_module.from_json.return_value = float('nan')
+    self.assertFalse(
+        bigquery_tools._supports_pydantic_core_json(bad_nan_module))
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_start_query_job_priority_configuration(self):
@@ -1050,50 +1101,6 @@ class TestRowAsDictJsonCoder(unittest.TestCase):
     output_value = b'{"s": "\xf0\x9f\x8e\x89"}'
 
     self.assertEqual(output_value, coder.encode(test_value))
-
-  def test_encode_extended_types(self):
-    class DecimalMixinEnum(decimal.Decimal, enum.Enum):
-      RATE = decimal.Decimal('2.5')
-
-    @dataclasses.dataclass
-    class Record:
-      name: str
-      unset: str = dataclasses.field(init=False)
-
-    coder = RowAsDictJsonCoder()
-    uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
-    test_value = {
-        'dt': datetime.datetime(2026, 12, 22, 14, 30, 5),
-        'd': datetime.date(2026, 12, 22),
-        't': datetime.time(14, 30, 5),
-        'b': b'abc',
-        'u': uid,
-        'e': DecimalMixinEnum.RATE,
-        'dc': Record(name='beam'),
-    }
-    self.assertEqual(
-        coder.decode(coder.encode(test_value)),
-        {
-            'dt': '2026-12-22T14:30:05',
-            'd': '2026-12-22',
-            't': '14:30:05',
-            'b': 'abc',
-            'u': str(uid),
-            'e': '2.5',
-            'dc': {
-                'name': 'beam'
-            },
-        })
-
-    with self.assertRaises(TypeError):
-      coder.encode({'bad': Record})
-
-    @dataclasses.dataclass
-    class WithFloat:
-      val: float
-
-    with self.assertRaisesRegex(ValueError, re.escape(JSON_COMPLIANCE_ERROR)):
-      coder.encode({'bad': WithFloat(val=float('nan'))})
 
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')

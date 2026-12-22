@@ -92,11 +92,22 @@ except ImportError:
 
 try:
   import pydantic_core as _pydantic_core
+except ImportError:
+  _pydantic_core = None
 
-  # Verify inf_nan_mode='null' (added in pydantic-core 2.20.0) and from_json.
-  _pydantic_core.from_json(
-      _pydantic_core.to_json(float('nan'), inf_nan_mode='null'))
-except (ImportError, TypeError, AttributeError, ValueError):
+
+def _supports_pydantic_core_json(module):
+  if module is None:
+    return False
+  try:
+    # Verify inf_nan_mode='null' (added in pydantic-core 2.20.0) and from_json.
+    return module.from_json(
+        module.to_json(float('nan'), inf_nan_mode='null')) is None
+  except (TypeError, AttributeError, ValueError):
+    return False
+
+
+if not _supports_pydantic_core_json(_pydantic_core):
   _pydantic_core = None
 
 # pylint: enable=wrong-import-order, wrong-import-position
@@ -247,7 +258,65 @@ class ExportCompression(object):
   NONE = 'NONE'
 
 
-def _encode_non_json_value(obj):
+_MISSING = object()
+
+
+def default_encoder(obj):
+  if isinstance(obj, decimal.Decimal):
+    return str(obj)
+  elif isinstance(obj, bytes):
+    # on python 3 base64-encoded bytes are decoded to strings
+    # before being sent to BigQuery
+    return obj.decode('utf-8')
+  elif isinstance(obj, (datetime.date, datetime.time)):
+    return str(obj)
+  elif isinstance(obj, datetime.datetime):
+    return obj.isoformat()
+
+  _LOGGER.error("Unable to serialize %r to JSON", obj)
+  raise TypeError(
+      "Object of type '%s' is not JSON serializable" % type(obj).__name__)
+
+
+def _convert_dataclass_tree(obj, active):
+  if isinstance(obj, enum.Enum):
+    return _convert_dataclass_tree(obj.value, active)
+  if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    obj_id = id(obj)
+    if obj_id in active:
+      raise ValueError('Circular reference detected')
+    active.add(obj_id)
+    try:
+      result = {}
+      for f in dataclasses.fields(obj):
+        val = getattr(obj, f.name, _MISSING)
+        if val is not _MISSING:
+          result[f.name] = _convert_dataclass_tree(val, active)
+      return result
+    finally:
+      active.remove(obj_id)
+  if isinstance(obj, dict):
+    obj_id = id(obj)
+    if obj_id in active:
+      raise ValueError('Circular reference detected')
+    active.add(obj_id)
+    try:
+      return {k: _convert_dataclass_tree(v, active) for k, v in obj.items()}
+    finally:
+      active.remove(obj_id)
+  if isinstance(obj, (list, tuple)):
+    obj_id = id(obj)
+    if obj_id in active:
+      raise ValueError('Circular reference detected')
+    active.add(obj_id)
+    try:
+      return [_convert_dataclass_tree(v, active) for v in obj]
+    finally:
+      active.remove(obj_id)
+  return obj
+
+
+def _encode_insert_row_value(obj):
   if isinstance(obj, enum.Enum):
     return obj.value
   elif isinstance(obj, decimal.Decimal):
@@ -256,23 +325,24 @@ def _encode_non_json_value(obj):
     # on python 3 base64-encoded bytes are decoded to strings
     # before being sent to BigQuery
     return obj.decode('utf-8')
+  elif isinstance(obj, datetime.datetime):
+    if obj.tzinfo is not None and obj.utcoffset() == datetime.timedelta(0):
+      return obj.replace(tzinfo=None).isoformat() + 'Z'
+    return obj.isoformat()
   elif isinstance(obj, (datetime.date, datetime.time)):
     return obj.isoformat()
   elif isinstance(obj, uuid.UUID):
     return str(obj)
   elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-    return {
-        f.name: getattr(obj, f.name)
-        for f in dataclasses.fields(obj) if hasattr(obj, f.name)
-    }
+    return _convert_dataclass_tree(obj, set())
 
   raise TypeError(
       "Object of type '%s' is not JSON serializable" % type(obj).__name__)
 
 
-def default_encoder(obj):
+def _insert_rows_default_encoder(obj):
   try:
-    return _encode_non_json_value(obj)
+    return _encode_insert_row_value(obj)
   except TypeError:
     _LOGGER.error("Unable to serialize %r to JSON", obj)
     raise
@@ -280,17 +350,34 @@ def default_encoder(obj):
 
 def _json_round_trip_stdlib(row):
   return json.loads(
-      json.dumps(row, ensure_ascii=False, default=default_encoder),
+      json.dumps(row, ensure_ascii=False, default=_insert_rows_default_encoder),
       parse_constant=lambda _: None)
 
 
 def _json_round_trip(row):
+  """Normalizes a BigQuery streaming insert row to JSON-compatible primitives.
+
+  Uses ``pydantic_core`` when available (with ``inf_nan_mode='null'``) and
+  falls back to stdlib ``json`` (with ``parse_constant=lambda _: None``) when
+  ``pydantic_core`` is unavailable or raises ``PydanticSerializationError``
+  (for example, on dataclasses with unset ``init=False`` fields).
+
+  Supported non-JSON value types across both backends: ``enum.Enum``,
+  ``decimal.Decimal``, UTF-8 ``bytes``, ``datetime.datetime`` (RFC 3339, with
+  ``'Z'`` for UTC), ``datetime.date``, ``datetime.time``, ``uuid.UUID``, and
+  ``dataclass`` instances. ``pydantic_core`` may natively serialize additional
+  Python types (such as ``set`` or ``datetime.timedelta``) that the stdlib
+  fallback and ``RowAsDictJsonCoder`` do not support; callers should use the
+  documented types above for cross-backend portability.
+  """
   if _pydantic_core is not None:
     try:
       return _pydantic_core.from_json(
           _pydantic_core.to_json(
-              row, fallback=_encode_non_json_value, inf_nan_mode='null'))
-    except _pydantic_core.PydanticSerializationError:
+              row, fallback=_encode_insert_row_value, inf_nan_mode='null'))
+    except _pydantic_core.PydanticSerializationError as e:
+      if 'Circular reference' in str(e):
+        raise ValueError('Circular reference detected') from e
       return _json_round_trip_stdlib(row)
   return _json_round_trip_stdlib(row)
 
