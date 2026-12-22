@@ -69,9 +69,6 @@ import org.joda.time.Instant;
  *       have fired at least once. An {@link AfterAll} trigger finishes after it fires once.
  * </ul>
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public abstract class Trigger implements Serializable {
 
   protected final List<Trigger> subTriggers;
@@ -99,7 +96,7 @@ public abstract class Trigger implements Serializable {
    */
   public Trigger getContinuationTrigger() {
     if (subTriggers == null) {
-      return getContinuationTrigger(null);
+      return getContinuationTrigger(Collections.emptyList());
     }
 
     List<Trigger> subTriggerContinuations = new ArrayList<>();
