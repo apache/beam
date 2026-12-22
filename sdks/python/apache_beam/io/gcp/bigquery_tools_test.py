@@ -17,7 +17,7 @@
 
 # pytype: skip-file
 
-import contextlib
+import collections
 import dataclasses
 import datetime
 import decimal
@@ -825,246 +825,119 @@ class TestBigQueryWrapper(unittest.TestCase):
     self.verify_write_call_metric(
         "my_project", "my_dataset", "my_table", "stopped", 1)
 
-  @parameterized.expand([('pydantic_core', True), ('stdlib_json', False)])
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
-  def test_insert_rows_json_normalization(self, _, use_pydantic_core):
-    if use_pydantic_core:
-      try:
-        import pydantic_core
-      except ImportError:
-        self.skipTest('pydantic_core is not installed')
-      try:
-        supported = pydantic_core.from_json(
-            pydantic_core.to_json(float('nan'), inf_nan_mode='null')) is None
-      except (TypeError, AttributeError, ValueError):
-        supported = False
-      if not supported:
-        self.skipTest('installed pydantic_core does not support inf_nan_mode')
-      self.assertIs(bigquery_tools._pydantic_core, pydantic_core)
+  def test_insert_rows_converts_values_to_json_types(self):
+    class Color(enum.Enum):
+      RED = 'red'
 
-    class PlainEnum(enum.Enum):
-      STR_VAL = 'alpha'
-      DEC_VAL = decimal.Decimal('1.25')
+    class Rate(decimal.Decimal, enum.Enum):
+      STANDARD = decimal.Decimal('1.5')
 
-    class DecimalMixinEnum(decimal.Decimal, enum.Enum):
-      RATE = decimal.Decimal('1.5')
+    class Stamp(datetime.datetime):
+      pass
 
     @dataclasses.dataclass
-    class Inner:
+    class Point:
       x: int
-
-    @dataclasses.dataclass
-    class InnerWithUnset:
-      x: int
+      _hidden: int = 0
       unset: str = dataclasses.field(init=False)
 
     @dataclasses.dataclass(slots=True)
-    class SlottedWithUnset:
+    class SlotsPoint:
       x: int
       unset: str = dataclasses.field(init=False)
 
-    @dataclasses.dataclass
-    class CyclicNode:
-      name: str
-      nxt: object = None
+    def at_offset(**offset):
+      return datetime.datetime(
+          2026,
+          12,
+          22,
+          14,
+          30,
+          5,
+          tzinfo=datetime.timezone(datetime.timedelta(**offset)))
 
-    @dataclasses.dataclass
-    class Outer:
-      inner: Inner
-      amount: decimal.Decimal
-      nan_val: float
-      rate: DecimalMixinEnum
-
-    row_uuid = uuid.UUID('12345678-1234-5678-1234-567812345678')
-    shared_inner = Inner(x=9)
     row = {
-        'dec': decimal.Decimal('12.340'),
-        'bytes': b'hello \xc3\xa9',
+        'str': 'café',
+        'int': 1,
+        'bool': True,
+        'none': None,
+        'float': 1.5,
+        'not_finite': [float('nan'), float('inf'), float('-inf'), 'NaN'],
+        'tuple': (1, (2, 3)),
+        'decimal': decimal.Decimal('12.340'),
+        'bytes': b'caf\xc3\xa9',
         'date': datetime.date(2026, 12, 22),
-        'time': datetime.time(14, 30, 5),
-        'time_utc': datetime.time(14, 30, 5, tzinfo=datetime.timezone.utc),
-        'time_off': datetime.time(
-            14, 30, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=-5))),
-        'dt_naive': datetime.datetime(2026, 12, 22, 14, 30, 5),
-        'dt_utc': datetime.datetime(
-            2026, 12, 22, 14, 30, 5, tzinfo=datetime.timezone.utc),
-        'dt_off': datetime.datetime(
-            2026,
-            12,
-            22,
-            14,
-            30,
-            5,
-            tzinfo=datetime.timezone(datetime.timedelta(hours=-5))),
-        'uuid': row_uuid,
-        'plain_enum_str': PlainEnum.STR_VAL,
-        'plain_enum_dec': PlainEnum.DEC_VAL,
-        'mixin_enum': DecimalMixinEnum.RATE,
-        'dc': Outer(
-            inner=Inner(x=7),
-            amount=decimal.Decimal('9.9'),
-            nan_val=float('nan'),
-            rate=DecimalMixinEnum.RATE),
-        'shared_dc': [shared_inner, shared_inner],
-        'nan': float('nan'),
-        'inf': float('inf'),
-        'neg_inf': float('-inf'),
-        'nested': {
-            'vals': [1.0, float('nan'), float('inf'), 'NaN', 'Infinity'],
-            'unicode': 'café 🎉',
+        'time': datetime.time(12, 37, 7, 83733),
+        'datetime': datetime.datetime(2026, 12, 22, 14, 30, 5, 123456),
+        'datetime_utc': at_offset(),
+        'datetime_offset': at_offset(hours=-5),
+        'datetime_offset_seconds': at_offset(minutes=19, seconds=32),
+        'datetime_offset_negative': at_offset(minutes=-44, seconds=-30),
+        'datetime_offset_to_hour': at_offset(minutes=59, seconds=30),
+        'datetime_subclass': Stamp(2026, 12, 22, 14, 30, 5),
+        'uuid': uuid.UUID(int=5),
+        'enum': Color.RED,
+        'decimal_enum': Rate.STANDARD,
+        'dataclass': Point(1),
+        'slots_dataclass': SlotsPoint(2),
+        'ordered_dict': collections.OrderedDict(a=decimal.Decimal('1')),
+    }
+    expected = {
+        'str': 'café',
+        'int': 1,
+        'bool': True,
+        'none': None,
+        'float': 1.5,
+        'not_finite': [None, None, None, 'NaN'],
+        'tuple': [1, [2, 3]],
+        'decimal': '12.340',
+        'bytes': 'café',
+        'date': '2026-12-22',
+        'time': '12:37:07.083733',
+        'datetime': '2026-12-22T14:30:05.123456',
+        'datetime_utc': '2026-12-22T14:30:05+00:00',
+        'datetime_offset': '2026-12-22T14:30:05-05:00',
+        'datetime_offset_seconds': '2026-12-22T14:30:05+00:20',
+        'datetime_offset_negative': '2026-12-22T14:30:05-00:45',
+        'datetime_offset_to_hour': '2026-12-22T14:30:05+01:00',
+        'datetime_subclass': '2026-12-22 14:30:05',
+        'uuid': '00000000-0000-0000-0000-000000000005',
+        'enum': 'red',
+        'decimal_enum': '1.5',
+        'dataclass': {
+            'x': 1
+        },
+        'slots_dataclass': {
+            'x': 2
+        },
+        'ordered_dict': {
+            'a': '1'
         },
     }
-
     client = mock.Mock()
     client.insert_rows_json.return_value = []
     wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+    wrapper.insert_rows('my_project', 'my_dataset', 'my_table', [row])
 
-    patch_target = (
-        contextlib.nullcontext() if use_pydantic_core else mock.patch.object(
-            bigquery_tools, '_pydantic_core', None))
-    with patch_target:
-      with mock.patch.object(
-          bigquery_tools,
-          '_json_round_trip_stdlib',
-          wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
-        wrapper.insert_rows("my_project", "my_dataset", "my_table", [row])
-        if use_pydantic_core:
-          mock_stdlib.assert_not_called()
-        else:
-          mock_stdlib.assert_called_once()
-      inserted = client.insert_rows_json.call_args.kwargs['json_rows'][0]
+    sent = client.insert_rows_json.call_args.kwargs['json_rows'][0]
+    self.assertEqual(expected, sent)
+    self.assertIs(dict, type(sent['ordered_dict']))
 
-      self.assertEqual(inserted['dec'], '12.340')
-      self.assertEqual(inserted['bytes'], 'hello é')
-      self.assertEqual(inserted['date'], '2026-12-22')
-      self.assertEqual(inserted['time'], '14:30:05')
-      self.assertEqual(inserted['time_utc'], '14:30:05Z')
-      self.assertEqual(inserted['time_off'], '14:30:05-05:00')
-      self.assertEqual(inserted['dt_naive'], '2026-12-22T14:30:05')
-      self.assertEqual(inserted['dt_utc'], '2026-12-22T14:30:05Z')
-      self.assertEqual(inserted['dt_off'], '2026-12-22T14:30:05-05:00')
-      self.assertEqual(inserted['uuid'], str(row_uuid))
-      self.assertEqual(inserted['plain_enum_str'], 'alpha')
-      self.assertEqual(inserted['plain_enum_dec'], '1.25')
-      self.assertEqual(inserted['mixin_enum'], '1.5')
-      self.assertEqual(
-          inserted['dc'], {
-              'inner': {
-                  'x': 7
-              },
-              'amount': '9.9',
-              'nan_val': None,
-              'rate': '1.5',
-          })
-      self.assertEqual(inserted['shared_dc'], [{'x': 9}, {'x': 9}])
-      self.assertIsNone(inserted['nan'])
-      self.assertIsNone(inserted['inf'])
-      self.assertIsNone(inserted['neg_inf'])
-      self.assertEqual(
-          inserted['nested'], {
-              'vals': [1.0, None, None, 'NaN', 'Infinity'],
-              'unicode': 'café 🎉',
-          })
-
-      for unset_dc in (InnerWithUnset(x=7), SlottedWithUnset(x=8)):
-        with mock.patch.object(
-            bigquery_tools,
-            '_json_round_trip_stdlib',
-            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_raises_type_error_for_unsupported_values(self):
+    client = mock.Mock()
+    wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+    contains_itself = {}
+    contains_itself['self'] = contains_itself
+    for value in (object(), {1, 2}, b'\xff', contains_itself):
+      with self.subTest(type(value).__name__):
+        with self.assertRaises(TypeError):
           wrapper.insert_rows(
-              "my_project", "my_dataset", "my_table", [{
-                  'dc': unset_dc
+              'my_project', 'my_dataset', 'my_table', [{
+                  'value': value
               }])
-          mock_stdlib.assert_called_once()
-        self.assertEqual(
-            client.insert_rows_json.call_args.kwargs['json_rows'][0],
-            {'dc': {
-                'x': unset_dc.x
-            }})
-
-      wrapper.insert_rows(
-          "my_project",
-          "my_dataset",
-          "my_table", [{
-              'dc': CyclicNode(name='acyclic', nxt={'child': Inner(x=10)})
-          }])
-      self.assertEqual(
-          client.insert_rows_json.call_args.kwargs['json_rows'][0],
-          {'dc': {
-              'name': 'acyclic', 'nxt': {
-                  'child': {
-                      'x': 10
-                  }
-              }
-          }})
-
-      cyclic = CyclicNode(name='root')
-      cyclic.nxt = cyclic
-      nested_cyclic = CyclicNode(name='nested')
-      nested_cyclic.nxt = [nested_cyclic]
-      dict_cyclic = CyclicNode(name='dict_nested')
-      dict_cyclic.nxt = {'self': dict_cyclic}
-      for cyc in (cyclic, nested_cyclic, dict_cyclic):
-        with mock.patch.object(
-            bigquery_tools,
-            '_json_round_trip_stdlib',
-            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
-          with self.assertRaisesRegex(ValueError, 'Circular reference'):
-            wrapper.insert_rows(
-                "my_project", "my_dataset", "my_table", [{
-                    'c': cyc
-                }])
-          if use_pydantic_core:
-            mock_stdlib.assert_not_called()
-          else:
-            mock_stdlib.assert_called_once()
-
-      with self.assertRaises(UnicodeDecodeError):
-        wrapper.insert_rows(
-            "my_project", "my_dataset", "my_table", [{
-                'b': b'\xff'
-            }])
-
-      for bad_value in (object(), Inner):
-        with mock.patch.object(
-            bigquery_tools,
-            '_json_round_trip_stdlib',
-            wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
-          with self.assertLogs(bigquery_tools._LOGGER, level='ERROR') as logs:
-            with self.assertRaises(TypeError):
-              wrapper.insert_rows(
-                  "my_project", "my_dataset", "my_table", [{
-                      'bad': bad_value
-                  }])
-          if use_pydantic_core:
-            mock_stdlib.assert_not_called()
-          else:
-            mock_stdlib.assert_called_once()
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn('Unable to serialize', logs.output[0])
-
-  def test_supports_pydantic_core_json_probe(self):
-    self.assertFalse(bigquery_tools._supports_pydantic_core_json(None))
-
-    good_module = mock.Mock()
-    good_module.to_json.return_value = b'null'
-    good_module.from_json.return_value = None
-    self.assertTrue(bigquery_tools._supports_pydantic_core_json(good_module))
-    good_module.to_json.assert_called_once()
-    self.assertEqual(
-        good_module.to_json.call_args.kwargs, {'inf_nan_mode': 'null'})
-    good_module.from_json.assert_called_once_with(b'null')
-
-    old_module = mock.Mock()
-    old_module.to_json.side_effect = TypeError(
-        "unexpected keyword argument 'inf_nan_mode'")
-    self.assertFalse(bigquery_tools._supports_pydantic_core_json(old_module))
-
-    bad_nan_module = mock.Mock()
-    bad_nan_module.to_json.return_value = b'NaN'
-    bad_nan_module.from_json.return_value = float('nan')
-    self.assertFalse(
-        bigquery_tools._supports_pydantic_core_json(bad_nan_module))
+    client.insert_rows_json.assert_not_called()
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_start_query_job_priority_configuration(self):
