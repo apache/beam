@@ -259,8 +259,11 @@ class EnrichmentTransformTest(unittest.TestCase):
           label='CheckEnriched',
       )
       assert_that(
-          result['dlq'] | beam.Map(lambda r: r.element),
-          equal_to([Row(sku_id='SKU-MISSING', qty=1)]),
+          result['dlq']
+          | beam.Map(
+              lambda r:
+              (r.element.sku_id, r.element.qty, bool(r.msg), bool(r.stack))),
+          equal_to([('SKU-MISSING', 1, True, True)]),
           label='CheckDLQ',
       )
 
@@ -364,8 +367,11 @@ class EnrichmentTransformTest(unittest.TestCase):
               label='CheckGood',
           )
           assert_that(
-              result['dlq'] | beam.Map(lambda r: r.element),
-              equal_to([Row(sku_id='TIMEOUT')]),
+              result['dlq'] | beam.Map(
+                  lambda r: (
+                      r.element.sku_id, 'Timed out fetching TIMEOUT' in r.msg,
+                      bool(r.stack))),
+              equal_to([('TIMEOUT', True, True)]),
               label='CheckTimeoutDLQ',
           )
 
@@ -390,8 +396,16 @@ class EnrichmentTransformTest(unittest.TestCase):
           _ = pcoll | 'Unknown' >> enrichment_transform(
               enrichment_handler='UnknownSource', handler_config={})
         with mock.patch(
-            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler', None):
-          with self.assertRaisesRegex(ValueError, 'File enrichment handler'):
+            'apache_beam.yaml.yaml_enrichment.FileEnrichmentHandler',
+            None), mock.patch(
+                'apache_beam.yaml.yaml_enrichment.'
+                '_FILE_ENRICHMENT_IMPORT_ERROR',
+                ModuleNotFoundError(
+                    "No module named 'apache_beam.transforms."
+                    "enrichment_handlers.file'",
+                    name='apache_beam.transforms.enrichment_handlers.file')):
+          with self.assertRaisesRegex(ValueError,
+                                      'not available in this Beam version'):
             _ = pcoll | 'MissingFile' >> enrichment_transform(
                 enrichment_handler='File', handler_config={})
         with mock.patch(
@@ -399,8 +413,10 @@ class EnrichmentTransformTest(unittest.TestCase):
             None), mock.patch(
                 'apache_beam.yaml.yaml_enrichment.'
                 '_FILE_ENRICHMENT_IMPORT_ERROR',
-                ImportError('missing pyarrow')):
-          with self.assertRaisesRegex(ValueError, 'missing pyarrow'):
+                ModuleNotFoundError("No module named 'pyarrow'",
+                                    name='pyarrow')):
+          with self.assertRaisesRegex(
+              ValueError, 'Unable to import File enrichment handler.*pyarrow'):
             _ = pcoll | 'MissingFileDep' >> enrichment_transform(
                 enrichment_handler='File', handler_config={})
         with mock.patch(
@@ -452,6 +468,16 @@ class EnrichmentTransformTest(unittest.TestCase):
                 },
                 prefix=0)
           handler_cls.assert_not_called()
+        # Positional Python call works identically to keyword call.
+        pos_res = pcoll | 'PositionalCall' >> enrichment_transform(
+            'File', {
+                'path': 'catalog.csv', 'join_key': 'sku_id'
+            })
+        assert_that(
+            pos_res,
+            equal_to([Row(sku_id='SKU-1', path='catalog.csv', timeout=30)]),
+            label='CheckPositionalArgs',
+        )
         res = pcoll | 'DefaultArgs' >> enrichment_transform(
             enrichment_handler='File',
             handler_config={
@@ -505,8 +531,10 @@ class EnrichmentTransformTest(unittest.TestCase):
             label='CheckMockEnriched',
         )
         assert_that(
-            result['dlq'] | beam.Map(lambda r: r.element),
-            equal_to([Row(sku_id='MISSING')]),
+            result['dlq'] | beam.Map(
+                lambda r:
+                (r.element.sku_id, 'missing key' in r.msg, bool(r.stack))),
+            equal_to([('MISSING', True, True)]),
             label='CheckMockDLQ',
         )
 
