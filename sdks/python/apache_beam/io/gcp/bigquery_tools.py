@@ -39,6 +39,7 @@ import os
 import re
 import sys
 import time
+import types
 import urllib.parse
 import uuid
 from json.decoder import JSONDecodeError
@@ -256,6 +257,8 @@ def default_encoder(obj):
 
 
 _INFINITY = float('inf')
+_MIN_INT = -2**63
+_MAX_INT = 2**64 - 1
 _UNSET = object()
 
 
@@ -280,11 +283,18 @@ def _format_datetime(value):
       minutes % 60)
 
 
+def _check_key(key):
+  if type(key) is not str:
+    raise TypeError("Dict key must be str, not '%s'" % type(key).__name__)
+  # Raises UnicodeEncodeError for a lone surrogate.
+  key.encode('utf-8')
+
+
 def _convert_dict(value):
   result = {}
   for k, v in value.items():
-    if type(k) is not str:
-      raise TypeError("Dict key must be str, not '%s'" % type(k).__name__)
+    if type(k) is not str or not k.isascii():
+      _check_key(k)
     result[k] = _to_json_compatible(v)
   return result
 
@@ -301,8 +311,16 @@ def _to_json_compatible(value):
   it received before.
   """
   value_type = type(value)
-  if (value_type is str or value_type is int or value_type is bool or
-      value is None):
+  if value_type is str:
+    if not value.isascii():
+      # Raises UnicodeEncodeError for a lone surrogate.
+      value.encode('utf-8')
+    return value
+  if value_type is int:
+    if not _MIN_INT <= value <= _MAX_INT:
+      raise TypeError('Integer exceeds 64-bit range')
+    return value
+  if value_type is bool or value is None:
     return value
   if value_type is float:
     return value if -_INFINITY < value < _INFINITY else None
@@ -328,9 +346,10 @@ def _convert_other_value(value):
   if isinstance(value, (decimal.Decimal, bytes, datetime.date, datetime.time)):
     # Includes subclasses of date and datetime, such as pandas.Timestamp.
     return default_encoder(value)
-  if isinstance(value, (str, int)):
-    # A subclass of str or int. json writes its plain value.
-    return value
+  if isinstance(value, str):
+    return _to_json_compatible(str.__str__(value))
+  if isinstance(value, int):
+    return _to_json_compatible(int.__int__(value))
   if isinstance(value, dict):
     return _convert_dict(value)
   if isinstance(value, list):
@@ -338,18 +357,27 @@ def _convert_other_value(value):
   if type(value) is uuid.UUID:
     return str(value)
   if dataclasses.is_dataclass(value) and not isinstance(value, type):
-    # Fields that are not set and names that start with an underscore are
-    # left out.
+    # A class that defines __slots__ is written from its fields. Any other
+    # class is written from the instance __dict__ and the fields that a base
+    # class keeps in slots. Fields that are not set and names that start with
+    # an underscore are left out.
     result = {}
+    value_class = type(value)
+    instance_dict = getattr(value, '__dict__', None)
+    has_slots = instance_dict is None or '__slots__' in vars(value_class)
     for field in dataclasses.fields(value):
-      if not field.name.startswith('_'):
-        item = getattr(value, field.name, _UNSET)
+      name = field.name
+      if not name.startswith('_') and (has_slots or isinstance(
+          getattr(value_class, name, None), types.MemberDescriptorType)):
+        item = getattr(value, name, _UNSET)
         if item is not _UNSET:
-          result[field.name] = _to_json_compatible(item)
-    # Other attributes of the instance are included as well.
-    for k, v in getattr(value, '__dict__', {}).items():
-      if k not in result and not k.startswith('_'):
-        result[k] = _to_json_compatible(v)
+          result[name] = _to_json_compatible(item)
+    if not has_slots:
+      for k, v in instance_dict.items():
+        if type(k) is not str or not k.isascii():
+          _check_key(k)
+        if not k.startswith('_'):
+          result[k] = _to_json_compatible(v)
     return result
   return default_encoder(value)
 
@@ -1666,9 +1694,9 @@ class BigQueryWrapper(object):
     ]
     try:
       rows = [_to_json_compatible(r) for r in rows]
-    except (RecursionError, UnicodeDecodeError) as e:
-      # A row that nests too deeply, contains itself, or holds bytes that are
-      # not UTF-8. These raised TypeError before as well.
+    except (RecursionError, UnicodeError) as e:
+      # A row that nests too deeply, contains itself, or holds bytes or text
+      # that are not UTF-8. These raised TypeError before as well.
       raise TypeError('Unable to convert row to JSON: %s' % e) from e
 
     result, errors = self._insert_all_rows(

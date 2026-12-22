@@ -854,6 +854,7 @@ class TestBigQueryWrapper(unittest.TestCase):
       x: int
       _hidden: int = 0
       unset: str = dataclasses.field(init=False)
+      version: int = dataclasses.field(init=False, default=1)
 
     @dataclasses.dataclass(slots=True)
     class SlotsPoint:
@@ -881,6 +882,8 @@ class TestBigQueryWrapper(unittest.TestCase):
     row = {
         'str': 'café',
         'int': 1,
+        'int_max': 2**64 - 1,
+        'int_min': -2**63,
         'bool': True,
         'none': None,
         'float': 1.5,
@@ -917,6 +920,8 @@ class TestBigQueryWrapper(unittest.TestCase):
     expected = {
         'str': 'café',
         'int': 1,
+        'int_max': 2**64 - 1,
+        'int_min': -2**63,
         'bool': True,
         'none': None,
         'float': 1.5,
@@ -967,6 +972,8 @@ class TestBigQueryWrapper(unittest.TestCase):
     sent = client.insert_rows_json.call_args.kwargs['json_rows'][0]
     self.assertEqual(expected, sent)
     self.assertIs(dict, type(sent['ordered_dict']))
+    self.assertIs(str, type(sent['str_subclass']))
+    self.assertIs(int, type(sent['int_subclass']))
     # The client writes the rows with json.dumps.
     json.dumps(sent, allow_nan=False)
 
@@ -976,20 +983,46 @@ class TestBigQueryWrapper(unittest.TestCase):
     class Node:
       child: object = None
 
+    class Name(str):
+      pass
+
+    class Ratio(float):
+      pass
+
+    class Pair(tuple):
+      pass
+
+    class Id(uuid.UUID):
+      pass
+
     client = mock.Mock()
     wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
     contains_itself = {}
     contains_itself['self'] = contains_itself
     node = Node()
     node.child = node
+    keyed = Node()
+    keyed.__dict__[1] = 'a'
     values = (
         object(), {1, 2},
         b'\xff',
+        '\ud800',
+        2**64,
+        -2**63 - 1,
+        Ratio(1.5),
+        Pair((1, 2)),
+        Id(int=5),
         contains_itself,
         node,
+        keyed,
         Node, {
             1: 'a'
-        }, {(1, 2): 'a'},
+        }, {(1, 2): 'a'}, {
+                Name('a'): 1
+            }, {
+                '\ud800': 1
+            },
+        collections.OrderedDict([(1, 'a')]),
         datetime.time(12, tzinfo=datetime.timezone.utc))
     for index, value in enumerate(values):
       with self.subTest(index):
