@@ -213,22 +213,19 @@ async function postReview({ github, context, core, env = process.env }) {
         issue_number: prNumber,
         body: fullNotice,
       });
-      await syncReadyForHumanLabel({
-        github,
-        context,
-        core,
-        prNumber,
-        shouldApply: true,
-        dryRun,
+      await github.rest.issues.addLabels({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        labels: [READY_FOR_HUMAN_LABEL],
       });
     } else {
-      await syncReadyForHumanLabel({
+      await removeLabelIfPresent({
         github,
         context,
         core,
         prNumber,
-        shouldApply: false,
-        dryRun,
+        name: READY_FOR_HUMAN_LABEL,
       });
       await github.rest.issues.createComment({
         owner: context.repo.owner,
