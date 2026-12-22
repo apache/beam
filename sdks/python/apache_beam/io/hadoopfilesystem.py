@@ -236,7 +236,7 @@ class HadoopFileSystem(FileSystem):
     if compression_type == CompressionTypes.AUTO:
       compression_type = CompressionTypes.detect_compression_type(path)
     if compression_type != CompressionTypes.UNCOMPRESSED:
-      return CompressedFile(stream)
+      return CompressedFile(stream, compression_type=compression_type)
 
     return stream
 

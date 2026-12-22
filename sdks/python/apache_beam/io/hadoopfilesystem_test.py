@@ -19,16 +19,21 @@
 
 # pytype: skip-file
 
+import bz2
 import io
 import logging
+import lzma
 import posixpath
 import time
 import unittest
+import zlib
 
+import zstandard
 from parameterized import parameterized_class
 
 from apache_beam.io import hadoopfilesystem as hdfs
 from apache_beam.io.filesystem import BeamIOError
+from apache_beam.io.filesystem import CompressionTypes
 from apache_beam.options.pipeline_options import HadoopFileSystemOptions
 from apache_beam.options.pipeline_options import PipelineOptions
 
@@ -394,6 +399,45 @@ class HadoopFileSystemTest(unittest.TestCase):
     read_data = handle.read(len(data))
     self.assertEqual(data, read_data)
     handle.close()
+
+  def test_compression_type_from_extension(self):
+    data = b'abc' * 10
+    cases = [
+        ('.bz2', bz2.compress, bz2.decompress),
+        ('.deflate', zlib.compress, zlib.decompress),
+        ('.xz', lzma.compress, lzma.decompress),
+        (
+            '.zst',
+            zstandard.ZstdCompressor().compress,
+            zstandard.ZstdDecompressor().decompressobj().decompress),
+    ]
+    for extension, compress, decompress in cases:
+      with self.subTest(extension=extension):
+        url = self.fs.join(self.tmpdir, 'written' + extension)
+        with self.fs.create(url) as f:
+          f.write(data)
+        _, path = self.fs._parse_url(url)
+        self.assertEqual(
+            data, decompress(self._fake_hdfs.files[path].saved_data))
+
+        # Read a file that was not written by Beam.
+        url = self.fs.join(self.tmpdir, 'external' + extension)
+        _, path = self.fs._parse_url(url)
+        with self._fake_hdfs.write(path) as f:
+          f.write(compress(data))
+        with self.fs.open(url) as f:
+          self.assertEqual(data, f.read(len(data)))
+
+  def test_explicit_compression_type(self):
+    data = b'abc' * 10
+    url = self.fs.join(self.tmpdir, 'no_extension')
+    with self.fs.create(url, compression_type=CompressionTypes.BZIP2) as f:
+      f.write(data)
+    _, path = self.fs._parse_url(url)
+    self.assertEqual(
+        data, bz2.decompress(self._fake_hdfs.files[path].saved_data))
+    with self.fs.open(url, compression_type=CompressionTypes.BZIP2) as f:
+      self.assertEqual(data, f.read(len(data)))
 
   def test_random_read_large_file(self):
     # this tests HdfsDownloader.get_range() works properly with
