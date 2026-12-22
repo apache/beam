@@ -210,7 +210,7 @@ jobs:
       - prepare_gcs
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, release]
-    if: needs.check_env_variables.outputs.gcp-variables-set == 'true'
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
     steps:
       - name: Download compressed sources from artifacts
         uses: actions/download-artifact@v8
