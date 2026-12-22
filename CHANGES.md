@@ -144,6 +144,7 @@
 
 ## Bugfixes
 
+* (Python) HDFS files are now written and read with the compression type given or detected from the file extension, instead of always gzip. Files that earlier versions wrote to HDFS as `.bz2`, `.deflate`, `.xz`, `.lzma`, `.zst` or `.zstd` contain gzip data; read them with `compression_type=CompressionTypes.GZIP` ([#42468](https://github.com/apache/beam/issues/42468)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
 * (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
