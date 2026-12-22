@@ -546,10 +546,9 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
 
   @Override
   public void close() throws Exception {
-    try {
+    // Unlike a finally block, this does not let a cleanup failure hide the original one.
+    try (Closeable ignored = combiner::close) {
       super.close();
-    } finally {
-      combiner.close();
     }
   }
 

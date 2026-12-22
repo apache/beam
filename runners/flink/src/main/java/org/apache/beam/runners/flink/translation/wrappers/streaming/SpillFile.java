@@ -106,12 +106,10 @@ final class SpillFile implements Closeable {
   @Override
   public void close() throws IOException {
     closed = true;
-    try {
+    try (Closeable ignored = writer::closeAndDelete) {
       if (readChannel != null) {
         readChannel.close();
       }
-    } finally {
-      writer.closeAndDelete();
     }
   }
 
