@@ -43,10 +43,12 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -168,6 +170,64 @@ public class LazyKvWindowedValueTest implements Serializable {
     // Same result once the value has been decoded.
     lazy.getValue();
     assertArrayEquals(expected, lazy.getEncodedKey());
+  }
+
+  @Test
+  public void encodedSizeIsKnownUntilTheValueIsDecoded() throws IOException {
+    LazyKvWindowedValue<String, List<String>> lazy = lazy(GLOBAL_CODER, GLOBAL_VALUE);
+    int recordSize = CoderUtils.encodeToByteArray(GLOBAL_CODER, GLOBAL_VALUE).length;
+
+    assertThat(lazy.encodedSize(), is(recordSize));
+    lazy.getEncodedKey();
+    assertThat(lazy.encodedSize(), is(recordSize));
+
+    lazy.getValue();
+    assertThat(lazy.encodedSize(), is(-1));
+  }
+
+  @Test
+  public void writesTheEncodedValueUntilItIsDecoded() throws IOException {
+    for (boolean readKeyFirst : new boolean[] {false, true}) {
+      LazyKvWindowedValue<String, List<String>> lazy = lazy(INTERVAL_CODER, INTERVAL_VALUE);
+      if (readKeyFirst) {
+        lazy.getEncodedKey();
+      }
+      DataOutputSerializer out = new DataOutputSerializer(64);
+      assertThat(lazy.writeEncodedValueTo(out), is(true));
+      assertThat(VALUE_CODER_CALLS.get(), is(0));
+
+      // The format is the one of a length-prefixed serializer for the values alone.
+      assertThat(
+          new LengthPrefixedCoderTypeSerializer<>(KV_CODER.getValueCoder(), false)
+              .deserialize(new DataInputDeserializer(out.getCopyOfBuffer())),
+          is(INTERVAL_VALUE.getValue().getValue()));
+      // Writing the value does not consume it.
+      assertThat(lazy.getValue(), is(INTERVAL_VALUE.getValue()));
+
+      out.clear();
+      assertThat(lazy.writeEncodedValueTo(out), is(false));
+      assertThat(out.length(), is(0));
+    }
+  }
+
+  @Test
+  public void writesValuesEncodedAsZeroBytes() throws IOException {
+    LengthPrefixedCoderTypeSerializer<WindowedValue<KV<String, Void>>> serializer =
+        new LengthPrefixedCoderTypeSerializer<>(
+            WindowedValues.getFullCoder(
+                KvCoder.of(StringUtf8Coder.of(), VoidCoder.of()), GlobalWindow.Coder.INSTANCE),
+            false,
+            true);
+    WindowedValue<KV<String, Void>> value =
+        WindowedValues.valueInGlobalWindow(KV.of("key", (Void) null));
+    LazyKvWindowedValue<?, ?> lazy =
+        (LazyKvWindowedValue<?, ?>)
+            serializer.deserialize(new DataInputDeserializer(serialize(serializer, value)));
+
+    DataOutputSerializer out = new DataOutputSerializer(64);
+    assertThat(lazy.writeEncodedValueTo(out), is(true));
+    // Only the length prefix, which is 0.
+    assertArrayEquals(new byte[4], out.getCopyOfBuffer());
   }
 
   @Test

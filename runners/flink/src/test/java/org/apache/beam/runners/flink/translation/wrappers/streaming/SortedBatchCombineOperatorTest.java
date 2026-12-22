@@ -22,8 +22,10 @@ import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonList;
 import static org.apache.beam.runners.flink.translation.wrappers.streaming.StreamRecordStripper.stripStreamRecordFromWindowedValue;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.core.Is.is;
@@ -53,6 +55,7 @@ import org.apache.beam.runners.flink.FlinkPipelineOptions;
 import org.apache.beam.runners.flink.FlinkRunner;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.runners.flink.translation.types.CoderTypeSerializer;
+import org.apache.beam.runners.flink.translation.types.DiskBackedIterable;
 import org.apache.beam.runners.flink.translation.types.LazyKvWindowedValue;
 import org.apache.beam.runners.flink.translation.types.LengthPrefixedCoderTypeSerializer;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.DoFnOperator.MultiOutputOutputManagerFactory;
@@ -602,6 +605,69 @@ public class SortedBatchCombineOperatorTest {
     }
   }
 
+  private static WindowedValue<KV<Long, Iterable<String>>> lazyElement(
+      LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer,
+      long key,
+      String value)
+      throws IOException {
+    DataOutputSerializer out = new DataOutputSerializer(64);
+    serializer.serialize(element(key, singletonList(value), 0), out);
+    return serializer.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+  }
+
+  @Test
+  public void operatorSpillsLazyRecordsWithoutDecodingThem() throws Exception {
+    CountingStringCoder valueCoder = new CountingStringCoder();
+    FullWindowedValueCoder<KV<Long, Iterable<String>>> windowedCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(VarLongCoder.of(), IterableCoder.of(valueCoder)),
+            GlobalWindow.Coder.INSTANCE);
+    LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+        new LengthPrefixedCoderTypeSerializer<>(windowedCoder, false, true);
+    int recordSize = ((LazyKvWindowedValue<?, ?>) lazyElement(serializer, 1L, "a0")).encodedSize();
+
+    // The second record of a key only reaches the threshold if the size of the first one counts.
+    KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey,
+            WindowedValue<KV<Long, Iterable<String>>>,
+            WindowedValue<KV<Long, Iterable<String>>>>
+        harness =
+            harness(
+                sortedOperator(
+                    new SortedBatchCombineOperator.BufferingCombiner<>(
+                        IterableCoder.of(valueCoder), 2L * recordSize, Integer.MAX_VALUE),
+                    TimestampCombiner.END_OF_WINDOW,
+                    options()));
+    harness.setup(new CoderTypeSerializer<>(windowedCoder, false));
+    harness.open();
+
+    for (String value : Arrays.asList("a0", "a1", "a2")) {
+      harness.processElement(lazyElement(serializer, 1L, value), 0);
+    }
+    for (String value : Arrays.asList("b0", "b1", "b2")) {
+      harness.processElement(lazyElement(serializer, 2L, value), 0);
+    }
+    harness.endInput();
+    // Only the first record of each key is decoded.
+    assertThat(valueCoder.decodes.get(), is(2));
+
+    List<KV<Long, Iterable<String>>> groups = new ArrayList<>();
+    for (Object o : stripStreamRecordFromWindowedValue(harness.getOutput())) {
+      groups.add(((WindowedValue<KV<Long, Iterable<String>>>) o).getValue());
+    }
+    assertThat(groups.size(), is(2));
+    assertThat(groups.get(0).getKey(), is(1L));
+    assertThat(groups.get(0).getValue(), instanceOf(DiskBackedIterable.class));
+    assertThat(groups.get(0).getValue(), contains("a0", "a1", "a2"));
+    assertThat(groups.get(1).getKey(), is(2L));
+    assertThat(groups.get(1).getValue(), instanceOf(DiskBackedIterable.class));
+    assertThat(groups.get(1).getValue(), contains("b0", "b1", "b2"));
+
+    // Closing the operator releases the spilled values.
+    harness.close();
+    assertThrows(IllegalStateException.class, () -> groups.get(0).getValue().iterator());
+  }
+
   /** Values that exceed the write buffers of a {@link SpillFile}. */
   private static List<String> largeValues(String key) {
     List<String> values = new ArrayList<>();
@@ -618,6 +684,30 @@ public class SortedBatchCombineOperatorTest {
       combiner.add(singletonList(value), options());
     }
     return combiner.finish(options());
+  }
+
+  @Test
+  public void smallSpillDoesNotAffectTheNextOne() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-multi-key-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      // Fits in the first write buffer, while the next key needs all of them more than once.
+      Iterable<String> small = spill(combiner, Arrays.asList("a", "b", "c"));
+      Iterable<String> large = spill(combiner, largeValues("d"));
+
+      assertThat(small, instanceOf(DiskBackedIterable.class));
+      assertThat(Lists.newArrayList(large), is(largeValues("d")));
+      assertThat(Lists.newArrayList(small), is(Arrays.asList("a", "b", "c")));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
   }
 
   @Test
