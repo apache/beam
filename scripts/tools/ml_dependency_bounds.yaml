@@ -86,6 +86,10 @@ sites:
     section: "'torch':\\s*\\[[^\\]]*\\]"
     pattern: '(?<![\w-])(?P<req>torch>=[0-9.]+,<[0-9.]+)'
     role: high
+    max_exclusive: '2.16.0'
+    hold_reason: >-
+      PyTorch 2.16 removed torch.jit.script, and Beam still uses TorchScript
+      in pytorch_inference.py and pytorch_inference_test.py.
 
   - id: setup_torch_transformers_extra
     file: sdks/python/setup.py

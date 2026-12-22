@@ -62,12 +62,15 @@ README_URL = (
 
 PR_REVIEW_SENTENCE = (
     'This PR was created by automation and has not been reviewed by a human '
-    'yet. The workflow dispatches the Python PostCommit workflows on this '
-    'branch, but GitHub Actions does not run the pull_request PreCommit '
-    'checks (for example PreCommit Python and PreCommit Python ML) by '
-    'default. To review: (1) check the bound changes look right, (2) close '
-    'and reopen the PR so the PreCommit checks run, (3) approve/merge only if '
-    'the PostCommit and PreCommit checks pass.')
+    'yet. The workflow updates the Python PostCommit trigger files so those '
+    'suites run on this pull request and appear on the Checks tab. GitHub may '
+    'require a maintainer to approve workflow runs for bot-created pull '
+    'requests. To review: (1) check the bound changes look right, (2) approve '
+    'workflow runs if GitHub asks, (3) approve/merge only if the PostCommit '
+    'and PreCommit checks pass.')
+
+TRIGGER_COMMENT = (
+    'Modify this file in a trivial way to cause this test suite to run.')
 
 TOKENIZERS_NOTE = (
     'tokenizers is capped below 0.22/0.23 in ml_base_core because the CLIP '
@@ -461,6 +464,56 @@ def render_pr_body(report: Report) -> str:
   return '\n'.join(lines) + '\n'
 
 
+def trigger_file_for_workflow(workflow: str) -> str:
+  name = Path(workflow).name
+  if name.endswith('.yml'):
+    stem = name[:-4]
+  elif name.endswith('.yaml'):
+    stem = name[:-5]
+  else:
+    raise ValueError(f'Not a workflow file: {workflow}')
+  return f'.github/trigger_files/{stem}.json'
+
+
+def _next_modification(value) -> int:
+  if isinstance(value, bool) or value is None:
+    return 1
+  if isinstance(value, int):
+    return value + 1
+  if isinstance(value, str):
+    try:
+      return int(value) + 1
+    except ValueError:
+      return 1
+  return 1
+
+
+def touch_trigger_file(path: Path) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  data = {}
+  if path.exists():
+    raw = path.read_text(encoding='utf-8').strip()
+    if raw:
+      loaded = json.loads(raw)
+      if not isinstance(loaded, dict):
+        raise ValueError(f'Trigger file must be a JSON object: {path}')
+      data = loaded
+  data['modification'] = _next_modification(data.get('modification'))
+  if 'comment' not in data:
+    data['comment'] = TRIGGER_COMMENT
+  path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+
+
+def touch_postcommit_triggers(repo_root: Path,
+                              workflows: list[str]) -> list[Path]:
+  touched = []
+  for workflow in workflows:
+    path = repo_root / trigger_file_for_workflow(workflow)
+    touch_trigger_file(path)
+    touched.append(path)
+  return touched
+
+
 def main(argv: Optional[list[str]] = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   scripts_dir = Path(__file__).resolve().parent
@@ -477,7 +530,18 @@ def main(argv: Optional[list[str]] = None) -> int:
       '--pr-body-file',
       type=Path,
       help='Write the pull request body to this file.')
+  parser.add_argument(
+      '--touch-triggers',
+      nargs='+',
+      metavar='WORKFLOW',
+      help='Increment PostCommit trigger files for these workflow paths.')
   args = parser.parse_args(argv)
+
+  if args.touch_triggers:
+    repo_root = args.repo_root.resolve()
+    for path in touch_postcommit_triggers(repo_root, args.touch_triggers):
+      print(f'TOUCH {path.relative_to(repo_root).as_posix()}')
+    return 0
 
   sites, renames = load_config(args.config)
   updater = BoundsUpdater(args.repo_root, sites, renames)

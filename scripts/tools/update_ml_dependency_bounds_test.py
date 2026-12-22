@@ -17,6 +17,7 @@
 
 """Tests for update_ml_dependency_bounds.py. No network access is needed."""
 
+import json
 import os
 import sys
 import tempfile
@@ -262,14 +263,27 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
     self.assertIn("'torch==2.8.0+cpu'", self.read('sdks/python/setup.py'))
 
   def test_site_below_ceiling_stops_at_ceiling(self):
-    sites, renames = bounds.load_config(CONFIG)
-    selected = [s for s in sites if s.id == 'setup_torch_torch_extra']
-    selected[0].max_exclusive = '2.16.0'
-    updater = bounds.BoundsUpdater(
-        self.root, selected, renames, fake_pypi({'torch': ['2.17.0']}))
-    report = updater.run()
+    # setup_torch_torch_extra is capped at <2.16.0 because PyTorch 2.16
+    # removed torch.jit.script.
+    report = self.run_updates(['setup_torch_torch_extra'],
+                              {'torch': ['2.17.0']})
     self.assertEqual([c.new for c in report.changes], ['torch>=2.3.0,<2.16.0'])
-    self.assertEqual(len(report.holds), 1)
+    self.assertEqual([h.site for h in report.holds],
+                     ['setup_torch_torch_extra'])
+    self.assertIn('torch.jit.script', report.holds[0].reason)
+
+  def test_torch_extra_holds_when_already_at_216_ceiling(self):
+    bounds.write_text(
+        self.root / 'sdks/python/setup.py',
+        SETUP_PY.replace(
+            "'torch': ['torch>=2.3.0,<2.15.0']",
+            "'torch': ['torch>=2.3.0,<2.16.0']"))
+    report = self.run_updates(['setup_torch_torch_extra'],
+                              {'torch': ['2.16.1', '2.17.0']})
+    self.assertEqual(report.changes, [])
+    self.assertEqual([h.site for h in report.holds],
+                     ['setup_torch_torch_extra'])
+    self.assertIn('torch.jit.script', report.holds[0].reason)
 
   def test_pytorch_high_factor_and_tasks_rename_together(self):
     report = self.run_updates([
@@ -469,7 +483,10 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
         {'torch': ['2.15.1']})
     body = bounds.render_pr_body(report)
     self.assertIn('has not been reviewed by a human yet', body)
-    self.assertIn('close and reopen the PR', body)
+    self.assertIn('Python PostCommit trigger files', body)
+    self.assertIn('approve workflow runs if GitHub asks', body)
+    self.assertNotIn('close and reopen the PR', body)
+    self.assertNotIn('dispatches the Python PostCommit', body)
     self.assertIn('Do not merge this PR while tests are failing.', body)
     self.assertIn(bounds.README_URL, body)
     self.assertIn('torch>=2.3.0,<2.15.0 -> torch>=2.3.0,<2.16.0', body)
@@ -483,6 +500,85 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
     body = bounds.render_pr_body(report)
     self.assertIn('tokenizers is capped below 0.22/0.23', body)
     self.assertIn('CLIP', body)
+
+  def test_touch_trigger_increments_existing_modification(self):
+    trigger_dir = self.root / '.github' / 'trigger_files'
+    trigger_dir.mkdir(parents=True)
+    path = trigger_dir / 'beam_PostCommit_Python_Dependency.json'
+    path.write_text(
+        '{\n'
+        '  "comment": "Modify this file in a trivial way to cause this '
+        'test suite to run",\n'
+        '  "modification": 14\n'
+        '}\n',
+        encoding='utf-8')
+    bounds.touch_postcommit_triggers(
+        self.root, ['.github/workflows/beam_PostCommit_Python_Dependency.yml'])
+    data = json.loads(path.read_text(encoding='utf-8'))
+    self.assertEqual(data['modification'], 15)
+    self.assertIn('comment', data)
+
+  def test_touch_trigger_creates_missing_file(self):
+    bounds.touch_postcommit_triggers(
+        self.root,
+        ['.github/workflows/beam_PostCommit_Python_Nexmark_Direct.yml'])
+    path = (
+        self.root / '.github' / 'trigger_files' /
+        'beam_PostCommit_Python_Nexmark_Direct.json')
+    data = json.loads(path.read_text(encoding='utf-8'))
+    self.assertEqual(data['modification'], 1)
+    self.assertEqual(data['comment'], bounds.TRIGGER_COMMENT)
+
+  def test_touch_trigger_preserves_extra_keys_and_empty_object(self):
+    trigger_dir = self.root / '.github' / 'trigger_files'
+    trigger_dir.mkdir(parents=True)
+    empty = trigger_dir / 'beam_PostCommit_Python_MongoDBIO_IT.json'
+    empty.write_text('{}\n', encoding='utf-8')
+    extra = trigger_dir / 'beam_PostCommit_Python.json'
+    extra.write_text(
+        '{\n  "modification": 5,\n  "pr": "37360"\n}\n', encoding='utf-8')
+    bounds.touch_postcommit_triggers(
+        self.root,
+        [
+            'beam_PostCommit_Python_MongoDBIO_IT.yml',
+            'beam_PostCommit_Python.yml',
+        ])
+    empty_data = json.loads(empty.read_text(encoding='utf-8'))
+    extra_data = json.loads(extra.read_text(encoding='utf-8'))
+    self.assertEqual(empty_data['modification'], 1)
+    self.assertEqual(empty_data['comment'], bounds.TRIGGER_COMMENT)
+    self.assertEqual(extra_data['modification'], 6)
+    self.assertEqual(extra_data['pr'], '37360')
+
+  def test_touch_triggers_cli_does_not_edit_dependency_files(self):
+    before = self.read('sdks/python/setup.py')
+    rc = bounds.main([
+        '--repo-root',
+        str(self.root),
+        '--touch-triggers',
+        '.github/workflows/beam_PostCommit_Python.yml',
+    ])
+    self.assertEqual(rc, 0)
+    self.assertEqual(self.read('sdks/python/setup.py'), before)
+    path = (
+        self.root / '.github' / 'trigger_files' / 'beam_PostCommit_Python.json')
+    self.assertTrue(path.exists())
+
+  def test_missing_python_postcommit_trigger_files_exist(self):
+    root = SCRIPTS_DIR.parents[1]
+    for name in ('beam_PostCommit_Python_Examples_Direct.json',
+                 'beam_PostCommit_Python_Nexmark_Direct.json'):
+      self.assertTrue((root / '.github' / 'trigger_files' / name).is_file())
+
+  def test_workflow_uses_trigger_files_not_postcommit_dispatch(self):
+    workflow = (
+        SCRIPTS_DIR.parents[1] / '.github' / 'workflows' /
+        'update_ml_dependency_bounds.yml').read_text(encoding='utf-8')
+    self.assertIn('--touch-triggers', workflow)
+    self.assertIn('gemini_code_review.yml', workflow)
+    self.assertIn('actions: write', workflow)
+    self.assertNotIn('gh workflow run "$wf"', workflow)
+    self.assertNotIn('workflow_dispatch` runs do not appear', workflow)
 
   def test_config_matches_repository_files(self):
     sites, renames = bounds.load_config(CONFIG)
