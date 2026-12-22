@@ -365,8 +365,12 @@ class RustSdkBuildTest {
     assertTrue(project.tasks.named('clippy').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('rustdocCheck').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('checkFeatures').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('testWorkspace').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('testDoctests').get() instanceof RustSdkBuild.CargoExecTask)
+    assertEquals(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures'], BeamRustPlugin.CHECK_TASKS)
+    BeamRustPlugin.CHECK_TASKS.each { String name -> assertTrue(project.tasks.names.contains(name)) }
 
     assertEquals(['cargo', 'fmt'], ((Exec) project.tasks.named('fmt').get()).commandLine)
     assertEquals(['cargo', 'fmt', '--check'], ((Exec) project.tasks.named('fmtCheck').get()).commandLine)
@@ -386,9 +390,27 @@ class RustSdkBuildTest {
     Set<String> clippyAfter = clippyTask.mustRunAfter.getDependencies(clippyTask).collect { Task t -> t.name } as Set
     assertTrue(clippyAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'cleanWorkspace', 'cleanSdk']))
 
+    Task rustdocTask = project.tasks.named('rustdocCheck').get()
+    Set<String> rustdocAfter =
+        rustdocTask.mustRunAfter.getDependencies(rustdocTask).collect { Task t -> t.name } as Set
+    assertTrue(rustdocAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'cleanWorkspace', 'cleanSdk']))
+
+    Task checkFeaturesTask = project.tasks.named('checkFeatures').get()
+    Set<String> checkFeaturesAfter =
+        checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
+    assertTrue(checkFeaturesAfter.containsAll(
+        ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
+
     Task buildTask = project.tasks.named('buildWorkspace').get()
     Set<String> buildAfter = buildTask.mustRunAfter.getDependencies(buildTask).collect { Task t -> t.name } as Set
-    assertTrue(buildAfter.containsAll(['clippy', 'clippyFix', 'clippyLintReport', 'fmt']))
+    assertTrue(buildAfter.containsAll(
+        ['clippy', 'clippyFix', 'clippyLintReport', 'rustdocCheck', 'checkFeatures', 'fmt']))
+
+    ['testWorkspace', 'testDoctests'].each { String name ->
+      Task testTask = project.tasks.named(name).get()
+      Set<String> testAfter = testTask.mustRunAfter.getDependencies(testTask).collect { Task t -> t.name } as Set
+      assertTrue(testAfter.containsAll(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures', 'buildWorkspace']))
+    }
 
     Task cleanSdkTask = project.tasks.named('cleanSdk').get()
     Set<String> cleanSdkAfter =

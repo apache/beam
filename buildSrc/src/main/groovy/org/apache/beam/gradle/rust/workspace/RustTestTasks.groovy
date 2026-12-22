@@ -41,8 +41,11 @@ class RustTestTasks {
     'cleanWorkspace',
     'cleanSdk',
     'fmt',
+    'fmtCheck',
     'clippyFix',
     'clippy',
+    'rustdocCheck',
+    'checkFeatures',
     'clippyLintReport',
     'buildWorkspace',
   ]

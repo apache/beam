@@ -28,7 +28,8 @@ import org.gradle.process.ExecResult
 import org.gradle.process.ExecSpec
 
 /**
- * Member crates of the Cargo workspace and which crates have targets with doctests enabled.
+ * Member crates of the Cargo workspace, their doctestable targets, and their feature-gated library
+ * targets.
  *
  * <p>Tasks load this metadata at execution time from {@code cargo metadata --no-deps
  * --format-version 1} so Java-only builds can configure {@code :sdks:rust} without a Rust
@@ -41,21 +42,31 @@ class CargoWorkspace {
   private static final Set<String> DOCTESTABLE_TARGET_KINDS =
       Collections.unmodifiableSet(['lib', 'rlib', 'proc-macro'] as Set<String>)
 
+  /** Target kinds that {@code cargo clippy --lib} checks, matching Cargo's {@code Target::is_lib()}. */
+  private static final Set<String> LIBRARY_TARGET_KINDS =
+      Collections.unmodifiableSet(['lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'] as Set<String>)
+
   /** The directory of each member crate, by package name. */
   final Map<String, File> crateDir
   /** Member package names in sorted order. */
   final List<String> packages
   /** Member packages that have at least one target with doctests enabled. */
   private final Set<String> doctestPackages
+  /** Member packages that have a library target and at least one Cargo feature. */
+  private final Set<String> featureLibPackages
 
   @PackageScope
-  CargoWorkspace(Map<String, File> crateDirs, Collection<String> doctestPkgs) {
+  CargoWorkspace(
+      Map<String, File> crateDirs,
+      Collection<String> doctestPkgs,
+      Collection<String> featureLibPkgs = Collections.emptyList()) {
     List<String> sortedNames = crateDirs.keySet().toList().sort()
     Map<String, File> orderedDirs = new LinkedHashMap<>()
     sortedNames.each { String name -> orderedDirs[name] = crateDirs[name] }
     crateDir = Collections.unmodifiableMap(orderedDirs)
     packages = Collections.unmodifiableList(sortedNames)
     doctestPackages = Collections.unmodifiableSet(new LinkedHashSet<String>(doctestPkgs))
+    featureLibPackages = Collections.unmodifiableSet(new LinkedHashSet<String>(featureLibPkgs))
   }
 
   /** Returns whether {@code pkg} has a target that accepts {@code cargo test --doc}. */
@@ -66,6 +77,16 @@ class CargoWorkspace {
   /** Returns whether at least one workspace crate outside {@code excluded} accepts {@code cargo test --doc}. */
   boolean hasAnyDoctests(Collection<String> excluded) {
     return doctestPackages.any { String pkg -> !(pkg in excluded) }
+  }
+
+  /** Returns whether {@code pkg} is a library crate with at least one Cargo feature. */
+  boolean hasFeatureLibrary(String pkg) {
+    return pkg in featureLibPackages
+  }
+
+  /** Returns sorted library crates outside {@code excluded} that define at least one Cargo feature. */
+  List<String> featureLibraryPackages(Collection<String> excluded) {
+    return packages.findAll { String pkg -> (pkg in featureLibPackages) && !(pkg in excluded) }
   }
 
   /** Runs {@code cargo metadata --no-deps --format-version 1} in {@code rustDir} and parses it. */
@@ -126,6 +147,19 @@ class CargoWorkspace {
     return asStringList(target['kind']).any { String kind -> kind in DOCTESTABLE_TARGET_KINDS }
   }
 
+  private static boolean isLibraryTarget(Object rawTarget) {
+    if (!(rawTarget instanceof Map)) {
+      return false
+    }
+    Map<?, ?> target = (Map<?, ?>) rawTarget
+    return asStringList(target['kind']).any { String kind -> kind in LIBRARY_TARGET_KINDS }
+  }
+
+  private static boolean hasFeatures(Map<?, ?> pkg) {
+    Object rawFeatures = pkg['features']
+    return (rawFeatures instanceof Map) && !((Map<?, ?>) rawFeatures).isEmpty()
+  }
+
   /** Parses {@code cargo metadata --no-deps --format-version 1} JSON into a {@link CargoWorkspace}. */
   static CargoWorkspace fromMetadataJson(String rawJson) {
     Map<?, ?> root = parseRootObject(rawJson)
@@ -137,6 +171,7 @@ class CargoWorkspace {
         : Collections.emptyList()
     Map<String, File> dirs = new LinkedHashMap<>()
     Set<String> doctests = new LinkedHashSet<>()
+    Set<String> featureLibs = new LinkedHashSet<>()
     rawPackages.each { Object entry ->
       if (!(entry instanceof Map)) {
         return
@@ -162,7 +197,10 @@ class CargoWorkspace {
       if (targets.any { Object t -> isDoctestableTarget(t) }) {
         doctests.add(name)
       }
+      if (hasFeatures(pkg) && targets.any { Object t -> isLibraryTarget(t) }) {
+        featureLibs.add(name)
+      }
     }
-    return new CargoWorkspace(dirs, doctests)
+    return new CargoWorkspace(dirs, doctests, featureLibs)
   }
 }

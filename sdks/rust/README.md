@@ -42,7 +42,7 @@ Run builds through Gradle, like the rest of the Beam repository:
 ```bash
 ./gradlew :sdks:rust:build   # Compile all crates
 ./gradlew :sdks:rust:test    # Run all tests (one crate: -Ppkg=<crate>)
-./gradlew :sdks:rust:check   # rustfmt --check + clippy -D warnings
+./gradlew :sdks:rust:check   # rustfmt --check, clippy -D warnings, rustdocCheck, and checkFeatures
 ./gradlew :sdks:rust:fmt     # Apply formatting
 ```
 
