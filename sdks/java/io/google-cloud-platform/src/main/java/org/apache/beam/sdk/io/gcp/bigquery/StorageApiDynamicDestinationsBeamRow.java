@@ -32,6 +32,7 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 
 /** Storage API DynamicDestinations used when the input is a Beam Row. */
 class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Object>
@@ -117,6 +118,16 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
@@ -140,7 +151,9 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       return StorageApiWritePayload.of(
           payloadBytes,
           null,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp,
+          null);
     }
 
     @Override

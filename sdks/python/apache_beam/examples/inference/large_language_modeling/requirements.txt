@@ -17,5 +17,5 @@
 # under the License
 
 torch==2.13.0
-transformers==5.10.0
+transformers==5.25.0
 sentencepiece==0.2.1

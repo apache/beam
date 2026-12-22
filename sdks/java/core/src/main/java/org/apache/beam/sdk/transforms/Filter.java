@@ -18,7 +18,10 @@
 package org.apache.beam.sdk.transforms;
 
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.util.NameUtils.NameOverride;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * {@code PTransform}s for filtering from a {@code PCollection} the elements satisfying a predicate,
@@ -200,19 +203,34 @@ public class Filter<T> extends PTransform<PCollection<T>, PCollection<T>> {
 
   @Override
   public PCollection<T> expand(PCollection<T> input) {
-    return input
-        .apply(
-            ParDo.of(
-                new DoFn<T, T>() {
-                  @ProcessElement
-                  public void processElement(@Element T element, OutputReceiver<T> r)
-                      throws Exception {
-                    if (predicate.apply(element)) {
-                      r.output(element);
-                    }
-                  }
-                }))
-        .setCoder(input.getCoder());
+    return input.apply(ParDo.of(new FilterDoFn<>(predicate))).setCoder(input.getCoder());
+  }
+
+  private static final class FilterDoFn<T> extends DoFn<T, T>
+      implements DirectWindowedElementFn<T, T>, NameOverride {
+    private final ProcessFunction<T, Boolean> pred;
+
+    private FilterDoFn(ProcessFunction<T, Boolean> pred) {
+      this.pred = pred;
+    }
+
+    @Override
+    public String getNameOverride() {
+      return "Anonymous";
+    }
+
+    @ProcessElement
+    public void processElement(@Element T element, OutputReceiver<T> r) throws Exception {
+      if (pred.apply(element)) {
+        r.output(element);
+      }
+    }
+
+    // Optimized path that runner can take advantage of to keep fusion call chains short.
+    @Override
+    public @Nullable WindowedValue<T> processElementDirect(WindowedValue<T> elem) throws Exception {
+      return pred.apply(elem.getValue()) ? elem : null;
+    }
   }
 
   @Override

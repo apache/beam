@@ -49,7 +49,7 @@ Beam also provides local runners:
 
 * Java Direct Runner; Python FnApiRunner: These runners are for local debugging purposes and are not intended for any production use. These runners run in an in-process JVM or Python process and do not have a security model defined.
 
-* [**Prism Runner**](/documentation/runners/prism/): A single-node runner that can be run standalone for local development and testing. When running in standalone mode, Prism exposes a gRPC JobManagement endpoint and an HTTP Web UI (bound to `localhost` by default) without built-in authentication, authorization, or TLS encryption, and executes submitted pipeline code on the host machine (via local processes or Docker containers) with the privileges of the Prism process. Users are expected to run Prism in a trusted local environment and must not expose its endpoints to untrusted networks. However, vulnerabilities in Prism that allow unintended remote access, cross-site scripting (XSS)/cross-site request forgery (CSRF) via the Web UI, or unauthorized host file access beyond intended job execution are in scope.
+* [**Prism Runner**](/documentation/runners/prism/): A single-node runner that can be run standalone for local development and testing. When running in standalone mode, Prism exposes a gRPC JobManagement endpoint and an HTTP Web UI (bound to `localhost` by default) without built-in authentication, authorization, or TLS encryption, and executes submitted pipeline code on the host machine (via local processes or Docker containers) with the privileges of the Prism process. Users are expected to run Prism in a trusted local environment and must not expose its endpoints to untrusted networks. Because Prism is a local development tool with no authentication model, issues that only affect local development workflows (such as viewing job metadata or cancelling local test jobs via the Web UI) or require exposing Prism to untrusted networks are out of scope. Vulnerabilities in Prism that allow unauthorized host code execution or unauthorized host file access beyond intended local job execution remain in scope.
 
 **The staging location is trusted and protecting it is the user's responsibility.** The staging location is referenced across runners. It acts as the storage for pipeline logic and dependencies. While Beam provides file integrity checks for staged artifacts, it is the user's responsibility to protect access to the staging location.
 
@@ -71,7 +71,7 @@ The table below is intended for security researchers and enterprise security tea
 | Scenario | Security boundary | Notes |
 | --- | --- | --- |
 | Unauthenticated access to the runner worker | Runner’s security model | Depends on the runner; report to the runner provider |
-| Unauthenticated access to the host machine using Prism Runner | In scope | Prism runner has a basic security model |
+| Unauthenticated remote code execution or unauthorized host file access via Prism Runner (in its default local configuration) | In scope | Prism is a local dev runner; local-only Web UI actions (e.g., viewing job metadata or cancelling jobs) are out of scope |
 | Code execution via unsafe deserialization (or other mechanism) of input data where no Beam-level control exists to prevent it | In scope | Vulnerability – report it |
 | SQL injection via unsafe parsing of input data where no Beam-level control exists to prevent it | In scope | Vulnerability – report it |
 | Existing nomenclature, documentation, and logic expose risk of supply-chain attack | **Depends** | See notes below |
