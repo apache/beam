@@ -805,6 +805,7 @@ class SetupTest(unittest.TestCase):
 
   @parameterized.expand([
       ('http://acct.blob.core.windows.net', False),
+      ('http://example.com\\@localhost', False),
       ('https://acct.blob.core.windows.net', True),
       ('http://127.0.0.1:10000/devstoreaccount1', True),
   ])

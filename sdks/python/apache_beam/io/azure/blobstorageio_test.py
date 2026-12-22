@@ -154,6 +154,14 @@ class TestBlobStorageIOConnectionString(unittest.TestCase):
       (
           'opaque_https_uri',
           'BlobEndpoint=https:acct.blob.core.windows.net;AccountName=acct;'),
+      (
+          'backslash_userinfo_blob_endpoint',
+          'BlobEndpoint=http://example.com\\@127.0.0.1:10000/devstoreaccount1;'
+          'AccountName=a;'),
+      (
+          'backslash_userinfo_dev_proxy',
+          'UseDevelopmentStorage=true;'
+          'DevelopmentStorageProxyUri=http://example.com\\@localhost;'),
   ])
   def test_rejects_non_https_remote_connection_string(self, _, conn_str):
     options = PipelineOptions(['--azure_connection_string=' + conn_str])
@@ -206,11 +214,15 @@ class TestBlobStorageIOConnectionString(unittest.TestCase):
       mock_client.from_connection_string.assert_called_once_with(
           conn_str=conn_str)
 
-  def test_rejects_non_https_remote_blob_service_endpoint(self):
-    options = PipelineOptions([
-        '--blob_service_endpoint=http://acct.blob.core.windows.net',
-    ])
-    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+  @parameterized.expand([
+      ('http_remote', 'http://acct.blob.core.windows.net'),
+      ('backslash_userinfo', 'http://example.com\\@localhost'),
+  ])
+  def test_rejects_non_https_remote_blob_service_endpoint(self, _, endpoint):
+    options = PipelineOptions(['--blob_service_endpoint=' + endpoint])
+    with mock.patch.dict(
+        os.environ, {'AZURE_STORAGE_CONNECTION_STRING': ''}), \
+         mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
          mock.patch.object(
              blobstorageio, 'BlobServiceClient', create=True) as mock_client:
       with self.assertRaises(ValueError):
@@ -223,7 +235,9 @@ class TestBlobStorageIOConnectionString(unittest.TestCase):
   ])
   def test_accepts_https_and_loopback_blob_service_endpoint(self, _, endpoint):
     options = PipelineOptions(['--blob_service_endpoint=' + endpoint])
-    with mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
+    with mock.patch.dict(
+        os.environ, {'AZURE_STORAGE_CONNECTION_STRING': ''}), \
+         mock.patch.object(blobstorageio, 'AZURE_DEPS_INSTALLED', True), \
          mock.patch.object(blobstorageio.auth, 'get_service_credentials',
                            return_value=None), \
          mock.patch.object(

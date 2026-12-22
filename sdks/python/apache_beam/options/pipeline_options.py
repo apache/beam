@@ -1521,18 +1521,18 @@ class AzureOptions(PipelineOptions):
   @staticmethod
   def validate_endpoint_url(endpoint):
     """Returns an error message if endpoint is not HTTPS or loopback HTTP."""
+    error = (
+        'Azure storage endpoint must use https:// '
+        '(or http:// on a loopback host for local development).')
     try:
       parsed = urlparse(endpoint)
     except ValueError:
-      return (
-          'Azure storage endpoint must use https:// '
-          '(or http:// on a loopback host for local development).')
+      return error
     scheme = parsed.scheme.lower()
-    if not ((scheme == 'https' and parsed.hostname) or
-            (scheme == 'http' and _is_loopback_host(parsed.hostname))):
-      return (
-          'Azure storage endpoint must use https:// '
-          '(or http:// on a loopback host for local development).')
+    if ('@' in parsed.netloc or '\\' in parsed.netloc or
+        not ((scheme == 'https' and parsed.hostname) or
+             (scheme == 'http' and _is_loopback_host(parsed.hostname)))):
+      return error
     return None
 
   @staticmethod
