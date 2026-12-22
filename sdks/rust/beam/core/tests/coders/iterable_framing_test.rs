@@ -47,7 +47,7 @@ fn chunked_iterable(chunks: &[&[i64]]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend((-1i32).to_be_bytes());
     for chunk in chunks {
-        VarIntCoder::encode_varint(chunk.len() as i64, &mut buf).unwrap();
+        VarIntCoder::encode_varint(i64::try_from(chunk.len()).unwrap(), &mut buf).unwrap();
         for value in *chunk {
             VarIntCoder::encode_varint(*value, &mut buf).unwrap();
         }

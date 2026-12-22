@@ -413,7 +413,7 @@ fn page_stream_rejects_empty_and_slice_growing_decoders() {
 #[test]
 fn length_prefixed_decode_in_context_forwards_state_reader() {
     let inner = state_backed_iterable(&[1], b"state-token");
-    let mut framed = varints(&[inner.len() as i64]);
+    let mut framed = varints(&[i64::try_from(inner.len()).unwrap()]);
     framed.extend_from_slice(&inner);
     let reader = scripted(Ok(vec![Ok(varints(&[2, 3]))]));
     assert_eq!(

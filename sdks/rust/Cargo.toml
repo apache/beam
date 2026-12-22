@@ -32,9 +32,9 @@ license = "Apache-2.0"
 repository = "https://github.com/apache/beam"
 homepage = "https://beam.apache.org"
 
-# Unused-code lints that rustc leaves allow-by-default, so `-D warnings` does not reach
+# Rustc unused-code and safety lints that stay allow-by-default, so `-D warnings` does not reach
 # them. Declared here rather than on the Gradle command line so the IDE and a bare
-# `cargo clippy` enforce the same set. Each member opts in with `[lints] workspace = true`.
+# `cargo clippy` enforce the same set. Non-generated members opt in with `[lints] workspace = true`.
 [workspace.lints.rust]
 unused_qualifications = "warn"
 unused_lifetimes = "warn"
@@ -44,6 +44,13 @@ single_use_lifetimes = "warn"
 # A `pub` item that no crate root exposes is `pub(crate)`. Then `dead_code` reports it when
 # nothing uses it.
 unreachable_pub = "warn"
+# Allow `unsafe` only for FFI or OS calls without a safe API, with `#[expect(unsafe_code, ...)]`.
+unsafe_code = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
+invalid_html_tags = "warn"
 
 [workspace.lints.clippy]
 redundant_clone = "warn"
@@ -54,18 +61,38 @@ unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 missing_panics_doc = "warn"
-# Explain why every `unsafe` block is sound.
+unimplemented = "warn"
+exit = "warn"
+# Explain why every `unsafe` block is sound and keep each block minimal.
 undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
 # Leftover debugging.
 dbg_macro = "warn"
 todo = "warn"
-# Ownership and unnecessary clones.
+# Ownership, immutability, and unnecessary clones.
 clone_on_ref_ptr = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
 needless_pass_by_value = "warn"
+needless_pass_by_ref_mut = "warn"
+trivially_copy_pass_by_ref = "warn"
 cloned_instead_of_copied = "warn"
 large_types_passed_by_value = "warn"
 rc_buffer = "warn"
-# Style and control flow.
+rc_mutex = "warn"
+# Strong typing and numeric conversions.
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+fallible_impl_from = "warn"
+float_cmp = "warn"
+lossy_float_literal = "warn"
+string_slice = "warn"
+# Style, functional iterators, and control flow.
+filter_map_next = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"
 match_bool = "warn"
 match_wildcard_for_single_variants = "warn"
 redundant_else = "warn"
