@@ -30,11 +30,6 @@ on:
     branches: ['master', 'release-*']
     paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
-    inputs:
-      test_windows_arm64:
-        description: 'Run the experimental Windows ARM64 wheel smoke test with Conda'
-        type: boolean
-        default: false
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
@@ -328,62 +323,6 @@ jobs:
         name: experimental-windows-arm64-cp314
         path: experimental-wheelhouse/*-cp314-cp314-win_arm64.whl
         if-no-files-found: error
-
-  test_windows_arm64:
-    name: Smoke-test experimental Windows ARM64 wheel with Conda
-    if: github.event_name == 'workflow_dispatch' && inputs.test_windows_arm64
-    needs: build_windows_arm64
-    runs-on: windows-11-arm
-    timeout-minutes: 20
-    steps:
-    - name: Download experimental wheel
-      uses: actions/download-artifact@v8
-      with:
-        name: experimental-windows-arm64-cp314
-        path: experimental-wheelhouse
-    - name: Install and smoke-test the wheel
-      env:
-        PYTHONNOUSERSITE: '1'
-      run: |
-        $wheels = @(Get-ChildItem -LiteralPath experimental-wheelhouse -Filter '*-cp314-cp314-win_arm64.whl' -File)
-        if ($wheels.Count -ne 1) { throw 'Expected exactly one CPython 3.14 Windows ARM64 wheel.' }
-
-        $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-        $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'mamba'
-        Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
-        if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
-          throw 'Micromamba SHA-256 mismatch.'
-        }
-
-        # Use Conda only for runtime packages without Windows ARM64 wheels on PyPI.
-        & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --name beam-arm64 `
-          'python=3.14' 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' pip
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $mamba --no-rc run --name beam-arm64 python -m pip install --only-binary=:all: $wheels[0].FullName
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $mamba --no-rc run --name beam-arm64 python -m pip check
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        @'
-        import sysconfig
-
-        import apache_beam as beam
-        from apache_beam.runners.direct.direct_runner import BundleBasedDirectRunner
-        from apache_beam.testing.util import assert_that, equal_to
-        from apache_beam.utils import windowed_value
-
-        assert sysconfig.get_platform() == 'win-arm64', sysconfig.get_platform()
-        assert windowed_value.__file__.lower().endswith('-win_arm64.pyd'), windowed_value.__file__
-        with beam.Pipeline(runner=BundleBasedDirectRunner()) as pipeline:
-            counts = (
-                pipeline
-                | beam.Create(['beam arm64', 'beam'])
-                | beam.FlatMap(str.split)
-                | beam.combiners.Count.PerElement())
-            assert_that(counts, equal_to([('arm64', 1), ('beam', 2)]))
-        print('Native Windows ARM64 WordCount passed.')
-        '@ | & $mamba --no-rc run --name beam-arm64 python -
-        exit $LASTEXITCODE
 
   upload_wheels_to_gcs:
     name: Upload wheels to GCS bucket

@@ -129,6 +129,95 @@ jobs:
           name: pytest-${{ matrix.os }}-${{ matrix.python }}
           path: sdks/python/pytest**.xml
 
+  prepare_windows_arm64_source:
+    name: Prepare Python source for Windows ARM64 tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Build source distribution
+        working-directory: ./sdks/python
+        run: python -m pip install build && python -m build --sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-test-source
+          path: sdks/python/dist/*.tar.gz
+          if-no-files-found: error
+
+  python_windows_arm64_tests:
+    name: Python 3.14 tests on Windows ARM64
+    needs: prepare_windows_arm64_source
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-arm64-test-source
+          path: windows-arm64-test-source
+      - name: Install the SDK and test dependencies
+        run: |
+          $source = @(Get-ChildItem -LiteralPath windows-arm64-test-source -Filter '*.tar.gz' -File)
+          if ($source.Count -ne 1) { throw 'Expected exactly one Beam source distribution.' }
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'mamba'
+          "MAMBA_ROOT_PREFIX=$env:MAMBA_ROOT_PREFIX" >> $env:GITHUB_ENV
+          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+          if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+            throw 'Micromamba SHA-256 mismatch.'
+          }
+
+          # Conda provides native gRPC and PyArrow; use the sdist's generated stubs.
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --name beam-arm64 `
+            'python=3.14' 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Keep version operators out of the cmd.exe invocation used by micromamba run.
+          $requirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-test-requirements.txt'
+          @'
+          setuptools
+          wheel
+          packaging
+          cython>=3.2.6,<4
+          numpy>=1.23.2,<2.6.0
+          pytest>=7.1.2,<10
+          pytest-timeout>=2.1.0,<3
+          pyhamcrest>=1.9,!=1.10.0,<3
+          parameterized>=0.7.1,<0.10.0
+          '@ | Set-Content -LiteralPath $requirements
+          & $mamba --no-rc run --name beam-arm64 python -m pip install --only-binary=:all: --requirement $requirements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mamba --no-rc run --name beam-arm64 python -m pip install --no-build-isolation --only-binary=:all: $source[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mamba --no-rc run --name beam-arm64 python -m pip check
+      - name: Run WordCount Direct Runner
+        run: |
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          & $mamba --no-rc run --name beam-arm64 python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
+            --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
+      - name: Run unit tests
+        # The full Windows tox suite requires extras that are not available on ARM64.
+        run: |
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          & $mamba --no-rc run --name beam-arm64 python -m pytest --import-mode=importlib --junitxml=pytest-windows-11-arm-3.14.xml `
+            sdks/python/apache_beam/runners/direct/direct_runner_test.py sdks/python/apache_beam/utils/windowed_value_test.py
+      - name: Upload test logs
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pytest-windows-11-arm-3.14
+          path: pytest-windows-11-arm-3.14.xml
+
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
     needs:
