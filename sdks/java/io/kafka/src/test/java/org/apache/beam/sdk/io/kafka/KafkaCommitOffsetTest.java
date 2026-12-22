@@ -208,21 +208,24 @@ public class KafkaCommitOffsetTest {
                     KafkaRecordCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))))
         .apply(new KafkaCommitOffset<>(descriptors, false));
 
-    Map<String, Boolean> requiresStableInput = new HashMap<>();
+    List<String> doFns = new ArrayList<>();
+    List<String> stableInputDoFns = new ArrayList<>();
     for (RunnerApi.PTransform transform :
         PipelineTranslation.toProto(p).getComponents().getTransformsMap().values()) {
       if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(transform.getSpec().getUrn())) {
         RunnerApi.ParDoPayload payload =
             RunnerApi.ParDoPayload.parseFrom(transform.getSpec().getPayload());
-        requiresStableInput.put(
-            ParDoTranslation.getDoFn(payload).getClass().getSimpleName(),
-            payload.getRequiresStableInput());
+        String doFn = ParDoTranslation.getDoFn(payload).getClass().getSimpleName();
+        doFns.add(doFn);
+        if (payload.getRequiresStableInput()) {
+          stableInputDoFns.add(doFn);
+        }
       }
     }
 
     // MaxOffsetFn has no side effects. Only the DoFn that commits to Kafka needs stable input.
-    Assert.assertEquals(false, requiresStableInput.get("MaxOffsetFn"));
-    Assert.assertEquals(true, requiresStableInput.get("CommitOffsetDoFn"));
+    Assert.assertTrue(doFns.contains("MaxOffsetFn"));
+    Assert.assertEquals(ImmutableList.of("CommitOffsetDoFn"), stableInputDoFns);
   }
 
   @Test
