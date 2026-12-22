@@ -836,6 +836,19 @@ class TestBigQueryWrapper(unittest.TestCase):
     class Stamp(datetime.datetime):
       pass
 
+    class Name(str):
+      pass
+
+    class Count(int):
+      pass
+
+    class Items(list):
+      pass
+
+    class NoOffset(datetime.tzinfo):
+      def utcoffset(self, dt):
+        return None
+
     @dataclasses.dataclass
     class Point:
       x: int
@@ -845,7 +858,15 @@ class TestBigQueryWrapper(unittest.TestCase):
     @dataclasses.dataclass(slots=True)
     class SlotsPoint:
       x: int
+      _hidden: int = 0
       unset: str = dataclasses.field(init=False)
+
+    @dataclasses.dataclass
+    class ChildPoint(SlotsPoint):
+      y: int = 2
+
+    noted = Point(4)
+    noted.note = 'n'
 
     def at_offset(**offset):
       return datetime.datetime(
@@ -875,13 +896,23 @@ class TestBigQueryWrapper(unittest.TestCase):
         'datetime_offset_seconds': at_offset(minutes=19, seconds=32),
         'datetime_offset_negative': at_offset(minutes=-44, seconds=-30),
         'datetime_offset_to_hour': at_offset(minutes=59, seconds=30),
+        'datetime_offset_near_zero': at_offset(seconds=-10),
+        'datetime_offset_near_day': at_offset(hours=23, minutes=59, seconds=30),
+        'datetime_offset_fraction': at_offset(seconds=-30, microseconds=500000),
+        'datetime_no_offset': datetime.datetime(
+            2026, 12, 22, 14, 30, 5, tzinfo=NoOffset()),
         'datetime_subclass': Stamp(2026, 12, 22, 14, 30, 5),
         'uuid': uuid.UUID(int=5),
         'enum': Color.RED,
         'decimal_enum': Rate.STANDARD,
         'dataclass': Point(1),
         'slots_dataclass': SlotsPoint(2),
+        'dataclass_inherited': ChildPoint(3),
+        'dataclass_attribute': noted,
         'ordered_dict': collections.OrderedDict(a=decimal.Decimal('1')),
+        'str_subclass': Name('n'),
+        'int_subclass': Count(3),
+        'list_subclass': Items([decimal.Decimal('1')]),
     }
     expected = {
         'str': 'café',
@@ -901,6 +932,10 @@ class TestBigQueryWrapper(unittest.TestCase):
         'datetime_offset_seconds': '2026-12-22T14:30:05+00:20',
         'datetime_offset_negative': '2026-12-22T14:30:05-00:45',
         'datetime_offset_to_hour': '2026-12-22T14:30:05+01:00',
+        'datetime_offset_near_zero': '2026-12-22T14:30:05+00:00',
+        'datetime_offset_near_day': '2026-12-22T14:30:05+23:59',
+        'datetime_offset_fraction': '2026-12-22T14:30:05+00:00',
+        'datetime_no_offset': '2026-12-22T14:30:05+00:00',
         'datetime_subclass': '2026-12-22 14:30:05',
         'uuid': '00000000-0000-0000-0000-000000000005',
         'enum': 'red',
@@ -911,9 +946,18 @@ class TestBigQueryWrapper(unittest.TestCase):
         'slots_dataclass': {
             'x': 2
         },
+        'dataclass_inherited': {
+            'x': 3, 'y': 2
+        },
+        'dataclass_attribute': {
+            'x': 4, 'note': 'n'
+        },
         'ordered_dict': {
             'a': '1'
         },
+        'str_subclass': 'n',
+        'int_subclass': 3,
+        'list_subclass': ['1'],
     }
     client = mock.Mock()
     client.insert_rows_json.return_value = []
@@ -923,15 +967,32 @@ class TestBigQueryWrapper(unittest.TestCase):
     sent = client.insert_rows_json.call_args.kwargs['json_rows'][0]
     self.assertEqual(expected, sent)
     self.assertIs(dict, type(sent['ordered_dict']))
+    # The client writes the rows with json.dumps.
+    json.dumps(sent, allow_nan=False)
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_insert_rows_raises_type_error_for_unsupported_values(self):
+    @dataclasses.dataclass
+    class Node:
+      child: object = None
+
     client = mock.Mock()
     wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
     contains_itself = {}
     contains_itself['self'] = contains_itself
-    for value in (object(), {1, 2}, b'\xff', contains_itself):
-      with self.subTest(type(value).__name__):
+    node = Node()
+    node.child = node
+    values = (
+        object(), {1, 2},
+        b'\xff',
+        contains_itself,
+        node,
+        Node, {
+            1: 'a'
+        }, {(1, 2): 'a'},
+        datetime.time(12, tzinfo=datetime.timezone.utc))
+    for index, value in enumerate(values):
+      with self.subTest(index):
         with self.assertRaises(TypeError):
           wrapper.insert_rows(
               'my_project', 'my_dataset', 'my_table', [{

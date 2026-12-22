@@ -264,17 +264,29 @@ def _format_datetime(value):
   if value.tzinfo is None or result[-6] in '+-':
     return result
   # The UTC offset is not a whole number of minutes, as with local mean time
-  # before standard time zones. It is rounded to the nearest minute, as before.
+  # before standard time zones. It is rounded to the nearest minute and kept
+  # below 24 hours.
   offset = value.utcoffset()
   if offset is None:
-    return result
-  seconds = offset.days * 86400 + offset.seconds
-  minutes = (abs(seconds) + 30) // 60
+    # A tzinfo that gives no offset was written as UTC before.
+    return result + '+00:00'
+  microseconds = ((offset.days * 86400 + offset.seconds) * 1000000 +
+                  offset.microseconds)
+  minutes = min((abs(microseconds) + 30000000) // 60000000, 23 * 60 + 59)
   return '%s%s%02d:%02d' % (
       value.replace(tzinfo=None).isoformat(),
-      '-' if seconds < 0 else '+',
+      '-' if microseconds < 0 and minutes else '+',
       minutes // 60,
       minutes % 60)
+
+
+def _convert_dict(value):
+  result = {}
+  for k, v in value.items():
+    if type(k) is not str:
+      raise TypeError("Dict key must be str, not '%s'" % type(k).__name__)
+    result[k] = _to_json_compatible(v)
+  return result
 
 
 def _to_json_compatible(value):
@@ -284,8 +296,9 @@ def _to_json_compatible(value):
   that JSON has no type for become strings or dicts.
 
   Streaming inserts used to convert rows by writing them with orjson and
-  reading the result back. The output here is meant to be the same, so that
-  BigQuery receives what it received before.
+  reading the result back. The output here is meant to be the same, apart from
+  a few values that were written incorrectly, so that BigQuery receives what
+  it received before.
   """
   value_type = type(value)
   if (value_type is str or value_type is int or value_type is bool or
@@ -294,12 +307,16 @@ def _to_json_compatible(value):
   if value_type is float:
     return value if -_INFINITY < value < _INFINITY else None
   if value_type is dict:
-    return {k: _to_json_compatible(v) for k, v in value.items()}
+    return _convert_dict(value)
   if value_type is list or value_type is tuple:
     return [_to_json_compatible(v) for v in value]
   if value_type is datetime.datetime:
     return _format_datetime(value)
-  if value_type is datetime.date or value_type is datetime.time:
+  if value_type is datetime.date:
+    return value.isoformat()
+  if value_type is datetime.time:
+    if value.tzinfo is not None:
+      raise TypeError('datetime.time must not have tzinfo set')
     return value.isoformat()
   return _convert_other_value(value)
 
@@ -315,25 +332,25 @@ def _convert_other_value(value):
     # A subclass of str or int. json writes its plain value.
     return value
   if isinstance(value, dict):
-    return {k: _to_json_compatible(v) for k, v in value.items()}
+    return _convert_dict(value)
   if isinstance(value, list):
     return [_to_json_compatible(v) for v in value]
   if type(value) is uuid.UUID:
     return str(value)
   if dataclasses.is_dataclass(value) and not isinstance(value, type):
-    if '__slots__' in type(value).__dict__:
-      items = ((f.name, getattr(value, f.name, _UNSET))
-               for f in dataclasses.fields(value))
-    else:
-      # As before, an instance with a __dict__ is read from it, so attributes
-      # that are not fields are included.
-      items = vars(value).items()
     # Fields that are not set and names that start with an underscore are
     # left out.
-    return {
-        k: _to_json_compatible(v)
-        for k, v in items if v is not _UNSET and not k.startswith('_')
-    }
+    result = {}
+    for field in dataclasses.fields(value):
+      if not field.name.startswith('_'):
+        item = getattr(value, field.name, _UNSET)
+        if item is not _UNSET:
+          result[field.name] = _to_json_compatible(item)
+    # Other attributes of the instance are included as well.
+    for k, v in getattr(value, '__dict__', {}).items():
+      if k not in result and not k.startswith('_'):
+        result[k] = _to_json_compatible(v)
+    return result
   return default_encoder(value)
 
 
