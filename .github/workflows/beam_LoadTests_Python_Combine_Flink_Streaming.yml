@@ -60,7 +60,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam')
     runs-on: [self-hosted, ubuntu-24.04, main]
-    timeout-minutes: 80
+    timeout-minutes: 110
     name: ${{ matrix.job_name }}
     strategy:
       matrix:
@@ -97,6 +97,9 @@ jobs:
         run: echo "NOW_UTC=$(date '+%m%d%H%M%S' --utc)" >> $GITHUB_ENV
       # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
       - name: run Load test small Fanout 1
+        timeout-minutes: 35
+        id: load_test_1
+        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -106,6 +109,9 @@ jobs:
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_Combine_Flink_Streaming_test_arguments_1 }} --job_name=load-tests-python-flink-streaming-combine-4-${{env.NOW_UTC}}' \
       - name: run Load test small Fanout 2
+        timeout-minutes: 35
+        id: load_test_2
+        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -114,6 +120,12 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.combine_test \
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_Combine_Flink_Streaming_test_arguments_2 }} --job_name=load-tests-python-flink-streaming-combine-5-${{env.NOW_UTC}}' \
+      - name: Check load test results
+        if: >-
+          ${{ !cancelled() &&
+          (steps.load_test_1.outcome == 'failure' ||
+           steps.load_test_2.outcome == 'failure') }}
+        run: exit 1
       - name: Teardown Flink
         if: always()
         run: |

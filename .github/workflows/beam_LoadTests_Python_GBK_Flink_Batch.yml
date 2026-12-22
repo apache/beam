@@ -95,6 +95,8 @@ jobs:
           cd ${{ github.workspace }}/.test-infra/dataproc; ./flink_cluster.sh create
         # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
       - name: run Flink Batch 2GB of 10B records test
+        timeout-minutes: 35
+        id: load_test_1
         continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -104,6 +106,8 @@ jobs:
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_1 }} --job_name=load-tests-python-flink-batch-gbk-1-${{env.NOW_UTC}}' \
       - name: run Flink Batch 2GB of 100B records test
+        timeout-minutes: 35
+        id: load_test_2
         continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -113,6 +117,8 @@ jobs:
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_2 }} --job_name=load-tests-python-flink-batch-gbk-2-${{env.NOW_UTC}}' \
       - name: run GBK with 4 iterations and 200 hot keys
+        timeout-minutes: 35
+        id: load_test_3
         continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -127,6 +133,8 @@ jobs:
         run: |
           cd ${{ github.workspace }}/.test-infra/dataproc; ./flink_cluster.sh resize
       - name: run GBK with fanout 4
+        timeout-minutes: 35
+        id: load_test_4
         continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -136,6 +144,8 @@ jobs:
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_3 }} --job_name=load-tests-python-flink-batch-gbk-4-${{env.NOW_UTC}}' \
       - name: run GBK with fanout 8
+        timeout-minutes: 35
+        id: load_test_5
         continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -144,6 +154,15 @@ jobs:
             -PloadTest.mainClass=apache_beam.testing.load_tests.group_by_key_test \
             -Prunner=PortableRunner \
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_4 }} --job_name=load-tests-python-flink-batch-gbk-5-${{env.NOW_UTC}}' \
+      - name: Check load test results
+        if: >-
+          ${{ !cancelled() &&
+          (steps.load_test_1.outcome == 'failure' ||
+           steps.load_test_2.outcome == 'failure' ||
+           steps.load_test_3.outcome == 'failure' ||
+           steps.load_test_4.outcome == 'failure' ||
+           steps.load_test_5.outcome == 'failure') }}
+        run: exit 1
       - name: Teardown Flink
         if: always()
         run: |
