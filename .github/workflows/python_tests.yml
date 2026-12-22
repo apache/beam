@@ -200,7 +200,7 @@ jobs:
           $testRequirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-test-requirements.txt'
           @'
           from configparser import ConfigParser
-          from importlib.metadata import requires
+          from importlib.metadata import requires, version
 
           from packaging.requirements import Requirement
 
@@ -212,6 +212,8 @@ jobs:
               'scikit-learn': 'scikit-learn==1.8.0',
               'psycopg2-binary': 'psycopg2==2.9.12',
           }
+          # Resolve grpcio-status against the native Conda build, not a PyPI sdist.
+          print(f'grpcio=={version("grpcio")}')
           for spec in requires('apache-beam'):
               requirement = Requirement(spec)
               marker = requirement.marker
