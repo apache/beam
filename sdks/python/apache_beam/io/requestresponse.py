@@ -39,7 +39,9 @@ from apache_beam import pvalue
 from apache_beam.coders import coders
 from apache_beam.io.components.adaptive_throttler import AdaptiveThrottler
 from apache_beam.metrics import Metrics
+from apache_beam.transforms.core import DeadLetter
 from apache_beam.transforms.util import BatchElements
+from apache_beam.typehints import typehints
 from apache_beam.utils import retry
 
 try:
@@ -763,8 +765,20 @@ def _build_do_outputs_tuple(
     main_tag: Optional[str],
     dead_letter_tag: str,
     main_pcoll: beam.PCollection,
-    error_pcoll: beam.PCollection) -> pvalue.DoOutputsTuple:
+    error_pcoll: beam.PCollection,
+    transform: Optional[beam.PTransform] = None) -> pvalue.DoOutputsTuple:
   """Wrap main and dead-letter PCollections in a DoOutputsTuple."""
+  if transform is not None:
+    type_hints = transform.get_type_hints()
+    if type_hints._has_output_types():
+      simple_type = type_hints.simple_output_type(transform.label)
+      if simple_type is not None and simple_type != typehints.Any:
+        main_pcoll.element_type = simple_type
+      tagged_types = type_hints.tagged_output_types()
+      if main_tag is not None and main_tag in tagged_types:
+        main_pcoll.element_type = tagged_types[main_tag]
+      if dead_letter_tag in tagged_types:
+        error_pcoll.element_type = tagged_types[dead_letter_tag]
   result = pvalue.DoOutputsTuple(
       pipeline,
       None,  # type: ignore[arg-type]
@@ -831,7 +845,7 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
     See that method for accepted parameters such as ``main_tag``,
     ``dead_letter_tag``, ``exc_class``, ``threshold``,
-    ``threshold_windowing``, ``error_handler``, and ``timeout``.
+    ``threshold_windowing``, and ``error_handler``.
 
     When enabled, ``expand`` returns a
     :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
@@ -839,10 +853,22 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
     access ``result.good``), unless ``error_handler`` is provided, in which
     case failed elements are registered with ``error_handler`` and the main
-    ``PCollection`` is returned directly. Note that ``threshold`` and
-    ``threshold_windowing`` are forwarded directly to the underlying ``_Call``
-    ``ParDo``, so the failure ratio is evaluated against cache misses (when
-    caching is enabled) and per batch (when batching is enabled).
+    ``PCollection`` is returned directly.
+
+    Notes:
+      - ``threshold`` and ``threshold_windowing`` are forwarded directly to the
+        underlying ``_Call`` ``ParDo``, so the failure ratio is evaluated
+        against cache misses (when caching is enabled) and per batch (when
+        batching is enabled).
+      - Prefer ``RequestResponseIO(..., timeout=...)`` for per-RPC timeouts;
+        passing ``timeout`` to ``with_exception_handling`` wraps the ``DoFn``
+        with built-in ``TimeoutError``, bypassing ``Repeater`` retries and
+        ``timeout_requests`` metrics.
+      - ``on_failure_callback`` runs inside ``_Call`` before
+        ``FlattenBatchErrors``, so batched calls receive ``list[RequestT]``.
+      - Cache read/write operations (including ``get_cache_key``) execute
+        outside ``with_exception_handling`` and are not routed to the
+        dead-letter output.
     """
     self._exception_handling_args = (args, kwargs)
     return self
@@ -910,8 +936,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
         errors = (
             errors
             | "FlattenBatchErrors" >> beam.FlatMap(
-                lambda x: [(r, x[1])
-                           for r in x[0]] if isinstance(x[0], list) else [x]))
+                lambda x: [(r, x[1]) for r in x[0]] if isinstance(x[0], list)
+                else [x]).with_output_types(DeadLetter[requests.element_type]))
     else:
       responses = inputs | call_transform
 
@@ -929,7 +955,11 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
         error_handler.add_error_pcollection(errors)
         return responses
       return _build_do_outputs_tuple(
-          requests.pipeline, main_tag, dead_letter_tag, responses,
-          errors)  # type: ignore[return-value]
+          requests.pipeline,
+          main_tag,
+          dead_letter_tag,
+          responses,
+          errors,
+          transform=self)  # type: ignore[return-value]
 
     return responses

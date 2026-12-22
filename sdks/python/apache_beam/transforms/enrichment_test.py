@@ -15,8 +15,11 @@
 # limitations under the License.
 #
 
+import collections
 import logging
 import unittest
+
+_MalformedPair = collections.namedtuple('_MalformedPair', ['a', 'b'])
 
 import apache_beam as beam
 from apache_beam.coders import coders
@@ -499,12 +502,14 @@ class TestEnrichmentTransform(unittest.TestCase):
       def __call__(self, request, *args, **kwargs):
         if request.id == 1:
           return None
-        return ()
+        if request.id == 2:
+          return ()
+        return _MalformedPair(10, 'raw')
 
     with beam.Pipeline() as p:
       good, bad = (
           p
-          | beam.Create([beam.Row(id=1), beam.Row(id=2)])
+          | beam.Create([beam.Row(id=1), beam.Row(id=2), beam.Row(id=3)])
           | Enrichment(
               _MalformedHandler(),
               repeater=NoOpsRepeater(),
@@ -512,8 +517,88 @@ class TestEnrichmentTransform(unittest.TestCase):
       assert_that(good, equal_to([]), label='CheckMalformedGood')
       assert_that(
           bad | beam.Map(lambda err: err[0]),
-          equal_to([None, ()]),
+          equal_to([None, (), _MalformedPair(10, 'raw')]),
           label='CheckMalformedBad',
+      )
+
+  def test_with_exception_handling_enrichment_batched_and_join_errors(self):
+    class _KeyedBatchedHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
+      def batch_elements_kwargs(self):
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 2,
+            'key_fn': lambda r: 'fail' if r.id in (1, 2) else 'ok',
+        }
+
+      def __call__(self, requests, *args, **kwargs):
+        if any(r.id in (1, 2) for r in requests):
+          raise UserCodeTimeoutException('batch rpc timeout')
+        return [(r, beam.Row(val=f'v{r.id}')) for r in requests]
+
+    def _join_with_error(left, right):
+      if left['id'] == 4:
+        raise RuntimeError('join failed')
+      return cross_join(left, right)
+
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([
+              beam.Row(id=1),
+              beam.Row(id=2),
+              beam.Row(id=3),
+              beam.Row(id=4),
+          ])
+          | Enrichment(
+              _KeyedBatchedHandler(),
+              join_fn=_join_with_error,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling().with_output_types(beam.Row))
+      self.assertEqual(good.element_type, beam.Row)
+      assert_that(
+          good | beam.Map(lambda r: r._asdict()),
+          equal_to([{
+              'id': 3, 'val': 'v3'
+          }]),
+          label='CheckEnrichBatchedGood',
+      )
+      assert_that(
+          bad | beam.Map(lambda err: (err[0].id, err[1][0])),
+          equal_to([
+              (1, UserCodeTimeoutException),
+              (2, UserCodeTimeoutException),
+              (4, RuntimeError),
+          ]),
+          label='CheckEnrichBatchedBad',
+      )
+
+  def test_with_exception_handling_enrichment_with_cache(self):
+    handler = _StaticDictHandler({2: {'value': 'live'}}, timeout_keys={1, 3})
+    cache = _InMemoryCache(pre_populated={1: beam.Row(value='cached')})
+    enrich = Enrichment(
+        handler, repeater=NoOpsRepeater()).with_exception_handling()
+    enrich._cache = cache
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([beam.Row(id=1), beam.Row(id=2), beam.Row(id=3)])
+          | enrich)
+      assert_that(
+          good | beam.Map(lambda r: r._asdict()),
+          equal_to([
+              {
+                  'id': 1, 'value': 'cached'
+              },
+              {
+                  'id': 2, 'value': 'live'
+              },
+          ]),
+          label='CheckEnrichCacheGood',
+      )
+      assert_that(
+          bad | beam.Map(lambda err: (err[0].id, err[1][0])),
+          equal_to([(3, UserCodeTimeoutException)]),
+          label='CheckEnrichCacheBad',
       )
 
 

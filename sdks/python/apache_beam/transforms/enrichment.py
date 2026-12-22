@@ -34,6 +34,7 @@ from apache_beam.io.requestresponse import RedisCache
 from apache_beam.io.requestresponse import Repeater
 from apache_beam.io.requestresponse import RequestResponseIO
 from apache_beam.io.requestresponse import _build_do_outputs_tuple
+from apache_beam.transforms.core import DeadLetter
 
 __all__ = [
     "EnrichmentSourceHandler",
@@ -158,7 +159,7 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
     :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
     See that method for accepted parameters such as ``main_tag``,
     ``dead_letter_tag``, ``exc_class``, ``threshold``,
-    ``threshold_windowing``, ``error_handler``, and ``timeout``.
+    ``threshold_windowing``, and ``error_handler``.
 
     When enabled, ``expand`` returns a
     :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
@@ -166,10 +167,22 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
     unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
     access ``result.good``), unless ``error_handler`` is provided, in which
     case failed elements are registered with ``error_handler`` and the main
-    ``PCollection`` is returned directly. Note that ``threshold`` and
-    ``threshold_windowing`` are forwarded directly to each underlying ``ParDo``
-    (evaluated separately for the lookup step and the join step, and against
-    cache misses / batches when caching / batching is enabled).
+    ``PCollection`` is returned directly.
+
+    Notes:
+      - ``threshold`` and ``threshold_windowing`` are forwarded directly to
+        each underlying ``ParDo`` (evaluated separately for the lookup step
+        and the join step, and against cache misses / batches when caching /
+        batching is enabled).
+      - Prefer ``Enrichment(..., timeout=...)`` for per-RPC timeouts; passing
+        ``timeout`` to ``with_exception_handling`` wraps both lookup and join
+        with built-in ``TimeoutError`` and bypasses ``Repeater`` retries.
+      - ``on_failure_callback`` runs before ``FlattenBatchErrors`` /
+        ``NormalizeJoinErrors``, so it receives ``list[InputT]`` for batched
+        lookups and ``(request, response)`` tuples for join failures.
+      - Cache read/write operations (including ``get_cache_key``) execute
+        outside ``with_exception_handling`` and are not routed to the
+        dead-letter output.
     """
     self._exception_handling_args = (args, kwargs)
     return self
@@ -223,8 +236,9 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
       join_errors = (
           join_result[dead_letter_tag]
           | "NormalizeJoinErrors" >> beam.Map(
-              lambda x: (x[0][0], x[1])
-              if isinstance(x[0], tuple) and len(x[0]) == 2 else x))
+              lambda x: (x[0][0], x[1]) if
+              (type(x[0]) is tuple or isinstance(x[0], list)) and len(x[
+                  0]) == 2 else x).with_output_types(DeadLetter[Any]))
       all_errors = ((rrio_errors, join_errors)
                     | "FlattenEnrichmentErrors" >> beam.Flatten())
       if error_handler is not None:
@@ -235,7 +249,8 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
           main_tag,
           dead_letter_tag,
           join_result[main_tag],
-          all_errors)  # type: ignore[return-value]
+          all_errors,
+          transform=self)  # type: ignore[return-value]
 
     fetched_data = input_row | "Enrichment-RRIO" >> rrio
 

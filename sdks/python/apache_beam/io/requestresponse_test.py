@@ -248,27 +248,57 @@ class TestCaller(unittest.TestCase):
       good, bad = res
       self.assertIs(good, res.good)
       self.assertIs(bad, res.bad)
+      self.assertEqual(good.element_type, str)
       assert_that(good, equal_to(["ACK: valid"]), label='CheckGood')
       assert_that(
-          bad | beam.Map(lambda err: err[0]),
-          equal_to([""]),
+          bad | beam.Map(lambda err: (err[0], err[1][0])),
+          equal_to([("", UserCodeExecutionException)]),
           label='CheckBad',
       )
 
+  def test_with_exception_handling_custom_tags(self):
+    caller = CallerWithRuntimeError()
+    with TestPipeline() as test_pipeline:
+      res = (
+          test_pipeline
+          | beam.Create(["valid", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling(main_tag='ok', dead_letter_tag='failed'))
+      assert_that(res['ok'], equal_to(["ACK: valid"]), label='CheckCustomGood')
+      assert_that(
+          res['failed'] | beam.Map(lambda err: (err[0], err[1][0])),
+          equal_to([("", UserCodeExecutionException)]),
+          label='CheckCustomBad',
+      )
+
   def test_with_exception_handling_batched_flatten_batch_errors(self):
-    caller = BatchedAckCaller(batch_size=2)
+    class _KeyedBatchedAckCaller(BatchedAckCaller):
+      def batch_elements_kwargs(self):
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 2,
+            'key_fn': lambda req: 'ok' if req.startswith('ok') else 'fail',
+        }
+
+    caller = _KeyedBatchedAckCaller(batch_size=2)
     with TestPipeline() as test_pipeline:
       good, bad = (
           test_pipeline
-          | beam.Create(["req1", ""])
+          | beam.Create(["ok1", "ok2", "req1", ""])
           | RequestResponseIO(
               caller=caller,
               repeater=NoOpsRepeater(),
           ).with_exception_handling())
-      assert_that(good, equal_to([]), label='CheckBatchedGood')
       assert_that(
-          bad | beam.Map(lambda err: err[0]),
-          equal_to(["req1", ""]),
+          good, equal_to(["ACK: ok1", "ACK: ok2"]), label='CheckBatchedGood')
+      assert_that(
+          bad | beam.Map(lambda err: (err[0], err[1][0])),
+          equal_to([
+              ("req1", UserCodeExecutionException),
+              ("", UserCodeExecutionException),
+          ]),
           label='CheckBatchedBad',
       )
 
