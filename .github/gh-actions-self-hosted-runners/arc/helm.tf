@@ -32,7 +32,10 @@ resource "helm_release" "cert-manager" {
       value = "true"
     }
   ]
-  depends_on = [ google_container_node_pool.main-actions-runner-pool ]
+  depends_on = [
+    google_container_node_pool.system_pool,
+    google_container_node_pool.main-actions-runner-pool,
+  ]
 }
 
 resource "helm_release" "arc" {

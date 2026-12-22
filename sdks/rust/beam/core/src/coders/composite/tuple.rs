@@ -90,21 +90,21 @@ macro_rules! tuple_coder {
             fn encode(
                 &self,
                 value: &($($T,)+ $L),
-                writer: &mut Vec<u8>,
+                output: &mut Vec<u8>,
                 context: Context,
             ) -> Result<(), CoderError> {
-                $(self.coders.$i.encode(&value.$i, writer, Context::Nested)?;)+
-                self.coders.$l.encode(&value.$l, writer, context)
+                $(self.coders.$i.encode(&value.$i, output, Context::Nested)?;)+
+                self.coders.$l.encode(&value.$l, output, context)
             }
 
             fn decode(
                 &self,
-                reader: &mut &[u8],
+                input: &mut &[u8],
                 context: Context,
             ) -> Result<($($T,)+ $L), CoderError> {
                 Ok((
-                    $(self.coders.$i.decode(reader, Context::Nested)?,)+
-                    self.coders.$l.decode(reader, context)?,
+                    $(self.coders.$i.decode(input, Context::Nested)?,)+
+                    self.coders.$l.decode(input, context)?,
                 ))
             }
         }
@@ -120,28 +120,28 @@ macro_rules! tuple_coder {
                 TupleCoder::new(($($T::coder(),)+ $L::coder()))
             }
 
-            fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-                $(self.$i.encode_element(writer)?;)+
-                self.$l.encode_element(writer)
+            fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+                $(self.$i.encode_element(output)?;)+
+                self.$l.encode_element(output)
             }
 
-            fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-                Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+            fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+                Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
             }
 
-            fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-                $($T::skip_nested(reader)?;)+
-                $L::skip_nested(reader)
+            fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+                $($T::skip_nested(input)?;)+
+                $L::skip_nested(input)
             }
 
             fn decode_in_context(
-                reader: &mut &[u8],
+                input: &mut &[u8],
                 context: Context,
                 decode_cx: &DecodeContext<'_>,
             ) -> Result<Self, CoderError> {
                 Ok((
-                    $($T::decode_in_context(reader, Context::Nested, decode_cx)?,)+
-                    $L::decode_in_context(reader, context, decode_cx)?,
+                    $($T::decode_in_context(input, Context::Nested, decode_cx)?,)+
+                    $L::decode_in_context(input, context, decode_cx)?,
                 ))
             }
 

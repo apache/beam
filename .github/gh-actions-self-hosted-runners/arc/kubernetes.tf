@@ -22,7 +22,7 @@ resource "kubectl_manifest" "arc_deployment" {
   depends_on         = [helm_release.arc]
 }
 resource "kubectl_manifest" "arc_autoscaler" {
-  yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = var.main_runner.name, min_runners = var.main_runner.min_replicas, max_runners = var.main_runner.max_replicas, webhook_scaling = var.main_runner.webhook_scaling })
+  yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = var.main_runner.name, min_runners = var.main_runner.min_replicas, max_runners = var.main_runner.max_replicas, webhook_scaling = var.main_runner.webhook_scaling, scale_up_adjustment = var.main_runner.scale_up_adjustment })
   override_namespace = "arc"
   depends_on         = [helm_release.arc]
 }
@@ -52,7 +52,7 @@ resource "kubectl_manifest" "arc_autoscaler_additional" {
   for_each = {
     for index, runner_pool in var.additional_runner_pools : runner_pool.name => runner_pool
   }
-  yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = each.value.name, min_runners = each.value.min_replicas, max_runners = each.value.max_replicas, webhook_scaling = each.value.webhook_scaling })
+  yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = each.value.name, min_runners = each.value.min_replicas, max_runners = each.value.max_replicas, webhook_scaling = each.value.webhook_scaling, scale_up_adjustment = each.value.scale_up_adjustment })
   override_namespace = "arc"
   depends_on         = [helm_release.arc]
 }
