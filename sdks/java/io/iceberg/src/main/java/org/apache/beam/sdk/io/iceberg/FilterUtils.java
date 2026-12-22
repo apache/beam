@@ -212,9 +212,7 @@ public class FilterUtils {
       case EQ:
         return convertFieldAndLiteral(
             (ref, lit) -> {
-              if (lit == null) {
-                return Expressions.isNull(ref);
-              } else if (NaNUtil.isNaN(lit)) {
+              if (NaNUtil.isNaN(lit)) {
                 return Expressions.isNaN(ref);
               } else {
                 return Expressions.equal(ref, lit);
@@ -225,9 +223,7 @@ public class FilterUtils {
       case NOT_EQ:
         return convertFieldAndLiteral(
             (ref, lit) -> {
-              if (lit == null) {
-                return Expressions.notNull(ref);
-              } else if (NaNUtil.isNaN(lit)) {
+              if (NaNUtil.isNaN(lit)) {
                 return Expressions.notNaN(ref);
               } else {
                 return Expressions.notEqual(ref, lit);
@@ -390,23 +386,29 @@ public class FilterUtils {
       Schema schema) {
     SqlNode left = getLeftChild(call);
     SqlNode right = getRightChild(call);
+    SqlIdentifier column;
+    SqlLiteral literal;
+    BiFunction<String, Object, Expression> comparison;
     if (left instanceof SqlIdentifier && right instanceof SqlLiteral) {
-      String caseInsensitiveName = getFieldName((SqlIdentifier) left);
-      Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
-      String name = schema.findColumnName(field.fieldId());
-      TypeID type = field.type().typeId();
-      Object value = convertLiteral((SqlLiteral) right, name, type);
-      return roundToMicros(convertLR.apply(name, value), type, value);
+      column = (SqlIdentifier) left;
+      literal = (SqlLiteral) right;
+      comparison = convertLR;
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
-      String caseInsensitiveName = getFieldName((SqlIdentifier) right);
-      Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
-      String name = schema.findColumnName(field.fieldId());
-      TypeID type = field.type().typeId();
-      Object value = convertLiteral((SqlLiteral) left, name, type);
-      return roundToMicros(convertRL.apply(name, value), type, value);
+      column = (SqlIdentifier) right;
+      literal = (SqlLiteral) left;
+      comparison = convertRL;
     } else {
       throw new IllegalArgumentException("Unsupported operands for expression: " + call);
     }
+    Types.NestedField field = schema.caseInsensitiveFindField(getFieldName(column));
+    String name = schema.findColumnName(field.fieldId());
+    TypeID type = field.type().typeId();
+    // A comparison with SQL NULL is UNKNOWN, so it never selects a row in a WHERE filter.
+    if (literal.getTypeName() == SqlTypeName.NULL) {
+      return Expressions.alwaysFalse();
+    }
+    Object value = convertLiteral(literal, name, type);
+    return roundToMicros(comparison.apply(name, value), type, value);
   }
 
   /** Whether {@code value} is a nanos literal for a micros column, which can't hold it. */

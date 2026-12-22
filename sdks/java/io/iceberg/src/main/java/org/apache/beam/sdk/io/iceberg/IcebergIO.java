@@ -577,8 +577,8 @@ public class IcebergIO {
      * committed snapshot expires before a retry, an overwrite without a validation baseline may be
      * applied again.
      *
-     * @param filter nonblank SQL predicate selecting the replacement scope, e.g. `partition = DATE
-     *     '2026-12-11'`
+     * @param filter nonblank SQL predicate selecting the replacement scope, e.g. {@code event_date
+     *     = DATE '2026-12-11'}
      */
     public WriteRows withOverwriteByRowFilter(String filter) {
       Preconditions.checkArgument(
@@ -764,6 +764,17 @@ public class IcebergIO {
             "Overwrite requires zero allowed lateness.");
         Preconditions.checkArgument(
             getTriggeringFrequency() == null, "Overwrite does not support a triggering frequency.");
+        Preconditions.checkArgument(
+            getPartitionFields() == null,
+            "Overwrite does not support partition fields for table creation.");
+        Preconditions.checkArgument(
+            getSortFields() == null, "Overwrite does not support sort fields for table creation.");
+        Preconditions.checkArgument(
+            getDirectWriteByteLimit() == null,
+            "Overwrite does not support a direct write byte limit.");
+        Preconditions.checkArgument(
+            getTableCacheRefreshInterval() == null,
+            "Overwrite does not support a table cache refresh interval.");
         committer =
             new OverwriteFilesToTable(
                 getCatalogConfig(),

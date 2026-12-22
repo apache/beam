@@ -55,6 +55,7 @@ import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.catalog.TableIdentifierParser;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -466,7 +467,7 @@ public class IcebergWriteSchemaTransformProvider
       requireMode(
           "write_properties", getWriteProperties(), unsupported, Mode.APPEND, Mode.OVERWRITE);
       requireMode(
-          "using_side_input_table_cache",
+          "use_side_input_table_cache",
           getUseSideInputTableCache(),
           unsupported,
           Mode.APPEND,
@@ -477,13 +478,13 @@ public class IcebergWriteSchemaTransformProvider
           getTableCacheRefreshIntervalSeconds(),
           unsupported);
       requireMode(
-          "maximum_cache_size",
+          "maximum_table_cache_size",
           getMaximumTableCacheSize(),
           unsupported,
           Mode.APPEND,
           Mode.OVERWRITE);
       requireMode(
-          "polling_buckets",
+          "table_cache_polling_buckets",
           getTableCachePollingBuckets(),
           unsupported,
           Mode.APPEND,
@@ -508,7 +509,7 @@ public class IcebergWriteSchemaTransformProvider
         String table = getTable();
         // JSON objects start with a quoted key; brace-leading templates must not be parsed as JSON.
         if (table.matches("(?s)\\s*\\{\\s*\".*")) {
-          table = IcebergUtils.parseTableIdentifier(table).toString();
+          table = TableIdentifierParser.fromJson(table).toString();
         } else {
           table = TableIdentifier.parse(table).toString();
         }
@@ -654,8 +655,9 @@ public class IcebergWriteSchemaTransformProvider
 
       if (!Boolean.TRUE.equals(configuration.getUseSideInputTableCache()) && hasSideInputOptions) {
         throw new IllegalArgumentException(
-            "Cannot specify side-input cache sub-options (table_refresh_interval_seconds, "
-                + "maximum_cache_size, polling_buckets) without explicitly setting using_side_input_table_cache to true.");
+            "Cannot specify side-input cache sub-options (table_cache_refresh_interval_seconds, "
+                + "maximum_table_cache_size, table_cache_polling_buckets) without explicitly setting "
+                + "use_side_input_table_cache to true.");
       }
 
       boolean enableSideInputCache = Boolean.TRUE.equals(configuration.getUseSideInputTableCache());

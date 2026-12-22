@@ -386,6 +386,39 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
+    public void acceptsDocumentedOverwriteFilter() {
+      String filter = "event_date = DATE '2026-12-11'";
+      assertEquals(
+          filter,
+          IcebergIO.writeRows(VALIDATION_CATALOG)
+              .withOverwriteByRowFilter(filter)
+              .getOverwriteByRowFilter());
+    }
+
+    @Test
+    public void rejectsTableCreationOptionsForOverwrite() {
+      for (List<String> fields :
+          Arrays.asList(Collections.<String>emptyList(), ImmutableList.of("id"))) {
+        assertRejected(boundedInput(), overwrite().withPartitionFields(fields), "partition fields");
+        assertRejected(boundedInput(), overwrite().withSortOrder(fields), "sort fields");
+      }
+    }
+
+    @Test
+    public void rejectsStreamingOptionsForOverwrite() {
+      for (int limit : Arrays.asList(Integer.MIN_VALUE, -1, 0, 1024)) {
+        assertRejected(
+            boundedInput(), overwrite().withDirectWriteByteLimit(limit), "direct write byte limit");
+      }
+      assertRejected(
+          boundedInput(),
+          overwrite()
+              .withSideInputTableCache()
+              .withTableCacheRefreshInterval(Duration.standardSeconds(1)),
+          "table cache refresh interval");
+    }
+
+    @Test
     public void displaysOverwriteFilterWithoutValidationSnapshot() {
       DisplayData displayData =
           DisplayData.from(
@@ -551,6 +584,37 @@ public class IcebergIOOverwriteTest {
       untouched = file(table.spec(), "b", 2);
       table.newAppend().appendFile(original).appendFile(untouched).commit();
       baseline = table.currentSnapshot().snapshotId();
+    }
+
+    @Test
+    public void nullComparisonsDoNotDeleteAnyFiles() throws IOException {
+      table.updateSchema().makeColumnOptional("category").commit();
+      Record row = GenericRecord.create(table.schema());
+      row.setField("id", 3);
+      PartitionKey partition = new PartitionKey(table.spec(), table.schema());
+      partition.partition(row);
+      DataFile nullCategory =
+          DataFiles.builder(table.spec())
+              .withPath(UUID.randomUUID() + ".parquet")
+              .withPartition(partition)
+              .withRecordCount(1)
+              .withFileSizeInBytes(100)
+              .build();
+      table.newAppend().appendFile(nullCategory).commit();
+      long validationBaseline = table.currentSnapshot().snapshotId();
+      int operation = 0;
+      for (String operator : Arrays.asList("=", "<>", "<", "<=", ">", ">=")) {
+        for (String filter :
+            Arrays.asList("category " + operator + " NULL", "NULL " + operator + " category")) {
+          OverwriteFilesToTable.commit(
+              table,
+              filter,
+              validationBaseline,
+              "null-comparison-" + operation++,
+              ImmutableList.of());
+          assertFiles(original, untouched, nullCategory);
+        }
+      }
     }
 
     @Test

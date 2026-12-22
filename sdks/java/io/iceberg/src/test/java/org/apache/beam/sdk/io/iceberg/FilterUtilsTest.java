@@ -49,12 +49,14 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -835,6 +837,100 @@ public class FilterUtilsTest {
       }
     }
     assertEquals(ImmutableList.of(), keepingNulls);
+  }
+
+  @Test
+  public void testNullComparisonsSelectNoRowsAcrossTypes() {
+    Map<Type, Object> values =
+        ImmutableMap.<Type, Object>builder()
+            .put(Types.BooleanType.get(), true)
+            .put(Types.IntegerType.get(), 1)
+            .put(Types.LongType.get(), 1L)
+            .put(Types.FloatType.get(), 1.0f)
+            .put(Types.DoubleType.get(), 1.0d)
+            .put(Types.DecimalType.of(9, 2), new BigDecimal("1.00"))
+            .put(Types.StringType.get(), "value")
+            .put(Types.DateType.get(), 1)
+            .put(Types.TimeType.get(), 1L)
+            .put(Types.TimestampType.withoutZone(), 1L)
+            .put(Types.TimestampType.withZone(), 1L)
+            .put(Types.TimestampNanoType.withoutZone(), 1L)
+            .put(Types.TimestampNanoType.withZone(), 1L)
+            .build();
+    values.forEach(
+        (type, value) -> {
+          Schema schema = new Schema(optional(1, "Field", type));
+          for (String operator : Arrays.asList("=", "<>", "<", "<=", ">", ">=")) {
+            for (String filter :
+                Arrays.asList("field " + operator + " NULL", "NULL " + operator + " field")) {
+              Expression converted = convert(filter, schema);
+              String context = type + ": " + filter;
+              assertEquals(context, Expression.Operation.FALSE, converted.op());
+              Evaluator evaluator = new Evaluator(schema.asStruct(), converted);
+              for (Object fieldValue : Arrays.asList(null, value)) {
+                Record row = GenericRecord.create(schema);
+                row.setField("Field", fieldValue);
+                assertEquals(context + " value=" + fieldValue, false, evaluator.eval(row));
+              }
+            }
+          }
+          for (String filter : Arrays.asList("field IS NULL", "field IS NOT NULL")) {
+            boolean isNullPredicate = filter.equals("field IS NULL");
+            Expression converted = convert(filter, schema);
+            Expression expected = isNullPredicate ? isNull("Field") : notNull("Field");
+            assertTrue(
+                type + ": " + filter,
+                Binder.bind(schema.asStruct(), expected, true)
+                    .isEquivalentTo(Binder.bind(schema.asStruct(), converted, true)));
+            Evaluator evaluator = new Evaluator(schema.asStruct(), converted);
+            for (Object fieldValue : Arrays.asList(null, value)) {
+              Record row = GenericRecord.create(schema);
+              row.setField("Field", fieldValue);
+              assertEquals(
+                  type + ": " + filter + " value=" + fieldValue,
+                  isNullPredicate == (fieldValue == null),
+                  evaluator.eval(row));
+            }
+          }
+        });
+  }
+
+  @Test
+  public void testBangEqualRemainsUnsupportedByDefaultCalciteConformance() {
+    Schema schema = new Schema(optional(1, "n", Types.IntegerType.get()));
+    for (String filter : Arrays.asList("n != NULL", "NULL != n")) {
+      RuntimeException exception =
+          assertThrows(RuntimeException.class, () -> convert(filter, schema));
+      assertTrue(exception.getCause() instanceof SqlParseException);
+      assertTrue(exception.getCause().getMessage().contains("Bang equal '!=' is not allowed"));
+    }
+  }
+
+  @Test
+  public void testNullComparisonsInBooleanCombinations() {
+    Schema schema = new Schema(optional(1, "n", Types.IntegerType.get()));
+    for (String comparison : Arrays.asList("n = NULL", "NULL <> n", "n < NULL", "NULL >= n")) {
+      for (Integer value : Arrays.asList(null, 1, 2)) {
+        Record row = GenericRecord.create(schema);
+        row.setField("n", value);
+        boolean isOne = Integer.valueOf(1).equals(value);
+        ImmutableMap<String, Boolean> cases =
+            ImmutableMap.<String, Boolean>builder()
+                .put("(" + comparison + ") AND n = 1", false)
+                .put("n = 1 AND (" + comparison + ")", false)
+                .put("(" + comparison + ") OR n = 1", isOne)
+                .put("n = 1 OR (" + comparison + ")", isOne)
+                .put("(" + comparison + ") OR n IS NULL", value == null)
+                .put("((" + comparison + ") OR n = 1) AND n IS NOT NULL", isOne)
+                .build();
+        cases.forEach(
+            (filter, expected) ->
+                assertEquals(
+                    filter + " value=" + value,
+                    expected.booleanValue(),
+                    new Evaluator(schema.asStruct(), convert(filter, schema)).eval(row)));
+      }
+    }
   }
 
   @Test

@@ -30,8 +30,10 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import com.fasterxml.jackson.core.JsonParseException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.UncheckedIOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -138,6 +140,32 @@ public class IcebergWriteSchemaTransformProviderTest {
             .build();
 
     new IcebergWriteSchemaTransformProvider().from(transformConfigRow);
+  }
+
+  @Test
+  public void testMergeOnReadRejectsSideInputCacheOptionsWithSchemaNames() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    Map<String, Object> options =
+        ImmutableMap.of(
+            "use_side_input_table_cache", true,
+            "table_cache_refresh_interval_seconds", 60,
+            "maximum_table_cache_size", 100,
+            "table_cache_polling_buckets", 2);
+    for (Map.Entry<String, Object> option : options.entrySet()) {
+      Row config =
+          Row.withSchema(provider.configurationSchema())
+              .withFieldValue("table", "default.table")
+              .withFieldValue("mode", "merge-on-read")
+              .withFieldValue(option.getKey(), option.getValue())
+              .build();
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, () -> provider.from(config));
+      assertEquals(
+          "The following options are not supported in 'merge-on-read' mode yet: ["
+              + option.getKey()
+              + "]",
+          error.getMessage());
+    }
   }
 
   @Test
@@ -323,6 +351,23 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .setOverwriteFilter("id = 1")
                       .build()));
     }
+  }
+
+  @Test
+  public void testOverwriteReportsTruncatedJsonParseFailure() {
+    UncheckedIOException error =
+        assertThrows(
+            UncheckedIOException.class,
+            () ->
+                new IcebergWriteSchemaTransformProvider()
+                    .from(
+                        Configuration.builder()
+                            .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"")
+                            .setMode("overwrite")
+                            .setOverwriteFilter("id = 1")
+                            .build()));
+    assertThat(error.getCause(), Matchers.instanceOf(JsonParseException.class));
+    assertThat(error.getCause().getMessage(), Matchers.containsString("end-of-input"));
   }
 
   @Test
@@ -695,6 +740,11 @@ public class IcebergWriteSchemaTransformProviderTest {
             p.apply("DummyInput", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
                 .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA)));
 
+    String expectedMessage =
+        "Cannot specify side-input cache sub-options (table_cache_refresh_interval_seconds, "
+            + "maximum_table_cache_size, table_cache_polling_buckets) without explicitly setting "
+            + "use_side_input_table_cache to true.";
+
     // Setting sub-options when use_side_input_table_cache is not set (null) must throw
     // IllegalArgumentException
     Configuration configWithMaxCacheSizeOnly =
@@ -704,9 +754,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setMaximumTableCacheSize(50)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithMaxCacheSizeOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithMaxCacheSizeOnly)))
+            .getMessage());
 
     Configuration configWithRefreshIntervalOnly =
         Configuration.builder()
@@ -715,9 +768,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setTableCacheRefreshIntervalSeconds(60)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithRefreshIntervalOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithRefreshIntervalOnly)))
+            .getMessage());
 
     Configuration configWithPollingBucketsOnly =
         Configuration.builder()
@@ -726,9 +782,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setTableCachePollingBuckets(2)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithPollingBucketsOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithPollingBucketsOnly)))
+            .getMessage());
 
     // Setting use_side_input_table_cache to false while setting sub-options must throw
     // IllegalArgumentException
@@ -740,9 +799,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setUseSideInputTableCache(false)
             .setMaximumTableCacheSize(50)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(invalidConfigWithFalse)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(invalidConfigWithFalse)))
+            .getMessage());
 
     // Explicitly setting use_side_input_table_cache to true with sub-options succeeds
     Configuration validConfig =
