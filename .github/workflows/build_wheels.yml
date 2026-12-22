@@ -292,6 +292,38 @@ jobs:
         name: wheelhouse-rc${{ needs.build_source.outputs.rc_num }}-${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
         path: apache-beam-source-rc/wheelhouse/
 
+  build_windows_arm64:
+    name: Build experimental CPython 3.14 Windows ARM64 wheel
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    needs: build_source
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+    - name: Download Python source distribution
+      uses: actions/download-artifact@v8
+      with:
+        name: source
+        path: apache-beam-source
+    - name: Set up native Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+        architecture: arm64
+    - name: Install build dependencies
+      run: >
+        python -m pip install --only-binary=:all: setuptools wheel packaging
+        "cython>=3.2.6,<4" "numpy>=1.23.2,<2.6.0"
+    - name: Build ARM64 wheel
+      run: |
+        # The sdist already contains generated stubs, so no grpcio-tools is needed here.
+        python -m pip wheel --no-build-isolation --no-deps --no-index --wheel-dir experimental-wheelhouse .\apache-beam-source
+    - name: Upload experimental wheel
+      uses: actions/upload-artifact@v7
+      with:
+        name: experimental-windows-arm64-cp314
+        path: experimental-wheelhouse/*-cp314-cp314-win_arm64.whl
+        if-no-files-found: error
+
   upload_wheels_to_gcs:
     name: Upload wheels to GCS bucket
     needs:
