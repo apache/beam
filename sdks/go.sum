@@ -58,8 +58,8 @@ cloud.google.com/go/datacatalog v1.35.1 h1:d8EQMdqf4bTYFhU0Nh+rEh/RVmR24CMUFPgds
 cloud.google.com/go/datacatalog v1.35.1/go.mod h1:C2KLecU8pqfp2B+2X/gVajEBH+ncolOiuv5kz8dK0cc=
 cloud.google.com/go/datastore v1.0.0/go.mod h1:LXYbyblFSglQ5pkeyhO+Qmw7ukd3C+pD7TKLgZqpHYE=
 cloud.google.com/go/datastore v1.1.0/go.mod h1:umbIZjpQpHh4hmRpGhH4tLFup+FVzqBi1b3c64qFpCk=
-cloud.google.com/go/datastore v1.28.1 h1:GCkYU4fuvoR3WG59AbryDfuHumTq83UIc7KqjfuWZsE=
-cloud.google.com/go/datastore v1.28.1/go.mod h1:M7lcZkdQuiTeiM1R2ZGcItIRGRTMxX5tzHwDGPZKwFY=
+cloud.google.com/go/datastore v1.29.0 h1:fblI60Vka7D2SaaMiVOX/033CWRHPLACkOfZ0J/6wTs=
+cloud.google.com/go/datastore v1.29.0/go.mod h1:N7oF2hGo1FqcNvcF9Qg3dKUq3tELZIOhFypPBMfgLRE=
 cloud.google.com/go/firestore v1.6.1/go.mod h1:asNXNOzBdyVQmEU+ggO8UPodTkEVFW5Qx+rwHnAz+EY=
 cloud.google.com/go/iam v0.1.0/go.mod h1:vcUNEa0pEm0qRVpmWepWaFMIAI8/hjB9mO8rNCJtF6c=
 cloud.google.com/go/iam v0.1.1/go.mod h1:CKqrcnI/suGpybEHxZ7BMehL0oA4LpdyJdUlTl9jVMw=
