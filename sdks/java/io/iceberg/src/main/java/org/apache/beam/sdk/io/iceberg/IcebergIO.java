@@ -543,15 +543,19 @@ public class IcebergIO {
      * Replaces each destination table's contents with the bounded input. Empty input clears a fixed
      * table. Dynamic destinations only replace tables that receive rows.
      */
-    public WriteRows withOverwrite() {
+    public WriteRows overwrite() {
       return toBuilder().setOverwriteMode(Mode.TABLE).build();
     }
 
     /**
      * Replaces each partition in the bounded input. Supply all rows to keep in each partition. The
      * table must be partitioned and all live data files must use its current partition spec.
+     *
+     * <p>If Beam needs to create the table, supply partition fields through {@link
+     * #withPartitionFields} for a fixed table or through the destination's {@link
+     * IcebergTableCreateConfig} for dynamic destinations.
      */
-    public WriteRows withOverwritePartitions() {
+    public WriteRows overwritePartitions() {
       return toBuilder().setOverwriteMode(Mode.PARTITIONS).build();
     }
 

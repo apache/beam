@@ -25,6 +25,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -58,7 +59,9 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
+import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
@@ -139,7 +142,7 @@ public class IcebergIOOverwriteTest {
                     .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
                     .withAllowedLateness(Duration.ZERO)
                     .discardingFiredPanes())
-            .apply(IcebergIO.writeRows(catalog()).to(id).withOverwrite())
+            .apply(IcebergIO.writeRows(catalog()).to(id).overwrite())
             .getSnapshots();
     PAssert.thatSingleton(snapshots)
         .satisfies(
@@ -168,7 +171,7 @@ public class IcebergIOOverwriteTest {
         .apply(
             Window.into(
                 SlidingWindows.of(Duration.standardSeconds(2)).every(Duration.standardSeconds(1))))
-        .apply(IcebergIO.writeRows(catalog()).to(ID).withOverwrite());
+        .apply(IcebergIO.writeRows(catalog()).to(ID).overwrite());
     pipeline.run().waitUntilFinish();
     assertThat(read(table), containsInAnyOrder(FILE1SNAPSHOT2.get(0), FILE1SNAPSHOT2.get(0)));
     assertEquals(2, Iterables.size(table.snapshots()));
@@ -245,7 +248,7 @@ public class IcebergIOOverwriteTest {
                     "No partitions",
                     IcebergIO.writeRows(catalog())
                         .to(TableIdentifier.of("default", "other"))
-                        .withOverwritePartitions())
+                        .overwritePartitions())
                 .getSnapshots())
         .empty();
     pipeline.run().waitUntilFinish();
@@ -352,6 +355,76 @@ public class IcebergIOOverwriteTest {
   }
 
   @Test
+  public void partitionOverwriteDoesNotCreateAnUnpartitionedTable() {
+    pipeline
+        .apply(Create.of(asRows(FILE1SNAPSHOT1)).withRowSchema(ROW_SCHEMA))
+        .apply(IcebergIO.writeRows(catalog()).to(ID).overwritePartitions());
+
+    Pipeline.PipelineExecutionException failure =
+        assertThrows(
+            Pipeline.PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(failure.getMessage(), containsString("without partition fields"));
+    assertFalse(warehouse.catalog.tableExists(ID));
+  }
+
+  @Test
+  public void partitionOverwriteChecksExistingSpecBeforeWritingFiles() throws IOException {
+    Table table = populatedTable(ID);
+    pipeline
+        .apply(Create.of(asRows(FILE1SNAPSHOT2)).withRowSchema(ROW_SCHEMA))
+        .apply(
+            IcebergIO.writeRows(catalog())
+                .to(ID)
+                .withDistributionMode(DistributionMode.HASH)
+                .withSideInputTableCache()
+                .withPartitionFields(ImmutableList.of("id"))
+                .overwritePartitions());
+
+    Pipeline.PipelineExecutionException failure =
+        assertThrows(
+            Pipeline.PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(failure.getMessage(), containsString("unpartitioned table"));
+    Path dataDir = new Path(table.location(), "data");
+    assertFalse(dataDir.getFileSystem(warehouse.hadoopConf).exists(dataDir));
+    assertThat(read(table), containsInAnyOrder(FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
+  public void partitionOverwriteRefreshesSpecCachedBeforeTheWrite() throws IOException {
+    Table table =
+        warehouse.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("id").build());
+    Table cached = TableCache.get(catalog(), ID);
+    table.updateSpec().removeField("id").commit();
+    assertTrue(cached.spec().isPartitioned());
+
+    pipeline
+        .apply(Create.of(asRows(FILE1SNAPSHOT1)).withRowSchema(ROW_SCHEMA))
+        .apply(IcebergIO.writeRows(catalog()).to(ID).overwritePartitions());
+    Pipeline.PipelineExecutionException failure =
+        assertThrows(
+            Pipeline.PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(failure.getMessage(), containsString("unpartitioned table"));
+    Path dataDir = new Path(table.location(), "data");
+    assertFalse(dataDir.getFileSystem(warehouse.hadoopConf).exists(dataDir));
+  }
+
+  @Test
+  public void partitionOverwriteCreatesTableWithPartitionFields() throws IOException {
+    pipeline
+        .apply(Create.of(asRows(FILE1SNAPSHOT1)).withRowSchema(ROW_SCHEMA))
+        .apply(
+            IcebergIO.writeRows(catalog())
+                .to(ID)
+                .withPartitionFields(ImmutableList.of("id"))
+                .overwritePartitions());
+    pipeline.run().waitUntilFinish();
+
+    Table table = warehouse.loadTable(ID);
+    assertTrue(table.spec().isPartitioned());
+    assertThat(read(table), containsInAnyOrder(FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
   public void partitionOverwriteRejectsUnpartitionedTable() throws IOException {
     Table table = populatedTable(ID);
     CommitFn fn = new CommitFn(catalog(), Mode.PARTITIONS, false);
@@ -414,9 +487,9 @@ public class IcebergIOOverwriteTest {
     PCollection<Row> unbounded =
         Pipeline.create().apply(TestStream.create(ROW_SCHEMA).advanceWatermarkToInfinity());
     IcebergIO.WriteRows write = IcebergIO.writeRows(catalog()).to(ID);
-    assertThrows(IllegalArgumentException.class, () -> write.withOverwrite().expand(unbounded));
+    assertThrows(IllegalArgumentException.class, () -> write.overwrite().expand(unbounded));
     assertThrows(
-        IllegalArgumentException.class, () -> write.withOverwritePartitions().expand(unbounded));
+        IllegalArgumentException.class, () -> write.overwritePartitions().expand(unbounded));
     for (String mode : ImmutableList.of("overwrite", "overwrite-partitions")) {
       Configuration config =
           Configuration.builder()

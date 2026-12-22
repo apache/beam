@@ -87,6 +87,17 @@ class OverwriteFilesToTables
     this.mode = mode;
   }
 
+  boolean requiresPartitionedTable() {
+    return mode == Mode.PARTITIONS;
+  }
+
+  static void validatePartitionedTable(PartitionSpec spec, String tableName) {
+    ValidationException.check(
+        spec.isPartitioned(),
+        "Cannot overwrite partitions of unpartitioned table %s. Use 'overwrite' to replace the whole table.",
+        tableName);
+  }
+
   static <T extends @NonNull Object> Window<T> globalWindow() {
     return Window.<T>into(new GlobalWindows())
         .triggering(DefaultTrigger.of())
@@ -133,7 +144,7 @@ class OverwriteFilesToTables
       IcebergDestination destination = destinations.instantiateDestination(identifier);
       Table table =
           RecordWriterManager.loadOrCreateTable(
-              catalogConfig.catalog(), destination, destinations.getDataSchema());
+              catalogConfig.catalog(), destination, destinations.getDataSchema(), false);
       return CommitInput.plan(
           Plan.of(IcebergUtils.tableIdentifierToString(destination.getTableIdentifier()), table));
     }
@@ -344,10 +355,7 @@ class OverwriteFilesToTables
         return committed;
       }
       if (spec != null) {
-        ValidationException.check(
-            spec.isPartitioned(),
-            "Cannot overwrite partitions of unpartitioned table %s. Use 'overwrite' to replace the whole table.",
-            table.name());
+        validatePartitionedTable(spec, table.name());
         ValidationException.check(
             !staleSpec, "New files for %s must use the current partition spec", plan.getTable());
       }

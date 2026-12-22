@@ -127,7 +127,12 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     PCollection<FileWriteResult> writtenFiles =
         groupedRows.apply(
             new WritePartitionedRowsToFiles(
-                catalogConfig, dynamicDestinations, filePrefix, writeProperties, metadataView));
+                new RecordWriterManager.TableLoader(
+                    catalogConfig, overwrite != null && overwrite.requiresPartitionedTable()),
+                dynamicDestinations,
+                filePrefix,
+                writeProperties,
+                metadataView));
 
     if (IcebergUtils.isUnbounded(input) && triggeringFrequency != null) {
       writtenFiles =

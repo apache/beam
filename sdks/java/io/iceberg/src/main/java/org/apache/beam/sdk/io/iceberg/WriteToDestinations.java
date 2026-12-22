@@ -224,6 +224,10 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         triggeringFrequency == null,
         "Triggering frequency is only applicable for streaming pipelines.");
 
+    RecordWriterManager.TableLoader tableLoader =
+        new RecordWriterManager.TableLoader(
+            catalogConfig, overwrite != null && overwrite.requiresPartitionedTable());
+
     // First, attempt to write directly to files without shuffling. If there are
     // too many distinct destinations in a single bundle, the remaining
     // elements will be emitted to take the "slow path" that involves a shuffle
@@ -231,7 +235,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         input.apply(
             "Fast-path write rows",
             new WriteUngroupedRowsToFiles(
-                catalogConfig,
+                tableLoader,
                 dynamicDestinations,
                 filePrefix,
                 DEFAULT_MAX_BYTES_PER_FILE,
@@ -246,7 +250,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
             .apply(
                 "Write remaining rows to files",
                 new WriteGroupedRowsToFiles(
-                    catalogConfig,
+                    tableLoader,
                     dynamicDestinations,
                     filePrefix,
                     DEFAULT_MAX_BYTES_PER_FILE,

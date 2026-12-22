@@ -517,9 +517,9 @@ public class IcebergWriteSchemaTransformProvider
                       configuration.getOnly()));
 
       if (configuration.mode() == Configuration.Mode.OVERWRITE) {
-        writeTransform = writeTransform.withOverwrite();
+        writeTransform = writeTransform.overwrite();
       } else if (configuration.mode() == Configuration.Mode.OVERWRITE_PARTITIONS) {
-        writeTransform = writeTransform.withOverwritePartitions();
+        writeTransform = writeTransform.overwritePartitions();
       }
 
       Integer trigFreq = configuration.getTriggeringFrequencySeconds();
