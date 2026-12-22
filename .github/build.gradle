@@ -624,12 +624,27 @@ class RunnerPoolValidator {
       rootKeys.contains(k) || constrainedBaseKeys.contains(k)
     } as List
 
+    // Fail closed if any `include` entry uses a dynamic `${{ ... }}` expression for a base dimension key.
+    for (Map<String, Object> inc : includeEntries) {
+      for (Map.Entry<String, Object> e : inc.entrySet()) {
+        if (allBaseKeys.contains(e.key) && containsDynamicExpr(e.value)) {
+          return null
+        }
+      }
+    }
+
     List<Map<String, Object>> baseRows = []
     if (!expandedBaseKeys.isEmpty()) {
       List<Map<String, Object>> baseCombos = [[:]]
       for (String key : expandedBaseKeys) {
         Object rawVal = matrixLower[key]
-        List<Object> vals = rawVal instanceof List ? rawVal : [rawVal]
+        if (!(rawVal instanceof List)) {
+          return null
+        }
+        List<Object> vals = (List<Object>) rawVal
+        if (constrainedBaseKeys.contains(key) && containsDynamicExpr(vals)) {
+          return null
+        }
         List<Map<String, Object>> next = []
         for (Map<String, Object> combo : baseCombos) {
           for (Object val : vals) {
@@ -658,15 +673,15 @@ class RunnerPoolValidator {
       baseRows.add([:])
     }
 
-    // Apply `include` entries to post-`exclude` base rows without masking conflicting values from
-    // earlier matching `include` entries.
+    // Apply `include` entries cumulatively to post-`exclude` base rows while snapshotting
+    // pre-overwrite states so shadowed conflicting values are still validated.
     List<Map<String, Object>> extraRows = []
     List<Map<String, Object>> standaloneIncludeRows = []
-    includeEntries.each { Map<String, Object> inc ->
+    for (Map<String, Object> inc : includeEntries) {
       boolean hasBaseKey = inc.keySet().any { allBaseKeys.contains(it) }
       boolean matchedAnyBase = false
       if (hasBaseKey) {
-        baseRows.each { Map<String, Object> row ->
+        for (Map<String, Object> row : baseRows) {
           boolean matchesBaseKeys = expandedBaseKeys.every { String bk ->
             !inc.containsKey(bk) || (row.containsKey(bk) && row[bk] == inc[bk])
           }
@@ -676,13 +691,14 @@ class RunnerPoolValidator {
               row.containsKey(ik) && row[ik] != iv
             }
             if (conflictsExisting) {
-              // Preserve the earlier value on `row` AND validate the conflicting combination.
-              Map<String, Object> variant = new LinkedHashMap<>(row)
-              variant.putAll(inc)
-              extraRows.add(variant)
-            } else {
-              row.putAll(inc)
+              // Snapshot the pre-overwrite state so earlier conflicting values are still validated,
+              // then apply the overwrite to `row` to track GitHub Actions' cumulative state.
+              extraRows.add(new LinkedHashMap<>(row))
+              if (extraRows.size() > 1000) {
+                return null
+              }
             }
+            row.putAll(inc)
           }
         }
       }
@@ -923,7 +939,7 @@ class RunnerPoolValidator {
     if (depth < 3 && !matrixRootKeys.isEmpty() && matrix != null) {
       List<Map<String, Object>> envs = expandMatrixEnvironments(matrix, matrixRootKeys)
       if (envs == null) {
-        // Dynamic matrix.include: fall through unexpanded so dynamic matrix refs fail closed.
+        // Dynamic/malformed matrix config or expansion cap exceeded: fall through unexpanded so dynamic matrix refs fail closed.
         validateResolvedRunsOn(fname, jobName, jobSpec, triggerNames, runsOn, errs)
         return
       }
@@ -1724,6 +1740,50 @@ on: push
 jobs:
   j1:
     runs-on: [self-hosted, ubuntu-24.04, main, "${{ github.event_name == 'push' && '   ' || 'main' }}"]
+''', 'unresolved or dynamic expression')
+
+    expectFail('cumulative matrix.include overwrites across distinct keys drop all pool labels', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        python: ['3.11']
+        include:
+          - python: '3.11'
+            a: main
+            b: main
+          - python: '3.11'
+            a: ubuntu-24.04
+          - python: '3.11'
+            b: ubuntu-24.04
+''', 'explicit pool label')
+
+    expectFail('dynamic non-List base dimension matching identical include expression fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        python: ${{ fromJSON('["3.11", "3.12"]') }}
+        include:
+          - python: ${{ fromJSON('["3.11", "3.12"]') }}
+            pool: main
+''', 'unresolved or dynamic expression')
+
+    expectFail('dynamic expression inside List base dimension constrained by include fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        python: ['${{ inputs.py }}']
+        include:
+          - python: '${{ inputs.py }}'
+            pool: main
 ''', 'unresolved or dynamic expression')
   }
 }
