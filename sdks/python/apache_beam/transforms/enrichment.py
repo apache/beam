@@ -220,6 +220,9 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
           'dead_letter_tag', eh_args[1] if len(eh_args) > 1 else 'bad')
+      if main_tag == dead_letter_tag:
+        raise ValueError(
+            f'main_tag and dead_letter_tag must be distinct, got {main_tag!r}.')
       rrio_result = (
           input_row
           | "Enrichment-RRIO" >> rrio.with_exception_handling(

@@ -236,6 +236,8 @@ class TestCaller(unittest.TestCase):
     self.assertEqual(metrics['counters'][0].committed, 1)
 
   def test_with_exception_handling_default_tags(self):
+    from apache_beam.transforms.core import DeadLetter
+    from apache_beam.typehints import typehints
     caller = CallerWithRuntimeError()
     with TestPipeline() as test_pipeline:
       res = (
@@ -249,6 +251,7 @@ class TestCaller(unittest.TestCase):
       self.assertIs(good, res.good)
       self.assertIs(bad, res.bad)
       self.assertEqual(good.element_type, str)
+      self.assertEqual(bad.element_type, DeadLetter[str])
       assert_that(good, equal_to(["ACK: valid"]), label='CheckGood')
       assert_that(
           bad | beam.Map(lambda err: (err[0], err[1][0])),
@@ -256,7 +259,22 @@ class TestCaller(unittest.TestCase):
           label='CheckBad',
       )
 
+      # Without .with_output_types(...), good.element_type must stay Any
+      # (not leak an unbound TypeVariable[ResponseT]).
+      default_good, default_bad = (
+          test_pipeline
+          | 'CreateDefault' >> beam.Create(["valid", ""])
+          | 'DefaultRRIO' >> RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling())
+      self.assertEqual(default_good.element_type, typehints.Any)
+      self.assertEqual(default_bad.element_type, DeadLetter[str])
+      assert_that(
+          default_good, equal_to(["ACK: valid"]), label='CheckDefaultGood')
+
   def test_with_exception_handling_custom_tags(self):
+    from apache_beam.transforms.core import DeadLetter
     caller = CallerWithRuntimeError()
     with TestPipeline() as test_pipeline:
       res = (
@@ -265,7 +283,11 @@ class TestCaller(unittest.TestCase):
           | RequestResponseIO(
               caller=caller,
               repeater=NoOpsRepeater(),
-          ).with_exception_handling(main_tag='ok', dead_letter_tag='failed'))
+          ).with_exception_handling(main_tag='ok',
+                                    dead_letter_tag='failed').with_output_types(
+                                        str, failed=DeadLetter[str]))
+      self.assertEqual(res['ok'].element_type, str)
+      self.assertEqual(res['failed'].element_type, DeadLetter[str])
       assert_that(res['ok'], equal_to(["ACK: valid"]), label='CheckCustomGood')
       assert_that(
           res['failed'] | beam.Map(lambda err: (err[0], err[1][0])),
@@ -273,7 +295,19 @@ class TestCaller(unittest.TestCase):
           label='CheckCustomBad',
       )
 
+    with self.assertRaisesRegex(ValueError, 'must be distinct'):
+      with TestPipeline() as test_pipeline:
+        _ = (
+            test_pipeline
+            | beam.Create(["valid"])
+            | RequestResponseIO(
+                caller=caller,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling(main_tag='bad'))
+
   def test_with_exception_handling_batched_flatten_batch_errors(self):
+    from apache_beam.transforms.core import DeadLetter
+
     class _KeyedBatchedAckCaller(BatchedAckCaller):
       def batch_elements_kwargs(self):
         return {
@@ -291,6 +325,7 @@ class TestCaller(unittest.TestCase):
               caller=caller,
               repeater=NoOpsRepeater(),
           ).with_exception_handling())
+      self.assertEqual(bad.element_type, DeadLetter[str])
       assert_that(
           good, equal_to(["ACK: ok1", "ACK: ok2"]), label='CheckBatchedGood')
       assert_that(
@@ -322,6 +357,7 @@ class TestCaller(unittest.TestCase):
       )
 
   def test_with_exception_handling_cache(self):
+    from apache_beam.transforms.core import DeadLetter
     caller = CallerWithRuntimeError()
     cache = InMemoryStringCache({'cached': 'ACK: cached'})
     with TestPipeline() as test_pipeline:
@@ -333,6 +369,7 @@ class TestCaller(unittest.TestCase):
               repeater=NoOpsRepeater(),
               cache=cache,
           ).with_exception_handling())
+      self.assertEqual(bad.element_type, DeadLetter[str])
       assert_that(
           good,
           equal_to([("cached", "ACK: cached"), "ACK: live"]),

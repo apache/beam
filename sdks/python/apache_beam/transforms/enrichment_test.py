@@ -19,8 +19,6 @@ import collections
 import logging
 import unittest
 
-_MalformedPair = collections.namedtuple('_MalformedPair', ['a', 'b'])
-
 import apache_beam as beam
 from apache_beam.coders import coders
 from apache_beam.testing.util import assert_that
@@ -39,6 +37,8 @@ try:
   from apache_beam.transforms.enrichment import cross_join
 except ImportError:
   raise unittest.SkipTest('RequestResponseIO dependencies are not installed.')
+
+_MalformedPair = collections.namedtuple('_MalformedPair', ['a', 'b'])
 
 
 class _StaticDictHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
@@ -179,6 +179,7 @@ class TestEnrichmentTransform(unittest.TestCase):
       )
 
   def test_exception_handling_default_tags_and_unpacking(self):
+    from apache_beam.typehints import typehints
     handler = _StaticDictHandler(
         {1: {
             'value': 'durham'
@@ -196,6 +197,7 @@ class TestEnrichmentTransform(unittest.TestCase):
       good, bad = res
       self.assertIs(good, res.good)
       self.assertIs(bad, res.bad)
+      self.assertEqual(good.element_type, typehints.Any)
       assert_that(
           good | beam.Map(lambda r: r._asdict()),
           equal_to([{

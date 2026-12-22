@@ -771,14 +771,23 @@ def _build_do_outputs_tuple(
   if transform is not None:
     type_hints = transform.get_type_hints()
     if type_hints._has_output_types():
-      simple_type = type_hints.simple_output_type(transform.label)
-      if simple_type is not None and simple_type != typehints.Any:
-        main_pcoll.element_type = simple_type
+      if type_hints.has_simple_output_type():
+        simple_type = typehints.bind_type_variables(
+            type_hints.simple_output_type(transform.label),
+            {'*': typehints.Any})
+        if simple_type is not None and simple_type != typehints.Any:
+          main_pcoll.element_type = simple_type
       tagged_types = type_hints.tagged_output_types()
       if main_tag is not None and main_tag in tagged_types:
-        main_pcoll.element_type = tagged_types[main_tag]
+        bound_main = typehints.bind_type_variables(
+            tagged_types[main_tag], {'*': typehints.Any})
+        if bound_main is not None and bound_main != typehints.Any:
+          main_pcoll.element_type = bound_main
       if dead_letter_tag in tagged_types:
-        error_pcoll.element_type = tagged_types[dead_letter_tag]
+        bound_err = typehints.bind_type_variables(
+            tagged_types[dead_letter_tag], {'*': typehints.Any})
+        if bound_err is not None and bound_err != typehints.Any:
+          error_pcoll.element_type = bound_err
   result = pvalue.DoOutputsTuple(
       pipeline,
       None,  # type: ignore[arg-type]
@@ -888,10 +897,12 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
       outputs = inputs | self._cache.get_read()
       # filter responses that are None and send them to the Call transform
       # to fetch a value from external service.
-      cached_responses, inputs = (outputs
-                                  | beam.ParDo(_FilterCacheReadFn()
-                                               ).with_outputs(
-                                    'cache_misses', main='cached_responses'))
+      cached_responses, inputs = (
+          outputs
+          | beam.ParDo(_FilterCacheReadFn()).with_output_types(
+              typehints.Any,
+              cache_misses=requests.element_type).with_outputs(
+                  'cache_misses', main='cached_responses'))
 
     # Batch elements if batching is enabled.
     if self._batching_kwargs:
@@ -925,6 +936,9 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
           'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
       dead_letter_tag = eh_kwargs.get(
           'dead_letter_tag', eh_args[1] if len(eh_args) > 1 else 'bad')
+      if main_tag == dead_letter_tag:
+        raise ValueError(
+            f'main_tag and dead_letter_tag must be distinct, got {main_tag!r}.')
       call_result = inputs | call_transform.with_exception_handling(
           *eh_args, **eh_kwargs)
       responses = call_result[main_tag]
