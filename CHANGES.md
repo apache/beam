@@ -121,6 +121,8 @@
 
 [comment]: # "dependency upgrades (e.g. major version) and migrations that may introduce breaking change"
 
+* (Java) Upgraded Beam's default Hadoop version to `3.4.3` (for Java 24+/25 compatibility via `HADOOP-19212`), removed Hadoop `3.3.6` pins from IcebergIO and the I/O expansion service, and aligned Java 17+ Iceberg/Delta modules to `com.google.cloud.bigdataoss:*:4.0.4`. Downstream Maven or custom Gradle builds that use IcebergIO or DeltaIO on GCS alongside Beam GCP/Dataflow modules (which still use `bigdataoss:3.1.16` for Java 11 compatibility) should align Hadoop to `3.4.3+` and all four `com.google.cloud.bigdataoss` artifacts (`gcs-connector`, `util-hadoop`, `gcsio`, `util`) to `4.0.4+` ([#38515](https://github.com/apache/beam/issues/38515)).
+
 ### API changes
 
 [comment]: # "Public facing interface changes that may introduce breaking change or change of behaviors"

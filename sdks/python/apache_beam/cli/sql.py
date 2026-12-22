@@ -543,6 +543,7 @@ def _render_pom(version, runner_key, ios):
   deps = []
   # IO dependencies precede `beam-sdks-java-extensions-sql-jdbc` so connector
   # classes take precedence during shading (matching `scripts/beam-sql.sh`).
+  added_bigdataoss = False
   for io_name in ios:
     deps.append(
         _dep_xml(
@@ -555,8 +556,6 @@ def _render_pom(version, runner_key, ios):
               'org.apache.beam',
               'beam-sdks-java-extensions-sql-delta',
               '${beam.version}'))
-      for gcs_art in ('gcs-connector', 'util-hadoop', 'gcsio', 'util'):
-        deps.append(_dep_xml('com.google.cloud.bigdataoss', gcs_art, gcs_ver))
     elif io_name == 'iceberg':
       deps.append(
           _dep_xml(
@@ -565,6 +564,10 @@ def _render_pom(version, runner_key, ios):
               '${beam.version}'))
       for ice_art in ('iceberg-aws', 'iceberg-aws-bundle', 'iceberg-gcp'):
         deps.append(_dep_xml('org.apache.iceberg', ice_art, iceberg_ver))
+    if io_name in ('delta', 'iceberg') and not added_bigdataoss:
+      for gcs_art in ('gcs-connector', 'util-hadoop', 'gcsio', 'util'):
+        deps.append(_dep_xml('com.google.cloud.bigdataoss', gcs_art, gcs_ver))
+      added_bigdataoss = True
 
   deps.append(
       _dep_xml(
