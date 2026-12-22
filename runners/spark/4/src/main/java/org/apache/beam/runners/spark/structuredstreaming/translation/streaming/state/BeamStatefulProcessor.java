@@ -46,6 +46,7 @@ import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.streaming.ExpiredTimerInfo;
 import org.apache.spark.sql.streaming.MapState;
 import org.apache.spark.sql.streaming.OutputMode;
+import org.apache.spark.sql.streaming.QueryInfo;
 import org.apache.spark.sql.streaming.StatefulProcessor;
 import org.apache.spark.sql.streaming.StatefulProcessorHandle;
 import org.apache.spark.sql.streaming.TTLConfig;
@@ -81,6 +82,7 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
   private transient @Nullable ValueState<byte[]> beamTimers;
   private transient @Nullable ValueState<Long> beamWatermark;
   private transient @Nullable List<OutT> currentOutputs;
+  private transient @Nullable Long previousBatchWatermarkMillis;
 
   private transient @Nullable WindowedValueMultiReceiver outputReceiver;
 
@@ -128,33 +130,39 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
     }
   }
 
-  private SparkTimerInternals timerInternals(TimerValues timerValues) {
+  /**
+   * The watermark late data is filtered against: the previous batch's watermark, or the watermark
+   * of the key's previous visit if that is later. The previous batch's watermark is what a key seen
+   * for the first time, cleared after its last window expired or idle for several batches would
+   * otherwise miss, since it has no previous visit or an old one.
+   */
+  private Instant lateDataWatermark(Instant currentWatermark) {
     ValueState<Long> watermarkState = checkStateNotNull(beamWatermark);
-    long currentWatermark = timerValues.getCurrentWatermarkInMs();
-    // Late data is filtered against the previous batch's watermark, or the watermark of the key's
-    // previous visit if that is later. The previous batch's watermark is what a key seen for the
-    // first time, cleared after its last window expired or idle for several batches would
-    // otherwise miss, since it has no previous visit or an old one.
-    long lowMillis =
-        previousBatchWatermark == null
-            ? Long.MIN_VALUE
-            : previousBatchWatermark.before(getHandle().getQueryInfo().getBatchId());
-    System.err.println(
-        +getHandle().getQueryInfo().getBatchId()
-            + " prev="
-            + lowMillis
-            + " cur="
-            + currentWatermark
-            + " bound="
-            + (previousBatchWatermark != null));
+    long millis = previousBatchWatermarkMillis();
     if (watermarkState.exists()) {
-      lowMillis = Math.max(lowMillis, watermarkState.get());
+      millis = Math.max(millis, watermarkState.get());
     }
-    Instant low =
-        lowMillis == Long.MIN_VALUE
-            ? BoundedWindow.TIMESTAMP_MIN_VALUE
-            : new Instant(Math.min(lowMillis, currentWatermark));
-    Instant high = new Instant(currentWatermark);
+    return millis == Long.MIN_VALUE
+        ? BoundedWindow.TIMESTAMP_MIN_VALUE
+        : new Instant(Math.min(millis, currentWatermark.getMillis()));
+  }
+
+  /** Reads the previous batch's watermark once per task, a task runs a single batch. */
+  private long previousBatchWatermarkMillis() {
+    PreviousBatchWatermark watermark = previousBatchWatermark;
+    if (watermark == null) {
+      return Long.MIN_VALUE;
+    }
+    Long millis = previousBatchWatermarkMillis;
+    if (millis == null) {
+      QueryInfo queryInfo = getHandle().getQueryInfo();
+      millis = watermark.before(queryInfo.getRunId(), queryInfo.getBatchId());
+      previousBatchWatermarkMillis = millis;
+    }
+    return millis;
+  }
+
+  private SparkTimerInternals timerInternals(Instant low, Instant high) {
     SparkTimerInternals timerInternals = SparkTimerInternals.forWatermarks(low, high);
     restoreTimers(timerInternals);
     return timerInternals;
@@ -166,7 +174,8 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
     K key = CoderHelpers.fromByteArray(keyBytes, inputCoder.getKeyCoder());
     List<OutT> outputs = new ArrayList<>();
     this.currentOutputs = outputs;
-    SparkTimerInternals timerInternals = timerInternals(timerValues);
+    Instant watermark = new Instant(timerValues.getCurrentWatermarkInMs());
+    SparkTimerInternals timerInternals = timerInternals(lateDataWatermark(watermark), watermark);
     SparkStateInternals<K> state = stateInternals(key);
 
     processElements(key, rows, timerInternals, state);
@@ -185,9 +194,10 @@ public abstract class BeamStatefulProcessor<K, V, OutT extends @NonNull Object>
     K key = CoderHelpers.fromByteArray(keyBytes, inputCoder.getKeyCoder());
     List<OutT> outputs = new ArrayList<>();
     this.currentOutputs = outputs;
-    SparkTimerInternals timerInternals = timerInternals(timerValues);
+    // No input to filter, so the timers only need the current watermark.
+    Instant watermark = new Instant(timerValues.getCurrentWatermarkInMs());
+    SparkTimerInternals timerInternals = timerInternals(watermark, watermark);
     SparkStateInternals<K> state = stateInternals(key);
-    timerInternals.advanceWatermark();
 
     processTimers(key, timerInternals, state);
 

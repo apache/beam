@@ -23,6 +23,7 @@ import com.google.common.io.ByteStreams;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.Path;
@@ -30,8 +31,6 @@ import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.execution.streaming.CheckpointFileManager;
 import org.apache.spark.sql.execution.streaming.OffsetSeqMetadata;
 import org.apache.spark.util.SerializableConfiguration;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * The watermark of a query's previous batch, read from the {@code offsets} log under its checkpoint
@@ -41,9 +40,10 @@ import org.slf4j.LoggerFactory;
  */
 public final class PreviousBatchWatermark implements Serializable {
 
-  private static final Logger LOG = LoggerFactory.getLogger(PreviousBatchWatermark.class);
-
-  /** Offset log entries never change once written, so a read is cached by its path. */
+  /**
+   * Offset log entries never change within a query run, so a read is cached by run id and path. The
+   * run id keeps a query that reuses a deleted checkpoint location from seeing the old entries.
+   */
   private static final Cache<String, Long> WATERMARKS =
       CacheBuilder.newBuilder().maximumSize(10_000).build();
 
@@ -58,18 +58,18 @@ public final class PreviousBatchWatermark implements Serializable {
 
   /**
    * The watermark of the batch before {@code batchId}, or {@link Long#MIN_VALUE} for the first
-   * batch or if the log cannot be read, which filters no late data.
+   * batch, which filters no late data. Throws if the log cannot be read, so that Spark retries the
+   * task instead of keeping data another attempt dropped.
    */
-  long before(long batchId) {
+  long before(UUID runId, long batchId) {
     if (batchId <= 0) {
       return Long.MIN_VALUE;
     }
     Path path = new Path(new Path(checkpointLocation, "offsets"), Long.toString(batchId - 1));
     try {
-      return WATERMARKS.get(path.toString(), () -> read(path));
-    } catch (ExecutionException | RuntimeException e) {
-      LOG.warn("Failed to read the batch watermark from {}.", path, e);
-      return Long.MIN_VALUE;
+      return WATERMARKS.get(runId + "|" + path, () -> read(path));
+    } catch (ExecutionException e) {
+      throw new IllegalStateException("Failed to read the batch watermark from " + path, e);
     }
   }
 

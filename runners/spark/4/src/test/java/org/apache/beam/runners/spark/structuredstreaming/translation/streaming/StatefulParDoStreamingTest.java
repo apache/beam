@@ -109,6 +109,7 @@ public class StatefulParDoStreamingTest implements Serializable {
     TestUnboundedSource.forget(TAG_TAGGED_OUTPUT);
     TestUnboundedSource.forget(TAG_ADDITIONAL_ONLY);
     TestUnboundedSource.forget(TAG_LATE_FIRST_VISIT);
+    TestUnboundedSource.forget(TAG_HELD_TIMER_OUTPUT);
     TestUnboundedSource.forget(TAG_SIDE_INPUT);
   }
 
