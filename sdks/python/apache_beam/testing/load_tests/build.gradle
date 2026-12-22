@@ -50,6 +50,9 @@ task run(type: Exec, dependsOn: installGcpTest) {
         if (!loadTestArgs.contains('--sdk_container_image') && !loadTestArgs.contains('--worker_harness_container_image')) {
             loadTestArgs +=" --sdk_container_image=gcr.io/apache-beam-testing/beam-sdk/beam_python${project.ext.pythonVersion}_sdk:${project.sdk_version}"
         }
+        if (mainClass != null && mainClass.startsWith('apache_beam.testing.load_tests.') && !loadTestArgs.contains('use_public_ips')) {
+            loadTestArgs += " --no_use_public_ips"
+        }
     } else if (loadTestArgs.contains('--environment_type=DOCKER') && !loadTestArgs.contains('--environment_config')) {
         loadTestArgs +=" --environment_config=gcr.io/apache-beam-testing/beam-sdk/beam_python${project.ext.pythonVersion}_sdk:${project.sdk_version}"
     }
