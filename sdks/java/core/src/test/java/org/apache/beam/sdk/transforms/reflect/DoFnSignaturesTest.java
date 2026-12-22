@@ -572,6 +572,53 @@ public class DoFnSignaturesTest {
   }
 
   @Test
+  public void testSplittableFinishBundleRejectsWindowedOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("A splittable DoFn cannot use windowed output receivers");
+    DoFnSignatures.getSignature(
+        new Splittable() {
+          @FinishBundle
+          public void finishBundle(WindowedOutputReceiver<String> receiver) {}
+        }.getClass());
+  }
+
+  @Test
+  public void testSplittableFinishBundleRejectsWindowedMultiOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("A splittable DoFn cannot use windowed output receivers");
+    DoFnSignatures.getSignature(
+        new Splittable() {
+          @FinishBundle
+          public void finishBundle(WindowedMultiOutputReceiver receiver) {}
+        }.getClass());
+  }
+
+  @Test
+  public void testProcessElementRejectsWindowedOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Illegal parameter type: WindowedOutputReceiverParameter");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement(WindowedOutputReceiver<String> receiver) {}
+        }.getClass());
+  }
+
+  @Test
+  public void testStartBundleRejectsWindowedMultiOutputReceiver() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Illegal parameter type: WindowedTaggedOutputReceiverParameter");
+    DoFnSignatures.getSignature(
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void process() {}
+
+          @StartBundle
+          public void startBundle(WindowedMultiOutputReceiver receiver) {}
+        }.getClass());
+  }
+
+  @Test
   public void testTimerIdWithWrongType() throws Exception {
     thrown.expect(IllegalArgumentException.class);
     thrown.expectMessage("TimerId");

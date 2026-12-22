@@ -48,8 +48,6 @@ import org.apache.beam.sdk.runners.PTransformOverride;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
-import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
-import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -81,7 +79,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PCollectionViews;
 import org.apache.beam.sdk.values.PValue;
-import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -145,37 +142,6 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
           public <T> void output(
               TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
             throw new UnsupportedOperationException(outputError);
-          }
-        };
-      }
-
-      private <T> WindowedOutputReceiver<T> unsupportedReceiver() {
-        return (value, timestamp, windows, pane) -> {
-          throw new UnsupportedOperationException(outputError);
-        };
-      }
-
-      @Override
-      public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
-        return unsupportedReceiver();
-      }
-
-      @Override
-      public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
-        return unsupportedReceiver();
-      }
-
-      @Override
-      public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
-        return new WindowedMultiOutputReceiver() {
-          @Override
-          public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
-            return unsupportedReceiver();
-          }
-
-          @Override
-          public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
-            return unsupportedReceiver();
           }
         };
       }

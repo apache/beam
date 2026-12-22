@@ -25,14 +25,10 @@ import static org.mockito.Mockito.mock;
 import java.util.Collections;
 import org.apache.beam.sdk.io.range.OffsetRange;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
-import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
-import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.construction.SplittableParDoNaiveBounded.NaiveProcessFn;
-import org.apache.beam.sdk.values.Row;
-import org.apache.beam.sdk.values.TupleTag;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -54,25 +50,12 @@ public class SplittableParDoNaiveBoundedTest {
         @SuppressWarnings("unused") RestrictionTracker<OffsetRange, Long> tracker) {}
 
     @FinishBundle
-    public void finishBundle(WindowedOutputReceiver<Row> rows, WindowedMultiOutputReceiver tagged) {
-      Row row = Row.withSchema(Schema.builder().build()).build();
-      TupleTag<String> tag = new TupleTag<>();
-      assertOutputUnsupported(rows, row);
-      assertOutputUnsupported(tagged.get(tag), "value");
-      assertOutputUnsupported(tagged.getRowReceiver(tag), row);
-      finished = true;
-    }
-
-    private static <T> void assertOutputUnsupported(WindowedOutputReceiver<T> receiver, T value) {
+    public void finishBundle(FinishBundleContext context) {
       UnsupportedOperationException error =
           assertThrows(
               UnsupportedOperationException.class,
-              () ->
-                  receiver.builder(
-                      value,
-                      Instant.EPOCH,
-                      Collections.singletonList(GlobalWindow.INSTANCE),
-                      PaneInfo.NO_FIRING));
+              () -> context.output("value", Instant.EPOCH, GlobalWindow.INSTANCE));
+      finished = true;
       assertEquals(
           "Output from FinishBundle for SDF is not supported in naive implementation",
           error.getMessage());
@@ -81,7 +64,7 @@ public class SplittableParDoNaiveBoundedTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  public void finishBundleBindsReceiversButRejectsOutput() {
+  public void finishBundleRejectsOutput() {
     FinishBundleFn fn = new FinishBundleFn();
     NaiveProcessFn<Integer, String, OffsetRange, Long, Void> wrapper =
         new NaiveProcessFn<>(fn, Collections.emptyMap());

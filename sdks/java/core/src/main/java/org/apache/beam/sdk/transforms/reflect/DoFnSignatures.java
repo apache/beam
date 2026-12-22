@@ -966,6 +966,15 @@ public class DoFnSignatures {
    * </ul>
    */
   private static void verifySplittableMethods(DoFnSignature signature, ErrorReporter errors) {
+    DoFnSignature.BundleMethod finishBundle = signature.finishBundle();
+    if (finishBundle != null) {
+      for (Parameter parameter : finishBundle.extraParameters()) {
+        errors.checkArgument(
+            !(parameter instanceof Parameter.WindowedOutputReceiverParameter
+                || parameter instanceof Parameter.WindowedTaggedOutputReceiverParameter),
+            "A splittable DoFn cannot use windowed output receivers in @FinishBundle");
+      }
+    }
     DoFnSignature.ProcessElementMethod processElement = signature.processElement();
     DoFnSignature.GetInitialRestrictionMethod getInitialRestriction =
         signature.getInitialRestriction();

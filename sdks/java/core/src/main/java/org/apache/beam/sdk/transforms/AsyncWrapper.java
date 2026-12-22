@@ -67,6 +67,9 @@ import org.slf4j.LoggerFactory;
  * <p>/* NOTE: 1) The wrapped syncFn REQUIRES thread-safety if BOTH parallelism > 1 and the DoFn is
  * stateful. 2) Tagged output multi-outputs are unsupported. 3) StartBundle/finishBundle are invoked
  * per element so any batching or aggregation logic will not behave as expected.
+ *
+ * <p>This wrapper buffers only output values. It does not preserve explicit timestamps, windows,
+ * pane information, or other output metadata, including those supplied in {@code @FinishBundle}.
  */
 @SuppressFBWarnings(
     value = "CT_CONSTRUCTOR_THROW",

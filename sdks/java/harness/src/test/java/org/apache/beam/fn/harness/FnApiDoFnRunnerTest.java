@@ -32,7 +32,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -1694,13 +1693,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       }
 
       @FinishBundle
-      public void finishBundle(
-          FinishBundleContext context,
-          WindowedOutputReceiver<String> main,
-          WindowedOutputReceiver<Row> rows,
-          WindowedMultiOutputReceiver tagged,
-          BundleFinalizer finalizer) {
-        assertThat(finalizer, notNullValue());
+      public void finishBundle(FinishBundleContext context, BundleFinalizer finalizer) {
         TupleTag<String> side = new TupleTag<>("side");
         GlobalWindow window = GlobalWindow.INSTANCE;
         assertThrows(
@@ -1708,23 +1701,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
         assertThrows(
             UnsupportedOperationException.class,
             () -> context.output(side, "x", Instant.EPOCH, window));
-        assertOutputRejected(main, "x");
-        assertOutputRejected(tagged.get(side), "x");
-        Row row = Row.withSchema(Schema.builder().build()).build();
-        assertOutputRejected(rows, row);
-        assertOutputRejected(tagged.getRowReceiver(side), row);
-      }
-
-      private static <T> void assertOutputRejected(WindowedOutputReceiver<T> out, T value) {
-        assertThrows(
-            UnsupportedOperationException.class,
-            () ->
-                out.builder(
-                        value,
-                        Instant.EPOCH,
-                        Collections.singletonList(GlobalWindow.INSTANCE),
-                        PaneInfo.NO_FIRING)
-                    .output());
+        finalizer.afterBundleCommit(Instant.now().plus(Duration.standardMinutes(1)), () -> {});
       }
     }
 
@@ -1797,8 +1774,10 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       BundleSplitListener.InMemory splitListener = BundleSplitListener.InMemory.create();
 
+      List<DoFn.BundleFinalizer.Callback> callbacks = new ArrayList<>();
       PTransformRunnerFactoryTestContext context =
           PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+              .bundleFinalizer((expiry, callback) -> callbacks.add(callback))
               .beamFnStateClient(fakeClient)
               .processBundleInstructionId("57")
               .components(
@@ -2010,6 +1989,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       }
 
       Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      assertThat(callbacks, hasSize(1));
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -3099,6 +3079,15 @@ public class FnApiDoFnRunnerTest implements Serializable {
       public void finishBundle(
           WindowedOutputReceiver<String> outputReceiver,
           WindowedMultiOutputReceiver multiOutputReceiver) {
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> multiOutputReceiver.get(new TupleTag<>("unknown")));
+        assertThrows(
+            IllegalStateException.class,
+            () -> multiOutputReceiver.getRowReceiver(additionalOutput));
+        assertThat(
+            multiOutputReceiver.get(new TupleTag<String>("main")),
+            org.hamcrest.Matchers.sameInstance(outputReceiver));
         IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
         PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
         PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);

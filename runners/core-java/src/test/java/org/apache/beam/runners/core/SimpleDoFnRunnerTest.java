@@ -1052,6 +1052,19 @@ public class SimpleDoFnRunnerTest {
           public void finishBundle(
               WindowedOutputReceiver<String> outputReceiver,
               WindowedMultiOutputReceiver multiOutputReceiver) {
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    multiOutputReceiver
+                        .get(new TupleTag<String>("unknown"))
+                        .builder("bad", mainTs, Collections.singletonList(window), earlyPane)
+                        .output());
+            assertThrows(
+                IllegalStateException.class, () -> multiOutputReceiver.getRowReceiver(sideTag));
+            multiOutputReceiver
+                .get(mainTag)
+                .builder("explicit-main", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
             outputReceiver
                 .builder("main-out", mainTs, Collections.singletonList(window), earlyPane)
                 .output();
@@ -1081,7 +1094,7 @@ public class SimpleDoFnRunnerTest {
             Collections.singletonList(sideTag),
             mockStepContext,
             null,
-            Collections.emptyMap(),
+            ImmutableMap.of(sideTag, StringUtf8Coder.of()),
             WindowingStrategy.of(new GlobalWindows()),
             DoFnSchemaInformation.create(),
             Collections.emptyMap());
@@ -1092,6 +1105,7 @@ public class SimpleDoFnRunnerTest {
     assertThat(
         outputManager.outputs.get(mainTag),
         contains(
+            WindowedValues.of("explicit-main", mainTs, window, earlyPane),
             WindowedValues.of("main-out", mainTs, window, earlyPane),
             WindowedValues.of("null-tag", mainTs, window, earlyPane)));
     assertThat(

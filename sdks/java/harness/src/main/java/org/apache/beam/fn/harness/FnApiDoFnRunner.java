@@ -109,6 +109,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.UserCodeException;
+import org.apache.beam.sdk.util.WindowedValueReceiver;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
@@ -1669,34 +1670,28 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     private final FinishBundleArgumentProvider.Context context =
         new FinishBundleArgumentProvider.Context();
 
-    private final WindowedOutputReceiver<OutputT> mainOutputReceiver =
-        (value, timestamp, windows, paneInfo) ->
-            WindowedValues.<OutputT>builder()
-                .setValue(value)
-                .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
-                .setWindows(checkNotNull(windows, "Windows must not be null"))
-                .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
-                .setReceiver(windowedValue -> outputTo(mainOutputConsumer, windowedValue));
-
-    private final WindowedOutputReceiver<Row> mainRowOutputReceiver =
-        (value, timestamp, windows, paneInfo) -> {
-          checkState(
-              mainOutputSchemaCoder != null,
-              "Output with tag %s must have a schema in order to call getRowReceiver",
-              mainOutputTag);
-          SerializableFunction<Row, OutputT> fromRowFunction =
-              mainOutputSchemaCoder.getFromRowFunction();
-          return WindowedValues.<Row>builder()
+    private <T> WindowedOutputReceiver<T> receiver(WindowedValueReceiver<T> output) {
+      return (value, timestamp, windows, paneInfo) ->
+          WindowedValues.<T>builder()
               .setValue(value)
               .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
               .setWindows(checkNotNull(windows, "Windows must not be null"))
               .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
-              .setReceiver(
-                  windowedRow ->
-                      outputTo(
-                          mainOutputConsumer,
-                          windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue()))));
-        };
+              .setReceiver(output);
+    }
+
+    private <T> WindowedOutputReceiver<Row> rowReceiver(
+        SchemaCoder<T> coder, FnDataReceiver<WindowedValue<T>> consumer) {
+      SerializableFunction<Row, T> fromRow = coder.getFromRowFunction();
+      return receiver(row -> outputTo(consumer, row.withValue(fromRow.apply(row.getValue()))));
+    }
+
+    private final WindowedOutputReceiver<OutputT> mainOutputReceiver =
+        receiver(value -> outputTo(mainOutputConsumer, value));
+    private final WindowedOutputReceiver<Row> mainRowOutputReceiver =
+        mainOutputSchemaCoder == null
+            ? null
+            : rowReceiver(mainOutputSchemaCoder, mainOutputConsumer);
 
     private final WindowedMultiOutputReceiver taggedOutputReceiver =
         new WindowedMultiOutputReceiver() {
@@ -1705,35 +1700,24 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           private final Map<TupleTag<?>, WindowedOutputReceiver<Row>> taggedRowReceivers =
               new HashMap<>();
 
+          private <T> FnDataReceiver<WindowedValue<T>> consumerFor(TupleTag<T> tag) {
+            FnDataReceiver<WindowedValue<T>> consumer =
+                (FnDataReceiver) localNameToConsumer.get(tag.getId());
+            checkArgument(consumer != null, "Unknown output tag %s", tag);
+            return consumer;
+          }
+
           private <T> WindowedOutputReceiver<T> createTaggedOutputReceiver(TupleTag<T> tag) {
             if (tag == null || mainOutputTag.equals(tag)) {
               return (WindowedOutputReceiver<T>) mainOutputReceiver;
             }
-            return (value, timestamp, windows, paneInfo) ->
-                WindowedValues.<T>builder()
-                    .setValue(value)
-                    .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
-                    .setWindows(checkNotNull(windows, "Windows must not be null"))
-                    .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
-                    .setReceiver(
-                        windowedValue -> {
-                          FnDataReceiver<WindowedValue<T>> consumer =
-                              (FnDataReceiver) localNameToConsumer.get(tag.getId());
-                          if (consumer == null) {
-                            throw new IllegalArgumentException(
-                                String.format("Unknown output tag %s", tag));
-                          }
-                          outputTo(consumer, windowedValue);
-                        });
+            FnDataReceiver<WindowedValue<T>> consumer = consumerFor(tag);
+            return receiver(value -> outputTo(consumer, value));
           }
 
           private <T> WindowedOutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
             if (tag == null || mainOutputTag.equals(tag)) {
-              checkState(
-                  mainOutputSchemaCoder != null,
-                  "Output with tag %s must have a schema in order to call getRowReceiver",
-                  mainOutputTag);
-              return mainRowOutputReceiver;
+              return windowedOutputRowReceiver(doFn);
             }
             Coder<T> outputCoder = (Coder<T>) outputCoders.get(tag);
             checkState(outputCoder != null, "No output tag for %s", tag);
@@ -1741,26 +1725,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                 outputCoder instanceof SchemaCoder,
                 "Output with tag %s must have a schema in order to call getRowReceiver",
                 tag);
-            SerializableFunction<Row, T> fromRowFunction =
-                ((SchemaCoder<T>) outputCoder).getFromRowFunction();
-            return (value, timestamp, windows, paneInfo) ->
-                WindowedValues.<Row>builder()
-                    .setValue(value)
-                    .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
-                    .setWindows(checkNotNull(windows, "Windows must not be null"))
-                    .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
-                    .setReceiver(
-                        windowedRow -> {
-                          FnDataReceiver<WindowedValue<T>> consumer =
-                              (FnDataReceiver) localNameToConsumer.get(tag.getId());
-                          if (consumer == null) {
-                            throw new IllegalArgumentException(
-                                String.format("Unknown output tag %s", tag));
-                          }
-                          outputTo(
-                              consumer,
-                              windowedRow.withValue(fromRowFunction.apply(windowedRow.getValue())));
-                        });
+            return rowReceiver((SchemaCoder<T>) outputCoder, consumerFor(tag));
           }
 
           @Override
@@ -1789,7 +1754,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     @Override
     public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
       checkState(
-          mainOutputSchemaCoder != null,
+          mainRowOutputReceiver != null,
           "Output with tag %s must have a schema in order to call getRowReceiver",
           mainOutputTag);
       return mainRowOutputReceiver;

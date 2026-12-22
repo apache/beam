@@ -771,17 +771,12 @@ public class SplittableParDoProcessFnTest {
     }
 
     @FinishBundle
-    public void finishBundle(WindowedOutputReceiver<String> receiver) {
+    public void finishBundle(FinishBundleContext context) {
       assertEquals(State.INSIDE_BUNDLE, state);
       UnsupportedOperationException error =
           assertThrows(
               UnsupportedOperationException.class,
-              () ->
-                  receiver.builder(
-                      "value",
-                      Instant.EPOCH,
-                      Collections.singletonList(GlobalWindow.INSTANCE),
-                      PaneInfo.NO_FIRING));
+              () -> context.output("value", Instant.EPOCH, GlobalWindow.INSTANCE));
       assertEquals("KWI Splittable DoFn can only output from @ProcessElement", error.getMessage());
       state = State.OUTSIDE_BUNDLE;
     }
