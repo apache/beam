@@ -589,6 +589,18 @@ public class DatadogWriteSchemaTransformProviderTest {
   }
 
   @Test
+  public void testRowToDatadogEventPartialStaticOverridesAllowRowMetadata() {
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(
+            ROWS.get(0), "fixed-source", null, null, "fixed-service", true);
+    assertEquals("fixed-source", actual.ddsource());
+    assertEquals("tag1:value1,tag2", actual.ddtags());
+    assertEquals("my-host", actual.hostname());
+    assertEquals("fixed-service", actual.service());
+    assertEquals("Hello World 1", actual.message());
+  }
+
+  @Test
   public void testRowToDatadogEventDisablesRowMetadata() {
     DatadogEvent actual =
         DatadogWriteSchemaTransformProvider.rowToEvent(
@@ -598,6 +610,19 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertNull(actual.hostname());
     assertEquals("fixed-service", actual.service());
     assertEquals("Hello World 1", actual.message());
+
+    // Non-string unpinned metadata column is ignored without throwing ClassCastException.
+    Schema wrongTypeSchema =
+        Schema.builder().addInt64Field("ddtags").addStringField("message").build();
+    Row wrongTypeRow =
+        Row.withSchema(wrongTypeSchema)
+            .withFieldValue("ddtags", 123L)
+            .withFieldValue("message", "Hello")
+            .build();
+    DatadogEvent ignored =
+        DatadogWriteSchemaTransformProvider.rowToEvent(wrongTypeRow, null, null, null, null, false);
+    assertNull(ignored.ddtags());
+    assertEquals("Hello", ignored.message());
   }
 
   @Test
@@ -661,11 +686,18 @@ public class DatadogWriteSchemaTransformProviderTest {
             .setUrl("http://localhost:8080")
             .setAllowRowMetadata(false)
             .build();
+    DatadogWriteSchemaTransformConfiguration explicitAllowConfig =
+        DatadogWriteSchemaTransformConfiguration.builder()
+            .setApiKey("test-api-key")
+            .setUrl("http://localhost:8080")
+            .setAllowRowMetadata(true)
+            .build();
 
     p.enableAbandonedNodeEnforcement(false);
     PCollection<Row> input = p.apply(Create.of(ROWS).withRowSchema(SCHEMA));
     provider.from(pinnedConfig).expand(PCollectionRowTuple.of(INPUT, input));
     provider.from(disabledConfig).expand(PCollectionRowTuple.of(INPUT, input));
+    provider.from(explicitAllowConfig).expand(PCollectionRowTuple.of(INPUT, input));
 
     expectedLogs.verifyNotLogged("unpinned metadata field(s)");
   }
@@ -680,12 +712,12 @@ public class DatadogWriteSchemaTransformProviderTest {
 
     Row configRow =
         Row.withSchema(configSchema)
-            .withFieldValue("url", "http://localhost:8080")
+            .withFieldValue("url", "http://127.0.0.1:1")
             .withFieldValue("api_key", "test-api-key")
             .withFieldValue("min_batch_count", null)
             .withFieldValue("batch_count", 10)
-            .withFieldValue("max_buffer_size", 100L)
-            .withFieldValue("parallelism", 2)
+            .withFieldValue("max_buffer_size", 1L)
+            .withFieldValue("parallelism", 1)
             .withFieldValue("error_handling", errorHandlingRow)
             .withFieldValue("ddsource", "fixed-source")
             .withFieldValue("ddtags", "env:prod")
@@ -699,6 +731,77 @@ public class DatadogWriteSchemaTransformProviderTest {
     PCollectionRowTuple output = transform.expand(PCollectionRowTuple.of(INPUT, input));
     assertTrue(output.has(ERROR));
     expectedLogs.verifyNotLogged("unpinned metadata field(s)");
+
+    PAssert.that(output.get(ERROR))
+        .satisfies(
+            errors -> {
+              List<Row> errorList = Lists.newArrayList(errors);
+              assertEquals(ROWS.size(), errorList.size());
+              for (Row error : errorList) {
+                String payload = error.getString("payload");
+                assertTrue(payload.contains("\"ddsource\":\"fixed-source\""));
+                assertTrue(payload.contains("\"ddtags\":\"env:prod\""));
+                assertTrue(payload.contains("\"hostname\":\"fixed-host\""));
+                assertTrue(payload.contains("\"service\":\"fixed-service\""));
+                assertTrue(!payload.contains("my-source"));
+                assertTrue(!payload.contains("tag1:value1,tag2"));
+                assertTrue(!payload.contains("my-host"));
+                assertTrue(!payload.contains("my-service"));
+              }
+              return null;
+            });
+
+    p.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testBuildTransformWithPartialOverridesAndDisabledRowMetadata() {
+    DatadogWriteSchemaTransformProvider provider = new DatadogWriteSchemaTransformProvider();
+    Schema configSchema = provider.configurationSchema();
+    Schema errorHandlingSchema = configSchema.getField("error_handling").getType().getRowSchema();
+    Row errorHandlingRow =
+        Row.withSchema(errorHandlingSchema).withFieldValue(OUTPUT, ERROR).build();
+
+    Row configRow =
+        Row.withSchema(configSchema)
+            .withFieldValue("url", "http://127.0.0.1:1")
+            .withFieldValue("api_key", "test-api-key")
+            .withFieldValue("min_batch_count", null)
+            .withFieldValue("batch_count", 10)
+            .withFieldValue("max_buffer_size", 1L)
+            .withFieldValue("parallelism", 1)
+            .withFieldValue("error_handling", errorHandlingRow)
+            .withFieldValue("ddsource", "fixed-source")
+            .withFieldValue("ddtags", null)
+            .withFieldValue("hostname", null)
+            .withFieldValue("service", "fixed-service")
+            .withFieldValue("allow_row_metadata", false)
+            .build();
+
+    SchemaTransform transform = provider.from(configRow);
+    PCollection<Row> input = p.apply("Create", Create.of(ROWS).withRowSchema(SCHEMA));
+    PCollectionRowTuple output = transform.expand(PCollectionRowTuple.of(INPUT, input));
+    assertTrue(output.has(ERROR));
+    expectedLogs.verifyNotLogged("unpinned metadata field(s)");
+
+    PAssert.that(output.get(ERROR))
+        .satisfies(
+            errors -> {
+              List<Row> errorList = Lists.newArrayList(errors);
+              assertEquals(ROWS.size(), errorList.size());
+              for (Row error : errorList) {
+                String payload = error.getString("payload");
+                assertTrue(payload.contains("\"ddsource\":\"fixed-source\""));
+                assertTrue(payload.contains("\"service\":\"fixed-service\""));
+                assertTrue(!payload.contains("ddtags"));
+                assertTrue(!payload.contains("hostname"));
+                assertTrue(!payload.contains("my-source"));
+                assertTrue(!payload.contains("tag1:value1,tag2"));
+                assertTrue(!payload.contains("my-host"));
+                assertTrue(!payload.contains("my-service"));
+              }
+              return null;
+            });
 
     p.run().waitUntilFinish();
   }

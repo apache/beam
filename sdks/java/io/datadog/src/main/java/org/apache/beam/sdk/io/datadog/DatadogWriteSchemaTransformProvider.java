@@ -116,12 +116,13 @@ public class DatadogWriteSchemaTransformProvider
               configuration.getHostname(),
               configuration.getService(),
               allowRowMetadata);
-      if (!unpinnedFields.isEmpty()) {
+      if (configuration.getAllowRowMetadata() == null && !unpinnedFields.isEmpty()) {
         LOG.warn(
             "Datadog Write input schema includes unpinned metadata field(s) {} that will be read"
                 + " from each input row. To pin fixed values or ignore per-row metadata, configure"
-                + " static metadata overrides, set allowRowMetadata to false, or drop those"
-                + " columns upstream.",
+                + " static metadata overrides, set allowRowMetadata (allow_row_metadata in"
+                + " YAML/Python) to false (or true to acknowledge and silence this warning), or"
+                + " drop those columns upstream.",
             unpinnedFields);
       }
 
