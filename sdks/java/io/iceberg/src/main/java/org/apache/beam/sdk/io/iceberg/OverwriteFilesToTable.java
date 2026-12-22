@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.transforms.Create;
@@ -140,7 +141,7 @@ class OverwriteFilesToTable
       DataFile addition = file.getDataFile(table.specs());
       checkArgument(
           additions.isEmpty() || additions.get(0).specId() == addition.specId(),
-          "Iceberg does not support mixed addition spec IDs for overwrite operatiosn");
+          "Iceberg does not support mixed addition spec IDs for overwrite operations");
       additions.add(addition);
     }
     OverwriteFiles overwrite =
@@ -189,7 +190,8 @@ class OverwriteFilesToTable
     Snapshot snapshot = table.currentSnapshot();
     Snapshot committed = null;
     while (snapshot != null) {
-      if (operationId.equals(snapshot.summary().get(OPERATION_ID))) {
+      @Nullable Map<String, String> summary = snapshot.summary();
+      if (summary != null && operationId.equals(summary.get(OPERATION_ID))) {
         committed = snapshot;
       }
       if (baseSnapshotId != null && snapshot.snapshotId() == baseSnapshotId) {
@@ -198,10 +200,13 @@ class OverwriteFilesToTable
       Long parentId = snapshot.parentId();
       snapshot = parentId == null ? null : table.snapshot(parentId);
     }
+    if (committed != null) {
+      return committed;
+    }
     if (baseSnapshotId != null) {
       throw new ValidationException(
           "Overwrite baseline %s is not an available ancestor of current main", baseSnapshotId);
     }
-    return committed;
+    return null;
   }
 }

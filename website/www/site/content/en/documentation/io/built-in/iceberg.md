@@ -329,8 +329,9 @@ replacementRows.apply(
 {{< /highlight >}}
 
 Managed Iceberg writes expose the same operation through `mode: overwrite`,
-`overwrite_filter`, and optional `validate_from_snapshot_id`. For example, add these fields to
-an existing Managed write configuration:
+`overwrite_filter`, and optional `validate_from_snapshot_id`. The following fields apply
+to the configuration map passed to `Managed.write(Managed.ICEBERG).withConfig(...)`,
+not to Beam YAML's `WriteToIceberg` transform, which does not yet expose these options:
 
 {{< highlight yaml >}}
 mode: overwrite

@@ -185,9 +185,9 @@ public class FilterUtils {
       throws SqlParseException {
     switch (operation) {
       case IS_NULL:
-        return Expressions.isNull(getOnlyChildName(call));
+        return Expressions.isNull(getOnlyChildName(call, schema));
       case NOT_NULL:
-        return Expressions.notNull(getOnlyChildName(call));
+        return Expressions.notNull(getOnlyChildName(call, schema));
       case LT:
         return convertFieldAndLiteral(
             Expressions::lessThan, Expressions::greaterThan, call, schema);
@@ -284,7 +284,7 @@ public class FilterUtils {
     return schema.findColumnName(field.fieldId());
   }
 
-  private static String getOnlyChildName(SqlBasicCall call) {
+  private static String getOnlyChildName(SqlBasicCall call, Schema schema) {
     checkArgument(
         call.operandCount() == 1,
         "Expected only 1 operand but got %s in filter: %s",
@@ -293,7 +293,7 @@ public class FilterUtils {
     SqlNode ref = call.operand(0);
     Preconditions.checkState(
         ref instanceof SqlIdentifier, "Expected operand '%s' to be a reference.", ref);
-    return getFieldName((SqlIdentifier) ref);
+    return columnNameOf((SqlIdentifier) ref, schema);
   }
 
   private static String getFieldName(SqlIdentifier identifier) {

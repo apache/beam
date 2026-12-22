@@ -101,6 +101,37 @@ public class FilterUtilsTest {
   }
 
   @Test
+  public void testNullPredicatesResolveColumnNames() {
+    Schema schema = new Schema(optional(1, "category", Types.StringType.get()));
+    for (String column : Arrays.asList("category", "CATEGORY", "\"CaTeGoRy\"")) {
+      TestCase.expecting(isNull("category"))
+          .fromFilter(column + " IS NULL")
+          .withSchema(schema)
+          .validate();
+      TestCase.expecting(notNull("category"))
+          .fromFilter(column + " IS NOT NULL")
+          .withSchema(schema)
+          .validate();
+    }
+  }
+
+  @Test
+  public void testNullPredicatesResolveNestedColumnNames() {
+    Schema schema =
+        new Schema(
+            optional(
+                1, "Nested", Types.StructType.of(optional(2, "Leaf", Types.StringType.get()))));
+    TestCase.expecting(isNull("Nested.Leaf"))
+        .fromFilter("nested.leaf IS NULL")
+        .withSchema(schema)
+        .validate();
+    TestCase.expecting(notNull("Nested.Leaf"))
+        .fromFilter("nested.leaf IS NOT NULL")
+        .withSchema(schema)
+        .validate();
+  }
+
+  @Test
   public void testLessThan() {
     // integer
     TestCase.expecting(lessThan("field_1", 30))

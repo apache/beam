@@ -770,6 +770,10 @@ public class IcebergIO {
                 getSortFields());
       }
 
+      if (overwriteCommitter != null) {
+        destinations = new ExistingTableDynamicDestinations(destinations);
+      }
+
       // Assign destinations before re-windowing to global in WriteToDestinations because
       // user's dynamic destination may depend on windowing properties
       if (IcebergUtils.validDirectWriteLimit(getDirectWriteByteLimit())) {

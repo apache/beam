@@ -54,6 +54,7 @@ import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -81,8 +82,8 @@ public class IcebergWriteSchemaTransformProvider
   @Override
   public String description() {
     return "Writes Beam Rows to Iceberg, appending them by default. Set mode to 'overwrite' with"
-        + " overwrite_filter and validate_from_snapshot_id to replace matching rows in a fixed"
-        + " table. Set mode to 'merge-on-read' to apply them as a stream of row-level"
+        + " overwrite_filter to replace matching rows in a fixed table; validate_from_snapshot_id"
+        + " is optional. Set mode to 'merge-on-read' to apply them as a stream of row-level"
         + " changes (INSERT/UPDATE_BEFORE/UPDATE_AFTER/DELETE) by primary key instead.\n"
         + "Returns a 'snapshots' PCollection representing the snapshots produced in the process, "
         + "with the following schema:\n"
@@ -447,7 +448,15 @@ public class IcebergWriteSchemaTransformProvider
       requireMode(Mode.MERGE_ON_READ, "snapshot_properties", getSnapshotProperties(), unsupported);
       requireMode(Mode.MERGE_ON_READ, "error_handling", getErrorHandling(), unsupported);
       requireMode(Mode.MERGE_ON_READ, "sorter_memory_mb", getSorterMemoryMb(), unsupported);
-      // Append and overwrite share the file-writing path and its options.
+      if (mode == Mode.OVERWRITE) {
+        requireMode(
+            Mode.APPEND,
+            "triggering_frequency_seconds",
+            getTriggeringFrequencySeconds(),
+            unsupported);
+        requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
+      }
+      // Append and overwrite share the remaining file-writing options.
       if (mode == Mode.MERGE_ON_READ) {
         requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
         requireMode(Mode.APPEND, "distribution_mode", getDistributionMode(), unsupported);
@@ -475,7 +484,17 @@ public class IcebergWriteSchemaTransformProvider
           throw new IllegalArgumentException(
               "Overwrite mode requires a nonblank overwrite_filter.");
         }
-        String table = IcebergUtils.parseTableIdentifier(getTable()).toString();
+        @Nullable Long validationSnapshot = getValidateFromSnapshotId();
+        if (validationSnapshot != null && validationSnapshot <= 0) {
+          throw new IllegalArgumentException("validate_from_snapshot_id must be positive.");
+        }
+        String table = getTable();
+        // JSON objects start with a quoted key; brace-leading templates must not be parsed as JSON.
+        if (table.matches("(?s)\\s*\\{\\s*\".*")) {
+          table = IcebergUtils.parseTableIdentifier(table).toString();
+        } else {
+          table = TableIdentifier.parse(table).toString();
+        }
         if (table.contains("{") || table.contains("}")) {
           throw new IllegalArgumentException(
               "Overwrite mode requires a fixed table identifier, not a dynamic destination"
@@ -546,24 +565,26 @@ public class IcebergWriteSchemaTransformProvider
     private PCollectionRowTuple expandWriteRows(PCollection<Row> rows) {
       IcebergIO.WriteRows writeTransform = IcebergIO.writeRows(configuration.getIcebergCatalog());
       if (configuration.mode() == Configuration.Mode.OVERWRITE) {
-        RowFilter filter = new RowFilter(rows.getSchema());
         @Nullable List<String> drop = configuration.getDrop();
         @Nullable List<String> keep = configuration.getKeep();
         @Nullable String only = configuration.getOnly();
-        if (drop != null) {
-          filter = filter.drop(drop);
+        if (drop != null || keep != null || only != null) {
+          RowFilter filter = new RowFilter(rows.getSchema());
+          if (drop != null) {
+            filter = filter.drop(drop);
+          }
+          if (keep != null) {
+            filter = filter.keep(keep);
+          }
+          if (only != null) {
+            filter = filter.only(only);
+          }
+          rows =
+              rows.apply(
+                      "Filter overwrite fields",
+                      MapElements.into(TypeDescriptors.rows()).via(filter::filter))
+                  .setRowSchema(filter.outputSchema());
         }
-        if (keep != null) {
-          filter = filter.keep(keep);
-        }
-        if (only != null) {
-          filter = filter.only(only);
-        }
-        rows =
-            rows.apply(
-                    "Filter overwrite fields",
-                    MapElements.into(TypeDescriptors.rows()).via(filter::filter))
-                .setRowSchema(filter.outputSchema());
         writeTransform =
             writeTransform
                 .to(IcebergUtils.parseTableIdentifier(configuration.getTable()))

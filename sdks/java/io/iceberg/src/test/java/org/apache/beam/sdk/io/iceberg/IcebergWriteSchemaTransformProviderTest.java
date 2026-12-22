@@ -45,6 +45,7 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.StreamingOptions;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.testing.PAssert;
@@ -202,7 +203,13 @@ public class IcebergWriteSchemaTransformProviderTest {
                     .setValidateFromSnapshotId(123L)
                     .build()));
     for (String table :
-        asList("default.table_{id}", "default.{nested.id}", "default.table_{$YYYY}")) {
+        asList(
+            "default.table_{id}",
+            "default.{nested.id}",
+            "default.table_{$YYYY}",
+            "{db}.{table}",
+            "{table}",
+            "{\"namespace\":[\"default\"],\"name\":\"table_{id}\"}")) {
       // Overwrite does not support dynamic destinations
       IllegalArgumentException error =
           assertThrows(
@@ -224,16 +231,14 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setMode("OVERWRITE")
             .setOverwriteFilter("id = 1")
             .setValidateFromSnapshotId(123L)
-            .setDirectWriteByteLimit(1024)
             .setDistributionMode("hash")
             .setAutosharding(true)
             .setWriteProperties(ImmutableMap.of("write.parquet.compression-codec", "gzip"))
             .setUseSideInputTableCache(true)
-            .setTableCacheRefreshIntervalSeconds(60)
             .setMaximumTableCacheSize(100)
             .setTableCachePollingBuckets(2);
     new IcebergWriteSchemaTransformProvider().from(builder.build());
-    // Overwrite accepts append writer options but rejects CDC-only options
+    // Overwrite accepts shared writer options but rejects CDC-only options
     IllegalArgumentException error =
         assertThrows(
             IllegalArgumentException.class,
@@ -241,6 +246,75 @@ public class IcebergWriteSchemaTransformProviderTest {
                 new IcebergWriteSchemaTransformProvider()
                     .from(builder.setUpsert(true).setNumShards(4).setSinkId("sink").build()));
     assertThat(error.getMessage(), Matchers.containsString("[upsert, num_shards, sink_id]"));
+  }
+
+  @Test
+  public void testOverwriteAcceptsJsonTableIdentifiers() {
+    for (String table :
+        asList(
+            "{\"namespace\":[\"default\"],\"name\":\"table\"}",
+            " \n{ \n\"namespace\": [\"db.with.dots\"], \"name\": \"table.with.dots\"} ")) {
+      assertNotNull(
+          new IcebergWriteSchemaTransformProvider()
+              .from(
+                  Configuration.builder()
+                      .setTable(table)
+                      .setMode("overwrite")
+                      .setOverwriteFilter("id = 1")
+                      .build()));
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsNonpositiveValidationSnapshots() {
+    for (long snapshot : asList(Long.MIN_VALUE, -1L, 0L)) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setValidateFromSnapshotId(snapshot)
+                              .build()));
+      assertThat(error.getMessage(), Matchers.containsString("validate_from_snapshot_id"));
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsStreamingWriterOptions() {
+    for (int value : asList(-1, 0, 1024)) {
+      IllegalArgumentException triggeringError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setTriggeringFrequencySeconds(value)
+                              .build()));
+      assertThat(
+          triggeringError.getMessage(), Matchers.containsString("triggering_frequency_seconds"));
+      IllegalArgumentException directWriteError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setDirectWriteByteLimit(value)
+                              .build()));
+      assertThat(directWriteError.getMessage(), Matchers.containsString("direct_write_byte_limit"));
+    }
   }
 
   @Test
@@ -316,6 +390,18 @@ public class IcebergWriteSchemaTransformProviderTest {
             .apply(Create.of(input).withRowSchema(input.getSchema()))
             .apply(Managed.write(Managed.ICEBERG).withConfig(config))
             .get(SNAPSHOTS_TAG);
+    int[] fieldFilters = {0};
+    testPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().endsWith("/Filter overwrite fields")) {
+              fieldFilters[0]++;
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+        });
+    assertEquals(projection == null ? 0 : 1, fieldFilters[0]);
     PAssert.that(snapshots)
         .satisfies(new VerifyOutputs(Collections.singletonList(identifier), "overwrite"));
     testPipeline.run().waitUntilFinish();

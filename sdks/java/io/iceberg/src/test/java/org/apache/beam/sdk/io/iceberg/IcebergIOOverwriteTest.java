@@ -20,6 +20,7 @@ package org.apache.beam.sdk.io.iceberg;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -47,7 +49,6 @@ import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestStream;
-import org.apache.beam.sdk.transforms.Count;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
@@ -73,12 +74,14 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
@@ -171,7 +174,36 @@ public class IcebergIOOverwriteTest {
       assertRows(table, record(3L, "c"));
     }
 
+    @Test
+    public void nonemptyReplacementDoesNotCreateMissingTable() {
+      assertMissingTableIsNotCreated(
+          Collections.singletonList(Row.withSchema(ROW_SCHEMA).addValues(10L, "a").build()));
+    }
+
+    @Test
+    public void emptyReplacementDoesNotCreateMissingTable() {
+      assertMissingTableIsNotCreated(Collections.emptyList());
+    }
+
+    private void assertMissingTableIsNotCreated(List<Row> rows) {
+      SupportsNamespaces namespaces = (SupportsNamespaces) warehouse.catalog;
+      assertFalse(namespaces.namespaceExists(TABLE_ID.namespace()));
+      for (boolean sideInputCache : Arrays.asList(false, true)) {
+        RuntimeException failure =
+            assertThrows(RuntimeException.class, () -> runReplacement(rows, 123L, sideInputCache));
+        assertTrue(
+            Throwables.getCausalChain(failure).stream()
+                .anyMatch(NoSuchTableException.class::isInstance));
+        assertFalse(warehouse.catalog.tableExists(TABLE_ID));
+        assertFalse(namespaces.namespaceExists(TABLE_ID.namespace()));
+      }
+    }
+
     private void runReplacement(List<Row> rows, long baseline) {
+      runReplacement(rows, baseline, false);
+    }
+
+    private void runReplacement(List<Row> rows, long baseline, boolean sideInputCache) {
       IcebergCatalogConfig catalog =
           IcebergCatalogConfig.builder()
               .setCatalogProperties(
@@ -192,10 +224,35 @@ public class IcebergIOOverwriteTest {
       if (autosharding) {
         write = write.withAutosharding();
       }
+      if (sideInputCache) {
+        write = write.withSideInputTableCache();
+      }
       Pipeline pipeline = Pipeline.create();
       IcebergWriteResult result =
           pipeline.apply(Create.of(rows).withRowSchema(ROW_SCHEMA)).apply(write);
-      PAssert.thatSingleton(result.getSnapshots().apply(Count.globally())).isEqualTo(1L);
+      PAssert.that(result.getSnapshots())
+          .satisfies(
+              snapshots -> {
+                KV<String, SnapshotInfo> emitted = Iterables.getOnlyElement(snapshots);
+                assertEquals(IcebergUtils.tableIdentifierToString(TABLE_ID), emitted.getKey());
+                assertEquals(TABLE_ID, emitted.getValue().getTableIdentifier());
+                assertEquals(
+                    rows.isEmpty() ? "delete" : "overwrite", emitted.getValue().getOperation());
+                assertNotNull(emitted.getValue().getSummary());
+                String operationId =
+                    emitted.getValue().getSummary().get(OverwriteFilesToTable.OPERATION_ID);
+                assertNotNull(operationId);
+                assertFalse(operationId.isEmpty());
+                Snapshot committed =
+                    catalog
+                        .catalog()
+                        .loadTable(TABLE_ID)
+                        .snapshot(emitted.getValue().getSnapshotId());
+                assertNotNull(committed);
+                assertEquals(committed.operation(), emitted.getValue().getOperation());
+                assertEquals(committed.summary(), emitted.getValue().getSummary());
+                return null;
+              });
       pipeline.run().waitUntilFinish();
     }
 
@@ -617,6 +674,41 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
+    public void retryFindsMarkerAfterBaselineExpires() throws IOException {
+      DataFile replacement = file(table.spec(), "a", 3);
+      Snapshot committed = commit("expired-retry", replacement);
+      DataFile foreign = file(table.spec(), "b", 4);
+      table.newAppend().appendFile(foreign).commit();
+      long foreignSnapshot = table.currentSnapshot().snapshotId();
+      table.expireSnapshots().expireSnapshotId(baseline).cleanExpiredFiles(false).commit();
+      assertNull(table.snapshot(baseline));
+
+      assertEquals(committed.snapshotId(), commit("expired-retry", replacement).snapshotId());
+
+      assertEquals(foreignSnapshot, table.currentSnapshot().snapshotId());
+      assertEquals(2, Iterables.size(table.snapshots()));
+      assertFiles(replacement, untouched, foreign);
+    }
+
+    @Test
+    public void ancestryScanToleratesNullSummary() throws IOException {
+      Snapshot withoutSummary = spy(table.currentSnapshot());
+      doReturn(null).when(withoutSummary).summary();
+      table.newAppend().appendFile(file(table.spec(), "b", 4)).commit();
+      Table legacy = spy(table);
+      doReturn(withoutSummary).when(legacy).snapshot(baseline);
+      DataFile replacement = file(table.spec(), "a", 3);
+
+      Snapshot committed =
+          OverwriteFilesToTable.commit(
+              legacy, FILTER, baseline, "null-summary", results(replacement));
+
+      assertEquals("null-summary", committed.summary().get(OverwriteFilesToTable.OPERATION_ID));
+      table.refresh();
+      assertEquals(3, Iterables.size(table.snapshots()));
+    }
+
+    @Test
     public void concurrentDuplicateWriteReconcilesAfterInitialMarkerScan() throws IOException {
       duplicateAfterMarkerScan(file(table.spec(), "a", 3));
     }
@@ -659,7 +751,24 @@ public class IcebergIOOverwriteTest {
       reconcileSuccessfulCommit(new ValidationException("lost response"));
     }
 
+    @Test
+    public void reconcilesSuccessfulCommitAfterBaselineExpires() throws IOException {
+      reconcileSuccessfulCommit(
+          new CommitStateUnknownException(new IOException("lost response")), true);
+    }
+
+    @Test
+    public void returnsSuccessfulCommitAfterBaselineExpiresBeforePostCommitScan()
+        throws IOException {
+      reconcileSuccessfulCommit(null, true);
+    }
+
     private void reconcileSuccessfulCommit(RuntimeException failure) throws IOException {
+      reconcileSuccessfulCommit(failure, false);
+    }
+
+    private void reconcileSuccessfulCommit(
+        @Nullable RuntimeException failure, boolean expireBaseline) throws IOException {
       Table failing = spy(table);
       DataFile replacement = file(table.spec(), "a", 3);
       DataFile foreign = file(table.spec(), "b", 4);
@@ -669,7 +778,18 @@ public class IcebergIOOverwriteTest {
               invocation -> {
                 commit("reconcile", replacement);
                 table.newAppend().appendFile(foreign).commit();
-                throw failure;
+                if (expireBaseline) {
+                  table
+                      .expireSnapshots()
+                      .expireSnapshotId(baseline)
+                      .cleanExpiredFiles(false)
+                      .commit();
+                  assertNull(table.snapshot(baseline));
+                }
+                if (failure != null) {
+                  throw failure;
+                }
+                return null;
               })
           .when(overwrite)
           .commit();
@@ -681,7 +801,7 @@ public class IcebergIOOverwriteTest {
       assertEquals("reconcile", snapshot.summary().get(OverwriteFilesToTable.OPERATION_ID));
       assertNotEquals(table.currentSnapshot().snapshotId(), snapshot.snapshotId());
       assertFiles(replacement, untouched, foreign);
-      assertEquals(3, ImmutableList.copyOf(table.snapshots()).size());
+      assertEquals(expireBaseline ? 2 : 3, Iterables.size(table.snapshots()));
     }
 
     @Test
@@ -774,12 +894,18 @@ public class IcebergIOOverwriteTest {
               .apply(Create.of(files).withType(TypeDescriptor.of(FileWriteResult.class)))
               .apply(
                   new OverwriteFilesToTable(
-                      config, TABLE_ID.toString(), FILTER, baseline, "pipeline"));
+                      config,
+                      IcebergUtils.tableIdentifierToString(TABLE_ID),
+                      FILTER,
+                      baseline,
+                      "pipeline"));
+      String expectedOperation = files.isEmpty() ? "delete" : "overwrite";
       PAssert.that(output)
           .satisfies(
               snapshots -> {
-                KV<String, SnapshotInfo> result = ImmutableList.copyOf(snapshots).get(0);
-                assertEquals(TABLE_ID.toString(), result.getKey());
+                KV<String, SnapshotInfo> result = Iterables.getOnlyElement(snapshots);
+                assertEquals(IcebergUtils.tableIdentifierToString(TABLE_ID), result.getKey());
+                assertEquals(expectedOperation, result.getValue().getOperation());
                 assertEquals(
                     "pipeline",
                     result.getValue().getSummary().get(OverwriteFilesToTable.OPERATION_ID));
