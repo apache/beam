@@ -552,6 +552,16 @@ public class SchemaTest {
   }
 
   @Test
+  public void testIndexOfWithDefault() {
+    Schema schema = Schema.builder().addStringField("foo").addInt32Field("bar").build();
+    assertEquals(0, schema.indexOfWithDefault("foo", -1));
+    assertEquals(1, schema.indexOfWithDefault("bar", -1));
+    assertEquals(-1, schema.indexOfWithDefault("missing", -1));
+    assertEquals(42, schema.indexOfWithDefault("missing", 42));
+    assertEquals(-1, schema.indexOfWithDefault(null, -1));
+  }
+
+  @Test
   public void testIllegalNameOf() {
     Schema schema = Schema.builder().addStringField("foo").build();
 
