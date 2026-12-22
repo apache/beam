@@ -301,7 +301,13 @@ public class WriteWithMetadataViewTest implements Serializable {
 
     input.apply(
         new WriteToDestinations(
-            catalogConfig, dynamicDestinations, null, null, null, metadataView));
+            catalogConfig,
+            dynamicDestinations,
+            null,
+            null,
+            null,
+            metadataView,
+            new AppendFilesToTables(catalogConfig, "manifest-prefix")));
 
     pipeline.run();
 
@@ -339,7 +345,14 @@ public class WriteWithMetadataViewTest implements Serializable {
             new AssignDestinationsAndPartitions(dynamicDestinations, catalogConfig, metadataView));
 
     assigned.apply(
-        new WriteToPartitions(catalogConfig, dynamicDestinations, null, false, null, metadataView));
+        new WriteToPartitions(
+            catalogConfig,
+            dynamicDestinations,
+            null,
+            false,
+            null,
+            metadataView,
+            new AppendFilesToTables(catalogConfig, "manifest-prefix")));
 
     pipeline.run();
 

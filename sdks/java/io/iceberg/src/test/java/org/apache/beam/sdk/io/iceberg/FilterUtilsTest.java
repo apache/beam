@@ -58,6 +58,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.commons.lang3.tuple.Pair;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
@@ -129,6 +130,33 @@ public class FilterUtilsTest {
         .fromFilter("nested.leaf IS NOT NULL")
         .withSchema(schema)
         .validate();
+  }
+
+  @Test
+  public void testBareNestedBooleanUsesCanonicalPath() {
+    Types.StructType nestedType =
+        Types.StructType.of(optional(2, "Enabled", Types.BooleanType.get()));
+    Schema schema =
+        new Schema(
+            optional(1, "Nested", nestedType), optional(3, "Enabled", Types.BooleanType.get()));
+    for (String filter : Arrays.asList("nested.enabled", "\"nEsTeD\".\"eNaBlEd\"")) {
+      TestCase.expecting(equal("Nested.Enabled", true))
+          .fromFilter(filter)
+          .withSchema(schema)
+          .validate();
+      Evaluator evaluator = new Evaluator(schema.asStruct(), convert(filter, schema));
+      Record row = GenericRecord.create(schema);
+      Record nested = GenericRecord.create(nestedType);
+      row.setField("Nested", nested);
+      for (Boolean value : Arrays.asList(true, false, null)) {
+        nested.setField("Enabled", value);
+        row.setField("Enabled", !Boolean.TRUE.equals(value));
+        assertEquals(filter + " nested=" + value, Boolean.TRUE.equals(value), evaluator.eval(row));
+      }
+      row.setField("Nested", null);
+      row.setField("Enabled", true);
+      assertEquals(filter + " null parent", false, evaluator.eval(row));
+    }
   }
 
   @Test
@@ -693,6 +721,93 @@ public class FilterUtilsTest {
     }
   }
 
+  @Test
+  public void testTimeComparisonsPreserveSubmicrosecondPrecision() {
+    Schema schema = new Schema(optional(1, "Clock", Types.TimeType.get()));
+    List<String> operators = Arrays.asList("<", "<=", ">", ">=", "=", "<>");
+    for (String time :
+        Arrays.asList(
+            "00:00:00",
+            "00:00:00.000000001",
+            "10:30:05.123456",
+            "10:30:05.123456789",
+            "23:59:59.999999",
+            "23:59:59.999999999")) {
+      long nanos = LocalTime.parse(time).toNanoOfDay();
+      long below = nanos / 1000;
+      for (String literal : Arrays.asList("'" + time + "'", "TIME '" + time + "'")) {
+        for (boolean reversed : Arrays.asList(false, true)) {
+          for (int i = 0; i < operators.size(); i++) {
+            String filter =
+                reversed
+                    ? literal + " " + operators.get(i) + " clock"
+                    : "clock " + operators.get(i) + " " + literal;
+            Evaluator evaluator = new Evaluator(schema.asStruct(), convert(filter, schema));
+            for (Long micros :
+                Arrays.asList(null, 0L, 1L, Math.max(0L, below - 1), below, below + 1)) {
+              if (micros != null && micros >= 86_400_000_000L) {
+                continue;
+              }
+              Record row = GenericRecord.create(schema);
+              row.setField("Clock", micros);
+              int comparison = micros == null ? 0 : Long.compare(micros * 1000, nanos);
+              if (reversed) {
+                comparison = -comparison;
+              }
+              boolean[] matches = {
+                comparison < 0,
+                comparison <= 0,
+                comparison > 0,
+                comparison >= 0,
+                comparison == 0,
+                comparison != 0
+              };
+              assertEquals(
+                  filter + " micros=" + micros, micros != null && matches[i], evaluator.eval(row));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testTimeMembershipPreservesPrecisionAndSqlNullSemantics() {
+    Schema schema = new Schema(optional(1, "Clock", Types.TimeType.get()));
+    for (String time :
+        Arrays.asList("00:00:00.000000001", "10:30:05.123456789", "23:59:59.999999999")) {
+      long below = LocalTime.parse(time).toNanoOfDay() / 1000;
+      String aligned = "TIME '" + LocalTime.ofNanoOfDay(below * 1000) + "'";
+      for (String finer : Arrays.asList("'" + time + "'", "TIME '" + time + "'")) {
+        for (Long micros : Arrays.asList(null, 0L, below, Math.min(below + 1, 86_399_999_999L))) {
+          Record row = GenericRecord.create(schema);
+          row.setField("Clock", micros);
+          boolean nonNull = micros != null;
+          boolean equalToAligned = nonNull && micros == below;
+          ImmutableMap<String, Boolean> cases =
+              ImmutableMap.<String, Boolean>builder()
+                  .put("clock IN (" + finer + ")", false)
+                  .put("clock NOT IN (" + finer + ")", nonNull)
+                  .put("clock IN (" + finer + ", " + aligned + ")", equalToAligned)
+                  .put("clock NOT IN (" + finer + ", " + aligned + ")", nonNull && !equalToAligned)
+                  .put("clock IN (" + finer + ", NULL)", false)
+                  .put("clock NOT IN (" + finer + ", NULL)", false)
+                  .put("clock IN (" + finer + ", " + aligned + ", NULL)", equalToAligned)
+                  .put("clock NOT IN (" + finer + ", " + aligned + ", NULL)", false)
+                  .put("clock IN (NULL)", false)
+                  .put("clock NOT IN (NULL)", false)
+                  .build();
+          cases.forEach(
+              (filter, expected) ->
+                  assertEquals(
+                      filter + " micros=" + micros,
+                      expected.booleanValue(),
+                      new Evaluator(schema.asStruct(), convert(filter, schema)).eval(row)));
+        }
+      }
+    }
+  }
+
   /**
    * Under SQL, NOT IN, <>, < and <= are unknown on a null value and leave the row out, also with
    * the column on the right and when the comparison converts to a constant.
@@ -861,6 +976,29 @@ public class FilterUtilsTest {
       actualFiles.add(fileName);
     }
     assertEquals(expectedFiles, actualFiles.build());
+  }
+
+  @Test
+  public void testValidateSyntaxAcceptsExpressionsWithoutSchemaValidation() {
+    for (String filter :
+        Arrays.asList(
+            "missing_field > 1",
+            "\"Nested\".\"Enabled\"",
+            "clock IN (TIME '10:30:05.123456789', NULL)",
+            "(a = 1 AND b IS NULL) OR c <> 'value'")) {
+      FilterUtils.validateSyntax(filter);
+    }
+  }
+
+  @Test
+  public void testValidateSyntaxRejectsInvalidExpressionsWithCause() {
+    for (String filter :
+        Arrays.asList("category =", "a = 1 AND", "a IN (1,)", "a = 1; DROP TABLE t")) {
+      IllegalArgumentException exception =
+          assertThrows(IllegalArgumentException.class, () -> FilterUtils.validateSyntax(filter));
+      assertTrue(exception.getMessage().contains(filter));
+      assertTrue(exception.getCause() instanceof SqlParseException);
+    }
   }
 
   @Test

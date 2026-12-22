@@ -21,11 +21,14 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
-import java.util.ArrayList;
-import java.util.List;
+import com.google.common.collect.Iterables;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.Distribution;
+import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -38,6 +41,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.OverwriteFiles;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
@@ -52,6 +56,12 @@ class OverwriteFilesToTable
     extends PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> {
   private static final Logger LOG = LoggerFactory.getLogger(OverwriteFilesToTable.class);
   static final String OPERATION_ID = "beam.overwrite.operation-id";
+  private static final Counter SNAPSHOTS_CREATED =
+      Metrics.counter(OverwriteFilesToTable.class, "snapshotsCreated");
+  private static final Distribution COMMITTED_DATA_FILE_BYTE_SIZE =
+      Metrics.distribution(RecordWriter.class, "committedDataFileByteSize");
+  private static final Distribution COMMITTED_DATA_FILE_RECORD_COUNT =
+      Metrics.distribution(RecordWriter.class, "committedDataFileRecordCount");
 
   private final IcebergCatalogConfig catalogConfig;
   private final String tableIdentifier;
@@ -65,8 +75,6 @@ class OverwriteFilesToTable
       String filter,
       @Nullable Long fromSnapshotId,
       String operationId) {
-    checkArgument(!filter.trim().isEmpty(), "Overwrite filter must not be blank");
-    checkArgument(!operationId.trim().isEmpty(), "Overwrite operation ID must not be blank");
     this.catalogConfig = catalogConfig;
     this.tableIdentifier = tableIdentifier;
     this.filter = filter;
@@ -88,18 +96,19 @@ class OverwriteFilesToTable
                     new DoFn<String, KV<String, SnapshotInfo>>() {
                       @ProcessElement
                       public void processElement(ProcessContext context) {
-                        Table table =
-                            catalogConfig
-                                .catalog()
-                                .loadTable(IcebergUtils.parseTableIdentifier(context.element()));
-                        Iterable<FileWriteResult> replacements = context.sideInput(files);
-                        for (FileWriteResult file : replacements) {
-                          checkArgument(
-                              file.getTableIdentifier()
-                                  .equals(IcebergUtils.parseTableIdentifier(context.element())),
-                              "Replacement file targets a different table: %s",
-                              file.getTableIdentifier());
-                        }
+                        TableIdentifier identifier =
+                            IcebergUtils.parseTableIdentifier(context.element());
+                        Table table = catalogConfig.catalog().loadTable(identifier);
+                        Iterable<FileWriteResult> replacements =
+                            Iterables.transform(
+                                context.sideInput(files),
+                                file -> {
+                                  checkArgument(
+                                      file.getTableIdentifier().equals(identifier),
+                                      "Replacement file targets a different table: %s",
+                                      file.getTableIdentifier());
+                                  return file;
+                                });
                         Snapshot snapshot =
                             commit(table, filter, fromSnapshotId, operationId, replacements);
                         context.output(
@@ -116,8 +125,9 @@ class OverwriteFilesToTable
    * Atomically replaces files matching the filter with the supplied replacement files.
    *
    * <p>The caller must retain the operation ID and any supplied baseline across retries. Snapshot
-   * history must remain available for marker recovery and baseline validation. An empty overwrite
-   * still creates a marker snapshot, even when it removes nothing.
+   * history must remain available for marker recovery and baseline validation. The caller must load
+   * or refresh the table before calling. An empty overwrite still creates a marker snapshot, even
+   * when it removes nothing.
    */
   @VisibleForTesting
   static Snapshot commit(
@@ -126,24 +136,15 @@ class OverwriteFilesToTable
       @Nullable Long baseSnapshotId,
       String operationId,
       Iterable<FileWriteResult> files) {
-    checkArgument(!filter.trim().isEmpty(), "Overwrite filter must not be blank");
-    checkArgument(!operationId.trim().isEmpty(), "Overwrite operation ID must not be blank");
-    table.refresh();
     Snapshot committed = findCommitted(table, baseSnapshotId, operationId);
     if (committed != null) {
+      LOG.info(
+          "Recovered overwrite snapshot {} for table {}", committed.snapshotId(), table.name());
       return committed;
     }
     Expression expression = FilterUtils.convert(filter, table.schema());
     Binder.bind(table.schema().asStruct(), expression, true);
 
-    List<DataFile> additions = new ArrayList<>();
-    for (FileWriteResult file : files) {
-      DataFile addition = file.getDataFile(table.specs());
-      checkArgument(
-          additions.isEmpty() || additions.get(0).specId() == addition.specId(),
-          "Iceberg does not support mixed addition spec IDs for overwrite operations");
-      additions.add(addition);
-    }
     OverwriteFiles overwrite =
         table.newOverwrite().overwriteByRowFilter(expression).set(OPERATION_ID, operationId);
     if (baseSnapshotId != null) {
@@ -158,11 +159,23 @@ class OverwriteFilesToTable
               + " the overwrite filter may be replaced without conflict detection.",
           table.name());
     }
-    // Iceberg 1.12's containment validator requires at least one addition to select its spec.
-    if (!additions.isEmpty()) {
-      overwrite.validateAddedFilesMatchOverwriteFilter();
+    LongSummaryStatistics byteSizes = new LongSummaryStatistics();
+    LongSummaryStatistics recordCounts = new LongSummaryStatistics();
+    Integer firstSpecId = null;
+    for (FileWriteResult file : files) {
+      DataFile addition = file.getDataFile(table.specs());
+      checkArgument(
+          firstSpecId == null || firstSpecId == addition.specId(),
+          "Iceberg does not support mixed addition spec IDs for overwrite operations");
+      if (firstSpecId == null) {
+        firstSpecId = addition.specId();
+        // Iceberg 1.12's containment validator needs an addition to select its spec.
+        overwrite.validateAddedFilesMatchOverwriteFilter();
+      }
+      overwrite.addFile(addition);
+      byteSizes.accept(addition.fileSizeInBytes());
+      recordCounts.accept(addition.recordCount());
     }
-    additions.forEach(overwrite::addFile);
     try {
       overwrite.commit();
     } catch (ValidationException | CommitFailedException | CommitStateUnknownException failure) {
@@ -174,39 +187,68 @@ class OverwriteFilesToTable
         throw failure;
       }
       if (committed != null) {
+        LOG.info(
+            "Recovered overwrite snapshot {} for table {} after a commit failure",
+            committed.snapshotId(),
+            table.name());
         return committed;
       }
       throw failure;
     }
-    table.refresh();
-    return checkStateNotNull(
-        findCommitted(table, baseSnapshotId, operationId),
-        "Overwrite committed without an operation marker: %s",
-        operationId);
+    committed = table.currentSnapshot();
+    if (committed == null || !hasOperationId(committed, operationId)) {
+      table.refresh();
+      committed = findCommitted(table, baseSnapshotId, operationId);
+    }
+    Snapshot snapshot =
+        checkStateNotNull(
+            committed, "Overwrite committed without an operation marker: %s", operationId);
+    SNAPSHOTS_CREATED.inc();
+    if (byteSizes.getCount() > 0) {
+      COMMITTED_DATA_FILE_BYTE_SIZE.update(
+          byteSizes.getSum(), byteSizes.getCount(), byteSizes.getMin(), byteSizes.getMax());
+      COMMITTED_DATA_FILE_RECORD_COUNT.update(
+          recordCounts.getSum(),
+          recordCounts.getCount(),
+          recordCounts.getMin(),
+          recordCounts.getMax());
+    }
+    LOG.info("Created overwrite snapshot {} for table {}", snapshot.snapshotId(), table.name());
+    return snapshot;
   }
 
   private static @Nullable Snapshot findCommitted(
       Table table, @Nullable Long baseSnapshotId, String operationId) {
     Snapshot snapshot = table.currentSnapshot();
-    Snapshot committed = null;
     while (snapshot != null) {
-      @Nullable Map<String, String> summary = snapshot.summary();
-      if (summary != null && operationId.equals(summary.get(OPERATION_ID))) {
-        committed = snapshot;
+      if (hasOperationId(snapshot, operationId)) {
+        return snapshot;
       }
       if (baseSnapshotId != null && snapshot.snapshotId() == baseSnapshotId) {
-        return committed;
+        return null;
       }
       Long parentId = snapshot.parentId();
       snapshot = parentId == null ? null : table.snapshot(parentId);
-    }
-    if (committed != null) {
-      return committed;
+      if (parentId != null && snapshot == null) {
+        for (Snapshot retained : table.snapshots()) {
+          if (hasOperationId(retained, operationId)) {
+            throw new ValidationException(
+                "Cannot safely recover overwrite %s: snapshot history is not contiguous and"
+                    + " retained marker snapshot %s cannot be linked to current main",
+                operationId, retained.snapshotId());
+          }
+        }
+      }
     }
     if (baseSnapshotId != null) {
       throw new ValidationException(
           "Overwrite baseline %s is not an available ancestor of current main", baseSnapshotId);
     }
     return null;
+  }
+
+  private static boolean hasOperationId(Snapshot snapshot, String operationId) {
+    @Nullable Map<String, String> summary = snapshot.summary();
+    return summary != null && operationId.equals(summary.get(OPERATION_ID));
   }
 }

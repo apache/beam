@@ -17,8 +17,10 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -37,20 +39,27 @@ import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.beam.runners.core.metrics.DistributionData;
+import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.metrics.MetricName;
+import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestStream;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
@@ -296,6 +305,9 @@ public class IcebergIOOverwriteTest {
       IcebergIO.WriteRows write = IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID);
       assertNull(write.getOverwriteByRowFilter());
       assertNull(write.getValidateFromSnapshot());
+      DisplayData displayData = DisplayData.from(write);
+      assertThat(displayData, not(hasDisplayItem("overwriteByRowFilter")));
+      assertThat(displayData, not(hasDisplayItem("validateFromSnapshot")));
     }
 
     @Test
@@ -323,6 +335,29 @@ public class IcebergIOOverwriteTest {
       assertThrows(
           IllegalArgumentException.class,
           () -> IcebergIO.writeRows(VALIDATION_CATALOG).withValidateFromSnapshot(-1L));
+    }
+
+    @Test
+    public void rejectsInvalidFilterSyntaxEagerly() {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter("id ="));
+    }
+
+    @Test
+    public void displaysOverwriteFilterWithoutValidationSnapshot() {
+      DisplayData displayData =
+          DisplayData.from(
+              IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter("id = 1"));
+      assertThat(displayData, hasDisplayItem("overwriteByRowFilter", "id = 1"));
+      assertThat(displayData, not(hasDisplayItem("validateFromSnapshot")));
+    }
+
+    @Test
+    public void displaysOverwriteValidationSnapshot() {
+      DisplayData displayData = DisplayData.from(overwrite());
+      assertThat(displayData, hasDisplayItem("overwriteByRowFilter", "id = 1"));
+      assertThat(displayData, hasDisplayItem("validateFromSnapshot", 123L));
     }
 
     @Test
@@ -489,6 +524,97 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
+    public void commitsFilesInSinglePassAndReportsMetricsOnce() throws IOException {
+      DataFile first = file(table.spec(), "a", 3);
+      DataFile second =
+          DataFiles.builder(table.spec())
+              .copy(file(table.spec(), "a", 4))
+              .withFileSizeInBytes(200)
+              .withRecordCount(7)
+              .build();
+      List<FileWriteResult> files = results(first, second);
+      AtomicInteger iterations = new AtomicInteger();
+      Iterable<FileWriteResult> replacements =
+          () -> {
+            assertEquals(1, iterations.incrementAndGet());
+            return files.iterator();
+          };
+      MetricsContainerImpl metrics = new MetricsContainerImpl("overwrite");
+      try (Closeable scope = MetricsEnvironment.scopedMetricsContainer(metrics)) {
+        Snapshot committed =
+            OverwriteFilesToTable.commit(table, FILTER, baseline, "metrics", replacements);
+        table.newAppend().appendFile(file(table.spec(), "b", 5)).commit();
+        assertEquals(
+            committed.snapshotId(),
+            OverwriteFilesToTable.commit(table, FILTER, baseline, "metrics", replacements)
+                .snapshotId());
+        assertEquals(1, iterations.get());
+        assertEquals(
+            Long.valueOf(1),
+            metrics
+                .getCounter(MetricName.named(OverwriteFilesToTable.class, "snapshotsCreated"))
+                .getCumulative());
+        assertEquals(
+            DistributionData.create(300, 2, 100, 200),
+            metrics
+                .getDistribution(MetricName.named(RecordWriter.class, "committedDataFileByteSize"))
+                .getCumulative());
+        assertEquals(
+            DistributionData.create(8, 2, 1, 7),
+            metrics
+                .getDistribution(
+                    MetricName.named(RecordWriter.class, "committedDataFileRecordCount"))
+                .getCumulative());
+      }
+      logs.verifyInfo("Created overwrite snapshot");
+      logs.verifyInfo("Recovered overwrite snapshot");
+    }
+
+    @Test
+    public void failedOverwriteDoesNotReportCommittedFiles() throws IOException {
+      MetricsContainerImpl metrics = new MetricsContainerImpl("overwrite");
+      try (Closeable scope = MetricsEnvironment.scopedMetricsContainer(metrics)) {
+        assertCommitRejected("failed-metrics", baseline, file(table.spec(), "b", 3));
+        assertEquals(
+            Long.valueOf(0),
+            metrics
+                .getCounter(MetricName.named(OverwriteFilesToTable.class, "snapshotsCreated"))
+                .getCumulative());
+        assertEquals(
+            DistributionData.EMPTY,
+            metrics
+                .getDistribution(MetricName.named(RecordWriter.class, "committedDataFileByteSize"))
+                .getCumulative());
+        assertEquals(
+            DistributionData.EMPTY,
+            metrics
+                .getDistribution(
+                    MetricName.named(RecordWriter.class, "committedDataFileRecordCount"))
+                .getCumulative());
+      }
+    }
+
+    @Test
+    public void reconciledCommitDoesNotDoubleCountMetrics() throws IOException {
+      MetricsContainerImpl metrics = new MetricsContainerImpl("overwrite");
+      try (Closeable scope = MetricsEnvironment.scopedMetricsContainer(metrics)) {
+        reconcileSuccessfulCommit(
+            new CommitStateUnknownException(new IOException("lost response")));
+        assertEquals(
+            Long.valueOf(1),
+            metrics
+                .getCounter(MetricName.named(OverwriteFilesToTable.class, "snapshotsCreated"))
+                .getCumulative());
+        assertEquals(
+            DistributionData.singleton(100),
+            metrics
+                .getDistribution(MetricName.named(RecordWriter.class, "committedDataFileByteSize"))
+                .getCumulative());
+      }
+      logs.verifyInfo("after a commit failure");
+    }
+
+    @Test
     public void emptyInputDeletesMatchingPartition() throws IOException {
       commit("delete");
       assertFiles(untouched);
@@ -624,6 +750,33 @@ public class IcebergIOOverwriteTest {
 
       assertEquals(foreignSnapshot, table.currentSnapshot().snapshotId());
       assertFiles(untouched, foreign);
+    }
+
+    @Test
+    public void uncheckedRetryFailsClosedWhenHistoryGapHidesRetainedMarker() throws IOException {
+      DataFile replacement = file(table.spec(), "a", 3);
+      Snapshot committed =
+          OverwriteFilesToTable.commit(table, FILTER, null, "history-gap", results(replacement));
+      DataFile middle = file(table.spec(), "b", 4);
+      table.newAppend().appendFile(middle).commit();
+      long expired = table.currentSnapshot().snapshotId();
+      DataFile laterMatching = file(table.spec(), "a", 5);
+      table.newAppend().appendFile(laterMatching).commit();
+      long current = table.currentSnapshot().snapshotId();
+      table.expireSnapshots().expireSnapshotId(expired).cleanExpiredFiles(false).commit();
+      assertNull(table.snapshot(expired));
+      assertNotNull(table.snapshot(committed.snapshotId()));
+
+      ValidationException failure =
+          assertThrows(
+              ValidationException.class,
+              () ->
+                  OverwriteFilesToTable.commit(
+                      table, FILTER, null, "history-gap", results(replacement)));
+
+      assertThat(failure.getMessage(), org.hamcrest.Matchers.containsString("not contiguous"));
+      assertEquals(current, table.currentSnapshot().snapshotId());
+      assertFiles(replacement, untouched, middle, laterMatching);
     }
 
     @Test
@@ -853,10 +1006,7 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
-    public void rejectsBlankOrUnboundFilter() {
-      assertThrows(
-          IllegalArgumentException.class,
-          () -> OverwriteFilesToTable.commit(table, " ", baseline, "blank", ImmutableList.of()));
+    public void rejectsUnboundFilter() {
       assertThrows(
           RuntimeException.class,
           () ->

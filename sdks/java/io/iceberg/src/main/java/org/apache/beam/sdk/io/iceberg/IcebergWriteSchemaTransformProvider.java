@@ -427,51 +427,67 @@ public class IcebergWriteSchemaTransformProvider
       // Resolve the mode first so an unknown value fails here, not only once an option trips it.
       Mode mode = mode();
       List<String> unsupported = new ArrayList<>();
-      requireMode(Mode.OVERWRITE, "overwrite_filter", getOverwriteFilter(), unsupported);
+      requireMode("overwrite_filter", getOverwriteFilter(), unsupported, Mode.OVERWRITE);
       requireMode(
-          Mode.OVERWRITE, "validate_from_snapshot_id", getValidateFromSnapshotId(), unsupported);
+          "validate_from_snapshot_id", getValidateFromSnapshotId(), unsupported, Mode.OVERWRITE);
       // Merge-on-read only: the change-stream contract.
       requireMode(
-          Mode.MERGE_ON_READ, "sequence_number_column", getSequenceNumberColumn(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "change_type_column", getChangeTypeColumn(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "change_type_map", getChangeTypeMap(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "upsert", getUpsert(), unsupported);
+          "sequence_number_column", getSequenceNumberColumn(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("change_type_column", getChangeTypeColumn(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("change_type_map", getChangeTypeMap(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("upsert", getUpsert(), unsupported, Mode.MERGE_ON_READ);
       // Merge-on-read only, until the append write grows these features.
-      requireMode(Mode.MERGE_ON_READ, "equality_columns", getEqualityColumns(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "num_shards", getNumShards(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "shards_per_partition", getShardsPerPartition(), unsupported);
+      requireMode("equality_columns", getEqualityColumns(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("num_shards", getNumShards(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("shards_per_partition", getShardsPerPartition(), unsupported, Mode.MERGE_ON_READ);
       requireMode(
-          Mode.MERGE_ON_READ, "allowed_lateness_seconds", getAllowedLatenessSeconds(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "sink_id", getSinkId(), unsupported);
+          "allowed_lateness_seconds", getAllowedLatenessSeconds(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("sink_id", getSinkId(), unsupported, Mode.MERGE_ON_READ);
       requireMode(
-          Mode.MERGE_ON_READ, "token_heartbeat_seconds", getTokenHeartbeatSeconds(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "snapshot_properties", getSnapshotProperties(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "error_handling", getErrorHandling(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "sorter_memory_mb", getSorterMemoryMb(), unsupported);
-      if (mode == Mode.OVERWRITE) {
-        requireMode(
-            Mode.APPEND,
-            "triggering_frequency_seconds",
-            getTriggeringFrequencySeconds(),
-            unsupported);
-        requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
-      }
-      // Append and overwrite share the remaining file-writing options.
-      if (mode == Mode.MERGE_ON_READ) {
-        requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
-        requireMode(Mode.APPEND, "distribution_mode", getDistributionMode(), unsupported);
-        requireMode(Mode.APPEND, "autosharding", getAutosharding(), unsupported);
-        requireMode(Mode.APPEND, "write_properties", getWriteProperties(), unsupported);
-        requireMode(
-            Mode.APPEND, "using_side_input_table_cache", getUseSideInputTableCache(), unsupported);
-        requireMode(
-            Mode.APPEND,
-            "table_refresh_interval_seconds",
-            getTableCacheRefreshIntervalSeconds(),
-            unsupported);
-        requireMode(Mode.APPEND, "maximum_cache_size", getMaximumTableCacheSize(), unsupported);
-        requireMode(Mode.APPEND, "polling_buckets", getTableCachePollingBuckets(), unsupported);
-      }
+          "token_heartbeat_seconds", getTokenHeartbeatSeconds(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("snapshot_properties", getSnapshotProperties(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("error_handling", getErrorHandling(), unsupported, Mode.MERGE_ON_READ);
+      requireMode("sorter_memory_mb", getSorterMemoryMb(), unsupported, Mode.MERGE_ON_READ);
+      requireMode(
+          "triggering_frequency_seconds",
+          getTriggeringFrequencySeconds(),
+          unsupported,
+          Mode.APPEND,
+          Mode.MERGE_ON_READ);
+      requireMode("direct_write_byte_limit", getDirectWriteByteLimit(), unsupported, Mode.APPEND);
+      requireMode(
+          "partition_fields", getPartitionFields(), unsupported, Mode.APPEND, Mode.MERGE_ON_READ);
+      requireMode("sort_fields", getSortFields(), unsupported, Mode.APPEND, Mode.MERGE_ON_READ);
+      requireMode(
+          "table_properties", getTableProperties(), unsupported, Mode.APPEND, Mode.MERGE_ON_READ);
+      requireMode(
+          "distribution_mode", getDistributionMode(), unsupported, Mode.APPEND, Mode.OVERWRITE);
+      requireMode("autosharding", getAutosharding(), unsupported, Mode.APPEND, Mode.OVERWRITE);
+      requireMode(
+          "write_properties", getWriteProperties(), unsupported, Mode.APPEND, Mode.OVERWRITE);
+      requireMode(
+          "using_side_input_table_cache",
+          getUseSideInputTableCache(),
+          unsupported,
+          Mode.APPEND,
+          Mode.OVERWRITE);
+      requireMode(
+          "table_cache_refresh_interval_seconds",
+          getTableCacheRefreshIntervalSeconds(),
+          unsupported,
+          Mode.APPEND);
+      requireMode(
+          "maximum_cache_size",
+          getMaximumTableCacheSize(),
+          unsupported,
+          Mode.APPEND,
+          Mode.OVERWRITE);
+      requireMode(
+          "polling_buckets",
+          getTableCachePollingBuckets(),
+          unsupported,
+          Mode.APPEND,
+          Mode.OVERWRITE);
       if (!unsupported.isEmpty()) {
         throw new IllegalArgumentException(
             String.format(
@@ -484,6 +500,7 @@ public class IcebergWriteSchemaTransformProvider
           throw new IllegalArgumentException(
               "Overwrite mode requires a nonblank overwrite_filter.");
         }
+        FilterUtils.validateSyntax(filter);
         @Nullable Long validationSnapshot = getValidateFromSnapshotId();
         if (validationSnapshot != null && validationSnapshot <= 0) {
           throw new IllegalArgumentException("validate_from_snapshot_id must be positive.");
@@ -503,10 +520,10 @@ public class IcebergWriteSchemaTransformProvider
       }
     }
 
-    /** Records {@code option} as unsupported when it is set under a mode other than its own. */
+    /** Records {@code option} as unsupported when it is set outside its supported modes. */
     private void requireMode(
-        Mode supported, String option, @Nullable Object value, List<String> unsupported) {
-      if (value != null && mode() != supported) {
+        String option, @Nullable Object value, List<String> unsupported, Mode... supportedModes) {
+      if (value != null && !Arrays.asList(supportedModes).contains(mode())) {
         unsupported.add(option);
       }
     }
@@ -569,16 +586,8 @@ public class IcebergWriteSchemaTransformProvider
         @Nullable List<String> keep = configuration.getKeep();
         @Nullable String only = configuration.getOnly();
         if (drop != null || keep != null || only != null) {
-          RowFilter filter = new RowFilter(rows.getSchema());
-          if (drop != null) {
-            filter = filter.drop(drop);
-          }
-          if (keep != null) {
-            filter = filter.keep(keep);
-          }
-          if (only != null) {
-            filter = filter.only(only);
-          }
+          RowFilter filter =
+              PortableIcebergDestinations.createRowFilter(rows.getSchema(), drop, keep, only);
           rows =
               rows.apply(
                       "Filter overwrite fields",

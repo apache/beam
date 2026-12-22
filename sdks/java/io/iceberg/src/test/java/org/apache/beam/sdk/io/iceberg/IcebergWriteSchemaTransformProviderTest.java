@@ -249,6 +249,66 @@ public class IcebergWriteSchemaTransformProviderTest {
   }
 
   @Test
+  public void testOverwriteRejectsMalformedFilterEagerly() {
+    for (String filter : asList("id =", "(id = 1", "id IN (1, )")) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new IcebergWriteSchemaTransformProvider()
+                  .from(
+                      Configuration.builder()
+                          .setTable("default.table")
+                          .setMode("overwrite")
+                          .setOverwriteFilter(filter)
+                          .build()));
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsTableCreationOptions() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    for (boolean empty : asList(false, true)) {
+      Map<String, Object> options =
+          ImmutableMap.of(
+              "partition_fields",
+              empty ? Collections.emptyList() : asList("id"),
+              "sort_fields",
+              empty ? Collections.emptyList() : asList("id desc"),
+              "table_properties",
+              empty ? Collections.emptyMap() : ImmutableMap.of("format-version", "2"));
+      for (Map.Entry<String, Object> option : options.entrySet()) {
+        Row config =
+            Row.withSchema(provider.configurationSchema())
+                .withFieldValue("table", "default.table")
+                .withFieldValue("mode", "overwrite")
+                .withFieldValue("overwrite_filter", "id = 1")
+                .withFieldValue(option.getKey(), option.getValue())
+                .build();
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> provider.from(config));
+        assertThat(error.getMessage(), Matchers.containsString(option.getKey()));
+      }
+    }
+  }
+
+  @Test
+  public void testAppendAndMergeOnReadRetainSharedOptions() {
+    for (String mode : asList("append", "merge-on-read")) {
+      assertNotNull(
+          new IcebergWriteSchemaTransformProvider()
+              .from(
+                  Configuration.builder()
+                      .setTable("default.table")
+                      .setMode(mode)
+                      .setPartitionFields(asList("id"))
+                      .setSortFields(asList("id desc"))
+                      .setTableProperties(ImmutableMap.of("format-version", "2"))
+                      .setTriggeringFrequencySeconds(60)
+                      .build()));
+    }
+  }
+
+  @Test
   public void testOverwriteAcceptsJsonTableIdentifiers() {
     for (String table :
         asList(
@@ -314,6 +374,49 @@ public class IcebergWriteSchemaTransformProviderTest {
                               .setDirectWriteByteLimit(value)
                               .build()));
       assertThat(directWriteError.getMessage(), Matchers.containsString("direct_write_byte_limit"));
+      IllegalArgumentException refreshError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setUseSideInputTableCache(true)
+                              .setTableCacheRefreshIntervalSeconds(value)
+                              .build()));
+      assertThat(
+          refreshError.getMessage(),
+          Matchers.containsString("table_cache_refresh_interval_seconds"));
+    }
+  }
+
+  @Test
+  public void testWriteModesRejectConflictingProjections() {
+    Schema schema = Schema.builder().addInt64Field("id").addStringField("extra").build();
+    Row row = Row.withSchema(schema).addValues(1L, "discard").build();
+    for (String mode : asList("append", "overwrite")) {
+      for (Configuration.Builder projection :
+          asList(
+              Configuration.builder().setDrop(asList("extra")).setKeep(asList("id")),
+              Configuration.builder().setDrop(asList("extra")).setOnly("extra"),
+              Configuration.builder().setKeep(asList("id")).setOnly("extra"))) {
+        Configuration.Builder config = projection.setTable("default.table").setMode(mode);
+        if ("overwrite".equals(mode)) {
+          config.setOverwriteFilter("id = 1");
+        }
+        PCollectionRowTuple input =
+            PCollectionRowTuple.of(
+                INPUT_TAG, Pipeline.create().apply(Create.of(row).withRowSchema(schema)));
+        IllegalStateException error =
+            assertThrows(
+                IllegalStateException.class,
+                () -> input.apply(new IcebergWriteSchemaTransformProvider().from(config.build())));
+        assertThat(
+            error.getMessage(), Matchers.containsString("only one of 'keep', 'drop', or 'only'"));
+      }
     }
   }
 

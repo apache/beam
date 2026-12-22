@@ -113,6 +113,15 @@ public class FilterUtils {
     }
   }
 
+  static void validateSyntax(String filter) {
+    try {
+      SqlParser.create(filter).parseExpression();
+    } catch (SqlParseException exception) {
+      throw new IllegalArgumentException(
+          String.format("Encountered an error when parsing filter: '%s'", filter), exception);
+    }
+  }
+
   private static void extractFieldNames(SqlNode node, Set<String> fieldNames) {
     if (node instanceof SqlIdentifier) {
       fieldNames.add(getFieldName((SqlIdentifier) node));
@@ -158,7 +167,7 @@ public class FilterUtils {
       String fieldName = getFieldName((SqlIdentifier) expression);
       Types.NestedField field = schema.caseInsensitiveFindField(fieldName);
       if (field.type().equals(Types.BooleanType.get())) {
-        return Expressions.equal(field.name(), true);
+        return Expressions.equal(schema.findColumnName(field.fieldId()), true);
       }
     }
     checkArgument(
@@ -351,8 +360,13 @@ public class FilterUtils {
         ((SqlNodeList) value)
             .getList().stream().filter(Objects::nonNull).collect(Collectors.toList());
     checkArgument(list.stream().allMatch(o -> o instanceof SqlLiteral));
+    if (op == Operation.NOT_IN
+        && list.stream().anyMatch(o -> ((SqlLiteral) o).getTypeName() == SqlTypeName.NULL)) {
+      return Expressions.alwaysFalse();
+    }
     List<Object> values =
         list.stream()
+            .filter(o -> ((SqlLiteral) o).getTypeName() != SqlTypeName.NULL)
             .map(o -> convertLiteral((SqlLiteral) o, name, type))
             // no row equals a value finer than its column
             .filter(v -> !isFinerThanMicros(type, v))
@@ -396,7 +410,7 @@ public class FilterUtils {
 
   /** Whether {@code value} is a nanos literal for a micros column, which can't hold it. */
   private static boolean isFinerThanMicros(TypeID type, Object value) {
-    return type == TypeID.TIMESTAMP && value instanceof Literal;
+    return (type == TypeID.TIME || type == TypeID.TIMESTAMP) && value instanceof Literal;
   }
 
   /**
@@ -466,6 +480,9 @@ public class FilterUtils {
           time = LocalTime.parse(timeString.toString());
         } else {
           throw new IllegalArgumentException("Unexpected date type: " + literal.getTypeName());
+        }
+        if (!time.truncatedTo(ChronoUnit.MICROS).equals(time)) {
+          return Expressions.nanos(time.toNanoOfDay());
         }
         return DateTimeUtil.microsFromTime(time);
       case TIMESTAMP:

@@ -63,39 +63,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
   private final @Nullable Integer directWriteByteLimit;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
-  private final @Nullable OverwriteFilesToTable overwriteCommitter;
-
-  WriteToDestinations(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      @Nullable Duration triggeringFrequency,
-      @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties) {
-    this(
-        catalogConfig,
-        dynamicDestinations,
-        triggeringFrequency,
-        directWriteByteLimit,
-        writeProperties,
-        null);
-  }
-
-  WriteToDestinations(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      @Nullable Duration triggeringFrequency,
-      @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this(
-        catalogConfig,
-        dynamicDestinations,
-        triggeringFrequency,
-        directWriteByteLimit,
-        writeProperties,
-        metadataView,
-        null);
-  }
+  private final PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>>
+      committer;
 
   WriteToDestinations(
       IcebergCatalogConfig catalogConfig,
@@ -104,14 +73,14 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
       @Nullable Integer directWriteByteLimit,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
-      @Nullable OverwriteFilesToTable overwriteCommitter) {
+      PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> committer) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
     this.directWriteByteLimit = directWriteByteLimit;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
-    this.overwriteCommitter = overwriteCommitter;
+    this.committer = committer;
     // single unique prefix per write transform
     this.filePrefix = UUID.randomUUID().toString();
   }
@@ -130,10 +99,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
     }
 
     // Commit files to tables
-    PCollection<KV<String, SnapshotInfo>> snapshots =
-        overwriteCommitter == null
-            ? writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix))
-            : writtenFiles.apply(overwriteCommitter);
+    PCollection<KV<String, SnapshotInfo>> snapshots = writtenFiles.apply(committer);
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }

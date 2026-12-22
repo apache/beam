@@ -376,9 +376,16 @@ This differs from dynamic partition overwrite (`ReplacePartitions`), which selec
 physical partitions from the incoming files and cannot identify an empty partition
 to clear. Dynamic partition overwrite is not supported by this option.
 
+Construct and expand a fresh pipeline graph for each overwrite run. Reusing a built
+`Pipeline` with multiple `run()` calls or launching the same Classic Dataflow template
+multiple times is not supported: the graph contains a fixed operation ID, so subsequent
+runs may mistake an earlier run's commit for their own and leave new files uncommitted.
+
 Worker retries search retained current-main snapshot history for an operation marker
 to recover an earlier commit, including when a later writer has committed. Retain
-operation-marker snapshots until the pipeline finishes and recovery is no longer needed.
+operation-marker snapshots and contiguous history back to them until the pipeline
+finishes and recovery is no longer needed. If expiration creates a history gap hiding
+a retained marker, the overwrite fails rather than risk deleting later writes.
 Without a baseline, expired markers can cause retries to reapply the overwrite, and
 concurrent attempts of the same operation can produce multiple commits; this mode does
 not guarantee exactly-once commits. With a baseline, retain that snapshot and subsequent
