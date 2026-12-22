@@ -435,3 +435,180 @@ test('postReview: fails closed on malformed or non-review JSON payloads and perf
     );
   }
 });
+
+test('postReview: turn-limited sentinel posts issue comment before adding ready-for-human when no prior blocking threads exist', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Should be ignored when sentinel is present',
+        comments: [],
+      }),
+      'pr_context/gemini_turn_limited.txt':
+        '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
+      'pr_context/head_sha.txt': '1234567890abcdef1234567890abcdef12345678',
+      'pr_context/valid_lines.json': '{}',
+      'pr_context/threads.json': JSON.stringify({
+        inline_comments: [
+          {
+            id: 4001,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            isResolved: true,
+            isOutdated: false,
+            body: '**🟡 Medium**: Previously resolved issue.',
+          },
+          {
+            id: 4002,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            isResolved: false,
+            isOutdated: true,
+            body: '**🟠 High**: Previously outdated issue.',
+          },
+        ],
+      }),
+    },
+    async (dir) => {
+      const h1 = makeHarness();
+      const callOrder = [];
+      const origCreateComment = h1.github.rest.issues.createComment;
+      const origAddLabels = h1.github.rest.issues.addLabels;
+      h1.github.rest.issues.createComment = async (arg) => {
+        callOrder.push('createComment');
+        return origCreateComment(arg);
+      };
+      h1.github.rest.issues.addLabels = async (arg) => {
+        callOrder.push('addLabels');
+        return origAddLabels(arg);
+      };
+
+      await postReview({
+        github: h1.github,
+        context: h1.context,
+        core: h1.core,
+        env: { PR_NUMBER: '107', DRY_RUN: 'false' },
+      });
+      assert.equal(h1.reviews.length, 0);
+      assert.equal(h1.comments.length, 1);
+      assert.equal(h1.comments[0].issue_number, 107);
+      assert.match(h1.comments[0].body, /session turn limit/);
+      assert.match(h1.comments[0].body, /`ready-for-human` label has been added/);
+      assert.deepEqual(h1.addedLabels, [
+        { issue_number: 107, labels: ['ready-for-human'] },
+      ]);
+      assert.deepEqual(h1.removedLabels, []);
+      assert.deepEqual(callOrder, ['createComment', 'addLabels']);
+
+      const summaryPath = path.join(dir, 'step_summary.md');
+      const h2 = makeHarness();
+      await postReview({
+        github: h2.github,
+        context: h2.context,
+        core: h2.core,
+        env: {
+          PR_NUMBER: '107',
+          DRY_RUN: 'true',
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
+      });
+      assert.equal(h2.reviews.length, 0);
+      assert.equal(h2.comments.length, 0);
+      assert.deepEqual(h2.addedLabels, []);
+      assert.deepEqual(h2.removedLabels, []);
+      const drySummary1 = fs.readFileSync(summaryPath, 'utf8');
+      assert.match(drySummary1, /\*\*Would apply `ready-for-human`:\*\* true/);
+      assert.match(
+        drySummary1,
+        /\*\*Would set `Next Action: Author` and comment waiting on author:\*\* false/
+      );
+    }
+  );
+});
+
+test('postReview: turn-limited sentinel removes ready-for-human before commenting and sets waiting on author when unresolved prior blocking bot threads exist', async () => {
+  await withTempWorkspace(
+    {
+      'pr_context/gemini_turn_limited.txt':
+        '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
+      'pr_context/threads.json': JSON.stringify({
+        inline_comments: [
+          {
+            id: 5001,
+            user: 'github-actions[bot]',
+            in_reply_to_id: null,
+            isResolved: false,
+            isOutdated: false,
+            body: '**🟡 Medium**: Existing unresolved issue.',
+          },
+        ],
+      }),
+    },
+    async (dir) => {
+      const h1 = makeHarness();
+      const callOrder = [];
+      const origCreateComment = h1.github.rest.issues.createComment;
+      const origRemoveLabel = h1.github.rest.issues.removeLabel;
+      const origAddLabels = h1.github.rest.issues.addLabels;
+      h1.github.rest.issues.createComment = async (arg) => {
+        callOrder.push(`createComment:${arg.body === postReview.WAITING_ON_AUTHOR_COMMENT ? 'waiting' : 'notice'}`);
+        return origCreateComment(arg);
+      };
+      h1.github.rest.issues.removeLabel = async (arg) => {
+        callOrder.push(`removeLabel:${arg.name}`);
+        return origRemoveLabel(arg);
+      };
+      h1.github.rest.issues.addLabels = async (arg) => {
+        callOrder.push(`addLabels:${arg.labels.join(',')}`);
+        return origAddLabels(arg);
+      };
+
+      await postReview({
+        github: h1.github,
+        context: h1.context,
+        core: h1.core,
+        env: { PR_NUMBER: '108', DRY_RUN: 'false' },
+      });
+      assert.equal(h1.reviews.length, 0);
+      assert.equal(h1.comments.length, 2);
+      assert.match(h1.comments[0].body, /1 prior unresolved Critical\/High\/Medium/);
+      assert.equal(h1.comments[1].body, postReview.WAITING_ON_AUTHOR_COMMENT);
+      assert.deepEqual(h1.addedLabels, [
+        { issue_number: 108, labels: ['Next Action: Author'] },
+      ]);
+      assert.deepEqual(h1.removedLabels, [
+        { issue_number: 108, name: 'ready-for-human' },
+        { issue_number: 108, name: 'Next Action: Reviewers' },
+      ]);
+      assert.deepEqual(callOrder, [
+        'removeLabel:ready-for-human',
+        'createComment:notice',
+        'removeLabel:Next Action: Reviewers',
+        'addLabels:Next Action: Author',
+        'createComment:waiting',
+      ]);
+
+      const summaryPath = path.join(dir, 'step_summary.md');
+      const h2 = makeHarness();
+      await postReview({
+        github: h2.github,
+        context: h2.context,
+        core: h2.core,
+        env: {
+          PR_NUMBER: '108',
+          DRY_RUN: 'true',
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
+      });
+      assert.equal(h2.reviews.length, 0);
+      assert.equal(h2.comments.length, 0);
+      assert.deepEqual(h2.addedLabels, []);
+      assert.deepEqual(h2.removedLabels, []);
+      const drySummary2 = fs.readFileSync(summaryPath, 'utf8');
+      assert.match(drySummary2, /\*\*Would apply `ready-for-human`:\*\* false/);
+      assert.match(
+        drySummary2,
+        /\*\*Would set `Next Action: Author` and comment waiting on author:\*\* true/
+      );
+    }
+  );
+});
