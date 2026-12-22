@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.schemas.utils;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.sdk.values.Row.toRow;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -149,12 +151,12 @@ public class YamlUtils {
                 fieldType);
         return toBeamRow((Map<String, Object>) yamlValue, nestedSchema, convertNamesToCamelCase);
       } else if (fieldType.getTypeName() == Schema.TypeName.MAP) {
-        FieldType keyType = Preconditions.checkNotNull(fieldType.getMapKeyType());
-        FieldType valueType = Preconditions.checkNotNull(fieldType.getMapValueType());
+        FieldType keyType = checkStateNotNull(fieldType.getMapKeyType());
+        FieldType valueType = checkStateNotNull(fieldType.getMapValueType());
         Map<Object, @Nullable Object> beamMap = new LinkedHashMap<>();
         for (Map.Entry<Object, Object> entry : ((Map<Object, Object>) yamlValue).entrySet()) {
           beamMap.put(
-              Preconditions.checkNotNull(
+              checkArgumentNotNull(
                   toBeamValue(field.withType(keyType), entry.getKey(), convertNamesToCamelCase)),
               toBeamValue(field.withType(valueType), entry.getValue(), convertNamesToCamelCase));
         }
