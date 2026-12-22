@@ -424,7 +424,8 @@ class YamlUDFMappingTest(unittest.TestCase):
       data = [
           beam.Row(
               b=b'hello',
-              dt=datetime.datetime(2026, 5, 14, 12, 0, 0),
+              dt=datetime.datetime(
+                  2026, 5, 14, 12, 0, 0, tzinfo=datetime.timezone.utc),
               dec=Decimal('10.5'))
       ]
       elements = p | beam.Create(data)
@@ -439,11 +440,11 @@ class YamlUDFMappingTest(unittest.TestCase):
           dt_out:
             expression: "dt"
           dt_year:
-            expression: "dt.getFullYear()"
+            expression: "dt.getUTCFullYear()"
           dt_month:
-            expression: "dt.getMonth() + 1"
+            expression: "dt.getUTCMonth() + 1"
           dt_date:
-            expression: "dt.getDate()"
+            expression: "dt.getUTCDate()"
           dec_out:
             expression: "dec * 2"
       ''')

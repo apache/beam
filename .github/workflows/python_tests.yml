@@ -150,13 +150,18 @@ jobs:
           if-no-files-found: error
 
   python_windows_arm64_tests:
-    name: Python 3.14 tests on Windows ARM64
+    name: Python ${{ matrix.python }} tests on Windows ARM64
     needs: prepare_windows_arm64_source
     runs-on: windows-11-arm
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
     env:
       GRPC_ENABLE_FORK_SUPPORT: '0'
       PYTHONNOUSERSITE: '1'
+      PYTHON_VERSION: ${{ matrix.python }}
       RUN_SKIPPED_PY3_TESTS: '0'
     steps:
       - uses: actions/checkout@v7
@@ -178,9 +183,9 @@ jobs:
             throw 'Micromamba SHA-256 mismatch.'
           }
 
-          # Conda provides CPython 3.14 ARM64 builds missing from PyPI.
+          # Conda provides native ARM64 packages missing from PyPI.
           & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --name beam-arm64 `
-            'python=3.14' 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' `
+            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'protobuf=7.35.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' `
             'pandas=2.3.3' 'psycopg2=2.9.12' 'crcmod=1.7' 'numpy>=1.23.2,<2.6.0' pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Keep version operators out of the cmd.exe invocation used by micromamba run.
@@ -212,8 +217,9 @@ jobs:
               'scikit-learn': 'scikit-learn==1.8.0',
               'psycopg2-binary': 'psycopg2==2.9.12',
           }
-          # Resolve grpcio-status against the native Conda build, not a PyPI sdist.
-          print(f'grpcio=={version("grpcio")}')
+          # Keep the native gRPC and Protobuf builds when pip resolves the extras.
+          for package in ('grpcio', 'protobuf'):
+              print(f'{package}=={version(package)}')
           for spec in requires('apache-beam'):
               requirement = Requirement(spec)
               marker = requirement.marker
@@ -235,18 +241,23 @@ jobs:
           & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
             --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
       - name: Run unit tests
-        working-directory: ./sdks/python
         run: |
+          # Run the installed SDK tests outside the checkout so subprocesses also import the wheel.
+          $testDir = Join-Path $env:RUNNER_TEMP 'beam-unit-tests'
+          New-Item -ItemType Directory -Path $testDir | Out-Null
+          Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
+          Set-Location -LiteralPath $testDir
           $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-          & $mamba --no-rc run --name beam-arm64 python apache_beam/examples/complete/autocomplete_test.py
+          & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.complete.autocomplete_test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $mamba --no-rc run --name beam-arm64 bash scripts/run_pytest.sh py314-win-arm64
+          $testEnv = "py$($env:PYTHON_VERSION.Replace('.', ''))-win-arm64"
+          & $mamba --no-rc run --name beam-arm64 bash run_pytest.sh $testEnv apache_beam
       - name: Upload test logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pytest-windows-11-arm-3.14
-          path: sdks/python/pytest_py314-win-arm64*.xml
+          name: pytest-windows-11-arm-${{ matrix.python }}
+          path: ${{ runner.temp }}/beam-unit-tests/pytest_py*-win-arm64*.xml
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
