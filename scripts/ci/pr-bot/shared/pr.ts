@@ -17,6 +17,7 @@
  */
 
 const github = require("./githubUtils");
+const { NO_MATCHING_LABEL } = require("./constants");
 
 export class Pr {
   public commentedAboutFailingChecks: boolean;
@@ -25,9 +26,14 @@ export class Pr {
   public stopReviewerNotifications: boolean;
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
+  public needsCommitter: boolean;
   public reviewersAssignedAt: number;
   public lastMissingAttestationCommentAt: number;
   public lastAutomatedReviewCommentAt: number;
+  public queuedAt: number;
+  public commentedAboutQueue: boolean;
+  public bypassGatesForQueue: boolean;
+  public optedOutReviewers: string[];
   public firstAwaitingAutomatedReviewAt: number;
   public lastAutomatedReviewFallbackCommentAt: number;
 
@@ -38,9 +44,14 @@ export class Pr {
     this.stopReviewerNotifications = false;
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
+    this.needsCommitter = false;
     this.reviewersAssignedAt = 0;
     this.lastMissingAttestationCommentAt = 0;
     this.lastAutomatedReviewCommentAt = 0;
+    this.queuedAt = 0;
+    this.commentedAboutQueue = false;
+    this.bypassGatesForQueue = false;
+    this.optedOutReviewers = [];
     this.firstAwaitingAutomatedReviewAt = 0;
     this.lastAutomatedReviewFallbackCommentAt = 0;
 
@@ -69,6 +80,9 @@ export class Pr {
       if ("committerAssigned" in propertyDictionary) {
         this.committerAssigned = propertyDictionary["committerAssigned"];
       }
+      if ("needsCommitter" in propertyDictionary) {
+        this.needsCommitter = Boolean(propertyDictionary["needsCommitter"]);
+      }
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
       }
@@ -79,6 +93,20 @@ export class Pr {
       if ("lastAutomatedReviewCommentAt" in propertyDictionary) {
         this.lastAutomatedReviewCommentAt =
           Number(propertyDictionary["lastAutomatedReviewCommentAt"]) || 0;
+      }
+      if ("queuedAt" in propertyDictionary) {
+        this.queuedAt = propertyDictionary["queuedAt"];
+      }
+      if ("commentedAboutQueue" in propertyDictionary) {
+        this.commentedAboutQueue = propertyDictionary["commentedAboutQueue"];
+      }
+      if ("bypassGatesForQueue" in propertyDictionary) {
+        this.bypassGatesForQueue = Boolean(
+          propertyDictionary["bypassGatesForQueue"]
+        );
+      }
+      if (Array.isArray(propertyDictionary["optedOutReviewers"])) {
+        this.optedOutReviewers = [...propertyDictionary["optedOutReviewers"]];
       }
       if ("firstAwaitingAutomatedReviewAt" in propertyDictionary) {
         this.firstAwaitingAutomatedReviewAt =
@@ -92,18 +120,85 @@ export class Pr {
     }
   }
 
-  // Returns a label that the reviewer is assigned for.
+  // Returns a label that the reviewer is assigned for (case-insensitive).
   // If none, returns an empty string
   getLabelForReviewer(reviewer: string): string {
+    if (!reviewer) {
+      return "";
+    }
+    const target = reviewer.toLowerCase();
     const labels = Object.keys(this.reviewersAssignedForLabels);
     for (let i = 0; i < labels.length; i++) {
       let label = labels[i];
-      if (this.reviewersAssignedForLabels[label] === reviewer) {
+      const assigned = this.reviewersAssignedForLabels[label];
+      if (assigned && assigned.toLowerCase() === target) {
         return label;
       }
     }
 
     return "";
+  }
+
+  // Picks a label key under `reviewersAssignedForLabels` for storing a newly
+  // assigned committer without clobbering an active, non-approving reviewer.
+  // Allows replacing a label whose current reviewer is in `approvers`, else
+  // prefers an unoccupied matching label, else falls back to `fallbackLabel`.
+  getCommitterStorageLabel(
+    preferredLabel: string,
+    candidateLabels: string[] = [],
+    approvers: string[] = [],
+    fallbackLabel: string = NO_MATCHING_LABEL
+  ): string {
+    const approverSet = new Set(
+      (approvers || []).map((a) => (a || "").toLowerCase()).filter(Boolean)
+    );
+    const isOccupiedByActiveNonApprover = (label: string): boolean => {
+      const target = (label || "").toLowerCase();
+      for (const [existingLabel, existingReviewer] of Object.entries(
+        this.reviewersAssignedForLabels || {}
+      )) {
+        if (
+          existingLabel.toLowerCase() === target &&
+          existingReviewer &&
+          !approverSet.has(existingReviewer.toLowerCase())
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (preferredLabel && !isOccupiedByActiveNonApprover(preferredLabel)) {
+      return preferredLabel;
+    }
+    for (const candidate of candidateLabels || []) {
+      if (candidate && !isOccupiedByActiveNonApprover(candidate)) {
+        return candidate;
+      }
+    }
+    if (fallbackLabel && !isOccupiedByActiveNonApprover(fallbackLabel)) {
+      return fallbackLabel;
+    }
+    return preferredLabel || fallbackLabel;
+  }
+
+  // Removes any entries in `reviewersAssignedForLabels` whose reviewer is in
+  // `approvers` (case-insensitively), preventing already-approved non-committers
+  // from remaining orphaned when committer escalation spills to another label.
+  removeApprovedReviewers(approvers: string[] = []): void {
+    const approverSet = new Set(
+      (approvers || []).map((a) => (a || "").toLowerCase()).filter(Boolean)
+    );
+    if (approverSet.size === 0) {
+      return;
+    }
+    for (const [label, reviewer] of Object.entries(
+      this.reviewersAssignedForLabels || {}
+    )) {
+      if (reviewer && approverSet.has(reviewer.toLowerCase())) {
+        delete this.reviewersAssignedForLabels[label];
+      }
+    }
   }
 
   // Returns whether any of the assigned reviewers are committers
