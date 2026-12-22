@@ -21,9 +21,13 @@ import static org.apache.beam.sdk.io.iceberg.IcebergWriteSchemaTransformProvider
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -56,6 +60,7 @@ import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
+import org.apache.iceberg.util.JsonUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
@@ -506,19 +511,36 @@ public class IcebergWriteSchemaTransformProvider
         if (validationSnapshot != null && validationSnapshot <= 0) {
           throw new IllegalArgumentException("validate_from_snapshot_id must be positive.");
         }
-        String table = getTable();
-        // JSON objects start with a quoted key; brace-leading templates must not be parsed as JSON.
-        if (table.matches("(?s)\\s*\\{\\s*\".*")) {
-          table = TableIdentifierParser.fromJson(table).toString();
-        } else {
-          table = TableIdentifier.parse(table).toString();
-        }
-        if (table.contains("{") || table.contains("}")) {
-          throw new IllegalArgumentException(
-              "Overwrite mode requires a fixed table identifier, not a dynamic destination"
-                  + " template.");
-        }
+        overwriteTableIdentifier();
       }
+    }
+
+    private TableIdentifier overwriteTableIdentifier() {
+      String table = getTable();
+      TableIdentifier identifier;
+      // JSON objects start with a quoted key; brace-leading templates must not be parsed as JSON.
+      if (table.matches("(?s)\\s*\\{\\s*\".*")) {
+        try {
+          JsonNode json =
+              JsonUtil.mapper()
+                  .readerFor(JsonNode.class)
+                  .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                  .readValue(table);
+          identifier = TableIdentifierParser.fromJson(checkStateNotNull(json));
+        } catch (IOException exception) {
+          throw new UncheckedIOException(
+              "Failed to parse Iceberg table identifier: " + table, exception);
+        }
+      } else {
+        identifier = TableIdentifier.parse(table);
+      }
+      String name = identifier.toString();
+      if (name.contains("{") || name.contains("}")) {
+        throw new IllegalArgumentException(
+            "Overwrite mode requires a fixed table identifier, not a dynamic destination"
+                + " template.");
+      }
+      return identifier;
     }
 
     /** Records {@code option} as unsupported when it is set under a mode other than its own. */
@@ -602,7 +624,7 @@ public class IcebergWriteSchemaTransformProvider
         }
         writeTransform =
             writeTransform
-                .to(IcebergUtils.parseTableIdentifier(configuration.getTable()))
+                .to(configuration.overwriteTableIdentifier())
                 .withOverwriteByRowFilter(checkStateNotNull(configuration.getOverwriteFilter()));
         @Nullable Long validationSnapshot = configuration.getValidateFromSnapshotId();
         if (validationSnapshot != null) {
@@ -656,8 +678,8 @@ public class IcebergWriteSchemaTransformProvider
       if (!Boolean.TRUE.equals(configuration.getUseSideInputTableCache()) && hasSideInputOptions) {
         throw new IllegalArgumentException(
             "Cannot specify side-input cache sub-options (table_cache_refresh_interval_seconds, "
-                + "maximum_table_cache_size, table_cache_polling_buckets) without explicitly setting "
-                + "use_side_input_table_cache to true.");
+                + "maximum_table_cache_size, table_cache_polling_buckets) without explicitly"
+                + " setting use_side_input_table_cache to true.");
       }
 
       boolean enableSideInputCache = Boolean.TRUE.equals(configuration.getUseSideInputTableCache());

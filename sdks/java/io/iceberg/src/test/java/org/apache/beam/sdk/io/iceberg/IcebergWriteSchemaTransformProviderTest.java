@@ -31,6 +31,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import com.fasterxml.jackson.core.JsonParseException;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.io.UncheckedIOException;
@@ -338,18 +339,56 @@ public class IcebergWriteSchemaTransformProviderTest {
 
   @Test
   public void testOverwriteAcceptsJsonTableIdentifiers() {
-    for (String table :
-        asList(
+    Map<String, TableIdentifier> identifiers =
+        ImmutableMap.of(
             "{\"namespace\":[\"default\"],\"name\":\"table\"}",
-            " \n{ \n\"namespace\": [\"db.with.dots\"], \"name\": \"table.with.dots\"} ")) {
-      assertNotNull(
-          new IcebergWriteSchemaTransformProvider()
-              .from(
-                  Configuration.builder()
-                      .setTable(table)
-                      .setMode("overwrite")
-                      .setOverwriteFilter("id = 1")
-                      .build()));
+            TableIdentifier.of("default", "table"),
+            " \n{ \n\"namespace\": [\"db.with.dots\"], \"name\": \"table.with.dots\"} \r\t",
+            TableIdentifier.of("db.with.dots", "table.with.dots"));
+    Schema schema = Schema.builder().addInt64Field("id").build();
+    Row row = Row.withSchema(schema).addValues(1L).build();
+    for (Map.Entry<String, TableIdentifier> table : identifiers.entrySet()) {
+      Pipeline pipeline = Pipeline.create();
+      PCollectionRowTuple.of(INPUT_TAG, pipeline.apply(Create.of(row).withRowSchema(schema)))
+          .apply(
+              new IcebergWriteSchemaTransformProvider()
+                  .from(
+                      Configuration.builder()
+                          .setTable(table.getKey())
+                          .setMode("overwrite")
+                          .setOverwriteFilter("id = 1")
+                          .setDistributionMode(distributionMode.name())
+                          .build()));
+      List<TableIdentifier> actual = new ArrayList<>();
+      pipeline.traverseTopologically(
+          new Pipeline.PipelineVisitor.Defaults() {
+            @Override
+            public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+              if (node.getTransform() instanceof IcebergIO.WriteRows) {
+                actual.add(((IcebergIO.WriteRows) node.getTransform()).getTableIdentifier());
+              }
+              return CompositeBehavior.ENTER_TRANSFORM;
+            }
+          });
+      assertEquals(Collections.singletonList(table.getValue()), actual);
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsTrailingJsonContent() {
+    for (String suffix : asList(" trailing", "_{col}", " {}", " true")) {
+      UncheckedIOException error =
+          assertThrows(
+              UncheckedIOException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"}" + suffix)
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .build()));
+      assertThat(error.getCause(), Matchers.instanceOf(JsonProcessingException.class));
     }
   }
 
