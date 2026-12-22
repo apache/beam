@@ -550,6 +550,17 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
     self.assertEqual(extra_data['modification'], 6)
     self.assertEqual(extra_data['pr'], '37360')
 
+  def test_touch_trigger_replaces_non_numeric_modification(self):
+    trigger_dir = self.root / '.github' / 'trigger_files'
+    trigger_dir.mkdir(parents=True)
+    path = trigger_dir / 'beam_PostCommit_Python_Examples_Flink.json'
+    path.write_text('{\n  "modification": "#37313"\n}\n', encoding='utf-8')
+    bounds.touch_postcommit_triggers(
+        self.root,
+        ['.github/workflows/beam_PostCommit_Python_Examples_Flink.yml'])
+    data = json.loads(path.read_text(encoding='utf-8'))
+    self.assertEqual(data['modification'], 1)
+
   def test_touch_triggers_cli_does_not_edit_dependency_files(self):
     before = self.read('sdks/python/setup.py')
     rc = bounds.main([
@@ -563,6 +574,19 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
     path = (
         self.root / '.github' / 'trigger_files' / 'beam_PostCommit_Python.json')
     self.assertTrue(path.exists())
+
+  def test_touch_triggers_cli_dry_run_does_not_write_files(self):
+    rc = bounds.main([
+        '--repo-root',
+        str(self.root),
+        '--dry-run',
+        '--touch-triggers',
+        '.github/workflows/beam_PostCommit_Python.yml',
+    ])
+    self.assertEqual(rc, 0)
+    path = (
+        self.root / '.github' / 'trigger_files' / 'beam_PostCommit_Python.json')
+    self.assertFalse(path.exists())
 
   def test_missing_python_postcommit_trigger_files_exist(self):
     root = SCRIPTS_DIR.parents[1]
@@ -578,7 +602,7 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
     self.assertIn('gemini_code_review.yml', workflow)
     self.assertIn('actions: write', workflow)
     self.assertNotIn('gh workflow run "$wf"', workflow)
-    self.assertNotIn('workflow_dispatch` runs do not appear', workflow)
+    self.assertNotIn('Trigger Python PostCommit workflows', workflow)
 
   def test_config_matches_repository_files(self):
     sites, renames = bounds.load_config(CONFIG)

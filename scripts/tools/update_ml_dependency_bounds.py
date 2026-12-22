@@ -488,8 +488,7 @@ def _next_modification(value) -> int:
   return 1
 
 
-def touch_trigger_file(path: Path) -> None:
-  path.parent.mkdir(parents=True, exist_ok=True)
+def touch_trigger_file(path: Path, dry_run: bool = False) -> None:
   data = {}
   if path.exists():
     raw = path.read_text(encoding='utf-8').strip()
@@ -501,15 +500,18 @@ def touch_trigger_file(path: Path) -> None:
   data['modification'] = _next_modification(data.get('modification'))
   if 'comment' not in data:
     data['comment'] = TRIGGER_COMMENT
+  if dry_run:
+    return
+  path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
 
 
-def touch_postcommit_triggers(repo_root: Path,
-                              workflows: list[str]) -> list[Path]:
+def touch_postcommit_triggers(
+    repo_root: Path, workflows: list[str], dry_run: bool = False) -> list[Path]:
   touched = []
   for workflow in workflows:
     path = repo_root / trigger_file_for_workflow(workflow)
-    touch_trigger_file(path)
+    touch_trigger_file(path, dry_run=dry_run)
     touched.append(path)
   return touched
 
@@ -539,7 +541,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
   if args.touch_triggers:
     repo_root = args.repo_root.resolve()
-    for path in touch_postcommit_triggers(repo_root, args.touch_triggers):
+    for path in touch_postcommit_triggers(repo_root,
+                                          args.touch_triggers,
+                                          dry_run=args.dry_run):
       print(f'TOUCH {path.relative_to(repo_root).as_posix()}')
     return 0
 

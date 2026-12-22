@@ -161,7 +161,6 @@ jobs:
           GITHUB_PR_URL=$(gh pr create --title "Update ML dependency bounds" --label "python" --body-file "$RUNNER_TEMP/pr_body.md" --base master)
           echo "Link of the new PR  $GITHUB_PR_URL"
           echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "branch=$branchName" >> "$GITHUB_OUTPUT"
           echo "pr_number=${GITHUB_PR_URL##*/}" >> "$GITHUB_OUTPUT"
       - name: Trigger Gemini review on the new PR
         if: steps.create_pr.outputs.created == 'true'
@@ -169,9 +168,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.create_pr.outputs.pr_number }}
         run: |
-          # Bot-authored PRs wait for workflow approval, so PR Signal may not
-          # start Gemini immediately. Dispatch accepts pr_number and always
-          # reviews that pull request. Keep actions: write for this call.
+          # GITHUB_TOKEN may delay pull_request workflows on bot-authored PRs,
+          # so dispatch Gemini immediately. Keep actions: write for this call.
           if gh workflow run gemini_code_review.yml -F "pr_number=$PR_NUMBER"; then
             echo "Dispatched Gemini Enterprise Code Review for #$PR_NUMBER"
           else
