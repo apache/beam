@@ -42,7 +42,8 @@ const writeRowLimit = 1000
 // table has more rows than t, then Read is implicitly a projection.
 func Read(s beam.Scope, driver, dsn, table string, t reflect.Type) beam.PCollection {
 	s = s.Scope(driver + ".Read")
-	return query(s, driver, dsn, fmt.Sprintf("SELECT * from %v", table), t)
+	imp := beam.Impulse(s)
+	return beam.ParDo(s, &queryFn{Driver: driver, Dsn: dsn, Table: table, Type: beam.EncodedType{T: t}}, imp, beam.TypeDefinition{Var: beam.XType, T: t})
 }
 
 // Query executes a query. The output must have a schema compatible with the given
@@ -62,27 +63,37 @@ type queryFn struct {
 	Driver string `json:"driver"`
 	// Project is the project
 	Dsn string `json:"dsn"`
-	// Table is the table identifier.
+	// Query is the raw SQL query string (used by Query).
 	Query string `json:"query"`
+	// Table is the table identifier (used by Read).
+	Table string `json:"table,omitempty"`
 	// Type is the encoded schema type.
 	Type beam.EncodedType `json:"type"`
 }
 
 func (f *queryFn) ProcessElement(ctx context.Context, _ []byte, emit func(beam.X)) error {
+	q := f.Query
+	// Validate Table before opening a connection so Read cannot run raw SQL.
+	if f.Table != "" || q == "" {
+		if err := validateIdentifier(f.Table); err != nil {
+			return err
+		}
+		q = fmt.Sprintf("SELECT * from %v", f.Table)
+	}
 	//TODO move DB Open and Close to Setup and Teardown methods or StartBundle and FinishBundle
 	db, err := sql.Open(f.Driver, f.Dsn)
 	if err != nil {
 		return errors.Wrapf(err, "failed to open database: %v", f.Driver)
 	}
 	defer db.Close()
-	statement, err := db.PrepareContext(ctx, f.Query)
+	statement, err := db.PrepareContext(ctx, q)
 	if err != nil {
-		return errors.Wrapf(err, "failed to prepare query: %v", f.Query)
+		return errors.Wrapf(err, "failed to prepare query: %v", q)
 	}
 	defer statement.Close()
 	rows, err := statement.QueryContext(ctx)
 	if err != nil {
-		return errors.Wrapf(err, "failed to run query: %v", f.Query)
+		return errors.Wrapf(err, "failed to run query: %v", q)
 	}
 	defer rows.Close()
 	var mapper rowMapper
@@ -106,7 +117,7 @@ func (f *queryFn) ProcessElement(ctx context.Context, _ []byte, emit func(beam.X
 		}
 		err = rows.Scan(rowValues...)
 		if err != nil {
-			return errors.Wrapf(err, "failed to scan %v", f.Query)
+			return errors.Wrapf(err, "failed to scan %v", q)
 		}
 		if loader, ok := row.(MapLoader); ok {
 			asDereferenceSlice(rowValues)
@@ -154,6 +165,12 @@ type writeFn struct {
 }
 
 func (f *writeFn) ProcessElement(ctx context.Context, _ int, iter func(*beam.X) bool) error {
+	if err := validateIdentifier(f.Table); err != nil {
+		return err
+	}
+	if err := validateIdentifiers(f.Columns); err != nil {
+		return err
+	}
 	//TODO move DB Open and Close to Setup and Teardown methods or StartBundle and FinishBundle
 	db, err := sql.Open(f.Driver, f.Dsn)
 	if err != nil {

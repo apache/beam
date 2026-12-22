@@ -17,6 +17,7 @@ package databaseio
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -67,6 +68,51 @@ func TestValueTemplateGenerator_generate(t *testing.T) {
 			if result != test.expected {
 				t.Fatalf("generator[%v] generated unexpected values string. got \"%v\", want \"%v\"",
 					test.generator.driver, result, test.expected)
+			}
+		})
+	}
+}
+
+func TestNewWriterIdentifiers(t *testing.T) {
+	valid := []struct {
+		name    string
+		table   string
+		columns []string
+	}{
+		{name: "simple", table: "orders", columns: []string{"id", "order_total", "col$1"}},
+		{name: "qualified table", table: "public.orders", columns: []string{"id", "_internal"}},
+		{name: "catalog qualified table", table: "cat.public.orders", columns: []string{"id"}},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			w, err := newWriter("postgres", 10, tc.table, tc.columns)
+			if err != nil {
+				t.Fatalf("newWriter(%q, %v) unexpected error: %v", tc.table, tc.columns, err)
+			}
+			if w == nil {
+				t.Fatalf("newWriter(%q, %v) returned nil writer", tc.table, tc.columns)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		table   string
+		columns []string
+		want    string
+	}{
+		{name: "table with semicolon", table: "orders; other", columns: []string{"id"}, want: "invalid SQL identifier"},
+		{name: "table with space", table: "orders other", columns: []string{"id"}, want: "invalid SQL identifier"},
+		{name: "column with semicolon", table: "orders", columns: []string{"id; other"}, want: "invalid SQL column identifier"},
+		{name: "column with quotes", table: "orders", columns: []string{`"id"`}, want: "invalid SQL column identifier"},
+		{name: "column with dot", table: "orders", columns: []string{"orders.id"}, want: "invalid SQL column identifier"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if _, err := newWriter("postgres", 10, tc.table, tc.columns); err == nil {
+				t.Fatalf("newWriter(%q, %v) accepted invalid identifier, want error", tc.table, tc.columns)
+			} else if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("newWriter(%q, %v) error = %v, want substring %q", tc.table, tc.columns, err, tc.want)
 			}
 		})
 	}
