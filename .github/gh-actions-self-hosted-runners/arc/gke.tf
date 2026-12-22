@@ -60,7 +60,7 @@ resource "google_container_node_pool" "system_pool" {
 }
 
 resource "google_container_node_pool" "main-actions-runner-pool" {
-  name       = "main-pool"
+  name       = var.main_runner.name
   cluster    = google_container_cluster.actions-runner-gke.name
   location   = google_container_cluster.actions-runner-gke.location
   autoscaling {
@@ -83,9 +83,19 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
     labels = {
       "runner-pool" = var.main_runner.name
     }
+
+    dynamic "taint" {
+      for_each = var.main_runner.enable_taint == true ? [1] : []
+      content {
+        key    = "runner-pool"
+        value  = var.main_runner.name
+        effect = "NO_SCHEDULE"
+      }
+    }
    }
   lifecycle {
     ignore_changes = [
+      initial_node_count,
       node_config[0].resource_labels,
     ]
   }
