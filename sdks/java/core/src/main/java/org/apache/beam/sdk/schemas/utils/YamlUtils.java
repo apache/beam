@@ -30,11 +30,9 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
@@ -133,13 +131,11 @@ public class YamlUtils {
               "Cannot convert YAML type '%s` to `%s` because the YAML value is a List, but the output schema field does not define a collection type.",
               yamlValue.getClass(),
               fieldType);
-      return ((List<Object>) yamlValue)
-          .stream()
-              .map(
-                  v ->
-                      Preconditions.checkNotNull(
-                          toBeamValue(field.withType(innerType), v, convertNamesToCamelCase)))
-              .collect(Collectors.toList());
+      List<@Nullable Object> beamList = new ArrayList<>();
+      for (@Nullable Object value : (List<@Nullable Object>) yamlValue) {
+        beamList.add(toBeamValue(field.withType(innerType), value, convertNamesToCamelCase));
+      }
+      return beamList;
     }
 
     if (yamlValue instanceof Map) {
@@ -154,13 +150,12 @@ public class YamlUtils {
       } else if (fieldType.getTypeName() == Schema.TypeName.MAP) {
         FieldType keyType = checkStateNotNull(fieldType.getMapKeyType());
         FieldType valueType = checkStateNotNull(fieldType.getMapValueType());
-        Map<@Nullable Object, @Nullable Object> beamMap = new LinkedHashMap<>();
-        Set<@Nullable Object> beamKeys = new HashSet<>();
+        LinkedHashMap<@Nullable Object, @Nullable Object> beamMap = new LinkedHashMap<>();
         for (Map.Entry<@Nullable Object, @Nullable Object> entry :
             ((Map<@Nullable Object, @Nullable Object>) yamlValue).entrySet()) {
           Object key =
               toBeamValue(field.withType(keyType), entry.getKey(), convertNamesToCamelCase);
-          if (!beamKeys.add(key)) {
+          if (beamMap.containsKey(key)) {
             throw new IllegalArgumentException(
                 "Received duplicate key \"" + key + "\" for map field \"" + field.getName() + "\"");
           }

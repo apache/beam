@@ -392,6 +392,21 @@ public class YamlUtilsTest {
   }
 
   @Test
+  public void testMapWithListOfNullableElements() {
+    Schema schema =
+        Schema.builder()
+            .addMapField(
+                "list_map",
+                Schema.FieldType.STRING,
+                Schema.FieldType.array(Schema.FieldType.STRING.withNullable(true)))
+            .build();
+
+    Row row = YamlUtils.toBeamRow("list_map:\n  a:\n    - 1\n    - null\n", schema);
+
+    assertEquals(ImmutableMap.of("a", Arrays.asList("1", null)), row.getMap("list_map"));
+  }
+
+  @Test
   public void testMapKeysEqualAfterConversionAreRejected() {
     Schema schema =
         Schema.builder()
