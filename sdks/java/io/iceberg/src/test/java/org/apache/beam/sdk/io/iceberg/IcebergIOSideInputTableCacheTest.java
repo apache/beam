@@ -174,6 +174,52 @@ public class IcebergIOSideInputTableCacheTest implements Serializable {
   }
 
   @Test
+  public void testBatchSingleTableWithSideInputCacheAndSecretPlaceholders() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default_side_input",
+            "secret_table_" + Long.toString(UUID.randomUUID().hashCode(), 16));
+
+    warehouse.createTable(tableId, TestFixtures.SCHEMA);
+
+    // The warehouse is only found if the placeholder is resolved by the table metadata driver
+    // and the committer; writers use the resolved table location from the side-input spec.
+    IcebergCatalogConfig secretCatalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("secret_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    "${type:TestSecret;secret:" + warehouse.location + "}"))
+            .setConfigProperties(
+                ImmutableMap.of("beam.test.secret", "${type:TestSecret;secret:hadoop-secret}"))
+            .build();
+
+    PCollection<Row> input =
+        testPipeline
+            .apply("CreateRecords", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+            .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA));
+
+    IcebergIO.WriteRows write =
+        IcebergIO.writeRows(secretCatalogConfig)
+            .to(tableId)
+            .withSideInputTableCache()
+            .withTableCachePollingBuckets(1);
+
+    input.apply("WriteToTable", applyDistribution(write));
+    PipelineResult result = testPipeline.run();
+    result.waitUntilFinish();
+
+    assertEquals(1L, getTablesPolledCount(result));
+
+    Table table = warehouse.loadTable(tableId);
+    List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+    assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
   public void testBatchDynamicDestinationsWithSideInputCache() throws Exception {
     final String salt = Long.toString(UUID.randomUUID().hashCode(), 16);
     final TableIdentifier table1Id = TableIdentifier.of("default_side_input", "dyn_table1_" + salt);
