@@ -64,6 +64,7 @@ import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
+import org.apache.beam.sdk.io.GenerateSequence;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.testing.PAssert;
@@ -72,8 +73,12 @@ import org.apache.beam.sdk.transforms.CombineWithContext;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
+import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.join.CoGbkResult;
+import org.apache.beam.sdk.transforms.join.CoGroupByKey;
+import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
@@ -82,6 +87,7 @@ import org.apache.beam.sdk.util.AppliedCombineFn;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
@@ -423,7 +429,7 @@ public class SortedBatchCombineOperatorTest {
       FlinkPipelineOptions opts = options();
 
       File ioDir = ioManager.getSpillingDirectories()[0];
-      // Exceed SpillingBuffer's 16 * 32 KiB = 512 KiB segment pool so it actually spills to disk.
+      // Exceed the 16 * 32 KiB = 512 KiB of write buffers.
       String bigPayload = "x".repeat(64 * 1024);
       List<String> expected = new ArrayList<>();
       for (int i = 0; i < 12; i++) {
@@ -596,7 +602,7 @@ public class SortedBatchCombineOperatorTest {
     }
   }
 
-  /** Values that exceed the segments of a {@code SpillingBuffer}, so that they reach the disk. */
+  /** Values that exceed the write buffers of a {@link SpillFile}. */
   private static List<String> largeValues(String key) {
     List<String> values = new ArrayList<>();
     for (int i = 0; i < 12; i++) {
@@ -680,7 +686,32 @@ public class SortedBatchCombineOperatorTest {
   }
 
   @Test
-  public void invalidReadsOfASpillFail() throws Exception {
+  public void spilledValuesSupportNestedIteration() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-nested-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      List<String> expected = largeValues("a");
+      Iterable<String> values = spill(combiner, expected);
+
+      List<String> outer = new ArrayList<>();
+      for (String value : values) {
+        outer.add(value);
+        assertThat(Lists.newArrayList(values), is(expected));
+      }
+      assertThat(outer, is(expected));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void readingASpillAfterCloseFails() throws Exception {
     File spillDir = Files.createTempDirectory("sorted-batch-combine-invalid-test").toFile();
     IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
     try {
@@ -690,13 +721,11 @@ public class SortedBatchCombineOperatorTest {
       combiner.open(ioManager);
       Iterable<String> values = spill(combiner, largeValues("a"));
 
-      Iterator<String> superseded = values.iterator();
-      Iterator<String> current = values.iterator();
-      assertThrows(IllegalStateException.class, superseded::next);
-      assertThat(current.next(), is(largeValues("a").get(0)));
+      Iterator<String> iterator = values.iterator();
+      assertThat(iterator.next(), is(largeValues("a").get(0)));
 
       combiner.close();
-      assertThrows(IllegalStateException.class, current::next);
+      assertThrows(IllegalStateException.class, iterator::next);
       assertThrows(IllegalStateException.class, values::iterator);
     } finally {
       ioManager.close();
@@ -780,6 +809,57 @@ public class SortedBatchCombineOperatorTest {
       PAssert.that(groups.apply(consumer, ParDo.of(new CountValuesNotInMemory())))
           .containsInAnyOrder(KV.of("a", VALUES_PER_KEY), KV.of("b", VALUES_PER_KEY));
     }
+    pipeline.run().waitUntilFinish();
+  }
+
+  private static class CountPairs extends DoFn<KV<String, CoGbkResult>, Integer> {
+    private final TupleTag<Integer> left;
+    private final TupleTag<Integer> right;
+
+    CountPairs(TupleTag<Integer> left, TupleTag<Integer> right) {
+      this.left = left;
+      this.right = right;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, CoGbkResult> group, OutputReceiver<Integer> out) {
+      Iterator<Integer> leftValues = group.getValue().getAll(left).iterator();
+      Iterator<Integer> rightValues = group.getValue().getAll(right).iterator();
+      Set<Integer> seenLeft = new HashSet<>();
+      Set<Integer> seenRight = new HashSet<>();
+      while (leftValues.hasNext() && rightValues.hasNext()) {
+        seenLeft.add(leftValues.next());
+        seenRight.add(rightValues.next());
+      }
+      out.output(seenLeft.equals(seenRight) ? seenLeft.size() : -1);
+    }
+  }
+
+  /** Above 10,000 elements, CoGbkResult reads the values of each input with its own iterator. */
+  @Test
+  public void spilledCoGroupByKeyCanReadItsInputsTogether() {
+    int valuesPerInput = 8_000;
+    TupleTag<Integer> left = new TupleTag<>("left");
+    TupleTag<Integer> right = new TupleTag<>("right");
+    FlinkPipelineOptions options = spillingPipelineOptions();
+    // Otherwise the CoGbkResult is copied into memory before it is read.
+    options.setObjectReuse(true);
+    options.setFasterCopy(true);
+    Pipeline pipeline = Pipeline.create(options);
+    PCollection<KV<String, Integer>> input =
+        pipeline
+            .apply(GenerateSequence.from(0).to(valuesPerInput))
+            .apply(
+                MapElements.into(
+                        TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptors.integers()))
+                    .via(i -> KV.of("key", i.intValue())));
+    PAssert.that(
+            KeyedPCollectionTuple.of(left, input)
+                .and(right, input)
+                .apply(CoGroupByKey.create())
+                .apply(ParDo.of(new CountPairs(left, right))))
+        .containsInAnyOrder(valuesPerInput);
     pipeline.run().waitUntilFinish();
   }
 

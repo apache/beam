@@ -55,10 +55,7 @@ import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.flink.core.memory.DataInputView;
 import org.apache.flink.core.memory.MemorySegment;
-import org.apache.flink.core.memory.MemorySegmentFactory;
-import org.apache.flink.runtime.io.disk.SpillingBuffer;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
-import org.apache.flink.runtime.memory.ListMemorySegmentSource;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.BoundedOneInput;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
@@ -179,8 +176,8 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
    *
    * <p>Small keys stay in an in-memory {@link ArrayList}. When an {@code accumulatorCoder} and
    * Flink {@link IOManager} are available and a key exceeds the in-memory threshold, accumulators
-   * are spilled asynchronously via Flink's {@link SpillingBuffer} and exposed as a re-iterable
-   * disk-backed {@link Iterable}, keeping heap usage bounded for large keys.
+   * are spilled asynchronously to a {@link SpillFile} and exposed as a re-iterable disk-backed
+   * {@link Iterable}, keeping heap usage bounded for large keys.
    *
    * <p>Chained operators may hold on to an emitted iterable, e.g. until their bundle finishes, and
    * this operator cannot tell when they are done with it. Its spill is therefore released once the
@@ -193,8 +190,6 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
 
     static final long DEFAULT_SPILL_THRESHOLD_BYTES = 16L * 1024 * 1024;
     static final int DEFAULT_SPILL_THRESHOLD_COUNT = 64;
-    private static final int SPILL_SEGMENT_SIZE = 32 * 1024;
-    private static final int NUM_SPILL_SEGMENTS = 16;
 
     private final @Nullable Coder<Iterable<InputT>> accumulatorCoder;
     private final long spillThresholdBytes;
@@ -204,7 +199,8 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     private transient @Nullable LengthPrefixedCoderTypeSerializer<Iterable<InputT>> spillSerializer;
     private transient @Nullable List<Iterable<InputT>> pending;
     private transient long bufferedBytes;
-    private transient @Nullable SpillingBuffer currentSpillingBuffer;
+    private transient @Nullable List<MemorySegment> spillSegments;
+    private transient @Nullable SpillFile currentSpillFile;
     private transient long spilledCount;
     private transient @Nullable Set<EmittedSpill> emittedSpills;
     private transient @Nullable ReferenceQueue<Iterable<?>> unreachableIterables;
@@ -247,14 +243,14 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       if (encodedSize < 0) {
         return false;
       }
-      if (currentSpillingBuffer == null) {
+      if (currentSpillFile == null) {
         if (bufferedBytes + encodedSize < spillThresholdBytes) {
           return false;
         }
         bufferedBytes += encodedSize;
         spillPending();
       }
-      if (element.writeEncodedValueTo(currentSpillingBuffer)) {
+      if (element.writeEncodedValueTo(currentSpillFile.output())) {
         spilledCount++;
         return true;
       }
@@ -269,7 +265,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     @Override
     public void add(Iterable<InputT> accumulator, int encodedSize, PipelineOptions options)
         throws IOException {
-      if (currentSpillingBuffer != null) {
+      if (currentSpillFile != null) {
         writeSpilled(accumulator);
         return;
       }
@@ -294,13 +290,10 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
 
     private void spillPending() throws IOException {
       releaseUnreachableSpills();
-      // Not shared between keys, as emitted iterables keep reading through their segments.
-      List<MemorySegment> segments = new ArrayList<>(NUM_SPILL_SEGMENTS);
-      for (int i = 0; i < NUM_SPILL_SEGMENTS; i++) {
-        segments.add(MemorySegmentFactory.allocateUnpooledSegment(SPILL_SEGMENT_SIZE));
+      if (spillSegments == null) {
+        spillSegments = SpillFile.allocateSegments();
       }
-      currentSpillingBuffer =
-          new SpillingBuffer(ioManager, new ListMemorySegmentSource(segments), SPILL_SEGMENT_SIZE);
+      currentSpillFile = new SpillFile(ioManager, spillSegments);
       if (pending != null) {
         for (Iterable<InputT> acc : pending) {
           writeSpilled(acc);
@@ -311,20 +304,21 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     }
 
     private void writeSpilled(Iterable<InputT> accumulator) throws IOException {
-      spillSerializer.serialize(accumulator, currentSpillingBuffer);
+      spillSerializer.serialize(accumulator, currentSpillFile.output());
       spilledCount++;
     }
 
     @Override
     public Iterable<InputT> finish(PipelineOptions options) throws IOException {
       bufferedBytes = 0;
-      if (currentSpillingBuffer != null) {
-        Spill spill = new Spill(currentSpillingBuffer);
-        currentSpillingBuffer = null;
+      if (currentSpillFile != null) {
+        SpillFile file = currentSpillFile;
+        file.finishWriting();
+        currentSpillFile = null;
         long count = spilledCount;
         spilledCount = 0;
-        Iterable<InputT> result = new SpilledIterable<>(spill, count, spillSerializer);
-        emittedSpills.add(new EmittedSpill(result, unreachableIterables, spill));
+        Iterable<InputT> result = new SpilledIterable<>(file, count, spillSerializer);
+        emittedSpills.add(new EmittedSpill(result, unreachableIterables, file));
         return result;
       }
       List<Iterable<InputT>> accumulators = pending == null ? new ArrayList<>() : pending;
@@ -337,32 +331,33 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       while ((reference = unreachableIterables.poll()) != null) {
         EmittedSpill emitted = (EmittedSpill) reference;
         emittedSpills.remove(emitted);
-        emitted.spill.close();
+        emitted.file.close();
       }
     }
 
     @Override
     public void close() throws IOException {
       IOException firstException = null;
-      if (currentSpillingBuffer != null) {
+      if (currentSpillFile != null) {
         try {
-          currentSpillingBuffer.close();
+          currentSpillFile.close();
         } catch (IOException e) {
           firstException = ExceptionUtils.firstOrSuppressed(e, firstException);
         } finally {
-          currentSpillingBuffer = null;
+          currentSpillFile = null;
         }
       }
       if (emittedSpills != null) {
         for (EmittedSpill emitted : emittedSpills) {
           try {
-            emitted.spill.close();
+            emitted.file.close();
           } catch (IOException e) {
             firstException = ExceptionUtils.firstOrSuppressed(e, firstException);
           }
         }
         emittedSpills.clear();
       }
+      spillSegments = null;
       spilledCount = 0;
       bufferedBytes = 0;
       pending = null;
@@ -372,56 +367,27 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     }
   }
 
-  /** The spilled accumulators of an emitted key. */
-  private static final class Spill {
-    private final SpillingBuffer buffer;
-    private boolean closed;
-
-    Spill(SpillingBuffer buffer) {
-      this.buffer = buffer;
-    }
-
-    DataInputView read() throws IOException {
-      checkNotClosed();
-      return buffer.flip();
-    }
-
-    void checkNotClosed() {
-      if (closed) {
-        throw new IllegalStateException(
-            "The values of a GroupByKey were read after the operator that spilled them was closed");
-      }
-    }
-
-    void close() throws IOException {
-      closed = true;
-      buffer.close();
-    }
-  }
-
-  /** Tracks when the iterable reading a {@link Spill} becomes unreachable. */
+  /** Tracks when the iterable reading a {@link SpillFile} becomes unreachable. */
   private static final class EmittedSpill extends PhantomReference<Iterable<?>> {
-    private final Spill spill;
+    private final SpillFile file;
 
-    EmittedSpill(Iterable<?> iterable, ReferenceQueue<Iterable<?>> queue, Spill spill) {
+    EmittedSpill(Iterable<?> iterable, ReferenceQueue<Iterable<?>> queue, SpillFile file) {
       super(iterable, queue);
-      this.spill = spill;
+      this.file = file;
     }
   }
 
-  /**
-   * Re-iterable view of the values in the accumulators of a {@link Spill}. {@link SpillingBuffer}
-   * supports a single reader, so creating an iterator invalidates the previous one.
-   */
+  /** Re-iterable view of the values in the accumulators of a {@link SpillFile}. */
   private static final class SpilledIterable<InputT> implements DiskBackedIterable<InputT> {
-    private final Spill spill;
+    private final SpillFile file;
     private final long count;
     private final LengthPrefixedCoderTypeSerializer<Iterable<InputT>> serializer;
-    private @Nullable AccumulatorIterator currentIterator;
 
     SpilledIterable(
-        Spill spill, long count, LengthPrefixedCoderTypeSerializer<Iterable<InputT>> serializer) {
-      this.spill = spill;
+        SpillFile file,
+        long count,
+        LengthPrefixedCoderTypeSerializer<Iterable<InputT>> serializer) {
+      this.file = file;
       this.count = count;
       this.serializer = serializer;
     }
@@ -429,14 +395,14 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     @Override
     public Iterator<InputT> iterator() {
       try {
-        currentIterator = new AccumulatorIterator(spill.read());
+        Iterator<Iterable<InputT>> accumulators = new AccumulatorIterator(file.newReader());
+        return Iterators.concat(Iterators.transform(accumulators, Iterable::iterator));
       } catch (IOException e) {
-        throw new RuntimeException("Failed to flip SpillingBuffer for GroupByKey", e);
+        throw new RuntimeException("Failed to open spilled GroupByKey values", e);
       }
-      return Iterators.concat(Iterators.transform(currentIterator, Iterable::iterator));
     }
 
-    // Also keeps the iterable reachable, and so its spill open, while only the iterator is used.
+    // Also keeps the iterable reachable, and so its file open, while only the iterator is used.
     private final class AccumulatorIterator implements Iterator<Iterable<InputT>> {
       private final DataInputView inView;
       private long remaining = count;
@@ -455,15 +421,11 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
         if (remaining <= 0) {
           throw new NoSuchElementException();
         }
-        spill.checkNotClosed();
-        if (currentIterator != this) {
-          throw new IllegalStateException(
-              "The spilled values of a GroupByKey do not support concurrent iterators");
-        }
+        file.checkNotClosed();
         try {
-          Iterable<InputT> value = serializer.deserialize(inView);
+          Iterable<InputT> accumulator = serializer.deserialize(inView);
           remaining--;
-          return value;
+          return accumulator;
         } catch (IOException e) {
           throw new RuntimeException("Failed to read spilled GroupByKey record", e);
         }
