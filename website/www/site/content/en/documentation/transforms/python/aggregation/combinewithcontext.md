@@ -18,6 +18,6 @@ limitations under the License.
 # CombineWithContext
 
 ## Examples
-See [Issue 19547](https://github.com/apache/beam/issues/19547) for updates.
+See [Issue 42109](https://github.com/apache/beam/issues/42109) for updates.
 
 ## Related transforms
