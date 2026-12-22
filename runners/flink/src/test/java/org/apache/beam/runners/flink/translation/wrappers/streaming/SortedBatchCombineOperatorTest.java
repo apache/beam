@@ -24,6 +24,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
 import static org.hamcrest.core.Is.is;
+import static org.junit.Assert.assertThrows;
 
 import java.io.File;
 import java.io.IOException;
@@ -32,17 +33,23 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.SystemReduceFn;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.runners.flink.FlinkPipelineOptions;
+import org.apache.beam.runners.flink.FlinkRunner;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.runners.flink.translation.types.LazyKvWindowedValue;
 import org.apache.beam.runners.flink.translation.types.LengthPrefixedCoderTypeSerializer;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.DoFnOperator.MultiOutputOutputManagerFactory;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
@@ -52,8 +59,13 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.CombineWithContext;
+import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.GroupByKey;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -61,6 +73,7 @@ import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.util.AppliedCombineFn;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -427,10 +440,9 @@ public class SortedBatchCombineOperatorTest {
         assertThat(actual, is(expected));
       }
 
-      combiner.afterEmit();
+      combiner.close();
       File[] remaining = ioDir.listFiles();
       assertThat(remaining != null && remaining.length == 0, is(true));
-      combiner.close();
     } finally {
       ioManager.close();
       Files.deleteIfExists(spillDir.toPath());
@@ -455,7 +467,6 @@ public class SortedBatchCombineOperatorTest {
       assertThat(ioDir.listFiles().length, is(0));
       List<String> key1 = new ArrayList<>();
       combiner.finish(opts).forEach(key1::add);
-      combiner.afterEmit();
       assertThat(key1, is(Arrays.asList("a", "b")));
 
       // Key 2: crosses count threshold and exceeds 512 KiB segment pool -> spills to disk,
@@ -543,7 +554,6 @@ public class SortedBatchCombineOperatorTest {
       assertThat(valueCoder.decodes.get(), is(1 + expected.size()));
       assertThat(valueCoder.encodes.get(), is(1));
 
-      combiner.afterEmit();
       combiner.close();
     } finally {
       ioManager.close();
@@ -574,12 +584,163 @@ public class SortedBatchCombineOperatorTest {
       assertThat(ioDir.listFiles().length, is(0));
       List<String> actual = new ArrayList<>();
       combiner.finish(opts).forEach(actual::add);
-      combiner.afterEmit();
       assertThat(actual, is(expected));
       combiner.close();
     } finally {
       ioManager.close();
       Files.deleteIfExists(spillDir.toPath());
     }
+  }
+
+  /** Values that exceed the segments of a {@code SpillingBuffer}, so that they reach the disk. */
+  private static List<String> largeValues(String key) {
+    List<String> values = new ArrayList<>();
+    for (int i = 0; i < 12; i++) {
+      values.add(key + i + "x".repeat(64 * 1024));
+    }
+    return values;
+  }
+
+  private static Iterable<String> spill(
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner, List<String> values)
+      throws IOException {
+    for (String value : values) {
+      combiner.add(value, options());
+    }
+    return combiner.finish(options());
+  }
+
+  @Test
+  public void spillIsKeptWhileItsIterableIsReachable() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-reachable-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              StringUtf8Coder.of(), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      // Only the iterator of the first key is retained.
+      Iterator<String> retained = spill(combiner, largeValues("a")).iterator();
+      spill(combiner, largeValues("b"));
+
+      // Each new spill releases the unreachable ones: only "a" and the latest spill remain.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      do {
+        System.gc();
+        Thread.sleep(10);
+        spill(combiner, largeValues("c"));
+      } while (ioDir.listFiles().length > 2 && System.nanoTime() < deadline);
+      assertThat(ioDir.listFiles().length, is(2));
+
+      List<String> actual = new ArrayList<>();
+      retained.forEachRemaining(actual::add);
+      assertThat(actual, is(largeValues("a")));
+
+      combiner.close();
+      assertThat(ioDir.listFiles().length, is(0));
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void invalidReadsOfASpillFail() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-invalid-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              StringUtf8Coder.of(), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      Iterable<String> values = spill(combiner, largeValues("a"));
+
+      Iterator<String> superseded = values.iterator();
+      Iterator<String> current = values.iterator();
+      assertThrows(IllegalStateException.class, superseded::next);
+      assertThat(current.next(), is(largeValues("a").get(0)));
+
+      combiner.close();
+      assertThrows(IllegalStateException.class, current::next);
+      assertThrows(IllegalStateException.class, values::iterator);
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  private static final int VALUES_PER_KEY = 400;
+
+  private static class GenerateValues extends DoFn<String, KV<String, String>> {
+    @ProcessElement
+    public void processElement(@Element String key, OutputReceiver<KV<String, String>> out) {
+      String padding = "x".repeat(4 * 1024);
+      for (int i = 0; i < VALUES_PER_KEY; i++) {
+        out.output(KV.of(key, key + i + padding));
+      }
+    }
+  }
+
+  private static class RekeyWithoutIterating
+      extends DoFn<KV<String, Iterable<String>>, KV<String, KV<String, Iterable<String>>>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<String>> group,
+        OutputReceiver<KV<String, KV<String, Iterable<String>>>> out) {
+      out.output(KV.of("all", group));
+    }
+  }
+
+  private static class CountOwnValues
+      extends DoFn<KV<String, Iterable<KV<String, Iterable<String>>>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<KV<String, Iterable<String>>>> all,
+        OutputReceiver<KV<String, Integer>> out) {
+      for (KV<String, Iterable<String>> group : all.getValue()) {
+        Set<String> ownValues = new HashSet<>();
+        for (String value : group.getValue()) {
+          if (value.startsWith(group.getKey())) {
+            ownValues.add(value);
+          }
+        }
+        out.output(KV.of(group.getKey(), ownValues.size()));
+      }
+    }
+  }
+
+  /** The second GroupByKey buffers several spilled groups in its bundle before reading them. */
+  @Test
+  public void spilledGroupsCanBeBufferedByAChainedOperator() {
+    FlinkPipelineOptions options = options();
+    options.setRunner(FlinkRunner.class);
+    options.setFlinkMaster("[local]");
+    options.setParallelism(1);
+    options.setUseDataStreamForBatch(true);
+    // Hands the group to the chained operators without copying it.
+    options.setObjectReuse(true);
+    options.setFasterCopy(true);
+    // Spill by number of accumulators, so that small groups are enough.
+    options.setLazyBatchGroupingInputs(false);
+    options.setMaxBundleSize(4L);
+
+    Pipeline pipeline = Pipeline.create(options);
+    PCollection<KV<String, Integer>> counts =
+        pipeline
+            .apply(Create.of("a", "b", "c", "d"))
+            .apply(ParDo.of(new GenerateValues()))
+            .apply("First", GroupByKey.create())
+            .apply(ParDo.of(new RekeyWithoutIterating()))
+            .apply("Second", GroupByKey.create())
+            .apply(ParDo.of(new CountOwnValues()));
+    PAssert.that(counts)
+        .containsInAnyOrder(
+            KV.of("a", VALUES_PER_KEY),
+            KV.of("b", VALUES_PER_KEY),
+            KV.of("c", VALUES_PER_KEY),
+            KV.of("d", VALUES_PER_KEY));
+    pipeline.run().waitUntilFinish();
   }
 }
