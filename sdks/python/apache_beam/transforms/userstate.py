@@ -109,6 +109,16 @@ class CombiningValueStateSpec(StateSpec):
   """Specification for a user DoFn combining value state cell.
   Read more about CombiningValueState here:
   https://beam.apache.org/documentation/programming-guide/#combiningstate
+
+  Note:
+    When used with ``CombiningValueStateSpec``, ``combine_fn.extract_output()``
+    may be called multiple times interleaved with ``add()`` and must not mutate
+    its accumulator in place. Furthermore, for combiners whose
+    ``extract_output()`` returns the accumulator directly (such as
+    ``ToListCombineFn`` or ``ToSetCombineFn``), ``state.read()`` may return a
+    live mutable reference to the underlying accumulator; callers must neither
+    mutate the returned object in place nor retain it across subsequent
+    ``add()`` calls or bundle boundaries.
   """
   def __init__(
       self,

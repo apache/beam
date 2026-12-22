@@ -1465,6 +1465,33 @@ class CombinerWithSideInputs(unittest.TestCase):
               sum_with_floor, min_value=pvalue.AsSingleton(min_value)))
       assert_that(res, equal_to([('k', 53), ('k', 1303)]))
 
+  def test_top_combine_fn_extract_output_does_not_mutate_accumulator(self):
+    for fn, inputs, expected_1, next_input, expected_2 in [
+        (combine.TopCombineFn(3), [10, 30, 20], [30, 20, 10], 25, [30, 25, 20]),
+        (
+            combine.TopCombineFn(3, reverse=True),
+            [30, 10, 20],
+            [10, 20, 30],
+            15,
+            [10, 15, 20],
+        ),
+        (
+            combine.TopCombineFn(2, key=len),
+            ['a', 'ccc', 'bb'],
+            ['ccc', 'bb'],
+            'dddd',
+            ['dddd', 'ccc'],
+        ),
+    ]:
+      acc = fn.create_accumulator()
+      for x in inputs:
+        acc = fn.add_input(acc, x)
+      heap_before = list(acc[1])
+      self.assertEqual(fn.extract_output(acc), expected_1)
+      self.assertEqual(acc[1], heap_before)
+      acc = fn.add_input(acc, next_input)
+      self.assertEqual(fn.extract_output(acc), expected_2)
+
 
 if __name__ == '__main__':
   unittest.main()

@@ -973,8 +973,30 @@ class ApproximateQuantilesCombineFn(CombineFn):
     """
     if accumulator.is_empty():
       return []
-    accumulator.finalize()
-    all_elems = accumulator.buffers
+    all_elems = list(accumulator.buffers)
+    if accumulator.unbuffered_elements:
+      if self._spec.weighted:
+        argsort_key = self._spec.get_argsort_key(
+            accumulator.unbuffered_elements)
+        argsort = sorted(
+            range(len(accumulator.unbuffered_elements)),
+            key=argsort_key,
+            reverse=self._spec.reverse)
+        sorted_elements = [
+            accumulator.unbuffered_elements[idx] for idx in argsort
+        ]
+        sorted_weights = [
+            accumulator.unbuffered_weights[idx] for idx in argsort
+        ]
+        all_elems.append(
+            _QuantileBuffer(sorted_elements, sorted_weights, weighted=True))
+      else:
+        sorted_elements = sorted(
+            accumulator.unbuffered_elements,
+            key=self._spec.key,
+            reverse=self._spec.reverse)
+        all_elems.append(
+            _QuantileBuffer(sorted_elements, weights=[1], weighted=False))
     total_weight = 0
     if self._spec.weighted:
       # Use float weights to find the quantiles. Decimal weights can't be

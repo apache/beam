@@ -623,7 +623,7 @@ class RuntimeStateCommitTest(unittest.TestCase):
     self.assertEqual(combining_state.read(), 0)
     self.assertEqual(state_handler.blocking_get.call_count, 0)
 
-  def test_combining_value_state_read_only_and_mutating_extract_output(self):
+  def test_combining_value_state_read_only_and_repeated_reads(self):
     state_handler = mock.Mock(spec=sdk_worker.CachingStateHandler)
     state_handler.clear.side_effect = (
         lambda *args: sdk_worker._Future().set(beam_fn_api_pb2.StateResponse()))
@@ -667,7 +667,7 @@ class RuntimeStateCommitTest(unittest.TestCase):
     self.assertEqual(state_handler.extend.call_count, 1)
     self.assertEqual(state_handler.extend.call_args[0][2], [1])
 
-    # 4. CombineFn with in-place mutating extract_output (TopCombineFn).
+    # 4. Repeated read() / add() calls with TopCombineFn.
     state_handler.clear.reset_mock()
     state_handler.extend.reset_mock()
     state_handler.blocking_get.return_value = []
@@ -733,6 +733,31 @@ class RuntimeStateCommitTest(unittest.TestCase):
       self.assertEqual(set_state.read(), set(range(10)))
       self.assertEqual(set_state.read(), set(range(10)))
       mock_deepcopy.assert_not_called()
+
+    # 7. Repeated read() / add() calls with ApproximateQuantilesCombineFn
+    # do not corrupt _QuantileState buffers or weights.
+    state_handler.clear.reset_mock()
+    state_handler.extend.reset_mock()
+    state_handler.blocking_get.return_value = []
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    quantiles_fn = beam.transforms.stats.ApproximateQuantilesCombineFn(
+        num_quantiles=3, buffer_size=4, num_buffers=2)
+    quantiles_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, quantiles_fn)
+    quantiles_state.add(10)
+    self.assertEqual(quantiles_state.read(), [10, 10, 10])
+    quantiles_state.add(20)
+    self.assertEqual(quantiles_state.read(), [10, 10, 20])
+    quantiles_state.add(30)
+    self.assertEqual(quantiles_state.read(), [10, 20, 30])
+    quantiles_state.add(40)
+    self.assertEqual(quantiles_state.read(), [10, 20, 40])
+    quantiles_state.commit()
+    persisted_qs, = state_handler.extend.call_args[0][2]
+    self.assertEqual(len(persisted_qs.buffers), 1)
+    self.assertEqual(persisted_qs.buffers[0].elements, [10, 20, 30, 40])
+    self.assertEqual(persisted_qs.buffers[0].weights, [1])
 
 
 class OrderedListStateTest(unittest.TestCase):
