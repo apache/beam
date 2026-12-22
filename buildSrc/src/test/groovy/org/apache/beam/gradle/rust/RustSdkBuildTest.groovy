@@ -29,6 +29,7 @@ import org.apache.beam.gradle.rust.workspace.RustTestTasks
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.internal.TaskInternal
 import org.gradle.api.services.BuildServiceRegistration
 import org.gradle.api.tasks.Exec
 import org.gradle.testfixtures.ProjectBuilder
@@ -294,6 +295,10 @@ class RustSdkBuildTest {
     assertTrue(project.tasks.named('clippy').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('rustdocCheck').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('checkFeatures').get() instanceof RustSdkBuild.CargoExecTask)
+    assertEquals(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures'], BeamRustPlugin.CHECK_TASKS)
+    BeamRustPlugin.CHECK_TASKS.each { String name -> assertTrue(project.tasks.names.contains(name)) }
 
     Task fmtTask = project.tasks.named('fmt').get()
     Set<String> fmtAfter = fmtTask.mustRunAfter.getDependencies(fmtTask).collect { Task t -> t.name } as Set
@@ -309,9 +314,28 @@ class RustSdkBuildTest {
     Set<String> clippyAfter = clippyTask.mustRunAfter.getDependencies(clippyTask).collect { Task t -> t.name } as Set
     assertTrue(clippyAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'cleanWorkspace', 'cleanSdk']))
 
+    Task rustdocTask = project.tasks.named('rustdocCheck').get()
+    Set<String> rustdocAfter =
+        rustdocTask.mustRunAfter.getDependencies(rustdocTask).collect { Task t -> t.name } as Set
+    assertTrue(rustdocAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'cleanWorkspace', 'cleanSdk']))
+
+    Task checkFeaturesTask = project.tasks.named('checkFeatures').get()
+    Set<String> checkFeaturesAfter =
+        checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
+    assertTrue(checkFeaturesAfter.containsAll(
+        ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
+    assertFalse(((TaskInternal) checkFeaturesTask).onlyIf.isSatisfiedBy(checkFeaturesTask))
+
     Task buildTask = project.tasks.named('buildWorkspace').get()
     Set<String> buildAfter = buildTask.mustRunAfter.getDependencies(buildTask).collect { Task t -> t.name } as Set
-    assertTrue(buildAfter.containsAll(['clippy', 'clippyFix', 'clippyLintReport', 'fmt']))
+    assertTrue(buildAfter.containsAll(
+        ['clippy', 'clippyFix', 'clippyLintReport', 'rustdocCheck', 'checkFeatures', 'fmt']))
+
+    ['testWorkspace', 'testDoctests'].each { String name ->
+      Task testTask = project.tasks.named(name).get()
+      Set<String> testAfter = testTask.mustRunAfter.getDependencies(testTask).collect { Task t -> t.name } as Set
+      assertTrue(testAfter.containsAll(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures', 'buildWorkspace']))
+    }
 
     Task cleanSdkTask = project.tasks.named('cleanSdk').get()
     Set<String> cleanSdkAfter =
@@ -321,6 +345,18 @@ class RustSdkBuildTest {
     String lockName = "rustCargoLock_${project.path.replace(':', '_')}".toString()
     BuildServiceRegistration<?, ?> lockReg = project.gradle.sharedServices.registrations.named(lockName).get()
     assertEquals(Integer.valueOf(1), lockReg.maxParallelUsages.get())
+
+    File featRepo = tempDir.newFolder('lint-features-repo')
+    new File(featRepo, 'sdks/rust/crate-feat/src').mkdirs()
+    new File(featRepo, 'sdks/rust/crate-feat/src/lib.rs').setText('', 'UTF-8')
+    new File(featRepo, 'sdks/rust/crate-feat/Cargo.toml').setText(
+        '[package]\nname = "crate-feat"\n[features]\nextra = []\n', 'UTF-8')
+    RustSdkBuild withFeat = createWorkspaceBuild(featRepo, [:])
+    Task enabledCheckFeat = withFeat.project.tasks.named('checkFeatures').get()
+    assertTrue(((TaskInternal) enabledCheckFeat).onlyIf.isSatisfiedBy(enabledCheckFeat))
+    RustSdkBuild excludedFeat = createWorkspaceBuild(featRepo, [:], ['crate-feat'])
+    Task skippedCheckFeat = excludedFeat.project.tasks.named('checkFeatures').get()
+    assertFalse(((TaskInternal) skippedCheckFeat).onlyIf.isSatisfiedBy(skippedCheckFeat))
 
     RustSdkBuild singlePkg = createWorkspaceBuild(repo, ['pkg': 'crate-a', 'onlyFeatures': 'f1'])
     assertEquals(

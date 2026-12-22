@@ -245,4 +245,182 @@ class CargoWorkspaceTest {
     assertFalse(ws.hasDoctests('crate-inline-nodoc'))
     assertTrue(ws.hasDoctests('crate-multi'))
   }
+
+  @Test
+  void tracksFeatureGatedLibraryTargetsAcrossTomlForms() {
+    File root = tempDir.newFolder('ws-features')
+    File featTableToml = writeFile(root, 'feat-table/Cargo.toml', '''
+      [package]
+      name = "crate-feat-table"
+
+      [features]
+      default = ["extra"]
+      extra = []
+    ''')
+    writeFile(root, 'feat-table/src/lib.rs', '')
+
+    File featEmptySectionToml = writeFile(root, 'feat-empty-sec/Cargo.toml', '''
+      [package]
+      name = "crate-feat-empty-sec"
+
+      [features]
+    ''')
+    writeFile(root, 'feat-empty-sec/src/lib.rs', '')
+
+    File featInlineToml = writeFile(root, 'feat-inline/Cargo.toml', '''
+      package = { name = "crate-feat-inline" }
+      features = { derive = [] }
+    ''')
+    writeFile(root, 'feat-inline/src/lib.rs', '')
+
+    File featInlineEmptyToml = writeFile(root, 'feat-inline-empty/Cargo.toml', '''
+      package = { name = "crate-feat-inline-empty" }
+      features = {}
+    ''')
+    writeFile(root, 'feat-inline-empty/src/lib.rs', '')
+
+    File featCustomLibToml = writeFile(root, 'feat-custom-lib/Cargo.toml', '''
+      [package]
+      name = "crate-feat-custom-lib"
+      autolib = false
+
+      [lib]
+      path = "src/custom.rs"
+
+      [features]
+      extra = []
+    ''')
+    File featDottedKeyToml = writeFile(root, 'feat-dotted-key/Cargo.toml', '''
+      package.name = "crate-feat-dotted-key"
+      features.gcs = []
+    ''')
+    writeFile(root, 'feat-dotted-key/src/lib.rs', '')
+
+    File featBinOnlyToml = writeFile(root, 'feat-bin/Cargo.toml', '''
+      [package]
+      name = "crate-feat-bin"
+
+      [features]
+      cli = []
+    ''')
+    writeFile(root, 'feat-bin/src/main.rs', 'fn main() {}\n')
+
+    File featAutolibOffToml = writeFile(root, 'feat-autolib-off/Cargo.toml', '''
+      [package]
+      name = "crate-feat-autolib-off"
+      autolib = false
+
+      [features]
+      extra = []
+    ''')
+    writeFile(root, 'feat-autolib-off/src/lib.rs', '')
+
+    File depFeatOnlyToml = writeFile(root, 'dep-feat/Cargo.toml', '''
+      [package]
+      name = "crate-dep-feat"
+      features = { ignored = [] }
+
+      [dependencies]
+      serde = { version = "1", optional = false, features = ["derive"] }
+
+      [dependencies.prost]
+      version = "0.14"
+      optional = false
+      features = ["derive"]
+    ''')
+    writeFile(root, 'dep-feat/src/lib.rs', '')
+
+    File optDepInlineToml = writeFile(root, 'opt-dep-inline/Cargo.toml', '''
+      [package]
+      name = "crate-opt-dep-inline"
+
+      [dependencies]
+      serde = { version = "1", optional = true }
+    ''')
+    writeFile(root, 'opt-dep-inline/src/lib.rs', '')
+
+    File optDepSubtableToml = writeFile(root, 'opt-dep-subtable/Cargo.toml', '''
+      [package]
+      name = "crate-opt-dep-subtable"
+
+      [target.'cfg(unix)'.dependencies.libc]
+      version = "0.2"
+      optional = true
+    ''')
+    writeFile(root, 'opt-dep-subtable/src/lib.rs', '')
+
+    File optBuildDepToml = writeFile(root, 'opt-build-dep/Cargo.toml', '''
+      package = { name = "crate-opt-build-dep" }
+      build-dependencies = { cc = { version = "1", optional = true } }
+    ''')
+    writeFile(root, 'opt-build-dep/src/lib.rs', '')
+
+    File featQuotedMultilineToml = writeFile(root, 'feat-quoted/Cargo.toml', '''
+      [package]
+      name = "crate-feat-quoted"
+
+      [lib]
+      doctest = false
+
+      [features]
+      "v1.0" = [
+        "dep:foo",
+      ]
+    ''')
+    writeFile(root, 'feat-quoted/src/lib.rs', '')
+
+    CargoWorkspace ws = new CargoWorkspace([
+      featTableToml,
+      featEmptySectionToml,
+      featInlineToml,
+      featInlineEmptyToml,
+      featCustomLibToml,
+      featDottedKeyToml,
+      featBinOnlyToml,
+      featAutolibOffToml,
+      depFeatOnlyToml,
+      optDepInlineToml,
+      optDepSubtableToml,
+      optBuildDepToml,
+      featQuotedMultilineToml,
+    ])
+
+    assertTrue(ws.hasFeatureLibrary('crate-feat-table'))
+    assertTrue(ws.hasFeatureLibrary('crate-feat-inline'))
+    assertTrue(ws.hasFeatureLibrary('crate-feat-custom-lib'))
+    assertTrue(ws.hasFeatureLibrary('crate-feat-dotted-key'))
+    assertTrue(ws.hasFeatureLibrary('crate-opt-dep-inline'))
+    assertTrue(ws.hasFeatureLibrary('crate-opt-dep-subtable'))
+    assertTrue(ws.hasFeatureLibrary('crate-opt-build-dep'))
+    assertTrue(ws.hasFeatureLibrary('crate-feat-quoted'))
+    assertFalse(ws.hasDoctests('crate-feat-quoted'))
+    assertFalse(ws.hasFeatureLibrary('crate-feat-empty-sec'))
+    assertFalse(ws.hasFeatureLibrary('crate-feat-inline-empty'))
+    assertFalse(ws.hasFeatureLibrary('crate-feat-bin'))
+    assertFalse(ws.hasFeatureLibrary('crate-feat-autolib-off'))
+    assertFalse(ws.hasFeatureLibrary('crate-dep-feat'))
+    assertEquals(
+        [
+          'crate-feat-custom-lib',
+          'crate-feat-dotted-key',
+          'crate-feat-inline',
+          'crate-feat-quoted',
+          'crate-feat-table',
+          'crate-opt-build-dep',
+          'crate-opt-dep-inline',
+          'crate-opt-dep-subtable',
+        ],
+        ws.featureLibraryPackages([]))
+    assertEquals(
+        [
+          'crate-feat-custom-lib',
+          'crate-feat-dotted-key',
+          'crate-feat-inline',
+          'crate-feat-quoted',
+          'crate-opt-build-dep',
+          'crate-opt-dep-inline',
+          'crate-opt-dep-subtable',
+        ],
+        ws.featureLibraryPackages(['crate-feat-table']))
+  }
 }

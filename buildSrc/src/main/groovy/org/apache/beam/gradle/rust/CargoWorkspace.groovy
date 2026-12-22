@@ -21,7 +21,8 @@ import groovy.transform.CompileStatic
 import groovy.transform.PackageScope
 
 /**
- * The member crates of the Cargo workspace and whether each crate has doctestable library targets.
+ * The member crates of the Cargo workspace, their doctestable library targets, and their
+ * feature-gated library targets.
  *
  * <p>Parsed from Cargo.toml manifests without invoking {@code cargo} so Java-only builds can
  * configure {@code :sdks:rust} without a Rust toolchain installed.
@@ -45,6 +46,8 @@ class CargoWorkspace {
   final List<String> packages
   /** Member packages that have a library target with doctests enabled. */
   final Set<String> doctestPackages = new LinkedHashSet<>()
+  /** Member packages that have a library target and at least one declared Cargo feature. */
+  final Set<String> featureLibPackages = new LinkedHashSet<>()
 
   /**
    * @param memberTomls the Cargo.toml of each member crate
@@ -65,11 +68,22 @@ class CargoWorkspace {
     return doctestPackages.any { String pkg -> !(pkg in excluded) }
   }
 
+  /** Returns whether {@code pkg} is a library crate with explicit {@code [features]} or optional dependencies. */
+  boolean hasFeatureLibrary(String pkg) {
+    return pkg in featureLibPackages
+  }
+
+  /** Returns sorted library crates outside {@code excluded} that define explicit or optional-dep features. */
+  List<String> featureLibraryPackages(Collection<String> excluded) {
+    return packages.findAll { String pkg -> (pkg in featureLibPackages) && !(pkg in excluded) }
+  }
+
   private static class MemberState {
     String pkgName
     boolean hasLibTable
     boolean autolibDisabled
     boolean doctestDisabled
+    boolean hasFeatures
   }
 
   private void readMember(File toml) {
@@ -162,8 +176,12 @@ class CargoWorkspace {
       File dir = toml.parentFile
       crateDir[state.pkgName] = dir
       boolean hasImplicitLib = !state.autolibDisabled && new File(dir, 'src/lib.rs').isFile()
-      if ((state.hasLibTable || hasImplicitLib) && !state.doctestDisabled) {
+      boolean hasLib = state.hasLibTable || hasImplicitLib
+      if (hasLib && !state.doctestDisabled) {
         doctestPackages.add(state.pkgName)
+      }
+      if (hasLib && state.hasFeatures) {
+        featureLibPackages.add(state.pkgName)
       }
     }
   }
@@ -172,6 +190,36 @@ class CargoWorkspace {
     if (val.startsWith('{') && val.endsWith('}')) {
       if (fullPath == ['lib'] || (fullPath.size() == 2 && fullPath[0] == 'lib')) {
         state.hasLibTable = true
+      }
+      if (fullPath == ['features']) {
+        if (!splitInlineTableEntries(val.substring(1, val.length() - 1)).isEmpty()) {
+          state.hasFeatures = true
+        }
+        return
+      }
+      if (isDependencyTable(fullPath)) {
+        for (String item : splitInlineTableEntries(val.substring(1, val.length() - 1))) {
+          String[] innerKv = splitKeyValue(item)
+          if (innerKv != null && splitTomlKeyPath(innerKv[0]) == ['optional'] && innerKv[1].trim() == 'true') {
+            state.hasFeatures = true
+          }
+        }
+        return
+      }
+      if (isDependencySection(fullPath)) {
+        for (String item : splitInlineTableEntries(val.substring(1, val.length() - 1))) {
+          String[] innerKv = splitKeyValue(item)
+          if (innerKv != null) {
+            List<String> subPath = splitTomlKeyPath(innerKv[0])
+            if (!subPath.isEmpty()) {
+              List<String> nestedPath = new ArrayList<>(fullPath.size() + subPath.size())
+              nestedPath.addAll(fullPath)
+              nestedPath.addAll(subPath)
+              applyEntry(nestedPath, innerKv[1].trim(), state)
+            }
+          }
+        }
+        return
       }
       if (fullPath != ['package'] && fullPath != ['lib']) {
         return
@@ -197,7 +245,31 @@ class CargoWorkspace {
       if (fullPath[1] == 'doctest' && val == 'false') {
         state.doctestDisabled = true
       }
+    } else if (fullPath.size() >= 2 && fullPath[0] == 'features') {
+      state.hasFeatures = true
+    } else if (isDependencyOptionalKey(fullPath) && val == 'true') {
+      state.hasFeatures = true
     }
+  }
+
+  private static boolean isOptionalDepSection(String section) {
+    return section == 'dependencies' || section == 'build-dependencies'
+  }
+
+  private static boolean isDependencySection(List<String> fullPath) {
+    return (fullPath.size() == 1 && isOptionalDepSection(fullPath[0])) ||
+        (fullPath.size() == 3 && fullPath[0] == 'target' && isOptionalDepSection(fullPath[2]))
+  }
+
+  private static boolean isDependencyTable(List<String> fullPath) {
+    return (fullPath.size() == 2 && isOptionalDepSection(fullPath[0])) ||
+        (fullPath.size() == 4 && fullPath[0] == 'target' && isOptionalDepSection(fullPath[2]))
+  }
+
+  private static boolean isDependencyOptionalKey(List<String> fullPath) {
+    return (fullPath.size() == 3 && isOptionalDepSection(fullPath[0]) && fullPath[2] == 'optional') ||
+        (fullPath.size() == 5 && fullPath[0] == 'target' && isOptionalDepSection(fullPath[2]) &&
+            fullPath[4] == 'optional')
   }
 
   /** Splits a TOML dotted key or table header path on '.' outside quotes, unquoting each segment. */

@@ -172,6 +172,14 @@ class RustLintTasksTest {
           'clippy::panic',
           '-A',
           'clippy::missing_panics_doc',
+          '-A',
+          'clippy::allow_attributes',
+          '-A',
+          'clippy::cast_sign_loss',
+          '-A',
+          'clippy::cast_possible_truncation',
+          '-A',
+          'clippy::cast_possible_wrap',
         ],
         checkCmds[1])
 
@@ -181,5 +189,46 @@ class RustLintTasksTest {
         fixCmds[0])
     assertTrue(fixCmds[1].contains('--fix'))
     assertTrue(fixCmds[1].contains('clippy::unwrap_used'))
+    assertTrue(fixCmds[1].contains('clippy::allow_attributes'))
+  }
+
+  @Test
+  void rustdocEnvironmentAppendsDenyWarningsAndPreservesExistingFlags() {
+    Map<String, String> base = [BEAM_VERSION: '2.80.0-SNAPSHOT']
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '-D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [:], false))
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '-D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: '   '], false))
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '--cfg docsrs -D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: ' --cfg docsrs '], false))
+    // Preserve exact Windows key casing so ExecSpec.environment overwrites the inherited entry.
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', rustdocflags: '--cfg win -D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [rustdocflags: '--cfg win'], true))
+    // Honor Cargo's CARGO_ENCODED_RUSTDOCFLAGS precedence over RUSTDOCFLAGS.
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', CARGO_ENCODED_RUSTDOCFLAGS: "-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: '', RUSTDOCFLAGS: '--ignored'], false))
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs\u001f-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs"], false))
+    assertEquals(
+        [BEAM_VERSION: '2.80.0-SNAPSHOT', cargo_encoded_rustdocflags: "--cfg\u001fwin\u001f-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [cargo_encoded_rustdocflags: "--cfg\u001fwin"], true))
+    assertEquals(['cargo', 'doc', '--workspace', '--no-deps'], RustLintTasks.rustdocCommand(['--workspace']))
+  }
+
+  @Test
+  void checkFeaturesCommandsBuildPerCrateNoDefaultFeaturesClippyCalls() {
+    assertEquals([], RustLintTasks.checkFeaturesCommands([]))
+    assertEquals(
+        [
+          ['cargo', 'clippy', '--lib', '-p', 'crate-a', '--no-default-features', '--', '-D', 'warnings'],
+          ['cargo', 'clippy', '--lib', '-p', 'crate-b', '--no-default-features', '--', '-D', 'warnings'],
+        ],
+        RustLintTasks.checkFeaturesCommands(['crate-a', 'crate-b']))
   }
 }

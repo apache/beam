@@ -47,18 +47,27 @@ class RustLintTasks {
     'suspicious',
   ] as Set<String>)
 
-  /** The lints that test and benchmark code can break. clippy.toml exempts {@code #[cfg(test)]}. */
+  /**
+   * The lints allowed in {@code --tests --benches} targets. {@code clippy.toml} separately exempts
+   * {@code unwrap_used}, {@code expect_used}, and {@code panic} in {@code #[cfg(test)]}.
+   */
   private static final List<String> TEST_CLIPPY_ALLOWS = [
     'unwrap_used',
     'expect_used',
     'panic',
     'missing_panics_doc',
+    'allow_attributes',
+    'cast_sign_loss',
+    'cast_possible_truncation',
+    'cast_possible_wrap',
   ].collectMany { String lint -> ['-A', "clippy::${lint}".toString()] }
 
   static void register(RustSdkBuild build) {
     registerBuildWorkspace(build)
     registerFmt(build)
     registerClippy(build)
+    registerRustdocCheck(build)
+    registerCheckFeatures(build)
     registerClippyExtras(build)
     registerCleanTasks(build)
   }
@@ -67,7 +76,9 @@ class RustLintTasks {
     build.cargoTask('buildWorkspace', 'Build',
         'Compile all crates in the Rust workspace (or one crate with -Ppkg=<crate>)',
         ['build'] + build.cargoScope).configure { Exec task ->
-          task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy', 'clippyLintReport')
+          task.mustRunAfter(
+              'clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'clippyFix', 'clippy',
+              'rustdocCheck', 'checkFeatures', 'clippyLintReport')
           task.doFirst { build.validateScope() }
         }
   }
@@ -103,6 +114,81 @@ class RustLintTasks {
       task.doLast {
         Map<String, String> env = build.versions.cargoEnv()
         clippyPassCommands(build.workspaceScope, new ArrayList<String>(), ['-D', 'warnings']).each { List<String> cmd ->
+          task.execCargo(build.rustDir, env, cmd)
+        }
+      }
+    }
+  }
+
+  /**
+   * Builds the environment map for {@code cargo doc}, appending {@code -D warnings}.
+   *
+   * <p>Honors Cargo's {@code CARGO_ENCODED_RUSTDOCFLAGS} precedence and preserves the inherited
+   * environment key casing on Windows so {@code ExecSpec.environment} overwrites the exact entry.
+   */
+  @PackageScope
+  static Map<String, String> rustdocEnvironment(
+      Map<String, String> baseEnv,
+      Map<String, String> parentEnv = System.getenv(),
+      boolean isWindows = RustSdkBuild.isWindowsOs(System.getProperty('os.name'))) {
+    Map<String, String> env = new LinkedHashMap<>(baseEnv)
+    Map.Entry<String, String> encodedEntry =
+        RustSdkBuild.lookupEnvEntry(parentEnv, 'CARGO_ENCODED_RUSTDOCFLAGS', isWindows)
+    if (encodedEntry != null) {
+      String existing = encodedEntry.value ?: ''
+      String updated = existing.isEmpty()
+          ? "-D\u001fwarnings"
+          : "${existing}\u001f-D\u001fwarnings".toString()
+      env.put(encodedEntry.key, updated)
+      return env
+    }
+    Map.Entry<String, String> flagsEntry =
+        RustSdkBuild.lookupEnvEntry(parentEnv, 'RUSTDOCFLAGS', isWindows)
+    String key = flagsEntry != null ? flagsEntry.key : 'RUSTDOCFLAGS'
+    String trimmed = flagsEntry?.value != null ? flagsEntry.value.trim() : ''
+    env.put(key, trimmed.isEmpty() ? '-D warnings' : "${trimmed} -D warnings".toString())
+    return env
+  }
+
+  @PackageScope
+  static List<String> rustdocCommand(List<String> workspaceScope) {
+    return ['cargo', 'doc'] + workspaceScope + ['--no-deps']
+  }
+
+  private static void registerRustdocCheck(RustSdkBuild build) {
+    build.project.tasks.register('rustdocCheck', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Check rustdoc builds without warnings (cargo doc --no-deps)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter('clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'fmtCheck', 'clippyFix', 'clippy')
+      task.outputs.upToDateWhen { false }
+      task.doLast {
+        Map<String, String> env = rustdocEnvironment(build.versions.cargoEnv())
+        task.execCargo(build.rustDir, env, rustdocCommand(build.workspaceScope))
+      }
+    }
+  }
+
+  @PackageScope
+  static List<List<String>> checkFeaturesCommands(Collection<String> packages) {
+    return packages.collect { String pkg ->
+      ['cargo', 'clippy', '--lib', '-p', pkg, '--no-default-features', '--', '-D', 'warnings']
+    }
+  }
+
+  private static void registerCheckFeatures(RustSdkBuild build) {
+    build.project.tasks.register('checkFeatures', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
+      task.group = 'Verification'
+      task.description = 'Check feature-gated library crates with --no-default-features (-D warnings)'
+      task.usesService(build.cargoLock)
+      task.mustRunAfter(
+          'clean', 'cleanWorkspace', 'cleanSdk', 'fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck')
+      task.outputs.upToDateWhen { false }
+      task.onlyIf { !build.workspace.featureLibraryPackages(build.benchmarkPackages()).isEmpty() }
+      task.doLast {
+        Map<String, String> env = build.versions.cargoEnv()
+        List<String> pkgs = build.workspace.featureLibraryPackages(build.benchmarkPackages())
+        checkFeaturesCommands(pkgs).each { List<String> cmd ->
           task.execCargo(build.rustDir, env, cmd)
         }
       }

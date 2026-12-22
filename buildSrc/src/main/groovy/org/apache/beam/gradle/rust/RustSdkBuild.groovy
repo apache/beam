@@ -181,17 +181,22 @@ class RustSdkBuild {
     return f.isAbsolute() ? f : new File(baseDir, path)
   }
 
-  /** Returns the value of {@code name} from {@code env}, matching case-insensitively on Windows. */
-  static String lookupEnv(Map<String, String> env, String name, boolean isWindows) {
+  /** Returns the matching key and value for {@code name} in {@code env}, case-insensitively on Windows. */
+  static Map.Entry<String, String> lookupEnvEntry(Map<String, String> env, String name, boolean isWindows) {
     if (!isWindows) {
-      return env[name]
+      return env.containsKey(name) ? new AbstractMap.SimpleImmutableEntry<>(name, env[name]) : null
     }
     for (Map.Entry<String, String> entry : env.entrySet()) {
       if (entry.key != null && entry.key.equalsIgnoreCase(name)) {
-        return entry.value
+        return entry
       }
     }
     return null
+  }
+
+  /** Returns the value of {@code name} from {@code env}, matching case-insensitively on Windows. */
+  static String lookupEnv(Map<String, String> env, String name, boolean isWindows) {
+    return lookupEnvEntry(env, name, isWindows)?.value
   }
 
   /**
