@@ -6718,7 +6718,7 @@ Javadoc
 or the number of distinct values associated with each key in a collection
 of key-value pairs.&lt;/p>
 &lt;h2 id="examples">Examples&lt;/h2>
-&lt;p>See &lt;a href="https://issues.apache.org/jira/browse/BEAM-7703">BEAM-7703&lt;/a> for updates.&lt;/p>
+&lt;p>See &lt;a href="https://github.com/apache/beam/issues/42109">Issue 42109&lt;/a> for updates.&lt;/p>
 &lt;h2 id="related-transforms">Related transforms&lt;/h2>
 &lt;ul>
 &lt;li>&lt;a href="/documentation/transforms/java/aggregation/hllcount">HllCount&lt;/a>
@@ -20991,7 +20991,7 @@ limitations under the License.
 -->
 &lt;h1 id="combinewithcontext">CombineWithContext&lt;/h1>
 &lt;h2 id="examples">Examples&lt;/h2>
-&lt;p>See &lt;a href="https://github.com/apache/beam/issues/19547">Issue 19547&lt;/a> for updates.&lt;/p>
+&lt;p>See &lt;a href="https://github.com/apache/beam/issues/42109">Issue 42109&lt;/a> for updates.&lt;/p>
 &lt;h2 id="related-transforms">Related transforms&lt;/h2></description></item><item><title>Documentation: Container environments</title><link>/documentation/runtime/environments/</link><pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate><guid>/documentation/runtime/environments/</guid><description>
 &lt;!--
 Licensed under the Apache License, Version 2.0 (the "License");
