@@ -240,10 +240,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
             --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: sdks/go.mod
+          cache-dependency-path: sdks/go.sum
       - name: Run unit tests
         run: |
-          # Run the installed SDK tests outside the checkout so subprocesses also import the wheel.
-          $testDir = Join-Path $env:RUNNER_TEMP 'beam-unit-tests'
+          # Stay inside the Go module for Prism, but outside the Python source tree.
+          $testDir = Join-Path $env:GITHUB_WORKSPACE 'sdks\build\beam-unit-tests'
           New-Item -ItemType Directory -Path $testDir | Out-Null
           Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
           Set-Location -LiteralPath $testDir
@@ -257,7 +261,7 @@ jobs:
         if: always()
         with:
           name: pytest-windows-11-arm-${{ matrix.python }}
-          path: ${{ runner.temp }}/beam-unit-tests/pytest_py*-win-arm64*.xml
+          path: sdks/build/beam-unit-tests/pytest_py*-win-arm64*.xml
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'

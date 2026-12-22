@@ -128,9 +128,6 @@ func (s *stage) LogValue() slog.Value {
 }
 
 func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, comps *pipepb.Components, em *engine.ElementManager, rb engine.RunBundle) (err error) {
-	if s.baseProgTick.Load() == nil {
-		s.baseProgTick.Store(minimumProgTick)
-	}
 	defer func() {
 		// Convert execution panics to errors to fail the bundle.
 		if e := recover(); e != nil {
@@ -139,55 +136,51 @@ func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, c
 	}()
 	slog.Debug("Execute: starting bundle", "bundle", rb)
 
-	var b *worker.B
-	initialState := em.StateForBundle(rb)
-	var dataReady <-chan struct{}
-	switch s.envID {
-	case "": // Runner Transforms
+	if s.envID == "" {
 		if len(s.transforms) != 1 {
 			panic(fmt.Sprintf("unexpected number of runner transforms, want 1: %+v", s))
 		}
 		tid := s.transforms[0]
-		// Runner transforms are processed immeadiately.
-		b = s.exe.ExecuteTransform(s.ID, tid, comps.GetTransforms()[tid], comps, rb.Watermark, em.InputForBundle(rb, s.inputInfo))
-		b.InstID = rb.BundleID
+		b := s.exe.ExecuteTransform(s.ID, tid, comps.GetTransforms()[tid], comps, rb.Watermark, em.InputForBundle(rb, s.inputInfo))
 		slog.Debug("Execute: runner transform", "bundle", rb, slog.String("tid", tid))
-
-		// Do some accounting for the fake bundle.
-		b.Resp = make(chan *fnpb.ProcessBundleResponse, 1)
-		close(b.Resp) // To avoid blocking downstream, since we don't send on this.
-		closed := make(chan struct{})
-		close(closed)
-		dataReady = closed
-	case wk.Env:
-		input, estimatedElements := em.DataAndTimerInputForBundle(rb, s.inputInfo)
-		b = &worker.B{
-			PBDID:  s.ID,
-			InstID: rb.BundleID,
-
-			InputTransformID: s.inputTransformID,
-
-			Input:                  input,
-			EstimatedInputElements: estimatedElements,
-
-			OutputData: initialState,
-			HasTimers:  s.hasTimers,
-
-			SinkToPCollection: s.SinkToPCollection,
-			OutputCount:       len(s.outputs),
+		if err := context.Cause(ctx); err != nil {
+			return err
 		}
-		b.Init()
-
-		s.prepareSides(b, rb.Watermark)
-
-		slog.Debug("Execute: sdk worker transform(s)", "bundle", rb)
-		defer b.Cleanup(wk)
-		dataReady = b.ProcessOn(ctx, wk)
-	default:
+		// Runner transforms finish synchronously and have no SDK worker to poll.
+		em.PersistBundle(rb, s.OutputsToCoders, b.OutputData, s.inputInfo, engine.Residuals{})
+		return nil
+	}
+	if wk == nil || s.envID != wk.Env {
 		err := fmt.Errorf("unknown environment[%v]", s.envID)
 		slog.Error("Execute", "error", err)
 		panic(err)
 	}
+
+	if s.baseProgTick.Load() == nil {
+		s.baseProgTick.Store(minimumProgTick)
+	}
+	input, estimatedElements := em.DataAndTimerInputForBundle(rb, s.inputInfo)
+	b := &worker.B{
+		PBDID:  s.ID,
+		InstID: rb.BundleID,
+
+		InputTransformID: s.inputTransformID,
+
+		Input:                  input,
+		EstimatedInputElements: estimatedElements,
+
+		OutputData: em.StateForBundle(rb),
+		HasTimers:  s.hasTimers,
+
+		SinkToPCollection: s.SinkToPCollection,
+		OutputCount:       len(s.outputs),
+	}
+	b.Init()
+	s.prepareSides(b, rb.Watermark)
+
+	slog.Debug("Execute: sdk worker transform(s)", "bundle", rb)
+	defer b.Cleanup(wk)
+	dataReady := b.ProcessOn(ctx, wk)
 
 	// Progress + split loop.
 	previousIndex := int64(-2)
