@@ -276,6 +276,24 @@ public class SourceRecordJsonTest implements Serializable {
   }
 
   @Test
+  public void testDataChangeEventUnchangedWithSchemaChangeEvents() {
+    SourceRecord record = buildEnvelopeRecord(postgresSource(), "u");
+    Schema keySchema =
+        SchemaBuilder.struct()
+            .name("dbserver1.inventory.customers.Key")
+            .field("id", Schema.INT32_SCHEMA)
+            .build();
+    Struct key = new Struct(keySchema).put("id", 1001);
+    SourceRecord keyedRecord =
+        new SourceRecord(null, null, null, keySchema, key, record.valueSchema(), record.value());
+
+    String expectedJson = new SourceRecordJson(record).toJson();
+
+    assertEquals(expectedJson, new SourceRecordJson(record, false, true).toJson());
+    assertEquals(expectedJson, new SourceRecordJson(keyedRecord, false, true).toJson());
+  }
+
+  @Test
   public void testSchemaChangeEvent() throws Exception {
     String ddl =
         "ALTER TABLE inventory.customers MODIFY COLUMN first_name TEXT "
