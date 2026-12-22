@@ -18,6 +18,7 @@ package local
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -47,6 +48,22 @@ func (f *fs) List(_ context.Context, glob string) ([]string, error) {
 
 func (f *fs) OpenRead(_ context.Context, filename string) (io.ReadCloser, error) {
 	return os.Open(filename)
+}
+
+// OpenSeekable opens a regular local file for concurrent positional reads.
+func (f *fs) OpenSeekable(_ context.Context, filename string) (filesystem.ReaderAtCloser, error) {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", filesystem.ErrNotSeekable, filename)
+	}
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
 }
 
 func (f *fs) OpenWrite(_ context.Context, filename string) (io.WriteCloser, error) {
@@ -106,6 +123,7 @@ func (f *fs) Copy(_ context.Context, oldpath, newpath string) error {
 
 // Compile time check for interface implementations.
 var (
+	_ filesystem.SeekableOpener     = (*fs)(nil)
 	_ filesystem.LastModifiedGetter = ((*fs)(nil))
 	_ filesystem.Copier             = ((*fs)(nil))
 	_ filesystem.Remover            = ((*fs)(nil))
