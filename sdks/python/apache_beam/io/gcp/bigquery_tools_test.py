@@ -17,8 +17,11 @@
 
 # pytype: skip-file
 
+import contextlib
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -26,6 +29,7 @@ import math
 import os
 import re
 import unittest
+import uuid
 from typing import Optional
 from typing import Sequence
 
@@ -821,6 +825,137 @@ class TestBigQueryWrapper(unittest.TestCase):
     self.verify_write_call_metric(
         "my_project", "my_dataset", "my_table", "stopped", 1)
 
+  @parameterized.expand([('pydantic_core', True), ('stdlib_json', False)])
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_json_normalization(self, _, use_pydantic_core):
+    if use_pydantic_core and bigquery_tools._pydantic_core is None:
+      self.skipTest('pydantic_core is not installed')
+
+    class PlainEnum(enum.Enum):
+      STR_VAL = 'alpha'
+      DEC_VAL = decimal.Decimal('1.25')
+
+    class DecimalMixinEnum(decimal.Decimal, enum.Enum):
+      RATE = decimal.Decimal('1.5')
+
+    @dataclasses.dataclass
+    class Inner:
+      x: int
+
+    @dataclasses.dataclass
+    class InnerWithUnset:
+      x: int
+      unset: str = dataclasses.field(init=False)
+
+    @dataclasses.dataclass
+    class Outer:
+      inner: Inner
+      amount: decimal.Decimal
+      nan_val: float
+      rate: DecimalMixinEnum
+
+    row_uuid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    row = {
+        'dec': decimal.Decimal('12.340'),
+        'bytes': b'hello \xc3\xa9',
+        'date': datetime.date(2026, 12, 22),
+        'time': datetime.time(14, 30, 5),
+        'dt_naive': datetime.datetime(2026, 12, 22, 14, 30, 5),
+        'dt_utc': datetime.datetime(
+            2026, 12, 22, 14, 30, 5, tzinfo=datetime.timezone.utc),
+        'dt_off': datetime.datetime(
+            2026,
+            12,
+            22,
+            14,
+            30,
+            5,
+            tzinfo=datetime.timezone(datetime.timedelta(hours=-5))),
+        'uuid': row_uuid,
+        'plain_enum_str': PlainEnum.STR_VAL,
+        'plain_enum_dec': PlainEnum.DEC_VAL,
+        'mixin_enum': DecimalMixinEnum.RATE,
+        'dc': Outer(
+            inner=Inner(x=7),
+            amount=decimal.Decimal('9.9'),
+            nan_val=float('nan'),
+            rate=DecimalMixinEnum.RATE),
+        'nan': float('nan'),
+        'inf': float('inf'),
+        'neg_inf': float('-inf'),
+        'nested': {
+            'vals': [1.0, float('nan'), float('inf'), 'NaN', 'Infinity'],
+            'unicode': 'café 🎉',
+        },
+    }
+
+    client = mock.Mock()
+    client.insert_rows_json.return_value = []
+    wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+
+    patch_target = (
+        contextlib.nullcontext() if use_pydantic_core else mock.patch.object(
+            bigquery_tools, '_pydantic_core', None))
+    with patch_target:
+      with mock.patch.object(
+          bigquery_tools,
+          '_json_round_trip_stdlib',
+          wraps=bigquery_tools._json_round_trip_stdlib) as mock_stdlib:
+        wrapper.insert_rows("my_project", "my_dataset", "my_table", [row])
+        if use_pydantic_core:
+          mock_stdlib.assert_not_called()
+        else:
+          mock_stdlib.assert_called_once()
+      inserted = client.insert_rows_json.call_args.kwargs['json_rows'][0]
+
+      self.assertEqual(inserted['dec'], '12.340')
+      self.assertEqual(inserted['bytes'], 'hello é')
+      self.assertEqual(inserted['date'], '2026-12-22')
+      self.assertEqual(inserted['time'], '14:30:05')
+      self.assertEqual(inserted['dt_naive'], '2026-12-22T14:30:05')
+      self.assertIn(
+          inserted['dt_utc'],
+          ('2026-12-22T14:30:05+00:00', '2026-12-22T14:30:05Z'))
+      self.assertEqual(inserted['dt_off'], '2026-12-22T14:30:05-05:00')
+      self.assertEqual(inserted['uuid'], str(row_uuid))
+      self.assertEqual(inserted['plain_enum_str'], 'alpha')
+      self.assertEqual(inserted['plain_enum_dec'], '1.25')
+      self.assertEqual(inserted['mixin_enum'], '1.5')
+      self.assertEqual(
+          inserted['dc'], {
+              'inner': {
+                  'x': 7
+              },
+              'amount': '9.9',
+              'nan_val': None,
+              'rate': '1.5',
+          })
+      self.assertIsNone(inserted['nan'])
+      self.assertIsNone(inserted['inf'])
+      self.assertIsNone(inserted['neg_inf'])
+      self.assertEqual(
+          inserted['nested'], {
+              'vals': [1.0, None, None, 'NaN', 'Infinity'],
+              'unicode': 'café 🎉',
+          })
+
+      wrapper.insert_rows(
+          "my_project", "my_dataset", "my_table", [{
+              'dc': InnerWithUnset(x=7)
+          }])
+      self.assertEqual(
+          client.insert_rows_json.call_args.kwargs['json_rows'][0],
+          {'dc': {
+              'x': 7
+          }})
+
+      for bad_value in (object(), Inner):
+        with self.assertRaises(TypeError):
+          wrapper.insert_rows(
+              "my_project", "my_dataset", "my_table", [{
+                  'bad': bad_value
+              }])
+
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_start_query_job_priority_configuration(self):
     client = mock.Mock()
@@ -915,6 +1050,50 @@ class TestRowAsDictJsonCoder(unittest.TestCase):
     output_value = b'{"s": "\xf0\x9f\x8e\x89"}'
 
     self.assertEqual(output_value, coder.encode(test_value))
+
+  def test_encode_extended_types(self):
+    class DecimalMixinEnum(decimal.Decimal, enum.Enum):
+      RATE = decimal.Decimal('2.5')
+
+    @dataclasses.dataclass
+    class Record:
+      name: str
+      unset: str = dataclasses.field(init=False)
+
+    coder = RowAsDictJsonCoder()
+    uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    test_value = {
+        'dt': datetime.datetime(2026, 12, 22, 14, 30, 5),
+        'd': datetime.date(2026, 12, 22),
+        't': datetime.time(14, 30, 5),
+        'b': b'abc',
+        'u': uid,
+        'e': DecimalMixinEnum.RATE,
+        'dc': Record(name='beam'),
+    }
+    self.assertEqual(
+        coder.decode(coder.encode(test_value)),
+        {
+            'dt': '2026-12-22T14:30:05',
+            'd': '2026-12-22',
+            't': '14:30:05',
+            'b': 'abc',
+            'u': str(uid),
+            'e': '2.5',
+            'dc': {
+                'name': 'beam'
+            },
+        })
+
+    with self.assertRaises(TypeError):
+      coder.encode({'bad': Record})
+
+    @dataclasses.dataclass
+    class WithFloat:
+      val: float
+
+    with self.assertRaisesRegex(ValueError, re.escape(JSON_COMPLIANCE_ERROR)):
+      coder.encode({'bad': WithFloat(val=float('nan'))})
 
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')

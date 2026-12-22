@@ -163,6 +163,7 @@
 
 ## Security Fixes
 
+* (Python) Removed `orjson` from the `gcp` extra (`apache-beam[gcp]`) and switched `BigQueryWrapper.insert_rows` JSON normalization to use `pydantic_core` (with stdlib `json` fallback), remediating [CVE-2026-120506](https://www.cve.org/CVERecord?id=CVE-2026-120506), [CVE-2026-111186](https://www.cve.org/CVERecord?id=CVE-2026-111186), [CVE-2026-111182](https://www.cve.org/CVERecord?id=CVE-2026-111182), and [CVE-2026-111189](https://www.cve.org/CVERecord?id=CVE-2026-111189) ([#42158](https://github.com/apache/beam/issues/42158)).
 * Fixed [CVE-YYYY-NNNN](https://www.cve.org/CVERecord?id=CVE-YYYY-NNNN) (Java/Python/Go) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Known Issues

@@ -28,8 +28,10 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 # pytype: skip-file
 # pylint: disable=wrong-import-order, wrong-import-position
 
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -89,11 +91,13 @@ except ImportError:
   bq_storage = None
 
 try:
-  from orjson import dumps as fast_json_dumps
-  from orjson import loads as fast_json_loads
-except ImportError:
-  fast_json_dumps = json.dumps
-  fast_json_loads = json.loads
+  import pydantic_core as _pydantic_core
+
+  # Verify inf_nan_mode='null' (added in pydantic-core 2.20.0) and from_json.
+  _pydantic_core.from_json(
+      _pydantic_core.to_json(float('nan'), inf_nan_mode='null'))
+except (ImportError, TypeError, AttributeError, ValueError):
+  _pydantic_core = None
 
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -243,21 +247,52 @@ class ExportCompression(object):
   NONE = 'NONE'
 
 
-def default_encoder(obj):
-  if isinstance(obj, decimal.Decimal):
+def _encode_non_json_value(obj):
+  if isinstance(obj, enum.Enum):
+    return obj.value
+  elif isinstance(obj, decimal.Decimal):
     return str(obj)
   elif isinstance(obj, bytes):
     # on python 3 base64-encoded bytes are decoded to strings
     # before being sent to BigQuery
     return obj.decode('utf-8')
   elif isinstance(obj, (datetime.date, datetime.time)):
-    return str(obj)
-  elif isinstance(obj, datetime.datetime):
     return obj.isoformat()
+  elif isinstance(obj, uuid.UUID):
+    return str(obj)
+  elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    return {
+        f.name: getattr(obj, f.name)
+        for f in dataclasses.fields(obj) if hasattr(obj, f.name)
+    }
 
-  _LOGGER.error("Unable to serialize %r to JSON", obj)
   raise TypeError(
       "Object of type '%s' is not JSON serializable" % type(obj).__name__)
+
+
+def default_encoder(obj):
+  try:
+    return _encode_non_json_value(obj)
+  except TypeError:
+    _LOGGER.error("Unable to serialize %r to JSON", obj)
+    raise
+
+
+def _json_round_trip_stdlib(row):
+  return json.loads(
+      json.dumps(row, ensure_ascii=False, default=default_encoder),
+      parse_constant=lambda _: None)
+
+
+def _json_round_trip(row):
+  if _pydantic_core is not None:
+    try:
+      return _pydantic_core.from_json(
+          _pydantic_core.to_json(
+              row, fallback=_encode_non_json_value, inf_nan_mode='null'))
+    except _pydantic_core.PydanticSerializationError:
+      return _json_round_trip_stdlib(row)
+  return _json_round_trip_stdlib(row)
 
 
 def get_hashable_destination(destination):
@@ -1570,10 +1605,7 @@ class BigQueryWrapper(object):
         str(self.unique_row_id) if not insert_ids else insert_ids[i]
         for i, _ in enumerate(rows)
     ]
-    rows = [
-        fast_json_loads(fast_json_dumps(r, default=default_encoder))
-        for r in rows
-    ]
+    rows = [_json_round_trip(r) for r in rows]
 
     result, errors = self._insert_all_rows(
         project_id, dataset_id, table_id, rows, insert_ids,
