@@ -40,10 +40,12 @@ const writeRowLimit = 1000
 // Read reads all rows from the given table. The table must have a schema
 // compatible with the given type, t, and Read returns a PCollection<t>. If the
 // table has more rows than t, then Read is implicitly a projection.
+// The table name must be an unquoted ASCII dot-separated identifier
+// ([A-Za-z_][A-Za-z0-9_$]* per segment); use Query for raw SQL or quoted names.
 func Read(s beam.Scope, driver, dsn, table string, t reflect.Type) beam.PCollection {
 	s = s.Scope(driver + ".Read")
 	imp := beam.Impulse(s)
-	return beam.ParDo(s, &queryFn{Driver: driver, Dsn: dsn, Table: table, Type: beam.EncodedType{T: t}}, imp, beam.TypeDefinition{Var: beam.XType, T: t})
+	return beam.ParDo(s, &queryFn{Driver: driver, Dsn: dsn, Table: table, FromTable: true, Type: beam.EncodedType{T: t}}, imp, beam.TypeDefinition{Var: beam.XType, T: t})
 }
 
 // Query executes a query. The output must have a schema compatible with the given
@@ -67,6 +69,8 @@ type queryFn struct {
 	Query string `json:"query"`
 	// Table is the table identifier (used by Read).
 	Table string `json:"table,omitempty"`
+	// FromTable marks queryFn instances created by Read so empty tables are validated.
+	FromTable bool `json:"fromTable,omitempty"`
 	// Type is the encoded schema type.
 	Type beam.EncodedType `json:"type"`
 }
@@ -74,7 +78,7 @@ type queryFn struct {
 func (f *queryFn) ProcessElement(ctx context.Context, _ []byte, emit func(beam.X)) error {
 	q := f.Query
 	// Validate Table before opening a connection so Read cannot run raw SQL.
-	if f.Table != "" || q == "" {
+	if f.FromTable || f.Table != "" {
 		if err := validateIdentifier(f.Table); err != nil {
 			return err
 		}
@@ -131,7 +135,9 @@ func (f *queryFn) ProcessElement(ctx context.Context, _ []byte, emit func(beam.X
 	return nil
 }
 
-// Write writes the elements of the given PCollection<T> to database, if columns left empty all table columns are used to insert into, otherwise selected
+// Write writes the elements of the given PCollection<T> to database, if columns left empty all table columns are used to insert into, otherwise selected.
+// table must be an unquoted ASCII dot-separated identifier and each column name
+// must be a single unquoted ASCII identifier ([A-Za-z_][A-Za-z0-9_$]*).
 func Write(s beam.Scope, driver, dsn, table string, columns []string, col beam.PCollection) {
 	t := col.Type().Type()
 	s = s.Scope(driver + ".Write")
@@ -141,6 +147,8 @@ func Write(s beam.Scope, driver, dsn, table string, columns []string, col beam.P
 }
 
 // WriteWithBatchSize writes the elements of the given PCollection<T> to database with custom batch size. Batch size control number of elements in the batch INSERT statement.
+// table must be an unquoted ASCII dot-separated identifier and each column name
+// must be a single unquoted ASCII identifier ([A-Za-z_][A-Za-z0-9_$]*).
 func WriteWithBatchSize(s beam.Scope, batchSize int, driver, dsn, table string, columns []string, col beam.PCollection) {
 	t := col.Type().Type()
 	s = s.Scope(driver + ".Write")

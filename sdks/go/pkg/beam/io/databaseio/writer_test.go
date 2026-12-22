@@ -106,6 +106,7 @@ func TestNewWriterIdentifiers(t *testing.T) {
 		{name: "column with semicolon", table: "orders", columns: []string{"id; other"}, want: "invalid SQL column identifier"},
 		{name: "column with quotes", table: "orders", columns: []string{`"id"`}, want: "invalid SQL column identifier"},
 		{name: "column with dot", table: "orders", columns: []string{"orders.id"}, want: "invalid SQL column identifier"},
+		{name: "column starting with dollar", table: "orders", columns: []string{"$id"}, want: "invalid SQL column identifier"},
 	}
 	for _, tc := range invalid {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
