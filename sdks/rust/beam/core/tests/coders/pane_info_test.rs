@@ -28,7 +28,7 @@ use std::io::ErrorKind;
 
 use beam_core::Instant;
 use beam_core::coders::{
-    CausedByDrain, Coder, Context, ElementMetadata, IntervalWindow, IntervalWindowCoder, PaneInfo,
+    Coder, Context, DrainMode, ElementMetadata, IntervalWindow, IntervalWindowCoder, PaneInfo,
     StringUtf8Coder, Timing, URN_WINDOWED_VALUE, ValueKind, VarIntCoder, WindowedValue,
     WindowedValueCoder,
 };
@@ -289,7 +289,7 @@ fn metadata_round_trips_through_the_windowed_value_coder() {
     let coder = WindowedValueCoder::new(StringUtf8Coder).with_element_metadata();
     assert_eq!(coder.urn(), URN_WINDOWED_VALUE);
     let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         value_kind: ValueKind::UpdateAfter,
         traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string()),
         tracestate: Some("congo=t61rcWkgMzE".to_string()),
@@ -324,7 +324,7 @@ fn metadata_round_trips_through_the_windowed_value_coder() {
 fn default_windowed_value_coder_omits_non_default_metadata_on_encode() {
     let coder = WindowedValueCoder::new(StringUtf8Coder);
     let value = WindowedValue::global("hello".to_string(), 1_000).with_metadata(ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         value_kind: ValueKind::Delete,
         traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string()),
         tracestate: None,
@@ -345,7 +345,7 @@ fn with_window_coder_gates_element_metadata_with_multi_byte_pane() {
     let pane = PaneInfo::new(false, true, Timing::Late, Some(5), Some(3));
     let plain = WindowedValue::new(7i64, 1_000, vec![window], pane);
     let with_meta = plain.clone().with_metadata(ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         ..ElementMetadata::default()
     });
 

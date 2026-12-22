@@ -29,18 +29,21 @@ use prost::Message;
 use super::standard::{VarIntCoder, take_bytes};
 use super::traits::CoderError;
 
-/// Marks whether an element comes from a drain: sources stop and the pipeline finishes in-flight
-/// elements. A DoFn can read this flag to avoid scheduling more work.
+/// Marks whether an element comes from a drain.
+///
+/// During a drain, sources stop and the pipeline finishes in-flight elements. A DoFn can read this
+/// flag to avoid scheduling more work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CausedByDrain {
+pub enum DrainMode {
     /// Normal processing.
     #[default]
     Normal,
     /// The pipeline processes this element during a drain.
-    CausedByDrain,
+    Draining,
 }
 
 /// The change-data-capture operation an element represents.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ValueKind {
     /// The source system created a new record. An absent kind also means insert.
@@ -54,12 +57,14 @@ pub enum ValueKind {
     Delete,
 }
 
-/// Per-element data: a length-prefixed `Elements.ElementMetadata` proto between the pane and
-/// the value. The `0x80` pane bit marks it, and a reader can skip contents it cannot interpret.
+/// Per-element metadata encoded after the pane.
+///
+/// The wire encoding is a length-prefixed `Elements.ElementMetadata` proto. The `0x80` pane bit
+/// marks it, and a reader can skip contents it cannot interpret.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementMetadata {
     /// Whether the pipeline processes this element during a drain.
-    pub drain: CausedByDrain,
+    pub drain: DrainMode,
     /// Change-data-capture operation represented by this element.
     pub value_kind: ValueKind,
     /// W3C trace context identifying the request this element belongs to.
@@ -69,21 +74,23 @@ pub struct ElementMetadata {
 }
 
 impl ElementMetadata {
-    /// Returns true if every field is default. `WindowedValueCoder` omits default metadata.
+    /// Returns true if every field is default.
+    ///
+    /// `WindowedValueCoder` omits default metadata on encode.
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
 
     /// Returns true if this element comes from a drain.
     pub fn is_draining(&self) -> bool {
-        self.drain == CausedByDrain::CausedByDrain
+        self.drain == DrainMode::Draining
     }
 
     /// Writes a length-prefixed proto, omitting default `drain` and `value_kind` fields.
     pub fn encode(&self, writer: &mut impl Write) -> Result<(), CoderError> {
         let drain = match self.drain {
-            CausedByDrain::Normal => None,
-            CausedByDrain::CausedByDrain => Some(drain_mode::Enum::Draining as i32),
+            DrainMode::Normal => None,
+            DrainMode::Draining => Some(drain_mode::Enum::Draining as i32),
         };
         let value_kind = match self.value_kind {
             ValueKind::Insert => None,
@@ -121,16 +128,34 @@ impl ElementMetadata {
         }
         .encode_to_vec();
 
-        VarIntCoder::encode_varint(bytes.len() as i64, writer)?;
+        let wire_len = i64::try_from(bytes.len()).map_err(|_| {
+            CoderError::Format(format!(
+                "element metadata length {} exceeds i64",
+                bytes.len()
+            ))
+        })?;
+        VarIntCoder::encode_varint(wire_len, writer)?;
         writer.write_all(&bytes)?;
         Ok(())
     }
 
-    /// Reads a length-prefixed metadata proto. An unknown value kind is an error.
+    /// Reads a length-prefixed metadata proto.
+    ///
+    /// Returns [`CoderError::Format`] for negative lengths, malformed protobuf bytes, or unknown
+    /// value kinds, and [`CoderError::Io`] (`UnexpectedEof` on truncated input, `InvalidData` on
+    /// an overlong length varint).
     pub fn decode(input: &mut &[u8]) -> Result<Self, CoderError> {
         let raw_len = VarIntCoder::decode_varint(input)?;
+        if raw_len < 0 {
+            return Err(CoderError::Format(format!(
+                "element metadata declares {raw_len} bytes"
+            )));
+        }
         let len = usize::try_from(raw_len).map_err(|_| {
-            CoderError::Format(format!("element metadata declares {raw_len} bytes"))
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("element metadata declares {raw_len} bytes"),
+            )
         })?;
         let proto = ElementMetadataProto::decode(take_bytes(input, len)?)
             .map_err(|e| CoderError::Format(format!("malformed element metadata: {e}")))?;
@@ -138,9 +163,9 @@ impl ElementMetadata {
         // Only an explicit DRAINING value is a drain, also for an unknown value from a newer
         // runner: a false drain would stop a healthy pipeline.
         let drain = if proto.drain == Some(drain_mode::Enum::Draining as i32) {
-            CausedByDrain::CausedByDrain
+            DrainMode::Draining
         } else {
-            CausedByDrain::Normal
+            DrainMode::Normal
         };
 
         // A guess of INSERT could turn a delete into an insert without an error.

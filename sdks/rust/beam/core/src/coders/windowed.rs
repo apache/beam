@@ -44,6 +44,7 @@ pub struct IntervalWindow {
 
 impl IntervalWindow {
     /// Creates an interval window `[start, end)`.
+    #[must_use]
     pub fn new(start: Instant, end: Instant) -> Self {
         Self { start, end }
     }
@@ -78,6 +79,7 @@ impl IntervalWindow {
     }
 
     /// Returns the minimal window that spans both `self` and `other`.
+    #[must_use]
     pub fn span(&self, other: &IntervalWindow) -> IntervalWindow {
         IntervalWindow::new(self.start.min(other.start), self.end.max(other.end))
     }
@@ -180,6 +182,7 @@ pub struct WindowedValue<T, W = GlobalWindow> {
 
 impl<T> WindowedValue<T, GlobalWindow> {
     /// Creates a value in the global window at `timestamp_millis` with [`PaneInfo::NO_FIRING`].
+    #[must_use]
     pub fn global(value: T, timestamp_millis: i64) -> Self {
         Self::new(
             value,
@@ -189,7 +192,8 @@ impl<T> WindowedValue<T, GlobalWindow> {
         )
     }
 
-    /// Creates a value in the global window at the given timestamp with no firing.
+    /// Creates a value in the global window at `timestamp` with [`PaneInfo::NO_FIRING`].
+    #[must_use]
     pub fn global_at(value: T, timestamp: Instant) -> Self {
         Self::global(value, timestamp.as_millis())
     }
@@ -197,6 +201,7 @@ impl<T> WindowedValue<T, GlobalWindow> {
 
 impl<T, W> WindowedValue<T, W> {
     /// Creates a windowed value with default element metadata.
+    #[must_use]
     pub fn new(value: T, timestamp_millis: i64, windows: Vec<W>, pane: PaneInfo) -> Self {
         Self {
             value,
@@ -213,12 +218,14 @@ impl<T, W> WindowedValue<T, W> {
     }
 
     /// Sets per-element metadata on this windowed value.
+    #[must_use]
     pub fn with_metadata(mut self, metadata: ElementMetadata) -> Self {
         self.metadata = metadata;
         self
     }
 
     /// Copies this value's windowing and metadata onto a different value.
+    #[must_use]
     pub fn with_value<U>(&self, value: U) -> WindowedValue<U, W>
     where
         W: Clone,
@@ -233,6 +240,7 @@ impl<T, W> WindowedValue<T, W> {
     }
 
     /// Moves this value's windows, timestamp, pane, and metadata onto a new value.
+    #[must_use]
     pub fn into_value<U>(self, value: U) -> WindowedValue<U, W> {
         WindowedValue {
             value,
@@ -328,6 +336,7 @@ impl<T, C: fmt::Debug, W, WC: fmt::Debug> fmt::Debug for WindowedValueCoder<T, C
 
 impl<T, C: Coder<T>> WindowedValueCoder<T, C, GlobalWindow, GlobalWindowCoder> {
     /// Creates a windowed value coder using [`GlobalWindowCoder`].
+    #[must_use]
     pub fn new(element_coder: C) -> Self {
         Self {
             element_coder,
@@ -340,6 +349,7 @@ impl<T, C: Coder<T>> WindowedValueCoder<T, C, GlobalWindow, GlobalWindowCoder> {
 
 impl<T, C: Coder<T>, W, WC: Coder<W>> WindowedValueCoder<T, C, W, WC> {
     /// Creates a windowed value coder with an explicit window coder.
+    #[must_use]
     pub fn with_window_coder(element_coder: C, window_coder: WC) -> Self {
         Self {
             element_coder,
@@ -351,6 +361,7 @@ impl<T, C: Coder<T>, W, WC: Coder<W>> WindowedValueCoder<T, C, W, WC> {
 
     /// Enables writing the `0x80` pane flag and [`ElementMetadata`] payload for non-default
     /// metadata when the peer supports `beam:protocol:element_metadata:v1`.
+    #[must_use]
     pub fn with_element_metadata(mut self) -> Self {
         self.element_metadata = true;
         self
@@ -370,8 +381,14 @@ impl<T: Send + Sync + 'static, C: Coder<T>, W: Send + Sync + 'static, WC: Coder<
         output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        value.encode_header(&self.window_coder, self.element_metadata, output)?;
-        self.element_coder.encode(&value.value, output, context)
+        let start = output.len();
+        let result = value
+            .encode_header(&self.window_coder, self.element_metadata, output)
+            .and_then(|()| self.element_coder.encode(&value.value, output, context));
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
     }
 
     fn decode(
@@ -385,8 +402,9 @@ impl<T: Send + Sync + 'static, C: Coder<T>, W: Send + Sync + 'static, WC: Coder<
     }
 }
 
-/// Coder for windowed values whose timestamp, windows, pane, and optional element metadata are
-/// constants of the coder. Only the element is on the wire. The payload holds the constants as a
+/// Coder for windowed values whose header metadata is constant across elements.
+///
+/// Only the element is on the wire. The payload holds the constants as a
 /// `beam:coder:windowed_value:v1` encoding with a bytes element and this coder's window coder.
 pub struct ParamWindowedValueCoder<T, C, W = GlobalWindow> {
     element_coder: C,
@@ -420,6 +438,7 @@ impl<T, C: fmt::Debug, W: fmt::Debug> fmt::Debug for ParamWindowedValueCoder<T, 
 
 impl<T, C: Coder<T>, W> ParamWindowedValueCoder<T, C, W> {
     /// Builds the coder from the given constants, without a payload.
+    #[must_use]
     pub fn new(element_coder: C, constants: WindowedValue<(), W>) -> Self {
         Self {
             element_coder,

@@ -28,7 +28,7 @@ use std::io::ErrorKind;
 
 use beam_core::Instant;
 use beam_core::coders::{
-    BytesCoder, CausedByDrain, Coder, CoderError, Context, ElementMetadata, GlobalWindow,
+    BytesCoder, Coder, CoderError, Context, DrainMode, ElementMetadata, GlobalWindow,
     GlobalWindowCoder, IntervalWindow, IntervalWindowCoder, PaneInfo, ParamWindowedValueCoder,
     Timing, ValueKind, VarIntCoder, WindowedValue,
 };
@@ -187,20 +187,24 @@ fn payload_with_chunked_windows_parses() {
 
 #[test]
 fn payload_with_invalid_window_count_is_rejected() {
-    for (count, tail) in [(-2i32, &[][..]), (i32::MAX, &[0x0F, 0x00][..])] {
+    for (count, tail, expected) in [
+        (-2i32, &[][..], "Invalid iterable count: -2"),
+        (i32::MAX, &[0x0F, 0x00][..], "1024"),
+    ] {
         let mut payload = Vec::new();
         payload.extend_from_slice(&beam_timestamp(0));
         payload.extend_from_slice(&count.to_be_bytes());
         payload.extend_from_slice(tail);
 
-        let _ = format_message(global_from_payload(&payload));
+        let msg = format_message(global_from_payload(&payload));
+        assert!(msg.contains(expected), "{count}: {msg}");
     }
 }
 
 #[test]
 fn payload_preserves_element_metadata() {
     let metadata = ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         value_kind: ValueKind::Delete,
         traceparent: Some("00-abc-def-01".to_string()),
         tracestate: None,

@@ -23,8 +23,9 @@ use std::io::{Error, ErrorKind, Write};
 
 use super::standard::{VarIntCoder, read_array};
 
-/// When a pane fired relative to the watermark of its window. The discriminants are the wire
-/// encoding that all SDKs decode: do not change them.
+/// When a pane fired relative to the watermark of its window.
+///
+/// The discriminants are the wire encoding that all SDKs decode: do not change them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Timing {
@@ -32,7 +33,7 @@ pub enum Timing {
     Early = 0,
     /// Fired because the input watermark passed the end of the window.
     OnTime = 1,
-    /// Fired after the output watermark passed the end of the window.
+    /// Fired for late data after the input watermark passed the end of the window.
     Late = 2,
     /// Not from a trigger firing. Every element has this timing before its first `GroupByKey`.
     #[default]
@@ -104,6 +105,7 @@ impl PaneInfo {
     /// position among non-early firings. `None` means unknown. Values above `i64::MAX` clamp to
     /// `i64::MAX`. [`Timing::Early`] sets `on_time_index` to `None`. [`Timing::Unknown`] sets
     /// `index` to `Some(0)` if `is_first` else `None`, and sets `on_time_index` to `Some(0)`.
+    #[must_use]
     pub fn new(
         is_first: bool,
         is_last: bool,
@@ -146,8 +148,7 @@ impl PaneInfo {
         u64::try_from(self.index).ok()
     }
 
-    /// The position of this firing among the firings that are not early. `None` for an early
-    /// pane.
+    /// Returns the position among non-early firings, or `None` for an early pane or when unknown.
     pub fn on_time_index(&self) -> Option<u64> {
         u64::try_from(self.on_time_index).ok()
     }
@@ -194,7 +195,12 @@ impl PaneInfo {
         Ok(())
     }
 
-    /// Reads a pane. The `bool` is true if a length-prefixed element metadata blob follows.
+    /// Reads a pane and returns whether a length-prefixed element metadata blob follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::UnexpectedEof`] on truncated input, and [`ErrorKind::InvalidData`]
+    /// for an unknown encoding tag, an index below `-1`, or an early pane with an on-time index.
     pub fn decode(input: &mut &[u8]) -> Result<(Self, bool), Error> {
         let [byte] = read_array(input)?;
         let element_metadata = byte & Self::ELEMENT_METADATA_MASK != 0;
@@ -203,7 +209,7 @@ impl PaneInfo {
         let timing = Timing::from_ordinal((byte & 0x0C) >> 2);
 
         // Derive the indices that the encoding omits. `-1` means "no such position". A
-        // non-first pane has no known index, and a speculative pane has no on-time index.
+        // non-first pane has no known index, and an early pane has no on-time index.
         let (index, on_time_index) = match byte & !Self::ELEMENT_METADATA_MASK & 0xF0 {
             Self::TAG_FIRST => (
                 if is_first { 0 } else { -1 },

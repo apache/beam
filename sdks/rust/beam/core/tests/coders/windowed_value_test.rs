@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use beam_core::Instant;
 use beam_core::coders::{
-    BytesCoder, CausedByDrain, Coder, Context, ElementMetadata, GlobalWindow, GlobalWindowCoder,
-    IntervalWindow, IntervalWindowCoder, PaneInfo, Timing, ValueKind, VarIntCoder, WindowedValue,
-    WindowedValueCoder,
+    BytesCoder, Coder, Context, DrainMode, ElementMetadata, GlobalWindow, GlobalWindowCoder,
+    IntervalWindow, IntervalWindowCoder, LengthPrefixCoder, PaneInfo, ParamWindowedValueCoder,
+    Timing, ValueKind, VarIntCoder, WindowedValue, WindowedValueCoder,
 };
 
 use super::common::{beam_timestamp, format_message};
@@ -163,14 +163,16 @@ fn interval_window_coder_matches_standard_coders_yaml_vectors() {
 #[test]
 fn interval_window_coder_rejects_span_overflow_on_encode() {
     let huge = IntervalWindow::new(Instant::from_millis(i64::MIN), Instant::from_millis(1));
-    let _ = format_message(IntervalWindowCoder.encode(&huge, &mut Vec::new(), Context::Nested));
+    let msg = format_message(IntervalWindowCoder.encode(&huge, &mut Vec::new(), Context::Nested));
+    assert!(msg.contains("overflows"), "{msg}");
 }
 
 #[test]
 fn interval_window_coder_rejects_span_overflow_on_decode() {
     // End = i64::MIN (shifted 0x00..00), span = 1 => i64::MIN - 1 overflows.
     let wire = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
-    let _ = format_message(IntervalWindowCoder.decode(&mut wire.as_slice(), Context::Nested));
+    let msg = format_message(IntervalWindowCoder.decode(&mut wire.as_slice(), Context::Nested));
+    assert!(msg.contains("overflows"), "{msg}");
 }
 
 #[test]
@@ -210,7 +212,7 @@ fn windowed_value_helpers_preserve_timestamp_windows_pane_and_metadata() {
     ];
     let pane = PaneInfo::new(false, true, Timing::Late, Some(3), Some(1));
     let metadata = ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         value_kind: ValueKind::UpdateAfter,
         traceparent: Some("00-abc-def-01".to_string()),
         tracestate: Some("k=v".to_string()),
@@ -359,12 +361,68 @@ fn windowed_value_coder_decodes_chunked_windows() {
 fn windowed_value_coder_rejects_excessive_empty_windows_on_encode_and_decode() {
     let coder = WindowedValueCoder::new(VarIntCoder);
     let too_many = WindowedValue::new(1i64, 0, vec![GlobalWindow; 1_025], PaneInfo::NO_FIRING);
-    let _ = format_message(coder.encode(&too_many, &mut Vec::new(), Context::Nested));
+    // Keep prior prefix intact when encode fails in header or element encoding.
+    let mut out = vec![0xAA];
+    let encode_msg = format_message(coder.encode(&too_many, &mut out, Context::Nested));
+    assert!(encode_msg.contains("1024"), "{encode_msg}");
+    assert_eq!(out, [0xAA], "failed header encode must roll back output");
+
+    let bad_elem = WindowedValue::global(
+        IntervalWindow::new(Instant::from_millis(i64::MIN), Instant::from_millis(1)),
+        0,
+    )
+    .with_metadata(ElementMetadata {
+        drain: DrainMode::Draining,
+        ..ElementMetadata::default()
+    });
+    let elem_coder = WindowedValueCoder::new(IntervalWindowCoder).with_element_metadata();
+    let elem_msg = format_message(elem_coder.encode(&bad_elem, &mut out, Context::Nested));
+    assert!(elem_msg.contains("overflows"), "{elem_msg}");
+    assert_eq!(out, [0xAA], "failed element encode must roll back output");
 
     let mut wire = Vec::new();
     wire.extend_from_slice(&beam_timestamp(0));
     wire.extend_from_slice(&1_025i32.to_be_bytes());
     wire.push(0x0F);
     wire.push(0x01);
-    let _ = format_message(coder.decode(&mut wire.as_slice(), Context::Nested));
+    let decode_msg = format_message(coder.decode(&mut wire.as_slice(), Context::Nested));
+    assert!(decode_msg.contains("1024"), "{decode_msg}");
+}
+
+#[test]
+fn length_prefixed_windowed_and_param_coders_round_trip_with_metadata() {
+    let metadata = ElementMetadata {
+        drain: DrainMode::Draining,
+        value_kind: ValueKind::UpdateAfter,
+        traceparent: Some("00-abc-def-01".to_string()),
+        tracestate: None,
+    };
+    let wv_coder =
+        LengthPrefixCoder::new(WindowedValueCoder::new(BytesCoder).with_element_metadata());
+    let value = WindowedValue::global(b"payload".to_vec(), 42).with_metadata(metadata.clone());
+    let mut wire = Vec::new();
+    wv_coder.encode(&value, &mut wire, Context::Nested).unwrap();
+    let mut cursor = wire.as_slice();
+    assert_eq!(
+        wv_coder.decode(&mut cursor, Context::Nested).unwrap(),
+        value
+    );
+    assert!(cursor.is_empty());
+
+    let param_coder =
+        LengthPrefixCoder::new(ParamWindowedValueCoder::<Vec<u8>, _, GlobalWindow>::new(
+            BytesCoder,
+            WindowedValue::global((), 42).with_metadata(metadata),
+        ));
+    let plain = WindowedValue::global(b"payload".to_vec(), 999);
+    wire.clear();
+    param_coder
+        .encode(&plain, &mut wire, Context::Nested)
+        .unwrap();
+    let mut cursor = wire.as_slice();
+    assert_eq!(
+        param_coder.decode(&mut cursor, Context::Nested).unwrap(),
+        value
+    );
+    assert!(cursor.is_empty());
 }

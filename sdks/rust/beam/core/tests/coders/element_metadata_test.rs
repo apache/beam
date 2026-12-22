@@ -22,7 +22,7 @@
 
 use std::io::ErrorKind;
 
-use beam_core::coders::{CausedByDrain, CoderError, ElementMetadata, ValueKind};
+use beam_core::coders::{CoderError, DrainMode, ElementMetadata, ValueKind};
 
 use super::common::{format_message, varints};
 
@@ -48,7 +48,7 @@ fn decode_body(body: &[u8]) -> Result<ElementMetadata, CoderError> {
 #[test]
 fn default_metadata_is_normal_insert() {
     let metadata = ElementMetadata::default();
-    assert_eq!(metadata.drain, CausedByDrain::Normal);
+    assert_eq!(metadata.drain, DrainMode::Normal);
     assert_eq!(metadata.value_kind, ValueKind::Insert);
     assert!(metadata.is_default());
     assert!(!metadata.is_draining());
@@ -58,7 +58,7 @@ fn default_metadata_is_normal_insert() {
 fn every_field_survives_a_round_trip() {
     // 130-byte tracestate forces a 2-byte varint length prefix on the heap encode path.
     let metadata = ElementMetadata {
-        drain: CausedByDrain::CausedByDrain,
+        drain: DrainMode::Draining,
         value_kind: ValueKind::UpdateBefore,
         traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string()),
         tracestate: Some(format!("congo={}", "a".repeat(130))),
@@ -90,23 +90,23 @@ fn encode_omits_default_drain_and_value_kind() {
     let cases = [
         (ElementMetadata::default(), vec![0x00]),
         (
-            md(CausedByDrain::CausedByDrain, ValueKind::Insert),
+            md(DrainMode::Draining, ValueKind::Insert),
             vec![0x02, 0x08, 0x02],
         ),
         (
-            md(CausedByDrain::Normal, ValueKind::UpdateBefore),
+            md(DrainMode::Normal, ValueKind::UpdateBefore),
             vec![0x02, 0x20, 0x02],
         ),
         (
-            md(CausedByDrain::Normal, ValueKind::UpdateAfter),
+            md(DrainMode::Normal, ValueKind::UpdateAfter),
             vec![0x02, 0x20, 0x03],
         ),
         (
-            md(CausedByDrain::Normal, ValueKind::Delete),
+            md(DrainMode::Normal, ValueKind::Delete),
             vec![0x02, 0x20, 0x04],
         ),
         (
-            md(CausedByDrain::CausedByDrain, ValueKind::Delete),
+            md(DrainMode::Draining, ValueKind::Delete),
             vec![0x04, 0x08, 0x02, 0x20, 0x04],
         ),
         (
@@ -163,7 +163,8 @@ fn explicit_default_enum_values_decode_as_default_metadata() {
 
 #[test]
 fn unrecognized_drain_code_decodes_as_normal() {
-    // An unknown drain code decodes as NORMAL. A false drain would stop a healthy pipeline.
+    // An unknown drain code decodes as `DrainMode::Normal`. A false drain would stop a healthy
+    // pipeline.
     let decoded = decode_body(&varint_field(FIELD_DRAIN, 99)).expect("unrecognized drain decodes");
     assert_eq!(decoded, ElementMetadata::default());
 }
@@ -173,7 +174,7 @@ fn unknown_proto_fields_are_ignored() {
     let mut body = varint_field(FIELD_DRAIN, 2);
     body.extend_from_slice(&varint_field(7, 1234));
     let decoded = decode_body(&body).expect("unknown field is skipped");
-    assert_eq!(decoded.drain, CausedByDrain::CausedByDrain);
+    assert_eq!(decoded.drain, DrainMode::Draining);
     assert_eq!(decoded.value_kind, ValueKind::Insert);
 }
 
@@ -191,7 +192,8 @@ fn an_unrecognized_value_kind_is_rejected() {
 fn malformed_proto_bytes_inside_valid_frame_are_rejected() {
     // Field 1 varint key (0x08) with no value byte inside a 1-byte length frame.
     let bytes = [0x01u8, 0x08];
-    let _ = format_message(ElementMetadata::decode(&mut bytes.as_slice()));
+    let msg = format_message(ElementMetadata::decode(&mut bytes.as_slice()));
+    assert!(msg.contains("malformed element metadata"), "{msg}");
 }
 
 #[test]
