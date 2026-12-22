@@ -968,8 +968,10 @@ public class DoFnSignatures {
   private static void verifySplittableMethods(DoFnSignature signature, ErrorReporter errors) {
     DoFnSignature.BundleMethod finishBundle = signature.finishBundle();
     if (finishBundle != null) {
+      ErrorReporter finishBundleErrors =
+          errors.forMethod(DoFn.FinishBundle.class, finishBundle.targetMethod());
       for (Parameter parameter : finishBundle.extraParameters()) {
-        errors.checkArgument(
+        finishBundleErrors.checkArgument(
             !(parameter instanceof Parameter.WindowedOutputReceiverParameter
                 || parameter instanceof Parameter.WindowedTaggedOutputReceiverParameter),
             "A splittable DoFn cannot use windowed output receivers in @FinishBundle");

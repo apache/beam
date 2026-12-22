@@ -129,6 +129,7 @@ import org.apache.beam.sdk.util.construction.graph.ProtoOverrides;
 import org.apache.beam.sdk.util.construction.graph.SplittableParDoExpander;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.OutputBuilder;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -3079,9 +3080,15 @@ public class FnApiDoFnRunnerTest implements Serializable {
       public void finishBundle(
           WindowedOutputReceiver<String> outputReceiver,
           WindowedMultiOutputReceiver multiOutputReceiver) {
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> multiOutputReceiver.get(new TupleTag<>("unknown")));
+        OutputBuilder<String> unknown =
+            multiOutputReceiver
+                .get(new TupleTag<String>("unknown"))
+                .builder(
+                    "bad",
+                    Instant.EPOCH,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    PaneInfo.NO_FIRING);
+        assertThrows(IllegalArgumentException.class, unknown::output);
         assertThrows(
             IllegalStateException.class,
             () -> multiOutputReceiver.getRowReceiver(additionalOutput));

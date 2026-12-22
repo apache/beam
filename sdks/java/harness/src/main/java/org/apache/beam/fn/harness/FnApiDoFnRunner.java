@@ -1700,19 +1700,18 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           private final Map<TupleTag<?>, WindowedOutputReceiver<Row>> taggedRowReceivers =
               new HashMap<>();
 
-          private <T> FnDataReceiver<WindowedValue<T>> consumerFor(TupleTag<T> tag) {
-            FnDataReceiver<WindowedValue<T>> consumer =
-                (FnDataReceiver) localNameToConsumer.get(tag.getId());
-            checkArgument(consumer != null, "Unknown output tag %s", tag);
-            return consumer;
+          private <T> @Nullable FnDataReceiver<WindowedValue<T>> consumerFor(TupleTag<T> tag) {
+            return (FnDataReceiver) localNameToConsumer.get(tag.getId());
           }
 
-          private <T> WindowedOutputReceiver<T> createTaggedOutputReceiver(TupleTag<T> tag) {
+          private <T> @Nullable WindowedOutputReceiver<T> createTaggedOutputReceiver(
+              TupleTag<T> tag) {
             if (tag == null || mainOutputTag.equals(tag)) {
               return (WindowedOutputReceiver<T>) mainOutputReceiver;
             }
             FnDataReceiver<WindowedValue<T>> consumer = consumerFor(tag);
-            return receiver(value -> outputTo(consumer, value));
+            // computeIfAbsent skips null results, so unknown tags never enter the cache.
+            return consumer == null ? null : receiver(value -> outputTo(consumer, value));
           }
 
           private <T> WindowedOutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
@@ -1725,13 +1724,24 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
                 outputCoder instanceof SchemaCoder,
                 "Output with tag %s must have a schema in order to call getRowReceiver",
                 tag);
-            return rowReceiver((SchemaCoder<T>) outputCoder, consumerFor(tag));
+            FnDataReceiver<WindowedValue<T>> consumer = consumerFor(tag);
+            checkArgument(consumer != null, "Unknown output tag %s", tag);
+            return rowReceiver((SchemaCoder<T>) outputCoder, consumer);
           }
 
           @Override
           public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
-            return (WindowedOutputReceiver<T>)
-                taggedOutputReceivers.computeIfAbsent(tag, this::createTaggedOutputReceiver);
+            WindowedOutputReceiver<T> cached =
+                (WindowedOutputReceiver<T>)
+                    taggedOutputReceivers.computeIfAbsent(tag, this::createTaggedOutputReceiver);
+            if (cached != null) {
+              return cached;
+            }
+            // Match @ProcessElement: reject an unknown tag only when it is used to emit.
+            return receiver(
+                value -> {
+                  throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
+                });
           }
 
           @Override

@@ -574,11 +574,12 @@ public class DoFnSignaturesTest {
   @Test
   public void testSplittableFinishBundleRejectsWindowedOutputReceiver() {
     thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("flushBufferedElements");
     thrown.expectMessage("A splittable DoFn cannot use windowed output receivers");
     DoFnSignatures.getSignature(
         new Splittable() {
           @FinishBundle
-          public void finishBundle(WindowedOutputReceiver<String> receiver) {}
+          public void flushBufferedElements(WindowedOutputReceiver<String> receiver) {}
         }.getClass());
   }
 
