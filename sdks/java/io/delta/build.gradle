@@ -44,9 +44,13 @@ dependencies {
     permitUnusedDeclared library.java.delta_kernel_defaults
 
     implementation library.java.hadoop_common
-    // Align Delta Kernel's transitive Hadoop client jars with Beam's Hadoop version (3.4.3+ for Java 24+/25).
-    runtimeOnly "org.apache.hadoop:hadoop-client-api:$hadoop_version"
-    runtimeOnly "org.apache.hadoop:hadoop-client-runtime:$hadoop_version"
+    // Align Delta Kernel's transitive Hadoop client jars (3.4.2) with Beam's Hadoop version
+    // (3.4.3+ for Java 24+/25). Declared as implementation (not runtimeOnly) so
+    // BeamModulePlugin emits them into the published Maven POM for downstream consumers.
+    implementation "org.apache.hadoop:hadoop-client-api:$hadoop_version"
+    implementation "org.apache.hadoop:hadoop-client-runtime:$hadoop_version"
+    permitUnusedDeclared "org.apache.hadoop:hadoop-client-api:$hadoop_version"
+    permitUnusedDeclared "org.apache.hadoop:hadoop-client-runtime:$hadoop_version"
     // implementation library.java.slf4j_api
     implementation "org.apache.parquet:parquet-column:$parquet_version"
     implementation "org.apache.parquet:parquet-hadoop:$parquet_version"
