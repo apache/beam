@@ -437,15 +437,12 @@ else
     <dependencies>
 EOL
 # Add IO and Runner dependencies
+  ADDED_BIGDATAOSS=false
   for io in "${IO_CONNECTORS[@]}"; do
     add_beam_dependency "beam-sdks-java-io-${io}"
     case "${io}" in
       delta)
         add_beam_dependency "beam-sdks-java-extensions-sql-delta"
-        add_dependency "com.google.cloud.bigdataoss" "gcs-connector" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "util-hadoop" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "gcsio" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "util" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
         ;;
       iceberg)
         add_beam_dependency "beam-sdks-java-extensions-sql-iceberg"
@@ -454,6 +451,13 @@ EOL
         add_dependency "org.apache.iceberg" "iceberg-gcp" "${ICEBERG_VERSION}"
         ;;
     esac
+    if [[ "${io}" == "delta" || "${io}" == "iceberg" ]] && [ "${ADDED_BIGDATAOSS}" = false ]; then
+      add_dependency "com.google.cloud.bigdataoss" "gcs-connector" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "util-hadoop" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "gcsio" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "util" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      ADDED_BIGDATAOSS=true
+    fi
   done
   add_beam_dependency "beam-sdks-java-extensions-sql-jdbc"
   RUNNER_ARTIFACT=""

@@ -245,6 +245,26 @@ class SqlShellTest(unittest.TestCase):
       self.assertIn(('org.conscrypt', '*'), excl_pairs)
     self.assertIn('beam-sdks-java-extensions-sql-delta', pom_xml)
     self.assertIn('beam-sdks-java-extensions-sql-iceberg', pom_xml)
+    bigdataoss_arts = [
+        dep_el.findtext('m:artifactId', default='', namespaces=ns)
+        for dep_el in pom_deps
+        if dep_el.findtext('m:groupId', default='', namespaces=ns) ==
+        'com.google.cloud.bigdataoss'
+    ]
+    self.assertEqual(
+        bigdataoss_arts, ['gcs-connector', 'util-hadoop', 'gcsio', 'util'])
+    iceberg_only_root = ET.fromstring(
+        sql._render_pom('2.79.0', 'dataflow', ['iceberg']))
+    iceberg_bigdataoss_arts = [
+        dep_el.findtext('m:artifactId', default='', namespaces=ns)
+        for dep_el in iceberg_only_root.findall(
+            './m:dependencies/m:dependency', ns)
+        if dep_el.findtext('m:groupId', default='', namespaces=ns) ==
+        'com.google.cloud.bigdataoss'
+    ]
+    self.assertEqual(
+        iceberg_bigdataoss_arts,
+        ['gcs-connector', 'util-hadoop', 'gcsio', 'util'])
     self.assertIn('<Multi-Release>true</Multi-Release>', pom_xml)
     self.assertNotIn('<id>apache.snapshots</id>', pom_xml)
     self.assertIn(
