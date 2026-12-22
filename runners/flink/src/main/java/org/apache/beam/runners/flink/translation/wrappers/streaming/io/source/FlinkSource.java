@@ -28,6 +28,7 @@ import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.im
 import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.unbounded.FlinkUnboundedSource;
 import org.apache.beam.sdk.io.BoundedSource;
 import org.apache.beam.sdk.io.UnboundedSource;
+import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
@@ -70,11 +71,12 @@ public abstract class FlinkSource<T, OutputT>
     return new FlinkUnboundedSource<>(stepName, source, serializablePipelineOptions, numSplits);
   }
 
-  public static FlinkBoundedSource<byte[]> boundedImpulse() {
+  public static FlinkBoundedSource<byte[]> boundedImpulse(
+      SerializablePipelineOptions serializablePipelineOptions) {
     return new FlinkBoundedSource<>(
         "Impulse",
         new BeamImpulseSource(),
-        new SerializablePipelineOptions(FlinkPipelineOptions.defaults()),
+        serializablePipelineOptions,
         Boundedness.BOUNDED,
         1,
         record -> Watermark.MAX_WATERMARK.getTimestamp());
@@ -150,6 +152,10 @@ public abstract class FlinkSource<T, OutputT>
 
   public int getNumSplits() {
     return numSplits;
+  }
+
+  public PipelineOptions getPipelineOptions() {
+    return serializablePipelineOptions.get();
   }
 
   @FunctionalInterface
