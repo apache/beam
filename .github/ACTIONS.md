@@ -23,7 +23,7 @@ According to GitHub Docs, we can define a GitHub-hosted runner and a self-hosted
 
 ## Apache Beam GitHub Actions
 
-Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run in Ubuntu and Windows run in self-hosted runners, except for those that runs on MacOS and the `Monitor Self-Hosted Runners Status` workflow that monitors our GCP self-hosted runners.
+Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run on Ubuntu run on self-hosted runners, while MacOS, Windows, and the `Monitor Self-Hosted Runners Status` workflow run on GitHub-hosted runners.
 
 ### Getting Started with self-hosted runners
 * Refer to [this README](./gh-actions-self-hosted-runners/README.md) for the steps for creating your own self-hosted runners for testing your workflows.
@@ -42,7 +42,7 @@ Currently, we have both GitHub-hosted and self-hosted runners for running the Gi
 ```
 * You can find the GitHub-hosted runner installations in the following links:
   * [Ubuntu-24.04](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md#installed-apt-packages)
-  * [Windows-2019](https://github.com/actions/runner-images/blob/main/images/win/Windows2019-Readme.md)
+  * [Windows-2025](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md)
 
 #### GitHub Actions Example
 ```yaml

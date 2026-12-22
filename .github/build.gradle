@@ -64,7 +64,7 @@ class RunnerPoolValidator {
   ] as Set
 
   private static final Pattern GITHUB_HOSTED_RUNNER_PATTERN = Pattern.compile(
-    /^(?:ubuntu-(?:latest|\d+\.\d+(?:-arm)?)|macos-(?:latest|\d+(?:-(?:large|xlarge|intel))?)|windows-(?:latest|\d{4}(?:-arm)?))$/
+    /^(?:ubuntu-(?:latest|\d+\.\d+(?:-arm)?)|macos-(?:latest|\d+(?:-(?:large|xlarge|intel))?)|windows-(?:latest|\d{4}(?:-arm)?|11-arm))$/
   )
 
   private static final Pattern PURE_MATRIX_EXPR = Pattern.compile(
@@ -155,6 +155,7 @@ class RunnerPoolValidator {
     String s = raw == null ? '' : raw.trim()
     while (s.startsWith('(') && s.endsWith(')')) {
       int depth = 0
+      int bracketDepth = 0
       boolean inSingle = false
       boolean inDouble = false
       boolean wrapsWhole = true
@@ -179,6 +180,13 @@ class RunnerPoolValidator {
             inSingle = true
           } else if (ch == ('"' as char)) {
             inDouble = true
+          } else if (ch == ('[' as char)) {
+            bracketDepth++
+          } else if (ch == (']' as char)) {
+            bracketDepth--
+            if (bracketDepth < 0) {
+              return s
+            }
           } else if (ch == ('(' as char)) {
             depth++
           } else if (ch == (')' as char)) {
@@ -193,7 +201,7 @@ class RunnerPoolValidator {
           }
         }
       }
-      if (!wrapsWhole || depth != 0 || inSingle || inDouble) {
+      if (!wrapsWhole || depth != 0 || bracketDepth != 0 || inSingle || inDouble) {
         break
       }
       s = s.substring(1, s.length() - 1).trim()
@@ -202,12 +210,13 @@ class RunnerPoolValidator {
   }
 
   /**
-   * Splits an expression on top-level occurrences of {@code op} (outside quotes and parentheses).
-   * Returns null if quotes or parentheses are unbalanced.
+   * Splits an expression on top-level occurrences of {@code op} (outside quotes, parentheses, and brackets).
+   * Returns null if quotes, parentheses, or brackets are unbalanced.
    */
   static List<String> splitTopLevel(String expr, String op) {
     List<String> parts = []
     int depth = 0
+    int bracketDepth = 0
     boolean inSingle = false
     boolean inDouble = false
     int start = 0
@@ -239,6 +248,15 @@ class RunnerPoolValidator {
         } else if (ch == ('"' as char)) {
           inDouble = true
           i++
+        } else if (ch == ('[' as char)) {
+          bracketDepth++
+          i++
+        } else if (ch == (']' as char)) {
+          bracketDepth--
+          if (bracketDepth < 0) {
+            return null
+          }
+          i++
         } else if (ch == ('(' as char)) {
           depth++
           i++
@@ -248,7 +266,7 @@ class RunnerPoolValidator {
             return null
           }
           i++
-        } else if (depth == 0 && expr.startsWith(op, i)) {
+        } else if (depth == 0 && bracketDepth == 0 && expr.startsWith(op, i)) {
           parts.add(expr.substring(start, i).trim())
           i += op.length()
           start = i
@@ -257,7 +275,7 @@ class RunnerPoolValidator {
         }
       }
     }
-    if (depth != 0 || inSingle || inDouble) {
+    if (depth != 0 || bracketDepth != 0 || inSingle || inDouble) {
       return null
     }
     parts.add(expr.substring(start).trim())
@@ -464,8 +482,8 @@ class RunnerPoolValidator {
 
   /**
    * Expands static matrix environments for the referenced {@code rootKeys}.
-   * Returns null if {@code matrix.include} is dynamic (non-list or contains non-map entries),
-   * signaling the caller to fail closed on unexpanded matrix references.
+   * Returns null if {@code matrix.include} is dynamic (non-list or contains non-map entries)
+   * or if expansion exceeds the safety limit, signaling the caller to fail closed.
    */
   private static List<Map<String, Object>> expandMatrixEnvironments(Map matrix, Set<String> rootKeys) {
     if (rootKeys.isEmpty()) {
@@ -484,22 +502,6 @@ class RunnerPoolValidator {
     }
 
     Set<String> allBaseKeys = matrixLower.keySet().findAll { it != 'include' && it != 'exclude' } as Set
-    List<String> relevantBaseKeys = rootKeys.findAll { allBaseKeys.contains(it) } as List
-
-    List<Map<String, Object>> baseCombos = [[:]]
-    relevantBaseKeys.each { String key ->
-      Object rawVal = matrixLower[key]
-      List<Object> vals = rawVal instanceof List ? rawVal : [rawVal]
-      List<Map<String, Object>> next = []
-      baseCombos.each { Map<String, Object> combo ->
-        vals.each { Object val ->
-          Map<String, Object> copy = new LinkedHashMap<>(combo)
-          copy[key] = val
-          next.add(copy)
-        }
-      }
-      baseCombos = next
-    }
 
     List<Map<String, Object>> includeEntries = []
     if (includeRaw instanceof List) {
@@ -516,35 +518,71 @@ class RunnerPoolValidator {
       }
     }
 
-    List<Map<String, Object>> results = []
-    if (!relevantBaseKeys.isEmpty()) {
-      baseCombos.each { Map<String, Object> base ->
-        boolean completelyAugmented = false
-        includeEntries.each { Map<String, Object> inc ->
-          boolean matchesSharedBase = relevantBaseKeys.every { bk ->
-            !inc.containsKey(bk) || inc[bk] == base[bk]
-          }
-          if (matchesSharedBase) {
-            Map<String, Object> merged = new LinkedHashMap<>(base)
-            merged.putAll(inc)
-            results.add(merged)
-            boolean constrainsOtherBaseKey = inc.keySet().any { k ->
-              allBaseKeys.contains(k) && !relevantBaseKeys.contains(k)
-            }
-            if (!constrainsOtherBaseKey && relevantBaseKeys.any { inc.containsKey(it) }) {
-              completelyAugmented = true
-            }
-          }
-        }
-        if (!completelyAugmented) {
-          results.add(base)
+    // Expand all base dimensions referenced by `runs-on` OR constrained by any relevant `include` entry
+    // so partial `matrix.include` coverage still validates unaugmented base rows.
+    Set<String> includeBaseKeys = [] as Set
+    includeEntries.each { Map<String, Object> inc ->
+      inc.keySet().each { String k ->
+        if (allBaseKeys.contains(k)) {
+          includeBaseKeys.add(k)
         }
       }
     }
+    List<String> expandedBaseKeys = allBaseKeys.findAll { k ->
+      rootKeys.contains(k) || includeBaseKeys.contains(k)
+    } as List
 
-    // Include entries can also define standalone rows independent of base dimensions.
-    includeEntries.each { Map<String, Object> inc ->
-      results.add(inc)
+    List<Map<String, Object>> results = []
+    Set<Integer> matchedIncludeIndices = [] as Set
+    if (!expandedBaseKeys.isEmpty()) {
+      List<Map<String, Object>> baseCombos = [[:]]
+      for (String key : expandedBaseKeys) {
+        Object rawVal = matrixLower[key]
+        List<Object> vals = rawVal instanceof List ? rawVal : [rawVal]
+        List<Map<String, Object>> next = []
+        for (Map<String, Object> combo : baseCombos) {
+          for (Object val : vals) {
+            Map<String, Object> copy = new LinkedHashMap<>(combo)
+            copy[key] = val
+            next.add(copy)
+            if (next.size() > 1000) {
+              return null
+            }
+          }
+        }
+        baseCombos = next
+      }
+
+      baseCombos.each { Map<String, Object> base ->
+        List<Map<String, Object>> matchingIncs = []
+        includeEntries.eachWithIndex { Map<String, Object> inc, int idx ->
+          boolean hasBaseKey = inc.keySet().any { allBaseKeys.contains(it) }
+          if (hasBaseKey && expandedBaseKeys.every { bk -> !inc.containsKey(bk) || inc[bk] == base[bk] }) {
+            matchingIncs.add(inc)
+            matchedIncludeIndices.add(idx)
+          }
+        }
+        if (matchingIncs.isEmpty()) {
+          results.add(base)
+        } else {
+          Map<String, Object> merged = new LinkedHashMap<>(base)
+          matchingIncs.each { Map<String, Object> inc ->
+            merged.putAll(inc)
+          }
+          results.add(merged)
+        }
+      }
+    } else if (!allBaseKeys.isEmpty()) {
+      // Base matrix rows exist, but neither `runs-on` nor any `include` entry constrains them:
+      // emit an unaugmented base environment so missing `matrix.<key>` references fail closed.
+      results.add([:])
+    }
+
+    // Include entries that did not match any base matrix row create standalone rows.
+    includeEntries.eachWithIndex { Map<String, Object> inc, int idx ->
+      if (!matchedIncludeIndices.contains(idx)) {
+        results.add(inc)
+      }
     }
 
     if (results.isEmpty()) {
@@ -881,6 +919,8 @@ jobs:
     runs-on: macos-15
   j5:
     runs-on: windows-latest
+  j5b:
+    runs-on: windows-11-arm
   j6:
     runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
     strategy:
@@ -990,6 +1030,16 @@ jobs:
     strategy:
       matrix:
         pool: [main, highmem, '']
+  j3:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ matrix.pool }}"]
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+        include:
+          - python: '3.11'
+            pool: main
+          - python: '3.12'
+            pool: highmem
 ''')
 
     // --- Negative cases ---
@@ -1175,6 +1225,14 @@ on: [push, pull_request]
 jobs:
   j1:
     if: "github.event_name == 'push' || github.event_name == 'pull_request'"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('bracket-nested && bypass in if guard', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    if: "github.event[0 && github.event_name != 'pull_request' && 0] == null"
     runs-on: [self-hosted, ubuntu-24.04, release]
 ''', "exclude 'pull_request'")
 
@@ -1389,6 +1447,31 @@ jobs:
     strategy:
       matrix:
         runners: [[release]]
+''', 'unresolved or dynamic expression')
+
+    expectFail('partial matrix.include over base dimension fails closed', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+        include:
+          - python: '3.11'
+            pool: main
+''', 'unresolved or dynamic expression')
+
+    expectFail('matrix.include with no base keys leaves base rows unaugmented', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+        include:
+          - pool: main
 ''', 'unresolved or dynamic expression')
   }
 }
