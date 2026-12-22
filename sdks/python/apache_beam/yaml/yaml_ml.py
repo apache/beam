@@ -19,7 +19,6 @@
 import inspect
 import logging
 import pkgutil
-import weakref
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -89,6 +88,25 @@ _TYPE_MAP: dict[str, Any] = {
     'any': Any,
 }
 
+_MODEL_HANDLER_BASE_KWARGS = frozenset({
+    'min_batch_size',
+    'max_batch_size',
+    'max_batch_duration_secs',
+    'max_batch_weight',
+    'element_size_fn',
+    'batch_length_fn',
+    'batch_bucket_boundaries',
+    'batch_key_fn',
+    'batch_key_num_shards',
+    'large_model',
+    'model_copies',
+    'env_vars',
+})
+
+
+def _extract_model_handler_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+  return {k: v for k, v in kwargs.items() if k in _MODEL_HANDLER_BASE_KWARGS}
+
 
 def _parse_type_spec(spec: Any) -> Any:
   if spec is None:
@@ -97,11 +115,16 @@ def _parse_type_spec(spec: Any) -> Any:
   if isinstance(spec, type) or spec is Any:
     return spec
   if isinstance(spec, str):
-    return _TYPE_MAP.get(spec.lower(), Any)
+    key = spec.lower()
+    if key not in _TYPE_MAP:
+      raise ValueError(
+          f"Unsupported output_type specification: {spec!r}. "
+          f"Supported types: {sorted(_TYPE_MAP)}.")
+    return _TYPE_MAP[key]
   if isinstance(spec, Mapping):
     fields = [(str(k), _parse_type_spec(v)) for k, v in spec.items()]
     return RowTypeConstraint.from_fields(fields)
-  return Any
+  raise ValueError(f"Unsupported output_type specification: {spec!r}.")
 
 
 def _to_python_scalar(val: Any) -> Any:
@@ -118,10 +141,24 @@ def _to_python_scalar(val: Any) -> Any:
   return val
 
 
-class _WeakRefModelBox:
-  """Weak-referenceable wrapper for models that do not natively support weakref."""
-  def __init__(self, model: Any):
-    self.model = model
+def _convert_value(val: Any, convert_mappings: bool = True) -> Any:
+  if isinstance(val, Mapping):
+    if convert_mappings:
+      return beam.Row(
+          **{
+              str(k): _convert_value(v, convert_mappings=True)
+              for k, v in val.items()
+          })
+    return {
+        k: _convert_value(v, convert_mappings=False)
+        for k, v in val.items()
+    }
+  if isinstance(val, list):
+    return [_convert_value(v, convert_mappings=convert_mappings) for v in val]
+  if isinstance(val, tuple) and not hasattr(val, '_asdict'):
+    return tuple(
+        _convert_value(v, convert_mappings=convert_mappings) for v in val)
+  return _to_python_scalar(val)
 
 
 class _FunctionModelHandler(ModelHandler[Any, Any, Any]):
@@ -134,28 +171,29 @@ class _FunctionModelHandler(ModelHandler[Any, Any, Any]):
     super().__init__(**kwargs)
     self._inference_fn = inference_fn
     self._load_model_fn = load_model_fn
-    self._arity: Optional[int] = None
+    self._sig_info: Optional[tuple[int, int, bool]] = None
 
-  def _get_arity(self) -> int:
-    if self._arity is not None:
-      return self._arity
+  def _get_sig_info(self) -> tuple[int, int, bool]:
+    if self._sig_info is not None:
+      return self._sig_info
     try:
       target = getattr(self._inference_fn, '_callable', self._inference_fn)
       sig = inspect.signature(target)
       params = list(sig.parameters.values())
-      if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
-        self._arity = 3
-        return 3
+      has_varargs = any(
+          p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
       positional = [
           p for p in params if p.kind in (
               inspect.Parameter.POSITIONAL_ONLY,
               inspect.Parameter.POSITIONAL_OR_KEYWORD)
       ]
-      self._arity = len(positional)
-      return self._arity
+      required = sum(
+          1 for p in positional if p.default is inspect.Parameter.empty)
+      self._sig_info = (required, len(positional), has_varargs)
+      return self._sig_info
     except Exception:
-      self._arity = 3
-      return 3
+      self._sig_info = (3, 3, True)
+      return self._sig_info
 
   def load_model(self) -> Any:
     if self._load_model_fn is not None:
@@ -167,10 +205,12 @@ class _FunctionModelHandler(ModelHandler[Any, Any, Any]):
       batch: Sequence[Any],
       model: Any,
       inference_args: Optional[dict[str, Any]] = None) -> Iterable[Any]:
-    arity = self._get_arity()
-    if arity >= 3:
+    required, total, has_varargs = self._get_sig_info()
+    if has_varargs:
       return self._inference_fn(batch, model, inference_args)
-    if arity == 2:
+    if required >= 3 or (total >= 3 and inference_args is not None):
+      return self._inference_fn(batch, model, inference_args)
+    if required >= 2:
       return self._inference_fn(batch, model)
     return [self._inference_fn(item) for item in batch]
 
@@ -196,6 +236,7 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
         **kwargs)
     self._handler_factory = handler_factory
     self._underlying: Optional[ModelHandler[Any, Any, Any]] = None
+    self._validated_inference_args = False
 
   def _get_underlying(self) -> ModelHandler[Any, Any, Any]:
     if self._underlying is None:
@@ -207,9 +248,7 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
     self._get_underlying().set_environment_vars()
 
   def get_metrics_namespace(self) -> str:
-    if self._underlying is not None:
-      return self._underlying.get_metrics_namespace()
-    return 'RunInference'
+    return self._get_underlying().get_metrics_namespace()
 
   def get_num_bytes(self, batch: Sequence[Any]) -> int:
     return self._get_underlying().get_num_bytes(batch)
@@ -217,38 +256,60 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
   def update_model_path(self, model_path: Optional[str] = None):
     self._get_underlying().update_model_path(model_path=model_path)
 
+  def update_model_paths(self, model_paths: Optional[dict[str, str]] = None):
+    if hasattr(self._get_underlying(), 'update_model_paths'):
+      self._get_underlying().update_model_paths(model_paths=model_paths)
+
+  def set_model_identifier(self, model_identifier: str):
+    if hasattr(self._get_underlying(), 'set_model_identifier'):
+      self._get_underlying().set_model_identifier(model_identifier)
+
+  def override_metrics(self, namespace: str):
+    return self._get_underlying().override_metrics(namespace)
+
+  def should_garbage_collect_on_timeout(self) -> bool:
+    return self._get_underlying().should_garbage_collect_on_timeout()
+
+  def should_spawn_model_process(self) -> bool:
+    return self._get_underlying().should_spawn_model_process()
+
+  def share_model_across_processes(self) -> bool:
+    return self._get_underlying().share_model_across_processes()
+
+  def model_copies(self) -> Optional[int]:
+    return self._get_underlying().model_copies()
+
   def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
     if self._underlying is not None:
       self._underlying.validate_inference_args(inference_args)
+      self._validated_inference_args = True
 
   def load_model(self) -> Any:
-    model = self._get_underlying().load_model()
-    if model is None:
-      return _WeakRefModelBox(None)
-    try:
-      weakref.ref(model)
-      return model
-    except TypeError:
-      return _WeakRefModelBox(model)
+    return self._get_underlying().load_model()
 
   def run_inference(
       self,
       batch: Sequence[Any],
       model: Any,
       inference_args: Optional[dict[str, Any]] = None) -> Iterable[Any]:
-    raw_model = model.model if isinstance(model, _WeakRefModelBox) else model
     underlying = self._get_underlying()
-    return list(underlying.run_inference(batch, raw_model, inference_args))
+    if not self._validated_inference_args:
+      underlying.validate_inference_args(inference_args)
+      self._validated_inference_args = True
+    return list(underlying.run_inference(batch, model, inference_args))
 
   def __getstate__(self):
     state = dict(self.__dict__)
     state['_underlying'] = None
+    state['_validated_inference_args'] = False
     return state
 
 
 def _make_input_field_preprocess_fn(
     input_field: Union[str, list[str]]) -> Callable[[Any], Any]:
   if isinstance(input_field, str):
+    if not input_field:
+      raise ValueError("input_field must be a non-empty string.")
     field_name = input_field
 
     def _extract_single(row):
@@ -262,7 +323,15 @@ def _make_input_field_preprocess_fn(
 
     return _extract_single
 
+  if not isinstance(input_field, Sequence) or not input_field:
+    raise ValueError(
+        "input_field must be a non-empty string or a non-empty list of "
+        "non-empty strings.")
   field_names = list(input_field)
+  if any(not isinstance(f, str) or not f for f in field_names):
+    raise ValueError(
+        "input_field must be a non-empty string or a non-empty list of "
+        "non-empty strings.")
 
   def _extract_multi(row):
     row_dict = row._asdict() if hasattr(row, '_asdict') else dict(row)
@@ -280,6 +349,7 @@ def _make_input_field_preprocess_fn(
 
 class ModelHandlerProvider:
   handler_types: dict[str, Callable[..., "ModelHandlerProvider"]] = {}
+  _unwraps_prediction_result: bool = True
 
   def __init__(
       self,
@@ -514,7 +584,8 @@ class VertexAIModelHandlerJSONProvider(ModelHandlerProvider):
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
         max_batch_duration_secs=max_batch_duration_secs,
-        large_model=large_model)
+        large_model=large_model,
+        **_extract_model_handler_kwargs(clean_kwargs))
 
     super().__init__(_handler, preprocess, postprocess, input_field=input_field)
 
@@ -553,7 +624,56 @@ class HuggingFacePipelineModelHandlerProvider(ModelHandlerProvider):
       large_model: bool = False,
       input_field: Optional[Union[str, list[str]]] = None,
       **kwargs):
-    """ModelHandler for Hugging Face Pipelines."""
+    """
+    ModelHandler for Hugging Face Pipelines.
+
+    This Model Handler can be used with RunInference to load a model using
+    Hugging Face pipelines. Hugging Face pipelines provide a simple way to
+    perform inference on various tasks (e.g. text classification, token
+    classification, text generation).
+
+    This Model Handler requires either a `task` or `model` to be specified.
+    Preprocessing and Postprocessing are described in more detail in the
+    RunInference docs:
+    https://beam.apache.org/releases/yamldoc/current/#runinference
+
+    For example: ::
+
+        - type: RunInference
+          config:
+            model_handler:
+              type: HuggingFacePipelineModelHandler
+              config:
+                task: text-classification
+                model: distilbert-base-uncased-finetuned-sst-2-english
+                preprocess:
+                  callable: 'lambda x: x.text'
+
+    Args:
+      task: The task for the pipeline. See Hugging Face documentation for
+        a list of supported tasks.
+      model: The model name on Hugging Face hub or a path to a local directory.
+        If the model already defines the task, no need to specify the task.
+      preprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the input row before sending to the model to be
+        loaded by this ModelHandler.
+      postprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the PredictionResult output by the ModelHandler
+        before parsing into the output Beam Row.
+      device: The device to run the pipeline on (e.g., 'cpu', 'cuda', 'cuda:0').
+        Defaults to CPU.
+      inference_fn: The custom inference function to use.
+      load_pipeline_args: Extra arguments to pass to the Hugging Face pipeline
+        loader (e.g. `transformers.pipeline`).
+      min_batch_size: The minimum batch size to use when batching inputs.
+      max_batch_size: The maximum batch size to use when batching inputs.
+      max_batch_duration_secs: The maximum amount of time to buffer a batch
+        before emitting; used in streaming contexts.
+      large_model: If true, share the loaded model across processes on a worker.
+      input_field: Input field name (or list of field names) to extract when
+        `preprocess` is not specified.
+      **kwargs: Extra arguments to pass to the model handler.
+    """
     if not task and not model:
       raise ValueError(
           "HuggingFacePipelineModelHandler requires either 'task' or "
@@ -594,7 +714,8 @@ class HuggingFacePipelineModelHandlerProvider(ModelHandlerProvider):
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
         max_batch_duration_secs=max_batch_duration_secs,
-        large_model=large_model)
+        large_model=large_model,
+        **_extract_model_handler_kwargs(kwargs))
 
     super().__init__(_handler, preprocess, postprocess, input_field=input_field)
 
@@ -630,6 +751,23 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
       large_model: bool = False,
       input_field: Optional[Union[str, list[str]]] = None,
       **kwargs):
+    has_factory = bool(callable or path or name)
+    has_fn = bool(inference_fn or load_model_fn)
+    if has_factory and has_fn:
+      raise ValueError(
+          "Cannot specify 'callable'/'path'/'name' together with "
+          "'inference_fn' or 'load_model_fn' in Custom model handler.")
+    if bool(path) != bool(name):
+      raise ValueError(
+          "Custom model handler requires both 'path' and 'name' together.")
+    if callable and (path or name):
+      raise ValueError(
+          "Cannot specify 'callable' together with 'path' and 'name' in "
+          "Custom model handler.")
+    if model_kwargs and has_fn:
+      raise ValueError(
+          "Cannot specify 'model_kwargs' with 'inference_fn' in Custom model "
+          "handler.")
     if not (callable or (path and name) or inference_fn):
       raise ValueError(
           "Custom model handler requires either 'callable', 'path' and 'name', "
@@ -638,55 +776,106 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
     builtins_callable = __builtins__['callable'] if isinstance(
         __builtins__, dict) else __builtins__.callable
 
-    def _resolve_fn(spec, label):
-      if spec is None:
-        return None
-      if builtins_callable(spec):
-        return spec
+    def _prepare_spec(spec, label):
+      if spec is None or builtins_callable(spec):
+        return ('callable', spec)
       if isinstance(spec, str):
-        return python_callable.PythonCallableWithSource(spec)
+        return ('source', spec)
       if isinstance(spec, dict):
-        return self.parse_processing_transform(spec, label)
+        cfg_callable = spec.get('callable')
+        cfg_path = spec.get('path')
+        cfg_name = spec.get('name')
+        if cfg_callable and (cfg_path or cfg_name):
+          raise ValueError(
+              f"Cannot specify 'callable' with 'path' and 'name' for {label} "
+              f"function.")
+        if cfg_path and cfg_name:
+          script = FileSystems.open(cfg_path).read().decode()
+          return ('script', (script, cfg_name))
+        if cfg_callable:
+          return ('source', cfg_callable)
+        raise ValueError(
+            f"Must specify one of 'callable' or 'path' and 'name' for {label} "
+            f"function.")
       raise ValueError(f"Invalid {label} specification: {spec}")
 
-    factory_spec = ({
-        'callable': callable, 'path': path, 'name': name
-    } if (callable or path or name) else None)
-    factory_fn = (
-        callable
-        if builtins_callable(callable) else self.parse_processing_transform(
-            factory_spec, 'custom_model_handler') if factory_spec else None)
-    resolved_inference_fn = _resolve_fn(inference_fn, 'inference_fn')
-    resolved_load_fn = _resolve_fn(load_model_fn, 'load_model_fn')
+    def _materialize_fn(prepared):
+      kind, val = prepared
+      if val is None or kind == 'callable':
+        return val
+      if kind == 'source':
+        return python_callable.PythonCallableWithSource(val)
+      script, fn_name = val
+      return python_callable.PythonCallableWithSource.load_from_script(
+          script, fn_name)
+
+    if has_factory:
+      if builtins_callable(callable) or isinstance(callable, ModelHandler):
+        prepared_factory = ('callable', callable)
+      elif path and name:
+        prepared_factory = (
+            'script', (FileSystems.open(path).read().decode(), name))
+      else:
+        prepared_factory = ('source', callable)
+      prepared_inference_fn = ('callable', None)
+      prepared_load_fn = ('callable', None)
+    else:
+      prepared_factory = ('callable', None)
+      prepared_inference_fn = _prepare_spec(inference_fn, 'inference_fn')
+      prepared_load_fn = _prepare_spec(load_model_fn, 'load_model_fn')
+
+    base_mh_kwargs = _extract_model_handler_kwargs(clean_kwargs)
 
     def _build_custom_handler():
+      factory_fn = _materialize_fn(prepared_factory)
       if factory_fn is not None:
+        resolved = getattr(factory_fn, '_callable', factory_fn)
+        if isinstance(resolved, ModelHandler):
+          return resolved
         init_kwargs = dict(model_kwargs or {})
         init_kwargs.update(clean_kwargs)
-        return (
-            factory_fn if isinstance(factory_fn, ModelHandler) else factory_fn(
-                **init_kwargs))
+        return resolved(**init_kwargs)
       return _FunctionModelHandler(
-          inference_fn=resolved_inference_fn,
-          load_model_fn=resolved_load_fn,
+          inference_fn=_materialize_fn(prepared_inference_fn),
+          load_model_fn=_materialize_fn(prepared_load_fn),
           min_batch_size=min_batch_size,
           max_batch_size=max_batch_size,
           max_batch_duration_secs=max_batch_duration_secs,
-          large_model=large_model)
+          large_model=large_model,
+          **base_mh_kwargs)
 
     _handler = _LazyYamlModelHandler(
         _build_custom_handler,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
         max_batch_duration_secs=max_batch_duration_secs,
-        large_model=large_model)
+        large_model=large_model,
+        **base_mh_kwargs)
     super().__init__(_handler, preprocess, postprocess, input_field=input_field)
 
   @staticmethod
   def validate(config):
-    if not config or not (config.get('callable') or
-                          (config.get('path') and config.get('name')) or
-                          config.get('inference_fn')):
+    if not config:
+      raise ValueError(
+          "Custom model handler requires either 'callable', 'path' and 'name', "
+          "or 'inference_fn'.")
+    has_factory = bool(
+        config.get('callable') or config.get('path') or config.get('name'))
+    has_fn = bool(config.get('inference_fn') or config.get('load_model_fn'))
+    if has_factory and has_fn:
+      raise ValueError(
+          "Cannot specify 'callable'/'path'/'name' together with "
+          "'inference_fn' or 'load_model_fn' in Custom model handler.")
+    if bool(config.get('path')) != bool(config.get('name')):
+      raise ValueError(
+          "Custom model handler requires both 'path' and 'name' together.")
+    if config.get('model_kwargs') and has_fn:
+      raise ValueError(
+          "Cannot specify 'model_kwargs' with 'inference_fn' in Custom model "
+          "handler.")
+    if not (config.get('callable') or
+            (config.get('path') and config.get('name')) or
+            config.get('inference_fn')):
       raise ValueError(
           "Custom model handler requires either 'callable', 'path' and 'name', "
           "or 'inference_fn'.")
@@ -698,16 +887,19 @@ class _PostprocessAndAttachDoFn(beam.DoFn):
       postprocess_fn: Callable[[Any], Any],
       output_field: str,
       flatten_predictions: bool = False,
-      unwrap_prediction_result: bool = False):
+      unwrap_prediction_result: bool = False,
+      convert_mappings: bool = False):
     self._postprocess_fn = postprocess_fn
     self._output_field = output_field
     self._flatten_predictions = flatten_predictions
     self._unwrap_prediction_result = unwrap_prediction_result
+    self._convert_mappings = convert_mappings
 
   @staticmethod
-  def _unwrap(pred: Any) -> Any:
+  def _unwrap(pred: Any, unwrap_single_list: bool = False) -> Any:
     val = pred.inference if isinstance(pred, PredictionResult) else pred
-    if (isinstance(val, (list, tuple)) and len(val) == 1 and
+    if (unwrap_single_list and isinstance(val,
+                                          (list, tuple)) and len(val) == 1 and
         (isinstance(val[0], Mapping) or hasattr(val[0], '_asdict'))):
       val = val[0]
     return val
@@ -718,21 +910,22 @@ class _PostprocessAndAttachDoFn(beam.DoFn):
     row_dict = dict(row._asdict()) if hasattr(row, '_asdict') else dict(row)
 
     if self._flatten_predictions:
-      val = self._unwrap(processed)
+      val = self._unwrap(processed, unwrap_single_list=True)
       if hasattr(val, '_asdict'):
         val = val._asdict()
       if isinstance(val, Mapping):
         for k, v in val.items():
-          row_dict[f"{self._output_field}_{k}"] = _to_python_scalar(v)
+          row_dict[f"{self._output_field}_{k}"] = _convert_value(
+              v, convert_mappings=True)
       else:
-        row_dict[self._output_field] = _to_python_scalar(val)
+        row_dict[self._output_field] = _convert_value(
+            val, convert_mappings=True)
     else:
       if self._unwrap_prediction_result:
-        val = self._unwrap(processed)
-        if isinstance(val, Mapping):
-          val = beam.Row(**{k: _to_python_scalar(v) for k, v in val.items()})
-        else:
-          val = _to_python_scalar(val)
+        val = self._unwrap(processed, unwrap_single_list=self._convert_mappings)
+        val = _convert_value(val, convert_mappings=True)
+      elif self._convert_mappings:
+        val = _convert_value(processed, convert_mappings=True)
       else:
         val = processed
       row_dict[self._output_field] = val
@@ -758,24 +951,28 @@ class _YamlRunInferenceTransform(beam.PTransform):
         if output_type is not None else None)
     self._declarative_mode = declarative_mode
 
-  def _output_fields_for_inference(self) -> list[tuple[str, Any]]:
+  def _output_fields_for_inference(self) -> Optional[list[tuple[str, Any]]]:
     if self._flatten_predictions:
       if isinstance(self._output_type, Mapping):
         return [(f"{self._output_field}_{k}", _parse_type_spec(v))
                 for k, v in self._output_type.items()]
-      return [
-          (f"{self._output_field}_label", str),
-          (f"{self._output_field}_score", float),
-      ]
+      # Without an explicit Mapping output_type, flattened field names and
+      # types are unknown at pipeline construction time.
+      return None
     if self._output_type is not None:
       return [(self._output_field, _parse_type_spec(self._output_type))]
+    unwrap_pred = (
+        self._declarative_mode and
+        not self._provider._has_custom_postprocess and
+        getattr(self._provider, '_unwraps_prediction_result', True))
     inferred_type = (
-        Any if
-        (self._declarative_mode and not self._provider._has_custom_postprocess)
-        else self._provider.inference_output_type())
+        Any if unwrap_pred else self._provider.inference_output_type())
     return [(self._output_field, inferred_type)]
 
   def infer_output_type(self, input_type):
+    new_fields = self._output_fields_for_inference()
+    if new_fields is None:
+      return typehints.Any
     try:
       if isinstance(input_type, RowTypeConstraint):
         base_fields = list(input_type._fields)
@@ -785,7 +982,6 @@ class _YamlRunInferenceTransform(beam.PTransform):
       return typehints.Any
     if not base_fields:
       return typehints.Any
-    new_fields = self._output_fields_for_inference()
     new_names = {name for name, _ in new_fields}
     filtered_base = [(name, typ) for name, typ in base_fields
                      if name not in new_names]
@@ -795,7 +991,10 @@ class _YamlRunInferenceTransform(beam.PTransform):
     inferred_schema = self.infer_output_type(pcoll.element_type)
     underlying = self._provider.underlying_handler()
     unwrap_pred = (
-        self._declarative_mode and not self._provider._has_custom_postprocess)
+        self._declarative_mode and
+        not self._provider._has_custom_postprocess and
+        getattr(self._provider, '_unwraps_prediction_result', True))
+    convert_mappings = isinstance(self._output_type, Mapping)
 
     pre_pcoll = pcoll | "Preprocess" >> beam.Map(
         self._provider._preprocess_fn_internal())
@@ -807,7 +1006,8 @@ class _YamlRunInferenceTransform(beam.PTransform):
             postprocess_fn=self._provider._postprocess_fn,
             output_field=self._output_field,
             flatten_predictions=self._flatten_predictions,
-            unwrap_prediction_result=unwrap_pred))
+            unwrap_prediction_result=unwrap_pred,
+            convert_mappings=convert_mappings))
     if inferred_schema != typehints.Any:
       main_out.element_type = inferred_schema
     return main_out
@@ -842,8 +1042,10 @@ def _openai_embedding_vector(result) -> list[float]:
   return list(embedding)
 
 
+@ModelHandlerProvider.register_handler_type('OpenAI')
 @ModelHandlerProvider.register_handler_type('OpenAIModelHandler')
 class OpenAIModelHandlerProvider(ModelHandlerProvider):
+  _unwraps_prediction_result: bool = False
   # For each supported request type: the name of the openai_inference request
   # function to use, and the default postprocess function and its output type.
   _REQUEST_TYPES = {
@@ -859,13 +1061,15 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
       self,
       model_name: str,
       request_type: str,
-      preprocess: dict[str, str],
+      preprocess: Optional[dict[str, str]] = None,
       postprocess: Optional[dict[str, str]] = None,
       api_key_secret: Optional[str] = None,
       base_url: Optional[str] = None,
       min_batch_size: Optional[int] = None,
       max_batch_size: Optional[int] = None,
-      max_batch_duration_secs: Optional[int] = None):
+      max_batch_duration_secs: Optional[int] = None,
+      large_model: bool = False,
+      input_field: Optional[Union[str, list[str]]] = None):
     """
     ModelHandler for OpenAI models.
 
@@ -985,7 +1189,7 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
         max_batch_size=max_batch_size,
         max_batch_duration_secs=max_batch_duration_secs)
 
-    super().__init__(_handler, preprocess, postprocess)
+    super().__init__(_handler, preprocess, postprocess, input_field=input_field)
 
   @staticmethod
   def validate(model_handler_spec):
@@ -1174,11 +1378,29 @@ def run_inference(
             - [VertexAIModelHandlerJSON](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.VertexAIModelHandlerJSONProvider) # pylint: disable=line-too-long
             - [HuggingFacePipelineModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.HuggingFacePipelineModelHandlerProvider) # pylint: disable=line-too-long
             - [OpenAIModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.OpenAIModelHandlerProvider) # pylint: disable=line-too-long
+            - [CustomModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.CustomModelHandlerProvider) # pylint: disable=line-too-long
     inference_tag: The tag to use for the returned inference. Default is
       'inference'.
     inference_args: Extra arguments for models whose inference call requires
       extra parameters. Make sure to check the underlying ModelHandler docs to
       see which args are allowed.
+    provider: Declarative shorthand for the model handler type (e.g.
+      `'HuggingFacePipeline'`, `'VertexAI'`, `'OpenAI'`, `'Custom'`). Mutually
+      exclusive with `model_handler`.
+    model_config: Configuration dictionary for `provider`.
+    input_field: Input field name (or list of field names) to extract from each
+      input Row when `preprocess` is not specified.
+    output_field: Output field name for attaching the inference result (takes
+      precedence over `inference_tag`).
+    flatten_predictions: If true, flatten mapping/row prediction outputs into
+      `<output_field>_<key>` columns on the output Row.
+    output_type: Optional type specification (scalar type name or nested
+      mapping of field names to type names) for output schema inference.
+    min_batch_size: Minimum batch size for batching inputs before inference.
+    max_batch_size: Maximum batch size for batching inputs before inference.
+    max_batch_duration_secs: Maximum time in seconds to buffer a batch before
+      emitting in streaming pipelines.
+    large_model: If true, share the loaded model across worker processes.
 
   """
 
@@ -1224,7 +1446,9 @@ def run_inference(
   if not model_handler_provider_type:
     raise NotImplementedError(f'Unknown model handler type: {typ}.')
 
-  handler_cfg = dict(SafeLineLoader.strip_metadata(model_handler['config']))
+  raw_cfg = model_handler['config']
+  handler_cfg = (
+      dict(SafeLineLoader.strip_metadata(raw_cfg)) if raw_cfg else {})
   if input_field is not None and 'input_field' not in handler_cfg:
     handler_cfg['input_field'] = input_field
   if min_batch_size is not None and 'min_batch_size' not in handler_cfg:
@@ -1241,7 +1465,11 @@ def run_inference(
   model_handler_provider_type.validate(handler_cfg)
   model_handler_provider = ModelHandlerProvider.create_handler(normalized_spec)
 
-  target_output_field = str(output_field if output_field else inference_tag)
+  target_output_field = output_field if output_field else inference_tag
+  if not target_output_field:
+    raise ValueError(
+        "Must specify a non-empty 'output_field' or 'inference_tag' in "
+        "RunInference.")
 
   return pcoll | _YamlRunInferenceTransform(
       model_handler_provider=model_handler_provider,

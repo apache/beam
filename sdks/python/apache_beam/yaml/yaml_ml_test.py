@@ -759,6 +759,9 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
             input_field: comment_text
             output_field: sentiment
             flatten_predictions: true
+            output_type:
+              label: str
+              score: float
           ''')
       self.assertEqual(
           res.element_type,
@@ -784,6 +787,104 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
                   sentiment_score=0.15),
           ]),
       )
+
+  def test_declarative_flatten_without_output_type_and_nested_row_coder(self):
+    from apache_beam.typehints import typehints
+    from apache_beam.typehints.row_type import RowTypeConstraint
+    ml_opts = beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle', yaml_experimental_features=['ML'])
+    inputs = [beam.Row(id=1, text='hello')]
+    with beam.Pipeline(options=ml_opts) as p:
+      input_pcoll = p | beam.Create(inputs)
+      # Non-{label, score} dict with flatten_predictions=True and no output_type
+      # falls back to Any instead of fabricating _label/_score fields.
+      flat_custom = input_pcoll | 'FlatCustom' >> YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: 'lambda x: {"summary_text": x.upper()}'
+            input_field: text
+            output_field: summary
+            flatten_predictions: true
+          ''')
+      self.assertEqual(flat_custom.element_type, typehints.Any)
+      assert_that(
+          flat_custom,
+          equal_to([beam.Row(id=1, text='hello',
+                             summary_summary_text='HELLO')]),
+          label='CheckFlatCustom')
+
+      # Scalar output with flatten_predictions=True and no output_type.
+      flat_scalar = input_pcoll | 'FlatScalar' >> YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: 'lambda x, scale=2: len(x) * scale'
+            input_field: text
+            output_field: length
+            flatten_predictions: true
+          ''')
+      assert_that(
+          flat_scalar,
+          equal_to([beam.Row(id=1, text='hello', length=10)]),
+          label='CheckFlatScalar')
+
+      # Nested Mapping output_type recursively converts nested dicts to Row
+      # so RowCoder encodes without AttributeError.
+      nested = input_pcoll | 'NestedRow' >> YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: 'lambda x: {"meta": {"score": float(len(x))}}'
+            input_field: text
+            output_field: pred
+            output_type:
+              meta:
+                score: float
+          ''')
+      self.assertEqual(
+          nested.element_type,
+          RowTypeConstraint.from_fields([
+              ('id', int),
+              ('text', str),
+              (
+                  'pred',
+                  RowTypeConstraint.from_fields([(
+                      'meta', RowTypeConstraint.from_fields([('score', float)]))
+                                                 ])),
+          ]))
+      assert_that(
+          nested,
+          equal_to([
+              beam.Row(
+                  id=1, text='hello', pred=beam.Row(meta=beam.Row(score=5.0)))
+          ]),
+          label='CheckNestedRow')
+
+      # 1-element list outputs must NOT be unwrapped when flatten_predictions is
+      # False and output_type is not a Mapping (e.g. NER / token classification).
+      list_out = input_pcoll | 'ListOut' >> YamlTransform(
+          '''
+          type: RunInference
+          config:
+            provider: Custom
+            model_config:
+              inference_fn: 'lambda x: [{"entity": x}]'
+            input_field: text
+            output_field: entities
+          ''')
+      assert_that(
+          list_out,
+          equal_to([
+              beam.Row(id=1, text='hello', entities=[beam.Row(entity='hello')])
+          ]),
+          label='CheckListPreserved')
 
   def test_declarative_run_inference_output_type_and_overwrite(self):
     from apache_beam.typehints.row_type import RowTypeConstraint
@@ -922,21 +1023,31 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
       def validate_inference_args(self, inference_args):
         called['args'] = inference_args
 
+    # Real worker order: get_metrics_namespace() is called BEFORE
+    # set_environment_vars() and load_model().
     lazy = yaml_ml._LazyYamlModelHandler(_DummyHandler)
-    self.assertEqual(lazy.get_metrics_namespace(), 'RunInference')
+    self.assertEqual(lazy.get_metrics_namespace(), 'CustomNS')
     lazy.set_environment_vars()
     self.assertTrue(called['env'])
-    self.assertEqual(lazy.get_metrics_namespace(), 'CustomNS')
     self.assertEqual(lazy.get_num_bytes([1, 2]), 8)
     lazy.update_model_path('gs://new')
     self.assertEqual(called['path'], 'gs://new')
-    lazy.validate_inference_args({'a': 1})
+    model = lazy.load_model()
+    self.assertEqual(model, {'k': 1})
+    preds = list(lazy.run_inference(['in'], model, {'a': 1}))
     self.assertEqual(called['args'], {'a': 1})
-    boxed = lazy.load_model()
-    self.assertIsInstance(boxed, yaml_ml._WeakRefModelBox)
-    preds = list(lazy.run_inference(['in'], boxed))
     self.assertEqual(preds[0].inference, {'v': 1})
     self.assertIsNone(lazy.__getstate__()['_underlying'])
+
+    # Boundary input validations.
+    with self.assertRaises(ValueError):
+      yaml_ml._parse_type_spec('flaot')
+    with self.assertRaises(ValueError):
+      yaml_ml._make_input_field_preprocess_fn('')
+    with self.assertRaises(ValueError):
+      yaml_ml._make_input_field_preprocess_fn([])
+    with self.assertRaises(ValueError):
+      yaml_ml._make_input_field_preprocess_fn([''])
 
     with self.assertRaises(ValueError):
       yaml_ml.VertexAIModelHandlerJSONProvider.validate({})
@@ -949,6 +1060,18 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
       yaml_ml.HuggingFacePipelineModelHandlerProvider.validate({})
     with self.assertRaises(ValueError):
       yaml_ml.CustomModelHandlerProvider.validate({})
+    with self.assertRaises(ValueError):
+      yaml_ml.CustomModelHandlerProvider.validate({
+          'callable': 'foo', 'inference_fn': 'lambda x: x'
+      })
+    with self.assertRaises(ValueError):
+      yaml_ml.CustomModelHandlerProvider.validate({'path': 'a.py'})
+    with self.assertRaises(ValueError):
+      yaml_ml.CustomModelHandlerProvider.validate({
+          'inference_fn': 'lambda x: x', 'model_kwargs': {
+              'a': 1
+          }
+      })
 
     ml_opts = beam.options.pipeline_options.PipelineOptions(
         pickle_library='cloudpickle', yaml_experimental_features=['ML'])
@@ -962,6 +1085,140 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
                 model_handler={
                     'type': 'Custom', 'config': {}
                 }))
+    with self.assertRaisesRegex(ValueError, 'non-empty'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(x=1)])
+            | yaml_ml.run_inference(
+                provider='Custom',
+                model_config={'inference_fn': 'lambda x: x'},
+                input_field='x',
+                inference_tag=None))
+    with self.assertRaises(ValueError):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(x=1)])
+            | yaml_ml.run_inference(
+                model_handler={
+                    'type': 'Custom', 'config': None
+                }))
+
+  def test_custom_provider_lazy_script_model_kwargs_and_large_model(self):
+    import os
+    from typing import Optional
+
+    from apache_beam.typehints.row_type import RowTypeConstraint
+    ml_opts = beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle', yaml_experimental_features=['ML'])
+
+    # Verify Custom provider defers worker-only module imports during graph
+    # construction (path+name).
+    with tempfile.TemporaryDirectory() as tempdir:
+      script_path = os.path.join(tempdir, 'worker_handler.py')
+      with open(script_path, 'w', encoding='utf-8') as f:
+        f.write(
+            'import nonexistent_worker_ml_pkg\n'
+            'def build(scale=1):\n'
+            '  return None\n')
+      with test_utils.block_imports(
+          'nonexistent_worker_ml_pkg') as attempted_imports:
+        pipeline = beam.Pipeline(options=ml_opts)
+        _ = pipeline | YamlTransform(
+            f'''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {{x: 1}}
+              - type: RunInference
+                config:
+                  provider: Custom
+                  model_config:
+                    path: '{script_path}'
+                    name: build
+                    model_kwargs:
+                      scale: 3
+                  input_field: x
+                  output_field: y
+            ''')
+        beam.Pipeline.from_runner_api(
+            pipeline.to_runner_api(), pipeline.runner, pipeline.options)
+      self.assertEqual(attempted_imports, [])
+
+      # End-to-end execution with path+name factory, model_kwargs, and
+      # large_model=True with a non-weakrefable dict model.
+      runnable_script = os.path.join(tempdir, 'runnable_handler.py')
+      with open(runnable_script, 'w', encoding='utf-8') as f:
+        f.write(
+            'from apache_beam.ml.inference.base import ModelHandler\n'
+            'class _ScaleHandler(ModelHandler):\n'
+            '  def __init__(self, scale=1, large_model=False):\n'
+            '    super().__init__(large_model=large_model)\n'
+            '    self._scale = scale\n'
+            '  def load_model(self):\n'
+            '    return {"scale": self._scale}\n'
+            '  def run_inference(self, batch, model, inference_args=None):\n'
+            '    return [x * model["scale"] for x in batch]\n'
+            'def make_handler(scale=1, large_model=False):\n'
+            '  return _ScaleHandler(scale=scale, large_model=large_model)\n')
+      with beam.Pipeline(options=ml_opts) as p:
+        res = (
+            p
+            | beam.Create([beam.Row(x=2), beam.Row(x=5)])
+            | YamlTransform(
+                f'''
+                type: RunInference
+                config:
+                  provider: Custom
+                  model_config:
+                    path: '{runnable_script}'
+                    name: make_handler
+                    model_kwargs:
+                      scale: 4
+                  input_field: x
+                  output_field: y
+                  output_type: int
+                  large_model: true
+                '''))
+        assert_that(
+            res,
+            equal_to([beam.Row(x=2, y=8), beam.Row(x=5, y=20)]),
+            label='CheckLargeModelCustom')
+
+      # OpenAI declarative provider with input_field and large_model preserves
+      # typed output schema (Optional[str]) offline without importing openai.
+      with test_utils.block_imports('openai') as attempted_openai:
+        pipeline = beam.Pipeline(options=ml_opts)
+        out = pipeline | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {question: "What is Beam?"}
+              - type: RunInference
+                config:
+                  provider: OpenAI
+                  model_config:
+                    request_type: chat_completion
+                    model_name: gpt-4o-mini
+                  input_field: question
+                  output_field: answer
+                  large_model: true
+            ''')
+        self.assertEqual(
+            out.element_type,
+            RowTypeConstraint.from_fields([
+                ('question', str),
+                ('answer', Optional[str]),
+            ]))
+        beam.Pipeline.from_runner_api(
+            pipeline.to_runner_api(), pipeline.runner, pipeline.options)
+      self.assertEqual(attempted_openai, [])
 
   def test_openai_model_handler_does_not_use_openai(self):
     # openai should only be needed when executing the pipeline (for example, on
