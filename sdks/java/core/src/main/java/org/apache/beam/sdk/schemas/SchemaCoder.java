@@ -202,10 +202,10 @@ public class SchemaCoder<T> extends CustomCoder<T> {
   @Override
   public void verifyDeterministic()
       throws org.apache.beam.sdk.coders.Coder.NonDeterministicException {
-    verifyDeterministic(schema);
+    verifyDeterministic(this, schema);
   }
 
-  private void verifyDeterministic(Schema schema)
+  static void verifyDeterministic(Coder<?> coder, Schema schema)
       throws org.apache.beam.sdk.coders.Coder.NonDeterministicException {
 
     ImmutableList<Coder<?>> coders =
@@ -214,7 +214,7 @@ public class SchemaCoder<T> extends CustomCoder<T> {
             .map(SchemaCoderHelpers::coderForFieldType)
             .collect(ImmutableList.toImmutableList());
 
-    Coder.verifyDeterministic(this, "All fields must have deterministic encoding", coders);
+    Coder.verifyDeterministic(coder, "All fields must have deterministic encoding", coders);
   }
 
   @Override

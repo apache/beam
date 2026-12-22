@@ -63,12 +63,15 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.DoubleCoder;
+import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.RowWireCodec;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
@@ -708,7 +711,8 @@ public class DirectSchemaCoderTest {
         CoderException.class,
         () -> DirectSchemaCoderGenerator.enumConstantForOrdinal(Status.class, 99));
 
-    // Null elements inside non-nullable list/map throw CoderException identically.
+    // Null elements inside non-nullable list/map throw CoderException both directly and through
+    // generated direct coders (also exercising scratch-pool release in try/catch on exception).
     byte[] scratch = new byte[256];
     assertThrows(
         CoderException.class,
@@ -720,6 +724,47 @@ public class DirectSchemaCoderTest {
     assertThrows(
         CoderException.class,
         () -> RowWireCodec.packStringLongMap(nullValMap, scratch, 0, new ByteArrayOutputStream()));
+
+    SchemaCoder<NonNullCollectionPojo> collCoder =
+        registry.getSchemaCoder(NonNullCollectionPojo.class);
+    assertTrue(collCoder.hasDirectCoder());
+    NonNullCollectionPojo badList =
+        new NonNullCollectionPojo(Arrays.asList("ok", null), Collections.singletonMap("a", 1L));
+    assertThrows(CoderException.class, () -> encode(collCoder, badList));
+    NonNullCollectionPojo badMap =
+        new NonNullCollectionPojo(Collections.singletonList("ok"), nullValMap);
+    assertThrows(CoderException.class, () -> encode(collCoder, badMap));
+    // Verify subsequent valid encode on the same thread succeeds cleanly after scratch release.
+    NonNullCollectionPojo goodColl =
+        new NonNullCollectionPojo(Arrays.asList("x", "y"), Collections.singletonMap("k", 42L));
+    assertEquals(goodColl, collCoder.decode(new ByteArrayInputStream(encode(collCoder, goodColl))));
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class NonNullCollectionPojo {
+    public List<String> tags;
+    public Map<String, Long> counts;
+
+    public NonNullCollectionPojo() {}
+
+    public NonNullCollectionPojo(List<String> tags, Map<String, Long> counts) {
+      this.tags = tags;
+      this.counts = counts;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (!(o instanceof NonNullCollectionPojo)) {
+        return false;
+      }
+      NonNullCollectionPojo that = (NonNullCollectionPojo) o;
+      return Objects.equals(tags, that.tags) && Objects.equals(counts, that.counts);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(tags, counts);
+    }
   }
 
   private static class HiddenBase {
@@ -1848,6 +1893,60 @@ public class DirectSchemaCoderTest {
     assertEquals(ArrayList.class, decoded.doubles.getClass());
     assertEquals(ArrayList.class, decoded.items.getClass());
     assertEquals(listDirect.length, observeSize(listCoder, lp));
+
+    // Empty lists on ConcreteArrayListPojo.
+    ConcreteArrayListPojo emptyLp = new ConcreteArrayListPojo();
+    emptyLp.strings = new ArrayList<>();
+    emptyLp.ints = new ArrayList<>();
+    emptyLp.longs = new ArrayList<>();
+    emptyLp.doubles = new ArrayList<>();
+    emptyLp.items = new ArrayList<>();
+    byte[] emptyDirect = encode(listCoder, emptyLp);
+    byte[] emptyRow = encode(listRowCoder, listCoder.getToRowFunction().apply(emptyLp));
+    assertArrayEquals(emptyRow, emptyDirect);
+    ConcreteArrayListPojo emptyDecoded = listCoder.decode(new ByteArrayInputStream(emptyDirect));
+    assertEquals(emptyLp, emptyDecoded);
+    assertEquals(ArrayList.class, emptyDecoded.strings.getClass());
+    assertEquals(ArrayList.class, emptyDecoded.ints.getClass());
+    assertEquals(ArrayList.class, emptyDecoded.longs.getClass());
+    assertEquals(ArrayList.class, emptyDecoded.doubles.getClass());
+    assertEquals(ArrayList.class, emptyDecoded.items.getClass());
+
+    // Chunked-iterable (size = -1) wire encoding decoded into ConcreteArrayListPojo fields.
+    Schema listSchema = listCoder.getSchema();
+    SchemaCoder<NestedItem> nestedItemCoder = registry.getSchemaCoder(NestedItem.class);
+    ByteArrayOutputStream chunkedOut = new ByteArrayOutputStream();
+    VarInt.encode(listSchema.getFieldCount(), chunkedOut);
+    VarInt.encode(0, chunkedOut);
+    for (Schema.Field field : listSchema.getFields()) {
+      switch (field.getName()) {
+        case "strings":
+          IterableCoder.of(StringUtf8Coder.of()).encode(() -> lp.strings.iterator(), chunkedOut);
+          break;
+        case "ints":
+          IterableCoder.of(VarIntCoder.of()).encode(() -> lp.ints.iterator(), chunkedOut);
+          break;
+        case "longs":
+          IterableCoder.of(VarLongCoder.of()).encode(() -> lp.longs.iterator(), chunkedOut);
+          break;
+        case "doubles":
+          IterableCoder.of(DoubleCoder.of()).encode(() -> lp.doubles.iterator(), chunkedOut);
+          break;
+        case "items":
+          IterableCoder.of(nestedItemCoder).encode(() -> lp.items.iterator(), chunkedOut);
+          break;
+        default:
+          throw new AssertionError("Unexpected field: " + field.getName());
+      }
+    }
+    ConcreteArrayListPojo chunkedDecoded =
+        listCoder.decode(new ByteArrayInputStream(chunkedOut.toByteArray()));
+    assertEquals(lp, chunkedDecoded);
+    assertEquals(ArrayList.class, chunkedDecoded.strings.getClass());
+    assertEquals(ArrayList.class, chunkedDecoded.ints.getClass());
+    assertEquals(ArrayList.class, chunkedDecoded.longs.getClass());
+    assertEquals(ArrayList.class, chunkedDecoded.doubles.getClass());
+    assertEquals(ArrayList.class, chunkedDecoded.items.getClass());
   }
 
   @DefaultSchema(JavaFieldSchema.class)
@@ -2222,5 +2321,105 @@ public class DirectSchemaCoderTest {
     VarInt.encode(7, expectedReordered);
     StringUtf8Coder.of().encode("reordered", expectedReordered);
     assertArrayEquals(expectedReordered.toByteArray(), directChildBytes);
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class TwoNestedItemsPojo {
+    public NestedItem first;
+    public NestedItem second;
+
+    public TwoNestedItemsPojo() {}
+
+    public TwoNestedItemsPojo(NestedItem first, NestedItem second) {
+      this.first = first;
+      this.second = second;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (!(o instanceof TwoNestedItemsPojo)) {
+        return false;
+      }
+      TwoNestedItemsPojo that = (TwoNestedItemsPojo) o;
+      return Objects.equals(first, that.first) && Objects.equals(second, that.second);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(first, second);
+    }
+  }
+
+  private static class HiddenFluentToken {}
+
+  @DefaultSchema(JavaBeanSchema.class)
+  public static class HiddenFluentSetterReturnBean {
+    private String name;
+
+    public HiddenFluentSetterReturnBean() {}
+
+    public String getName() {
+      return name;
+    }
+
+    public HiddenFluentToken setName(String name) {
+      this.name = name;
+      return new HiddenFluentToken();
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (!(o instanceof HiddenFluentSetterReturnBean)) {
+        return false;
+      }
+      return Objects.equals(name, ((HiddenFluentSetterReturnBean) o).name);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(name);
+    }
+  }
+
+  @Test
+  public void testConflictingSameUuidInBatchTerminatesAndInaccessibleSetterReturnFallsBack()
+      throws Exception {
+    // 1. Two nested schemas in the same direct-coder tree sharing a UUID with conflicting
+    //    encodingPositions must terminate promptly (bounded retries) and fall back cleanly.
+    JavaFieldSchema pojoProvider = new JavaFieldSchema();
+    TypeDescriptor<NestedItem> itemTd = TypeDescriptor.of(NestedItem.class);
+    UUID conflictingUuid = UUID.randomUUID();
+
+    Schema childA = SerializableUtils.clone(pojoProvider.schemaFor(itemTd));
+    childA.setUUID(conflictingUuid);
+    childA.setEncodingPositions(ImmutableMap.of("label", 0, "qty", 1, "price", 2));
+
+    Schema childB = SerializableUtils.clone(pojoProvider.schemaFor(itemTd));
+    childB.setUUID(conflictingUuid);
+    childB.setEncodingPositions(ImmutableMap.of("price", 0, "qty", 1, "label", 2));
+
+    Schema outerSchema =
+        Schema.builder().addRowField("first", childA).addRowField("second", childB).build();
+    outerSchema.setUUID(UUID.randomUUID());
+
+    TypeDescriptor<TwoNestedItemsPojo> outerTd = TypeDescriptor.of(TwoNestedItemsPojo.class);
+    Coder<TwoNestedItemsPojo> direct =
+        DirectSchemaCoderGenerator.tryGenerate(
+            outerSchema,
+            outerTd,
+            pojoProvider.new ToRowWithValueGetters<>(outerSchema, outerTd),
+            pojoProvider.fromRowFunction(outerTd));
+    assertNull("Conflicting same-UUID nested schemas must fall back instead of looping", direct);
+
+    // 2. JavaBean whose fluent setter returns a private inaccessible class must fall back cleanly
+    //    before ByteBuddy codegen.
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<HiddenFluentSetterReturnBean> beanCoder =
+        registry.getSchemaCoder(HiddenFluentSetterReturnBean.class);
+    assertFalse(
+        "Fluent setter with inaccessible return type must fall back", beanCoder.hasDirectCoder());
+    HiddenFluentSetterReturnBean bean = new HiddenFluentSetterReturnBean();
+    bean.setName("hello");
+    assertEquals(bean, beanCoder.decode(new ByteArrayInputStream(encode(beanCoder, bean))));
   }
 }

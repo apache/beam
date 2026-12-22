@@ -105,6 +105,7 @@ import org.slf4j.LoggerFactory;
 public final class DirectSchemaCoderGenerator {
   private static final Logger LOG = LoggerFactory.getLogger(DirectSchemaCoderGenerator.class);
   private static final int MAX_DIRECT_FIELDS = 64;
+  private static final int MAX_COMMIT_ATTEMPTS = 8;
   private static final int MAX_CLASSES_PER_TYPE = 32;
 
   private static final String WIRE_CODEC = "org/apache/beam/sdk/coders/RowWireCodec";
@@ -155,7 +156,7 @@ public final class DirectSchemaCoderGenerator {
     protected final Schema schema;
     protected final SerializableFunction<Row, T> fromRowFunction;
     protected final Coder<?>[] subCoders;
-    // Lazily generated only if schema-evolution decode or verifyDeterministic is actually invoked.
+    // Lazily generated only if schema-evolution decode is actually invoked.
     private transient volatile @Nullable Coder<Row> fallbackRowCoder;
 
     protected DirectSchemaCoderBase(
@@ -176,7 +177,7 @@ public final class DirectSchemaCoderGenerator {
 
     @Override
     public void verifyDeterministic() throws NonDeterministicException {
-      getFallbackRowCoder().verifyDeterministic();
+      SchemaCoder.verifyDeterministic(this, schema);
     }
 
     protected final T decodeEvolved(int streamFieldCount, InputStream in) throws IOException {
@@ -477,7 +478,7 @@ public final class DirectSchemaCoderGenerator {
         || !typeDescriptor.equals(fromRow.getTypeDescriptor())) {
       return null;
     }
-    while (true) {
+    for (int attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
       Set<Class<?>> visited = new HashSet<>();
       List<RowCoderGenerator.EncodingPositionSnapshot> pendingSnapshots = new ArrayList<>();
       Coder<T> direct =
@@ -496,6 +497,7 @@ public final class DirectSchemaCoderGenerator {
         return direct;
       }
     }
+    return null;
   }
 
   @SuppressWarnings("unchecked")
@@ -744,7 +746,10 @@ public final class DirectSchemaCoderGenerator {
       } else {
         getter = info.getMethod();
         FieldValueTypeInformation sInfo = setterInfos.get(rowIndex);
-        if (getter == null || sInfo == null || !schemaField.getName().equals(sInfo.getName())) {
+        if (getter == null
+            || getter.getParameterCount() != 0
+            || sInfo == null
+            || !schemaField.getName().equals(sInfo.getName())) {
           return null;
         }
         setter = sInfo.getMethod();
@@ -754,6 +759,18 @@ public final class DirectSchemaCoderGenerator {
         if (!isSamePackageOrPublic(targetClass, getter.getDeclaringClass(), getter.getModifiers())
             || !isSamePackageOrPublic(
                 targetClass, setter.getDeclaringClass(), setter.getModifiers())) {
+          return null;
+        }
+        Class<?> setterReturnType = setter.getReturnType();
+        while (setterReturnType.isArray()) {
+          setterReturnType = setterReturnType.getComponentType();
+        }
+        if (!setterReturnType.isPrimitive()
+            && setterReturnType != void.class
+            && !isClassAccessibleFrom(
+                setterReturnType,
+                targetClass.getPackage(),
+                ReflectHelpers.findClassLoader(targetClass.getClassLoader()))) {
           return null;
         }
         memberClass = getter.getReturnType();
