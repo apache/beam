@@ -4760,29 +4760,25 @@ The `Filter` transform can be configured with a set of predicates, each one base
 which all predicates return true will pass the filter. For example the following
 {{< /paragraph >}}
 
-{{< highlight java >}}
-purchases.apply(Filter.create()
-    .whereFieldName("costCents", c -> c > 100 * 20)
-    .whereFieldName("shippingAddress.country", c -> c.equals("de")));
-{{< /highlight >}}
-
-{{< paragraph class="language-java">}}
-Will produce all purchases made from Germany with a purchase price of greater than twenty dollars.
-{{< /paragraph >}}
-
 {{< paragraph class="language-py" >}}
 In the Python SDK, use `beam.Filter` with a predicate over the row fields. For example, the following keeps purchases made from Germany with a purchase price of greater than twenty dollars:
 {{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, use `filter.Include` (from `github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/filter`) with a predicate registered in `init()`. For example:
+{{< /paragraph >}}
+
+{{< highlight java >}}
+purchases.apply(Filter.<Purchase>create()
+    .whereFieldName("costCents", (Long c) -> c > 100 * 20)
+    .whereFieldName("shippingAddress.country", (String c) -> c.equals("de")));
+{{< /highlight >}}
 
 {{< highlight py >}}
 purchases | beam.Filter(
     lambda row: row.cost_cents > 100 * 20 and
     row.shipping_address.country == 'de')
 {{< /highlight >}}
-
-{{< paragraph class="language-go" >}}
-In the Go SDK, use `filter.Include` with a predicate registered in `init()`. For example:
-{{< /paragraph >}}
 
 {{< highlight go >}}
 func isGermanPurchaseOver20Dollars(p Purchase) bool {
@@ -4795,6 +4791,10 @@ func init() {
 
 filtered := filter.Include(s, purchases, isGermanPurchaseOver20Dollars)
 {{< /highlight >}}
+
+{{< paragraph class="language-java">}}
+Will produce all purchases made from Germany with a purchase price of greater than twenty dollars.
+{{< /paragraph >}}
 
 ##### **Adding fields to a schema**
 
@@ -4811,22 +4811,20 @@ syntax, including nested fields inside arrays or map values.
 For example, the following application
 {{< /paragraph >}}
 
+{{< paragraph class="language-py" >}}
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the output keeps concrete field types instead of falling back to `Any`. Register the class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
+
 {{< highlight java >}}
 purchases.apply(AddFields.<PurchasePojo>create()
     .field("timeOfDaySeconds", FieldType.INT32)
     .field("shippingAddress.deliveryNotes", FieldType.STRING)
     .field("transactions.isFlagged", FieldType.BOOLEAN, false));
 {{< /highlight >}}
-
-{{< paragraph class="language-java">}}
-Results in a `PCollection` with an expanded schema. All of the rows and fields of the input, but also with the specified
-fields added to the schema. All resulting rows will have null values filled in for the **timeOfDaySeconds** and the
-**shippingAddress.deliveryNotes** fields, and a false value filled in for the **transactions.isFlagged** field.
-{{< /paragraph >}}
-
-{{< paragraph class="language-py" >}}
-In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the new fields get concrete types instead of `Any`. Register the class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
-{{< /paragraph >}}
 
 {{< highlight py >}}
 class PurchaseWithCurrency(typing.NamedTuple):
@@ -4853,14 +4851,6 @@ def add_currency(row: Purchase) -> PurchaseWithCurrency:
 augmented = purchases | 'AddFields' >> beam.Map(add_currency)
 {{< /highlight >}}
 
-{{< paragraph class="language-py" >}}
-When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types. With a `typing.NamedTuple` input such as `Purchase`, map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
-{{< /paragraph >}}
-
-{{< paragraph class="language-go" >}}
-In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
-{{< /paragraph >}}
-
 {{< highlight go >}}
 type PurchaseWithCurrency struct {
   UserID          string          `beam:"userId"`
@@ -4885,6 +4875,16 @@ func init() {
 augmented := beam.ParDo(s, addCurrency, purchases)
 {{< /highlight >}}
 
+{{< paragraph class="language-java">}}
+Results in a `PCollection` with an expanded schema. All of the rows and fields of the input, but also with the specified
+fields added to the schema. All resulting rows will have null values filled in for the **timeOfDaySeconds** and the
+**shippingAddress.deliveryNotes** fields, and a false value filled in for the **transactions.isFlagged** field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types. With a `typing.NamedTuple` input such as `Purchase`, map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
+{{< /paragraph >}}
+
 ##### **Removing fields from a schema**
 
 You can remove top-level or nested fields from a schema.
@@ -4899,17 +4899,17 @@ syntax.
 For example, the following snippet
 {{< /paragraph >}}
 
-{{< highlight java >}}
-purchases.apply(DropFields.fields("userId", "shippingAddress.streetAddress"));
-{{< /highlight >}}
-
-{{< paragraph class="language-java">}}
-Results in a copy of the input with those two fields and their corresponding values removed.
-{{< /paragraph >}}
-
 {{< paragraph class="language-py" >}}
 In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). Register each new `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
+
+{{< highlight java >}}
+purchases.apply(DropFields.fields("userId", "shippingAddress.streetAddress"));
+{{< /highlight >}}
 
 {{< highlight py >}}
 class ShippingAddressWithoutStreet(typing.NamedTuple):
@@ -4942,14 +4942,6 @@ def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
 dropped = purchases | beam.Map(drop_user_and_street)
 {{< /highlight >}}
 
-{{< paragraph class="language-py" >}}
-The nested `ShippingAddressWithoutStreet` rebuilds `shipping_address` without its `street_address` field.
-{{< /paragraph >}}
-
-{{< paragraph class="language-go" >}}
-In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
-{{< /paragraph >}}
-
 {{< highlight go >}}
 type PurchaseWithoutUser struct {
   ItemID          int64           `beam:"itemId"`
@@ -4972,6 +4964,14 @@ func init() {
 dropped := beam.ParDo(s, dropUser, purchases)
 {{< /highlight >}}
 
+{{< paragraph class="language-java">}}
+Results in a copy of the input with those two fields and their corresponding values removed.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+The nested `ShippingAddressWithoutStreet` rebuilds `shipping_address` without its `street_address` field.
+{{< /paragraph >}}
+
 {{< paragraph class="language-go" >}}
 To drop a nested field as well, define a nested target struct that omits that field and use it as the field type in the outer target struct. For example, a `ShippingAddressWithoutStreet` struct without `StreetAddress` used as the `ShippingAddress` field type in `PurchaseWithoutUser` drops `shippingAddress.streetAddress` together with `userId`.
 {{< /paragraph >}}
@@ -4992,20 +4992,19 @@ renamed using the field-selection syntax.
 For example, the following snippet
 {{< /paragraph >}}
 
-{{< highlight java >}}
-purchases.apply(RenameFields.<PurchasePojo>create()
-  .rename("userId", "userIdentifier")
-  .rename("shippingAddress.streetAddress", "shippingAddress.street"));
-{{< /highlight >}}
-
-{{< paragraph class="language-java">}}
-Results in the same set of unmodified input elements, however the schema on the PCollection has been changed to rename
-**userId** to **userIdentifier** and **shippingAddress.streetAddress** to **shippingAddress.street**.
-{{< /paragraph >}}
-
 {{< paragraph class="language-py" >}}
 In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
+
+{{< highlight java >}}
+purchases.apply(RenameFields.<PurchasePojo>create()
+  .rename("userId", "userIdentifier")
+  .rename("shippingAddress.streetAddress", "street"));
+{{< /highlight >}}
 
 {{< highlight py >}}
 class RenamedPurchase(typing.NamedTuple):
@@ -5027,14 +5026,6 @@ def rename_user(row: Purchase) -> RenamedPurchase:
 
 renamed = purchases | beam.Map(rename_user)
 {{< /highlight >}}
-
-{{< paragraph class="language-py" >}}
-Nested fields can be renamed by defining a nested `typing.NamedTuple` with the new field names and rebuilding it inside the map function.
-{{< /paragraph >}}
-
-{{< paragraph class="language-go" >}}
-In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
-{{< /paragraph >}}
 
 {{< highlight go >}}
 type RenamedPurchase struct {
@@ -5059,19 +5050,99 @@ func init() {
 renamed := beam.ParDo(s, renamePurchase, purchases)
 {{< /highlight >}}
 
+{{< paragraph class="language-java">}}
+Results in the same set of unmodified input elements, however the schema on the PCollection has been changed to rename
+**userId** to **userIdentifier** and **shippingAddress.streetAddress** to **shippingAddress.street**.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+Nested fields can be renamed by defining a nested `typing.NamedTuple` with the new field names and rebuilding it inside the map function.
+{{< /paragraph >}}
+
 ##### **Converting between types**
 
-Beam can convert between types that have equivalent schemas.
+You can convert records between types that have equivalent schemas (automatically via `Convert` in Java, or by mapping elements explicitly in Python and Go).
 
 {{< paragraph class="language-java">}}
 As mentioned, Beam can automatically convert between different Java types, as long as those types have equivalent
 schemas. One way to do this is by using the `Convert` transform, as follows.
 {{< /paragraph >}}
 
+{{< paragraph class="language-py" >}}
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses and `value_rows` is a `PCollection` of single-field rows:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define the target struct and use `beam.ParDo` with a named function registered in `init()` to map one struct type to another. For example:
+{{< /paragraph >}}
+
 {{< highlight java >}}
 PCollection<PurchaseBean> purchaseBeans = readPurchasesAsBeans();
 PCollection<PurchasePojo> pojoPurchases =
     purchaseBeans.apply(Convert.to(PurchasePojo.class));
+{{< /highlight >}}
+
+{{< highlight py >}}
+import dataclasses
+
+class PurchasePojo(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+beam.coders.registry.register_row(PurchasePojo)
+
+def to_purchase_pojo(row: Purchase) -> PurchasePojo:
+  return PurchasePojo(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+pojo_purchases = purchases | beam.Map(to_purchase_pojo)
+
+@dataclasses.dataclass
+class PurchaseRecord:
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+purchase_rows = purchase_dataclasses | beam.Map(
+    lambda row: beam.Row(
+        user_id=row.user_id,
+        item_id=row.item_id,
+        shipping_address=row.shipping_address,
+        cost_cents=row.cost_cents,
+        transactions=row.transactions))
+longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
+{{< /highlight >}}
+
+{{< highlight go >}}
+type PurchasePojo struct {
+  UserID          string          `beam:"userId"`
+  ItemID          int64           `beam:"itemId"`
+  ShippingAddress ShippingAddress `beam:"shippingAddress"`
+  Cost            int64           `beam:"cost"`
+  Transactions    []Transaction   `beam:"transactions"`
+}
+
+func toPurchasePojo(p Purchase) PurchasePojo {
+  return PurchasePojo{
+    UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
+    Cost: p.Cost, Transactions: p.Transactions,
+  }
+}
+
+func init() {
+  register.Function1x1(toPurchasePojo)
+}
+
+pojoPurchases := beam.ParDo(s, toPurchasePojo, purchases)
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -5102,66 +5173,6 @@ PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
 In all cases, type checking is done at pipeline graph construction, and if the types do not match the schema then the
 pipeline will fail to launch.
 {{< /paragraph >}}
-
-{{< paragraph class="language-py" >}}
-The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation, map to `beam.Row` with explicit keyword arguments; the field types are preserved when the input is a `beam.Row` or dataclass, while mapping from a `NamedTuple` leaves them as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type. For example, if `rows` is a `PCollection` of purchase `beam.Row`s and `value_rows` is a `PCollection` of single-field rows:
-{{< /paragraph >}}
-
-{{< highlight py >}}
-class PurchasePojo(typing.NamedTuple):
-  user_id: str
-  item_id: int
-  shipping_address: ShippingAddress
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-
-beam.coders.registry.register_row(PurchasePojo)
-
-def to_purchase_pojo(row: Purchase) -> PurchasePojo:
-  return PurchasePojo(
-      user_id=row.user_id,
-      item_id=row.item_id,
-      shipping_address=row.shipping_address,
-      cost_cents=row.cost_cents,
-      transactions=row.transactions)
-
-pojo_purchases = purchases | beam.Map(to_purchase_pojo)
-purchase_rows = rows | beam.Map(
-    lambda row: beam.Row(
-        user_id=row.user_id,
-        item_id=row.item_id,
-        shipping_address=row.shipping_address,
-        cost_cents=row.cost_cents,
-        transactions=row.transactions))
-longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
-{{< /highlight >}}
-
-{{< paragraph class="language-go" >}}
-In the Go SDK, define the target struct and use `beam.ParDo` with a named function registered in `init()` to map one struct type to another. For example:
-{{< /paragraph >}}
-
-{{< highlight go >}}
-type PurchasePojo struct {
-  UserID          string          `beam:"userId"`
-  ItemID          int64           `beam:"itemId"`
-  ShippingAddress ShippingAddress `beam:"shippingAddress"`
-  Cost            int64           `beam:"cost"`
-  Transactions    []Transaction   `beam:"transactions"`
-}
-
-func toPurchasePojo(p Purchase) PurchasePojo {
-  return PurchasePojo{
-    UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
-    Cost: p.Cost, Transactions: p.Transactions,
-  }
-}
-
-func init() {
-  register.Function1x1(toPurchasePojo)
-}
-
-pojoPurchases := beam.ParDo(s, toPurchasePojo, purchases)
-{{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
 For a schema'd struct, a `beam.ParDo` that returns a single field extracts that field, for example:
