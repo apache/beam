@@ -212,47 +212,64 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
 
     @SuppressWarnings({"unchecked", "nullness"})
-    private boolean tryAddDirectWindowedElementRunner(Context context) throws IOException {
+    private boolean tryAddDirectWindowedElementRunner(Context context) {
       PTransform pTransform = context.getPTransform();
       if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(pTransform.getSpec().getUrn())
+          || pTransform.getInputsCount() != 1
           || pTransform.getOutputsCount() != 1) {
         return false;
       }
-      ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
-      if (!payload.getSideInputsMap().isEmpty()
-          || !payload.getStateSpecsMap().isEmpty()
-          || !payload.getTimerFamilySpecsMap().isEmpty()
-          || payload.getRequestsFinalization()) {
-        return false;
-      }
-      DoFn<?, ?> fn = ParDoTranslation.getDoFn(payload);
-      if (!(fn instanceof DirectWindowedElementFn)) {
-        return false;
-      }
-      DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
-      if (sig.processElement().observesWindow()
-          || sig.processElement().isSplittable()
-          || sig.setup() != null
-          || sig.startBundle() != null
-          || sig.finishBundle() != null
-          || sig.teardown() != null
-          || sig.onWindowExpiration() != null) {
-        return false;
-      }
-      RehydratedComponents rehydrated =
-          RehydratedComponents.forComponents(context.getComponents())
-              .withPipeline(Pipeline.create());
-      TupleTag<?> mainOutputTag = ParDoTranslation.getMainOutputTag(payload);
-      String outPCollectionId = pTransform.getOutputsMap().get(mainOutputTag.getId());
-      if (outPCollectionId == null) {
+      final DoFn<?, ?> fn;
+      final String outPCollectionId;
+      final Coder<?> rawOutCoder;
+      try {
+        ParDoPayload payload = ParDoPayload.parseFrom(pTransform.getSpec().getPayload());
+        if (!payload.getSideInputsMap().isEmpty()
+            || !payload.getStateSpecsMap().isEmpty()
+            || !payload.getTimerFamilySpecsMap().isEmpty()
+            || !payload.getOnWindowExpirationTimerFamilySpec().isEmpty()
+            || !payload.getRestrictionCoderId().isEmpty()
+            || payload.getRequestsFinalization()) {
+          return false;
+        }
+        fn = ParDoTranslation.getDoFn(payload);
+        if (!(fn instanceof DirectWindowedElementFn)) {
+          return false;
+        }
+        DoFnSignature sig = DoFnSignatures.signatureForDoFn(fn);
+        if (sig.processElement().observesWindow()
+            || sig.processElement().isSplittable()
+            || !sig.stateDeclarations().isEmpty()
+            || !sig.timerDeclarations().isEmpty()
+            || !sig.timerFamilyDeclarations().isEmpty()
+            || sig.setup() != null
+            || sig.startBundle() != null
+            || sig.finishBundle() != null
+            || sig.teardown() != null
+            || sig.onWindowExpiration() != null) {
+          return false;
+        }
+        TupleTag<?> mainOutputTag = ParDoTranslation.getMainOutputTag(payload);
+        outPCollectionId = pTransform.getOutputsMap().get(mainOutputTag.getId());
+        if (outPCollectionId == null) {
+          return false;
+        }
+        PCollection outPCollection =
+            context.getComponents().getPcollectionsMap().get(outPCollectionId);
+        if (outPCollection == null) {
+          return false;
+        }
+        RehydratedComponents rehydrated =
+            RehydratedComponents.forComponents(context.getComponents())
+                .withPipeline(Pipeline.create());
+        rawOutCoder = rehydrated.getCoder(outPCollection.getCoderId());
+      } catch (IOException e) {
         return false;
       }
       Coder<?> outCoder =
-          rehydrated.getCoder(
-              context.getComponents().getPcollectionsOrThrow(outPCollectionId).getCoderId());
-      if (outCoder instanceof WindowedValueCoder) {
-        outCoder = ((WindowedValueCoder<?>) outCoder).getValueCoder();
-      }
+          (rawOutCoder instanceof WindowedValueCoder)
+              ? ((WindowedValueCoder<?>) rawOutCoder).getValueCoder()
+              : rawOutCoder;
       if (outCoder instanceof SchemaCoder) {
         return false;
       }
@@ -267,8 +284,10 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           inPCollectionId,
           (WindowedValue<InputT> elem) -> {
             io.opentelemetry.context.Context otel = elem.getOpenTelemetryContext();
-            if (otel != null && otel != io.opentelemetry.context.Context.current()) {
-              try (Scope ignored = otel.makeCurrent()) {
+            io.opentelemetry.context.Context desiredOtel =
+                otel != null ? otel : io.opentelemetry.context.Context.root();
+            if (desiredOtel != io.opentelemetry.context.Context.current()) {
+              try (Scope ignored = desiredOtel.makeCurrent()) {
                 invokeDirectElementFn(directFn, elem, downstream);
               }
             } else {
@@ -285,12 +304,12 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
           && !(curOtel == io.opentelemetry.context.Context.root() && elemOtel == null);
     }
 
-    private void invokeDirectElementFn(
-        DirectWindowedElementFn<InputT, OutputT> directFn,
-        WindowedValue<InputT> elem,
-        FnDataReceiver<WindowedValue<OutputT>> downstream)
+    private static <InT, OutT> void invokeDirectElementFn(
+        DirectWindowedElementFn<InT, OutT> directFn,
+        WindowedValue<InT> elem,
+        FnDataReceiver<WindowedValue<OutT>> downstream)
         throws Exception {
-      WindowedValue<OutputT> out;
+      WindowedValue<OutT> out;
       try {
         out = directFn.processElementDirect(elem);
       } catch (OutOfMemoryError oom) {
@@ -302,7 +321,10 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
         return;
       }
       if (hasChangedOtel(elem)) {
-        out = WindowedValues.builder(out).build();
+        out =
+            (WindowedValues.singleWindowOrNull(out) == null && out.getWindows().isEmpty())
+                ? out
+                : WindowedValues.ofWithCurrentContext(out, out.getValue());
       }
       downstream.accept(out);
     }
