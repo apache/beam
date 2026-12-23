@@ -627,8 +627,12 @@ func (m *boundedTrie) accumulate(pyld []byte) error {
 		inBound = defaultBoundedTrieBound
 	}
 	if incoming.GetRoot() == nil && len(incoming.GetSingleton()) == 0 {
-		if m.root == nil && len(m.singleton) == 0 && m.bound == 0 {
-			m.bound = inBound
+		if m.root == nil && len(m.singleton) == 0 {
+			if m.bound == 0 {
+				m.bound = inBound
+			} else {
+				m.bound = ordMin(m.bound, inBound)
+			}
 		}
 		return nil
 	}
@@ -691,21 +695,79 @@ type histogramInt64 struct {
 	bucketCounts  []int64
 }
 
+func histogramNumBuckets(opts *pipepb.HistogramValue_BucketOptions) (int, bool) {
+	if opts == nil {
+		return 0, false
+	}
+	switch bt := opts.GetBucketType().(type) {
+	case *pipepb.HistogramValue_BucketOptions_Linear_:
+		if bt.Linear == nil || bt.Linear.GetNumberOfBuckets() <= 0 || bt.Linear.GetWidth() <= 0 ||
+			math.IsNaN(bt.Linear.GetWidth()) || math.IsInf(bt.Linear.GetWidth(), 0) ||
+			math.IsNaN(bt.Linear.GetStart()) || math.IsInf(bt.Linear.GetStart(), 0) {
+			return 0, false
+		}
+		return int(bt.Linear.GetNumberOfBuckets()), true
+	case *pipepb.HistogramValue_BucketOptions_Exponential:
+		if bt.Exponential == nil || bt.Exponential.GetNumberOfBuckets() <= 0 {
+			return 0, false
+		}
+		return int(bt.Exponential.GetNumberOfBuckets()), true
+	default:
+		return 0, false
+	}
+}
+
+func bucketOptionsEqual(a, b *pipepb.HistogramValue_BucketOptions) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	switch at := a.GetBucketType().(type) {
+	case *pipepb.HistogramValue_BucketOptions_Linear_:
+		bt, ok := b.GetBucketType().(*pipepb.HistogramValue_BucketOptions_Linear_)
+		if !ok || at.Linear == nil || bt.Linear == nil {
+			return false
+		}
+		return at.Linear.GetNumberOfBuckets() == bt.Linear.GetNumberOfBuckets() &&
+			at.Linear.GetWidth() == bt.Linear.GetWidth() &&
+			at.Linear.GetStart() == bt.Linear.GetStart()
+	case *pipepb.HistogramValue_BucketOptions_Exponential:
+		bt, ok := b.GetBucketType().(*pipepb.HistogramValue_BucketOptions_Exponential)
+		if !ok || at.Exponential == nil || bt.Exponential == nil {
+			return false
+		}
+		return at.Exponential.GetNumberOfBuckets() == bt.Exponential.GetNumberOfBuckets() &&
+			at.Exponential.GetScale() == bt.Exponential.GetScale()
+	default:
+		return false
+	}
+}
+
 func (m *histogramInt64) accumulate(pyld []byte) error {
 	var incoming pipepb.HistogramValue
 	if err := proto.Unmarshal(pyld, &incoming); err != nil {
 		return err
 	}
-	if opts := incoming.GetBucketOptions(); opts != nil {
-		if m.bucketOptions == nil {
-			m.bucketOptions = proto.Clone(opts).(*pipepb.HistogramValue_BucketOptions)
-		} else if !proto.Equal(m.bucketOptions, opts) {
-			slog.Warn("ignoring histogram update with mismatched bucket options")
+	opts := incoming.GetBucketOptions()
+	inCounts := incoming.GetBucketCounts()
+	numBuckets, ok := histogramNumBuckets(opts)
+	if !ok {
+		if incoming.GetCount() == 0 && len(inCounts) == 0 && (opts == nil || opts.GetBucketType() == nil) {
 			return nil
 		}
+		slog.Warn("ignoring histogram update with missing or invalid bucket options")
+		return nil
+	}
+	if len(inCounts) > numBuckets {
+		slog.Warn("ignoring histogram update with bucket counts exceeding number of buckets")
+		return nil
+	}
+	if m.bucketOptions == nil {
+		m.bucketOptions = proto.Clone(opts).(*pipepb.HistogramValue_BucketOptions)
+	} else if !bucketOptionsEqual(m.bucketOptions, opts) {
+		slog.Warn("ignoring histogram update with mismatched bucket options")
+		return nil
 	}
 	m.count += incoming.GetCount()
-	inCounts := incoming.GetBucketCounts()
 	if len(inCounts) > len(m.bucketCounts) {
 		extended := make([]int64, len(inCounts))
 		copy(extended, m.bucketCounts)

@@ -168,196 +168,70 @@ func Test_metricsStore_ContributeMetrics(t *testing.T) {
 				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_SET_STRING, []byte{0, 0, 0, 1, 1, 63}),
 			},
 		}, {
-			name: "boundedTrieSingleton",
-			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{Singleton: []string{"root", "seg"}})},
-			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, &pipepb.BoundedTrie{
-					Bound:     100,
-					Singleton: []string{"root", "seg"},
-				})),
-			},
+			name:     "boundedTrieSingleton",
+			input:    []map[string][]byte{{"a": mustMarshal(t, trieSingle(0, "root", "seg"))}},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+			want:     []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, trieSingle(100, "root", "seg")))},
 		}, {
 			name: "boundedTrieMergeSingletons",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{Bound: 100, Singleton: []string{"root", "a"}})},
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{Bound: 100, Singleton: []string{"root", "b"}})},
+				{"a": mustMarshal(t, trieSingle(100, "root", "a"))},
+				{"a": mustMarshal(t, trieSingle(100, "root", "b"))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 100,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"root": {
-								Children: map[string]*pipepb.BoundedTrieNode{
-									"a": {},
-									"b": {},
-								},
-							},
-						},
-					},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+			want: []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t,
+				trieRoot(100, trieMap{"root": trieNode(trieMap{"a": trieLeaf, "b": trieLeaf})}),
+			))},
 		}, {
 			name: "boundedTrieMergeRoots",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 100,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Children: map[string]*pipepb.BoundedTrieNode{"b": {}}},
-							"d": {},
-						},
-					},
-				})},
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 80,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Children: map[string]*pipepb.BoundedTrieNode{"c": {}}},
-							"e": {Children: map[string]*pipepb.BoundedTrieNode{"f": {}}},
-						},
-					},
-				})},
+				{"a": mustMarshal(t, trieRoot(100, trieMap{"a": trieNode(trieMap{"b": trieLeaf}), "d": trieLeaf}))},
+				{"a": mustMarshal(t, trieRoot(80, trieMap{"a": trieNode(trieMap{"c": trieLeaf}), "e": trieNode(trieMap{"f": trieLeaf})}))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 80,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Children: map[string]*pipepb.BoundedTrieNode{"b": {}, "c": {}}},
-							"d": {},
-							"e": {Children: map[string]*pipepb.BoundedTrieNode{"f": {}}},
-						},
-					},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+			want: []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t,
+				trieRoot(80, trieMap{
+					"a": trieNode(trieMap{"b": trieLeaf, "c": trieLeaf}),
+					"d": trieLeaf,
+					"e": trieNode(trieMap{"f": trieLeaf}),
+				}),
+			))},
 		}, {
 			name: "boundedTrieTruncated",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 100,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Truncated: true},
-							"b": {Children: map[string]*pipepb.BoundedTrieNode{"x": {}, "y": {}}},
-						},
-					},
-				})},
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 100,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Children: map[string]*pipepb.BoundedTrieNode{"z": {}}},
-							"b": {Truncated: true},
-							"c": {},
-						},
-					},
-				})},
+				{"a": mustMarshal(t, trieRoot(100, trieMap{"a": trieTrunc, "b": trieNode(trieMap{"x": trieLeaf, "y": trieLeaf})}))},
+				{"a": mustMarshal(t, trieRoot(100, trieMap{"a": trieNode(trieMap{"z": trieLeaf}), "b": trieTrunc, "c": trieLeaf}))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 100,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Truncated: true},
-							"b": {Truncated: true},
-							"c": {},
-						},
-					},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+			want: []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t,
+				trieRoot(100, trieMap{"a": trieTrunc, "b": trieTrunc, "c": trieLeaf}),
+			))},
 		}, {
 			name: "boundedTrieTrim",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 2,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Children: map[string]*pipepb.BoundedTrieNode{"x": {}, "y": {}}},
-						},
-					},
-				})},
-				{"a": mustMarshal(t, &pipepb.BoundedTrie{
-					Bound:     2,
-					Singleton: []string{"b", "z"},
-				})},
+				{"a": mustMarshal(t, trieRoot(2, trieMap{"a": trieNode(trieMap{"x": trieLeaf, "y": trieLeaf})}))},
+				{"a": mustMarshal(t, trieSingle(2, "b", "z"))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t, &pipepb.BoundedTrie{
-					Bound: 2,
-					Root: &pipepb.BoundedTrieNode{
-						Children: map[string]*pipepb.BoundedTrieNode{
-							"a": {Truncated: true},
-							"b": {Children: map[string]*pipepb.BoundedTrieNode{"z": {}}},
-						},
-					},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+			want: []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, mustMarshal(t,
+				trieRoot(2, trieMap{"a": trieTrunc, "b": trieNode(trieMap{"z": trieLeaf})}),
+			))},
 		}, {
 			name: "histogramLinear",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(3),
-					BucketOptions: linearBuckets(0, 10, 4),
-					BucketCounts:  []int64{1, 2},
-				})},
-				{"a": mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(4),
-					BucketOptions: linearBuckets(0, 10, 4),
-					BucketCounts:  []int64{0, 1, 2, 1},
-				})},
+				{"a": mustMarshal(t, histVal(3, linearBuckets(0, 10, 4), 1, 2))},
+				{"a": mustMarshal(t, histVal(4, linearBuckets(0, 10, 4), 0, 1, 2, 1))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM, mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(7),
-					BucketOptions: linearBuckets(0, 10, 4),
-					BucketCounts:  []int64{1, 3, 2, 1},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM)},
+			want:     []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM, mustMarshal(t, histVal(7, linearBuckets(0, 10, 4), 1, 3, 2, 1)))},
 		}, {
 			name: "histogramExponential",
 			input: []map[string][]byte{
-				{"a": mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(2),
-					BucketOptions: exponentialBuckets(1, 3),
-					BucketCounts:  []int64{1, 1, 0},
-				})},
-				{"a": mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(5),
-					BucketOptions: exponentialBuckets(1, 3),
-					BucketCounts:  []int64{2, 0, 3},
-				})},
+				{"a": mustMarshal(t, histVal(2, exponentialBuckets(1, 3), 1, 1, 0))},
+				{"a": mustMarshal(t, histVal(5, exponentialBuckets(1, 3), 2, 0, 3))},
 			},
-			shortIDs: map[string]*pipepb.MonitoringInfo{
-				"a": makeInfo(pipepb.MonitoringInfoSpecs_API_REQUEST_LATENCIES),
-			},
-			want: []*pipepb.MonitoringInfo{
-				makeInfoWBytes(pipepb.MonitoringInfoSpecs_API_REQUEST_LATENCIES, mustMarshal(t, &pipepb.HistogramValue{
-					Count:         proto.Int64(7),
-					BucketOptions: exponentialBuckets(1, 3),
-					BucketCounts:  []int64{3, 1, 3},
-				})),
-			},
+			shortIDs: map[string]*pipepb.MonitoringInfo{"a": makeInfo(pipepb.MonitoringInfoSpecs_API_REQUEST_LATENCIES)},
+			want:     []*pipepb.MonitoringInfo{makeInfoWBytes(pipepb.MonitoringInfoSpecs_API_REQUEST_LATENCIES, mustMarshal(t, histVal(7, exponentialBuckets(1, 3), 3, 1, 3)))},
 		},
 	}
 
@@ -666,149 +540,208 @@ func exponentialBuckets(scale, numBuckets int32) *pipepb.HistogramValue_BucketOp
 	}
 }
 
+type trieMap = map[string]*pipepb.BoundedTrieNode
+
+var (
+	trieLeaf  = &pipepb.BoundedTrieNode{}
+	trieTrunc = &pipepb.BoundedTrieNode{Truncated: true}
+)
+
+func trieNode(children trieMap) *pipepb.BoundedTrieNode {
+	return &pipepb.BoundedTrieNode{Children: children}
+}
+
+func trieRoot(bound int32, children trieMap) *pipepb.BoundedTrie {
+	return &pipepb.BoundedTrie{Bound: bound, Root: trieNode(children)}
+}
+
+func trieSingle(bound int32, segs ...string) *pipepb.BoundedTrie {
+	return &pipepb.BoundedTrie{Bound: bound, Singleton: segs}
+}
+
+func histVal(count int64, opts *pipepb.HistogramValue_BucketOptions, counts ...int64) *pipepb.HistogramValue {
+	return &pipepb.HistogramValue{Count: proto.Int64(count), BucketOptions: opts, BucketCounts: counts}
+}
+
+func assertSingleMetric(t *testing.T, ms *metricsStore, dur durability, want proto.Message) {
+	t.Helper()
+	got := ms.Results(dur)
+	if len(got) != 1 {
+		t.Fatalf("Results(%v) len = %d, want 1", dur, len(got))
+	}
+	actual := want.ProtoReflect().New().Interface()
+	if err := proto.Unmarshal(got[0].GetPayload(), actual); err != nil {
+		t.Fatalf("proto.Unmarshal failed: %v", err)
+	}
+	if diff := cmp.Diff(want, actual, protocmp.Transform()); diff != "" {
+		t.Fatalf("metric payload diff (-want,+got):\n%v", diff)
+	}
+}
+
+func assertAccumulated(t *testing.T, spec pipepb.MonitoringInfoSpecs_Enum, want proto.Message, msgs ...proto.Message) {
+	t.Helper()
+	ms := metricsStore{}
+	ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"m": makeInfo(spec)},
+	})
+	for _, msg := range msgs {
+		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+			MonitoringData: map[string][]byte{"m": mustMarshal(t, msg)},
+		})
+	}
+	assertSingleMetric(t, &ms, committed, want)
+}
+
 func Test_metricsStore_BoundedTrieTentativeVsCommitted(t *testing.T) {
 	ms := metricsStore{}
 	ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
-		MonitoringInfo: map[string]*pipepb.MonitoringInfo{
-			"t": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE),
-		},
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"t": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
 	})
+	first := mustMarshal(t, trieSingle(100, "ns", "one"))
+	second := mustMarshal(t, trieSingle(50, "ns", "two"))
 
-	first := mustMarshal(t, &pipepb.BoundedTrie{Bound: 100, Singleton: []string{"ns", "one"}})
-	second := mustMarshal(t, &pipepb.BoundedTrie{Bound: 50, Singleton: []string{"ns", "two"}})
+	for _, p := range [][]byte{first, second} {
+		ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"t": p}})
+	}
+	assertSingleMetric(t, &ms, tentative, trieSingle(50, "ns", "two"))
 
-	ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
-		MonitoringData: map[string][]byte{"t": first},
-	})
-	ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
-		MonitoringData: map[string][]byte{"t": second},
-	})
-
-	gotTentative := ms.Results(tentative)
-	if len(gotTentative) != 1 {
-		t.Fatalf("Results(tentative) len = %d, want 1", len(gotTentative))
+	for _, p := range [][]byte{first, first, second, mustMarshal(t, &pipepb.BoundedTrie{Bound: 10})} {
+		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{MonitoringData: map[string][]byte{"t": p}})
 	}
-	var tentativeTrie pipepb.BoundedTrie
-	if err := proto.Unmarshal(gotTentative[0].GetPayload(), &tentativeTrie); err != nil {
-		t.Fatalf("proto.Unmarshal tentative BoundedTrie failed: %v", err)
-	}
-	wantTentative := &pipepb.BoundedTrie{Bound: 50, Singleton: []string{"ns", "two"}}
-	if diff := cmp.Diff(wantTentative, &tentativeTrie, protocmp.Transform()); diff != "" {
-		t.Fatalf("tentative BoundedTrie diff (-want,+got):\n%v", diff)
-	}
-
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"t": first},
-	})
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"t": first},
-	})
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"t": second},
-	})
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"t": mustMarshal(t, &pipepb.BoundedTrie{Bound: 10})},
-	})
-
-	gotCommitted := ms.Results(committed)
-	if len(gotCommitted) != 1 {
-		t.Fatalf("Results(committed) len = %d, want 1", len(gotCommitted))
-	}
-	var committedTrie pipepb.BoundedTrie
-	if err := proto.Unmarshal(gotCommitted[0].GetPayload(), &committedTrie); err != nil {
-		t.Fatalf("proto.Unmarshal committed BoundedTrie failed: %v", err)
-	}
-	wantCommitted := &pipepb.BoundedTrie{
-		Bound: 50,
-		Root: &pipepb.BoundedTrieNode{
-			Children: map[string]*pipepb.BoundedTrieNode{
-				"ns": {
-					Children: map[string]*pipepb.BoundedTrieNode{
-						"one": {},
-						"two": {},
-					},
-				},
-			},
-		},
-	}
-	if diff := cmp.Diff(wantCommitted, &committedTrie, protocmp.Transform()); diff != "" {
-		t.Fatalf("committed BoundedTrie diff (-want,+got):\n%v", diff)
-	}
+	assertSingleMetric(t, &ms, committed, trieRoot(50, trieMap{"ns": trieNode(trieMap{"one": trieLeaf, "two": trieLeaf})}))
 }
 
 func Test_metricsStore_HistogramTentativeVsCommitted(t *testing.T) {
 	ms := metricsStore{}
 	ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
-		MonitoringInfo: map[string]*pipepb.MonitoringInfo{
-			"h": makeInfo(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM),
-		},
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"h": makeInfo(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM)},
 	})
-
 	opts := linearBuckets(0, 10, 4)
-	first := mustMarshal(t, &pipepb.HistogramValue{
-		Count:         proto.Int64(2),
-		BucketOptions: opts,
-		BucketCounts:  []int64{1, 1, 0, 0},
-	})
-	second := mustMarshal(t, &pipepb.HistogramValue{
-		Count:         proto.Int64(5),
-		BucketOptions: opts,
-		BucketCounts:  []int64{0, 2, 3, 0},
-	})
-	mismatched := mustMarshal(t, &pipepb.HistogramValue{
-		Count:         proto.Int64(9),
-		BucketOptions: linearBuckets(0, 20, 4),
-		BucketCounts:  []int64{9, 0, 0, 0},
-	})
+	first := mustMarshal(t, histVal(2, opts, 1, 1, 0, 0))
+	second := mustMarshal(t, histVal(5, opts, 0, 2, 3, 0))
+	mismatched := mustMarshal(t, histVal(9, linearBuckets(0, 20, 4), 9, 0, 0, 0))
 
-	ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
-		MonitoringData: map[string][]byte{"h": first},
-	})
-	ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
-		MonitoringData: map[string][]byte{"h": second},
-	})
+	for _, p := range [][]byte{first, second} {
+		ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"h": p}})
+	}
+	assertSingleMetric(t, &ms, tentative, histVal(5, opts, 0, 2, 3, 0))
 
-	gotTentative := ms.Results(tentative)
-	if len(gotTentative) != 1 {
-		t.Fatalf("Results(tentative) len = %d, want 1", len(gotTentative))
+	for _, p := range [][]byte{first, second, mismatched} {
+		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{MonitoringData: map[string][]byte{"h": p}})
 	}
-	var tentativeHist pipepb.HistogramValue
-	if err := proto.Unmarshal(gotTentative[0].GetPayload(), &tentativeHist); err != nil {
-		t.Fatalf("proto.Unmarshal tentative HistogramValue failed: %v", err)
+	assertSingleMetric(t, &ms, committed, histVal(7, opts, 1, 3, 3, 0))
+}
+
+func Test_metricsStore_BoundedTrieEdgeCases(t *testing.T) {
+	abTrie := trieRoot(100, trieMap{"a": trieNode(trieMap{"b": trieLeaf})})
+	type trieCase struct {
+		name  string
+		tries []proto.Message
+		want  *pipepb.BoundedTrie
+		runs  int
 	}
-	wantTentative := &pipepb.HistogramValue{
-		Count:         proto.Int64(5),
-		BucketOptions: opts,
-		BucketCounts:  []int64{0, 2, 3, 0},
-	}
-	if diff := cmp.Diff(wantTentative, &tentativeHist, protocmp.Transform()); diff != "" {
-		t.Fatalf("tentative HistogramValue diff (-want,+got):\n%v", diff)
+	tests := []trieCase{
+		{
+			name:  "oversizedSingleRootTrimmed",
+			tries: []proto.Message{trieRoot(2, trieMap{"a": trieNode(trieMap{"x": trieLeaf, "y": trieLeaf}), "b": trieNode(trieMap{"z": trieLeaf})})},
+			want:  trieRoot(2, trieMap{"a": trieTrunc, "b": trieNode(trieMap{"z": trieLeaf})}),
+		},
+		{
+			name:  "trimDeterministicTieBreaking",
+			runs:  20,
+			tries: []proto.Message{trieRoot(3, trieMap{"a": trieNode(trieMap{"x": trieLeaf, "y": trieLeaf}), "b": trieNode(trieMap{"u": trieLeaf, "v": trieLeaf})})},
+			want:  trieRoot(3, trieMap{"a": trieTrunc, "b": trieNode(trieMap{"u": trieLeaf, "v": trieLeaf})}),
+		},
+		{
+			name:  "boundOneCollapsesToTruncatedRoot",
+			tries: []proto.Message{trieSingle(1, "a"), trieSingle(1, "b")},
+			want:  &pipepb.BoundedTrie{Bound: 1, Root: trieTrunc},
+		},
+		{
+			name:  "emptyBeforeNonEmptyUsesNonEmptyBound",
+			tries: []proto.Message{&pipepb.BoundedTrie{Bound: 5}, trieSingle(20, "a")},
+			want:  trieSingle(20, "a"),
+		},
 	}
 
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"h": first},
-	})
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"h": second},
-	})
-	ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
-		MonitoringData: map[string][]byte{"h": mismatched},
-	})
+	// Symmetric order cases: prefix/extension merges (singleton and root) and all-empty bounds.
+	symCases := []struct {
+		name string
+		a, b proto.Message
+		want *pipepb.BoundedTrie
+	}{
+		{"prefixExtensionSingleton", trieSingle(100, "a"), trieSingle(100, "a", "b"), abTrie},
+		{"prefixExtensionRoot", trieRoot(100, trieMap{"a": trieLeaf}), abTrie, abTrie},
+		{"allEmptyBound", &pipepb.BoundedTrie{Bound: 10}, &pipepb.BoundedTrie{Bound: 5}, &pipepb.BoundedTrie{Bound: 5}},
+	}
+	for _, s := range symCases {
+		tests = append(tests,
+			trieCase{s.name + "AB", []proto.Message{s.a, s.b}, s.want, 1},
+			trieCase{s.name + "BA", []proto.Message{s.b, s.a}, s.want, 1},
+		)
+	}
 
-	gotCommitted := ms.Results(committed)
-	if len(gotCommitted) != 1 {
-		t.Fatalf("Results(committed) len = %d, want 1", len(gotCommitted))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range max(1, tc.runs) {
+				assertAccumulated(t, pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE, tc.want, tc.tries...)
+			}
+		})
 	}
-	var committedHist pipepb.HistogramValue
-	if err := proto.Unmarshal(gotCommitted[0].GetPayload(), &committedHist); err != nil {
-		t.Fatalf("proto.Unmarshal committed HistogramValue failed: %v", err)
+}
+
+func Test_metricsStore_HistogramEdgeCases(t *testing.T) {
+	linZero := linearBuckets(0, 10, 4)
+	linUnset := &pipepb.HistogramValue_BucketOptions{
+		BucketType: &pipepb.HistogramValue_BucketOptions_Linear_{
+			Linear: &pipepb.HistogramValue_BucketOptions_Linear{NumberOfBuckets: proto.Int32(4), Width: proto.Float64(10)},
+		},
 	}
-	wantCommitted := &pipepb.HistogramValue{
-		Count:         proto.Int64(7),
-		BucketOptions: opts,
-		BucketCounts:  []int64{1, 3, 3, 0},
+	expZero := exponentialBuckets(0, 3)
+	expUnset := &pipepb.HistogramValue_BucketOptions{
+		BucketType: &pipepb.HistogramValue_BucketOptions_Exponential{
+			Exponential: &pipepb.HistogramValue_BucketOptions_Base2Exponent{NumberOfBuckets: proto.Int32(3)},
+		},
 	}
-	if diff := cmp.Diff(wantCommitted, &committedHist, protocmp.Transform()); diff != "" {
-		t.Fatalf("committed HistogramValue diff (-want,+got):\n%v", diff)
+	validLin := histVal(2, linZero, 1, 1)
+	validExp := histVal(5, exponentialBuckets(1, 4), 2, 3)
+
+	tests := []struct {
+		name    string
+		updates []proto.Message
+		want    *pipepb.HistogramValue
+	}{
+		{
+			name: "ignoresEmptyNilInvalidAndOverlongUpdates",
+			updates: []proto.Message{
+				&pipepb.HistogramValue{},
+				&pipepb.HistogramValue{BucketOptions: &pipepb.HistogramValue_BucketOptions{}},
+				histVal(5, nil, 1, 1, 1, 1, 1),
+				histVal(3, &pipepb.HistogramValue_BucketOptions{}, 1, 2),
+				histVal(1, linearBuckets(0, 10, 0), 1),
+				histVal(1, linearBuckets(0, 0, 4), 1),
+				histVal(1, linearBuckets(0, math.NaN(), 4), 1),
+				histVal(1, linearBuckets(math.Inf(1), 10, 4), 1),
+				histVal(1, exponentialBuckets(1, 0), 1),
+				histVal(5, linZero, 1, 1, 1, 1, 1),
+				validLin,
+				&pipepb.HistogramValue{},
+				histVal(7, nil, 1, 1, 1, 1, 3),
+				histVal(6, linZero, 1, 1, 1, 1, 2),
+			},
+			want: validLin,
+		},
+		{name: "linearThenExponentialMismatch", updates: []proto.Message{validLin, validExp}, want: validLin},
+		{name: "exponentialThenLinearMismatch", updates: []proto.Message{validExp, validLin}, want: validExp},
+		{name: "linearExplicitZeroThenUnsetStart", updates: []proto.Message{histVal(2, linZero, 1, 1), histVal(3, linUnset, 0, 1, 2)}, want: histVal(5, linZero, 1, 2, 2)},
+		{name: "linearUnsetThenExplicitZeroStart", updates: []proto.Message{histVal(3, linUnset, 0, 1, 2), histVal(2, linZero, 1, 1)}, want: histVal(5, linUnset, 1, 2, 2)},
+		{name: "expExplicitZeroThenUnsetScale", updates: []proto.Message{histVal(2, expZero, 1, 1), histVal(3, expUnset, 0, 1, 2)}, want: histVal(5, expZero, 1, 2, 2)},
+		{name: "expUnsetThenExplicitZeroScale", updates: []proto.Message{histVal(3, expUnset, 0, 1, 2), histVal(2, expZero, 1, 1)}, want: histVal(5, expUnset, 1, 2, 2)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAccumulated(t, pipepb.MonitoringInfoSpecs_USER_HISTOGRAM, tc.want, tc.updates...)
+		})
 	}
 }
