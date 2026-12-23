@@ -145,8 +145,8 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
       AllowedClass allowListClass) {
     for (BuilderMethod builderMethod : payload.getBuilderMethodsList()) {
       Method method = getMethod(transform, builderMethod, allowListClass);
+      Row builderMethodRow = decodeRow(builderMethod.getSchema(), builderMethod.getPayload());
       try {
-        Row builderMethodRow = decodeRow(builderMethod.getSchema(), builderMethod.getPayload());
         transform =
             (PTransform<PInput, POutput>)
                 method.invoke(
@@ -158,11 +158,11 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
       } catch (IllegalAccessException | InvocationTargetException e) {
         throw new IllegalArgumentException(
             "Could not invoke the builder method "
-                + builderMethod
+                + builderMethod.getName()
                 + " on transform "
-                + transform
+                + transform.getClass().getName()
                 + " with parameter schema "
-                + builderMethod.getSchema(),
+                + builderMethodRow.getSchema(),
             e);
       }
     }
@@ -223,17 +223,21 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
     if (matchingMethods.size() == 0) {
       throw new RuntimeException(
           "Could not find a matching method in transform "
-              + transform
-              + " for BuilderMethod"
-              + builderMethod
+              + transform.getClass().getName()
+              + " for BuilderMethod "
+              + builderMethod.getName()
+              + " with parameter schema "
+              + builderMethodRow.getSchema()
               + ". When using field names, make sure they are available in the compiled"
               + " Java class.");
     } else if (matchingMethods.size() > 1) {
       throw new RuntimeException(
           "Expected to find exactly one matching method in transform "
-              + transform
-              + " for BuilderMethod"
-              + builderMethod
+              + transform.getClass().getName()
+              + " for BuilderMethod "
+              + builderMethod.getName()
+              + " with parameter schema "
+              + builderMethodRow.getSchema()
               + " but found "
               + matchingMethods.size());
     }
@@ -336,7 +340,7 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
     if (isPrimitiveOrWrapperOrString(type)) {
       if (!isPrimitiveOrWrapperOrString(valueFromRow.getClass())) {
         throw new IllegalArgumentException(
-            "Expected a Java primitive value but received " + valueFromRow);
+            "Expected a Java primitive value but received " + valueFromRow.getClass().getName());
       }
       return valueFromRow;
     } else if (type.isArray()) {
@@ -366,7 +370,7 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
       }
       return fromRowFunc.apply(row);
     }
-    throw new RuntimeException("Could not decode the value from Row " + valueFromRow);
+    throw new RuntimeException("Could not decode the value from Row to type " + type.getName());
   }
 
   @SuppressWarnings("argument")
@@ -469,8 +473,8 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
       throw new RuntimeException(
           "Expected to find a single mapping constructor method but found "
               + mappingConstructorMethods.size()
-              + " Payload was "
-              + payload);
+              + " for "
+              + payload.getConstructorMethod());
     }
     return mappingConstructorMethods.get(0);
   }

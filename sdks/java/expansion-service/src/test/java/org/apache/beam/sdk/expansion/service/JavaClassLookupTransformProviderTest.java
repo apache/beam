@@ -1136,6 +1136,7 @@ public class JavaClassLookupTransformProviderTest {
                 testClassLookupExpansionRequestConstruction(
                     payloadBuilder.build(), ImmutableMap.of()));
     assertTrue(thrown.getMessage().contains("Could not find a matching method"));
+    assertFalse(thrown.getMessage().contains("test_str_2"));
   }
 
   private SchemaApi.Schema getProtoSchemaFromRow(Row row) {

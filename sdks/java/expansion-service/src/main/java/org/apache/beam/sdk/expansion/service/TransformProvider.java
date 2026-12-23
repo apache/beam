@@ -150,8 +150,8 @@ public interface TransformProvider<InputT extends PInput, OutputT extends POutpu
             }
             throw new RuntimeException(
                 "Expected the ManagedTransform schema to include a field named "
-                    + "'transform_identifier' but received "
-                    + configRow);
+                    + "'transform_identifier' but received fields "
+                    + configRow.getSchema().getFieldNames());
           } catch (IOException e) {
             throw new RuntimeException(e);
           }
