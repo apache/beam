@@ -1,6 +1,6 @@
 ---
 title:  "Apache Beam 2.79.0"
-date:   2026-12-?? 14:00:00 -0500
+date:   2026-12-23 14:00:00 -0500
 categories:
   - blog
   - release
@@ -21,7 +21,7 @@ limitations under the License.
 
 We are happy to present the new 2.79.0 release of Beam.
 This release includes both improvements and new functionality.
-See the [download page](/get-started/downloads/#2790-2026-12-??) for this release.
+See the [download page](/get-started/downloads/#2790-2026-12-23) for this release.
 
 <!--more-->
 
@@ -80,6 +80,7 @@ For more information on changes in 2.79.0, check out the [detailed release notes
 * (Python) Optimized core combiners: `ToListCombineFn` and `ConcatListCombineFn` replace quadratic `sum(accumulators, [])` merges with linear `itertools.chain.from_iterable` (and in-place `extend()` in `ConcatListCombineFn.add_input`); `CountCombineFn.add_inputs` uses O(1) `len()` for `Sized` inputs; and `TopCombineFn`/`SampleCombineFn` operate directly on the underlying heap ([#41062](https://github.com/apache/beam/pull/41062)).
 * (Python) `WriteImpl._expand_bounded` (used by bounded file sinks such as `WriteToText`, `WriteToAvro`, `WriteToParquet`, and `WriteToTFRecord`) now skips the redundant per-element `WindowInto(GlobalWindows())` pass when the upstream `PCollection` already uses the default global windowing strategy ([#40911](https://github.com/apache/beam/pull/40911)).
 * (Python) `AnthropicModelHandler` sends the requests of a batch concurrently (up to 32 at a time) in `message_from_string` and `message_from_conversation`, like the OpenAI and Gemini handlers, instead of one after another ([#41714](https://github.com/apache/beam/issues/41714)).
+* (Python) Combining state (`CombiningValueStateSpec`) now keeps an in-memory accumulator for each state cell during a bundle and writes it to the runner once when the bundle finishes. Stateful `DoFn`s that call `add()` per element and read the state occasionally (in a timer or at the end of a window) might run faster. A `DoFn` that calls `read()` on every element on a state whose accumulator is a container (for example a set or list) might run slower, more so as the container grows ([#41394](https://github.com/apache/beam/pull/41394)).
 * (Java) Optimized core SDK coders, windowing, and per-element metadata hot paths: eliminated per-call `byte[]` allocations and optimized `InstantCoder`, `LengthPrefixCoder` (`ByteArrayCoder`/`StringUtf8Coder`), `IntervalWindow`, and `PaneInfo` ([#41535](https://github.com/apache/beam/pull/41535)); reduced per-element metadata serialization and omitted default metadata payloads across `WindowedValue`, `PaneInfo`, and Dataflow Windmill codecs ([#41739](https://github.com/apache/beam/pull/41739)); and eliminated synchronization and `Long` boxing in element byte-size observation ([#41537](https://github.com/apache/beam/pull/41537)).
 * (Java) Optimized `Schema` metadata and `Row` storage and field access with cached schema metadata, array-backed row storage, and shared getter-caching layouts ([#41746](https://github.com/apache/beam/pull/41746)).
 * (Java) Optimized portable SDK harness caching, state, and sampling hot paths: added fast-path cache weight estimation and lighter cache keys ([#41723](https://github.com/apache/beam/pull/41723)); cached shared bulk reads for multimap side inputs, avoided deep heap traversal when weighing state mutations, and streamlined execution state sampling ([#41540](https://github.com/apache/beam/pull/41540)); cached encoded keys and windows across repeated elements within a bundle for state and timers ([#41891](https://github.com/apache/beam/pull/41891)); reduced allocations in byte-size sampling ([#41692](https://github.com/apache/beam/pull/41692)); observed byte sizes lazily on `BagState`, `SetState`, `MapState`, `MultimapState`, and `OrderedListState` iterables to avoid eager double-scans ([#41867](https://github.com/apache/beam/pull/41867)); and canceled in-flight state prefetch RPCs on seek ([#41959](https://github.com/apache/beam/pull/41959)).
@@ -107,6 +108,10 @@ For more information on changes in 2.79.0, check out the [detailed release notes
 ### Upgrade compatibility
 
 * (Java) `HL7v2MessageCoder` now includes parsed message data in its encoded representation. The wire format is not compatible with previous versions; existing streaming pipelines using HL7v2IO or this coder may require a fresh deployment rather than an in-place update ([#20452](https://github.com/apache/beam/issues/20452)).
+* (Python) `beam.combiners.ToList()` and `beam.combiners.ToDict()` now raise a `ValueError` when applied with defaults enabled (without `.without_defaults()`) to an unbounded `PCollection`, even when globally windowed. Because this changes the internal transform graph, updating an existing streaming pipeline that uses `ToList()` or `ToDict()` from Beam < 2.79.0 is update-incompatible unless you pass `--update_compatibility_version=2.78.0` (or an earlier version) to retain the previous `CombineGlobally` expansion ([#41054](https://github.com/apache/beam/pull/41054)).
+* (Java) Unvendored Guava across Beam Java SDKs and runners. References to vendored Guava packages (`org.apache.beam.vendor.guava.v32_1_2_jre.*`) migrated to `com.google.common.*` ([#41862](https://github.com/apache/beam/pull/41862)).
+  * `SerializableCoder` and `SerializableUtils` remap vendored Guava class descriptors during deserialization. However, in-place streaming updates can still fail at runtime when serialized state uses `Serializable` Beam or user classes without an explicit `serialVersionUID` that previously referenced vendored Guava types (e.g., `SpannerIO`'s `MutationGroup`). For user classes, pinning `serialVersionUID` to the pre-2.79.0 value preserves compatibility.
+  * Serialized arrays of vendored Guava types, custom coders, or runner/third-party serializers are not upgrade compatible.
 
 ## Deprecations
 
@@ -148,6 +153,7 @@ For more information on changes in 2.79.0, check out the [detailed release notes
 * (Go) Fixed `window.NewFixedWindows` and `window.NewSlidingWindows` assigning a timestamp before the epoch to a later window that does not contain it: more than one window before the epoch for fixed windows, and any timestamp before the epoch that is not a multiple of the period for sliding windows ([#41725](https://github.com/apache/beam/issues/41725)).
 * (Java) BigQuery Storage Write API successful-row output now propagates fused downstream exceptions instead of allowing the bundle to succeed with missing downstream results ([#40004](https://github.com/apache/beam/pull/40004)).
 * (Python) Fixed `HuggingFaceModelHandlerTensor` passing `inference_args` instead of the device to a custom `inference_fn` ([#41085](https://github.com/apache/beam/issues/41085)).
+* (Python) Fixed `HuggingFacePipelineModelHandler` failing, or returning predictions that belong to another input, when wrapped in a single-model `KeyedModelHandler` or a `MaybeKeyedModelHandler`, and in Beam YAML `RunInference`. Keyed results now match the results without keys. This changes the shape of some keyed results that were returned before: for example, `feature-extraction` output gets a leading dimension of size 1 ([#41913](https://github.com/apache/beam/issues/41913)).
 * (Python) `SklearnModelHandlerPandas` now passes `inference_args` to the model's `predict`, as `SklearnModelHandlerNumpy` does. Before, they were dropped without an error. Both handlers now raise a clear error when `predict` returns several outputs, for example with `return_std=True`, instead of mixing them up across examples ([#41385](https://github.com/apache/beam/issues/41385)).
 * (Python) The result of `beam.Partition` applied to a list, such as `[1, 2, 3] | beam.Partition(fn, 2)`, can now be indexed with ints (`partitions[0]`) as inside a pipeline, instead of raising `KeyError` ([#19154](https://github.com/apache/beam/issues/19154)).
 * (Python) RunInference now raises a `ValueError` when a model handler returns fewer predictions than inputs, instead of silently dropping the inputs that have no prediction. For example, this happened with PyTorch and Keras models that return a tuple or list of outputs, and with Hugging Face causal language models that return `past_key_values` ([#40928](https://github.com/apache/beam/issues/40928)).
