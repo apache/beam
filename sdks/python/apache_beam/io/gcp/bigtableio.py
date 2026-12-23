@@ -37,6 +37,7 @@ those generated rows in the table.
 """
 # pytype: skip-file
 
+import atexit
 import logging
 import os
 import struct
@@ -188,11 +189,16 @@ class _BigTableWriteFn(beam.DoFn):
     self.written = Metrics.counter(self.__class__, 'Written Row')
 
   def write_mutate_metrics(self, status_list):
+    # Capture locally: teardown() may clear self.service_call_metric while an
+    # in-flight MutationsBatcher callback still runs on another thread.
+    service_call_metric = self.service_call_metric
+    if service_call_metric is None:
+      return
     for status in status_list:
       code = status.code if status else None
       grpc_status_string = (
           ServiceCallMetric.bigtable_error_code_to_grpc_status_string(code))
-      self.service_call_metric.call(grpc_status_string)
+      service_call_metric.call(grpc_status_string)
 
   def start_service_call_metrics(self, project_id, instance_id, table_id):
     resource = resource_identifiers.BigtableTable(
@@ -241,22 +247,32 @@ class _BigTableWriteFn(beam.DoFn):
   def finish_bundle(self):
     batcher = self.batcher
     self.batcher = None
-    if batcher:
-      batcher.close()
-      # Report Lineage metrics on write
-      Lineage.sinks().add(
-          'bigtable',
-          self.beam_options['project_id'],
-          self.beam_options['instance_id'],
-          self.beam_options['table_id'])
+    if batcher is not None:
+      try:
+        batcher.close()
+        # Report Lineage metrics on write
+        Lineage.sinks().add(
+            'bigtable',
+            self.beam_options['project_id'],
+            self.beam_options['instance_id'],
+            self.beam_options['table_id'])
+      finally:
+        # MutationsBatcher.close() unregisters its atexit hook after flush();
+        # if close() raises before that, keep the batcher from pinning the
+        # process via atexit.
+        atexit.unregister(batcher.close)
 
   def teardown(self):
     # Drop DoFn-local refs without flushing. finish_bundle() is the commit
     # path; teardown after an aborted bundle must not MutateRows. Do not
-    # close the process-wide shared Client.
+    # close the process-wide shared Client. Unregister the batcher's atexit
+    # hook so leftover rows are not flushed on interpreter exit.
+    batcher = self.batcher
     self.batcher = None
     self.table = None
     self.service_call_metric = None
+    if batcher is not None:
+      atexit.unregister(batcher.close)
 
   def display_data(self):
     return {

@@ -538,6 +538,8 @@ class TestWriteBigTable(unittest.TestCase):
         max_row_bytes=5242880)
     write_fn.table = self.table
     write_fn.start_bundle()
+    registered_close = write_fn.batcher.close
+    self.addCleanup(atexit.unregister, registered_close)
 
     with patch.object(MutationsBatcher,
                       'close',
@@ -667,6 +669,8 @@ class TestWriteBigTable(unittest.TestCase):
     self.assertIsNotNone(write_fn.batcher)
     self.assertIsNotNone(write_fn.table)
     batcher = write_fn.batcher
+    registered_close = batcher.close
+    self.addCleanup(atexit.unregister, registered_close)
     with patch.object(batcher, 'close') as mock_close:
       write_fn.teardown()
       mock_close.assert_not_called()
@@ -683,6 +687,8 @@ class TestWriteBigTable(unittest.TestCase):
         max_row_bytes=5242880)
     write_fn.table = self.table
     write_fn.start_bundle()
+    registered_close = write_fn.batcher.close
+    self.addCleanup(atexit.unregister, registered_close)
     with patch.object(MutationsBatcher,
                       'close',
                       side_effect=Exception('error on close')) as mock_close:
@@ -702,23 +708,97 @@ class TestWriteBigTable(unittest.TestCase):
         self._TABLE_ID,
         flush_count=1000,
         max_row_bytes=5242880)
+    ok = Status()
+    ok.code = OK
     mock_client = MagicMock()
     mock_client.instance.return_value.table.return_value = self.table
     with patch.object(bigtableio, 'Client', return_value=mock_client):
-      write_fn.start_bundle()
-      self.assertIsInstance(write_fn.batcher, MutationsBatcher)
-      batcher = write_fn.batcher
-      with patch.object(Table, 'mutate_rows') as mock_mutate:
-        write_fn.process(self.generate_row(0))
-        write_fn.teardown()
-        mock_mutate.assert_not_called()
-      # Dropping the batcher without close() is the teardown contract; prevent
-      # MutationsBatcher's atexit handler from flushing on interpreter exit.
-      atexit.unregister(batcher.close)
+      with self._start_bundle_with_mocked_mutate_rows(
+          write_fn, return_value=[ok]) as mock_mutate:
+        self.assertIsInstance(write_fn.batcher, MutationsBatcher)
+        batcher = write_fn.batcher
+        registered_close = batcher.close
+        self.addCleanup(atexit.unregister, registered_close)
+        # Spy the 2.44-2.47 flush path (close() -> flush()) and the 2.48+
+        # path (close() -> _close_batcher()) without replacing batcher.close,
+        # so atexit.unregister(batcher.close) still matches the registered hook.
+        flush_calls = []
+        real_flush = batcher.flush
+
+        def wrapped_flush(*args, **kwargs):
+          flush_calls.append('flush')
+          return real_flush(*args, **kwargs)
+
+        batcher.flush = wrapped_flush
+        real_close_batcher = getattr(batcher, '_close_batcher', None)
+        if real_close_batcher is not None:
+
+          def wrapped_close_batcher(*args, **kwargs):
+            flush_calls.append('_close_batcher')
+            return real_close_batcher(*args, **kwargs)
+
+          batcher._close_batcher = wrapped_close_batcher
+        with patch.object(atexit, 'unregister',
+                          wraps=atexit.unregister) as mock_unreg:
+          write_fn.process(self.generate_row(0))
+          write_fn.teardown()
+          mock_mutate.assert_not_called()
+          self.assertEqual(flush_calls, [])
+          mock_unreg.assert_any_call(registered_close)
+        # Close after assertions so 2.48+'s inner data-client batcher is not
+        # left unclosed (and so its atexit hook does not flush later).
+        try:
+          batcher.close()
+        except Exception:  # pylint: disable=broad-except
+          pass
       mock_client.close.assert_not_called()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.service_call_metric)
+
+  def test_finish_bundle_unregisters_atexit_when_close_raises(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    batcher = write_fn.batcher
+    # Preserve the bound method atexit actually registered; patching
+    # batcher.close below changes the instance attribute finish_bundle
+    # unregisters, not this original hook.
+    registered_close = batcher.close
+    self.addCleanup(atexit.unregister, registered_close)
+    with patch.object(batcher,
+                      'close',
+                      side_effect=RuntimeError('close failed')):
+      with patch.object(atexit, 'unregister',
+                        wraps=atexit.unregister) as mock_unreg:
+        with self.assertRaises(RuntimeError):
+          write_fn.finish_bundle()
+        # Production always unregisters the current batcher.close, even when
+        # close() raises before MutationsBatcher's own atexit.unregister.
+        mock_unreg.assert_any_call(batcher.close)
+    self.assertIsNone(write_fn.batcher)
+
+  def test_write_mutate_metrics_skips_when_service_call_metric_is_none(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    write_fn.table = self.table
+    write_fn.start_bundle()
+    batcher = write_fn.batcher
+    self.addCleanup(atexit.unregister, batcher.close)
+    write_fn.teardown()
+    self.assertIsNone(write_fn.service_call_metric)
+    status = Status()
+    status.code = OK
+    write_fn.write_mutate_metrics([status])
 
   def test_pickle_roundtrip_resets_runtime_state(self):
     write_fn = bigtableio._BigTableWriteFn(
