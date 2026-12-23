@@ -136,8 +136,8 @@ class ReadFromDebezium(PTransform):
       start_offset=None,
       offset_storage_path=None,
       full_metadata=None,
-      schema_change_events=None,
-      expansion_service=None):
+      expansion_service=None,
+      schema_change_events=None):
     """
         Initializes a read operation from Debezium.
 
@@ -190,6 +190,8 @@ class ReadFromDebezium(PTransform):
                               ``file``, ``pos``, ``row``, ``ts_ms``;
                               PostgreSQL ``lsn``, ``txId``, ``ts_ms``) to
                               ``metadata``. Defaults to False.
+        :param expansion_service: The address (host:port)
+                                  of the ExpansionService.
         :param schema_change_events: when True, adds ``databaseName``,
                                      ``schemaName``, ``ddl``, ``ts_ms`` and
                                      ``tableChanges`` to the schema change
@@ -208,8 +210,6 @@ class ReadFromDebezium(PTransform):
                                      ``after``. Debezium emits these records
                                      unless ``include.schema.changes=false``.
                                      Defaults to False.
-        :param expansion_service: The address (host:port)
-                                  of the ExpansionService.
     """
 
     self.params = ReadFromDebeziumSchema(
