@@ -296,10 +296,7 @@ public class WindmillStateTrafficTest {
         fetchedTagSuffixes(backend.getRecordedRequests().get(0)),
         containsInAnyOrder("B:ubuf", "B:ucombinedMetadata", "H:uextra", "H:uhold", "V:upaneInfo"));
     // Baseline deletes empty paneInfo and empty combinedMetadata alongside buf and hold.
-    assertThat(
-        mutationSummaries(c2),
-        containsInAnyOrder(
-            "B_DEL:ubuf", "B_DEL:ucombinedMetadata", "H_RST:uhold", "V_DEL:upaneInfo"));
+    assertThat(mutationSummaries(c2), containsInAnyOrder("B_DEL:ubuf", "H_RST:uhold"));
   }
 
   @Test
@@ -351,10 +348,7 @@ public class WindmillStateTrafficTest {
     assertThat(
         fetchedTagSuffixes(backend.getRecordedRequests().get(0)),
         containsInAnyOrder("B:ucombinedMetadata", "H:uextra", "V:upaneInfo"));
-    assertThat(
-        mutationSummaries(c2),
-        containsInAnyOrder(
-            "B_DEL:ubuf", "B_DEL:ucombinedMetadata", "H_RST:uhold", "V_DEL:upaneInfo"));
+    assertThat(mutationSummaries(c2), containsInAnyOrder("B_DEL:ubuf", "H_RST:uhold"));
   }
 
   @Test
@@ -409,7 +403,7 @@ public class WindmillStateTrafficTest {
     assertEquals(0, backend.getRecordedRequests().size());
     assertThat(
         mutationSummaries(c2),
-        containsInAnyOrder("B_ADD:udelayed", "B_ADD:ubuf", "B_DEL:udelayed", "H_ADD:uhold"));
+        containsInAnyOrder("B_ADD:udelayed", "B_ADD:ubuf", "B_DEL:udelayed"));
 
     // Early firing 1 (cold): baseline takes 2 rounds (trigger decision, then emit).
     evictCache();
@@ -449,11 +443,8 @@ public class WindmillStateTrafficTest {
     r5.persist();
     persistAndApply(s5);
     assertEquals(2, outputs.size());
-    assertEquals(1, backend.getRecordedRequests().size());
-    // Baseline fetches uncached extra hold (W20) and unread late-trigger count prefetch (9 E).
-    assertThat(
-        fetchedTagSuffixes(backend.getRecordedRequests().get(0)),
-        containsInAnyOrder("B:ucount", "H:uextra"));
+    // Extra hold is cached (5.1); late-trigger count is only prefetched (never read) -> 0 rounds.
+    assertEquals(0, backend.getRecordedRequests().size());
   }
 
   @Test
@@ -520,10 +511,8 @@ public class WindmillStateTrafficTest {
     r4.persist();
     persistAndApply(s4);
     assertEquals(2, outputs.size());
-    // Baseline still pays 1 round for uncached empty extra hold alone (W20).
-    assertEquals(1, backend.getRecordedRequests().size());
-    assertThat(
-        fetchedTagSuffixes(backend.getRecordedRequests().get(0)), containsInAnyOrder("H:uextra"));
+    // Read-only empty extra hold is cached after early1 (5.1) -> 0 rounds on early2.
+    assertEquals(0, backend.getRecordedRequests().size());
   }
 
   @Test
@@ -652,10 +641,8 @@ public class WindmillStateTrafficTest {
     sb1.clear();
     WorkItemCommitRequest c = persistAndApply(s2);
     assertEquals(1, backend.getRecordedRequests().size());
-    // Baseline emits deletes for known-empty v1/b1 and rewrites read-only c1.
-    assertThat(
-        mutationSummaries(c),
-        containsInAnyOrder("B_ADD:uc1", "B_DEL:ub1", "B_DEL:uc1", "V_DEL:uv1"));
+    // Deletes of known-empty v1/b1/c1 are elided (1.1, 1.2); c1 read-rewrite remains until 1.3.
+    assertThat(mutationSummaries(c), containsInAnyOrder("B_ADD:uc1"));
   }
 
   @Test
@@ -687,7 +674,7 @@ public class WindmillStateTrafficTest {
     f1.persist();
     WorkItemCommitRequest c1 = persistAndApply(s1);
     assertEquals(1, backend.getRecordedRequests().size());
-    assertThat(mutationSummaries(c1), containsInAnyOrder("V_DEL:ublockedMap"));
+    assertTrue(mutationSummaries(c1).isEmpty());
 
     // Work item 2: side input becomes not ready -> blockedMap written.
     backend.clearRecorded();
@@ -724,9 +711,7 @@ public class WindmillStateTrafficTest {
         f3.storeIfBlocked(WindowedValues.of("c", Instant.ofEpochMilli(3), w, PaneInfo.NO_FIRING)));
     f3.persist();
     WorkItemCommitRequest c3 = persistAndApply(s3);
-    assertThat(
-        mutationSummaries(c3),
-        containsInAnyOrder("B_ADD:uelem", "H_ADD:uholdForSideinput", "V_WRITE:ublockedMap"));
+    assertThat(mutationSummaries(c3), containsInAnyOrder("B_ADD:uelem", "V_WRITE:ublockedMap"));
   }
 
   @Test

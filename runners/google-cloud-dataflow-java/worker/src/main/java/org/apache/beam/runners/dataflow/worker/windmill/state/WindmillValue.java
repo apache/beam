@@ -45,6 +45,12 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   /** Whether the in memory value is the true value. */
   private boolean valueIsKnown = false;
 
+  /**
+   * Whether the persisted value in Windmill is known to be absent (empty). Updated only on
+   * construction ({@code isNewKey}), completed backend read, and {@link #persistDirectly}.
+   */
+  private boolean knownEmptyInBackend;
+
   /** The size of the encoded value */
   private long cachedSize = -1;
 
@@ -60,6 +66,7 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
     this.stateKey = encodeKey;
     this.stateFamily = stateFamily;
     this.coder = coder;
+    this.knownEmptyInBackend = isNewKey;
     if (isNewKey) {
       this.valueIsKnown = true;
       this.value = null;
@@ -67,9 +74,15 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   }
 
   @Override
+  boolean isKnownEmptyInBackend() {
+    return knownEmptyInBackend;
+  }
+
+  @Override
   public void clear() {
     modified = true;
     valueIsKnown = true;
+    cachedSize = -1;
     value = null;
   }
 
@@ -83,11 +96,15 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   @Override
   public T read() {
     try (Closeable scope = scopedReadState()) {
-      if (!valueIsKnown) {
+      boolean wasKnown = valueIsKnown;
+      if (!wasKnown) {
         cachedSize = -1;
       }
       value = getFuture().get();
       valueIsKnown = true;
+      if (!wasKnown) {
+        knownEmptyInBackend = (value == null);
+      }
       return value;
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {
@@ -117,25 +134,32 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
 
     ByteString encoded = null;
     if (cachedSize == -1 || modified) {
-      ByteStringOutputStream stream = new ByteStringOutputStream();
-      if (value != null) {
+      if (value == null) {
+        encoded = ByteString.EMPTY;
+      } else {
+        ByteStringOutputStream stream = new ByteStringOutputStream();
         coder.encode(value, stream, Coder.Context.OUTER);
+        encoded = stream.toByteString();
       }
-      encoded = stream.toByteString();
       cachedSize = (long) encoded.size() + stateKey.byteString().size();
+    }
+
+    boolean emitUpdate =
+        modified && !(cache.isWriteElisionEnabled() && knownEmptyInBackend && encoded.isEmpty());
+    if (modified) {
+      knownEmptyInBackend = encoded.isEmpty();
+      modified = false;
     }
 
     // Place in cache to avoid a future read.
     cache.put(namespace, stateKey, this, cachedSize);
 
-    if (!modified) {
-      // The value was read, but never written or cleared.
-      // But nothing to update in Windmill.
+    if (!emitUpdate) {
+      // Nothing to update in Windmill (read-only or no-op delete of an already absent value).
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
 
     // The value was written or cleared. Commit that change to Windmill.
-    modified = false;
     Windmill.WorkItemCommitRequest.Builder commitBuilder =
         Windmill.WorkItemCommitRequest.newBuilder();
     commitBuilder
