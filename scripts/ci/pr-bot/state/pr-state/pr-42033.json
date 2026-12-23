@@ -6,6 +6,10 @@
   "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
-  "committerAssigned": false,
-  "reviewersAssignedAt": 1796957808331
+  "committerAssigned": true,
+  "reviewersAssignedAt": 1796957808331,
+  "lastMissingAttestationCommentAt": 0,
+  "lastAutomatedReviewCommentAt": 0,
+  "firstAwaitingAutomatedReviewAt": 0,
+  "lastAutomatedReviewFallbackCommentAt": 0
 }
