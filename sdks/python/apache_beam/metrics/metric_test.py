@@ -247,9 +247,7 @@ class MetricsTest(unittest.TestCase):
         MetricsFilter().with_name('metrics_user_counter_element'),
         names=['metrics_static_counter_element'])
     self.assertEqual(
-        sorted(
-            result.key.metric.name
-            for result in metric_results['counters']),
+        sorted(result.key.metric.name for result in metric_results['counters']),
         ['metrics_static_counter_element', 'metrics_user_counter_element'])
 
     # An empty iterable adds nothing.
