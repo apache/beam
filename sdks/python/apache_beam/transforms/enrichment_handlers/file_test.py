@@ -664,9 +664,10 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     pq.write_table(pa.table({'id': [1], 'b': [42]}), em2)
     em_handler = FileEnrichmentHandler(
         path=os.path.join(self.temp_dir.name, 'emiss*.parquet'), join_key='id')
+    em_peeked = em_handler.get_output_schema()
+    self.assertEqual(em_peeked, [('b', int)])
     with em_handler:
-      self.assertEqual(em_handler.get_output_schema(), [('b', int)])
-      self.assertEqual(em_handler._table.schema, [('b', int)])
+      self.assertEqual(em_handler._table.schema, em_peeked)
 
     # Nested list-of-list inner nullability and write_statistics=False lists.
     deep_pq = os.path.join(self.temp_dir.name, 'deep_list.parquet')
@@ -678,12 +679,10 @@ class TestFileEnrichmentHandler(unittest.TestCase):
         deep_pq,
     )
     deep_h = FileEnrichmentHandler(path=deep_pq, join_key='id')
+    deep_peeked = deep_h.get_output_schema()
+    self.assertEqual(deep_peeked, [('nested_lists', list[list[Optional[int]]])])
     with deep_h:
-      self.assertEqual(
-          deep_h.get_output_schema(),
-          [('nested_lists', list[list[Optional[int]]])])
-      self.assertEqual(
-          deep_h._table.schema, [('nested_lists', list[list[Optional[int]]])])
+      self.assertEqual(deep_h._table.schema, deep_peeked)
 
     nostats_pq = os.path.join(self.temp_dir.name, 'nostats.parquet')
     pq.write_table(
@@ -695,26 +694,58 @@ class TestFileEnrichmentHandler(unittest.TestCase):
         write_statistics=False,
     )
     nostats_h = FileEnrichmentHandler(path=nostats_pq, join_key='id')
+    nostats_peeked = nostats_h.get_output_schema()
+    self.assertEqual(nostats_peeked, [('items', list[Optional[int]])])
     with nostats_h:
-      self.assertEqual(
-          nostats_h.get_output_schema(), [('items', list[Optional[int]])])
-      self.assertEqual(
-          nostats_h._table.schema, [('items', list[Optional[int]])])
+      self.assertEqual(nostats_h._table.schema, nostats_peeked)
+
+    # Multi-file FixedSizeListArray where shard 1 omits 'pair' (causing
+    # pa.concat_tables to pad with outer nulls and unmasked null child slots)
+    # must NOT falsely mark inner elements Optional.
+    from apache_beam.transforms.enrichment_handlers.file import _parquet_list_null_depths
+    self.assertEqual(
+        _parquet_list_null_depths(
+            pa.array([[1, 2], None], type=pa.list_(pa.int64(), 2))),
+        set())
+    self.assertEqual(
+        _parquet_list_null_depths(
+            pa.array([[1, None], None], type=pa.list_(pa.int64(), 2))), {0})
+    fsl1 = os.path.join(self.temp_dir.name, 'fsl1.parquet')
+    fsl2 = os.path.join(self.temp_dir.name, 'fsl2.parquet')
+    pq.write_table(pa.table({'id': [1]}), fsl1)
+    pq.write_table(
+        pa.table({
+            'id': [2],
+            'pair': pa.array([[1, 2]], type=pa.list_(pa.int64(), 2)),
+        }),
+        fsl2,
+    )
+    fsl_h = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'fsl*.parquet'), join_key='id')
+    fsl_peeked = fsl_h.get_output_schema()
+    self.assertEqual(fsl_peeked, [('pair', Optional[list[int]])])
+    with fsl_h:
+      self.assertEqual(fsl_h._table.schema, fsl_peeked)
 
     # Multi-file Parquet with unselected column type drift must NOT degrade
-    # get_output_schema() when select_fields excludes the drifting column.
+    # get_output_schema() when select_fields excludes the drifting column, and
+    # a shard lacking all requested columns must keep selected cols non-Optional.
     d1 = os.path.join(self.temp_dir.name, 'drift1.parquet')
     d2 = os.path.join(self.temp_dir.name, 'drift2.parquet')
+    d3 = os.path.join(self.temp_dir.name, 'drift3.parquet')
     pq.write_table(pa.table({'id': [1], 'price': [9.5], 'debug': ['abc']}), d1)
     pq.write_table(pa.table({'id': [2], 'price': [10.5], 'debug': [123]}), d2)
+    pq.write_table(pa.table({'unrelated': ['only']}), d3)
     drift_h = FileEnrichmentHandler(
         path=os.path.join(self.temp_dir.name, 'drift*.parquet'),
         join_key='id',
         select_fields=['price'])
+    drift_peeked = drift_h.get_output_schema()
+    self.assertEqual(drift_peeked, [('price', float)])
     with drift_h:
-      self.assertEqual(drift_h.get_output_schema(), [('price', float)])
-      self.assertEqual(drift_h._table.schema, [('price', float)])
+      self.assertEqual(drift_h._table.schema, drift_peeked)
 
+  @pytest.mark.uses_pyarrow
   def test_pickle_shared_numeric_keys_directory_single_json_and_pipeline(self):
     import pickle
     from unittest import mock
@@ -803,6 +834,42 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       self.assertEqual(prec_h(beam.Row(id=np.str_('US')))[1].v, 'region_us')
       self.assertEqual(prec_h(beam.Row(id=_Region.US))[1].v, 'region_us')
 
+    # Exact Decimal and large-integral Fraction cross-type lookups.
+    exact_num_path = self._write_jsonl(
+        'exact_num_keys.jsonl',
+        [
+            {
+                'id': 1, 'v': 'int_one'
+            },
+            {
+                'id': '1', 'v': 'str_one'
+            },
+            {
+                'id': 1.5, 'v': 'float_1_5'
+            },
+            {
+                'id': 2**53 + 1, 'v': 'big_int'
+            },
+            {
+                'id': 10**400, 'v': 'huge_int'
+            },
+        ],
+    )
+    exact_h = FileEnrichmentHandler(
+        path=exact_num_path,
+        join_key='id',
+        exception_level=ExceptionLevel.QUIET)
+    with exact_h:
+      self.assertEqual(
+          exact_h(beam.Row(id=decimal.Decimal('1.00')))[1].v, 'int_one')
+      self.assertEqual(
+          exact_h(beam.Row(id=decimal.Decimal('1.50')))[1].v, 'float_1_5')
+      self.assertEqual(
+          exact_h(beam.Row(id=fractions.Fraction(2**53 + 1, 1)))[1].v,
+          'big_int')
+      self.assertEqual(
+          exact_h(beam.Row(id=fractions.Fraction(10**400, 1)))[1].v, 'huge_int')
+
     if pa is not None and pq is not None:
       bin_pq = os.path.join(self.temp_dir.name, 'bin_keys.parquet')
       pq.write_table(pa.table({'id': [b'abc'], 'label': ['hit']}), bin_pq)
@@ -811,6 +878,43 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       with bin_h:
         self.assertEqual(bin_h(beam.Row(id=np.bytes_(b'abc')))[1].label, 'hit')
         self.assertEqual(bin_h(beam.Row(id=b'miss'))[1], beam.Row())
+
+      # Decimal Parquet key matched by int, float, and Fraction.
+      dec_pq = os.path.join(self.temp_dir.name, 'dec_keys.parquet')
+      pq.write_table(
+          pa.table({
+              'id': pa.array([decimal.Decimal('1.00'), decimal.Decimal('1.50')],
+                             type=pa.decimal128(10, 2)),
+              'label': ['d_one', 'd_half'],
+          }),
+          dec_pq)
+      dec_h = FileEnrichmentHandler(
+          path=dec_pq, join_key='id', exception_level=ExceptionLevel.QUIET)
+      with dec_h:
+        self.assertEqual(dec_h(beam.Row(id=1))[1].label, 'd_one')
+        self.assertEqual(dec_h(beam.Row(id=1.5))[1].label, 'd_half')
+        self.assertEqual(
+            dec_h(beam.Row(id=fractions.Fraction(1, 1)))[1].label, 'd_one')
+
+      # Missing pyarrow propagates ImportError from get_output_schema() and
+      # __enter__() rather than falling back via except Exception.
+      from apache_beam.transforms.enrichment_handlers import file as file_mod
+      no_pa_h = FileEnrichmentHandler(path=bin_pq, join_key='id')
+      with mock.patch.object(file_mod, 'pa', None), mock.patch.object(
+          file_mod, 'pq', None):
+        with self.assertRaises(ImportError):
+          no_pa_h.get_output_schema()
+        with self.assertRaises(ImportError):
+          no_pa_h.__enter__()
+
+      # Missing row_key reports 'row_key' accurately in KeyError.
+      rk_h = FileEnrichmentHandler(
+          path=bin_pq, join_key='id', row_key='input_id')
+      with rk_h:
+        with self.assertRaisesRegex(KeyError, "row_key 'input_id' not found"):
+          rk_h(beam.Row(other=1))
+        with self.assertRaisesRegex(KeyError, "row_key 'input_id' not found"):
+          rk_h.get_cache_key(beam.Row(other=1))
 
     # Local directory path without trailing slash expands files cleanly.
     sub_dir = os.path.join(self.temp_dir.name, 'ref_dir')

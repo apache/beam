@@ -132,6 +132,11 @@ def _parquet_list_null_depths(arrow_col: Any) -> set[int]:
   def _walk(arr: Any, depth: int) -> None:
     chunks = arr.chunks if hasattr(arr, 'chunks') else [arr]
     for chunk in chunks:
+      if pa is not None and pa.types.is_dictionary(chunk.type):
+        chunk = chunk.dictionary_decode()
+      if (pa is not None and pa.types.is_fixed_size_list(chunk.type) and
+          chunk.null_count > 0):
+        chunk = chunk.drop_null()
       values = getattr(chunk, 'values', None)
       if values is None:
         continue
@@ -226,12 +231,15 @@ class _LookupTable:
       return (
           self.records.get(
               (bytes, bytes(key))) if type(key) is not bytes else None)
-    # Normalize numeric scalars (including NumPy int/float) and int/float
-    # cross-type lookups before falling back to string matching.
+    # Normalize numeric scalars (including NumPy int/float, Decimal, and
+    # Rational/Real) for exact cross-type lookups before string matching.
     if isinstance(key, numbers.Integral):
       int_val = int(key)
       if (int, int_val) in self.records:
         return self.records[(int, int_val)]
+      dec_val = decimal.Decimal(int_val)
+      if (decimal.Decimal, dec_val) in self.records:
+        return self.records[(decimal.Decimal, dec_val)]
       try:
         float_val: Optional[float] = float(int_val)
       except OverflowError:
@@ -239,7 +247,27 @@ class _LookupTable:
       if (float_val is not None and math.isfinite(float_val) and
           int(float_val) == int_val and (float, float_val) in self.records):
         return self.records[(float, float_val)]
+    elif isinstance(key, decimal.Decimal):
+      if key.is_finite():
+        int_val = int(key)
+        if key == int_val and (int, int_val) in self.records:
+          return self.records[(int, int_val)]
+        try:
+          float_val = float(key)
+        except OverflowError:
+          float_val = None
+        if (float_val is not None and math.isfinite(float_val) and
+            key == decimal.Decimal.from_float(float_val) and
+            (float, float_val) in self.records):
+          return self.records[(float, float_val)]
     elif isinstance(key, numbers.Real):
+      if isinstance(key, numbers.Rational) and key.denominator == 1:
+        int_val = int(key.numerator)
+        if (int, int_val) in self.records:
+          return self.records[(int, int_val)]
+        dec_val = decimal.Decimal(int_val)
+        if (decimal.Decimal, dec_val) in self.records:
+          return self.records[(decimal.Decimal, dec_val)]
       try:
         float_val = float(key)
       except OverflowError:
@@ -247,10 +275,15 @@ class _LookupTable:
       if float_val is not None:
         if (float, float_val) in self.records and key == float_val:
           return self.records[(float, float_val)]
-        if math.isfinite(float_val) and float_val.is_integer():
-          int_val = int(float_val)
-          if (int, int_val) in self.records and key == int_val:
-            return self.records[(int, int_val)]
+        if math.isfinite(float_val):
+          if float_val.is_integer():
+            int_val = int(float_val)
+            if (int, int_val) in self.records and key == int_val:
+              return self.records[(int, int_val)]
+          dec_from_float = decimal.Decimal.from_float(float_val)
+          if ((decimal.Decimal, dec_from_float) in self.records and
+              key == float_val):
+            return self.records[(decimal.Decimal, dec_from_float)]
     str_key = str.__str__(key) if isinstance(key, str) else str(key)
     if type(key) is not str and (str, str_key) in self.records:
       return self.records[(str, str_key)]
@@ -573,7 +606,8 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
             all_columns.append(c)
         if requested_cols is not None:
           cols_to_read = [c for c in requested_cols if c in file_cols]
-          tables.append(pf.read(columns=cols_to_read))
+          if cols_to_read:
+            tables.append(pf.read(columns=cols_to_read))
         else:
           tables.append(pf.read())
 
@@ -867,7 +901,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
               ]) if requested_cols is not None else arrow_schema)
           arrow_schemas.append(projected_schema)
           sorted_cols = sorted(file_col_set, key=len, reverse=True)
-          if meta is None or meta.num_rows > 0:
+          if (meta is None or meta.num_rows > 0) and len(projected_schema) > 0:
             per_file_names.append(file_col_set)
           if meta is None:
             for name in projected_schema.names:
@@ -1060,7 +1094,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     request_dict = request._asdict()
     if self._row_key not in request_dict:
       raise KeyError(
-          f"join_key '{self._row_key}' not found in input PCollection row: "
+          f"row_key '{self._row_key}' not found in input PCollection row: "
           f"{request}")
 
     key_val = request_dict[self._row_key]
@@ -1094,6 +1128,6 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     request_dict = request._asdict()
     if self._row_key not in request_dict:
       raise KeyError(
-          f"join_key '{self._row_key}' not found in input PCollection row: "
+          f"row_key '{self._row_key}' not found in input PCollection row: "
           f"{request}")
     return f"{self._row_key}: {request_dict[self._row_key]!r}"
