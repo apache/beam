@@ -258,6 +258,12 @@ public class FlinkBatchPortablePipelineTranslator
     return urnToTransformTranslator.keySet();
   }
 
+  @Override
+  public boolean supportsStableInput() {
+    // Stages run as DataSet functions, which do not buffer input for @RequiresStableInput.
+    return false;
+  }
+
   /** Predicate to determine whether a URN is a Flink native transform. */
   @AutoService(NativeTransforms.IsNativeTransform.class)
   public static class IsFlinkNativeTransform implements NativeTransforms.IsNativeTransform {

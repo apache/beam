@@ -1650,6 +1650,15 @@ public class Schema implements Serializable {
     return index;
   }
 
+  /**
+   * Find the index of a given field, returning {@code defaultIndex} if the field does not exist in
+   * this schema.
+   */
+  public int indexOfWithDefault(@Nullable String fieldName, int defaultIndex) {
+    Integer index = fieldIndices.get(fieldName);
+    return index != null ? index : defaultIndex;
+  }
+
   /** Returns true if {@code fieldName} exists in the schema, false otherwise. */
   public boolean hasField(String fieldName) {
     return fieldIndices.containsKey(fieldName);
