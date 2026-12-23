@@ -100,7 +100,6 @@ jobs:
       - name: run GBK with 10B records
         timeout-minutes: 35
         id: load_test_1
-        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run --info
@@ -116,7 +115,6 @@ jobs:
       - name: run GBK with 100B records
         timeout-minutes: 35
         id: load_test_2
-        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -132,7 +130,6 @@ jobs:
       - name: run GBK with 4 iterations and 1500 hot keys
         timeout-minutes: 35
         id: load_test_3
-        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -153,7 +150,6 @@ jobs:
       - name: run GBK with fanout 4
         timeout-minutes: 35
         id: load_test_4
-        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -169,7 +165,6 @@ jobs:
       - name: run GBK with fanout 8
         timeout-minutes: 35
         id: load_test_5
-        continue-on-error: true
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:apache_beam:testing:load_tests:run
@@ -182,15 +177,6 @@ jobs:
         timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
-      - name: Check load test results
-        if: >-
-          ${{ !cancelled() &&
-          (steps.load_test_1.outcome == 'failure' ||
-           steps.load_test_2.outcome == 'failure' ||
-           steps.load_test_3.outcome == 'failure' ||
-           steps.load_test_4.outcome == 'failure' ||
-           steps.load_test_5.outcome == 'failure') }}
-        run: exit 1
       - name: Teardown Flink
         if: always()
         run: |
