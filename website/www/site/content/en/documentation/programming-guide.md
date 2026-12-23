@@ -4775,21 +4775,11 @@ purchases.apply(Filter.<Purchase>create()
 {{< /highlight >}}
 
 {{< highlight py >}}
-purchases | beam.Filter(
-    lambda row: row.cost_cents > 100 * 20 and
-    row.shipping_address.country == 'de')
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_filter >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-func isGermanPurchaseOver20Dollars(p Purchase) bool {
-  return p.Cost > 100*20 && p.ShippingAddress.Country == "de"
-}
-
-func init() {
-  register.Function1x1(isGermanPurchaseOver20Dollars)
-}
-
-filtered := filter.Include(s, purchases, isGermanPurchaseOver20Dollars)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_filter >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -4827,52 +4817,11 @@ purchases.apply(AddFields.<PurchasePojo>create()
 {{< /highlight >}}
 
 {{< highlight py >}}
-class PurchaseWithCurrency(typing.NamedTuple):
-  user_id: str
-  item_id: int
-  shipping_address: ShippingAddress
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-  currency: str
-  is_high_value: bool
-
-beam.coders.registry.register_row(PurchaseWithCurrency)
-
-def add_currency(row: Purchase) -> PurchaseWithCurrency:
-  return PurchaseWithCurrency(
-      user_id=row.user_id,
-      item_id=row.item_id,
-      shipping_address=row.shipping_address,
-      cost_cents=row.cost_cents,
-      transactions=row.transactions,
-      currency='USD',
-      is_high_value=row.cost_cents > 60)
-
-augmented = purchases | 'AddFields' >> beam.Map(add_currency)
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_add_fields >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-type PurchaseWithCurrency struct {
-  UserID          string          `beam:"userId"`
-  ItemID          int64           `beam:"itemId"`
-  ShippingAddress ShippingAddress `beam:"shippingAddress"`
-  Cost            int64           `beam:"cost"`
-  Transactions    []Transaction   `beam:"transactions"`
-  Currency        string          `beam:"currency"`
-}
-
-func addCurrency(p Purchase) PurchaseWithCurrency {
-  return PurchaseWithCurrency{
-    UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
-    Cost: p.Cost, Transactions: p.Transactions, Currency: "USD",
-  }
-}
-
-func init() {
-  register.Function1x1(addCurrency)
-}
-
-augmented := beam.ParDo(s, addCurrency, purchases)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_add_fields >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -4912,56 +4861,11 @@ purchases.apply(DropFields.fields("userId", "shippingAddress.streetAddress"));
 {{< /highlight >}}
 
 {{< highlight py >}}
-class ShippingAddressWithoutStreet(typing.NamedTuple):
-  city: str
-  state: typing.Optional[str]
-  country: str
-  postal_code: str
-
-beam.coders.registry.register_row(ShippingAddressWithoutStreet)
-
-class PurchaseWithoutUser(typing.NamedTuple):
-  item_id: int
-  shipping_address: ShippingAddressWithoutStreet
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-
-beam.coders.registry.register_row(PurchaseWithoutUser)
-
-def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
-  return PurchaseWithoutUser(
-      item_id=row.item_id,
-      shipping_address=ShippingAddressWithoutStreet(
-          city=row.shipping_address.city,
-          state=row.shipping_address.state,
-          country=row.shipping_address.country,
-          postal_code=row.shipping_address.postal_code),
-      cost_cents=row.cost_cents,
-      transactions=row.transactions)
-
-dropped = purchases | beam.Map(drop_user_and_street)
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_drop_fields >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-type PurchaseWithoutUser struct {
-  ItemID          int64           `beam:"itemId"`
-  ShippingAddress ShippingAddress `beam:"shippingAddress"`
-  Cost            int64           `beam:"cost"`
-  Transactions    []Transaction   `beam:"transactions"`
-}
-
-func dropUser(p Purchase) PurchaseWithoutUser {
-  return PurchaseWithoutUser{
-    ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
-    Cost: p.Cost, Transactions: p.Transactions,
-  }
-}
-
-func init() {
-  register.Function1x1(dropUser)
-}
-
-dropped := beam.ParDo(s, dropUser, purchases)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_drop_fields >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -5007,47 +4911,11 @@ purchases.apply(RenameFields.<PurchasePojo>create()
 {{< /highlight >}}
 
 {{< highlight py >}}
-class RenamedPurchase(typing.NamedTuple):
-  user_identifier: str
-  item_id: int
-  shipping_address: ShippingAddress
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-
-beam.coders.registry.register_row(RenamedPurchase)
-
-def rename_user(row: Purchase) -> RenamedPurchase:
-  return RenamedPurchase(
-      user_identifier=row.user_id,
-      item_id=row.item_id,
-      shipping_address=row.shipping_address,
-      cost_cents=row.cost_cents,
-      transactions=row.transactions)
-
-renamed = purchases | beam.Map(rename_user)
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_rename_fields >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-type RenamedPurchase struct {
-  UserIdentifier  string          `beam:"userIdentifier"`
-  ItemID          int64           `beam:"itemId"`
-  ShippingAddress ShippingAddress `beam:"shippingAddress"`
-  Cost            int64           `beam:"cost"`
-  Transactions    []Transaction   `beam:"transactions"`
-}
-
-func renamePurchase(p Purchase) RenamedPurchase {
-  return RenamedPurchase{
-    UserIdentifier: p.UserID, ItemID: p.ItemID,
-    ShippingAddress: p.ShippingAddress, Cost: p.Cost, Transactions: p.Transactions,
-  }
-}
-
-func init() {
-  register.Function1x1(renamePurchase)
-}
-
-renamed := beam.ParDo(s, renamePurchase, purchases)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_rename_fields >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -5083,66 +4951,11 @@ PCollection<PurchasePojo> pojoPurchases =
 {{< /highlight >}}
 
 {{< highlight py >}}
-import dataclasses
-
-class PurchasePojo(typing.NamedTuple):
-  user_id: str
-  item_id: int
-  shipping_address: ShippingAddress
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-
-beam.coders.registry.register_row(PurchasePojo)
-
-def to_purchase_pojo(row: Purchase) -> PurchasePojo:
-  return PurchasePojo(
-      user_id=row.user_id,
-      item_id=row.item_id,
-      shipping_address=row.shipping_address,
-      cost_cents=row.cost_cents,
-      transactions=row.transactions)
-
-pojo_purchases = purchases | beam.Map(to_purchase_pojo)
-
-@beam.coders.registry.register_row
-@dataclasses.dataclass
-class PurchaseRecord:
-  user_id: str
-  item_id: int
-  shipping_address: ShippingAddress
-  cost_cents: int
-  transactions: typing.Sequence[Transaction]
-
-purchase_rows = purchase_dataclasses | beam.Map(
-    lambda row: beam.Row(
-        user_id=row.user_id,
-        item_id=row.item_id,
-        shipping_address=row.shipping_address,
-        cost_cents=row.cost_cents,
-        transactions=row.transactions))
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_convert >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-type PurchasePojo struct {
-  UserID          string          `beam:"userId"`
-  ItemID          int64           `beam:"itemId"`
-  ShippingAddress ShippingAddress `beam:"shippingAddress"`
-  Cost            int64           `beam:"cost"`
-  Transactions    []Transaction   `beam:"transactions"`
-}
-
-func toPurchasePojo(p Purchase) PurchasePojo {
-  return PurchasePojo{
-    UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
-    Cost: p.Cost, Transactions: p.Transactions,
-  }
-}
-
-func init() {
-  register.Function1x1(toPurchasePojo)
-}
-
-pojoPurchases := beam.ParDo(s, toPurchasePojo, purchases)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_convert >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -5179,19 +4992,11 @@ PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
 {{< /highlight >}}
 
 {{< highlight py >}}
-longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_extract_field >}}
 {{< /highlight >}}
 
 {{< highlight go >}}
-func extractCost(p Purchase) int64 {
-  return p.Cost
-}
-
-func init() {
-  register.Function1x1(extractCost)
-}
-
-costs := beam.ParDo(s, extractCost, purchases)
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_extract_field >}}
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}

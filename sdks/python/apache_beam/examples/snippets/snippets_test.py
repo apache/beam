@@ -1522,6 +1522,93 @@ class ValueProviderInfoTest(unittest.TestCase):
         f"{log_capture.output}")
 
 
+class SchemaTransformsTest(unittest.TestCase):
+  """Tests for the schema transform snippets in Section 6.6.2."""
+  def test_schema_filter(self):
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase(
+              'u1', 1, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              2500, []),
+          snippets.Purchase(
+              'u2', 2, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              100, []),
+          snippets.Purchase(
+              'u3', 3, snippets.ShippingAddress('s', 'c', None, 'us', '1'),
+              3000, []),
+      ])
+      filtered = snippets.schema_filter(purchases)
+      assert_that(
+          filtered | beam.Map(lambda row: row.user_id), equal_to(['u1']))
+
+  def test_schema_add_fields(self):
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase(
+              'u1', 1, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              7000, []),
+          snippets.Purchase(
+              'u2', 2, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              50, []),
+      ])
+      augmented = snippets.schema_add_fields(purchases)
+      assert_that(
+          augmented | beam.Map(lambda row: (row.currency, row.is_high_value)),
+          equal_to([('USD', True), ('USD', False)]))
+
+  def test_schema_drop_fields(self):
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase(
+              'u1', 7, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              2500, []),
+      ])
+      dropped = snippets.schema_drop_fields(purchases)
+      assert_that(
+          dropped | beam.Map(
+              lambda row:
+              (row.item_id, row.shipping_address.city, row.cost_cents)),
+          equal_to([(7, 'c', 2500)]))
+
+  def test_schema_rename_fields(self):
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase(
+              'u1', 7, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              2500, []),
+      ])
+      renamed = snippets.schema_rename_fields(purchases)
+      assert_that(
+          renamed | beam.Map(
+              lambda row: (row.user_identifier, row.item_id, row.cost_cents)),
+          equal_to([('u1', 7, 2500)]))
+
+  def test_schema_convert(self):
+    address = snippets.ShippingAddress('s', 'c', None, 'de', '1')
+    with TestPipeline() as p:
+      purchases = p | beam.Create([snippets.Purchase('u1', 7, address, 2500, [])])
+      purchase_dataclasses = p | beam.Create(
+          [snippets.PurchaseRecord('u1', 7, address, 2500, [])])
+      pojo_purchases, purchase_rows = snippets.schema_convert(
+          purchases, purchase_dataclasses)
+      assert_that(
+          pojo_purchases | beam.Map(
+              lambda row: (row.user_id, row.item_id, row.cost_cents)),
+          equal_to([('u1', 7, 2500)]))
+      assert_that(
+          purchase_rows | beam.Map(
+              lambda row:
+              (row.user_id, row.item_id, row.cost_cents,
+               row.shipping_address.country)),
+          equal_to([('u1', 7, 2500, 'de')]))
+
+  def test_schema_extract_field(self):
+    with TestPipeline() as p:
+      value_rows = p | beam.Create([beam.Row(value=41), beam.Row(value=42)])
+      longs = snippets.schema_extract_field(value_rows)
+      assert_that(longs, equal_to([41, 42]))
+
+
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
   unittest.main()
