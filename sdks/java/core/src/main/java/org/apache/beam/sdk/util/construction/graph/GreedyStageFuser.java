@@ -60,6 +60,9 @@ public class GreedyStageFuser {
    * PTransform} is a Remote gRPC Port Read, reading elements from the materialized {@link
    * PipelineNode.PCollectionNode PCollection}.
    *
+   * <p>If {@link QueryablePipeline#breakBeforeStableInput()} is true, a ParDo that requires stable
+   * input is never fused into this stage beyond the initial nodes.
+   *
    * @param initialNodes the initial set of sibling transforms to fuse into this node. All of the
    *     transforms must consume the {@code inputPCollection} on a per-element basis, and must all
    *     be mutually compatible.

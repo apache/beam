@@ -42,7 +42,7 @@ env:
 jobs:
   beam_Release_NightlySnapshot:
     name: ${{ matrix.job_name }}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       matrix:
         job_name: [beam_Release_NightlySnapshot]
@@ -76,8 +76,8 @@ jobs:
           </settings>" > ${HOME}/.m2/settings.xml
       - name: run Publish script
         run: |
-          ./gradlew publish --max-workers=8 -Ppublishing -PskipCheckerFramework \
-          -Pwith-kafka-streams-runner \
+          ./gradlew publish --max-workers=8 -Ppublishing -Pwith-kafka-streams-runner \
+          -PskipCheckerFramework -PdisableSpotlessCheck=true \
           -Pjava21Home=$JAVA_HOME_21_X64 \
           --continue -Dorg.gradle.jvmargs=-Xms2g -Dorg.gradle.jvmargs=-Xmx6g \
           -Dorg.gradle.vfs.watch=false -Pdocker-pull-licenses \

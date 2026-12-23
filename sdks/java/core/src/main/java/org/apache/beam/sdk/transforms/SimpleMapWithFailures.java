@@ -17,7 +17,8 @@
  */
 package org.apache.beam.sdk.transforms;
 
-import org.apache.beam.sdk.transforms.Contextful.Fn;
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptor;
@@ -31,19 +32,19 @@ class SimpleMapWithFailures<InputT, OutputT, FailureT>
     extends PTransform<PCollection<InputT>, WithFailures.Result<PCollection<OutputT>, FailureT>> {
 
   private final transient TypeDescriptor<OutputT> outputType;
-  private final Contextful<Fn<InputT, OutputT>> fn;
+  private final ProcessFunction<InputT, OutputT> fn;
   private final transient TypeDescriptor<FailureT> failureType;
   private final @Nullable ProcessFunction<ExceptionElement<InputT>, FailureT> exceptionHandler;
   private final String transformName;
 
   SimpleMapWithFailures(
       String transformName,
-      Contextful<Fn<InputT, OutputT>> fn,
+      ProcessFunction<InputT, OutputT> fn,
       TypeDescriptor<OutputT> outputType,
       @Nullable ProcessFunction<ExceptionElement<InputT>, FailureT> exceptionHandler,
       TypeDescriptor<FailureT> failureType) {
     this.transformName = transformName;
-    this.fn = fn;
+    this.fn = checkNotNull(fn, "fn cannot be null");
     this.outputType = outputType;
     this.exceptionHandler = exceptionHandler;
     this.failureType = failureType;

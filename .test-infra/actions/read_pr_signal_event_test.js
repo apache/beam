@@ -301,3 +301,47 @@ test('readPrSignalEvent: rejects unsupported action and ignores forged requested
   assert.equal(res2.requestedReviewerLogin, '');
   assert.equal(core2.exported.PR_SIGNAL_REQUESTED_REVIEWER_LOGIN, '');
 });
+
+test('readPrSignalEvent: accepts edited action for PR template checkbox sync', async (t) => {
+  const artifactPath = writeArtifact(t, {
+    pr_number: 42033,
+    action: 'edited',
+    requested_reviewer_login: '',
+  });
+  const core = makeCore();
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: {
+            number: 42033,
+            state: 'open',
+            draft: false,
+            head: {
+              sha: SHA_1,
+              ref: 'template-labels',
+              repo: { full_name: 'contrib/beam' },
+            },
+            requested_reviewers: [],
+          },
+        }),
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'apache', repo: 'beam' },
+    payload: {
+      workflow_run: {
+        head_sha: SHA_1,
+        head_branch: 'template-labels',
+        head_repository: { full_name: 'contrib/beam' },
+      },
+    },
+  };
+
+  const result = await readPrSignalEvent({ github, context, core, artifactPath });
+  assert.equal(result.prNumber, 42033);
+  assert.equal(result.action, 'edited');
+  assert.equal(core.outputs.action, 'edited');
+  assert.equal(core.exported.PR_SIGNAL_ACTION, 'edited');
+});
