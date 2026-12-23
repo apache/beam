@@ -445,6 +445,45 @@ class TestCaller(unittest.TestCase):
                 repeater=NoOpsRepeater(),
             ).with_exception_handling().with_output_types(str, bad=int))
 
+    # Broad output hint must not widen an already-concrete DeadLetter[str].
+    with TestPipeline() as test_pipeline:
+      _, bad_kept = (
+          test_pipeline
+          | beam.Create(["valid", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling().with_output_types(
+              str, bad=DeadLetter[typehints.Any]))
+      self.assertEqual(bad_kept.element_type, DeadLetter[str])
+
+    # --no_pipeline_type_check skips validation and does not mutate element_type.
+    from apache_beam.options.pipeline_options import PipelineOptions
+    with TestPipeline(
+        options=PipelineOptions(['--no_pipeline_type_check'])) as test_pipeline:
+      _, bad_unchecked = (
+          test_pipeline
+          | beam.Create(["valid"])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling().with_output_types(str, bad=int))
+      self.assertEqual(bad_unchecked.element_type, DeadLetter[None])
+
+    # --update_compatibility_version=2.79.0 preserves Any on cache_misses.
+    cache = InMemoryStringCache({'cached': 'ACK: cached'})
+    with TestPipeline(options=PipelineOptions(
+        ['--update_compatibility_version=2.79.0'])) as test_pipeline:
+      _, bad_compat = (
+          test_pipeline
+          | beam.Create(["cached", "live", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+              cache=cache,
+          ).with_exception_handling())
+      self.assertEqual(bad_compat.element_type, DeadLetter[typehints.Any])
+
 
 if __name__ == '__main__':
   unittest.main()

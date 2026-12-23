@@ -772,8 +772,10 @@ def _build_do_outputs_tuple(
     input_element_type: Any = None) -> pvalue.DoOutputsTuple:
   """Wrap main and dead-letter PCollections in a DoOutputsTuple."""
   if transform is not None:
+    type_options = pipeline._options.view_as(TypeOptions)
     type_hints = transform.get_type_hints()
-    if type_hints._has_output_types():
+    if (type_options is not None and type_options.pipeline_type_check and
+        type_hints._has_output_types()):
       bindings: dict[Any, Any] = {}
       if input_element_type is not None:
         input_types = type_hints.input_types
@@ -786,19 +788,18 @@ def _build_do_outputs_tuple(
             typehints.bind_type_variables(hint, bindings) if bindings else hint)
         return typehints.bind_type_variables(bound, {'*': typehints.Any})
 
-      check_types = pipeline._options.view_as(TypeOptions).pipeline_type_check
-
       def _apply_hint(pcoll: beam.PCollection, hint: Any, tag_name: str):
         bound = _bind(hint)
         if bound is None or bound == typehints.Any:
           return
-        if (check_types and pcoll.element_type is not None and
-            pcoll.element_type != typehints.Any and
-            not typehints.is_consistent_with(pcoll.element_type, bound)):
-          raise TypeCheckError(
-              f'Output type hint violation at {transform.label} '
-              f'(output {tag_name!r}): expected {bound}, '
-              f'got {pcoll.element_type}')
+        if (pcoll.element_type is not None and
+            pcoll.element_type != typehints.Any):
+          if not typehints.is_consistent_with(pcoll.element_type, bound):
+            raise TypeCheckError(
+                f'Output type hint violation at {transform.label} '
+                f'(output {tag_name!r}): expected {bound}, '
+                f'got {pcoll.element_type}')
+          return
         pcoll.element_type = bound
 
       if type_hints.has_simple_output_type():
@@ -920,12 +921,14 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
       outputs = inputs | self._cache.get_read()
       # filter responses that are None and send them to the Call transform
       # to fetch a value from external service.
+      filter_cache_pardo = beam.ParDo(_FilterCacheReadFn())
+      if not requests.pipeline.options.is_compat_version_prior_to('2.80.0'):
+        filter_cache_pardo = filter_cache_pardo.with_output_types(
+            typehints.Any, cache_misses=requests.element_type or typehints.Any)
       cached_responses, inputs = (
           outputs
-          | beam.ParDo(_FilterCacheReadFn()).with_output_types(
-              typehints.Any,
-              cache_misses=requests.element_type).with_outputs(
-                  'cache_misses', main='cached_responses'))
+          | filter_cache_pardo.with_outputs(
+              'cache_misses', main='cached_responses'))
 
     # Batch elements if batching is enabled.
     if self._batching_kwargs:

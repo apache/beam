@@ -621,7 +621,11 @@ class TestEnrichmentTransform(unittest.TestCase):
   def test_with_exception_handling_enrichment_with_cache_and_batching(self):
     class _CachedBatchedHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       def batch_elements_kwargs(self):
-        return {'min_batch_size': 2, 'max_batch_size': 2}
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 2,
+            'key_fn': lambda r: 'fail' if r.id in (4, 5) else 'ok',
+        }
 
       def get_cache_key(self, request):
         return str(request.id)
@@ -645,8 +649,7 @@ class TestEnrichmentTransform(unittest.TestCase):
               beam.Row(id=3),
               beam.Row(id=4),
               beam.Row(id=5),
-          ],
-                        reshuffle=False)
+          ])
           | enrich)
       self.assertEqual(bad.element_type, DeadLetter[Any])
       assert_that(
