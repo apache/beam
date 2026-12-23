@@ -29,6 +29,7 @@ import org.apache.beam.runners.core.StateAccessor;
 import org.apache.beam.runners.core.StateTag;
 import org.apache.beam.runners.core.StateTags;
 import org.apache.beam.runners.core.serialization.SentinelBitSetCoder;
+import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.Timers;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
@@ -128,6 +129,10 @@ public class TriggerStateMachineRunner<W extends BoundedWindow> {
   public void prefetchShouldFire(W window, StateAccessor<?> state) {
     prefetchFinishedSet(state);
     rootTrigger.invokePrefetchShouldFire(contextFactory.createPrefetchContext(window, rootTrigger));
+  }
+
+  public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+    return rootTrigger.getSpec().isLikelyToFireOnTimer(domain, endOfWindowReached);
   }
 
   /** Run the trigger logic to deal with a new value. */

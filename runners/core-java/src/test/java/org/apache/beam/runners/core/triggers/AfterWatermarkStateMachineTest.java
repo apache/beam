@@ -566,4 +566,38 @@ public class AfterWatermarkStateMachineTest {
 
     assertEquals("AfterWatermark.pastEndOfWindow()", trigger.toString());
   }
+
+  @Test
+  public void testIsLikelyToFireOnTimer() {
+    TriggerStateMachine eow = AfterWatermarkStateMachine.pastEndOfWindow();
+    assertTrue(eow.isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, true));
+    assertFalse(eow.isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, false));
+    assertFalse(eow.isLikelyToFireOnTimer(TimeDomain.PROCESSING_TIME, true));
+
+    assertTrue(DefaultTriggerStateMachine.of().isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, true));
+    assertFalse(
+        DefaultTriggerStateMachine.of().isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, false));
+
+    TriggerStateMachine earlyLate =
+        AfterWatermarkStateMachine.pastEndOfWindow()
+            .withEarlyFirings(
+                AfterProcessingTimeStateMachine.pastFirstElementInPane()
+                    .plusDelayOf(Duration.standardSeconds(5)))
+            .withLateFirings(AfterPaneStateMachine.elementCountAtLeast(2));
+    assertTrue(earlyLate.isLikelyToFireOnTimer(TimeDomain.PROCESSING_TIME, false));
+    assertFalse(earlyLate.isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, false));
+    assertTrue(earlyLate.isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, true));
+    assertFalse(earlyLate.isLikelyToFireOnTimer(TimeDomain.PROCESSING_TIME, true));
+
+    TriggerStateMachine repeated =
+        RepeatedlyStateMachine.forever(AfterProcessingTimeStateMachine.pastFirstElementInPane());
+    assertTrue(repeated.isLikelyToFireOnTimer(TimeDomain.PROCESSING_TIME, false));
+    assertFalse(repeated.isLikelyToFireOnTimer(TimeDomain.EVENT_TIME, true));
+
+    TriggerStateMachine compound =
+        AfterAllStateMachine.of(
+            AfterProcessingTimeStateMachine.pastFirstElementInPane(),
+            AfterPaneStateMachine.elementCountAtLeast(2));
+    assertFalse(compound.isLikelyToFireOnTimer(TimeDomain.PROCESSING_TIME, false));
+  }
 }
