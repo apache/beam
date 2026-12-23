@@ -2729,6 +2729,83 @@ public class WindmillStateInternalsTest {
   }
 
   @Test
+  public void testOrderedListAddAtSurvivingTimestampAfterClearRange() {
+    StateTag<OrderedListState<String>> addr =
+        StateTags.orderedList("orderedList", StringUtf8Coder.of());
+    OrderedListState<String> orderedListState = underTestNewKey.state(NAMESPACE, addr);
+
+    orderedListState.add(TimestampedValue.of("removed1", Instant.ofEpochMilli(1)));
+    orderedListState.add(TimestampedValue.of("removed2", Instant.ofEpochMilli(2)));
+    orderedListState.add(TimestampedValue.of("kept3", Instant.ofEpochMilli(3)));
+    orderedListState.add(TimestampedValue.of("kept4", Instant.ofEpochMilli(4)));
+
+    orderedListState.clearRange(Instant.ofEpochMilli(1), Instant.ofEpochMilli(3));
+
+    // Re-add at surviving timestamps 3 and 4 (including an identical value) where
+    // pendingAdds.size() would previously collide with the surviving elements' ids.
+    orderedListState.add(TimestampedValue.of("added3", Instant.ofEpochMilli(3)));
+    orderedListState.add(TimestampedValue.of("other5", Instant.ofEpochMilli(5)));
+    orderedListState.add(TimestampedValue.of("kept4", Instant.ofEpochMilli(4)));
+
+    TimestampedValue[] expected =
+        Iterables.toArray(
+            ImmutableList.of(
+                TimestampedValue.of("kept3", Instant.ofEpochMilli(3)),
+                TimestampedValue.of("added3", Instant.ofEpochMilli(3)),
+                TimestampedValue.of("kept4", Instant.ofEpochMilli(4)),
+                TimestampedValue.of("kept4", Instant.ofEpochMilli(4)),
+                TimestampedValue.of("other5", Instant.ofEpochMilli(5))),
+            TimestampedValue.class);
+
+    TimestampedValue[] read = Iterables.toArray(orderedListState.read(), TimestampedValue.class);
+    assertArrayEquals(expected, read);
+    Mockito.verifyNoInteractions(mockReader);
+  }
+
+  @Test
+  public void testOrderedListAddAtSurvivingTimestampAfterClearRangePersist() {
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.IDS_AVAILABLE_STR),
+            STATE_FAMILY,
+            IdTracker.IDS_AVAILABLE_CODER))
+        .thenReturn(Futures.immediateFuture(null));
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.DELETIONS_STR),
+            STATE_FAMILY,
+            IdTracker.SUBRANGE_DELETIONS_CODER))
+        .thenReturn(Futures.immediateFuture(null));
+
+    StateTag<OrderedListState<String>> addr =
+        StateTags.orderedList("orderedList", StringUtf8Coder.of());
+    OrderedListState<String> orderedListState = underTest.state(NAMESPACE, addr);
+
+    orderedListState.add(TimestampedValue.of("removed", Instant.ofEpochMilli(1)));
+    orderedListState.add(TimestampedValue.of("kept", Instant.ofEpochMilli(2)));
+    orderedListState.clearRange(Instant.ofEpochMilli(1), Instant.ofEpochMilli(2));
+    orderedListState.add(TimestampedValue.of("readded", Instant.ofEpochMilli(2)));
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    assertEquals(1, commitBuilder.getSortedListUpdatesCount());
+    TagSortedListUpdateRequest updates = commitBuilder.getSortedListUpdates(0);
+    assertEquals(1, updates.getDeletesCount());
+    assertEquals(1000, updates.getDeletes(0).getRange().getStart());
+    assertEquals(2000, updates.getDeletes(0).getRange().getLimit());
+    assertEquals(1, updates.getInsertsCount());
+    assertEquals(2, updates.getInserts(0).getEntriesCount());
+    assertEquals("kept", updates.getInserts(0).getEntries(0).getValue().toStringUtf8());
+    assertEquals(2000, updates.getInserts(0).getEntries(0).getSortKey());
+    assertEquals(IdTracker.NEW_RANGE_MIN_ID, updates.getInserts(0).getEntries(0).getId());
+    assertEquals("readded", updates.getInserts(0).getEntries(1).getValue().toStringUtf8());
+    assertEquals(2000, updates.getInserts(0).getEntries(1).getSortKey());
+    assertEquals(IdTracker.NEW_RANGE_MIN_ID + 1, updates.getInserts(0).getEntries(1).getId());
+
+    assertBuildable(commitBuilder);
+  }
+
+  @Test
   public void testOrderedListPersistEmpty() throws Exception {
     StateTag<OrderedListState<String>> addr =
         StateTags.orderedList("orderedList", StringUtf8Coder.of());
