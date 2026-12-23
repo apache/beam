@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 import decimal
+import enum
+import fractions
 import gzip
 import json
 import os
@@ -22,6 +24,8 @@ import tempfile
 import unittest
 from typing import Any
 from typing import Optional
+
+import pytest
 
 import apache_beam as beam
 from apache_beam.testing.util import assert_that
@@ -82,7 +86,12 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       FileEnrichmentHandler(path='catalog.csv')
     with self.assertRaises(ValueError):
       FileEnrichmentHandler(path='catalog.unknown', join_key='sku_id')
+    for bad_delim in ('', '::', 123):
+      with self.assertRaises(ValueError):
+        FileEnrichmentHandler(
+            path='catalog.csv', join_key='sku_id', delimiter=bad_delim)  # type: ignore[arg-type]
 
+  @pytest.mark.uses_pyarrow
   def test_parquet_enrichment_with_select_fields_and_schema(self):
     path = self._write_parquet(
         'sku_catalog.parquet',
@@ -208,6 +217,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       self.assertEqual(r1, beam.Row(label='first'))
       self.assertEqual(r2, beam.Row(label='second'))
 
+  @pytest.mark.uses_pyarrow
   def test_schema_inference_json_jsonl_and_arrow_types(self):
     jsonl_path = self._write_jsonl(
         'types.jsonl',
@@ -477,6 +487,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, "Unhashable join_key 'id'"):
       bad_h.__enter__()
 
+  @pytest.mark.uses_pyarrow
   def test_parquet_decimal_type_and_multifile_json_schema(self):
     if pa is not None and pq is not None:
       dec_type = pa.decimal128(10, 2)
@@ -560,6 +571,7 @@ class TestFileEnrichmentHandler(unittest.TestCase):
     self.assertEqual(csv_schema['val'], float)
     self.assertEqual(csv_schema['extra'], Optional[str])
 
+  @pytest.mark.uses_pyarrow
   @unittest.skipIf(pa is None or pq is None, 'pyarrow is not installed')
   def test_compressed_parquet_dotted_columns_and_multifile_parquet(self):
     # Compressed Parquet (.parquet.gz) via FileSystems CompressedFile.
@@ -644,6 +656,65 @@ class TestFileEnrichmentHandler(unittest.TestCase):
         path=os.path.join(self.temp_dir.name, 'epart*.parquet'), join_key='id')
     self.assertEqual(empty_shard_handler.get_output_schema(), [('val', str)])
 
+    # Empty 0-row shard missing column 'b' alongside a non-empty shard with
+    # non-null 'b' must keep 'b' non-Optional (matching _load_parquet).
+    em1 = os.path.join(self.temp_dir.name, 'emiss1.parquet')
+    em2 = os.path.join(self.temp_dir.name, 'emiss2.parquet')
+    pq.write_table(pa.table({'id': pa.array([], type=pa.int64())}), em1)
+    pq.write_table(pa.table({'id': [1], 'b': [42]}), em2)
+    em_handler = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'emiss*.parquet'), join_key='id')
+    with em_handler:
+      self.assertEqual(em_handler.get_output_schema(), [('b', int)])
+      self.assertEqual(em_handler._table.schema, [('b', int)])
+
+    # Nested list-of-list inner nullability and write_statistics=False lists.
+    deep_pq = os.path.join(self.temp_dir.name, 'deep_list.parquet')
+    pq.write_table(
+        pa.table({
+            'id': [1, 2],
+            'nested_lists': [[[1, None]], [[2]]],
+        }),
+        deep_pq,
+    )
+    deep_h = FileEnrichmentHandler(path=deep_pq, join_key='id')
+    with deep_h:
+      self.assertEqual(
+          deep_h.get_output_schema(),
+          [('nested_lists', list[list[Optional[int]]])])
+      self.assertEqual(
+          deep_h._table.schema, [('nested_lists', list[list[Optional[int]]])])
+
+    nostats_pq = os.path.join(self.temp_dir.name, 'nostats.parquet')
+    pq.write_table(
+        pa.table({
+            'id': [1, 2],
+            'items': [[1, None], [2]],
+        }),
+        nostats_pq,
+        write_statistics=False,
+    )
+    nostats_h = FileEnrichmentHandler(path=nostats_pq, join_key='id')
+    with nostats_h:
+      self.assertEqual(
+          nostats_h.get_output_schema(), [('items', list[Optional[int]])])
+      self.assertEqual(
+          nostats_h._table.schema, [('items', list[Optional[int]])])
+
+    # Multi-file Parquet with unselected column type drift must NOT degrade
+    # get_output_schema() when select_fields excludes the drifting column.
+    d1 = os.path.join(self.temp_dir.name, 'drift1.parquet')
+    d2 = os.path.join(self.temp_dir.name, 'drift2.parquet')
+    pq.write_table(pa.table({'id': [1], 'price': [9.5], 'debug': ['abc']}), d1)
+    pq.write_table(pa.table({'id': [2], 'price': [10.5], 'debug': [123]}), d2)
+    drift_h = FileEnrichmentHandler(
+        path=os.path.join(self.temp_dir.name, 'drift*.parquet'),
+        join_key='id',
+        select_fields=['price'])
+    with drift_h:
+      self.assertEqual(drift_h.get_output_schema(), [('price', float)])
+      self.assertEqual(drift_h._table.schema, [('price', float)])
+
   def test_pickle_shared_numeric_keys_directory_single_json_and_pipeline(self):
     import pickle
     from unittest import mock
@@ -704,6 +775,42 @@ class TestFileEnrichmentHandler(unittest.TestCase):
       self.assertEqual(num_h(beam.Row(id=np.float32('nan')))[1], beam.Row())
       self.assertEqual(
           num_h(beam.Row(id=decimal.Decimal('NaN')))[1], beam.Row())
+
+    # Precision-safe numeric lookups (int > 2**53, Fraction, 10**400) and
+    # str/bytes subclass lookups (np.str_, StrEnum, np.bytes_).
+    class _Region(str, enum.Enum):
+      US = 'US'
+
+    prec_path = self._write_jsonl(
+        'precision_keys.jsonl',
+        [
+            {
+                'id': float(2**53), 'v': 'f_2_53'
+            },
+            {
+                'id': 'US', 'v': 'region_us'
+            },
+        ],
+    )
+    prec_h = FileEnrichmentHandler(
+        path=prec_path, join_key='id', exception_level=ExceptionLevel.QUIET)
+    with prec_h:
+      self.assertEqual(prec_h(beam.Row(id=2**53))[1].v, 'f_2_53')
+      self.assertEqual(prec_h(beam.Row(id=2**53 + 1))[1], beam.Row())
+      self.assertEqual(
+          prec_h(beam.Row(id=fractions.Fraction(2**53 + 1, 1)))[1], beam.Row())
+      self.assertEqual(prec_h(beam.Row(id=10**400))[1], beam.Row())
+      self.assertEqual(prec_h(beam.Row(id=np.str_('US')))[1].v, 'region_us')
+      self.assertEqual(prec_h(beam.Row(id=_Region.US))[1].v, 'region_us')
+
+    if pa is not None and pq is not None:
+      bin_pq = os.path.join(self.temp_dir.name, 'bin_keys.parquet')
+      pq.write_table(pa.table({'id': [b'abc'], 'label': ['hit']}), bin_pq)
+      bin_h = FileEnrichmentHandler(
+          path=bin_pq, join_key='id', exception_level=ExceptionLevel.QUIET)
+      with bin_h:
+        self.assertEqual(bin_h(beam.Row(id=np.bytes_(b'abc')))[1].label, 'hit')
+        self.assertEqual(bin_h(beam.Row(id=b'miss'))[1], beam.Row())
 
     # Local directory path without trailing slash expands files cleanly.
     sub_dir = os.path.join(self.temp_dir.name, 'ref_dir')

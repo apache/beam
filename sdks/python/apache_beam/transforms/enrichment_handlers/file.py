@@ -81,13 +81,66 @@ def _is_nan(value: Any) -> bool:
   return False
 
 
-def _parquet_list_inner_has_null(arrow_col: Any) -> bool:
-  chunks = arrow_col.chunks if hasattr(arrow_col, 'chunks') else [arrow_col]
-  for chunk in chunks:
-    values = getattr(chunk, 'values', None)
-    if values is not None and values.null_count > 0:
-      return True
-  return False
+def _is_arrow_list_type(arrow_type: Any) -> bool:
+  if pa is None:
+    return False
+  if pa.types.is_dictionary(arrow_type):
+    return _is_arrow_list_type(arrow_type.value_type)
+  return (
+      pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type) or
+      pa.types.is_fixed_size_list(arrow_type))
+
+
+def _arrow_list_depth(arrow_type: Any) -> int:
+  depth = 0
+  cur = arrow_type
+  while pa is not None:
+    if pa.types.is_dictionary(cur):
+      cur = cur.value_type
+      continue
+    if (pa.types.is_list(cur) or pa.types.is_large_list(cur) or
+        pa.types.is_fixed_size_list(cur)):
+      depth += 1
+      cur = cur.value_type
+    else:
+      break
+  return depth
+
+
+def _arrow_list_schema_null_depths(arrow_type: Any) -> set[int]:
+  depths: set[int] = set()
+  depth = 0
+  cur = arrow_type
+  while pa is not None:
+    if pa.types.is_dictionary(cur):
+      cur = cur.value_type
+      continue
+    if (pa.types.is_list(cur) or pa.types.is_large_list(cur) or
+        pa.types.is_fixed_size_list(cur)):
+      if cur.value_field.nullable:
+        depths.add(depth)
+      cur = cur.value_type
+      depth += 1
+    else:
+      break
+  return depths
+
+
+def _parquet_list_null_depths(arrow_col: Any) -> set[int]:
+  depths: set[int] = set()
+
+  def _walk(arr: Any, depth: int) -> None:
+    chunks = arr.chunks if hasattr(arr, 'chunks') else [arr]
+    for chunk in chunks:
+      values = getattr(chunk, 'values', None)
+      if values is None:
+        continue
+      if values.null_count > 0:
+        depths.add(depth)
+      _walk(values, depth + 1)
+
+  _walk(arrow_col, 0)
+  return depths
 
 
 def _copy_if_mutable(value: Any) -> Any:
@@ -170,26 +223,36 @@ class _LookupTable:
     except TypeError:
       return None
     if isinstance(key, bytes):
-      return None
+      return (
+          self.records.get(
+              (bytes, bytes(key))) if type(key) is not bytes else None)
     # Normalize numeric scalars (including NumPy int/float) and int/float
     # cross-type lookups before falling back to string matching.
     if isinstance(key, numbers.Integral):
       int_val = int(key)
       if (int, int_val) in self.records:
         return self.records[(int, int_val)]
-      float_val = float(int_val)
-      if (float, float_val) in self.records:
+      try:
+        float_val: Optional[float] = float(int_val)
+      except OverflowError:
+        float_val = None
+      if (float_val is not None and math.isfinite(float_val) and
+          int(float_val) == int_val and (float, float_val) in self.records):
         return self.records[(float, float_val)]
     elif isinstance(key, numbers.Real):
-      float_val = float(key)
-      if (float, float_val) in self.records:
-        return self.records[(float, float_val)]
-      if math.isfinite(float_val) and float_val.is_integer():
-        int_val = int(float_val)
-        if (int, int_val) in self.records:
-          return self.records[(int, int_val)]
-    str_key = str(key)
-    if not isinstance(key, str) and (str, str_key) in self.records:
+      try:
+        float_val = float(key)
+      except OverflowError:
+        float_val = None
+      if float_val is not None:
+        if (float, float_val) in self.records and key == float_val:
+          return self.records[(float, float_val)]
+        if math.isfinite(float_val) and float_val.is_integer():
+          int_val = int(float_val)
+          if (int, int_val) in self.records and key == int_val:
+            return self.records[(int, int_val)]
+    str_key = str.__str__(key) if isinstance(key, str) else str(key)
+    if type(key) is not str and (str, str_key) in self.records:
       return self.records[(str, str_key)]
     if str_key in self.str_records:
       return self.records.get(self.str_records[str_key])
@@ -197,12 +260,14 @@ class _LookupTable:
 
 
 def _arrow_type_to_python_type(
-    arrow_type: Any, list_elem_nullable: bool = False) -> Any:
+    arrow_type: Any,
+    list_null_depths: Optional[set[int]] = None,
+    _depth: int = 0) -> Any:
   if pa is None:
     return Any
   if pa.types.is_dictionary(arrow_type):
     return _arrow_type_to_python_type(
-        arrow_type.value_type, list_elem_nullable=list_elem_nullable)
+        arrow_type.value_type, list_null_depths=list_null_depths, _depth=_depth)
   if pa.types.is_boolean(arrow_type):
     return bool
   if pa.types.is_integer(arrow_type):
@@ -219,8 +284,12 @@ def _arrow_type_to_python_type(
     return bytes
   if (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type) or
       pa.types.is_fixed_size_list(arrow_type)):
-    elem_type = _arrow_type_to_python_type(arrow_type.value_type)
-    if list_elem_nullable and elem_type is not Any:
+    elem_type = _arrow_type_to_python_type(
+        arrow_type.value_type,
+        list_null_depths=list_null_depths,
+        _depth=_depth + 1)
+    if (list_null_depths and _depth in list_null_depths and
+        elem_type is not Any):
       elem_type = Optional[elem_type]
     return list[elem_type]  # type: ignore[valid-type]
   return Any
@@ -331,7 +400,9 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
   for the worker's lifetime (there is no automatic TTL or periodic reload in
   streaming pipelines). Duplicate ``join_key`` rows use last-write-wins
   semantics in file order. Lookup keys match by exact ``(type, value)`` first,
-  with a string-representation fallback for non-``bool``, non-``bytes``,
+  then exact numeric cross-type normalization (``numbers.Integral`` /
+  ``numbers.Real``, including NumPy scalars, without lossy rounding), and
+  finally string-representation fallback for non-``bool``, non-``bytes``,
   non-``NaN`` keys; ``None`` and ``NaN`` keys never match.
 
   Args:
@@ -346,7 +417,8 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       returned.
     file_format (Optional[str]): Explicit file format (`"parquet"`, `"csv"`,
       `"tsv"`, `"json"`, or `"jsonl"`). If omitted, inferred from `path`.
-    delimiter (str): Field delimiter for CSV files. Defaults to `","`.
+    delimiter (Optional[str]): Single-character field delimiter for delimited
+      files. Defaults to `"\t"` for TSV and `","` for CSV.
     encoding (str): Text encoding for CSV/JSON/JSONL files. Defaults to
       `"utf-8"`.
     parse_csv_types (bool): Whether to infer primitive types (`int`, `float`,
@@ -390,6 +462,10 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           f"Unsupported file format '{raw_format}'. Supported formats are: "
           "parquet, csv, tsv, json, jsonl.")
     self._format = normalized_format
+    if delimiter is not None and (not isinstance(delimiter, str) or
+                                  len(delimiter) != 1):
+      raise ValueError(
+          f"`delimiter` must be a single-character string, got {delimiter!r}.")
     self._delimiter = (
         delimiter if delimiter is not None else
         ('\t' if self._format == 'tsv' else ','))
@@ -520,13 +596,11 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     for c in target_cols:
       field = arrow_schema.field(c)
       col = combined.column(c)
-      list_inner_null = (
-          _parquet_list_inner_has_null(col) if (
-              pa.types.is_list(field.type) or
-              pa.types.is_large_list(field.type) or
-              pa.types.is_fixed_size_list(field.type)) else False)
+      list_null_depths = (
+          _parquet_list_null_depths(col)
+          if _is_arrow_list_type(field.type) else None)
       py_type = _arrow_type_to_python_type(
-          field.type, list_elem_nullable=list_inner_null)
+          field.type, list_null_depths=list_null_depths)
       has_null = col.null_count > 0
       if has_null and py_type is not Any:
         py_type = Optional[py_type]
@@ -773,8 +847,11 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
             "FileEnrichmentHandler.")
       arrow_schemas = []
       null_cols: dict[str, bool] = {}
-      list_inner_null_cols: dict[str, bool] = {}
+      list_null_depths_by_col: dict[str, set[int]] = {}
       per_file_names: list[set[str]] = []
+      requested_cols = (
+          list(dict.fromkeys([self._join_key, *self._select_fields]))
+          if self._select_fields is not None else None)
 
       for file_path in file_paths:
         with FileSystems.open(file_path) as f:
@@ -782,18 +859,28 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
           pf = pq.ParquetFile(source)
           arrow_schema = pf.schema_arrow
           meta = pf.metadata
-          arrow_schemas.append(arrow_schema)
           file_col_set = set(arrow_schema.names)
+          projected_schema = (
+              pa.schema([
+                  arrow_schema.field(c) for c in requested_cols
+                  if c in file_col_set
+              ]) if requested_cols is not None else arrow_schema)
+          arrow_schemas.append(projected_schema)
           sorted_cols = sorted(file_col_set, key=len, reverse=True)
-          per_file_names.append(file_col_set)
+          if meta is None or meta.num_rows > 0:
+            per_file_names.append(file_col_set)
           if meta is None:
-            for name in arrow_schema.names:
-              if arrow_schema.field(name).nullable:
+            for name in projected_schema.names:
+              field = projected_schema.field(name)
+              if field.nullable:
                 null_cols[name] = True
               else:
                 null_cols.setdefault(name, False)
+              if _is_arrow_list_type(field.type):
+                list_null_depths_by_col.setdefault(name, set()).update(
+                    _arrow_list_schema_null_depths(field.type))
           elif meta.num_row_groups == 0:
-            for name in arrow_schema.names:
+            for name in projected_schema.names:
               null_cols.setdefault(name, False)
           else:
             nested_rgs_to_verify: dict[str, list[int]] = {}
@@ -812,15 +899,15 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
                       name for name in sorted_cols
                       if path_str.startswith(name + '.')),
                                  path_str.split('.')[0])
+                is_target = (
+                    (self._select_fields is None and
+                     top_col != self._join_key) or (
+                         self._select_fields is not None and
+                         top_col in self._select_fields))
                 stats = col.statistics
                 if stats is not None and getattr(stats, 'has_null_count', True):
                   if (stats.null_count or 0) > 0:
                     if not is_flat and top_col in file_col_set:
-                      is_target = ((
-                          self._select_fields is None and
-                          top_col != self._join_key) or (
-                              self._select_fields is not None and
-                              top_col in self._select_fields))
                       if (is_target and _arrow_type_to_python_type(
                           arrow_schema.field(top_col).type) is not Any):
                         nested_rgs_to_verify.setdefault(top_col,
@@ -830,16 +917,18 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
                   else:
                     null_cols.setdefault(top_col, False)
                 elif top_col in file_col_set:
-                  if arrow_schema.field(top_col).nullable:
+                  field = arrow_schema.field(top_col)
+                  if (not is_flat and is_target and
+                      _is_arrow_list_type(field.type)):
+                    nested_rgs_to_verify.setdefault(top_col, []).append(rg_idx)
+                  elif field.nullable:
                     null_cols[top_col] = True
                   else:
                     null_cols.setdefault(top_col, False)
             for col_name, rg_indices in nested_rgs_to_verify.items():
               field_type = arrow_schema.field(col_name).type
-              is_list = (
-                  pa.types.is_list(field_type) or
-                  pa.types.is_large_list(field_type) or
-                  pa.types.is_fixed_size_list(field_type))
+              is_list = _is_arrow_list_type(field_type)
+              max_list_depth = _arrow_list_depth(field_type) if is_list else 0
               seen_rgs: set[int] = set()
               for rg_idx in rg_indices:
                 if rg_idx in seen_rgs:
@@ -849,10 +938,14 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
                     rg_idx, columns=[col_name]).column(col_name)
                 if rg_col.null_count > 0:
                   null_cols[col_name] = True
-                if is_list and _parquet_list_inner_has_null(rg_col):
-                  list_inner_null_cols[col_name] = True
-                if null_cols.get(col_name) and (
-                    not is_list or list_inner_null_cols.get(col_name)):
+                if is_list:
+                  depths = _parquet_list_null_depths(rg_col)
+                  if depths:
+                    list_null_depths_by_col.setdefault(col_name,
+                                                       set()).update(depths)
+                if null_cols.get(col_name) and (not is_list or len(
+                    list_null_depths_by_col.get(col_name,
+                                                ())) >= max_list_depth):
                   break
               null_cols.setdefault(col_name, False)
 
@@ -864,7 +957,7 @@ class FileEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       for c in target_cols:
         py_type = _arrow_type_to_python_type(
             unified_schema.field(c).type,
-            list_elem_nullable=list_inner_null_cols.get(c, False))
+            list_null_depths=list_null_depths_by_col.get(c))
         is_nullable = null_cols.get(c, False) or any(
             c not in fnames for fnames in per_file_names)
         if is_nullable and py_type is not Any:
