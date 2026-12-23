@@ -302,7 +302,6 @@ public class GcsUtilV2Test {
   // HTTP read timeout
   // ---------------------------------------------------------------------------------------------
 
-  /** The read timeout, in milliseconds, of a request set up by {@code initializer}. */
   private static int readTimeoutMillisOf(HttpRequestInitializer initializer) throws IOException {
     return new MockHttpTransport()
         .createRequestFactory(initializer)
@@ -310,21 +309,15 @@ public class GcsUtilV2Test {
         .getReadTimeout();
   }
 
-  /** The read timeout, in milliseconds, of the requests of {@link GcsUtilV1}. */
   private static int v1ReadTimeoutMillis(GcsOptions options) throws IOException {
     return readTimeoutMillisOf(Transport.newStorageClient(options).getHttpRequestInitializer());
   }
 
-  /** The read timeout, in milliseconds, of the requests of {@link GcsUtilV2}. */
   private static int v2ReadTimeoutMillis(GcsOptions options) throws IOException {
     return readTimeoutMillisOf(
         initializerOf(new GcsUtilV2(options).storageWithHttpMetrics(null, false)));
   }
 
-  /**
-   * java-storage leaves the read timeout to google-http-client, whose 20 seconds is less than a
-   * rewrite that copies the object's bytes can take. V2 must keep the longer timeout of V1.
-   */
   @Test
   public void testDefaultHttpReadTimeoutMatchesV1() throws IOException {
     GcsOptions options = gcsOptions();
@@ -341,7 +334,6 @@ public class GcsUtilV2Test {
     assertEquals(123_000, v2ReadTimeoutMillis(options));
   }
 
-  /** Zero disables the timeout, as it does for {@link GcsUtilV1}. */
   @Test
   public void testZeroGcsHttpRequestReadTimeoutIsAccepted() throws IOException {
     GcsOptions options = gcsOptions();

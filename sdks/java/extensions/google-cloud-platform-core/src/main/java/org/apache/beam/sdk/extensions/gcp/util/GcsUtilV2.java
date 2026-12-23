@@ -148,16 +148,11 @@ class GcsUtilV2 {
   private static final int MAX_REQUESTS_PER_BATCH = 100;
 
   /**
-   * HTTP read timeout applied when {@link GcsOptions#getGcsHttpRequestReadTimeout} is unset.
-   * Mirrors the default of {@code GcsUtilV1} (see {@link RetryHttpRequestInitializer}), which
-   * java-storage does not share: it leaves the timeout to google-http-client, whose 20 seconds is
-   * too short for rewrites. When Cloud Storage has to copy an object's bytes, one rewrite call can
-   * take up to about 30 seconds, and a call that times out is started again from the beginning.
-   *
-   * <p>Only the timeout matches {@code GcsUtilV1}. An attempt that runs into it has used up
-   * java-storage's default retry budget of 50 seconds, so it is not retried.
+   * HTTP read timeout applied when {@link GcsOptions#getGcsHttpRequestReadTimeout} is unset, as in
+   * {@code GcsUtilV1}. The 20 seconds that java-storage would otherwise use is too short for a
+   * rewrite that copies an object's bytes.
    */
-  @VisibleForTesting static final int DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 80 * 1000;
+  private static final int DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 80 * 1000;
 
   /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
@@ -236,8 +231,6 @@ class GcsUtilV2 {
       }
     }
 
-    // Set the read timeout explicitly rather than inheriting google-http-client's 20 seconds, which
-    // fails rewrites that have to copy an object's bytes. Zero means no timeout.
     @Nullable Integer configuredReadTimeout = gcsOptions.getGcsHttpRequestReadTimeout();
     checkArgument(
         configuredReadTimeout == null || configuredReadTimeout >= 0,
