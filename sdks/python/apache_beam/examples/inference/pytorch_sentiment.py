@@ -224,6 +224,9 @@ def override_or_add(args, flag, value):
 def run_load_pipeline(known_args, pipeline_args):
   """Load data pipeline: read lines from GCS file and send to Pub/Sub."""
 
+  # TODO: Copy pipeline_args and strip worker_accelerator from
+  # --dataflow_service_options / --experiments so the CPU feeder job does not
+  # allocate GPUs or mutate caller args.
   override_or_add(pipeline_args, '--device', 'CPU')
   override_or_add(pipeline_args, '--num_workers', '5')
   override_or_add(pipeline_args, '--max_num_workers', '10')

@@ -423,9 +423,12 @@ def _reattach_window_metadata(
 
   Note on streaming stateful batching: when ``BatchElements`` is configured
   with stateful options (such as ``max_batch_duration_secs`` or ``key_fn``),
-  the timer output watermark is held at the first buffered element's timestamp
-  (or window end). If out-of-order elements with earlier timestamps arrive
-  after the watermark has advanced, restoring their earlier event-time
+  the ``REAL_TIME`` buffering timer (only set when
+  ``max_batch_duration_secs > 0``) holds the output watermark at the first
+  buffered element's timestamp; when ``max_batch_duration_secs == 0``, only the
+  ``WATERMARK`` window timer is set at window end. If out-of-order elements
+  with earlier timestamps arrive after the watermark has advanced — or if
+  elements are flushed on the window-end timer — restoring earlier event-time
   timestamps may cause downstream transforms with ``allowed_lateness=0`` to
   treat them as late data.
   """
@@ -439,7 +442,7 @@ def _reattach_window_metadata(
 
   if raw_responses is None:
     raise TypeError(
-        'Batched Caller returned None; expected an iterable response.')
+        'Batched Caller returned None; expected a non-None response.')
 
   if not isinstance(raw_responses, collections.abc.Iterable) or isinstance(
       raw_responses, (bytes, str, beam.Row)):
@@ -483,6 +486,11 @@ def _reattach_window_metadata(
             if rem_val_id in by_id and matched_w in by_id[rem_val_id]:
               by_id[rem_val_id].remove(matched_w)
             break
+        if matched_w is None:
+          for w in windowed_elements:
+            if _safe_equals(w.value, req_candidate):
+              matched_w = w
+              break
     if matched_w is not None:
       wrapped.append(
           _WindowedElement(

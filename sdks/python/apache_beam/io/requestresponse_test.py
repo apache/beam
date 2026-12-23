@@ -370,6 +370,17 @@ class TestCaller(unittest.TestCase):
     self.assertEqual([float(m.timestamp) for m in fanout],
                      [100.0, 100.0, 200.0])
 
+    # 1-to-N fan-out with reconstructed request objects (different id, equal
+    # value) also preserves the matched request's event-time timestamp.
+    reconstructed_fanout = _reattach_window_metadata(
+        [w1, w2],
+        [(beam.Row(id=1), 'm1'), (beam.Row(id=1), 'm2'),
+         (beam.Row(id=2), 'm3')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in reconstructed_fanout],
+                     [100.0, 100.0, 200.0])
+
     # 1-to-N fan-out with distinct equal request objects must keep each
     # request's own timestamp rather than stealing the other equal request's
     # timestamp.
