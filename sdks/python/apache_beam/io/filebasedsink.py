@@ -118,8 +118,8 @@ class FileBasedSink(iobase.Sink):
      Raises:
       TypeError: if file path parameters are not a :class:`str` or
         :class:`~apache_beam.options.value_provider.ValueProvider`, or if
-        **num_shards** is a boolean or not an :class:`int`, or if
-        **compression_type** is not a member of
+        **num_shards** is a boolean or not an :class:`int` (``None`` is
+        treated as 0), or if **compression_type** is not a member of
         :class:`~apache_beam.io.filesystem.CompressionTypes`.
       ValueError: if **num_shards** is negative or **shard_name_template**
         is not of the expected format.
@@ -132,6 +132,8 @@ class FileBasedSink(iobase.Sink):
       raise TypeError(
           'file_name_suffix must be a string or ValueProvider;'
           'got %r instead' % file_name_suffix)
+    if num_shards is None:
+      num_shards = 0
     if isinstance(num_shards, bool) or not isinstance(num_shards, int):
       raise TypeError(f'num_shards must be an int; got {num_shards!r} instead')
     if num_shards < 0:
