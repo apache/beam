@@ -23,8 +23,12 @@ Note that in the case that they overlap with other (likely Java)
 implementations of the same transforms, the configs must be kept in sync.
 """
 
+import csv
+import functools
 import io
+import itertools
 import json
+import traceback
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -33,11 +37,13 @@ from typing import Optional
 from typing import Union
 
 import fastavro
+import pandas as pd
 
 import apache_beam as beam
 import apache_beam.io as beam_io
 from apache_beam import coders
 from apache_beam.coders.row_coder import RowCoder
+from apache_beam.dataframe.schemas import UnbatchPandas
 from apache_beam.io import ReadFromBigQuery
 from apache_beam.io import ReadFromTFRecord
 from apache_beam.io import WriteToBigQuery
@@ -97,6 +103,463 @@ def write_to_text(pcoll, path: str):
   sole_field_name, = field_names
   return pcoll | beam.Map(
       lambda x: str(getattr(x, sole_field_name))) | beam.io.WriteToText(path)
+
+
+def read_from_csv(
+    path: str,
+    *,
+    sep: str = ',',
+    comment: Optional[str] = None,
+    filename_column: Optional[str] = None,
+    error_handling: Optional[Mapping[str, Any]] = None,
+    **kwargs):
+  """Reads comma-separated values (csv) files into a PCollection of rows.
+
+  Without ``error_handling``, this is ``apache_beam.io.ReadFromCsv``.
+
+  With ``error_handling``, each record is parsed on its own, and records
+  that fail to parse go to the error output instead of failing the pipeline.
+  Each error row has the source file path and the raw record text.
+  The column types come from the first 100 records of the first file.
+
+  Args:
+    path (str): The file path to read from.  The path can contain glob
+      characters such as ``*`` and ``?``.
+    sep (str): The field delimiter.
+    comment (str): Lines that start with this character are skipped.
+    filename_column (str): If set, the name of a column to add to each
+      record, containing the path of the source file.
+    error_handling: If specified, should be a mapping giving an output into
+      which to emit records that failed to parse, as described at
+      https://beam.apache.org/documentation/sdks/yaml-errors/
+  """
+  if not error_handling:
+    return beam_io.ReadFromCsv(
+        path,
+        sep=sep,
+        comment=comment,
+        filename_column=filename_column,
+        **kwargs)
+  if kwargs:
+    raise ValueError(
+        f'ReadFromCsv does not support {sorted(kwargs)} with error_handling.')
+  if len(sep) != 1:
+    raise ValueError(
+        'ReadFromCsv only supports a one-character sep with error_handling.')
+
+  def is_valid(record):
+    try:
+      pd.read_csv(io.StringIO(record), header=None, sep=sep, comment=comment)
+      return True
+    except Exception:  # pylint: disable=broad-except
+      return False
+
+  def sample(handle):
+    # Use the same records as parse_file, so that a bad record in the
+    # sample, such as one with an unclosed quote, is skipped here and
+    # sent to the error output later.
+    lines = (line.decode('utf-8', 'replace') for line in _read_lines(handle))
+    records = (
+        record for record in _split_csv_records(lines, sep, comment)
+        if record.strip())
+    header = next(records, '')
+    good = itertools.islice(filter(is_valid, records), _SAMPLE_SIZE)
+    return pd.read_csv(
+        io.StringIO(header + ''.join(good)),
+        sep=sep,
+        comment=comment,
+        on_bad_lines='skip')
+
+  def check_record(header, record, dtypes):
+    num_fields = _count_csv_fields(record, sep, comment)
+    if num_fields != len(dtypes):
+      raise ValueError(f'Expected {len(dtypes)} fields, got {num_fields}.')
+    return header, record, dtypes
+
+  def parse_records(items):
+    header, _, dtypes = items[0]
+    columns = list(dtypes)
+    df = pd.read_csv(
+        io.StringIO(header + ''.join(item[1] for item in items)),
+        sep=sep,
+        comment=comment,
+        dtype=dtypes)
+    if list(df.columns) != columns:
+      raise ValueError(
+          f'The file header {list(df.columns)} does not match {columns}.')
+    return df
+
+  def header_columns(header):
+    try:
+      return list(
+          pd.read_csv(io.StringIO(header), sep=sep, comment=comment,
+                      nrows=0).columns)
+    except Exception:  # pylint: disable=broad-except
+      return []
+
+  def parse_file(lines, proxy):
+    dtypes = proxy.dtypes.to_dict()
+    header = None
+    for record in _split_csv_records(lines, sep, comment):
+      if isinstance(record, _UndecodableLine):
+        yield record.record, record.parse
+        continue
+      if not record.strip():
+        continue
+      if header is None:
+        header = record
+        # The filename column is added after parsing. If the file already
+        # has a column with that name, it is parsed and then replaced, as
+        # ReadFromCsv does without error_handling.
+        if filename_column not in header_columns(header):
+          dtypes.pop(filename_column, None)
+      else:
+        yield record, functools.partial(check_record, header, record, dtypes)
+
+  return _ReadFilesWithErrors(
+      path, sample, parse_file, parse_records, filename_column, error_handling)
+
+
+def read_from_json(
+    path: str, *, error_handling: Optional[Mapping[str, Any]] = None, **kwargs):
+  """Reads newline-delimited JSON files into a PCollection of rows.
+
+  Without ``error_handling``, this is ``apache_beam.io.ReadFromJson``.
+
+  With ``error_handling``, each line is parsed on its own, and lines
+  that fail to parse go to the error output instead of failing the pipeline.
+  Each error row has the source file path and the raw line.
+  The column types come from the first 100 valid records of the first file.
+
+  Args:
+    path (str): The file path to read from.  The path can contain glob
+      characters such as ``*`` and ``?``.
+    error_handling: If specified, should be a mapping giving an output into
+      which to emit lines that failed to parse, as described at
+      https://beam.apache.org/documentation/sdks/yaml-errors/
+  """
+  if not error_handling:
+    return beam_io.ReadFromJson(path, **kwargs)
+  if kwargs:
+    raise ValueError(
+        f'ReadFromJson does not support {sorted(kwargs)} with error_handling.')
+
+  def read_json(text):
+    return pd.read_json(
+        io.StringIO(text), orient='records', lines=True, dtype=False)
+
+  def is_object(line):
+    try:
+      return isinstance(json.loads(line), dict)
+    except ValueError:
+      return False
+
+  def sample(handle):
+    # Skip bad lines first, as the csv sample does, so that the sample
+    # has up to _SAMPLE_SIZE good records even if some lines are bad.
+    lines = (line.decode('utf-8', 'replace') for line in _read_lines(handle))
+    good_lines = list(itertools.islice(filter(is_object, lines), _SAMPLE_SIZE))
+    if not good_lines:
+      raise ValueError(
+          'Found no JSON objects in the first file, '
+          'so the column types are unknown.')
+    return read_json(''.join(good_lines))
+
+  def check_record(line, proxy):
+    value = json.loads(line)
+    if not isinstance(value, dict):
+      raise ValueError('Expected a JSON object.')
+    unknown_fields = set(value) - set(proxy.columns)
+    if unknown_fields:
+      raise ValueError(f'Unknown fields {sorted(unknown_fields)}.')
+    _check_json_types(value, proxy.dtypes)
+    return line, proxy.columns
+
+  def parse_records(items):
+    columns = items[0][1]
+    return read_json(''.join(line
+                             for line, _ in items)).reindex(columns=columns)
+
+  def parse_file(lines, proxy):
+    for line in lines:
+      if isinstance(line, _UndecodableLine):
+        yield line.record, line.parse
+      elif line.strip():
+        yield line, functools.partial(check_record, line, proxy)
+
+  return _ReadFilesWithErrors(
+      path, sample, parse_file, parse_records, None, error_handling)
+
+
+def _check_json_types(record, dtypes):
+  """Raises ValueError if a JSON value does not have its column's type.
+
+  Values are checked rather than converted, so that a value such as 3.7
+  in an integer column, or "false" in a boolean column, is an error
+  instead of becoming 3 or True.
+  Nested values (JSON objects and arrays) are errors too, instead of
+  being turned into strings.
+  """
+  for column, dtype in dtypes.items():
+    value = record.get(column)
+    if isinstance(value, (dict, list)):
+      raise ValueError(
+          f'Nested JSON values are not supported, got {value!r} '
+          f'for {column!r}.')
+    if pd.api.types.is_bool_dtype(dtype):
+      ok = isinstance(value, bool)
+    elif pd.api.types.is_integer_dtype(dtype):
+      ok = isinstance(value, int) and not isinstance(value, bool)
+    elif pd.api.types.is_float_dtype(dtype):
+      ok = value is None or (
+          isinstance(value, (int, float)) and not isinstance(value, bool))
+    elif pd.api.types.is_string_dtype(dtype):
+      ok = value is None or isinstance(value, str)
+    else:
+      ok = True
+    if not ok:
+      raise ValueError(
+          f'Expected a {dtype} value for {column!r}, got {value!r}.')
+
+
+class _UndecodableLine(object):
+  """A line that is not valid UTF-8. Calling parse() raises the error."""
+  def __init__(self, line, exn):
+    self.record = line.decode('utf-8', 'replace')
+    self._exn = exn
+
+  def parse(self):
+    raise self._exn
+
+
+def _read_lines(handle):
+  """Yields the lines of a binary file handle.
+
+  Compressed file handles are not iterable, but they do have readline().
+  """
+  return iter(handle.readline, b'')
+
+
+# The number of records used to infer column types when error_handling is set.
+_SAMPLE_SIZE = 100
+
+# The number of good records parsed together when error_handling is set.
+_BATCH_SIZE = 1000
+
+
+def _count_csv_fields(text, sep=',', comment=None):
+  """Returns the number of fields in one csv record."""
+  # A comment after the last field is not a field, but csv counts it.
+  if comment and comment in text:
+    try:
+      return len(
+          pd.read_csv(io.StringIO(text), header=None, sep=sep,
+                      comment=comment).columns)
+    except Exception:  # pylint: disable=broad-except
+      pass
+  return len(next(csv.reader(io.StringIO(text), delimiter=sep), []))
+
+
+def _split_csv_records(lines, sep=',', comment=None):
+  """Splits csv lines into records, so a quoted field with newlines stays
+  in one record. Yields the raw text of each record.
+
+  The csv module finds where each record ends, using the same quote rules
+  as pandas: a quote only starts a quoted field at the start of a field.
+  Comment lines between records are skipped.
+
+  If a quoted field is never closed, or the csv module rejects a record,
+  only the first line of that record is yielded as a record of its own,
+  and reading starts again from the next line. So one bad quote does not
+  take the rest of the file with it.
+
+  The same happens when a record that spans several lines has a different
+  number of fields than the first record (the header). So an unclosed
+  quote does not take the good records up to the next quote with it.
+
+  An _UndecodableLine is passed through as it is, and ends any record
+  that is still open.
+  """
+  def feed(source, pending, at_end):
+    for line in source:
+      if isinstance(line, _UndecodableLine):
+        undecodable.append(line)
+        break
+      if not pending and comment and line.startswith(comment):
+        continue
+      pending.append(line)
+      yield line
+    at_end.append(True)
+
+  def count_fields(row, text):
+    if comment and comment in text:
+      return _count_csv_fields(text, sep, comment)
+    return len(row)
+
+  lines = iter(lines)
+  num_fields = None
+  while True:
+    pending = []
+    at_end = []
+    undecodable = []
+    try:
+      for row in csv.reader(feed(lines, pending, at_end), delimiter=sep):
+        if at_end and pending:
+          # The file ended inside a quoted field.
+          break
+        if len(pending) > 1 and num_fields is not None and (count_fields(
+            row, ''.join(pending)) != num_fields):
+          # Most likely an unclosed quote that ended at a later quote.
+          break
+        if num_fields is None and row:
+          num_fields = count_fields(row, ''.join(pending))
+        yield ''.join(pending)
+        pending.clear()
+      else:
+        if not undecodable:
+          return
+        yield undecodable.pop()
+        continue
+    except csv.Error:
+      pass
+    yield pending[0]
+    lines = itertools.chain(pending[1:], undecodable, lines)
+
+
+# The type of the error rows from _ReadFilesWithErrors.
+_FILE_ERROR_TYPE = RowTypeConstraint.from_fields([
+    (
+        'element',
+        RowTypeConstraint.from_fields([('path', str), ('record', str)])),
+    ('msg', str),
+    ('stack', str),
+])
+
+
+class _ReadFilesWithErrors(beam.PTransform):
+  """Reads files record by record, and sends bad records to an error output.
+
+  Args:
+    path: The file pattern to read.
+    sample: A function that takes a binary file handle and returns a
+      pandas DataFrame. Its column types are the output column types.
+    parse_file: A function that takes the lines of one file and the sample.
+      It yields (record, check) pairs. Calling check() raises an exception
+      for a bad record, or returns an item for parse_records.
+    parse_records: A function that takes a list of items from one file
+      and returns a DataFrame with one row per item, or raises an exception.
+      Good records are parsed in batches of up to _BATCH_SIZE. If a batch
+      fails, it is split in half until the bad records are found, so that
+      only they go to the error output.
+    filename_column: If set, a column to add with the source file path.
+    error_handling: The error_handling config.
+  """
+  def __init__(
+      self,
+      path,
+      sample,
+      parse_file,
+      parse_records,
+      filename_column,
+      error_handling):
+    self._path = path
+    self._sample = sample
+    self._parse_file = parse_file
+    self._parse_records = parse_records
+    self._filename_column = filename_column
+    error_handling = yaml_utils.SafeLineLoader.strip_metadata(error_handling)
+    if 'output' not in error_handling:
+      raise ValueError('Missing output in error_handling.')
+    if error_handling['output'] == 'good':
+      raise ValueError(
+          "The error_handling output cannot be named 'good', "
+          "because that is the name of the main output.")
+    self._error_output = error_handling['output']
+
+  def expand(self, root):
+    match = beam_io.filesystems.FileSystems.match([self._path], limits=[1])[0]
+    if not match.metadata_list:
+      raise FileNotFoundError(f'Found no files that match {self._path!r}')
+    with beam_io.filesystems.FileSystems.open(
+        match.metadata_list[0].path) as handle:
+      proxy = self._sample(handle)[:0]
+    if self._filename_column:
+      proxy[self._filename_column] = ''
+    # Use the string dtype for text columns, as ReadFromCsv and ReadFromJson
+    # do, so that they get a str type in the output schema.
+    for column, dtype in proxy.dtypes.items():
+      if dtype == object:
+        proxy[column] = proxy[column].astype(pd.StringDtype())
+
+    results = (
+        root
+        | beam_io.fileio.MatchFiles(self._path)
+        | beam.Reshuffle()
+        | beam_io.fileio.ReadMatches()
+        | beam.ParDo(self._read_file, proxy).with_outputs(
+            'errors', main='good'))
+    return {
+        'good': results.good | UnbatchPandas(proxy),
+        # This Map only sets the schema of the error rows.
+        self._error_output: results.errors
+        | beam.Map(lambda error: error).with_output_types(_FILE_ERROR_TYPE),
+    }
+
+  def _read_file(self, readable_file, proxy):
+    path = readable_file.metadata.path
+
+    def error(record, exn):
+      return beam.pvalue.TaggedOutput(
+          'errors',
+          beam.Row(
+              element=beam.Row(path=path, record=record),
+              msg=str(exn),
+              stack=''.join(
+                  traceback.format_exception(type(exn), exn,
+                                             exn.__traceback__))))
+
+    def decoded_lines():
+      # Lines that are not valid UTF-8 are passed on as _UndecodableLine,
+      # so that they go to the error output as they are read.
+      with readable_file.open() as handle:
+        for line in _read_lines(handle):
+          try:
+            yield line.decode('utf-8')
+          except UnicodeDecodeError as exn:
+            yield _UndecodableLine(line, exn)
+
+    def parse(items):
+      df = self._parse_records(items)
+      if self._filename_column:
+        df[self._filename_column] = path
+      return df.astype(proxy.dtypes)
+
+    def parse_batch(batch):
+      # If a batch fails, parse each half on its own, until the bad
+      # records are found. So one bad record costs a few parses, not one
+      # parse for each record in the batch.
+      try:
+        yield parse([item for _, item in batch])
+      except Exception as exn:  # pylint: disable=broad-except
+        if len(batch) == 1:
+          yield error(batch[0][0], exn)
+        else:
+          middle = len(batch) // 2
+          yield from parse_batch(batch[:middle])
+          yield from parse_batch(batch[middle:])
+
+    batch = []
+    for record, check in self._parse_file(decoded_lines(), proxy):
+      try:
+        batch.append((record, check()))
+      except Exception as exn:  # pylint: disable=broad-except
+        yield error(record, exn)
+        continue
+      if len(batch) >= _BATCH_SIZE:
+        yield from parse_batch(batch)
+        batch = []
+    if batch:
+      yield from parse_batch(batch)
 
 
 def read_from_bigquery(
