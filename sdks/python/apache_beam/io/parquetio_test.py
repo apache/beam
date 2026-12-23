@@ -515,6 +515,26 @@ class TestParquet(unittest.TestCase):
             | Map(lambda row: tuple(row)))
         assert_that(readback, equal_to(expected))
 
+  def test_schema_read_then_write_nested_date64(self):
+    # pyarrow reads all Parquet dates back as date32, so these need no cast.
+    day = datetime(2023, 11, 15).date()
+    table = pa.table({
+        'list': pa.array([[day], None], pa.list_(pa.date64())),
+        'map': pa.array([[('k', day)], None], pa.map_(pa.string(),
+                                                      pa.date64())),
+        'struct': pa.array([{
+            'd': day
+        }, None], pa.struct([('d', pa.date64())])),
+    })
+    with TemporaryDirectory() as tmp_dirname:
+      src = os.path.join(tmp_dirname, 'src')
+      dst = os.path.join(tmp_dirname, 'dst')
+      pq.write_table(table, src)
+      with TestPipeline() as p:
+        _ = p | ReadFromParquet(src, as_rows=True) | WriteToParquet(dst)
+      written = pq.read_table(glob.glob(dst + '*')[0])
+      self.assertEqual(written.to_pydict(), table.to_pydict())
+
   def test_schema_read_rejects_sub_microsecond_timestamps(self):
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'tmp_filename')

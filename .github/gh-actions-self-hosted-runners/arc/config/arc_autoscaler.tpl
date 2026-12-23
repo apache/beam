@@ -37,7 +37,11 @@ spec:
   - type: PercentageRunnersBusy
     scaleUpThreshold: '0.75'
     scaleDownThreshold: '0.25'
+  %{~ if scale_up_adjustment > 0 ~}
+    scaleUpAdjustment: ${scale_up_adjustment}
+  %{~ else ~}
     scaleUpFactor: '2'
+  %{~ endif ~}
     scaleDownFactor: '0.5'
   - type: TotalNumberOfQueuedAndInProgressWorkflowRuns
     repositoryNames:

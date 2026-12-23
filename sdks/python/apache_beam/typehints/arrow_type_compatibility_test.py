@@ -18,6 +18,7 @@
 """Tests for arrow_type_compatibility."""
 
 import datetime
+import decimal
 import logging
 import unittest
 from typing import Any
@@ -36,6 +37,9 @@ from apache_beam.typehints.arrow_type_compatibility import beam_schema_from_arro
 from apache_beam.typehints.arrow_type_compatibility import normalize_arrow_table
 from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.batch_test import temp_seed
+from apache_beam.typehints.schemas import MicrosInstant
+from apache_beam.typehints.schemas import MillisInstant
+from apache_beam.typehints.schemas import ParameterizedTimestamp
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas_test import get_test_beam_schemas_protos
 from apache_beam.utils.timestamp import DateTime
@@ -106,26 +110,56 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
         'ny_ns': pa.array([1_000, None],
                           pa.timestamp('ns', tz='America/New_York')),
         'naive_s': pa.array([1, None], pa.timestamp('s')),
-        'day64': pa.array([86_400_000, None], pa.date64()),
         'n': pa.array([1, 2], pa.int64()),
     })
     normalized = normalize_arrow_table(table)
     self.assertEqual(
-        normalized.schema.types,
-        [
+        normalized.schema.types, [
             pa.timestamp('us', tz='UTC'),
             pa.timestamp('us'),
-            pa.date32(),
             pa.int64(),
         ])
-    self.assertEqual(
-        normalized.to_pydict(),
-        table.to_pydict() | {'day64': [datetime.date(1970, 1, 2), None]})
+    self.assertEqual(normalized.to_pydict(), table.to_pydict())
 
   def test_normalize_arrow_table_rejects_sub_microsecond_values(self):
     table = pa.table({'t': pa.array([1_001], pa.timestamp('ns'))})
     with self.assertRaises(pa.ArrowInvalid):
       normalize_arrow_table(table)
+
+  @parameterized.expand([
+      (MicrosInstant, ),
+      (MillisInstant, ),
+      (ParameterizedTimestamp, ),
+  ])
+  def test_timestamp_logical_types(self, logical_type):
+    beam_schema = schema_pb2.Schema(
+        fields=[
+            schema_pb2.Field(
+                name='ts',
+                type=schema_pb2.FieldType(
+                    logical_type=schema_pb2.LogicalType(
+                        urn=logical_type.urn())))
+        ])
+    self.assertEqual(
+        arrow_schema_from_beam_schema(beam_schema).types,
+        [pa.timestamp('us', tz='UTC')])
+
+  def test_unsupported_logical_type_raises(self):
+    with self.assertRaisesRegex(NotImplementedError, 'logical_type:decimal'):
+      BatchConverter.from_typehints(
+          element_type=decimal.Decimal, batch_type=pa.Array)
+
+  @parameterized.expand([
+      (Timestamp, lambda nanos: Timestamp(0, subseconds=nanos, precision=9)),
+      (DateTime, lambda nanos: DateTime(0, nanos, precision=9)),
+  ])
+  def test_produce_batch_nanosecond_precision(self, element_type, from_nanos):
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    batch = converter.produce_batch([from_nanos(123_456_000)])
+    self.assertEqual(batch.cast(pa.int64()).to_pylist(), [123_456])
+    with self.assertRaises(ValueError):
+      converter.produce_batch([from_nanos(123_456_001)])
 
 
 @parameterized_class([
@@ -169,12 +203,14 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
             ('day', Optional[datetime.date]),
         ]),
         'batch': pa.Table.from_pydict({
-            'ts': pa.array(
-                [None if i % 9 == 0 else i * 1_000_001 for i in range(100)],
-                type=pa.timestamp('us', tz='UTC')),
-            'day': pa.array([
-                None if i % 7 == 0 else datetime.date(2024, 1, 1)
+            'ts': pa.array([
+                None if i % 9 == 0 else (i - 50) * 1_000_001
                 for i in range(100)
+            ],
+                           type=pa.timestamp('us', tz='UTC')),
+            'day': pa.array([
+                None if i % 7 == 0 else datetime.date(1970, 1, 1) +
+                datetime.timedelta(days=i - 50) for i in range(100)
             ],
                             type=pa.date32()),
         }),
@@ -201,7 +237,7 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
         'batch_typehint': pa.Array,
         'element_typehint': Optional[Timestamp],
         'batch': pa.array(
-            [None if i % 9 == 0 else i * 1_000_001 for i in range(100)],
+            [None if i % 9 == 0 else (i - 50) * 1_000_001 for i in range(100)],
             type=pa.timestamp('us', tz='UTC')),
     },
     {

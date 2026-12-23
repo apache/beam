@@ -37,6 +37,7 @@ from apache_beam.typehints.schemas import Date
 from apache_beam.typehints.schemas import DateTimeLogicalType
 from apache_beam.typehints.schemas import MicrosInstant
 from apache_beam.typehints.schemas import MillisInstant
+from apache_beam.typehints.schemas import ParameterizedTimestamp
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import proto_utils
@@ -300,7 +301,7 @@ def _arrow_type_from_beam_fieldtype(
     output_arrow_type = pa.struct(
         [_arrow_field_from_beam_field(field) for field in schema.fields])
   elif type_info == "logical_type" and beam_fieldtype.logical_type.urn in (
-      MicrosInstant.urn(), MillisInstant.urn()):
+      MicrosInstant.urn(), MillisInstant.urn(), ParameterizedTimestamp.urn()):
     output_arrow_type = _ARROW_TIMESTAMP
   elif (type_info == "logical_type" and
         beam_fieldtype.logical_type.urn == DateTimeLogicalType.urn()):
@@ -312,8 +313,8 @@ def _arrow_type_from_beam_fieldtype(
     # TODO(https://github.com/apache/beam/issues/23817): Add support for the
     # other logical types.
     raise NotImplementedError(
-        "Beam logical types are not currently supported "
-        "in arrow_type_compatibility.")
+        f"Beam logical type {beam_fieldtype.logical_type.urn!r} is not "
+        "currently supported in arrow_type_compatibility.")
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
 
@@ -345,15 +346,14 @@ def _check_no_nested_timestamps(arrow_type: pa.DataType):
 def _canonical_arrow_type(arrow_type: pa.DataType) -> pa.DataType:
   if pa.types.is_timestamp(arrow_type):
     return _ARROW_TIMESTAMP if arrow_type.tz else _ARROW_DATETIME
-  if pa.types.is_date64(arrow_type):
-    return pa.date32()
   return arrow_type
 
 
 def normalize_arrow_table(table: pa.Table) -> pa.Table:
-  """Casts top-level timestamp and date columns to the Arrow types that Beam
-  schemas map to: ``timestamp[us, tz=UTC]`` for instants, ``timestamp[us]``
-  for times without a time zone, and ``date32``.
+  """Casts top-level timestamp columns to the Arrow types that Beam schemas map
+  to: ``timestamp[us, tz=UTC]`` for instants and ``timestamp[us]`` for times
+  without a time zone. Dates need no cast, pyarrow reads all Parquet dates as
+  ``date32``.
 
   The cast is safe: a timestamp with digits finer than a microsecond raises
   instead of being truncated.
@@ -372,7 +372,7 @@ def _to_arrow_micros(value):
   if isinstance(value, DateTime):
     value = value.to_precision(DateTime.MICROS_PRECISION)
     return value.epoch_day() * _MICROS_PER_DAY + value.time_of_day()
-  return value.micros
+  return value.to_precision(Timestamp.MICROS_PRECISION).micros
 
 
 def _from_arrow_timestamps(array) -> List:
