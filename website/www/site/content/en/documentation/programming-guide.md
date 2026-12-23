@@ -4825,7 +4825,7 @@ fields added to the schema. All resulting rows will have null values filled in f
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the new fields get concrete types instead of `Any`. For example:
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the new fields get concrete types instead of `Any`. Register the class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
@@ -4837,6 +4837,8 @@ class PurchaseWithCurrency(typing.NamedTuple):
   transactions: typing.Sequence[Transaction]
   currency: str
   is_high_value: bool
+
+beam.coders.registry.register_row(PurchaseWithCurrency)
 
 def add_currency(row: Purchase) -> PurchaseWithCurrency:
   return PurchaseWithCurrency(
@@ -4906,7 +4908,7 @@ Results in a copy of the input with those two fields and their corresponding val
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). For example:
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). Register each new `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
@@ -4916,11 +4918,15 @@ class ShippingAddressWithoutStreet(typing.NamedTuple):
   country: str
   postal_code: str
 
+beam.coders.registry.register_row(ShippingAddressWithoutStreet)
+
 class PurchaseWithoutUser(typing.NamedTuple):
   item_id: int
   shipping_address: ShippingAddressWithoutStreet
   cost_cents: int
   transactions: typing.Sequence[Transaction]
+
+beam.coders.registry.register_row(PurchaseWithoutUser)
 
 def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
   return PurchaseWithoutUser(
@@ -4998,7 +5004,7 @@ Results in the same set of unmodified input elements, however the schema on the 
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. For example:
+In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
@@ -5008,6 +5014,8 @@ class RenamedPurchase(typing.NamedTuple):
   shipping_address: ShippingAddress
   cost_cents: int
   transactions: typing.Sequence[Transaction]
+
+beam.coders.registry.register_row(RenamedPurchase)
 
 def rename_user(row: Purchase) -> RenamedPurchase:
   return RenamedPurchase(
@@ -5096,7 +5104,7 @@ pipeline will fail to launch.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`. To get a row representation, map to `beam.Row` with explicit keyword arguments; the field types are preserved when the input is a `beam.Row` or dataclass, while mapping from a `NamedTuple` leaves them as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type:
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation, map to `beam.Row` with explicit keyword arguments; the field types are preserved when the input is a `beam.Row` or dataclass, while mapping from a `NamedTuple` leaves them as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type. For example, if `rows` is a `PCollection` of purchase `beam.Row`s and `value_rows` is a `PCollection` of single-field rows:
 {{< /paragraph >}}
 
 {{< highlight py >}}
@@ -5107,6 +5115,8 @@ class PurchasePojo(typing.NamedTuple):
   cost_cents: int
   transactions: typing.Sequence[Transaction]
 
+beam.coders.registry.register_row(PurchasePojo)
+
 def to_purchase_pojo(row: Purchase) -> PurchasePojo:
   return PurchasePojo(
       user_id=row.user_id,
@@ -5116,14 +5126,14 @@ def to_purchase_pojo(row: Purchase) -> PurchasePojo:
       transactions=row.transactions)
 
 pojo_purchases = purchases | beam.Map(to_purchase_pojo)
-purchase_rows = purchases | beam.Map(
+purchase_rows = rows | beam.Map(
     lambda row: beam.Row(
         user_id=row.user_id,
         item_id=row.item_id,
         shipping_address=row.shipping_address,
         cost_cents=row.cost_cents,
         transactions=row.transactions))
-longs = rows | beam.Map(lambda row: row.value).with_output_types(int)
+longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
