@@ -384,119 +384,6 @@ def _downgrade_proto_schema(schema: schema_pb2.Schema) -> schema_pb2.Schema:
   return copied
 
 
-def _field_type_has_typeless_option(field_type: schema_pb2.FieldType) -> bool:
-  type_info = field_type.WhichOneof("type_info")
-  if type_info == "row_type":
-    return _schema_has_typeless_option(field_type.row_type.schema)
-  elif type_info == "array_type":
-    return _field_type_has_typeless_option(field_type.array_type.element_type)
-  elif type_info == "iterable_type":
-    return _field_type_has_typeless_option(
-        field_type.iterable_type.element_type)
-  elif type_info == "map_type":
-    return (
-        _field_type_has_typeless_option(field_type.map_type.key_type) or
-        _field_type_has_typeless_option(field_type.map_type.value_type))
-  elif type_info == "logical_type":
-    lt = field_type.logical_type
-    return ((
-        lt.HasField("representation") and
-        _field_type_has_typeless_option(lt.representation)) or (
-            lt.HasField("argument_type") and
-            _field_type_has_typeless_option(lt.argument_type)))
-  return False
-
-
-def _options_have_typeless_option(options) -> bool:
-  for opt in options:
-    if not opt.HasField("type") or opt.type.WhichOneof("type_info") is None:
-      return True
-    if _field_type_has_typeless_option(opt.type):
-      return True
-  return False
-
-
-def _schema_has_typeless_option(schema: schema_pb2.Schema) -> bool:
-  if _options_have_typeless_option(schema.options):
-    return True
-  for field in schema.fields:
-    if _options_have_typeless_option(field.options):
-      return True
-    if _field_type_has_typeless_option(field.type):
-      return True
-  return False
-
-
-def _validate_typeless_option(opt: schema_pb2.Option) -> None:
-  if opt.HasField("value") and opt.value.WhichOneof("field_value") is not None:
-    raise ValueError(
-        f"Malformed schema option {opt.name!r}: option has a value without a "
-        "FieldType.")
-
-
-def _normalize_legacy_options_in_place(options) -> None:
-  for opt in options:
-    if not opt.HasField("type"):
-      _validate_typeless_option(opt)
-      opt.type.atomic_type = schema_pb2.BOOLEAN
-      opt.value.atomic_value.boolean = True
-    elif opt.type.WhichOneof("type_info") is None:
-      raise ValueError(
-          f"Malformed schema option {opt.name!r}: option has an empty "
-          "FieldType without type_info.")
-    else:
-      _normalize_legacy_field_type_in_place(opt.type)
-
-
-def _normalize_legacy_field_type_in_place(
-    field_type: schema_pb2.FieldType) -> None:
-  type_info = field_type.WhichOneof("type_info")
-  if type_info == "row_type":
-    _normalize_legacy_schema_in_place(field_type.row_type.schema)
-  elif type_info == "array_type":
-    _normalize_legacy_field_type_in_place(field_type.array_type.element_type)
-  elif type_info == "iterable_type":
-    _normalize_legacy_field_type_in_place(field_type.iterable_type.element_type)
-  elif type_info == "map_type":
-    _normalize_legacy_field_type_in_place(field_type.map_type.key_type)
-    _normalize_legacy_field_type_in_place(field_type.map_type.value_type)
-  elif type_info == "logical_type":
-    lt = field_type.logical_type
-    if lt.HasField("representation"):
-      _normalize_legacy_field_type_in_place(lt.representation)
-    if lt.HasField("argument_type"):
-      _normalize_legacy_field_type_in_place(lt.argument_type)
-
-
-def _normalize_legacy_schema_in_place(schema: schema_pb2.Schema) -> None:
-  _normalize_legacy_options_in_place(schema.options)
-  for field in schema.fields:
-    _normalize_legacy_options_in_place(field.options)
-    _normalize_legacy_field_type_in_place(field.type)
-
-
-def _normalize_legacy_schema_options(
-    schema: schema_pb2.Schema) -> schema_pb2.Schema:
-  """Returns schema with legacy typeless Option protos normalized to True."""
-  if not _schema_has_typeless_option(schema):
-    return schema
-  copied = schema_pb2.Schema()
-  copied.CopyFrom(schema)
-  _normalize_legacy_schema_in_place(copied)
-  return copied
-
-
-def _normalize_legacy_field_type_options(
-    field_type: schema_pb2.FieldType) -> schema_pb2.FieldType:
-  """Returns field_type with legacy typeless Option protos normalized to True."""
-  if not _field_type_has_typeless_option(field_type):
-    return field_type
-  copied = schema_pb2.FieldType()
-  copied.CopyFrom(field_type)
-  _normalize_legacy_field_type_in_place(copied)
-  return copied
-
-
 class SchemaTranslation(object):
   def __init__(self, schema_registry: SchemaTypeRegistry = SCHEMA_REGISTRY):
     self.schema_registry = schema_registry
@@ -509,15 +396,11 @@ class SchemaTranslation(object):
       pass
 
     if isinstance(type_, schema_pb2.Schema):
-      return schema_pb2.FieldType(
-          row_type=schema_pb2.RowType(
-              schema=_normalize_legacy_schema_options(type_)))
+      return schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=type_))
 
     if hasattr(type_, '_beam_schema_proto') and type_._beam_schema_proto.obj:
       return schema_pb2.FieldType(
-          row_type=schema_pb2.RowType(
-              schema=_normalize_legacy_schema_options(
-                  type_._beam_schema_proto.obj)))
+          row_type=schema_pb2.RowType(schema=type_._beam_schema_proto.obj))
 
     if isinstance(type_, row_type.RowTypeConstraint):
       if type_.schema_id is None:
@@ -759,10 +642,14 @@ class SchemaTranslation(object):
   def option_from_runner_api(
       self, option_proto: schema_pb2.Option) -> tuple[str, Any]:
     if not option_proto.HasField('type'):
-      _validate_typeless_option(option_proto)
-      # Older Python SDKs emitted flag options without type/value. Normalize
-      # them to boolean True per schema.proto so decoded schemas stay valid
-      # when re-encoded.
+      if (option_proto.HasField('value') and
+          option_proto.value.WhichOneof('field_value') is not None):
+        raise ValueError(
+            f"Malformed schema option {option_proto.name!r}: option has a "
+            "value without a FieldType.")
+      # Older Python SDKs emitted flag options without type/value. Decode
+      # them as boolean True per schema.proto so decoded options stay valid
+      # if re-encoded.
       return option_proto.name, True
 
     if option_proto.type.WhichOneof("type_info") is None:
@@ -819,7 +706,7 @@ class SchemaTranslation(object):
           self.typing_from_runner_api(fieldtype_proto.map_type.key_type),
           self.typing_from_runner_api(fieldtype_proto.map_type.value_type)]
     elif type_info == "row_type":
-      schema = _normalize_legacy_schema_options(fieldtype_proto.row_type.schema)
+      schema = fieldtype_proto.row_type.schema
       schema_options = [
           self.option_from_runner_api(option_proto)
           for option_proto in schema.options
@@ -858,12 +745,11 @@ class SchemaTranslation(object):
             field_options=field_options)
 
     elif type_info == "logical_type":
-      logical_type = _normalize_legacy_field_type_options(
-          fieldtype_proto).logical_type
-      if logical_type.urn == PYTHON_ANY_URN:
+      if fieldtype_proto.logical_type.urn == PYTHON_ANY_URN:
         return Any
       else:
-        return LogicalType.from_runner_api(logical_type).language_type()
+        return LogicalType.from_runner_api(
+            fieldtype_proto.logical_type).language_type()
 
     elif type_info == "iterable_type":
       return Sequence[self.typing_from_runner_api(
@@ -875,7 +761,6 @@ class SchemaTranslation(object):
   def named_tuple_from_schema(self, schema: schema_pb2.Schema) -> type:
     from apache_beam import coders
 
-    schema = _normalize_legacy_schema_options(schema)
     type_name = 'BeamSchema_{}'.format(schema.id.replace('-', '_'))
 
     subfields = []
