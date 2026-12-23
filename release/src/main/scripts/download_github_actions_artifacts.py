@@ -85,7 +85,7 @@ def get_github_token(github_token_var):
   print(message)
   github_token = input("Enter github token: ")
   if not github_token:
-    return ask_for_github_token()
+    return get_github_token(github_token_var)
   return github_token
 
 
