@@ -529,8 +529,17 @@ public class DebeziumIOMySqlConnectorIT {
               }
             });
 
-    p.run().waitUntilFinish();
-    alter.get(1, TimeUnit.MINUTES);
+    try {
+      p.run().waitUntilFinish();
+      alter.get(1, TimeUnit.MINUTES);
+    } catch (Throwable t) {
+      if (alter.isCompletedExceptionally()) {
+        alter.join();
+      }
+      throw t;
+    } finally {
+      executeSql("DROP TABLE IF EXISTS " + alteredTable);
+    }
   }
 
   /** Runs a SQL statement against the {@code inventory} database. */
