@@ -1745,7 +1745,7 @@ class UtilTest(unittest.TestCase):
 
     client._storage_client.get_bucket.assert_not_called()
 
-  def test_staging_bucket_check_does_not_fail_job_submission(self):
+  def test_no_warning_when_staging_bucket_lookup_fails(self):
     client = self._client_with_staging_bucket([])
     client._storage_client.get_bucket.side_effect = Exception('no access')
 
