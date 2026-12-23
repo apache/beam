@@ -22,6 +22,8 @@ const { processCommand } = require("./shared/userCommand");
 const {
   addPrComment,
   getGitHubClient,
+  isBotLogin,
+  isBotUser,
   nextActionAuthor,
   nextActionReviewers,
   getPullAuthorFromPayload,
@@ -73,7 +75,10 @@ async function areReviewersAssigned(
   if (Object.values(prState.reviewersAssignedForLabels).length > 0) {
     return true;
   }
-  if (pull.requested_reviewers && pull.requested_reviewers.length > 0) {
+  if (
+    pull.requested_reviewers &&
+    pull.requested_reviewers.some((r: any) => Boolean(r?.login) && !isBotUser(r))
+  ) {
     return true;
   }
   return false;
@@ -87,14 +92,26 @@ async function processPrComment(
 ) {
   const commentContents = payload.comment.body;
   const commentAuthor = payload.sender.login;
+  if (
+    commentAuthor === BOT_NAME ||
+    isBotUser(payload.sender) ||
+    isBotLogin(commentAuthor)
+  ) {
+    console.log(`Ignoring comment from bot user ${commentAuthor}`);
+    return;
+  }
   const pullAuthor = getPullAuthorFromPayload(payload);
   console.log(commentContents);
+  const requestedReviewers = (pull?.requested_reviewers || [])
+    .filter((r: any) => r?.login && !isBotUser(r))
+    .map((r: any) => r.login);
   const processedCommand = await processCommand(
     payload,
     commentAuthor,
     commentContents,
     stateClient,
-    reviewerConfig
+    reviewerConfig,
+    { requestedReviewers }
   );
 
   // Check to see if notifications have been stopped before processing further.
@@ -108,8 +125,8 @@ async function processPrComment(
     return;
   }
 
-  // If there's been a comment by a non-author, we can remove the slow review label
-  if (commentAuthor !== pullAuthor && commentAuthor !== BOT_NAME) {
+  // If there's been a comment by a non-author user, we can remove the slow review label
+  if (commentAuthor !== pullAuthor) {
     await removeSlowReviewLabel(payload);
   }
   if (processedCommand) {
@@ -169,6 +186,8 @@ async function setNextActionAuthor(
   await nextActionAuthor(pull.number, existingLabels);
   let prState = await stateClient.getPrState(pull.number);
   prState.nextAction = AUTHOR_ACTION;
+  prState.firstAwaitingAutomatedReviewAt = 0;
+  prState.lastAutomatedReviewFallbackCommentAt = 0;
   await stateClient.writePrState(pull.number, prState);
 }
 
@@ -195,6 +214,21 @@ async function processPrUpdate() {
       console.log("Processing comment event");
       if (payload.action !== "created") {
         console.log("Comment wasnt just created, skipping");
+        return;
+      }
+      if (payload.issue?.state && payload.issue.state !== "open") {
+        console.log(
+          `Ignoring comment on ${payload.issue.state} PR ${pullNumber}`
+        );
+        return;
+      }
+      const commentAuthor = payload.sender?.login;
+      if (
+        commentAuthor === BOT_NAME ||
+        isBotUser(payload.sender) ||
+        isBotLogin(commentAuthor)
+      ) {
+        console.log(`Ignoring comment from bot user ${commentAuthor}`);
         return;
       }
       const pull = (
@@ -230,19 +264,27 @@ async function processPrUpdate() {
       } else if (action === "review_requested") {
         console.log("Processing review_requested action");
         const requestedReviewer = getRequestedReviewerFromPayload(payload);
-        if (requestedReviewer?.login && requestedReviewer?.type !== "Bot") {
-          let prState = await stateClient.getPrState(pull.number);
-          const reviewersForLabels = reviewerConfig.getReviewersForLabels(
-            pull.labels,
-            [pull.user.login]
+        if (requestedReviewer?.login && isBotUser(requestedReviewer)) {
+          console.log(
+            `Ignoring bot reviewer request for ${requestedReviewer.login}`
           );
-          const label = Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
-          if (!prState.reviewersAssignedForLabels[label]) {
-            prState.reviewersAssignedForLabels[label] = requestedReviewer.login;
-            await stateClient.writePrState(pull.number, prState);
+        } else {
+          if (requestedReviewer?.login) {
+            let prState = await stateClient.getPrState(pull.number);
+            if (Object.keys(prState.reviewersAssignedForLabels).length === 0) {
+              const reviewersForLabels = reviewerConfig.getReviewersForLabels(
+                pull.labels,
+                [pull.user.login]
+              );
+              const label =
+                Object.keys(reviewersForLabels)[0] || NO_MATCHING_LABEL;
+              prState.reviewersAssignedForLabels[label] =
+                requestedReviewer.login;
+              await stateClient.writePrState(pull.number, prState);
+            }
           }
+          await setNextActionReviewers(payload, pull, stateClient);
         }
-        await setNextActionReviewers(payload, pull, stateClient);
       } else if (action === "converted_to_draft") {
         console.log("Processing converted_to_draft action");
         await setNextActionAuthor(payload, pull, stateClient);
@@ -250,11 +292,14 @@ async function processPrUpdate() {
         console.log("Processing ready_for_review action");
         // If reviewers are already assigned, shift attention back to them.
         // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
-        // PR with passing checks is marked ready for review) instead of waiting for cron.
+        // PR with passing checks is marked ready for review) instead of waiting for cron,
+        // resetting the Gate 2 grace timer so automatic Gemini review has 2 hours to run.
         if (await areReviewersAssigned(pull, stateClient)) {
           await setNextActionReviewers(payload, pull, stateClient);
         } else {
-          await processPull(pull, reviewerConfig, stateClient);
+          await processPull(pull, reviewerConfig, stateClient, {
+            resetAutomatedReviewGraceTimer: true,
+          });
         }
       }
       // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow
@@ -266,6 +311,8 @@ async function processPrUpdate() {
   }
 }
 
-processPrUpdate();
+if (require.main === module) {
+  processPrUpdate();
+}
 
 export {};
