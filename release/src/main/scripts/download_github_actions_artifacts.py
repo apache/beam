@@ -228,14 +228,21 @@ def find_dispatch_run_by_metadata(
       )
     return None
 
-  matching_runs.sort(
+  non_cancelled = [
+      w for w in matching_runs
+      if not (
+          w.get("status") == "completed" and w.get("conclusion") == "cancelled"
+      )
+  ]
+  candidates = non_cancelled or matching_runs
+  candidates.sort(
       key=lambda w: (
           dateutil.parser.parse(w.get("run_started_at") or w["created_at"]),
           dateutil.parser.parse(w["created_at"]),
       ),
       reverse=True,
   )
-  return matching_runs[0]
+  return candidates[0]
 
 
 def has_active_master_dispatch_run(workflow_id, repo_url, github_token):

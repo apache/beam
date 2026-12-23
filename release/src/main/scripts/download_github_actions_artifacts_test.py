@@ -295,6 +295,131 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertEqual(result["id"], 4001)
 
+  def test_find_dispatch_run_deprioritizes_newer_cancelled_run(self):
+    artifacts_resp = {
+        "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 4101,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 4102,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
+        ]
+    }
+    for older_status, older_conclusion, expected_id in (
+        ("in_progress", None, 4101),
+        ("completed", "success", 4101),
+        ("completed", "cancelled", 4102),
+    ):
+      runs_by_id = {
+          4101: {
+              "id": 4101,
+              "workflow_id": 999,
+              "event": "workflow_dispatch",
+              "head_branch": "master",
+              "head_repository": {"full_name": "apache/beam"},
+              "status": older_status,
+              "conclusion": older_conclusion,
+              "created_at": "2026-12-23T10:00:00Z",
+              "run_started_at": "2026-12-23T10:00:00Z",
+          },
+          4102: {
+              "id": 4102,
+              "workflow_id": 999,
+              "event": "workflow_dispatch",
+              "head_branch": "master",
+              "head_repository": {"full_name": "apache/beam"},
+              "status": "completed",
+              "conclusion": "cancelled",
+              "created_at": "2026-12-23T11:00:00Z",
+              "run_started_at": "2026-12-23T11:00:00Z",
+          },
+      }
+      with mock.patch.object(dl, "request_url", return_value=artifacts_resp), \
+          mock.patch.object(
+              dl,
+              "get_single_workflow_run_data",
+              side_effect=lambda run_id, repo, tok, runs=runs_by_id: runs[run_id],
+          ):
+        result = dl.find_dispatch_run_by_metadata(
+            999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+        )
+        self.assertEqual(result["id"], expected_id)
+
+  def test_find_dispatch_run_prefers_newer_failure_over_older_success(self):
+    artifacts_resp = {
+        "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 4201,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 4202,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
+        ]
+    }
+    runs_by_id = {
+        4201: {
+            "id": 4201,
+            "workflow_id": 999,
+            "event": "workflow_dispatch",
+            "head_branch": "master",
+            "head_repository": {"full_name": "apache/beam"},
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-12-23T10:00:00Z",
+            "run_started_at": "2026-12-23T10:00:00Z",
+        },
+        4202: {
+            "id": 4202,
+            "workflow_id": 999,
+            "event": "workflow_dispatch",
+            "head_branch": "master",
+            "head_repository": {"full_name": "apache/beam"},
+            "status": "completed",
+            "conclusion": "failure",
+            "created_at": "2026-12-23T11:00:00Z",
+            "run_started_at": "2026-12-23T11:00:00Z",
+        },
+    }
+    with mock.patch.object(dl, "request_url", return_value=artifacts_resp), \
+        mock.patch.object(
+            dl,
+            "get_single_workflow_run_data",
+            side_effect=lambda run_id, repo, tok: runs_by_id[run_id],
+        ):
+      result = dl.find_dispatch_run_by_metadata(
+          999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+      self.assertEqual(result["id"], 4202)
+
   def test_find_dispatch_run_paginates_past_rejected_artifacts(self):
     rejected_page = {
         "total_count": 101,
