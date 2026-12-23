@@ -127,7 +127,7 @@ jobs:
         timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
-      - name: run GBK with 4 iterations and 1500 hot keys
+      - name: run GBK with 4 iterations and 800 hot keys
         timeout-minutes: 35
         id: load_test_3
         uses: ./.github/actions/gradle-command-self-hosted-action
