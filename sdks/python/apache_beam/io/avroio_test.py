@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import pathlib
 import pytz
 import pytest
 import re
@@ -192,6 +193,21 @@ class AvroBase(object):
         readback = (
             p
             | avroio.ReadFromAvro(path + '*', as_rows=True)
+            | beam.Map(stable_repr))
+        assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
+  def test_schema_read_write_with_pathlike(self):
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = pathlib.Path(tmp_dirname) / 'tmp_filename'
+      rows = [beam.Row(a=1, b=['x', 'y']), beam.Row(a=2, b=['t', 'u'])]
+      stable_repr = lambda row: json.dumps(row._asdict())
+      with TestPipeline() as p:
+        _ = p | Create(rows) | avroio.WriteToAvro(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(
+                path.with_name(path.name + '*'), as_rows=True)
             | beam.Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
