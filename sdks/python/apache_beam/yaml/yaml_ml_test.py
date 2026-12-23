@@ -1321,16 +1321,91 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
         model_copies=3,
         env_vars={'BEAM_YAML_LAZY_ENV_TEST': 'ok'})
     self.assertTrue(lazy_h.share_model_across_processes())
-    self.assertTrue(lazy_h.should_spawn_model_process())
+    self.assertTrue(lazy_h.should_garbage_collect_on_timeout())
     self.assertEqual(lazy_h.model_copies(), 3)
     self.assertIsNone(lazy_h._underlying)
-    lazy_h.set_model_identifier('id-1')
+    self.assertTrue(lazy_h.should_spawn_model_process())
     self.assertEqual(seen_env.get('val'), 'ok')
+    lazy_h.set_model_identifier('id-1')
     self.assertEqual(lazy_h._model_identifier, 'id-1')
     self.assertEqual(calls.get('model_id'), 'id-1')
     lazy_h.update_model_paths('m', model_paths='p')
     self.assertEqual(calls.get('update_model_paths'), ('m', 'p'))
+    self.assertIsInstance(lazy_h.override_metrics(), bool)
+    self.assertIsInstance(lazy_h.override_metrics(metrics_namespace='ns'), bool)
     os.environ.pop('BEAM_YAML_LAZY_ENV_TEST', None)
+
+    # Underlying model_copies, explicit should_spawn_model_process /
+    # should_garbage_collect_on_timeout overrides, and spawn state replay.
+    replayed = {}
+
+    class _OverrideHandler(ModelHandler):
+      def __init__(self):
+        super().__init__(model_copies=4)
+
+      def load_model(self):
+        return (self._model_identifier, replayed.get('path'))
+
+      def run_inference(self, batch, model, inference_args=None):
+        return list(batch)
+
+      def should_spawn_model_process(self) -> bool:
+        return False
+
+      def should_garbage_collect_on_timeout(self) -> bool:
+        return False
+
+      def update_model_path(self, model_path=None):
+        replayed['path'] = model_path
+
+    lazy_ov = yaml_ml._LazyYamlModelHandler(_OverrideHandler, large_model=True)
+    self.assertFalse(lazy_ov.should_spawn_model_process())
+    self.assertFalse(lazy_ov.should_garbage_collect_on_timeout())
+    self.assertEqual(lazy_ov.model_copies(), 4)
+    lazy_ov.set_model_identifier('mid-42')
+    lazy_ov.update_model_path('gs://updated')
+    replayed.clear()
+    # Simulate child process unpickling (_underlying reset to None).
+    state = lazy_ov.__getstate__()
+    lazy_child = yaml_ml._LazyYamlModelHandler.__new__(
+        yaml_ml._LazyYamlModelHandler)
+    lazy_child.__dict__.update(state)
+    self.assertEqual(lazy_child.load_model(), ('mid-42', 'gs://updated'))
+
+    # Custom factory without base-kwarg params must NOT fail when model_config
+    # sets base ModelHandler kwargs (e.g. model_copies, env_vars).
+    strict_custom = yaml_ml.CustomModelHandlerProvider(
+        callable=lambda scale=1: _TrackingHandler(),
+        model_kwargs={'scale': 2},
+        model_copies=2,
+        env_vars={'BEAM_YAML_CUSTOM_BASE_TEST': '1'},
+        input_field='x')
+    self.assertEqual(strict_custom.underlying_handler().model_copies(), 2)
+    self.assertEqual(strict_custom.underlying_handler().load_model(), 'm')
+    os.environ.pop('BEAM_YAML_CUSTOM_BASE_TEST', None)
+
+    # _to_python_scalar preserves 1-D/N-D 1-element arrays; _convert_value
+    # recursively converts beam.Row and NamedTuple fields.
+    import typing
+
+    import numpy as np
+
+    class _ScoreTuple(typing.NamedTuple):
+      score: object
+      meta: object
+
+    self.assertEqual(yaml_ml._to_python_scalar(np.array([0.95])), [0.95])
+    self.assertEqual(yaml_ml._to_python_scalar(np.array([[0.95]])), [[0.95]])
+    self.assertIsInstance(yaml_ml._to_python_scalar(np.float32(0.5)), float)
+    conv_row = yaml_ml._convert_value(
+        beam.Row(score=np.float32(0.5), meta={'k': np.int64(3)}))
+    self.assertEqual(conv_row, beam.Row(score=0.5, meta=beam.Row(k=3)))
+    self.assertIs(type(conv_row.score), float)
+    self.assertIs(type(conv_row.meta.k), int)
+    conv_nt = yaml_ml._convert_value(
+        _ScoreTuple(score=np.float32(0.5), meta={'k': np.int64(3)}))
+    self.assertEqual(conv_nt, _ScoreTuple(score=0.5, meta=beam.Row(k=3)))
+    self.assertIs(type(conv_nt.score), float)
 
     # Custom factory forwards model_kwargs batching keys and large_model.
     custom_p = yaml_ml.CustomModelHandlerProvider(
@@ -1354,12 +1429,57 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
           callable='lambda: None', model_kwargs=['not', 'a', 'mapping'])
     with self.assertRaisesRegex(ValueError, "Invalid 'callable'"):
       yaml_ml.CustomModelHandlerProvider(callable={'bad': 'dict'})
+    with self.assertRaisesRegex(ValueError, 'Unexpected keys'):
+      yaml_ml.CustomModelHandlerProvider(
+          inference_fn={
+              'callable': 'lambda x: x', 'typo': 1
+          })
+    with self.assertRaisesRegex(ValueError, "Invalid 'callable'"):
+      yaml_ml.CustomModelHandlerProvider(inference_fn={'callable': 123})
+    with self.assertRaisesRegex(ValueError, "Cannot specify 'callable'"):
+      yaml_ml.CustomModelHandlerProvider.validate({
+          'callable': 'f', 'path': 'a.py', 'name': 'b'
+      })
     with self.assertRaisesRegex(ValueError, 'large_model'):
       yaml_ml.VertexAIModelHandlerJSONProvider(
           endpoint_id='ep', project='proj', location='loc', large_model=True)
     with self.assertRaisesRegex(ValueError, 'Unsupported parameters'):
       yaml_ml.VertexAIModelHandlerJSONProvider(
           endpoint_id='ep', project='proj', location='loc', model_copies=2)
+    with self.assertRaisesRegex(ValueError, 'Unsupported parameters'):
+      yaml_ml.VertexAIModelHandlerJSONProvider(
+          endpoint_id='ep', project='proj', location='loc', privat=True)
+    with self.assertRaisesRegex(ValueError, 'Unsupported parameters'):
+      yaml_ml.VertexAIModelHandlerJSONProvider(
+          endpoint_id='ep', project='proj', location='loc', namespace='dup')
+    # Explicit empty output_field must raise ValueError instead of falling back;
+    # numeric output_field coerces cleanly to str.
+    with self.assertRaisesRegex(ValueError, 'non-empty'):
+      with beam.Pipeline(options=ml_opts) as p:
+        _ = (
+            p
+            | 'CreateEmptyOutField' >> beam.Create([beam.Row(x=1)])
+            | yaml_ml.run_inference(
+                provider='Custom',
+                model_config={'inference_fn': 'lambda x: x'},
+                input_field='x',
+                output_field=''))
+    with beam.Pipeline(options=ml_opts) as p:
+      num_out = (
+          p
+          | 'CreateNumOutField' >>
+          beam.Create([beam.Row(x=1)]).with_output_types(object)
+          | yaml_ml.run_inference(
+              provider='Custom',
+              model_config={'inference_fn': 'lambda x: x + 1'},
+              input_field='x',
+              output_field=1))  # type: ignore[arg-type]
+      assert_that(
+          num_out,
+          equal_to([beam.Row(**{
+              'x': 1, '1': 2
+          })]),
+          label='CheckNumericOutputField')
     with self.assertRaisesRegex(ValueError, 'large_model'):
       yaml_ml.OpenAIModelHandlerProvider(
           model_name='gpt-4o-mini',

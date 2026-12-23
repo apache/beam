@@ -128,7 +128,8 @@ def _parse_type_spec(spec: Any) -> Any:
 
 
 def _to_python_scalar(val: Any) -> Any:
-  if hasattr(val, 'item') and callable(val.item):
+  if (hasattr(val, 'item') and callable(val.item) and
+      getattr(val, 'ndim', 0) == 0):
     try:
       return val.item()
     except Exception:
@@ -153,11 +154,21 @@ def _convert_value(val: Any, convert_mappings: bool = True) -> Any:
         k: _convert_value(v, convert_mappings=False)
         for k, v in val.items()
     }
+  if isinstance(val, beam.Row):
+    return beam.Row(
+        **{
+            k: _convert_value(v, convert_mappings=convert_mappings)
+            for k, v in val._asdict().items()
+        })
   if isinstance(val, list):
     return [_convert_value(v, convert_mappings=convert_mappings) for v in val]
-  if isinstance(val, tuple) and not hasattr(val, '_asdict'):
-    return tuple(
-        _convert_value(v, convert_mappings=convert_mappings) for v in val)
+  if isinstance(val, tuple):
+    if hasattr(val, '_asdict') and not isinstance(val, PredictionResult):
+      return type(val)(
+          *(_convert_value(v, convert_mappings=convert_mappings) for v in val))
+    if not hasattr(val, '_asdict'):
+      return tuple(
+          _convert_value(v, convert_mappings=convert_mappings) for v in val)
   return _to_python_scalar(val)
 
 
@@ -245,11 +256,19 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
     self._handler_factory = handler_factory
     self._underlying: Optional[ModelHandler[Any, Any, Any]] = None
     self._validated_inference_args = False
+    self._pending_model_path: Optional[str] = None
+    self._has_pending_model_path = False
 
   def _get_underlying(self) -> ModelHandler[Any, Any, Any]:
     if self._underlying is None:
       super().set_environment_vars()
       self._underlying = self._handler_factory()
+      self._underlying.set_environment_vars()
+      if self._model_identifier is not None and hasattr(self._underlying,
+                                                        'set_model_identifier'):
+        self._underlying.set_model_identifier(self._model_identifier)
+      if self._has_pending_model_path:
+        self._underlying.update_model_path(model_path=self._pending_model_path)
     return self._underlying
 
   def set_environment_vars(self):
@@ -263,6 +282,8 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
     return self._get_underlying().get_num_bytes(batch)
 
   def update_model_path(self, model_path: Optional[str] = None):
+    self._pending_model_path = model_path
+    self._has_pending_model_path = True
     self._get_underlying().update_model_path(model_path=model_path)
 
   def update_model_paths(self, model: Any, model_paths: Optional[Any] = None):
@@ -274,28 +295,32 @@ class _LazyYamlModelHandler(ModelHandler[Any, Any, Any]):
     if hasattr(self._get_underlying(), 'set_model_identifier'):
       self._get_underlying().set_model_identifier(model_identifier)
 
-  def override_metrics(self, namespace: str):
-    return self._get_underlying().override_metrics(namespace)
+  def override_metrics(self, metrics_namespace: str = '') -> bool:
+    return self._get_underlying().override_metrics(metrics_namespace)
 
   def should_garbage_collect_on_timeout(self) -> bool:
-    if super().should_garbage_collect_on_timeout():
-      return True
-    return self._get_underlying().should_garbage_collect_on_timeout()
+    if self._underlying is None:
+      return super().share_model_across_processes()
+    if (type(self._underlying).should_garbage_collect_on_timeout
+        is not ModelHandler.should_garbage_collect_on_timeout):
+      return self._underlying.should_garbage_collect_on_timeout()
+    return self.share_model_across_processes()
 
   def should_spawn_model_process(self) -> bool:
-    if super().should_spawn_model_process():
-      return True
-    return self._get_underlying().should_spawn_model_process()
+    underlying = self._get_underlying()
+    if (type(underlying).should_spawn_model_process
+        is not ModelHandler.should_spawn_model_process):
+      return underlying.should_spawn_model_process()
+    return self.share_model_across_processes()
 
   def share_model_across_processes(self) -> bool:
     if super().share_model_across_processes():
       return True
     return self._get_underlying().share_model_across_processes()
 
-  def model_copies(self) -> Optional[int]:
-    copies = super().model_copies()
-    if copies is not None:
-      return copies
+  def model_copies(self) -> int:
+    if self._model_copies is not None:
+      return self._model_copies
     return self._get_underlying().model_copies()
 
   def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
@@ -504,7 +529,8 @@ class VertexAIModelHandlerJSONProvider(ModelHandlerProvider):
     received as a response.
 
     This Model Handler also requires either a `preprocess` function or
-    `input_field` to be defined. Preprocessing and Postprocessing are described in more detail in the
+    `input_field` to be defined. Preprocessing and Postprocessing are
+    described in more detail in the
     RunInference docs:
     https://beam.apache.org/releases/yamldoc/current/#runinference
 
@@ -581,13 +607,23 @@ class VertexAIModelHandlerJSONProvider(ModelHandlerProvider):
           "'large_model' is not supported for remote provider VertexAI.")
 
     clean_kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
-    unsupported_remote_keys = (
-        set(clean_kwargs)
-        & {'model_copies', 'batch_key_fn', 'batch_key_num_shards', 'env_vars'})
-    if unsupported_remote_keys:
+    allowed_extra_kwargs = {
+        'max_batch_weight',
+        'element_size_fn',
+        'batch_length_fn',
+        'batch_bucket_boundaries',
+        'num_retries',
+        'throttle_delay_secs',
+        'window_ms',
+        'bucket_ms',
+        'overload_ratio',
+        'rate_limiter',
+    }
+    unsupported_keys = set(clean_kwargs) - allowed_extra_kwargs
+    if unsupported_keys:
       raise ValueError(
           f"Unsupported parameters for VertexAI remote model handler: "
-          f"{sorted(unsupported_remote_keys)}.")
+          f"{sorted(unsupported_keys)}.")
 
     def _build_vertex_handler():
       try:
@@ -831,10 +867,17 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
       if isinstance(spec, str):
         return ('source', spec)
       if isinstance(spec, dict):
+        allowed_keys = {'callable', 'path', 'name'}
+        extra_keys = {k for k in spec if not k.startswith('_')} - allowed_keys
+        if extra_keys:
+          raise ValueError(
+              f"Unexpected keys for {label} specification: "
+              f"{sorted(extra_keys)}. Allowed keys are: "
+              f"{sorted(allowed_keys)}.")
         cfg_callable = spec.get('callable')
         cfg_path = spec.get('path')
         cfg_name = spec.get('name')
-        if cfg_callable and (cfg_path or cfg_name):
+        if cfg_callable is not None and (cfg_path or cfg_name):
           raise ValueError(
               f"Cannot specify 'callable' with 'path' and 'name' for {label} "
               f"function.")
@@ -842,8 +885,14 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
           with FileSystems.open(cfg_path) as f:
             script = f.read().decode()
           return ('script', (script, cfg_name))
-        if cfg_callable:
-          return ('source', cfg_callable)
+        if cfg_callable is not None:
+          if builtins_callable(cfg_callable):
+            return ('callable', cfg_callable)
+          if isinstance(cfg_callable, str) and cfg_callable:
+            return ('source', cfg_callable)
+          raise ValueError(
+              f"Invalid 'callable' for {label} function: expected non-empty "
+              f"str or callable, got {type(cfg_callable).__name__}.")
         raise ValueError(
             f"Must specify one of 'callable' or 'path' and 'name' for {label} "
             f"function.")
@@ -901,16 +950,24 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
         if isinstance(resolved, ModelHandler):
           return resolved
         init_kwargs = dict(model_kwargs or {})
-        init_kwargs.update(clean_kwargs)
+        try:
+          sig_params = inspect.signature(resolved).parameters
+          accepts_var_kw = any(
+              p.kind == inspect.Parameter.VAR_KEYWORD
+              for p in sig_params.values())
+        except (TypeError, ValueError):
+          sig_params = None
+          accepts_var_kw = False
+        for k, v in clean_kwargs.items():
+          if k in _MODEL_HANDLER_BASE_KWARGS:
+            if sig_params is not None and (k in sig_params or accepts_var_kw):
+              init_kwargs[k] = v
+          else:
+            init_kwargs[k] = v
         if large_model and 'large_model' not in init_kwargs:
-          try:
-            params = inspect.signature(resolved).parameters
-            if ('large_model' in params or
-                any(p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in params.values())):
-              init_kwargs['large_model'] = True
-          except (TypeError, ValueError):
-            pass
+          if sig_params is not None and ('large_model' in sig_params or
+                                         accepts_var_kw):
+            init_kwargs['large_model'] = True
         return resolved(**init_kwargs)
       return _FunctionModelHandler(
           inference_fn=_materialize_fn(prepared_inference_fn),
@@ -936,6 +993,10 @@ class CustomModelHandlerProvider(ModelHandlerProvider):
     if bool(config.get('path')) != bool(config.get('name')):
       raise ValueError(
           "Custom model handler requires both 'path' and 'name' together.")
+    if config.get('callable') and (config.get('path') or config.get('name')):
+      raise ValueError(
+          "Cannot specify 'callable' together with 'path' and 'name' in "
+          "Custom model handler.")
     if config.get('model_kwargs') and has_fn:
       raise ValueError(
           "Cannot specify 'model_kwargs' with 'inference_fn' in Custom model "
@@ -1544,11 +1605,13 @@ def run_inference(
   model_handler_provider_type.validate(handler_cfg)
   model_handler_provider = ModelHandlerProvider.create_handler(normalized_spec)
 
-  target_output_field = output_field if output_field else inference_tag
-  if not target_output_field:
+  target_output_field = (
+      output_field if output_field is not None else inference_tag)
+  if target_output_field is None or not str(target_output_field):
     raise ValueError(
         "Must specify a non-empty 'output_field' or 'inference_tag' in "
         "RunInference.")
+  target_output_field = str(target_output_field)
 
   return pcoll | _YamlRunInferenceTransform(
       model_handler_provider=model_handler_provider,
