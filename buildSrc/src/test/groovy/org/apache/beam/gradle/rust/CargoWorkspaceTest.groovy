@@ -19,9 +19,17 @@ package org.apache.beam.gradle.rust
 
 import static org.junit.Assert.assertEquals
 import static org.junit.Assert.assertFalse
+import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
 
 import groovy.transform.CompileStatic
+import java.nio.charset.StandardCharsets
+import org.gradle.api.Action
+import org.gradle.api.GradleException
+import org.gradle.process.ExecOperations
+import org.gradle.process.ExecResult
+import org.gradle.process.ExecSpec
+import org.gradle.process.JavaExecSpec
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -32,217 +40,170 @@ class CargoWorkspaceTest {
   @Rule
   public TemporaryFolder tempDir = new TemporaryFolder()
 
-  private File writeFile(File root, String relPath, String content) {
-    File f = new File(root, relPath)
-    f.parentFile.mkdirs()
-    f.setText(content.stripIndent(), 'UTF-8')
-    return f
+  private static class FakeExecOps implements ExecOperations {
+    final int exitValue
+    final String stdout
+    final String stderr
+    List<String> capturedCmd
+    File capturedWorkingDir
+    Map<String, Object> capturedEnv = new LinkedHashMap<>()
+    boolean capturedIgnoreExitValue
+
+    FakeExecOps(int exitValue, String stdout, String stderr = '') {
+      this.exitValue = exitValue
+      this.stdout = stdout
+      this.stderr = stderr
+    }
+
+    @Override
+    ExecResult exec(Action<? super ExecSpec> action) {
+      OutputStream stdoutStream = null
+      OutputStream stderrStream = null
+      ExecSpec spec = [
+        workingDir        : { Object dir -> capturedWorkingDir = dir instanceof File ? dir : new File(dir.toString()); null },
+        environment       : { Map<String, ?> env -> capturedEnv.putAll(env); null },
+        commandLine       : { Object... args ->
+          capturedCmd = args.collectMany { Object a ->
+            a instanceof Object[]
+                ? ((Object[]) a).collect { it.toString() }
+                : (a instanceof Iterable ? ((Iterable<?>) a).collect { it.toString() } : [a.toString()])
+          }
+          null
+        },
+        setStandardOutput : { OutputStream out -> stdoutStream = out; null },
+        setErrorOutput    : { OutputStream err -> stderrStream = err; null },
+        setIgnoreExitValue: { boolean ignore -> capturedIgnoreExitValue = ignore; null },
+      ] as ExecSpec
+      action.execute(spec)
+      if (stdoutStream != null && stdout) {
+        stdoutStream.write(stdout.getBytes(StandardCharsets.UTF_8))
+      }
+      if (stderrStream != null && stderr) {
+        stderrStream.write(stderr.getBytes(StandardCharsets.UTF_8))
+      }
+      int code = exitValue
+      return [
+        getExitValue        : { code },
+        assertNormalExitValue: { null },
+        rethrowFailure      : { null },
+      ] as ExecResult
+    }
+
+    @Override
+    ExecResult javaexec(Action<? super JavaExecSpec> action) {
+      throw new UnsupportedOperationException('javaexec not used')
+    }
   }
 
   @Test
-  void discoversMembersAndTracksDoctestableLibraryTargets() {
-    File root = tempDir.newFolder('ws-members')
-    File libDefaultToml = writeFile(root, 'lib-default/Cargo.toml', '[package]\nname = "crate-lib"\n')
-    writeFile(root, 'lib-default/src/lib.rs', '')
-
-    File libCustomPathToml = writeFile(root, 'lib-custom/Cargo.toml', '''
-      [package]
-      name = "crate-custom"
-
-      [lib]
-      path = "src/custom.rs"
-    ''')
-
-    File libDisabledToml = writeFile(root, 'lib-disabled/Cargo.toml', '''
-      [package]
-      name = "crate-nodoc"
-
-      [lib]
-      doctest = false
-    ''')
-    writeFile(root, 'lib-disabled/src/lib.rs', '')
-
-    File binOnlyToml = writeFile(root, 'bin-only/Cargo.toml', '[package]\nname = "crate-bin"\n')
-    writeFile(root, 'bin-only/src/main.rs', 'fn main() {}\n')
-
-    File autolibOffToml = writeFile(root, 'autolib-off/Cargo.toml', '''
-      [package]
-      name = "crate-autolib-off"
-      autolib = false
-    ''')
-    writeFile(root, 'autolib-off/src/lib.rs', '')
-
-    File autolibOnToml = writeFile(root, 'autolib-on/Cargo.toml', '''
-      [package]
-      name = "crate-autolib-on"
-      autolib = true
-    ''')
-    writeFile(root, 'autolib-on/src/lib.rs', '')
-
-    File autolibDottedInlineToml = writeFile(root, 'autolib-dotted/Cargo.toml', '''
-      package.name = "crate-autolib-dotted"
-      package.autolib = false
-    ''')
-    writeFile(root, 'autolib-dotted/src/lib.rs', '')
-
-    File autolibInlineToml = writeFile(root, 'autolib-inline/Cargo.toml', '''
-      package = { name = "crate-autolib-inline", autolib = false }
-    ''')
-    writeFile(root, 'autolib-inline/src/lib.rs', '')
-
-    File autolibExplicitToml = writeFile(root, 'autolib-explicit/Cargo.toml', '''
-      [package]
-      name = "crate-autolib-explicit"
-      autolib = false
-
-      [lib]
-      path = "src/custom.rs"
-    ''')
-
-    File bomToml = writeFile(root, 'bom/Cargo.toml', '\uFEFF[package]\nname = "crate-bom"\n')
-    writeFile(root, 'bom/src/lib.rs', '')
-
-    CargoWorkspace ws = new CargoWorkspace([
-      binOnlyToml,
-      libDisabledToml,
-      libCustomPathToml,
-      libDefaultToml,
-      autolibOffToml,
-      autolibOnToml,
-      autolibDottedInlineToml,
-      autolibInlineToml,
-      autolibExplicitToml,
-      bomToml,
-    ])
-
-    assertEquals(new File(root, 'lib-default'), ws.crateDir['crate-lib'])
-    assertEquals(
-        [
-          'crate-autolib-dotted',
-          'crate-autolib-explicit',
-          'crate-autolib-inline',
-          'crate-autolib-off',
-          'crate-autolib-on',
-          'crate-bin',
-          'crate-bom',
-          'crate-custom',
-          'crate-lib',
-          'crate-nodoc',
+  void fromMetadataJsonDiscoversWorkspaceMembersAndDoctestableTargets() {
+    String json = '''
+      {
+        "packages": [
+          {
+            "id": "path+file:///ws/bin-only#crate-bin@0.1.0",
+            "name": "crate-bin",
+            "manifest_path": "/ws/bin-only/Cargo.toml",
+            "targets": [
+              { "kind": ["bin"], "doctest": false }
+            ]
+          },
+          {
+            "id": "path+file:///ws/lib-disabled#crate-nodoc@0.1.0",
+            "name": "crate-nodoc",
+            "manifest_path": "/ws/lib-disabled/Cargo.toml",
+            "targets": [
+              { "kind": ["lib"], "doctest": false },
+              { "kind": ["custom-build"], "doctest": false }
+            ]
+          },
+          {
+            "id": "path+file:///ws/lib-default#crate-lib@0.1.0",
+            "name": "crate-lib",
+            "manifest_path": "/ws/lib-default/Cargo.toml",
+            "targets": [
+              { "kind": ["lib"], "doctest": true },
+              { "kind": ["test"], "doctest": false }
+            ]
+          },
+          {
+            "id": "path+file:///ws/macro#crate-macro@0.1.0",
+            "name": "crate-macro",
+            "manifest_path": "/ws/macro/Cargo.toml",
+            "targets": [
+              { "kind": ["proc-macro"], "doctest": true }
+            ]
+          },
+          {
+            "id": "path+file:///ws/no-parent#crate-orphan@0.1.0",
+            "name": "crate-orphan",
+            "manifest_path": "Cargo.toml",
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "registry+https://example.com#external-dep@1.0.0",
+            "name": "external-dep",
+            "manifest_path": "/cargo/registry/external-dep/Cargo.toml",
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          }
         ],
-        ws.packages)
+        "workspace_members": [
+          "path+file:///ws/bin-only#crate-bin@0.1.0",
+          "path+file:///ws/lib-disabled#crate-nodoc@0.1.0",
+          "path+file:///ws/lib-default#crate-lib@0.1.0",
+          "path+file:///ws/macro#crate-macro@0.1.0",
+          "path+file:///ws/no-parent#crate-orphan@0.1.0"
+        ]
+      }
+    '''
+
+    CargoWorkspace ws = CargoWorkspace.fromMetadataJson(json)
+    assertEquals(['crate-bin', 'crate-lib', 'crate-macro', 'crate-nodoc'], ws.packages)
+    assertEquals(new File('/ws/lib-default'), ws.crateDir['crate-lib'])
+    assertFalse(ws.crateDir.containsKey('external-dep'))
+    assertFalse(ws.crateDir.containsKey('crate-orphan'))
+    assertFalse(ws.hasDoctests('crate-orphan'))
     assertTrue(ws.hasDoctests('crate-lib'))
-    assertTrue(ws.hasDoctests('crate-custom'))
-    assertTrue(ws.hasDoctests('crate-autolib-explicit'))
-    assertTrue(ws.hasDoctests('crate-autolib-on'))
-    assertTrue(ws.hasDoctests('crate-bom'))
-    assertFalse(ws.hasDoctests('crate-autolib-off'))
-    assertFalse(ws.hasDoctests('crate-autolib-dotted'))
-    assertFalse(ws.hasDoctests('crate-autolib-inline'))
+    assertTrue(ws.hasDoctests('crate-macro'))
     assertFalse(ws.hasDoctests('crate-nodoc'))
     assertFalse(ws.hasDoctests('crate-bin'))
-    assertTrue(ws.hasAnyDoctests(['crate-custom', 'crate-autolib-explicit', 'crate-autolib-on', 'crate-bom']))
-    assertFalse(ws.hasAnyDoctests(
-        ['crate-lib', 'crate-custom', 'crate-autolib-explicit', 'crate-autolib-on', 'crate-bom']))
+    assertTrue(ws.hasAnyDoctests(['crate-macro']))
+    assertFalse(ws.hasAnyDoctests(['crate-lib', 'crate-macro']))
   }
 
   @Test
-  void parsesQuotedDottedKeysInlineTablesAndIgnoresCommentsAndMultilineStrings() {
-    File root = tempDir.newFolder('ws-toml-forms')
-    File dottedToml = writeFile(root, 'dotted/Cargo.toml', '''
-      "package" . 'name' = "crate-\\tdotted"
-      "lib" . doctest = false
-    ''')
-    writeFile(root, 'dotted/src/lib.rs', '')
+  void fromMetadataJsonRejectsMalformedEmptyOrNonObjectInput() {
+    assertThrows(GradleException) { CargoWorkspace.fromMetadataJson(null) }
+    assertThrows(GradleException) { CargoWorkspace.fromMetadataJson('') }
+    assertThrows(GradleException) { CargoWorkspace.fromMetadataJson('   ') }
+    assertThrows(GradleException) { CargoWorkspace.fromMetadataJson('{not valid json') }
+    assertThrows(GradleException) { CargoWorkspace.fromMetadataJson('[]') }
+  }
 
-    File dottedPathToml = writeFile(root, 'dotted-path/Cargo.toml', '''
-      package."name" = "crate-lib-path"
-      lib.path = "src/custom.rs"
-    ''')
+  @Test
+  void loadInvokesCargoMetadataAndFailsOnNonZeroExit() {
+    File rustDir = tempDir.newFolder('rust-ws')
+    String json = '{"packages":[{"id":"a","name":"crate-a","manifest_path":"/ws/a/Cargo.toml",' +
+        '"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["a"]}'
+    FakeExecOps okExec = new FakeExecOps(0, json)
 
-    File quotedHeaderToml = writeFile(root, 'quoted-header/Cargo.toml', '''
-      ["package"]
-      "name" = "crate-quoted-header"
+    CargoWorkspace ws = CargoWorkspace.load(okExec, rustDir, ['BEAM_VERSION': '2.80.0'])
+    assertEquals(['cargo', 'metadata', '--no-deps', '--format-version', '1'], okExec.capturedCmd)
+    assertEquals(rustDir, okExec.capturedWorkingDir)
+    assertEquals(['BEAM_VERSION': '2.80.0'], okExec.capturedEnv)
+    assertTrue(okExec.capturedIgnoreExitValue)
+    assertEquals(['crate-a'], ws.packages)
+    assertTrue(ws.hasDoctests('crate-a'))
 
-      ["lib"]
-      "path" = "src/entry.rs"
-    ''')
-
-    File inlineEnabledToml = writeFile(root, 'inline-enabled/Cargo.toml', '''
-      package = { name = "crate-inline-lib" }
-      lib = { path = "src/a,b.rs" }
-    ''')
-
-    File pkgScopedLibToml = writeFile(root, 'pkg-scoped-lib/Cargo.toml', '''
-      [package]
-      name = "crate-pkg-scoped-lib"
-      lib = { path = "src/not-a-lib.rs" }
-    ''')
-
-    File inlineDisabledTopToml = writeFile(root, 'inline-disabled-top/Cargo.toml', '''
-      package = { name = "crate-inline-nodoc" }
-      lib = { doctest = false }
-    ''')
-    writeFile(root, 'inline-disabled-top/src/lib.rs', '')
-
-    File inlineEmptyLibToml = writeFile(root, 'inline-empty-lib/Cargo.toml', '''
-      package = { name = "crate-empty-lib" }
-      lib = {}
-
-      [dependencies]
-      nested = { a = { b = { c = "ignored" } } }
-
-      [""]
-      lib.doctest = false
-    ''')
-
-    File multiToml = writeFile(root, 'multi/Cargo.toml', '''\
-      [package]
-      name = """
-      crate-\\
-      multi"""
-      description = """
-      [lib]
-      doctest = false
-      """
-      notes = \'\'\'
-      [lib]
-      doctest = false
-      \'\'\'
-      # [lib]
-      # doctest = false
-      ''')
-    writeFile(root, 'multi/src/lib.rs', '')
-
-    CargoWorkspace ws = new CargoWorkspace([
-      dottedToml,
-      dottedPathToml,
-      quotedHeaderToml,
-      inlineEnabledToml,
-      pkgScopedLibToml,
-      inlineDisabledTopToml,
-      inlineEmptyLibToml,
-      multiToml,
-    ])
-
-    assertEquals(
-        [
-          'crate-\tdotted',
-          'crate-empty-lib',
-          'crate-inline-lib',
-          'crate-inline-nodoc',
-          'crate-lib-path',
-          'crate-multi',
-          'crate-pkg-scoped-lib',
-          'crate-quoted-header',
-        ],
-        ws.packages)
-    assertFalse(ws.hasDoctests('crate-\tdotted'))
-    assertTrue(ws.hasDoctests('crate-empty-lib'))
-    assertTrue(ws.hasDoctests('crate-lib-path'))
-    assertTrue(ws.hasDoctests('crate-quoted-header'))
-    assertTrue(ws.hasDoctests('crate-inline-lib'))
-    assertFalse(ws.hasDoctests('crate-pkg-scoped-lib'))
-    assertFalse(ws.hasDoctests('crate-inline-nodoc'))
-    assertTrue(ws.hasDoctests('crate-multi'))
+    FakeExecOps failExec = new FakeExecOps(101, '', 'error: failed to parse manifest')
+    GradleException ex = assertThrows(GradleException) {
+      CargoWorkspace.load(failExec, rustDir, [:])
+    }
+    assertTrue(ex.message.contains('exit code 101'))
+    assertTrue(ex.message.contains('failed to parse manifest'))
   }
 }

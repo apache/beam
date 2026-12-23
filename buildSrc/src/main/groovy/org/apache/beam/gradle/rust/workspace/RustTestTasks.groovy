@@ -19,10 +19,12 @@ package org.apache.beam.gradle.rust.workspace
 
 import groovy.transform.CompileStatic
 import groovy.transform.PackageScope
+import java.util.function.Supplier
 import org.apache.beam.gradle.rust.CargoWorkspace
 import org.apache.beam.gradle.rust.RustSdkBuild
 import org.gradle.api.GradleException
 import org.gradle.api.Task
+import org.gradle.api.provider.Provider
 
 /**
  * The test tasks: {@code testWorkspace}, {@code testDoctests}, and {@code test}.
@@ -33,6 +35,7 @@ import org.gradle.api.Task
 @CompileStatic
 class RustTestTasks {
 
+  /** Clean, format, lint, and build tasks that must finish before running tests in the same invocation. */
   private static final List<String> PRE_TEST_TASKS = [
     'clean',
     'cleanWorkspace',
@@ -44,9 +47,10 @@ class RustTestTasks {
     'buildWorkspace',
   ]
 
-  /** Standard libtest flags emulated by {@code cargo nextest run} after {@code --}. */
+  /** Standard libtest flags that {@code cargo nextest run} accepts after {@code --}. */
   private static final Set<String> NEXTEST_COMPATIBLE_FLAGS =
-      Collections.unmodifiableSet(['--nocapture', '--exact', '--ignored', '--include-ignored', '--skip'] as Set)
+      Collections.unmodifiableSet(
+          ['--nocapture', '--exact', '--ignored', '--include-ignored', '--skip'] as Set)
 
   static void register(RustSdkBuild build) {
     registerTestWorkspace(build)
@@ -89,11 +93,11 @@ class RustTestTasks {
     return mode
   }
 
-  /** Returns whether every {@code -PtestArgs} token is accepted by {@code cargo nextest run --}. */
+  /** Returns {@code -PtestArgs} flags that {@code cargo nextest run --} does not emulate. */
   @PackageScope
-  static boolean areTestArgsNextestCompatible(List<String> testArgs) {
-    return testArgs.every { String arg ->
-      !arg.startsWith('-') || arg in NEXTEST_COMPATIBLE_FLAGS || arg.startsWith('--skip=')
+  static List<String> incompatibleNextestTestArgs(List<String> testArgs) {
+    return testArgs.findAll { String arg ->
+      arg.startsWith('-') && !(arg in NEXTEST_COMPATIBLE_FLAGS) && !arg.startsWith('--skip=')
     }
   }
 
@@ -104,6 +108,23 @@ class RustTestTasks {
       boolean isWindows = RustSdkBuild.isWindowsOs(System.getProperty('os.name'))) {
     String raw = RustSdkBuild.lookupEnv(env, 'CI', isWindows)?.trim()
     return raw && !raw.equalsIgnoreCase('false') && raw != '0'
+  }
+
+  /** Returns the JUnit XML path written by {@code cargo nextest run --profile ci}. */
+  @PackageScope
+  static File ciJunitReportFile(
+      File rustDir,
+      Map<String, String> env = System.getenv(),
+      boolean isWindows = RustSdkBuild.isWindowsOs(System.getProperty('os.name'))) {
+    String rawTargetDir = RustSdkBuild.lookupEnv(env, 'CARGO_TARGET_DIR', isWindows)?.trim()
+    File targetDir
+    if (rawTargetDir) {
+      File candidate = new File(rawTargetDir)
+      targetDir = candidate.isAbsolute() ? candidate : new File(rustDir, rawTargetDir)
+    } else {
+      targetDir = new File(rustDir, 'target')
+    }
+    return new File(targetDir, 'nextest/ci/junit.xml')
   }
 
   /** Decides whether to run {@code cargo-nextest} or fall back to {@code cargo test}. */
@@ -117,11 +138,17 @@ class RustTestTasks {
       }
       return false
     }
+    List<String> incompatibleArgs = incompatibleNextestTestArgs(testArgs)
     if (runnerMode == 'nextest') {
       if (!nextestAvailable) {
         throw new GradleException(
             'cargo-nextest requested with -PtestRunner=nextest, ' +
-                'but cargo-nextest was not found on PATH or in CARGO_HOME/bin')
+                'but `cargo nextest --version` failed')
+      }
+      if (!incompatibleArgs.isEmpty()) {
+        throw new GradleException(
+            "Unsupported -PtestArgs flag(s) for cargo-nextest: ${incompatibleArgs.join(', ')}. " +
+                'Use -PtestRunner=cargo for libtest flags that cargo-nextest does not emulate.')
       }
       return true
     }
@@ -129,11 +156,16 @@ class RustTestTasks {
       if (!nextestAvailable) {
         throw new GradleException(
             '-PnextestFilter requires cargo-nextest, ' +
-                'but cargo-nextest was not found on PATH or in CARGO_HOME/bin')
+                'but `cargo nextest --version` failed')
+      }
+      if (!incompatibleArgs.isEmpty()) {
+        throw new GradleException(
+            "Unsupported -PtestArgs flag(s) for cargo-nextest with -PnextestFilter: " +
+                "${incompatibleArgs.join(', ')}. Remove -PnextestFilter or drop the unsupported flag(s).")
       }
       return true
     }
-    return nextestAvailable && areTestArgsNextestCompatible(testArgs)
+    return nextestAvailable && incompatibleArgs.isEmpty()
   }
 
   private static List<String> withCargoTestThreads(List<String> testArgs, Integer testConcurrency) {
@@ -164,12 +196,14 @@ class RustTestTasks {
     if (useNextest) {
       List<String> cmd = ['cargo', 'nextest', 'run']
       if (useCiProfile) {
+        // CI profile enables JUnit XML output and sets fail-fast = false.
         cmd.addAll(['--profile', 'ci'])
       }
       cmd.addAll(scope)
       if (nextestFilter != null) {
         cmd.addAll(['-E', nextestFilter])
       }
+      // Succeed when a selected crate (for example apache-beam-model) has no unit or integration tests.
       cmd.add('--no-tests=pass')
       cmd.addAll(noFailFast)
       if (testConcurrency != null) {
@@ -181,6 +215,7 @@ class RustTestTasks {
       }
       return cmd
     }
+    // Use --tests because testDoctests runs documentation tests separately.
     List<String> cmd = ['cargo', 'test'] + scope + ['--tests'] + noFailFast
     List<String> trailing = withCargoTestThreads(testArgs, testConcurrency)
     if (!trailing.isEmpty()) {
@@ -212,15 +247,24 @@ class RustTestTasks {
     return cmd
   }
 
-  /** Returns whether {@code testDoctests} should run for the selected scope and options. */
+  /** Returns whether {@code testDoctests} should run, loading workspace metadata only when needed. */
+  @PackageScope
   static boolean shouldRunDoctests(
       String nextestFilter,
       String selectedPkg,
       boolean onlyFeaturesWithoutPkg,
-      CargoWorkspace workspace,
+      Supplier<CargoWorkspace> workspaceSupplier,
       Collection<String> benchmarkPackages) {
-    if (onlyFeaturesWithoutPkg || (selectedPkg != null && !workspace.crateDir.containsKey(selectedPkg))) {
-      // Run doLast on invalid options or packages so validateScope reports the error.
+    if (onlyFeaturesWithoutPkg) {
+      // Run doLast on invalid options so validateScope reports the error.
+      return true
+    }
+    if (selectedPkg == null && nextestFilter != null) {
+      return false
+    }
+    CargoWorkspace workspace = workspaceSupplier.get()
+    if (selectedPkg != null && !workspace.crateDir.containsKey(selectedPkg)) {
+      // Run doLast on invalid packages so validateScope reports the error.
       return true
     }
     if (nextestFilter != null) {
@@ -232,7 +276,10 @@ class RustTestTasks {
     return workspace.hasAnyDoctests(benchmarkPackages)
   }
 
+  /** Registers {@code testWorkspace} to run unit and integration tests with nextest or cargo test. */
   private static void registerTestWorkspace(RustSdkBuild build) {
+    Provider<String> testConcurrencyProp = build.providers.gradleProperty('testConcurrency')
+    Provider<String> testRunnerProp = build.providers.gradleProperty('testRunner')
     build.project.tasks.register('testWorkspace', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
       task.group = 'Verification'
       task.description = 'Run Rust unit and integration tests with cargo-nextest (falls back to cargo test)'
@@ -240,17 +287,31 @@ class RustTestTasks {
       task.mustRunAfter(PRE_TEST_TASKS)
       task.outputs.upToDateWhen { false }
       task.doLast {
-        build.validateScope()
-        Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
-        String runnerMode = parseTestRunner(build.project.findProperty('testRunner'))
-        boolean nextestAvailable = RustSdkBuild.isCargoSubcommandAvailable('nextest', build.rustDir)
+        build.validateScope(task.execOps)
+        Integer testConcurrency = parseTestConcurrency(testConcurrencyProp.orNull)
+        String runnerMode = parseTestRunner(testRunnerProp.orNull)
+        Map<String, String> procEnv = RustSdkBuild.testEnvironment(build.versions)
+        boolean nextestAvailable = runnerMode != 'cargo' &&
+            RustSdkBuild.isCargoSubcommandAvailable(task.execOps, 'nextest', build.rustDir, procEnv)
         boolean useNextest = shouldUseNextest(runnerMode, nextestAvailable, build.nextestFilter, build.testArgs)
-        if (!useNextest && runnerMode == 'auto' && !nextestAvailable) {
-          task.logger.lifecycle(
-              'cargo-nextest not found; falling back to cargo test ' +
-                  '(install cargo-nextest for parallel cross-crate test execution)')
+        if (!useNextest && runnerMode == 'auto') {
+          if (!nextestAvailable) {
+            task.logger.lifecycle(
+                'cargo-nextest not found; falling back to cargo test ' +
+                    '(install cargo-nextest for parallel cross-crate test execution)')
+          } else {
+            List<String> unsupported = incompatibleNextestTestArgs(build.testArgs)
+            task.logger.lifecycle(
+                "Falling back to cargo test because -PtestArgs contains flag(s) not supported by " +
+                    "cargo-nextest: ${unsupported.join(', ')}")
+          }
         }
-        boolean useCiProfile = useNextest && isCiEnv() && new File(build.rustDir, '.config/nextest.toml').isFile()
+        boolean ciEnv = isCiEnv()
+        if (ciEnv) {
+          // Remove any stale JUnit report so failed compiles or cargo fallback never publish an earlier run.
+          ciJunitReportFile(build.rustDir).delete()
+        }
+        boolean useCiProfile = useNextest && ciEnv && new File(build.rustDir, '.config/nextest.toml').isFile()
         List<String> cmd = buildTestCommand(
             useNextest,
             useCiProfile,
@@ -262,12 +323,14 @@ class RustTestTasks {
             build.noFailFast,
             testConcurrency,
             build.testArgs)
-        task.execCargo(build.rustDir, RustSdkBuild.testEnvironment(build.versions), cmd)
+        task.execCargo(build.rustDir, procEnv, cmd)
       }
     }
   }
 
+  /** Registers {@code testDoctests} to run {@code cargo test --doc} when matching crates have doctests. */
   private static void registerTestDoctests(RustSdkBuild build) {
+    Provider<String> testConcurrencyProp = build.providers.gradleProperty('testConcurrency')
     build.project.tasks.register('testDoctests', RustSdkBuild.CargoExecTask) { RustSdkBuild.CargoExecTask task ->
       task.group = 'Verification'
       task.description = 'Run Rust documentation tests (cargo test --doc)'
@@ -279,13 +342,13 @@ class RustTestTasks {
             build.nextestFilter,
             build.selectedPkg,
             build.onlyFeaturesWithoutPkg,
-            build.workspace,
+            { build.workspace(task.execOps) } as Supplier<CargoWorkspace>,
             build.benchmarkPackages())
       }
       task.outputs.upToDateWhen { false }
       task.doLast {
-        build.validateScope()
-        Integer testConcurrency = parseTestConcurrency(build.project.findProperty('testConcurrency'))
+        build.validateScope(task.execOps)
+        Integer testConcurrency = parseTestConcurrency(testConcurrencyProp.orNull)
         List<String> cmd = buildDoctestCommand(
             build.selectedPkg,
             build.workspaceScope,
@@ -299,13 +362,13 @@ class RustTestTasks {
     }
   }
 
+  /** Registers the {@code test} lifecycle task that runs {@code testWorkspace} and {@code testDoctests}. */
   private static void registerTest(RustSdkBuild build) {
     build.project.tasks.register('test') { Task task ->
       task.group = 'Verification'
       task.description = 'Run tests (workspace or -Ppkg=<crate>; -PnextestFilter=<expr> for nextest filtersets; ' +
           '-PtestArgs=<args> after --; -PtestConcurrency=<n>; -PtestRunner=auto|nextest|cargo; --continue)'
       task.dependsOn('testWorkspace', 'testDoctests')
-      task.doFirst { build.validateScope() }
     }
   }
 }

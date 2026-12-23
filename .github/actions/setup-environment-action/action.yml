@@ -189,6 +189,7 @@ runs:
             sha="0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"
             ;;
           *)
+            # Windows and other platforms skip prebuilt download; :sdks:rust:testWorkspace falls back to cargo test.
             echo "Skipping cargo-nextest install on unsupported platform ${os}:${arch}" >&2
             exit 0
             ;;

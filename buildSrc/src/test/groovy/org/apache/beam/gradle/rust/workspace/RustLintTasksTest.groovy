@@ -19,8 +19,8 @@ package org.apache.beam.gradle.rust.workspace
 
 import static org.junit.Assert.assertEquals
 import static org.junit.Assert.assertFalse
+import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
-import static org.junit.Assert.fail
 
 import groovy.transform.CompileStatic
 import org.gradle.api.GradleException
@@ -39,61 +39,70 @@ class RustLintTasksTest {
   public TemporaryFolder tempDir = new TemporaryFolder()
 
   @Test
-  void parseClippyLintsNormalizesNamesAndRejectsEmptyInput() {
+  void parseClippyLintsNormalizesNamesAndRejectsEmptyOrGroupInput() {
     assertEquals(
         ['match_bool', 'expect_used', 'unwrap_used'],
         RustLintTasks.parseClippyLints('clippy::match-bool, expect_used clippy::match_bool unwrap-used'))
     for (Object bad : [null, '', '   ', 'clippy::', ', ,']) {
-      try {
+      GradleException e = assertThrows(GradleException) {
         RustLintTasks.parseClippyLints(bad)
-        fail("Expected GradleException for '${bad}'")
-      } catch (GradleException e) {
-        assertTrue(e.message.contains('-PclippyLints'))
       }
+      assertTrue(e.message.contains('-PclippyLints'))
     }
     for (String group : ['pedantic', 'clippy::all', 'match_bool,clippy::nursery']) {
-      try {
+      GradleException e = assertThrows(GradleException) {
         RustLintTasks.parseClippyLints(group)
-        fail("Expected GradleException for lint group '${group}'")
-      } catch (GradleException e) {
-        assertTrue(e.message.contains('lint group'))
       }
+      assertTrue(e.message.contains('lint group'))
     }
   }
 
   @Test
-  void writeClippyLintReportCountsClippyWarningsAndIgnoresOtherWarnings() {
+  void writeClippyLintReportCountsClippyWarningsIncludingSpanlessAndIgnoresOtherMessages() {
     File report = new File(tempDir.root, 'reports/clippy-lints.txt')
     String rawJson = [
       'non-json stdout line',
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
+      '{malformed json line',
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
           '"spans":[{"file_name":"src/b.rs","line_start":20,"column_start":5,"is_primary":true}]}}',
       // Count duplicate warnings at the same span only once.
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
           '"spans":[{"file_name":"src/b.rs","line_start":20,"column_start":5,"is_primary":true}]}}',
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"clippy::match_bool"},' +
           '"spans":[{"file_name":"src/a.rs","line_start":10,"is_primary":true}]}}',
-      // Ignore non-clippy warnings and unrequested clippy lints.
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"dead_code"},' +
+      // Count spanless crate-level warnings per package_id and message rather than collapsing into one <unknown>.
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","message":"missing docs field",' +
+          '"code":{"code":"clippy::cargo_common_metadata"},"spans":[]}}',
+      '{"reason":"compiler-message","package_id":"pkg-b","message":{"level":"warning","message":"missing docs field",' +
+          '"code":{"code":"clippy::cargo_common_metadata"},"spans":[]}}',
+      // Ignore non-warning levels, non-clippy warnings, and unrequested clippy lints.
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"note","code":{"code":"clippy::match_bool"},' +
+          '"spans":[{"file_name":"src/a.rs","line_start":9,"column_start":1,"is_primary":true}]}}',
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"dead_code"},' +
           '"spans":[{"file_name":"src/a.rs","line_start":1,"column_start":1,"is_primary":true}]}}',
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::redundant_clone"},' +
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"clippy::redundant_clone"},' +
           '"spans":[{"file_name":"src/a.rs","line_start":2,"column_start":1,"is_primary":true}]}}',
       // Source-code unknown_lints with a span is a crate warning, not an invalid CLI flag.
-      '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"unknown_lints"},' +
+      '{"reason":"compiler-message","package_id":"pkg-a","message":{"level":"warning","code":{"code":"unknown_lints"},' +
           '"spans":[{"file_name":"src/a.rs","line_start":3,"column_start":1,"is_primary":true}],' +
           '"rendered":"warning: unknown lint in source\\n"}}',
     ].join('\n')
 
     RustLintTasks.writeClippyLintReport(
-        LOG, ['match_bool', 'expect_used'], rawJson, '', 0, report)
+        LOG, ['match_bool', 'cargo_common_metadata', 'expect_used'], rawJson, '', 0, report)
 
     String expected = [
       'match_bool: 2',
+      'cargo_common_metadata: 2',
       'expect_used: 0',
       '',
       '## match_bool',
       'src/a.rs:10',
       'src/b.rs:20:5',
+      '',
+      '## cargo_common_metadata',
+      'pkg-a: missing docs field',
+      'pkg-b: missing docs field',
       '',
       '## expect_used',
     ].join('\n') + '\n'
@@ -101,19 +110,16 @@ class RustLintTasksTest {
   }
 
   @Test
-  void writeClippyLintReportRejectsUnknownOrRenamedLints() {
+  void writeClippyLintReportRejectsUnknownOrRenamedLintsEvenWithoutRenderedText() {
     File report = new File(tempDir.root, 'reports/unknown.txt')
     for (String code : ['unknown_lints', 'renamed_and_removed_lints']) {
       String rawJson =
-          '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"' + code + '"},' +
-          '"spans":[],"rendered":"warning: invalid lint `clippy::bogus`\\n"}}'
-      try {
+          '{"reason":"compiler-message","message":{"level":"warning","code":{"code":"' + code + '"},"spans":[]}}'
+      GradleException e = assertThrows(GradleException) {
         RustLintTasks.writeClippyLintReport(LOG, ['bogus'], rawJson, '', 0, report)
-        fail("Expected GradleException for ${code}")
-      } catch (GradleException e) {
-        assertTrue(e.message.contains('Unknown or renamed clippy lint'))
-        assertFalse(report.exists())
       }
+      assertTrue(e.message.contains('Unknown or renamed clippy lint'))
+      assertFalse(report.exists())
     }
   }
 
@@ -123,27 +129,27 @@ class RustLintTasksTest {
     String rawJson =
         '{"reason":"compiler-message","message":{"level":"error","rendered":"error: compile failed\\n"}}'
 
-    try {
+    GradleException jsonEx = assertThrows(GradleException) {
       RustLintTasks.writeClippyLintReport(LOG, ['match_bool'], rawJson, '', 101, report)
-      fail('Expected GradleException on non-zero exit with JSON error')
-    } catch (GradleException e) {
-      assertTrue(e.message.contains('exit code 101'))
-      assertFalse(report.exists())
     }
+    assertTrue(jsonEx.message.contains('exit code 101'))
+    assertFalse(report.exists())
 
-    try {
+    GradleException stderrEx = assertThrows(GradleException) {
       RustLintTasks.writeClippyLintReport(LOG, ['match_bool'], '', 'cargo: fatal stderr\n', 1, report)
-      fail('Expected GradleException on non-zero exit with stderr fallback')
-    } catch (GradleException e) {
-      assertTrue(e.message.contains('exit code 1'))
-      assertFalse(report.exists())
     }
+    assertTrue(stderrEx.message.contains('exit code 1'))
+    assertFalse(report.exists())
   }
 
   @Test
   void cleanWorkspaceHelpersBuildPackageFlagsAndGuardEmptyWorkspace() {
+    assertEquals(['cargo', 'build', '--workspace'], RustLintTasks.buildWorkspaceCommand(['--workspace']))
+    assertEquals(
+        ['cargo', 'build', '-p', 'crate-a', '--no-default-features'],
+        RustLintTasks.buildWorkspaceCommand(['-p', 'crate-a', '--no-default-features']))
     assertEquals(['clean', '-p', 'crate-a', '-p', 'crate-b'], RustLintTasks.cleanWorkspaceArgs(['crate-a', 'crate-b']))
-    assertEquals(['clean'], RustLintTasks.cleanWorkspaceArgs([]))
+    assertThrows(GradleException) { RustLintTasks.cleanWorkspaceArgs([]) }
     assertTrue(RustLintTasks.shouldRunCleanWorkspace(['crate-a']))
     assertFalse(RustLintTasks.shouldRunCleanWorkspace([]))
   }
@@ -179,7 +185,25 @@ class RustLintTasksTest {
     assertEquals(
         ['cargo', 'clippy', '--workspace', '--lib', '--bins', '--examples', '--fix', '--allow-dirty'],
         fixCmds[0])
-    assertTrue(fixCmds[1].contains('--fix'))
-    assertTrue(fixCmds[1].contains('clippy::unwrap_used'))
+    assertEquals(
+        [
+          'cargo',
+          'clippy',
+          '--workspace',
+          '--tests',
+          '--benches',
+          '--fix',
+          '--allow-dirty',
+          '--',
+          '-A',
+          'clippy::unwrap_used',
+          '-A',
+          'clippy::expect_used',
+          '-A',
+          'clippy::panic',
+          '-A',
+          'clippy::missing_panics_doc',
+        ],
+        fixCmds[1])
   }
 }

@@ -27,7 +27,7 @@ members = [
 [workspace.package]
 version = "2.80.0-SNAPSHOT"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/apache/beam"
 homepage = "https://beam.apache.org"

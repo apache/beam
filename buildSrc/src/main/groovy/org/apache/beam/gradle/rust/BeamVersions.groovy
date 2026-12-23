@@ -18,7 +18,9 @@
 package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
+import groovy.transform.PackageScope
 import org.gradle.api.Project
+import org.gradle.api.provider.ProviderFactory
 
 /**
  * The Beam versions that each cargo command gets.
@@ -35,11 +37,12 @@ class BeamVersions {
   /** The SDK version in binaries and container tags, for example X.Y.Z.dev. */
   final String sdkVersion
 
-  BeamVersions(Project project) {
-    beamVersion = (project.findProperty('ver') ?: project.version).toString()
-    releaseVersion = (project.findProperty('beamReleaseVersion')
+  @PackageScope
+  BeamVersions(Project project, ProviderFactory providers = project.providers) {
+    beamVersion = (providers.gradleProperty('ver').orNull ?: project.version).toString()
+    releaseVersion = (providers.gradleProperty('beamReleaseVersion').orNull
         ?: beamVersion.replace('-SNAPSHOT', '')).toString()
-    sdkVersion = project.property('sdk_version').toString()
+    sdkVersion = providers.gradleProperty('sdk_version').get()
   }
 
   /** The environment variables that carry the versions to cargo. */

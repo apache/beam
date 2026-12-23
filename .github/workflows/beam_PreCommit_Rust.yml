@@ -50,7 +50,7 @@ on:
 permissions:
   actions: write
   pull-requests: read
-  checks: read
+  checks: write
   contents: read
   deployments: read
   id-token: none
@@ -98,3 +98,23 @@ jobs:
         uses: $/.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :buildSrc:test :sdks:rust:check :sdks:rust:build :sdks:rust:test
+      - name: Archive Rust Test Results
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: Rust Test Results
+          path: |
+            sdks/rust/target/nextest/ci/junit.xml
+            buildSrc/build/reports/tests/
+      - name: Publish Rust Test Results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: ${{ !cancelled() }}
+        with:
+          commit: '${{ env.GITHUB_SHA }}'
+          check_name: 'Rust Test Results'
+          comment_mode: 'off'
+          check_run: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          files: |
+            sdks/rust/target/nextest/ci/junit.xml
+            buildSrc/build/test-results/**/*.xml
+          large_files: true

@@ -20,17 +20,26 @@ package org.apache.beam.gradle.rust
 import static org.junit.Assert.assertEquals
 import static org.junit.Assert.assertFalse
 import static org.junit.Assert.assertNull
+import static org.junit.Assert.assertSame
 import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
 
 import groovy.transform.CompileStatic
+import java.nio.charset.StandardCharsets
 import org.apache.beam.gradle.rust.workspace.RustLintTasks
 import org.apache.beam.gradle.rust.workspace.RustTestTasks
+import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.provider.Provider
+import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.services.BuildServiceRegistration
 import org.gradle.api.tasks.Exec
+import org.gradle.process.ExecOperations
+import org.gradle.process.ExecResult
+import org.gradle.process.ExecSpec
+import org.gradle.process.JavaExecSpec
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.Rule
 import org.junit.Test
@@ -42,12 +51,80 @@ class RustSdkBuildTest {
   @Rule
   public TemporaryFolder tempDir = new TemporaryFolder()
 
-  private File createExe(File dir, String relPath, boolean executable = true) {
-    File f = new File(dir, relPath)
-    f.parentFile.mkdirs()
-    f.setText('#!/bin/sh\n', 'UTF-8')
-    f.setExecutable(executable)
-    return f
+  private static class FakeExecOps implements ExecOperations {
+    final int exitValue
+    final String stdout
+    int invocations = 0
+    List<String> capturedCmd
+    File capturedWorkingDir
+    Map<String, Object> capturedEnv = new LinkedHashMap<>()
+    boolean capturedIgnoreExitValue
+
+    FakeExecOps(int exitValue, String stdout = '') {
+      this.exitValue = exitValue
+      this.stdout = stdout
+    }
+
+    @Override
+    ExecResult exec(Action<? super ExecSpec> action) {
+      invocations++
+      OutputStream stdoutStream = null
+      ExecSpec spec = [
+        workingDir        : { Object dir -> capturedWorkingDir = dir instanceof File ? dir : new File(dir.toString()); null },
+        environment       : { Map<String, ?> env -> capturedEnv.putAll(env); null },
+        commandLine       : { Object... args ->
+          capturedCmd = args.collectMany { Object a ->
+            a instanceof Object[]
+                ? ((Object[]) a).collect { it.toString() }
+                : (a instanceof Iterable ? ((Iterable<?>) a).collect { it.toString() } : [a.toString()])
+          }
+          null
+        },
+        setStandardOutput : { OutputStream out -> stdoutStream = out; null },
+        setErrorOutput    : { OutputStream err -> null },
+        setIgnoreExitValue: { boolean ignore -> capturedIgnoreExitValue = ignore; null },
+      ] as ExecSpec
+      action.execute(spec)
+      if (stdoutStream != null && stdout) {
+        stdoutStream.write(stdout.getBytes(StandardCharsets.UTF_8))
+      }
+      int code = exitValue
+      return [
+        getExitValue        : { code },
+        assertNormalExitValue: { null },
+        rethrowFailure      : { null },
+      ] as ExecResult
+    }
+
+    @Override
+    ExecResult javaexec(Action<? super JavaExecSpec> action) {
+      throw new UnsupportedOperationException('javaexec not used')
+    }
+  }
+
+  private static ProviderFactory gradleProperties(
+      Project project, Map<String, String> gradleProps = [:], boolean includeSdkVersion = true) {
+    Map<String, String> allProps = new LinkedHashMap<>()
+    if (includeSdkVersion) {
+      allProps['sdk_version'] = '2.80.0.dev'
+    }
+    allProps.putAll(gradleProps)
+    return [
+      gradleProperty: { String name ->
+        project.provider { allProps.containsKey(name) ? allProps[name] : null } as Provider<String>
+      },
+    ] as ProviderFactory
+  }
+
+  private RustSdkBuild createWorkspaceBuild(
+      File repo, Map<String, String> props, CargoWorkspace ws, List<String> benchmarks = []) {
+    Project project = ProjectBuilder.builder().withProjectDir(repo).build()
+    RustSdkExtension ext = project.extensions.create('rustSdk', RustSdkExtension)
+    ext.benchmarkPackages.set(benchmarks)
+    RustSdkBuild build = new RustSdkBuild(project, ext, ws, gradleProperties(project, props))
+    RustLintTasks.register(build)
+    RustTestTasks.register(build)
+    return build
   }
 
   @Test
@@ -61,105 +138,83 @@ class RustSdkBuildTest {
   }
 
   @Test
-  void resolveFileHandlesRelativeAndAbsolutePaths() {
-    File base = tempDir.newFolder('base')
-    File abs = tempDir.newFolder('abs')
-    assertEquals(new File(base, 'sub/file'), RustSdkBuild.resolveFile(base, 'sub/file'))
-    assertEquals(abs, RustSdkBuild.resolveFile(base, abs.absolutePath))
+  void isCargoSubcommandAvailableChecksCargoVersionExitCode() {
+    File rustDir = tempDir.newFolder('rust-subcmd')
+    FakeExecOps installed = new FakeExecOps(0)
+    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(installed, 'nextest', rustDir, ['BEAM_VERSION': '2.80.0']))
+    assertEquals(['cargo', 'nextest', '--version'], installed.capturedCmd)
+    assertEquals(rustDir, installed.capturedWorkingDir)
+    assertEquals(['BEAM_VERSION': '2.80.0'], installed.capturedEnv)
+    assertTrue(installed.capturedIgnoreExitValue)
+
+    FakeExecOps missing = new FakeExecOps(101)
+    assertFalse(RustSdkBuild.isCargoSubcommandAvailable(missing, 'nextest', rustDir, [:]))
   }
 
   @Test
-  void isCargoSubcommandAvailableChecksCargoHomeAndPathCrossPlatform() {
-    File rustDir = tempDir.newFolder('rust-ws')
-    File pathDir = tempDir.newFolder('path-bin')
-    File cargoHome = tempDir.newFolder('cargo-home')
-    File homeDir = tempDir.newFolder('user-home')
-    File winHome = tempDir.newFolder('win-home')
-    File winDir = tempDir.newFolder('win-bin')
+  void workspaceLoadsMetadataLazilyAndCachesResult() {
+    File repo = tempDir.newFolder('lazy-ws-repo')
+    Project project = ProjectBuilder.builder().withProjectDir(repo).build()
+    RustSdkExtension ext = project.extensions.create('rustSdk', RustSdkExtension)
+    ext.benchmarkPackages.convention([])
 
-    // Missing executable returns false.
-    assertFalse(RustSdkBuild.isCargoSubcommandAvailable('nextest', rustDir, ['PATH': pathDir.absolutePath], 'Linux', ''))
+    RustSdkBuild build = new RustSdkBuild(project, ext, null, gradleProperties(project))
+    String json = '{"packages":[{"id":"a","name":"crate-a","manifest_path":"/ws/a/Cargo.toml",' +
+        '"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["a"]}'
+    FakeExecOps execOps = new FakeExecOps(0, json)
 
-    // Non-executable file on Unix must not count as installed.
-    File nonExec = createExe(pathDir, 'cargo-nextest', false)
-    if (!RustSdkBuild.isWindowsOs(System.getProperty('os.name'))) {
-      assertFalse(RustSdkBuild.isCargoSubcommandAvailable('nextest', rustDir, ['PATH': pathDir.absolutePath], 'Linux', ''))
-    }
-    assertTrue(nonExec.setExecutable(true))
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable('nextest', rustDir, ['PATH': pathDir.absolutePath], 'Linux', ''))
-
-    // Relative PATH entry resolves against rustDir, matching Cargo workingDir.
-    createExe(rustDir, 'tools/bin/cargo-nextest', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable('nextest', rustDir, ['PATH': 'tools/bin'], 'Linux', ''))
-
-    // CARGO_HOME/bin (both absolute and relative to rustDir) is searched without PATH.
-    createExe(cargoHome, 'bin/cargo-nextest', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['CARGO_HOME': cargoHome.absolutePath], 'Linux', ''))
-
-    createExe(rustDir, 'local-cargo/bin/cargo-nextest', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['CARGO_HOME': 'local-cargo'], 'Linux', ''))
-
-    // Default ~/.cargo/bin fallback uses HOME on Unix and USERPROFILE on Windows.
-    createExe(homeDir, '.cargo/bin/cargo-nextest', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['HOME': homeDir.absolutePath], 'Linux', ''))
-
-    createExe(winHome, '.cargo/bin/cargo-nextest.exe', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['USERPROFILE': winHome.absolutePath], 'Windows 11', ''))
-
-    // Windows searches Path case-insensitively with quoted entries and .exe suffix.
-    createExe(winDir, 'cargo-nextest.exe', true)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['Path': "\"${winDir.absolutePath}\";C:\\Missing".toString()], 'Windows 11', ''))
-    assertFalse(RustSdkBuild.isCargoSubcommandAvailable(
-        'nextest', rustDir, ['Path': "\"${pathDir.absolutePath}\"".toString()], 'Windows 11', ''))
+    CargoWorkspace first = build.workspace(execOps)
+    CargoWorkspace second = build.workspace(execOps)
+    assertSame(first, second)
+    assertEquals(1, execOps.invocations)
+    assertEquals(['crate-a'], first.packages)
   }
 
   @Test
-  void constructorParsesPropertiesFeatureScopeAndBenchmarkExcludes() {
-    File repo = tempDir.newFolder('prop-repo')
-    new File(repo, 'sdks/rust/beam/core').mkdirs()
-    new File(repo, 'sdks/rust/beam/core/Cargo.toml').setText('[package]\nname = "apache-beam-core"\n', 'UTF-8')
-
-    Project p1 = ProjectBuilder.builder().withProjectDir(repo).build()
-    p1.extensions.extraProperties.set('sdk_version', '2.80.0.dev')
-    p1.extensions.extraProperties.set('pkg', 'apache-beam-core')
-    p1.extensions.extraProperties.set('onlyFeatures', '  ')
-    p1.extensions.extraProperties.set('nextestFilter', '   ')
+  void constructorParsesPropertiesFeatureScopeTestArgsAndContinueOnFailure() {
+    File repo1 = tempDir.newFolder('prop-repo-1')
+    Project p1 = ProjectBuilder.builder().withProjectDir(repo1).build()
+    p1.gradle.startParameter.continueOnFailure = true
     RustSdkExtension ext1 = p1.extensions.create('rustSdk', RustSdkExtension)
     ext1.benchmarkPackages.set(['bench-z', 'bench-a'])
 
-    RustSdkBuild b1 = new RustSdkBuild(p1, ext1)
+    RustSdkBuild b1 = new RustSdkBuild(p1, ext1, null, gradleProperties(p1, [
+      'pkg'          : 'apache-beam-core',
+      'onlyFeatures' : '  ',
+      'nextestFilter': '   ',
+      'testArgs'     : 'coder_test --nocapture',
+    ]))
     assertEquals('apache-beam-core', b1.selectedPkg)
     assertEquals(['--no-default-features'], b1.featureScope)
     assertEquals(['-p', 'apache-beam-core', '--no-default-features'], b1.cargoScope)
+    assertEquals(['coder_test', '--nocapture'], b1.testArgs)
+    assertEquals(['--no-fail-fast'], b1.noFailFast)
     assertNull(b1.nextestFilter)
     assertEquals(['bench-a', 'bench-z'], b1.benchmarkPackages())
     assertEquals(['--exclude', 'bench-a', '--exclude', 'bench-z'], b1.benchmarkExcludes())
 
-    Project p2 = ProjectBuilder.builder().withProjectDir(repo).build()
-    p2.extensions.extraProperties.set('sdk_version', '2.80.0.dev')
-    p2.extensions.extraProperties.set('package', 'apache-beam-core')
-    p2.extensions.extraProperties.set('onlyFeatures', 'feat-a,feat-b')
-    p2.extensions.extraProperties.set('nextestFilter', ' rdeps(apache-beam-core) ')
+    File repo2 = tempDir.newFolder('prop-repo-2')
+    Project p2 = ProjectBuilder.builder().withProjectDir(repo2).build()
     RustSdkExtension ext2 = p2.extensions.create('rustSdk', RustSdkExtension)
     ext2.benchmarkPackages.convention([])
 
-    RustSdkBuild b2 = new RustSdkBuild(p2, ext2)
+    RustSdkBuild b2 = new RustSdkBuild(p2, ext2, null, gradleProperties(p2, [
+      'package'      : 'apache-beam-core',
+      'onlyFeatures' : 'feat-a,feat-b',
+      'nextestFilter': ' rdeps(apache-beam-core) ',
+    ]))
     assertEquals(['--no-default-features', '--features', 'feat-a,feat-b'], b2.featureScope)
+    assertEquals([], b2.testArgs)
+    assertEquals([], b2.noFailFast)
     assertEquals('rdeps(apache-beam-core)', b2.nextestFilter)
   }
 
   @Test
-  void testEnvironmentMergesVersionsAndJavaHome() {
+  void testEnvironmentMergesVersionsOverridesAndJavaHome() {
     File repo = tempDir.newFolder('env-repo')
     Project project = ProjectBuilder.builder().withProjectDir(repo).build()
     project.version = '2.80.0-SNAPSHOT'
-    project.extensions.extraProperties.set('sdk_version', '2.80.0.dev')
-    BeamVersions versions = new BeamVersions(project)
+    BeamVersions versions = new BeamVersions(project, gradleProperties(project))
 
     Map<String, String> fromFallback = RustSdkBuild.testEnvironment(versions, [:], '/opt/jdk-21', false)
     assertEquals('2.80.0.dev', fromFallback['BEAM_SDK_VERSION'])
@@ -174,49 +229,34 @@ class RustSdkBuildTest {
     Map<String, String> fromWindows = RustSdkBuild.testEnvironment(
         versions, ['Java_Home': 'C:\\jdk'], 'C:\\fallback', true)
     assertEquals('C:\\jdk', fromWindows['JAVA_HOME'])
-  }
 
-  private RustSdkBuild createWorkspaceBuild(File repo, Map<String, ?> props, List<String> benchmarks = []) {
-    Project project = ProjectBuilder.builder().withProjectDir(repo).build()
-    project.extensions.extraProperties.set('sdk_version', '2.80.0.dev')
-    props.each { String k, Object v -> project.extensions.extraProperties.set(k, v) }
-    RustSdkExtension ext = project.extensions.create('rustSdk', RustSdkExtension)
-    ext.benchmarkPackages.set(benchmarks)
-    RustSdkBuild build = new RustSdkBuild(project, ext)
-    RustLintTasks.register(build)
-    RustTestTasks.register(build)
-    return build
-  }
+    BeamVersions overridden = new BeamVersions(project, gradleProperties(project, [
+      'ver'               : '3.0.0-RC1',
+      'beamReleaseVersion': '3.0.0',
+    ]))
+    assertEquals('3.0.0-RC1', overridden.beamVersion)
+    assertEquals('3.0.0', overridden.releaseVersion)
 
-  private static boolean isDoctestsEnabled(RustSdkBuild build) {
-    return RustTestTasks.shouldRunDoctests(
-        build.nextestFilter,
-        build.selectedPkg,
-        build.onlyFeaturesWithoutPkg,
-        build.workspace,
-        build.benchmarkPackages())
+    assertThrows(IllegalStateException) {
+      new BeamVersions(project, gradleProperties(project, [:], false))
+    }
   }
 
   @Test
-  void testTaskGuardsSkipUnneededDoctestsAndDeferScopeValidation() {
-    File repo = tempDir.newFolder('test-guards-repo')
-    new File(repo, 'sdks/rust/crate-lib/src').mkdirs()
-    new File(repo, 'sdks/rust/crate-lib/Cargo.toml').setText('[package]\nname = "crate-lib"\n', 'UTF-8')
-    new File(repo, 'sdks/rust/crate-lib/src/lib.rs').setText('', 'UTF-8')
-
-    new File(repo, 'sdks/rust/crate-nodoc/src').mkdirs()
-    new File(repo, 'sdks/rust/crate-nodoc/Cargo.toml').setText(
-        '[package]\nname = "crate-nodoc"\n[lib]\ndoctest = false\n', 'UTF-8')
-    new File(repo, 'sdks/rust/crate-nodoc/src/lib.rs').setText('', 'UTF-8')
-
-    new File(repo, 'sdks/rust/crate-bin/src').mkdirs()
-    new File(repo, 'sdks/rust/crate-bin/Cargo.toml').setText('[package]\nname = "crate-bin"\n', 'UTF-8')
-    new File(repo, 'sdks/rust/crate-bin/src/main.rs').setText('fn main() {}\n', 'UTF-8')
+  void testTaskGuardsDeferScopeValidationToExecutionTime() {
+    File repoRoot = tempDir.newFolder('test-guards-root')
+    CargoWorkspace ws = new CargoWorkspace(
+        [
+          'crate-lib'  : new File(repoRoot, 'sdks/rust/crate-lib'),
+          'crate-nodoc': new File(repoRoot, 'sdks/rust/crate-nodoc'),
+          'crate-bin'  : new File(repoRoot, 'sdks/rust/crate-bin'),
+        ],
+        ['crate-lib'])
 
     // Unrelated -Ppackage (used by Java tasks) must configure cleanly and fail only at execution time.
-    RustSdkBuild unknownPkg = createWorkspaceBuild(repo, ['package': 'org.apache.beam.sdk'])
-    assertTrue(isDoctestsEnabled(unknownPkg))
-    ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+    RustSdkBuild unknownPkg = createWorkspaceBuild(
+        tempDir.newFolder('unknown-pkg'), ['package': 'org.apache.beam.sdk'], ws)
+    ['testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
       Task task = unknownPkg.project.tasks.named(taskName).get()
       GradleException ex = assertThrows(GradleException) {
         task.actions.each { it.execute(task) }
@@ -229,11 +269,10 @@ class RustSdkBuildTest {
       ['pkg': '', 'package': 'crate-lib'],
       ['pkg': '   '],
       ['pkg': '', 'onlyFeatures': 'foo'],
-    ].each { Map<String, String> props ->
-      RustSdkBuild emptyPkg = createWorkspaceBuild(repo, props)
+    ].eachWithIndex { Map<String, String> props, int idx ->
+      RustSdkBuild emptyPkg = createWorkspaceBuild(tempDir.newFolder("empty-pkg-${idx}"), props, ws)
       assertEquals('', emptyPkg.selectedPkg)
-      assertTrue(isDoctestsEnabled(emptyPkg))
-      ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+      ['testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
         Task task = emptyPkg.project.tasks.named(taskName).get()
         GradleException ex = assertThrows(GradleException) {
           task.actions.each { it.execute(task) }
@@ -243,11 +282,11 @@ class RustSdkBuildTest {
     }
 
     // -PonlyFeatures (empty or non-empty) without -Ppkg configures cleanly and fails at execution time.
-    [['onlyFeatures': 'foo'], ['onlyFeatures': '']].each { Map<String, String> props ->
-      RustSdkBuild onlyFeaturesOnly = createWorkspaceBuild(repo, props, ['crate-lib'])
+    [['onlyFeatures': 'foo'], ['onlyFeatures': '']].eachWithIndex { Map<String, String> props, int idx ->
+      RustSdkBuild onlyFeaturesOnly = createWorkspaceBuild(
+          tempDir.newFolder("only-features-${idx}"), props, ws, ['crate-lib'])
       assertTrue(onlyFeaturesOnly.onlyFeaturesWithoutPkg)
-      assertTrue(isDoctestsEnabled(onlyFeaturesOnly))
-      ['test', 'testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
+      ['testWorkspace', 'testDoctests', 'buildWorkspace'].each { String taskName ->
         Task task = onlyFeaturesOnly.project.tasks.named(taskName).get()
         GradleException ex = assertThrows(GradleException) {
           task.actions.each { it.execute(task) }
@@ -255,45 +294,34 @@ class RustSdkBuildTest {
         assertTrue(ex.message.contains("'-PonlyFeatures' requires '-Ppkg=<crate>'"))
       }
     }
-
-    // Invalid -Ppkg combined with -PnextestFilter keeps testDoctests enabled so validateScope fails.
-    assertTrue(isDoctestsEnabled(
-        createWorkspaceBuild(repo, ['pkg': 'typo', 'nextestFilter': 'package(=crate-lib)'])))
-    assertTrue(isDoctestsEnabled(
-        createWorkspaceBuild(repo, ['pkg': '', 'nextestFilter': 'package(=crate-lib)'])))
-
-    assertTrue(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': ' crate-lib '])))
-    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': 'crate-nodoc'])))
-    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['pkg': 'crate-bin'])))
-    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, ['nextestFilter': 'package(=crate-lib)'])))
-    assertTrue(isDoctestsEnabled(createWorkspaceBuild(repo, [:], [])))
-    assertFalse(isDoctestsEnabled(createWorkspaceBuild(repo, [:], ['crate-lib'])))
   }
 
   @Test
-  void lintTaskRegistrationConfiguresCommandsOrderingAndCargoLock() {
+  void taskRegistrationConfiguresCommandsDependenciesOrderingAndCargoLock() {
     File repo = tempDir.newFolder('lint-register-repo')
-    new File(repo, 'sdks/rust/crate-a/src').mkdirs()
-    new File(repo, 'sdks/rust/crate-a/Cargo.toml').setText('[package]\nname = "crate-a"\n', 'UTF-8')
-    new File(repo, 'sdks/rust/crate-b/src').mkdirs()
-    new File(repo, 'sdks/rust/crate-b/Cargo.toml').setText('[package]\nname = "crate-b"\n', 'UTF-8')
+    CargoWorkspace ws = new CargoWorkspace(
+        [
+          'crate-a': new File(repo, 'sdks/rust/crate-a'),
+          'crate-b': new File(repo, 'sdks/rust/crate-b'),
+        ],
+        ['crate-a', 'crate-b'])
 
-    RustSdkBuild build = createWorkspaceBuild(repo, [:])
+    RustSdkBuild build = createWorkspaceBuild(repo, [:], ws)
     Project project = build.project
     // Register lifecycle 'clean' so mustRunAfter dependency resolution succeeds.
     project.tasks.register('clean')
 
-    assertEquals(['cargo', 'build', '--workspace'], ((Exec) project.tasks.named('buildWorkspace').get()).commandLine)
-    assertEquals(['cargo', 'fmt'], ((Exec) project.tasks.named('fmt').get()).commandLine)
-    assertEquals(['cargo', 'fmt', '--check'], ((Exec) project.tasks.named('fmtCheck').get()).commandLine)
-    assertEquals(
-        ['cargo', 'clean', '-p', 'crate-a', '-p', 'crate-b'],
-        ((Exec) project.tasks.named('cleanWorkspace').get()).commandLine)
-    assertEquals(['cargo', 'clean'], ((Exec) project.tasks.named('cleanSdk').get()).commandLine)
-
+    assertTrue(project.tasks.named('buildWorkspace').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('cleanWorkspace').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippy').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('testWorkspace').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('testDoctests').get() instanceof RustSdkBuild.CargoExecTask)
+
+    assertEquals(['cargo', 'fmt'], ((Exec) project.tasks.named('fmt').get()).commandLine)
+    assertEquals(['cargo', 'fmt', '--check'], ((Exec) project.tasks.named('fmtCheck').get()).commandLine)
+    assertEquals(['cargo', 'clean'], ((Exec) project.tasks.named('cleanSdk').get()).commandLine)
 
     Task fmtTask = project.tasks.named('fmt').get()
     Set<String> fmtAfter = fmtTask.mustRunAfter.getDependencies(fmtTask).collect { Task t -> t.name } as Set
@@ -318,13 +346,28 @@ class RustSdkBuildTest {
         cleanSdkTask.mustRunAfter.getDependencies(cleanSdkTask).collect { Task t -> t.name } as Set
     assertTrue(cleanSdkAfter.contains('cleanWorkspace'))
 
+    Task testTask = project.tasks.named('test').get()
+    Set<String> testDeps = testTask.taskDependencies.getDependencies(testTask).collect { Task t -> t.name } as Set
+    assertEquals(['testWorkspace', 'testDoctests'] as Set, testDeps)
+
+    Task testWorkspaceTask = project.tasks.named('testWorkspace').get()
+    Set<String> testWorkspaceAfter =
+        testWorkspaceTask.mustRunAfter.getDependencies(testWorkspaceTask).collect { Task t -> t.name } as Set
+    assertTrue(testWorkspaceAfter.containsAll(['buildWorkspace', 'clippy', 'fmt', 'cleanWorkspace', 'cleanSdk']))
+
+    Task testDoctestsTask = project.tasks.named('testDoctests').get()
+    Set<String> testDoctestsAfter =
+        testDoctestsTask.mustRunAfter.getDependencies(testDoctestsTask).collect { Task t -> t.name } as Set
+    assertTrue(testDoctestsAfter.containsAll(['testWorkspace', 'buildWorkspace', 'clippy']))
+
     String lockName = "rustCargoLock_${project.path.replace(':', '_')}".toString()
     BuildServiceRegistration<?, ?> lockReg = project.gradle.sharedServices.registrations.named(lockName).get()
     assertEquals(Integer.valueOf(1), lockReg.maxParallelUsages.get())
 
-    RustSdkBuild singlePkg = createWorkspaceBuild(repo, ['pkg': 'crate-a', 'onlyFeatures': 'f1'])
+    RustSdkBuild singlePkg = createWorkspaceBuild(
+        tempDir.newFolder('lint-single-pkg'), ['pkg': 'crate-a', 'onlyFeatures': 'f1'], ws)
     assertEquals(
-        ['cargo', 'build', '-p', 'crate-a', '--no-default-features', '--features', 'f1'],
-        ((Exec) singlePkg.project.tasks.named('buildWorkspace').get()).commandLine)
+        ['-p', 'crate-a', '--no-default-features', '--features', 'f1'],
+        singlePkg.cargoScope)
   }
 }

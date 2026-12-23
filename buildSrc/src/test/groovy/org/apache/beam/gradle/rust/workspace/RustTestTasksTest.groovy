@@ -20,15 +20,22 @@ package org.apache.beam.gradle.rust.workspace
 import static org.junit.Assert.assertEquals
 import static org.junit.Assert.assertFalse
 import static org.junit.Assert.assertNull
+import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
-import static org.junit.Assert.fail
 
 import groovy.transform.CompileStatic
+import java.util.function.Supplier
+import org.apache.beam.gradle.rust.CargoWorkspace
 import org.gradle.api.GradleException
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @CompileStatic
 class RustTestTasksTest {
+
+  @Rule
+  public TemporaryFolder tempDir = new TemporaryFolder()
 
   @Test
   void parseTestConcurrencyAcceptsPositiveAndRejectsInvalidValues() {
@@ -37,12 +44,10 @@ class RustTestTasksTest {
     assertEquals(Integer.valueOf(8), RustTestTasks.parseTestConcurrency(' 8 '))
 
     for (String bad : ['', '   ', '0', '-2', 'abc']) {
-      try {
+      GradleException e = assertThrows(GradleException) {
         RustTestTasks.parseTestConcurrency(bad)
-        fail("Expected GradleException for '${bad}'")
-      } catch (GradleException e) {
-        assertTrue(e.message.contains('expected a positive integer'))
       }
+      assertTrue(e.message.contains('expected a positive integer'))
     }
   }
 
@@ -54,22 +59,34 @@ class RustTestTasksTest {
     assertEquals('cargo', RustTestTasks.parseTestRunner('Cargo'))
 
     for (String bad : ['', '   ', 'pytest']) {
-      try {
+      GradleException e = assertThrows(GradleException) {
         RustTestTasks.parseTestRunner(bad)
-        fail("Expected GradleException for '${bad}'")
-      } catch (GradleException e) {
-        assertTrue(e.message.contains('-PtestRunner'))
       }
+      assertTrue(e.message.contains('-PtestRunner'))
     }
   }
 
   @Test
-  void areTestArgsNextestCompatibleSeparatesEmulatedAndUnsupportedFlags() {
-    assertTrue(RustTestTasks.areTestArgsNextestCompatible([]))
-    assertTrue(RustTestTasks.areTestArgsNextestCompatible(
-        ['my_test', '--exact', '--nocapture', '--ignored', '--include-ignored', '--skip', 'slow', '--skip=flaky']))
+  void incompatibleNextestTestArgsSeparatesSupportedAndUnsupportedFlags() {
+    assertEquals([], RustTestTasks.incompatibleNextestTestArgs([]))
+    assertEquals([], RustTestTasks.incompatibleNextestTestArgs(
+        [
+          'my_test',
+          '--exact',
+          '--nocapture',
+          '--ignored',
+          '--include-ignored',
+          '--skip',
+          'slow',
+          '--skip=flaky',
+        ]))
+    assertEquals(
+        ['--no-capture', '--show-output', '--list'],
+        RustTestTasks.incompatibleNextestTestArgs(
+            ['my_test', '--nocapture', '--no-capture', '--show-output', '--list']))
 
     for (String unsupported : [
+      '--no-capture',
       '--show-output',
       '--list',
       '--test-threads=1',
@@ -81,12 +98,12 @@ class RustTestTasksTest {
       '--version',
       '-V',
     ]) {
-      assertFalse("Expected false for ${unsupported}", RustTestTasks.areTestArgsNextestCompatible([unsupported]))
+      assertEquals([unsupported], RustTestTasks.incompatibleNextestTestArgs([unsupported]))
     }
   }
 
   @Test
-  void isCiEnvHandlesTruthyFalsyAndWindowsCase() {
+  void isCiEnvAndCiJunitReportFileHandleEnvAndTargetDir() {
     assertFalse(RustTestTasks.isCiEnv([:], false))
     assertFalse(RustTestTasks.isCiEnv(['CI': ''], false))
     assertFalse(RustTestTasks.isCiEnv(['CI': 'false'], false))
@@ -96,6 +113,51 @@ class RustTestTasksTest {
     assertTrue(RustTestTasks.isCiEnv(['CI': '1'], false))
     assertFalse(RustTestTasks.isCiEnv(['ci': 'true'], false))
     assertTrue(RustTestTasks.isCiEnv(['ci': 'true'], true))
+
+    File rustDir = tempDir.newFolder('rust-ws')
+    File absTarget = tempDir.newFolder('abs-target')
+    assertEquals(
+        new File(rustDir, 'target/nextest/ci/junit.xml'),
+        RustTestTasks.ciJunitReportFile(rustDir, [:], false))
+    assertEquals(
+        new File(rustDir, 'custom-target/nextest/ci/junit.xml'),
+        RustTestTasks.ciJunitReportFile(rustDir, ['CARGO_TARGET_DIR': 'custom-target'], false))
+    assertEquals(
+        new File(absTarget, 'nextest/ci/junit.xml'),
+        RustTestTasks.ciJunitReportFile(rustDir, ['cargo_target_dir': absTarget.absolutePath], true))
+  }
+
+  @Test
+  void shouldRunDoctestsUsesLazyWorkspaceAndChecksFastPaths() {
+    CargoWorkspace ws = CargoWorkspace.fromMetadataJson('''
+      {
+        "packages": [
+          {"id":"a","name":"crate-lib","manifest_path":"/ws/a/Cargo.toml","targets":[{"kind":["lib"],"doctest":true}]},
+          {"id":"b","name":"crate-nodoc","manifest_path":"/ws/b/Cargo.toml","targets":[{"kind":["lib"],"doctest":false}]},
+          {"id":"c","name":"crate-bin","manifest_path":"/ws/c/Cargo.toml","targets":[{"kind":["bin"],"doctest":false}]}
+        ],
+        "workspace_members": ["a", "b", "c"]
+      }
+    ''')
+    Supplier<CargoWorkspace> failIfLoaded = {
+      throw new AssertionError('should not invoke cargo metadata on fast path')
+    } as Supplier<CargoWorkspace>
+    Supplier<CargoWorkspace> loadWs = { ws } as Supplier<CargoWorkspace>
+
+    // Fast paths avoid calling cargo metadata.
+    assertTrue(RustTestTasks.shouldRunDoctests(null, null, true, failIfLoaded, ['crate-lib']))
+    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, failIfLoaded, []))
+
+    // Unknown or empty package stays enabled so validateScope reports the error.
+    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'typo', false, loadWs, []))
+    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', '', false, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'crate-lib', false, loadWs, []))
+
+    assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-lib', false, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-bin', false, loadWs, []))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, null, false, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, null, false, loadWs, ['crate-lib']))
   }
 
   @Test
@@ -109,26 +171,32 @@ class RustTestTasksTest {
     assertFalse(RustTestTasks.shouldUseNextest('cargo', true, null, []))
     assertTrue(RustTestTasks.shouldUseNextest('nextest', true, null, []))
 
-    try {
+    GradleException filterCargoEx = assertThrows(GradleException) {
       RustTestTasks.shouldUseNextest('cargo', true, 'package(apache-beam-core)', [])
-      fail('Expected GradleException when combining -PnextestFilter with -PtestRunner=cargo')
-    } catch (GradleException e) {
-      assertTrue(e.message.contains('-PnextestFilter'))
     }
+    assertTrue(filterCargoEx.message.contains('-PnextestFilter'))
 
-    try {
+    GradleException missingNextestEx = assertThrows(GradleException) {
       RustTestTasks.shouldUseNextest('nextest', false, null, [])
-      fail('Expected GradleException when -PtestRunner=nextest is requested without cargo-nextest')
-    } catch (GradleException e) {
-      assertTrue(e.message.contains('cargo-nextest'))
     }
+    assertTrue(missingNextestEx.message.contains('cargo-nextest'))
 
-    try {
+    GradleException filterMissingEx = assertThrows(GradleException) {
       RustTestTasks.shouldUseNextest('auto', false, 'rdeps(apache-beam-core)', [])
-      fail('Expected GradleException when -PnextestFilter is requested without cargo-nextest')
-    } catch (GradleException e) {
-      assertTrue(e.message.contains('-PnextestFilter'))
     }
+    assertTrue(filterMissingEx.message.contains('-PnextestFilter'))
+
+    GradleException nextestBadArgsEx = assertThrows(GradleException) {
+      RustTestTasks.shouldUseNextest('nextest', true, null, ['--show-output'])
+    }
+    assertTrue(nextestBadArgsEx.message.contains('--show-output'))
+    assertTrue(nextestBadArgsEx.message.contains('-PtestRunner=cargo'))
+
+    GradleException filterBadArgsEx = assertThrows(GradleException) {
+      RustTestTasks.shouldUseNextest('auto', true, 'rdeps(apache-beam-core)', ['--list'])
+    }
+    assertTrue(filterBadArgsEx.message.contains('--list'))
+    assertTrue(filterBadArgsEx.message.contains('-PnextestFilter'))
   }
 
   @Test
