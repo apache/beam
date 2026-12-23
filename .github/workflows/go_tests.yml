@@ -70,6 +70,6 @@ jobs:
           go vet --copylocks=false --unsafeptr=false ./...
       - name: Run Staticcheck
         run: |
-          go install "honnef.co/go/tools/cmd/staticcheck@2026.2"
+          go install "honnef.co/go/tools/cmd/staticcheck@2026.2.2"
           cd sdks/go/pkg/beam
           $(go env GOPATH)/bin/staticcheck ./...

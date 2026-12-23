@@ -125,7 +125,7 @@ runs:
       if: ${{ inputs.go-version != '' }}
       uses: actions/setup-go@v6
       with:
-        go-version: ${{ inputs.go-version == 'default' && '1.26' || inputs.go-version }} # never set patch, to get latest patch releases.
+        go-version: ${{ inputs.go-version == 'default' && '1.27' || inputs.go-version }} # never set patch, to get latest patch releases.
         cache: ${{ inputs.disable-cache != 'true' }}
         cache-dependency-path: sdks/go.sum
     # Both arduino/setup-protoc and Swatinem/rust-cache are on the ASF allowlist:

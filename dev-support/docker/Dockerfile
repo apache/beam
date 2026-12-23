@@ -74,7 +74,7 @@ RUN pip3 install --break-system-packages distlib==0.3.9 yapf==0.43.0 pytest plug
 ###
 # Install Go
 ###
-ENV DOWNLOAD_GO_VERSION=1.26.10
+ENV DOWNLOAD_GO_VERSION=1.27.5
 # Match the toolchain to the architecture of the image being built. ubuntu:24.04
 # is multi-arch, so on Apple Silicon and other arm64 hosts this image is arm64
 # and an amd64-only toolchain would not be executable inside it (#20983).
