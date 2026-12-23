@@ -44,7 +44,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.apache.beam.sdk.Pipeline;
@@ -401,7 +404,6 @@ public class DebeziumIOMySqlConnectorIT {
 
     String alteredTable = "schema_change_events";
     String alterDdl = "ALTER TABLE " + alteredTable + " ADD COLUMN note VARCHAR(255)";
-    executeSql("CREATE TABLE " + alteredTable + " (id INT PRIMARY KEY)");
 
     PipelineOptions options = PipelineOptionsFactory.create();
     Pipeline p = Pipeline.create(options);
@@ -516,29 +518,42 @@ public class DebeziumIOMySqlConnectorIT {
               return null;
             });
 
-    // Alter the table once Debezium has snapshotted the schema, so the ALTER is read from the
-    // binlog rather than folded into the snapshot's CREATE.
-    CompletableFuture<Void> alter =
-        CompletableFuture.runAsync(
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    // Closed in reverse order, so the ALTER has stopped before its table is dropped. A failure to
+    // close is added to the test's own failure instead of replacing it.
+    try (AutoCloseable dropTable = () -> executeSql("DROP TABLE IF EXISTS " + alteredTable);
+        AutoCloseable stopAlter =
             () -> {
-              try {
+              executor.shutdownNow();
+              assertTrue(executor.awaitTermination(1, TimeUnit.MINUTES));
+            }) {
+      executeSql("CREATE TABLE " + alteredTable + " (id INT PRIMARY KEY)");
+
+      // Alter the table once Debezium has snapshot the schema, so the ALTER is read from the
+      // binlog rather than folded into the snapshot's CREATE.
+      Future<?> alter =
+          executor.submit(
+              () -> {
                 awaitSchemaHistory(kafkaBootstrapServers, schemaHistoryTopic);
                 executeSql(alterDdl);
-              } catch (Exception e) {
-                throw new RuntimeException(e);
-              }
-            });
+                return null;
+              });
 
-    try {
-      p.run().waitUntilFinish();
-      alter.get(1, TimeUnit.MINUTES);
-    } catch (Throwable t) {
-      if (alter.isCompletedExceptionally()) {
-        alter.join();
+      try {
+        p.run().waitUntilFinish();
+      } catch (Throwable t) {
+        // A failed ALTER is the likely cause of the pipeline's failure, so report both.
+        if (alter.isDone()) {
+          try {
+            alter.get();
+          } catch (ExecutionException e) {
+            e.addSuppressed(t);
+            throw e;
+          }
+        }
+        throw t;
       }
-      throw t;
-    } finally {
-      executeSql("DROP TABLE IF EXISTS " + alteredTable);
+      alter.get(1, TimeUnit.MINUTES);
     }
   }
 
