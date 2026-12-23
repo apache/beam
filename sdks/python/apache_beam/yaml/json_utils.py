@@ -23,7 +23,9 @@ For internal use, no backward compatibility guarantees.
 import datetime
 import decimal
 import json
+import math
 from collections.abc import Callable
+from collections.abc import Mapping
 from typing import Any
 from typing import Optional
 
@@ -285,13 +287,29 @@ class _PicklableFromConstructor:
 
 
 def _logical_value_to_json(value: Any) -> Any:
-  """Converts date, time and decimal values to Json, like Java's RowJson."""
+  """Converts date, time and decimal values to Json, also inside containers.
+
+  Tuples and ``Any`` fields are logical types too, so their values can be
+  containers. Decimals become floats, which keep about 15 significant digits.
+  """
   if isinstance(value, Timestamp):
     return value.to_rfc3339()
   elif isinstance(value, (DateTime, datetime.date, datetime.time)):
     return value.isoformat()
   elif isinstance(value, decimal.Decimal):
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+      raise ValueError(f'{value!r} cannot be represented as a Json number.')
+    return result
+  elif hasattr(value, '_asdict'):  # beam.Row or NamedTuple
+    return {
+        k: _logical_value_to_json(v)
+        for (k, v) in value._asdict().items() if v is not None
+    }
+  elif isinstance(value, Mapping):
+    return {k: _logical_value_to_json(v) for (k, v) in value.items()}
+  elif isinstance(value, (list, tuple)):
+    return [_logical_value_to_json(v) for v in value]
   else:
     return value
 
@@ -368,7 +386,7 @@ def _validate_compatible(weak_schema, strong_schema):
         raise ValueError(f"Missing or unknown property '{required}'")
     for name, spec in weak_schema.get('properties', {}).items():
 
-      if name in strong_schema['properties']:
+      if name in strong_schema.get('properties', {}):
         try:
           _validate_compatible(spec, strong_schema['properties'][name])
         except Exception as exn:

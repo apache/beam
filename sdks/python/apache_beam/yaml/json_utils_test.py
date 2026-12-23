@@ -21,6 +21,7 @@ import json
 import unittest
 from collections.abc import Mapping
 from collections.abc import Sequence
+from typing import Any
 from typing import NamedTuple
 from typing import Optional
 
@@ -46,10 +47,14 @@ class Event(NamedTuple):
   time: Optional[Timestamp] = None
   local_time: Optional[DateTime] = None
   day: Optional[datetime.date] = None
+  clock: Optional[datetime.time] = None
   price: Optional[decimal.Decimal] = None
-  history: Optional[Sequence[Timestamp]] = None
+  history: Optional[Sequence[Optional[Timestamp]]] = None
   by_name: Optional[Mapping[str, datetime.date]] = None
   nested: Optional[Nested] = None
+  days: Optional[tuple[datetime.date, ...]] = None
+  pair: Optional[tuple[int, datetime.date]] = None
+  anything: Any = None
 
 
 class JsonUtilsTest(unittest.TestCase):
@@ -344,9 +349,15 @@ class JsonUtilsTest(unittest.TestCase):
             datetime.datetime(2024, 1, 2, 3, 4, 5)),
         day=day,
         price=decimal.Decimal('1.25'),
-        history=[time],
+        clock=datetime.time(3, 4, 5),
+        history=[time, None],
         by_name={'a': day},
-        nested=Nested(time=time))
+        nested=Nested(time=time),
+        days=(day, ),
+        pair=(1, day),
+        anything={
+            'row': beam.Row(day=day, missing=None), 'times': [time]
+        })
     self.assertEqual(
         self._event_to_json(event),
         {
@@ -355,20 +366,42 @@ class JsonUtilsTest(unittest.TestCase):
             'local_time': '2024-01-02T03:04:05',
             'day': '2024-01-02',
             'price': 1.25,
-            'history': ['2024-01-02T03:04:05.678000Z'],
+            'clock': '03:04:05',
+            'history': ['2024-01-02T03:04:05.678000Z', None],
             'by_name': {
                 'a': '2024-01-02'
             },
             'nested': {
                 'time': '2024-01-02T03:04:05.678000Z'
             },
+            'days': ['2024-01-02'],
+            'pair': [1, '2024-01-02'],
+            'anything': {
+                'row': {
+                    'day': '2024-01-02'
+                },
+                'times': ['2024-01-02T03:04:05.678000Z'],
+            },
         })
 
   def test_json_formater_null_fields(self):
     self.assertEqual(self._event_to_json(Event(id=1)), {'id': 1})
+    # Empty values are not null, so they are kept.
+    self.assertEqual(
+        self._event_to_json(
+            Event(id=1, history=[], by_name={}, nested=Nested(time=None))), {
+                'id': 1, 'history': [], 'by_name': {}, 'nested': {}
+            })
+
+  def test_json_formater_rejects_non_finite_decimals(self):
+    for price in ('NaN', 'Infinity', '-Infinity', '1e309'):
+      with self.subTest(price=price):
+        with self.assertRaisesRegex(ValueError, 'Json number'):
+          self._event_to_json(Event(id=1, price=decimal.Decimal(price)))
 
   @unittest.skipIf(jsonschema is None, "Yaml dependencies not installed")
   def test_row_validator_null_and_logical_fields(self):
+    string = {'type': 'string'}
     validate = json_utils.row_validator(
         schemas.schema_from_element_type(Event),
         {
@@ -377,18 +410,46 @@ class JsonUtilsTest(unittest.TestCase):
                 'id': {
                     'type': 'integer'
                 },
-                'time': {
-                    'type': 'string'
+                'time': string,
+                'local_time': string,
+                'day': string,
+                'clock': string,
+                'price': {
+                    'type': 'number'
                 },
                 'history': {
-                    'type': 'array', 'items': {
-                        'type': 'string'
-                    }
+                    'type': 'array', 'items': string
+                },
+                'by_name': {
+                    'type': 'object', 'additionalProperties': string
+                },
+                'nested': {
+                    'type': 'object',
+                    'properties': {
+                        'time': string
+                    },
+                    'required': ['time']
+                },
+                'days': {
+                    'type': 'array', 'items': string
                 },
             }
         })
     validate(Event(id=1))
-    validate(Event(id=1, time=Timestamp(0), history=[Timestamp(0)]))
+    validate(
+        Event(
+            id=1,
+            time=Timestamp(0),
+            local_time=DateTime(0, 0),
+            day=datetime.date(2024, 1, 2),
+            clock=datetime.time(3, 4, 5),
+            price=decimal.Decimal('1.25'),
+            history=[Timestamp(0)],
+            by_name={'a': datetime.date(2024, 1, 2)},
+            nested=Nested(time=Timestamp(0)),
+            days=(datetime.date(2024, 1, 2), )))
+    with self.assertRaisesRegex(jsonschema.ValidationError, 'time'):
+      validate(Event(id=1, nested=Nested(time=None)))
 
 
 if __name__ == '__main__':

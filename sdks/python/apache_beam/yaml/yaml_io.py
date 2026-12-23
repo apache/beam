@@ -463,7 +463,7 @@ def write_to_pubsub(
             from the input PCollection schema.
         - JSON: Formats records with a given JSON schema, which may be inferred
             from the input PCollection schema. Dates and times are written as
-            ISO 8601 strings and decimals as numbers.
+            ISO 8601 strings and decimals as floating point numbers.
         - PROTO: Encodes records with a given Protobuf schema, which may be
             inferred from the input PCollection schema.
 
