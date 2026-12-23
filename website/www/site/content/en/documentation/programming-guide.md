@@ -4753,6 +4753,8 @@ Support for joins hasn't been developed for the Go SDK yet.
 
 ##### **Filtering events**
 
+Filtering keeps only the records that satisfy a predicate.
+
 {{< paragraph class="language-java">}}
 The `Filter` transform can be configured with a set of predicates, each one based one specified fields. Only records for
 which all predicates return true will pass the filter. For example the following
@@ -4765,11 +4767,11 @@ purchases.apply(Filter.create()
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
-Will produce all purchases made from Germany with a purchase price of greater than twenty cents.
+Will produce all purchases made from Germany with a purchase price of greater than twenty dollars.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, use `beam.Filter` with a predicate over the row fields. For example, the following keeps purchases made from Germany with a purchase price of greater than twenty cents:
+In the Python SDK, use `beam.Filter` with a predicate over the row fields. For example, the following keeps purchases made from Germany with a purchase price of greater than twenty dollars:
 {{< /paragraph >}}
 
 {{< highlight py >}}
@@ -4779,18 +4781,24 @@ purchases | beam.Filter(
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
-The Go SDK does not provide a schema `Filter` transform; use `beam.ParDo` to emit only the records that match the predicate. For example:
+In the Go SDK, use `filter.Include` with a predicate registered in `init()`. For example:
 {{< /paragraph >}}
 
 {{< highlight go >}}
-filtered := beam.ParDo(s, func(p Purchase, emit func(Purchase)) {
-  if p.Cost > 100*20 && p.ShippingAddress.Country == "de" {
-    emit(p)
-  }
-}, purchases)
+func isGermanPurchaseOver20Dollars(p Purchase) bool {
+  return p.Cost > 100*20 && p.ShippingAddress.Country == "de"
+}
+
+func init() {
+  register.Function1x1(isGermanPurchaseOver20Dollars)
+}
+
+filtered := filter.Include(s, purchases, isGermanPurchaseOver20Dollars)
 {{< /highlight >}}
 
 ##### **Adding fields to a schema**
+
+You can extend a schema with additional fields while keeping the existing fields.
 
 {{< paragraph class="language-java">}}
 The AddFields transform can be used to extend a schema with new fields. Input rows will be extended to the new schema by
@@ -4817,17 +4825,23 @@ fields added to the schema. All resulting rows will have null values filled in f
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, add fields by mapping each row to a new `beam.Row` built from the existing fields. For example:
+In the Python SDK, add fields by mapping each row to a new `beam.Row` with explicit keyword arguments, which keeps schema inference intact. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
 augmented = purchases | 'AddFields' >> beam.Map(
     lambda row: beam.Row(
-        **row._asdict(), currency='USD', is_high_value=row.cost_cents > 60))
+        user_id=row.user_id,
+        item_id=row.item_id,
+        shipping_address=row.shipping_address,
+        cost_cents=row.cost_cents,
+        transactions=row.transactions,
+        currency='USD',
+        is_high_value=row.cost_cents > 60))
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
-In the Go SDK, define a struct with the additional fields and use `beam.ParDo` to map each `Purchase` to it:
+In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
 {{< /paragraph >}}
 
 {{< highlight go >}}
@@ -4840,15 +4854,23 @@ type PurchaseWithCurrency struct {
   Currency        string          `beam:"currency"`
 }
 
-augmented := beam.ParDo(s, func(p Purchase) PurchaseWithCurrency {
+func addCurrency(p Purchase) PurchaseWithCurrency {
   return PurchaseWithCurrency{
     UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
     Cost: p.Cost, Transactions: p.Transactions, Currency: "USD",
   }
-}, purchases)
+}
+
+func init() {
+  register.Function1x1(addCurrency)
+}
+
+augmented := beam.ParDo(s, addCurrency, purchases)
 {{< /highlight >}}
 
 ##### **Removing fields from a schema**
+
+You can remove top-level or nested fields from a schema.
 
 {{< paragraph class="language-java">}}
 `DropFields` allows specific fields to be dropped from a schema. Input rows will have their schemas truncated, and any
@@ -4869,24 +4891,28 @@ Results in a copy of the input with those two fields and their corresponding val
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, drop fields by mapping each row to a new `beam.Row` built without them. For example:
+In the Python SDK, drop fields by mapping each row to a new `beam.Row` with explicit keyword arguments for the fields to keep. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
 dropped = purchases | beam.Map(
-    lambda row: beam.Row(**{
-        key: value
-        for key, value in row._asdict().items()
-        if key != 'user_id'
-    }))
+    lambda row: beam.Row(
+        item_id=row.item_id,
+        shipping_address=beam.Row(
+            city=row.shipping_address.city,
+            state=row.shipping_address.state,
+            country=row.shipping_address.country,
+            postal_code=row.shipping_address.postal_code),
+        cost_cents=row.cost_cents,
+        transactions=row.transactions))
 {{< /highlight >}}
 
 {{< paragraph class="language-py" >}}
-To drop a nested field, rebuild the nested row the same way, for example `shipping_address` without its `street_address` field.
+The nested `beam.Row` rebuilds `shipping_address` without its `street_address` field.
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
-In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` to map each `Purchase` to it:
+In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
 {{< /paragraph >}}
 
 {{< highlight go >}}
@@ -4897,15 +4923,23 @@ type PurchaseWithoutUser struct {
   Transactions    []Transaction   `beam:"transactions"`
 }
 
-dropped := beam.ParDo(s, func(p Purchase) PurchaseWithoutUser {
+func dropUser(p Purchase) PurchaseWithoutUser {
   return PurchaseWithoutUser{
     ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
     Cost: p.Cost, Transactions: p.Transactions,
   }
-}, purchases)
+}
+
+func init() {
+  register.Function1x1(dropUser)
+}
+
+dropped := beam.ParDo(s, dropUser, purchases)
 {{< /highlight >}}
 
 ##### **Renaming schema fields**
+
+You can rename fields in a schema without changing their values.
 
 {{< paragraph class="language-java">}}
 `RenameFields` allows specific fields in a schema to be renamed. The field values in input rows are left unchanged, only
@@ -4931,23 +4965,25 @@ Results in the same set of unmodified input elements, however the schema on the 
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, rename fields by mapping each row to a new `beam.Row` with the new field names. For example:
+In the Python SDK, rename fields by mapping each row to a new `beam.Row` with explicit keyword arguments using the new field names. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
 renamed = purchases | beam.Map(
-    lambda row: beam.Row(**{
-        ('userIdentifier' if key == 'user_id' else key): value
-        for key, value in row._asdict().items()
-    }))
+    lambda row: beam.Row(
+        user_identifier=row.user_id,
+        item_id=row.item_id,
+        shipping_address=row.shipping_address,
+        cost_cents=row.cost_cents,
+        transactions=row.transactions))
 {{< /highlight >}}
 
 {{< paragraph class="language-py" >}}
-Nested fields can be renamed by rebuilding the nested `beam.Row` with the new field names.
+Nested fields can be renamed by rebuilding the nested `beam.Row` with explicit keyword arguments using the new field names.
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
-In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` to map each `Purchase` to it:
+In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
 {{< /paragraph >}}
 
 {{< highlight go >}}
@@ -4959,15 +4995,23 @@ type RenamedPurchase struct {
   Transactions    []Transaction   `beam:"transactions"`
 }
 
-renamed := beam.ParDo(s, func(p Purchase) RenamedPurchase {
+func renamePurchase(p Purchase) RenamedPurchase {
   return RenamedPurchase{
     UserIdentifier: p.UserID, ItemID: p.ItemID,
     ShippingAddress: p.ShippingAddress, Cost: p.Cost, Transactions: p.Transactions,
   }
-}, purchases)
+}
+
+func init() {
+  register.Function1x1(renamePurchase)
+}
+
+renamed := beam.ParDo(s, renamePurchase, purchases)
 {{< /highlight >}}
 
 ##### **Converting between types**
+
+Beam can convert between types that have equivalent schemas.
 
 {{< paragraph class="language-java">}}
 As mentioned, Beam can automatically convert between different Java types, as long as those types have equivalent
@@ -5010,16 +5054,22 @@ pipeline will fail to launch.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, schema'd values are `beam.Row` objects (or named tuples with a matching schema), so no explicit `Convert` transform is needed. Use `beam.Map` to build a row with the target schema, or read a single field directly:
+In the Python SDK, schema'd values are `beam.Row` objects (or named tuples with a matching schema), so no explicit `Convert` transform is needed. Use `beam.Map` with explicit `beam.Row` keyword arguments to build a row with the target schema, or read a single field directly:
 {{< /paragraph >}}
 
 {{< highlight py >}}
-purchase_rows = purchases | beam.Map(lambda row: beam.Row(**row._asdict()))
+purchase_rows = purchases | beam.Map(
+    lambda row: beam.Row(
+        user_id=row.user_id,
+        item_id=row.item_id,
+        shipping_address=row.shipping_address,
+        cost_cents=row.cost_cents,
+        transactions=row.transactions))
 longs = rows | beam.Map(lambda row: row.value)
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
-In the Go SDK, define the target struct and use `beam.ParDo` to map one struct type to another. For example:
+In the Go SDK, define the target struct and use `beam.ParDo` with a named function registered in `init()` to map one struct type to another. For example:
 {{< /paragraph >}}
 
 {{< highlight go >}}
@@ -5031,22 +5081,34 @@ type PurchasePojo struct {
   Transactions    []Transaction   `beam:"transactions"`
 }
 
-pojoPurchases := beam.ParDo(s, func(p Purchase) PurchasePojo {
+func toPurchasePojo(p Purchase) PurchasePojo {
   return PurchasePojo{
     UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
     Cost: p.Cost, Transactions: p.Transactions,
   }
-}, purchases)
+}
+
+func init() {
+  register.Function1x1(toPurchasePojo)
+}
+
+pojoPurchases := beam.ParDo(s, toPurchasePojo, purchases)
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
-For a single-field schema, a `beam.ParDo` that returns the field value unboxes the row, for example:
+For a schema'd struct, a `beam.ParDo` that returns a single field extracts that field, for example:
 {{< /paragraph >}}
 
 {{< highlight go >}}
-costs := beam.ParDo(s, func(p Purchase) int64 {
+func extractCost(p Purchase) int64 {
   return p.Cost
-}, purchases)
+}
+
+func init() {
+  register.Function1x1(extractCost)
+}
+
+costs := beam.ParDo(s, extractCost, purchases)
 {{< /highlight >}}
 
 #### 6.6.3. Schemas in ParDo
