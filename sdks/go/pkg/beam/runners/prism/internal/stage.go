@@ -148,7 +148,7 @@ func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, c
 			panic(fmt.Sprintf("unexpected number of runner transforms, want 1: %+v", s))
 		}
 		tid := s.transforms[0]
-		// Runner transforms are processed immediately.
+		// Runner transforms are processed immeadiately.
 		b = s.exe.ExecuteTransform(s.ID, tid, comps.GetTransforms()[tid], comps, rb.Watermark, em.InputForBundle(rb, s.inputInfo))
 		b.InstID = rb.BundleID
 		slog.Debug("Execute: runner transform", "bundle", rb, slog.String("tid", tid))
@@ -196,14 +196,8 @@ func (s *stage) Execute(ctx context.Context, j *jobservices.Job, wk *worker.W, c
 	unsplit := true
 	baseTick := s.baseProgTick.Load().(time.Duration)
 	ticked := false
-	var progTick *time.Ticker
-	var progressReady <-chan time.Time
-	// Runner transforms have no SDK worker to poll.
-	if s.envID != "" {
-		progTick = time.NewTicker(baseTick)
-		defer progTick.Stop()
-		progressReady = progTick.C
-	}
+	progTick := time.NewTicker(baseTick)
+	defer progTick.Stop()
 	var dataFinished, bundleFinished bool
 	// If we have no data outputs and timers, we still need to have progress & splits
 	// while waiting for bundle completion.
@@ -230,7 +224,7 @@ progress:
 			if dataFinished && bundleFinished {
 				break progress // exit progress loop on close.
 			}
-		case <-progressReady:
+		case <-progTick.C:
 			ticked = true
 			resp, err := b.Progress(ctx, wk)
 			if err != nil {
@@ -310,7 +304,7 @@ progress:
 		}
 	}
 	// If we never received any progress ticks, we may have too long a time, shrink it for new runs instead.
-	if progTick != nil && !ticked {
+	if !ticked {
 		newTick := clampTick(baseTick - minimumProgTick)
 		// If it's otherwise unchanged, apply the new duration.
 		s.baseProgTick.CompareAndSwap(baseTick, newTick)
