@@ -23,9 +23,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 GUARD="${SCRIPT_DIR}/release-job-guard.sh"
 
 pass_count=0
+
+if [[ ! -x "${GUARD}" ]]; then
+  echo "FAIL: ${GUARD} must be executable." >&2
+  exit 1
+fi
 
 run_guard() {
   local repo="$1" event="$2" ref="$3" wf_ref="$4"
@@ -35,22 +41,48 @@ run_guard() {
     GITHUB_EVENT_NAME="${event}" \
     GITHUB_REF="${ref}" \
     GITHUB_WORKFLOW_REF="${wf_ref}" \
-    bash "${GUARD}" >/dev/null 2>&1
+    "${GUARD}" 2>&1
 }
 
 expect_allow() {
   local desc="$1"; shift
-  if ! run_guard "$@"; then
-    echo "FAIL (expected allow): ${desc}" >&2
+  local output
+  if ! output="$(run_guard "$@")"; then
+    echo "FAIL (expected allow): ${desc} — output: ${output}" >&2
+    exit 1
+  fi
+  if [[ "${output}" != *"Release runner policy check passed:"* ]]; then
+    echo "FAIL (unexpected allow output): ${desc} — output: ${output}" >&2
     exit 1
   fi
   pass_count=$((pass_count + 1))
 }
 
 expect_deny() {
-  local desc="$1"; shift
-  if run_guard "$@"; then
+  local desc="$1" expected_reason="$2"; shift 2
+  local output status=0
+  output="$(run_guard "$@")" || status=$?
+  if [[ "${status}" -eq 0 ]]; then
     echo "FAIL (expected deny): ${desc}" >&2
+    exit 1
+  fi
+  if [[ "${output}" != *"Release runner policy violation:"* || "${output}" != *"${expected_reason}"* ]]; then
+    echo "FAIL (expected deny reason '${expected_reason}'): ${desc} — output: ${output}" >&2
+    exit 1
+  fi
+  pass_count=$((pass_count + 1))
+}
+
+expect_deny_env() {
+  local desc="$1" expected_reason="$2"; shift 2
+  local output status=0
+  output="$(env -i PATH="/usr/bin:/bin" "$@" "${GUARD}" 2>&1)" || status=$?
+  if [[ "${status}" -eq 0 ]]; then
+    echo "FAIL (expected deny): ${desc}" >&2
+    exit 1
+  fi
+  if [[ "${output}" != *"Release runner policy violation:"* || "${output}" != *"${expected_reason}"* ]]; then
+    echo "FAIL (expected deny reason '${expected_reason}'): ${desc} — output: ${output}" >&2
     exit 1
   fi
   pass_count=$((pass_count + 1))
@@ -70,6 +102,15 @@ ALLOWLISTED_WORKFLOWS=(
   "republish_released_docker_containers.yml"
 )
 
+# Verify every allowlisted workflow file actually exists in the repository
+for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
+  if [[ ! -f "${REPO_ROOT}/.github/workflows/${wf}" ]]; then
+    echo "FAIL: allowlisted workflow '${wf}' does not exist under .github/workflows/" >&2
+    exit 1
+  fi
+  pass_count=$((pass_count + 1))
+done
+
 # Positive cases: all 11 allowlisted workflows x 3 allowed events on refs/heads/master
 for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
   for ev in workflow_dispatch push schedule; do
@@ -81,24 +122,24 @@ done
 
 # Negative cases: disallowed events
 for ev in pull_request pull_request_target workflow_run issue_comment ""; do
-  expect_deny "disallowed event '${ev}'" \
+  expect_deny "disallowed event '${ev}'" "event '${ev}' is not allowed" \
     "apache/beam" "${ev}" "refs/heads/master" \
     "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"
 done
-expect_deny "pull_request on build_runner_image.yml" \
+expect_deny "pull_request on build_runner_image.yml" "event 'pull_request' is not allowed" \
   "apache/beam" "pull_request" "refs/heads/master" \
   "apache/beam/.github/workflows/build_runner_image.yml@refs/heads/master"
 
 # Negative cases: disallowed refs
 for ref in refs/heads/release-2.79 refs/tags/v2.79.0-RC1 refs/pull/12345/merge refs/heads/feature ""; do
-  expect_deny "disallowed ref '${ref}'" \
+  expect_deny "disallowed ref '${ref}'" "ref '${ref}' is not allowed" \
     "apache/beam" "push" "${ref}" \
     "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"
 done
 
 # Negative cases: disallowed repository
 for repo in damccorm/beam apache/beam-site ""; do
-  expect_deny "disallowed repo '${repo}'" \
+  expect_deny "disallowed repo '${repo}'" "repository '${repo}' is not allowed" \
     "${repo}" "workflow_dispatch" "refs/heads/master" \
     "apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"
 done
@@ -111,8 +152,26 @@ for wf_ref in \
   "apache/beam/.github/workflows/finalize_release.yml@refs/heads/feature" \
   "damccorm/beam/.github/workflows/finalize_release.yml@refs/heads/master" \
   ""; do
-  expect_deny "disallowed workflow_ref '${wf_ref}'" \
+  expect_deny "disallowed workflow_ref '${wf_ref}'" "workflow ref '${wf_ref}' is not on the release runner allowlist" \
     "apache/beam" "workflow_dispatch" "refs/heads/master" "${wf_ref}"
 done
+
+# Negative cases: truly unset environment variables (exercises ${VAR:-} under set -u)
+expect_deny_env "unset GITHUB_REPOSITORY" "repository '' is not allowed" \
+  GITHUB_EVENT_NAME="workflow_dispatch" \
+  GITHUB_REF="refs/heads/master" \
+  GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"
+expect_deny_env "unset GITHUB_EVENT_NAME" "event '' is not allowed" \
+  GITHUB_REPOSITORY="apache/beam" \
+  GITHUB_REF="refs/heads/master" \
+  GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"
+expect_deny_env "unset GITHUB_REF" "ref '' is not allowed" \
+  GITHUB_REPOSITORY="apache/beam" \
+  GITHUB_EVENT_NAME="workflow_dispatch" \
+  GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"
+expect_deny_env "unset GITHUB_WORKFLOW_REF" "workflow ref '' is not on the release runner allowlist" \
+  GITHUB_REPOSITORY="apache/beam" \
+  GITHUB_EVENT_NAME="workflow_dispatch" \
+  GITHUB_REF="refs/heads/master"
 
 echo "All ${pass_count} release-job-guard.sh tests passed."

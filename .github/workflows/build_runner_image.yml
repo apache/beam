@@ -46,6 +46,8 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         persist-credentials: false
+    - name: Run release-job-guard unit tests
+      run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
     - name: GCloud Docker credential helper
       run: |
         gcloud auth configure-docker ${{env.docker_registry}}
