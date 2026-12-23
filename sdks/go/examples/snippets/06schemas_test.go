@@ -176,6 +176,7 @@ func TestSchemaFilterExample(t *testing.T) {
 		{UserID: "u1", Cost: 2500, ShippingAddress: ShippingAddress{Country: "de"}},
 		{UserID: "u2", Cost: 100, ShippingAddress: ShippingAddress{Country: "de"}},
 		{UserID: "u3", Cost: 3000, ShippingAddress: ShippingAddress{Country: "us"}},
+		{UserID: "u4", Cost: 2000, ShippingAddress: ShippingAddress{Country: "de"}},
 	})
 	passert.Equals(s, filterPurchases(s, purchases),
 		Purchase{UserID: "u1", Cost: 2500, ShippingAddress: ShippingAddress{Country: "de"}})

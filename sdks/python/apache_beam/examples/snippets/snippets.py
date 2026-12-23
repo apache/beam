@@ -2033,9 +2033,6 @@ class ShippingAddressWithoutStreet(typing.NamedTuple):
   postal_code: str
 
 
-beam.coders.registry.register_row(ShippingAddressWithoutStreet)
-
-
 class PurchaseWithoutUser(typing.NamedTuple):
   item_id: int
   shipping_address: ShippingAddressWithoutStreet

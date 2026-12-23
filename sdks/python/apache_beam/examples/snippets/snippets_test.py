@@ -1523,6 +1523,10 @@ class ValueProviderInfoTest(unittest.TestCase):
         f"{log_capture.output}")
 
 
+class SingleFieldRow(typing.NamedTuple):
+  value: int
+
+
 class SchemaTransformsTest(unittest.TestCase):
   """Tests for the schema transform snippets in Section 6.6.2."""
   def assert_row_coder(self, pcoll):
@@ -1531,29 +1535,23 @@ class SchemaTransformsTest(unittest.TestCase):
         beam.coders.RowCoder)
 
   def test_schema_filter(self):
+    germany = snippets.ShippingAddress('s', 'c', None, 'de', '1')
     with TestPipeline() as p:
       purchases = p | beam.Create([
-          snippets.Purchase(
-              'u1',
-              1,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              2500, []),
-          snippets.Purchase(
-              'u2',
-              2,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              100, []),
+          snippets.Purchase('u1', 1, germany, 2500, []),
+          snippets.Purchase('u2', 2, germany, 100, []),
           snippets.Purchase(
               'u3',
               3,
               snippets.ShippingAddress('s', 'c', None, 'us', '1'),
               3000, []),
+          snippets.Purchase('u4', 4, germany, 2000, []),
       ])
       filtered = snippets.schema_filter(purchases)
       self.assertIs(filtered.element_type, snippets.Purchase)
       self.assert_row_coder(filtered)
       assert_that(
-          filtered | beam.Map(lambda row: row.user_id), equal_to(['u1']))
+          filtered, equal_to([snippets.Purchase('u1', 1, germany, 2500, [])]))
 
   def test_schema_add_fields(self):
     address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
@@ -1651,6 +1649,8 @@ class SchemaTransformsTest(unittest.TestCase):
           [snippets.Purchase('u1', 7, address, 2500, transactions)])
       purchase_dataclasses = p | 'CreateRecords' >> beam.Create(
           [snippets.PurchaseRecord('u1', 7, address, 2500, transactions)])
+      self.assertIs(purchase_dataclasses.element_type, snippets.PurchaseRecord)
+      self.assert_row_coder(purchase_dataclasses)
       pojo_purchases, purchase_rows = snippets.schema_convert(
           purchases, purchase_dataclasses)
       self.assertIs(pojo_purchases.element_type, snippets.PurchasePojo)
@@ -1709,6 +1709,11 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       value_rows = p | beam.Create([beam.Row(value=41), beam.Row(value=42)])
       longs = snippets.schema_extract_field(value_rows)
+      self.assertIs(longs.element_type, int)
+      assert_that(longs, equal_to([41, 42]))
+    with TestPipeline() as p:
+      named_rows = p | beam.Create([SingleFieldRow(41), SingleFieldRow(42)])
+      longs = snippets.schema_extract_field(named_rows)
       self.assertIs(longs.element_type, int)
       assert_that(longs, equal_to([41, 42]))
 
