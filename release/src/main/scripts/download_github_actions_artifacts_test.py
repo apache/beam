@@ -681,7 +681,7 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
           7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
       )
 
-    # Missing or expired metadata artifact fails closed
+    # Missing or expired metadata artifact fails closed with direct run URL
     for bad_artifacts in [
         [{"name": "rc-metadata-v2.79.0-RC2-def456", "expired": False}],
         [{"name": "rc-metadata-v2.79.0-RC1-abc123", "expired": True}],
@@ -691,10 +691,28 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
           "request_url",
           return_value={"total_count": 1, "artifacts": bad_artifacts},
       ):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as ctx:
           dl.validate_overridden_run_metadata(
               7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
           )
+        self.assertIn(
+            "https://github.com/apache/beam/actions/runs/7001",
+            str(ctx.exception),
+        )
+
+    # Truncated artifact list (total_count != len(artifacts)) fails closed
+    with mock.patch.object(
+        dl,
+        "request_url",
+        return_value={
+            "total_count": 2,
+            "artifacts": [{"name": "rc-metadata-v2.79.0-RC1-abc123", "expired": False}],
+        },
+    ):
+      with self.assertRaises(RuntimeError):
+        dl.validate_overridden_run_metadata(
+            7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+        )
 
     # Valid legacy push-on-tag override succeeds and skips metadata artifact lookup
     valid_legacy_push = {

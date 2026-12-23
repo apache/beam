@@ -117,6 +117,7 @@ jobs:
           echo "py-versions-full=${PY_VERSIONS}" >> "${GITHUB_OUTPUT}"
 
   build_source:
+    needs: check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') && 'release' || 'main' }}"]
     name: Build python source distribution
     outputs:
