@@ -199,9 +199,9 @@ MIT License
 
     // FixedWindows(5m) scopes downstream per-window combines (deduplication, reconciliation,
     // and settlement aggregation) to 5-minute buckets. For unbounded streams with cross-boundary
-    // retries or long-lived invoice lifecycles (such as paid_late), choose a matching window/trigger
-    // strategy (e.g., per-branch windowing, longer/session windows, or GlobalWindows with a
-    // repeating trigger or external state).
+    // retries or long-lived invoice lifecycles (such as paid_late), choose a matching strategy
+    // (e.g., longer fixed windows, per-branch windowing such as Sessions applied after
+    // deduplication or with Window.remerge(), or stateful DoFn / external state).
     PCollection<VerifiedPaymosEvent> uniqueEvents = verified
         .get(VerifyPaymosWebhooks.VERIFIED_EVENTS)
         .apply("FixedWindows", Window.into(FixedWindows.of(Duration.standardMinutes(5))))
