@@ -152,6 +152,8 @@ class EnrichmentTransformTest(unittest.TestCase):
     self.addCleanup(yaml_provider.standard_providers.cache_clear)
 
   def _require_file_handler(self):
+    if Enrichment is None:
+      self.skipTest('Enrichment dependencies are not installed')
     if FileEnrichmentHandler is None:
       self.skipTest('FileEnrichmentHandler is added in #41452')
 
@@ -198,6 +200,35 @@ class EnrichmentTransformTest(unittest.TestCase):
                         handler_config: {config}
                     ''')
         assert_that(result, equal_to(input_data))
+
+  def test_yaml_file_enrichment_csv_basic(self):
+    self._require_file_handler()
+    csv_path = os.path.join(self.temp_dir.name, 'basic_catalog.csv')
+    with open(csv_path, 'w', encoding='utf-8') as f:
+      f.write('sku_id,category,unit_cost\nSKU-1,books,10.0\n')
+
+    input_data = [Row(sku_id='SKU-1', qty=2)]
+
+    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+        ['--yaml_experimental_features=Enrichment'])) as p:
+      input_pcoll = p | 'CreateBasicInput' >> beam.Create(input_data)
+      res = input_pcoll | 'EnrichBasic' >> YamlTransform(
+          f'''
+          type: Enrichment
+          config:
+            enrichment_handler: File
+            handler_config:
+              path: '{csv_path}'
+              join_key: sku_id
+              select_fields: [category, unit_cost]
+          ''')
+      assert_that(
+          res,
+          equal_to([
+              Row(sku_id='SKU-1', qty=2, category='books', unit_cost=10.0),
+          ]),
+          label='CheckBasicFileEnrichment',
+      )
 
   def test_yaml_file_enrichment_parquet_dlq_and_prefix(self):
     self._require_file_handler()
