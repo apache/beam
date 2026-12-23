@@ -295,6 +295,82 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertEqual(result["id"], 4001)
 
+  def test_find_dispatch_run_paginates_past_rejected_artifacts(self):
+    rejected_page = {
+        "total_count": 101,
+        "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 7000 + i,
+                    "head_branch": "feature-fork",
+                    "repository_id": 42,
+                    "head_repository_id": 99999,
+                },
+            }
+            for i in range(100)
+        ],
+    }
+    valid_page = {
+        "total_count": 101,
+        "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 8001,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            }
+        ],
+    }
+    valid_run = {
+        "id": 8001,
+        "workflow_id": 999,
+        "event": "workflow_dispatch",
+        "head_branch": "master",
+        "head_repository": {"full_name": "apache/beam"},
+        "created_at": "2026-12-23T12:00:00Z",
+    }
+
+    def fake_request(url, token, params=None):
+      page = (params or {}).get("page", 1)
+      return rejected_page if page == 1 else valid_page
+
+    with mock.patch.object(dl, "request_url", side_effect=fake_request) as req_mock, \
+        mock.patch.object(dl, "get_single_workflow_run_data", return_value=valid_run):
+      result = dl.find_dispatch_run_by_metadata(
+          999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+      self.assertEqual(result["id"], 8001)
+      self.assertEqual(req_mock.call_count, 2)
+
+  def test_find_dispatch_run_raises_when_pagination_truncated_without_match(self):
+    rejected_page = {
+        "total_count": 250,
+        "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 9000 + i,
+                    "head_branch": "feature-fork",
+                    "repository_id": 42,
+                    "head_repository_id": 99999,
+                },
+            }
+            for i in range(100)
+        ],
+    }
+    with mock.patch.object(dl, "request_url", return_value=rejected_page):
+      with self.assertRaisesRegex(RuntimeError, "--run-id"):
+        dl.find_dispatch_run_by_metadata(
+            999, "apache/beam", "v2.79.0-RC1", "abc123", "tok", max_pages=2
+        )
+
   def test_find_legacy_push_run_picks_latest_matching_commit(self):
     resp = {
         "workflow_runs": [

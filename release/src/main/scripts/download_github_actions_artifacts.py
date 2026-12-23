@@ -36,6 +36,7 @@ GH_API_URL_REPO_ARTIFACTS_FMT = "https://api.github.com/repos/{repo_url}/actions
 GH_WEB_URL_WORKLOW_RUN_FMT = "https://github.com/{repo_url}/actions/runs/{run_id}"
 RC_METADATA_ARTIFACT_FMT = "rc-metadata-{rc_tag}-{release_commit}"
 ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+MAX_ARTIFACT_SEARCH_PAGES = 10
 
 
 def parse_arguments():
@@ -148,40 +149,61 @@ def get_single_workflow_run_data(run_id, repo_url, github_token):
 
 
 def find_dispatch_run_by_metadata(
-    workflow_id, repo_url, rc_tag, release_commit, github_token):
+    workflow_id,
+    repo_url,
+    rc_tag,
+    release_commit,
+    github_token,
+    max_pages=MAX_ARTIFACT_SEARCH_PAGES):
   """Finds the latest master workflow_dispatch run matching rc-metadata-<tag>-<commit>."""
   artifact_name = RC_METADATA_ARTIFACT_FMT.format(
       rc_tag=rc_tag, release_commit=release_commit)
   url = GH_API_URL_REPO_ARTIFACTS_FMT.format(repo_url=repo_url)
-  data = request_url(
-      url,
-      github_token,
-      params={
-          "name": artifact_name,
-          "per_page": 100,
-      },
-  )
-  artifacts = safe_get(data, "artifacts", url)
+  per_page = 100
 
   candidate_run_ids = []
   seen = set()
-  for artifact in artifacts:
-    if artifact.get("name") != artifact_name:
-      continue
-    if artifact.get("expired", False):
-      continue
-    wf_run = artifact.get("workflow_run") or {}
-    run_id = wf_run.get("id")
-    if not run_id or run_id in seen:
-      continue
-    if wf_run.get("head_branch") != "master":
-      continue
-    repo_id = wf_run.get("repository_id")
-    head_repo_id = wf_run.get("head_repository_id")
-    if repo_id is None or head_repo_id is None or repo_id != head_repo_id:
-      continue
-    seen.add(run_id)
-    candidate_run_ids.append(run_id)
+  truncated = False
+  total_count = None
+  for page in range(1, max_pages + 1):
+    data = request_url(
+        url,
+        github_token,
+        params={
+            "name": artifact_name,
+            "per_page": per_page,
+            "page": page,
+        },
+    )
+    artifacts = safe_get(data, "artifacts", url)
+    raw_total_count = data.get("total_count")
+    if raw_total_count is not None:
+      total_count = int(raw_total_count)
+
+    for artifact in artifacts:
+      if artifact.get("name") != artifact_name:
+        continue
+      if artifact.get("expired", False):
+        continue
+      wf_run = artifact.get("workflow_run") or {}
+      run_id = wf_run.get("id")
+      if not run_id or run_id in seen:
+        continue
+      if wf_run.get("head_branch") != "master":
+        continue
+      repo_id = wf_run.get("repository_id")
+      head_repo_id = wf_run.get("head_repository_id")
+      if repo_id is None or head_repo_id is None or repo_id != head_repo_id:
+        continue
+      seen.add(run_id)
+      candidate_run_ids.append(run_id)
+
+    if not artifacts or len(artifacts) < per_page:
+      break
+    if total_count is not None and page * per_page >= total_count:
+      break
+    if page == max_pages:
+      truncated = True
 
   matching_runs = []
   for run_id in candidate_run_ids:
@@ -198,6 +220,12 @@ def find_dispatch_run_by_metadata(
     matching_runs.append(run_data)
 
   if not matching_runs:
+    if truncated:
+      raise RuntimeError(
+          f"Artifact search for '{artifact_name}' exceeded {max_pages} pages "
+          f"(total_count={total_count}) without finding a valid master "
+          f"workflow_dispatch run. Pass --run-id explicitly."
+      )
     return None
 
   matching_runs.sort(

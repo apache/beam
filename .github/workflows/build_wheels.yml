@@ -134,9 +134,9 @@ jobs:
       - name: Check whether an -RC tag was applied to the commit.
         id: is_rc
         env:
-          TAG: ${{ steps.resolve_ref.outputs.tag }}
+          RC_TAG: ${{ inputs.RC_TAG }}
         run: |
-          if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then
+          if [[ -n "${RC_TAG}" ]]; then
             echo "is_rc=1" >> "${GITHUB_OUTPUT}"
           else
             echo "is_rc=0" >> "${GITHUB_OUTPUT}"
