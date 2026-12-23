@@ -216,6 +216,35 @@ function delete() {
   gcloud dataproc clusters delete $CLUSTER_NAME --region=$GCLOUD_REGION --quiet
 }
 
+# Limit output to failure signals from the dedicated cluster's Flink session.
+function yarn_diagnostics() {
+  local remote_command
+  ensure_zone
+  [[ -n "$GCLOUD_ZONE" ]] || return 1
+  remote_command=$(cat <<'REMOTE'
+app=$(yarn application -list -appStates ALL 2>/dev/null |
+  awk '/Apache Flink/ && $1 ~ /^application_[0-9]+_[0-9]+$/ {print $1}' |
+  sort -V | tail -n 1)
+if [ -z "$app" ]; then
+  echo "No Flink YARN application found."
+  exit 1
+fi
+echo "YARN diagnostics for $app (session-wide, including earlier jobs)"
+timeout 60s yarn logs -applicationId "$app" -size -65536 2>&1 |
+  awk '
+    /^Container: / { container=$2 }
+    /OutOfMemoryError|Java heap space|GC overhead|[Ee]xceed.*memory|[Kk]illed by YARN|[Ee]xit (code|status)|[Hh]eartbeat.*timed out|TaskExecutor is shutting down|[Cc]ontainer.*[Kk]illed|Caused by:|[Ll]og aggregation|[Ll]ogs? (not found|unavailable)/ {
+      print container, substr($0,1,450)
+      n++
+    }
+    END { if (!n) print "No matching YARN lines. Container logs may not be available yet." }
+  ' | tail -n 80
+REMOTE
+  )
+  timeout 85s gcloud compute ssh --zone="$GCLOUD_ZONE" --quiet "yarn@$MASTER_NAME" \
+    --command="$remote_command"
+}
+
 # Best-effort snapshot through the existing Flink REST tunnel.
 function diagnostics() {
   local endpoint
@@ -227,6 +256,7 @@ function diagnostics() {
                [.taskmanagers[] | {id,slotsNumber,freeSlots,memoryConfiguration}]
              else . end' || echo "Flink REST unavailable: $endpoint"
   done
+  yarn_diagnostics || echo "YARN diagnostics unavailable"
 }
 
 "$@"

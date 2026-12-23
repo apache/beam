@@ -91,6 +91,7 @@ jobs:
           FLINK_NUM_WORKERS: 16
           HIGH_MEM_MACHINE: n1-highmem-16
           FLINK_TM_PROCESS_SIZE: 16384m
+          FLINK_TM_MANAGED_FRACTION: '0.1'
           FLINK_JM_PROCESS_SIZE: 6144m
         run: |
           cd ${{ github.workspace }}/.test-infra/dataproc; ./flink_cluster.sh create
@@ -111,7 +112,7 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_Combine_Flink_Streaming_test_arguments_1 }} --job_name=load-tests-python-flink-streaming-combine-4-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_1
         if: ${{ !cancelled() && steps.load_test_1.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: run Load test small Fanout 2
@@ -128,7 +129,7 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_Combine_Flink_Streaming_test_arguments_2 }} --job_name=load-tests-python-flink-streaming-combine-5-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_2
         if: ${{ !cancelled() && steps.load_test_2.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: Check load test results

@@ -97,7 +97,7 @@ jobs:
         run: |
           cd ${{ github.workspace }}/.test-infra/dataproc; ./flink_cluster.sh create
         # The env variables are created and populated in the test-arguments-action as "<github.job>_test_arguments_<argument_file_paths_index>"
-      - name: run Flink Batch 2GB of 10B records test
+      - name: run GBK with 10B records
         timeout-minutes: 35
         id: load_test_1
         continue-on-error: true
@@ -110,10 +110,10 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_1 }} --job_name=load-tests-python-flink-batch-gbk-1-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_1
         if: ${{ !cancelled() && steps.load_test_1.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
-      - name: run Flink Batch 2GB of 100B records test
+      - name: run GBK with 100B records
         timeout-minutes: 35
         id: load_test_2
         continue-on-error: true
@@ -126,10 +126,10 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_2 }} --job_name=load-tests-python-flink-batch-gbk-2-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_2
         if: ${{ !cancelled() && steps.load_test_2.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
-      - name: run GBK with 4 iterations and 200 hot keys
+      - name: run GBK with 4 iterations and 1500 hot keys
         timeout-minutes: 35
         id: load_test_3
         continue-on-error: true
@@ -142,7 +142,7 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_5 }} --job_name=load-tests-python-flink-batch-gbk-6-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_3
         if: ${{ !cancelled() && steps.load_test_3.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: Resize Flink to 10 workers
@@ -163,7 +163,7 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_3 }} --job_name=load-tests-python-flink-batch-gbk-4-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_4
         if: ${{ !cancelled() && steps.load_test_4.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: run GBK with fanout 8
@@ -179,7 +179,7 @@ jobs:
             '-PloadTest.args=${{ env.beam_LoadTests_Python_GBK_Flink_Batch_test_arguments_4 }} --job_name=load-tests-python-flink-batch-gbk-5-${{env.NOW_UTC}}' \
       - name: Inspect Flink after load_test_5
         if: ${{ !cancelled() && steps.load_test_5.outcome == 'failure' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         run: bash .test-infra/dataproc/flink_cluster.sh diagnostics
       - name: Check load test results
