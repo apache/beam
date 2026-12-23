@@ -401,6 +401,23 @@ public class KafkaReadSchemaTransformProviderTest {
   }
 
   @Test
+  public void testManagedReadRejectsUnknownSchemaRegistryKeys() {
+    String config =
+        "topic: topic_4\n"
+            + "bootstrap_servers: some bootstrap\n"
+            + "schema_registry_url: some-url\n"
+            + "schema_registry_subject: some-subject\n"
+            + "format: RAW";
+    Managed.ManagedTransform read =
+        Managed.read(Managed.KAFKA).withConfig(YamlUtils.yamlStringToMap(config));
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> Pipeline.create().apply(read));
+    assertTrue(error.getMessage(), error.getMessage().contains("schema_registry_url"));
+    assertTrue(error.getMessage(), error.getMessage().contains("schema_registry_subject"));
+  }
+
+  @Test
   public void testBuildTransformWithNumPartitions() {
     KafkaReadSchemaTransformProvider kafkaProvider = new KafkaReadSchemaTransformProvider();
     SchemaTransform transformWithPartitions =

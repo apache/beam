@@ -215,27 +215,18 @@ public class ManagedSchemaTransformProvider
   @VisibleForTesting
   static Row getRowConfig(ManagedConfig config, Schema transformSchema) {
     Map<String, Object> configMap = config.resolveUnderlyingConfig();
-    // Build a config Row that will be used to build the underlying SchemaTransform.
-    // If a mapping for the SchemaTransform exists, we use it to update parameter names to align
-    // with the underlying SchemaTransform config schema
     @Nullable Map<String, String> aliases = getAliases().get(config.getTransformIdentifier());
     if (aliases != null && configMap != null) {
-      for (Object rawKey : ((Map<?, ?>) configMap).keySet()) {
-        if (!(rawKey instanceof String)) {
-          throw new IllegalArgumentException(
-              String.format(
-                  "Invalid configuration for transform '%s': unknown field(s) [%s].",
-                  config.getTransformIdentifier(), rawKey));
-        }
-      }
-      Map<String, Object> remappedConfig = new HashMap<>();
+      Map<String, Object> remappedConfig = new HashMap<>(configMap);
+      // If both names appear, the last one in the YAML wins.
       for (Map.Entry<String, Object> entry : configMap.entrySet()) {
-        String paramName = entry.getKey();
-        if (aliases.containsKey(paramName)) {
-          // replace alias with the actual field name
-          paramName = aliases.get(paramName);
+        Object key = entry.getKey();
+        if (aliases.containsKey(key)) {
+          remappedConfig.remove(key);
+          remappedConfig.put(aliases.get(key), entry.getValue());
+        } else if (aliases.containsValue(key)) {
+          remappedConfig.put(entry.getKey(), entry.getValue());
         }
-        remappedConfig.put(paramName, entry.getValue());
       }
       configMap = remappedConfig;
     }
@@ -258,40 +249,29 @@ public class ManagedSchemaTransformProvider
       configMap = filteredConfig;
     }
 
-    validateNoUnknownKeys(config.getTransformIdentifier(), configMap, transformSchema);
+    if (configMap != null) {
+      Set<String> unknownKeys = new TreeSet<>();
+      collectUnknownKeys(configMap, transformSchema, "", unknownKeys);
+      checkArgument(
+          unknownKeys.isEmpty(),
+          "Invalid configuration for transform '%s': unknown field(s) %s.",
+          config.getTransformIdentifier(),
+          unknownKeys);
+    }
     return YamlUtils.toBeamRow(configMap, transformSchema, false);
   }
 
-  private static void validateNoUnknownKeys(
-      String transformIdentifier, @Nullable Map<?, ?> configMap, Schema transformSchema) {
-    if (configMap == null || configMap.isEmpty()) {
-      return;
-    }
-    Set<String> unknownKeys = new TreeSet<>();
-    collectUnknownKeys(configMap, transformSchema, "", unknownKeys);
-    if (!unknownKeys.isEmpty()) {
-      throw new IllegalArgumentException(
-          String.format(
-              "Invalid configuration for transform '%s': unknown field(s) %s.",
-              transformIdentifier, unknownKeys));
-    }
-  }
-
   private static void collectUnknownKeys(
-      Map<?, ?> configMap, Schema schema, String pathPrefix, Set<String> unknownKeys) {
-    for (Map.Entry<?, ?> entry : configMap.entrySet()) {
-      Object rawKey = entry.getKey();
-      if (!(rawKey instanceof String)) {
-        unknownKeys.add(pathPrefix + rawKey);
-        continue;
-      }
-      String key = (String) rawKey;
-      if (!schema.hasField(key)) {
+      Map<String, ?> configMap, Schema schema, String pathPrefix, Set<String> unknownKeys) {
+    for (Object key : configMap.keySet()) {
+      if (!schema.getFieldNames().contains(key)) {
         unknownKeys.add(pathPrefix + key);
-        continue;
       }
-      Schema.Field field = schema.getField(key);
-      collectNestedUnknownKeys(entry.getValue(), field.getType(), pathPrefix + key, unknownKeys);
+    }
+    for (Schema.Field field : schema.getFields()) {
+      String name = field.getName();
+      collectNestedUnknownKeys(
+          configMap.get(name), field.getType(), pathPrefix + name, unknownKeys);
     }
   }
 
@@ -304,7 +284,9 @@ public class ManagedSchemaTransformProvider
     if (typeName == Schema.TypeName.ROW && value instanceof Map) {
       @Nullable Schema nestedSchema = fieldType.getRowSchema();
       if (nestedSchema != null) {
-        collectUnknownKeys((Map<?, ?>) value, nestedSchema, path + ".", unknownKeys);
+        @SuppressWarnings("unchecked")
+        Map<String, ?> row = (Map<String, ?>) value;
+        collectUnknownKeys(row, nestedSchema, path + ".", unknownKeys);
       }
     } else if (typeName.isCollectionType() && value instanceof Collection) {
       @Nullable Schema.FieldType elementType = fieldType.getCollectionElementType();

@@ -445,16 +445,26 @@ public class ManagedSchemaTransformProviderTest {
         ImmutableList.of("col1", "col2"),
         ImmutableList.copyOf(row.<String>getArray("selected_fields")));
 
+    ManagedConfig bothNames =
+        ManagedConfig.builder()
+            .setTransformIdentifier(validAliasConfig.getTransformIdentifier())
+            .setConfig("table: first\ntable_spec: second\n")
+            .build();
+    assertEquals(
+        "second",
+        ManagedSchemaTransformProvider.getRowConfig(bothNames, bqReadSchema)
+            .getString("table_spec"));
+
     ManagedConfig badAliasConfig =
         ManagedConfig.builder()
             .setTransformIdentifier("beam:schematransform:org.apache.beam:bigquery_storage_read:v1")
-            .setConfig("tabl: project:dataset.table\n")
+            .setConfig("table: project:dataset.table\ntabl: typo\n123: bad\n")
             .build();
     IllegalArgumentException err =
         assertThrows(
             IllegalArgumentException.class,
             () -> ManagedSchemaTransformProvider.getRowConfig(badAliasConfig, bqReadSchema));
-    assertTrue(err.getMessage(), err.getMessage().contains("tabl"));
+    assertTrue(err.getMessage(), err.getMessage().contains("[123, tabl]"));
   }
 
   @Test
