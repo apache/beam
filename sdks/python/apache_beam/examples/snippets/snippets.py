@@ -2095,7 +2095,7 @@ def schema_rename_fields(purchases):
 import dataclasses
 
 
-class PurchasePojo(typing.NamedTuple):
+class ConvertedPurchase(typing.NamedTuple):
   user_id: str
   item_id: int
   shipping_address: ShippingAddress
@@ -2103,11 +2103,11 @@ class PurchasePojo(typing.NamedTuple):
   transactions: typing.Sequence[Transaction]
 
 
-beam.coders.registry.register_row(PurchasePojo)
+beam.coders.registry.register_row(ConvertedPurchase)
 
 
-def to_purchase_pojo(row: Purchase) -> PurchasePojo:
-  return PurchasePojo(
+def to_converted_purchase(row: Purchase) -> ConvertedPurchase:
+  return ConvertedPurchase(
       user_id=row.user_id,
       item_id=row.item_id,
       shipping_address=row.shipping_address,
@@ -2135,9 +2135,9 @@ def to_purchase_row(row):
 
 
 def schema_convert(purchases, purchase_dataclasses):
-  pojo_purchases = purchases | beam.Map(to_purchase_pojo)
+  converted_purchases = purchases | beam.Map(to_converted_purchase)
   purchase_rows = purchase_dataclasses | beam.Map(to_purchase_row)
-  return pojo_purchases, purchase_rows
+  return converted_purchases, purchase_rows
 
 
 # [END schema_convert]

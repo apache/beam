@@ -150,7 +150,7 @@ func TestSchemaTypes(t *testing.T) {
 			},
 		},
 	}, {
-		rt: reflect.TypeOf(PurchasePojo{}),
+		rt: reflect.TypeOf(ConvertedPurchase{}),
 		st: &pipepb.Schema{
 			Fields: []*pipepb.Field{
 				atomicSchemaField("userId", pipepb.AtomicType_STRING),
@@ -290,8 +290,8 @@ func TestSchemaConvertExample(t *testing.T) {
 	p, s, purchases := ptest.CreateList([]Purchase{
 		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
 	})
-	passert.Equals(s, convertToPojo(s, purchases),
-		PurchasePojo{
+	passert.Equals(s, convertPurchase(s, purchases),
+		ConvertedPurchase{
 			UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500,
 			Transactions: txs,
 		})

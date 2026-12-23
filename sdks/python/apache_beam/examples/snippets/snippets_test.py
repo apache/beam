@@ -1651,12 +1651,13 @@ class SchemaTransformsTest(unittest.TestCase):
           [snippets.PurchaseRecord('u1', 7, address, 2500, transactions)])
       self.assertIs(purchase_dataclasses.element_type, snippets.PurchaseRecord)
       self.assert_row_coder(purchase_dataclasses)
-      pojo_purchases, purchase_rows = snippets.schema_convert(
+      converted_purchases, purchase_rows = snippets.schema_convert(
           purchases, purchase_dataclasses)
-      self.assertIs(pojo_purchases.element_type, snippets.PurchasePojo)
-      self.assert_row_coder(pojo_purchases)
+      self.assertIs(
+          converted_purchases.element_type, snippets.ConvertedPurchase)
+      self.assert_row_coder(converted_purchases)
       self.assertEqual(
-          typing.get_type_hints(snippets.PurchasePojo),
+          typing.get_type_hints(snippets.ConvertedPurchase),
           {
               'user_id': str,
               'item_id': int,
@@ -1677,12 +1678,12 @@ class SchemaTransformsTest(unittest.TestCase):
       self.assertIs(address_fields['country'], str)
       self.assertIs(address_fields['postal_code'], str)
       assert_that(
-          pojo_purchases,
+          converted_purchases,
           equal_to([
-              snippets.PurchasePojo('u1', 7, address, 2500, transactions),
+              snippets.ConvertedPurchase('u1', 7, address, 2500, transactions),
           ]))
       assert_that(
-          purchase_rows | beam.Map(
+          purchase_rows | beam.Reshuffle() | beam.Map(
               lambda row: (
                   row.user_id,
                   row.item_id,

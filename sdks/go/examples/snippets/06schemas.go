@@ -238,7 +238,7 @@ func renameFields(s beam.Scope, purchases beam.PCollection) beam.PCollection {
 // [END schema_rename_fields]
 
 // [START schema_convert]
-type PurchasePojo struct {
+type ConvertedPurchase struct {
 	UserID          string          `beam:"userId"`
 	ItemID          int64           `beam:"itemId"`
 	ShippingAddress ShippingAddress `beam:"shippingAddress"`
@@ -246,19 +246,19 @@ type PurchasePojo struct {
 	Transactions    []Transaction   `beam:"transactions"`
 }
 
-func toPurchasePojo(p Purchase) PurchasePojo {
-	return PurchasePojo{
+func toConvertedPurchase(p Purchase) ConvertedPurchase {
+	return ConvertedPurchase{
 		UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
 		Cost: p.Cost, Transactions: p.Transactions,
 	}
 }
 
 func init() {
-	register.Function1x1(toPurchasePojo)
+	register.Function1x1(toConvertedPurchase)
 }
 
-func convertToPojo(s beam.Scope, purchases beam.PCollection) beam.PCollection {
-	return beam.ParDo(s, toPurchasePojo, purchases)
+func convertPurchase(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, toConvertedPurchase, purchases)
 }
 
 // [END schema_convert]
