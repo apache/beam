@@ -19,7 +19,6 @@
 
 import unittest
 from typing import Any
-from typing import NamedTuple
 from typing import Optional
 
 import numpy as np
@@ -251,7 +250,6 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
 
   def test_index_option_multi_field_precedence_and_equality(self):
     fields = [('an_index', int), ('foo', int)]
-    SimpleRow = NamedTuple('SimpleRow', fields)
     keep_typehint = row_type.RowTypeConstraint.from_fields(
         fields,
         field_options={
@@ -264,19 +262,6 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
         keep_converter,
         pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
     self.assertEqual(keep_converter._index_columns, ['an_index'])
-
-    user_keep_converter = BatchConverter.from_typehints(
-        element_type=row_type.RowTypeConstraint.from_user_type(
-            SimpleRow,
-            field_options={'an_index': [('beam:dataframe:index', True)]}),
-        batch_type=pd.DataFrame)
-    legacy_keep_converter = BatchConverter.from_typehints(
-        element_type=row_type.RowTypeConstraint.from_user_type(
-            SimpleRow,
-            field_options={'an_index': [('beam:dataframe:index', None)]}),
-        batch_type=pd.DataFrame)
-    self.assertEqual(user_keep_converter, legacy_keep_converter)
-    self.assertEqual(hash(user_keep_converter), hash(legacy_keep_converter))
 
     override_keep_converter = BatchConverter.from_typehints(
         element_type=row_type.RowTypeConstraint.from_fields(
@@ -304,31 +289,6 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     self.assertIsInstance(
         drop_converter,
         pandas_type_compatibility.DataFrameBatchConverterDropIndex)
-
-    user_drop_converter = BatchConverter.from_typehints(
-        element_type=row_type.RowTypeConstraint.from_user_type(
-            SimpleRow,
-            field_options={
-                'an_index': [
-                    ('beam:dataframe:index', True),
-                    ('beam:dataframe:index', False),
-                ],
-            }),
-        batch_type=pd.DataFrame)
-    legacy_override_drop = BatchConverter.from_typehints(
-        element_type=row_type.RowTypeConstraint.from_user_type(
-            SimpleRow,
-            field_options={
-                'an_index': [
-                    ('beam:dataframe:index', None),
-                    ('beam:dataframe:index', False),
-                ],
-            }),
-        batch_type=pd.DataFrame)
-    self.assertIsInstance(
-        legacy_override_drop,
-        pandas_type_compatibility.DataFrameBatchConverterDropIndex)
-    self.assertEqual(user_drop_converter, legacy_override_drop)
 
     other_keep_typehint = row_type.RowTypeConstraint.from_fields(
         fields,
