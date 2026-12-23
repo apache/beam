@@ -41,6 +41,7 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogProperties;
@@ -58,6 +59,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericFileWriterFactory;
@@ -315,6 +317,40 @@ public class IcebergEncryptionTest implements Serializable {
   }
 
   @Test
+  public void testEncryptedAvroDataFilesAreEncryptedAndReadable() throws IOException {
+    createEncryptedTable(TestFixtures.SCHEMA);
+    runWritePipeline(FileFormat.AVRO);
+
+    Table table = loadTable();
+    List<DataFile> dataFiles =
+        ImmutableList.copyOf(table.currentSnapshot().addedDataFiles(table.io()));
+    assertFalse("expected the write to produce data files", dataFiles.isEmpty());
+
+    for (DataFile dataFile : dataFiles) {
+      assertEquals(FileFormat.AVRO, dataFile.format());
+      assertNotNull(
+          "data file " + dataFile.location() + " is missing key_metadata", dataFile.keyMetadata());
+      assertThrows(
+          "encrypted Avro data file was readable without KMS",
+          RuntimeException.class,
+          () ->
+              ImmutableList.copyOf(
+                  Avro.read(plaintextIo().newInputFile(dataFile.location()))
+                      .project(TestFixtures.SCHEMA)
+                      .build()));
+    }
+
+    Table withoutKms = loadTableWithoutKms();
+    assertThrows(
+        "encrypted Avro table was readable without the KMS",
+        IllegalArgumentException.class,
+        () -> ImmutableList.copyOf(IcebergGenerics.read(withoutKms).build()));
+
+    List<Record> icebergRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+    assertThat(icebergRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
+  @Test
   public void testCdcReadsEncryptedDataFile() throws IOException {
     Table table = createEncryptedTable(CDC_SCHEMA);
     DataFile dataFile =
@@ -395,11 +431,50 @@ public class IcebergEncryptionTest implements Serializable {
   }
 
   private void runWritePipeline() {
-    writePipeline
-        .apply("Records to add", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
-        .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
-        .apply("Append to table", IcebergIO.writeRows(catalogConfig).to(tableId));
+    runWritePipeline(FileFormat.PARQUET);
+  }
+
+  private void runWritePipeline(FileFormat format) {
+    PCollection<Row> rows =
+        writePipeline
+            .apply("Records to add", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+            .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA));
+    if (format == FileFormat.PARQUET) {
+      rows.apply("Append to table", IcebergIO.writeRows(catalogConfig).to(tableId));
+    } else {
+      String targetTableId = IcebergUtils.tableIdentifierToString(tableId);
+      rows.apply(
+          "Append to table",
+          IcebergIO.writeRows(catalogConfig).to(destinations(targetTableId, format)));
+    }
     writePipeline.run().waitUntilFinish();
+  }
+
+  private static DynamicDestinations destinations(String targetTableId, FileFormat format) {
+    return new DynamicDestinations() {
+      @Override
+      public org.apache.beam.sdk.schemas.Schema getDataSchema() {
+        return IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+      }
+
+      @Override
+      public Row getData(Row element) {
+        return element;
+      }
+
+      @Override
+      public String getTableStringIdentifier(ValueInSingleWindow<Row> element) {
+        return targetTableId;
+      }
+
+      @Override
+      public IcebergDestination instantiateDestination(String dest) {
+        return IcebergDestination.builder()
+            .setTableIdentifier(TableIdentifier.parse(dest))
+            .setFileFormat(format)
+            .build();
+      }
+    };
   }
 
   /**

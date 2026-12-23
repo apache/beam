@@ -915,4 +915,72 @@ public class IcebergIOWriteTest implements Serializable {
     List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
     assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
   }
+
+  @Test
+  public void testSimpleAvroAppend() {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default", "avro_append_" + Long.toString(UUID.randomUUID().hashCode(), 16));
+
+    Map<String, String> catalogProps =
+        ImmutableMap.<String, String>builder()
+            .put("type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP)
+            .put("warehouse", warehouse.location)
+            .build();
+
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(catalogProps)
+            .build();
+
+    warehouse.createTable(
+        tableId,
+        TestFixtures.SCHEMA,
+        PartitionSpec.builderFor(TestFixtures.SCHEMA).bucket("id", 2).build());
+
+    String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
+    DynamicDestinations avroDestinations =
+        new DynamicDestinations() {
+          @Override
+          public Schema getDataSchema() {
+            return IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+          }
+
+          @Override
+          public Row getData(Row element) {
+            return element;
+          }
+
+          @Override
+          public String getTableStringIdentifier(ValueInSingleWindow<Row> element) {
+            return tableIdString;
+          }
+
+          @Override
+          public IcebergDestination instantiateDestination(String dest) {
+            return IcebergDestination.builder()
+                .setTableIdentifier(TableIdentifier.parse(dest))
+                .setFileFormat(FileFormat.AVRO)
+                .build();
+          }
+        };
+
+    testPipeline
+        .apply("Records To Add", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+        .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
+        .apply("Append Avro To Table", writeTransform(catalog, avroDestinations));
+
+    testPipeline.run().waitUntilFinish();
+
+    Table table = warehouse.loadTable(tableId);
+    List<DataFile> addedFiles =
+        ImmutableList.copyOf(table.currentSnapshot().addedDataFiles(table.io()));
+    assertFalse("Expected Avro write to produce data files", addedFiles.isEmpty());
+    for (DataFile file : addedFiles) {
+      assertEquals(FileFormat.AVRO, file.format());
+    }
+    List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+    assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
 }

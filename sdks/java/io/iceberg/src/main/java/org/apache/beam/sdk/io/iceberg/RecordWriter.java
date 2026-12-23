@@ -24,18 +24,19 @@ import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.avro.Avro;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
+import org.apache.iceberg.formats.FileWriterBuilder;
+import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
-import org.apache.iceberg.parquet.Parquet;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,33 +99,31 @@ class RecordWriter {
 
     switch (fileFormat) {
       case AVRO:
-        icebergDataWriter =
-            Avro.writeData(encryptedOutputFile)
-                .forTable(table)
-                .createWriterFunc(org.apache.iceberg.data.avro.DataWriter::create)
-                .withPartition(partitionKey)
-                .withKeyMetadata(keyMetadata)
-                .overwrite()
-                .build();
-        break;
       case PARQUET:
-        Parquet.DataWriteBuilder parquetBuilder =
-            Parquet.writeData(encryptedOutputFile)
-                .forTable(table)
-                .createWriterFunc(GenericParquetWriter::create)
-                .withPartition(partitionKey)
-                .withKeyMetadata(keyMetadata)
-                .overwrite();
-        if (writeProperties != null && !writeProperties.isEmpty()) {
-          parquetBuilder.setAll(writeProperties);
-        }
-        icebergDataWriter = parquetBuilder.build();
         break;
       case ORC:
         throw new UnsupportedOperationException("ORC file format not currently supported.");
       default:
         throw new RuntimeException("Unknown File Format: " + fileFormat);
     }
+
+    FileWriterBuilder<DataWriter<Record>, ?> writerBuilder =
+        FormatModelRegistry.dataWriteBuilder(fileFormat, Record.class, encryptedOutputFile)
+            .schema(table.schema())
+            .spec(table.spec())
+            .metricsConfig(MetricsConfig.forTable(table))
+            .partition(partitionKey)
+            .keyMetadata(keyMetadata)
+            .overwrite();
+    if (fileFormat == FileFormat.PARQUET) {
+      setParquetProperties(writerBuilder, table.properties());
+      if (writeProperties != null && !writeProperties.isEmpty()) {
+        setParquetProperties(writerBuilder, writeProperties);
+      }
+    } else {
+      writerBuilder.setAll(table.properties());
+    }
+    icebergDataWriter = writerBuilder.build();
     activeIcebergWriters.inc();
     LOG.info(
         "Opened {} writer for table '{}', partition {}. Writing to path: {}",
@@ -132,6 +131,20 @@ class RecordWriter {
         table.name(),
         partitionKey,
         absoluteFilename);
+  }
+
+  private static void setParquetProperties(
+      FileWriterBuilder<DataWriter<Record>, ?> builder, Map<String, String> properties) {
+    for (Map.Entry<String, String> entry : properties.entrySet()) {
+      String key = entry.getKey();
+      // Skip Variant shredding settings so ParquetFormatModel does not parse the buffer size
+      // eagerly or buffer rows before opening the file.
+      if (TableProperties.PARQUET_SHRED_VARIANTS.equals(key)
+          || TableProperties.PARQUET_VARIANT_BUFFER_SIZE.equals(key)) {
+        continue;
+      }
+      builder.set(key, entry.getValue());
+    }
   }
 
   public void write(Record record) {
