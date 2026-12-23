@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Unit tests for release-job-guard.sh.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUARD="${SCRIPT_DIR}/release-job-guard.sh"
+
+pass_count=0
+
+run_guard() {
+  local repo="$1" event="$2" ref="$3" wf_ref="$4"
+  env -i \
+    PATH="/usr/bin:/bin" \
+    GITHUB_REPOSITORY="${repo}" \
+    GITHUB_EVENT_NAME="${event}" \
+    GITHUB_REF="${ref}" \
+    GITHUB_WORKFLOW_REF="${wf_ref}" \
+    bash "${GUARD}" >/dev/null 2>&1
+}
+
+expect_allow() {
+  local desc="$1"; shift
+  if ! run_guard "$@"; then
+    echo "FAIL (expected allow): ${desc}" >&2
+    exit 1
+  fi
+  pass_count=$((pass_count + 1))
+}
+
+expect_deny() {
+  local desc="$1"; shift
+  if run_guard "$@"; then
+    echo "FAIL (expected deny): ${desc}" >&2
+    exit 1
+  fi
+  pass_count=$((pass_count + 1))
+}
+
+ALLOWLISTED_WORKFLOWS=(
+  "beam_Release_NightlySnapshot.yml"
+  "beam_Release_Python_NightlySnapshot.yml"
+  "build_release_candidate.yml"
+  "build_wheels.yml"
+  "deploy_release_candidate_pypi.yaml"
+  "finalize_release.yml"
+  "republish_released_docker_containers.yml"
+)
+
+# Positive cases: all 7 allowlisted workflows x 3 allowed events on refs/heads/master
+for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
+  for ev in workflow_dispatch push schedule; do
+    expect_allow "${wf} on ${ev} @ master" \
+      "apache/beam" "${ev}" "refs/heads/master" \
+      "apache/beam/.github/workflows/${wf}@refs/heads/master"
+  done
+done
+
+# Negative cases: disallowed events
+for ev in pull_request pull_request_target workflow_run issue_comment ""; do
+  expect_deny "disallowed event '${ev}'" \
+    "apache/beam" "${ev}" "refs/heads/master" \
+    "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"
+done
+
+# Negative cases: disallowed refs
+for ref in refs/heads/release-2.79 refs/tags/v2.79.0-RC1 refs/pull/12345/merge refs/heads/feature ""; do
+  expect_deny "disallowed ref '${ref}'" \
+    "apache/beam" "push" "${ref}" \
+    "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"
+done
+
+# Negative cases: disallowed repository
+for repo in damccorm/beam apache/beam-site ""; do
+  expect_deny "disallowed repo '${repo}'" \
+    "${repo}" "workflow_dispatch" "refs/heads/master" \
+    "apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"
+done
+
+# Negative cases: unlisted workflow or non-master workflow ref
+for wf_ref in \
+  "apache/beam/.github/workflows/beam_PostCommit_Java.yml@refs/heads/master" \
+  "apache/beam/.github/workflows/build_wheels.yml@refs/tags/v2.79.0-RC1" \
+  "apache/beam/.github/workflows/finalize_release.yml@refs/heads/feature" \
+  "damccorm/beam/.github/workflows/finalize_release.yml@refs/heads/master" \
+  ""; do
+  expect_deny "disallowed workflow_ref '${wf_ref}'" \
+    "apache/beam" "workflow_dispatch" "refs/heads/master" "${wf_ref}"
+done
+
+echo "All ${pass_count} release-job-guard.sh tests passed."

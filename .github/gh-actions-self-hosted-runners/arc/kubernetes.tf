@@ -17,7 +17,7 @@
 # under the License.
 #
 resource "kubectl_manifest" "arc_deployment" {
-  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = var.main_runner.name, image = var.main_runner.runner_image, labels = var.main_runner.labels, selector = var.main_runner.enable_selector, taint = var.main_runner.enable_taint, requests = var.main_runner.requests, limits = var.main_runner.limits})
+  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.main_runner.runner_group != null ? var.main_runner.runner_group : var.runner_group, name = var.main_runner.name, image = var.main_runner.runner_image, labels = var.main_runner.labels, selector = var.main_runner.enable_selector, taint = var.main_runner.enable_taint, enable_release_job_guard = false, requests = var.main_runner.requests, limits = var.main_runner.limits})
   override_namespace = "arc"
   depends_on         = [helm_release.arc]
 }
@@ -44,7 +44,7 @@ resource "kubectl_manifest" "arc_deployment_additional" {
   for_each = {
     for index, runner_pool in var.additional_runner_pools : runner_pool.name => runner_pool
   }
-  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = each.value.name, image = each.value.runner_image, labels = each.value.labels, selector = each.value.enable_selector, taint = each.value.enable_taint , requests = each.value.requests, limits = each.value.limits})
+  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = each.value.runner_group != null ? each.value.runner_group : var.runner_group, name = each.value.name, image = each.value.runner_image, labels = each.value.labels, selector = each.value.enable_selector, taint = each.value.enable_taint, enable_release_job_guard = each.value.enable_release_job_guard, requests = each.value.requests, limits = each.value.limits})
   override_namespace = "arc"
   depends_on         = [helm_release.arc]
 }

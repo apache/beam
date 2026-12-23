@@ -106,6 +106,7 @@ variable "main_runner" {
       scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
+      runner_group = optional(string)
       enable_selector = optional(bool, false)
       enable_taint = optional(bool, false)
       requests = optional(object({
@@ -136,6 +137,8 @@ variable "additional_runner_pools" {
       scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
+      runner_group = optional(string)
+      enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
       requests = optional(object({
