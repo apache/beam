@@ -84,12 +84,28 @@ class RunnerPoolValidator {
     /^'([^']*)'$/
   )
 
+  private static final Pattern YAML12_BOOL_PATTERN = Pattern.compile(
+    /^(?:true|True|TRUE|false|False|FALSE)$/
+  )
+
+  private static final Pattern YAML12_NULL_PATTERN = Pattern.compile(
+    /^(?:~|null|Null|NULL|)$/
+  )
+
+  private static final Pattern YAML12_INT_PATTERN = Pattern.compile(
+    /^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$/
+  )
+
+  private static final Pattern YAML12_FLOAT_PATTERN = Pattern.compile(
+    /^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/
+  )
+
   static class Yaml12CoreResolver extends org.yaml.snakeyaml.resolver.Resolver {
     @Override
     protected void addImplicitResolvers() {
       addImplicitResolver(
         org.yaml.snakeyaml.nodes.Tag.BOOL,
-        Pattern.compile(/^(?:true|True|TRUE|false|False|FALSE)$/),
+        YAML12_BOOL_PATTERN,
         'tTfF'
       )
       addImplicitResolver(
@@ -104,7 +120,7 @@ class RunnerPoolValidator {
       )
       addImplicitResolver(
         org.yaml.snakeyaml.nodes.Tag.INT,
-        Pattern.compile(/^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$/),
+        YAML12_INT_PATTERN,
         '-+0123456789'
       )
       addImplicitResolver(
@@ -125,10 +141,63 @@ class RunnerPoolValidator {
 
     Yaml12CoreConstructor(org.yaml.snakeyaml.LoaderOptions options) {
       super(options)
+      def origSeq = this.yamlConstructors.get(org.yaml.snakeyaml.nodes.Tag.SEQ)
+      def origMap = this.yamlConstructors.get(org.yaml.snakeyaml.nodes.Tag.MAP)
+
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.SEQ, new org.yaml.snakeyaml.constructor.Construct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          if (!(node instanceof org.yaml.snakeyaml.nodes.SequenceNode)) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Expected sequence node for tag ${node.tag}, got ${node.nodeId}")
+          }
+          return origSeq.construct(node)
+        }
+
+        @Override
+        void construct2ndStep(org.yaml.snakeyaml.nodes.Node node, Object data) {
+          origSeq.construct2ndStep(node, data)
+        }
+      })
+
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.MAP, new org.yaml.snakeyaml.constructor.Construct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          if (!(node instanceof org.yaml.snakeyaml.nodes.MappingNode)) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Expected mapping node for tag ${node.tag}, got ${node.nodeId}")
+          }
+          return origMap.construct(node)
+        }
+
+        @Override
+        void construct2ndStep(org.yaml.snakeyaml.nodes.Node node, Object data) {
+          origMap.construct2ndStep(node, data)
+        }
+      })
+
+      def unsupportedTagConstruct = new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          throw new org.yaml.snakeyaml.error.YAMLException("Unsupported YAML tag in workflow: ${node.tag}")
+        }
+      }
+      [
+        org.yaml.snakeyaml.nodes.Tag.BINARY,
+        org.yaml.snakeyaml.nodes.Tag.TIMESTAMP,
+        org.yaml.snakeyaml.nodes.Tag.SET,
+        org.yaml.snakeyaml.nodes.Tag.OMAP,
+        org.yaml.snakeyaml.nodes.Tag.PAIRS,
+        org.yaml.snakeyaml.nodes.Tag.MERGE,
+      ].each { tag ->
+        this.yamlConstructors.put(tag, unsupportedTagConstruct)
+      }
+
       this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.NULL, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
-          requireScalar(node)
+          String val = constructScalar(requireScalar(node))
+          if (!YAML12_NULL_PATTERN.matcher(val).matches()) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 null: ${val}")
+          }
           return null
         }
       })
@@ -142,19 +211,19 @@ class RunnerPoolValidator {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
           String val = constructScalar(requireScalar(node))
-          if (val == 'true' || val == 'True' || val == 'TRUE') {
-            return Boolean.TRUE
+          if (!YAML12_BOOL_PATTERN.matcher(val).matches()) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 boolean: ${val}")
           }
-          if (val == 'false' || val == 'False' || val == 'FALSE') {
-            return Boolean.FALSE
-          }
-          throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 boolean: ${val}")
+          return (val == 'true' || val == 'True' || val == 'TRUE') ? Boolean.TRUE : Boolean.FALSE
         }
       })
       this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.INT, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
           String val = constructScalar(requireScalar(node))
+          if (!YAML12_INT_PATTERN.matcher(val).matches()) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 integer: ${val}")
+          }
           try {
             BigInteger bi
             if (val.startsWith('0o')) {
@@ -182,6 +251,9 @@ class RunnerPoolValidator {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
           String val = constructScalar(requireScalar(node))
+          if (!YAML12_FLOAT_PATTERN.matcher(val).matches()) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 float: ${val}")
+          }
           String lower = val.toLowerCase(Locale.ROOT)
           if (lower == '.nan') {
             return Double.NaN
@@ -759,13 +831,14 @@ class RunnerPoolValidator {
     }
     Map<String, Object> matrixLower = [:]
     for (Map.Entry e : ((Map) matrix).entrySet()) {
-      if (e.key != null) {
-        String kl = e.key.toString().toLowerCase(Locale.ROOT)
-        if (matrixLower.containsKey(kl)) {
-          return null
-        }
-        matrixLower[kl] = e.value
+      if (e.key == null) {
+        return null
       }
+      String kl = e.key.toString().toLowerCase(Locale.ROOT)
+      if (matrixLower.containsKey(kl)) {
+        return null
+      }
+      matrixLower[kl] = e.value
     }
 
     Object includeRaw = matrixLower['include']
@@ -783,15 +856,21 @@ class RunnerPoolValidator {
     List<Map<String, Object>> excludeEntries = []
     if (excludeRaw instanceof List) {
       for (Object entry : (List) excludeRaw) {
+        Map entryMap = (Map) entry
+        if (entryMap.isEmpty()) {
+          // Empty exclude entry (`exclude: [{}]`) cannot be safely ignored: fail closed.
+          return null
+        }
         Map<String, Object> excLower = [:]
-        for (Map.Entry e : ((Map) entry).entrySet()) {
-          if (e.key != null) {
-            String kl = e.key.toString().toLowerCase(Locale.ROOT)
-            if (excLower.containsKey(kl)) {
-              return null
-            }
-            excLower[kl] = e.value
+        for (Map.Entry e : entryMap.entrySet()) {
+          if (e.key == null) {
+            return null
           }
+          String kl = e.key.toString().toLowerCase(Locale.ROOT)
+          if (excLower.containsKey(kl)) {
+            return null
+          }
+          excLower[kl] = e.value
         }
         excludeEntries.add(excLower)
       }
@@ -803,13 +882,14 @@ class RunnerPoolValidator {
       for (Object entry : (List) includeRaw) {
         Map<String, Object> incLower = [:]
         for (Map.Entry e : ((Map) entry).entrySet()) {
-          if (e.key != null) {
-            String kl = e.key.toString().toLowerCase(Locale.ROOT)
-            if (incLower.containsKey(kl)) {
-              return null
-            }
-            incLower[kl] = e.value
+          if (e.key == null) {
+            return null
           }
+          String kl = e.key.toString().toLowerCase(Locale.ROOT)
+          if (incLower.containsKey(kl)) {
+            return null
+          }
+          incLower[kl] = e.value
         }
         includeEntries.add(incLower)
       }
@@ -892,11 +972,44 @@ class RunnerPoolValidator {
         }
 
         // Apply static `exclude` before `include` (matching GitHub Actions evaluation order).
-        baseRows = baseCombos.findAll { Map<String, Object> base ->
-          !excludeEntries.any { Map<String, Object> exc ->
-            !exc.isEmpty() && exc.every { String ek, Object ev ->
-              base.containsKey(ek) && base[ek] == ev
+        // Fail closed on colliding nested map keys or case-only differences to avoid both
+        // false exclusions and missed exclusions.
+        for (Map<String, Object> base : baseCombos) {
+          boolean excluded = false
+          for (Map<String, Object> exc : excludeEntries) {
+            boolean exactMatch = true
+            boolean ciMatch = true
+            for (Map.Entry<String, Object> e : exc.entrySet()) {
+              String ek = e.key
+              if (!base.containsKey(ek)) {
+                exactMatch = false
+                ciMatch = false
+                break
+              }
+              Object bv = base[ek]
+              Object ev = e.value
+              Object cBase = canonicalizeIgnoreCase(bv)
+              Object cExc = canonicalizeIgnoreCase(ev)
+              if ((bv != null && cBase == null) || (ev != null && cExc == null)) {
+                return null
+              }
+              if (bv != ev) {
+                exactMatch = false
+              }
+              if (cBase != cExc) {
+                ciMatch = false
+              }
             }
+            if (ciMatch && !exactMatch) {
+              return null
+            }
+            if (exactMatch) {
+              excluded = true
+              break
+            }
+          }
+          if (!excluded) {
+            baseRows.add(base)
           }
         }
       } else if (!allBaseKeys.isEmpty()) {
@@ -2340,6 +2453,182 @@ jobs:
   j1:
     runs-on: !!int {}
 ''', 'invalid YAML')
+
+    expectFail('explicit seq/map/unsupported tags on mismatched nodes return structured YAML errors', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!seq foo
+''', 'invalid YAML')
+
+    expectFail('explicit map tag on sequence returns structured YAML error', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!map []
+''', 'invalid YAML')
+
+    expectFail('unsupported YAML 1.1 extra tags (set/timestamp/binary) are rejected', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!set foo
+''', 'invalid YAML')
+
+    expectFail('unsupported timestamp tag on sequence returns structured YAML error', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!timestamp []
+''', 'invalid YAML')
+
+    expectFail('unsupported binary tag on sequence returns structured YAML error', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!binary []
+''', 'invalid YAML')
+
+    expectFail('invalid explicit YAML 1.2 null scalar is rejected', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!null foo
+''', 'invalid YAML')
+
+    expectFail('invalid explicit YAML 1.2 signed octal int is rejected', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!int 0o-1
+''', 'invalid YAML')
+
+    expectFail('invalid explicit Java float literal is rejected', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!float 1.0d
+''', 'invalid YAML')
+
+    expectFail('invalid explicit Java Infinity float literal is rejected', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!float Infinity
+''', 'invalid YAML')
+
+    expectFail('case-only difference in matrix.exclude string matching fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        os: ['abc']
+        exclude:
+          - os: 'ABC'
+        include:
+          - os: 'abc'
+            pool: main
+          - os: 'abc'
+            extra: foo
+''', 'unresolved or dynamic expression')
+
+    expectFail('case-only difference in matrix.exclude nested map key fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        cfg: [{ id: 1 }]
+        exclude:
+          - cfg: { ID: 1 }
+        include:
+          - cfg: { id: 1 }
+            pool: main
+          - cfg: { id: 1 }
+            extra: foo
+''', 'unresolved or dynamic expression')
+
+    expectFail('empty matrix.exclude entry fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        os: ['ubuntu-24.04']
+        exclude:
+          - {}
+        include:
+          - os: 'ubuntu-24.04'
+            pool: main
+          - os: 'ubuntu-24.04'
+            extra: foo
+''', 'unresolved or dynamic expression')
+
+    expectFail('null runs-on value fails validation', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ~
+''', 'must not be empty or null')
+
+    expectFail('duplicate case-insensitive job IDs fail validation', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+  J1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+''', 'duplicate case-insensitive job ID')
+
+    expectFail('duplicate case-insensitive on keys fail validation', 'some_workflow.yml', '''
+on: push
+On: pull_request
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+''', "duplicate case-insensitive 'on' key")
+
+    expectFail('duplicate case-insensitive if keys disable PR guard on release workflow', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    if: github.event_name != 'pull_request'
+    If: "true"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('duplicate case-insensitive strategy keys fail validation', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    strategy: {}
+    Strategy: {}
+''', "duplicate case-insensitive 'strategy' key")
+
+    expectFail('duplicate case-insensitive matrix keys fail validation', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    strategy:
+      matrix: {}
+      Matrix: {}
+''', "duplicate case-insensitive 'matrix' key")
+
+    expectFail('duplicate case-insensitive group and labels keys in object runs-on fail validation', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on:
+      group: beam
+      Group: beam
+      labels: [self-hosted, ubuntu-24.04, main]
+''', "duplicate case-insensitive 'group' key")
   }
 }
 
