@@ -43,7 +43,6 @@ concurrency:
 env:
   # Supported Python versions in ascending order (highest is used for PRs on macOS/Windows).
   PY_VERSIONS: "3.11 3.12 3.13 3.14"
-  PY_VERSIONS_WINDOWS_ARM64: "3.12 3.13 3.14"
 
 jobs:
 
@@ -54,7 +53,6 @@ jobs:
     outputs:
       py-versions-full: ${{ steps.set-matrix.outputs.py-versions-full }}
       py-versions-hosted: ${{ steps.set-matrix.outputs.py-versions-hosted }}
-      windows-arm64-rows: ${{ steps.set-matrix.outputs.windows-arm64-rows }}
     steps:
       - name: Compute Python version matrices
         id: set-matrix
@@ -63,19 +61,15 @@ jobs:
         run: |
           set -euo pipefail
           full=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS")
-          arm64=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS_WINDOWS_ARM64")
           if [ "$EVENT_NAME" = "pull_request" ]; then
             # Run only the highest supported version on pull requests for macOS/Windows.
             hosted=$(jq -c '[last]' <<< "$full")
-            arm64=$(jq -c '[last]' <<< "$arm64")
           else
             # Run the full version set for push, schedule, and manual runs.
             hosted="$full"
           fi
           echo "py-versions-full=${full}" >> "$GITHUB_OUTPUT"
           echo "py-versions-hosted=${hosted}" >> "$GITHUB_OUTPUT"
-          rows=$(jq -c 'map({os: "windows-11-arm", python: ., wheel: ("cp" + gsub("\\."; "") + "-*")})' <<< "$arm64")
-          echo "windows-arm64-rows=${rows}" >> "$GITHUB_OUTPUT"
 
   python_unit_tests:
     name: 'Python Unit Tests'
@@ -89,9 +83,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, windows-11-arm]
         python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
-        include: ${{ fromJSON(needs.prepare_matrix.outputs.windows-arm64-rows) }}
+        exclude:
+          - os: windows-11-arm
+            python: '3.11'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -144,13 +140,25 @@ jobs:
         with:
           name: windows-arm64-test-source
           path: apache-beam-source
+      - uses: actions/setup-python@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - name: Set Windows ARM64 wheel identifier
+        if: matrix.os == 'windows-11-arm'
+        id: arm64-wheel
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: echo "identifier=cp${PYTHON_VERSION//./}-win_arm64" >> "$GITHUB_OUTPUT"
       - name: Build Windows ARM64 test wheel
         if: matrix.os == 'windows-11-arm'
         uses: ./.github/actions/build-python-wheels
         with:
           package-dir: apache-beam-source
           output-dir: wheelhouse
-          build-identifiers: ${{ matrix.wheel }}
+          build-identifiers: ${{ steps.arm64-wheel.outputs.identifier }}
       - uses: actions/setup-go@v7
         if: matrix.os == 'windows-11-arm'
         with:

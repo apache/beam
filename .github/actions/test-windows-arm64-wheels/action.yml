@@ -37,6 +37,7 @@ runs:
         PYTHONNOUSERSITE: '1'
         RUN_SKIPPED_PY3_TESTS: '0'
       run: |
+        $PSNativeCommandUseErrorActionPreference = $true
         $wheels = @(Get-ChildItem -LiteralPath $env:WHEEL_DIR -Filter '*.whl' -File)
         if (!$wheels.Count) { throw 'No Windows ARM64 wheels to test' }
         if ($env:UNIT_TESTS -eq 'true' -and $wheels.Count -ne 1) {
@@ -66,10 +67,8 @@ runs:
             $packages += @('protobuf=7.35.1', 'arrow-cpp=26.0.1=cpu*', 'pandas=2.3.3', 'psycopg2=2.9.12', 'crcmod=1.7', 'numpy>=1.23.2,<2.6.0')
           }
           & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix @packages
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Do not bypass pip's resolver: this is the same dependency check as a PyPI install.
           & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if ($env:UNIT_TESTS -eq 'true') {
             $testRequirements = Join-Path $scratch.FullName 'requirements.txt'
@@ -99,20 +98,15 @@ runs:
                 requirement.marker = None
                 print(overrides.get(requirement.name, str(requirement)))
         '@ | & $mamba --no-rc run --prefix $prefix python - | Set-Content -LiteralPath $testRequirements
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $mamba --no-rc run --prefix $prefix python -m pip install --pre --requirement $testRequirements
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
           & $mamba --no-rc run --prefix $prefix python -m pip check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location -LiteralPath $scratch.FullName
           try {
             & $mamba --no-rc run --prefix $prefix python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd')"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             'beam arm beam' | Set-Content -LiteralPath input.txt
             & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner --input input.txt --output counts
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $counts = (Get-Content -Path 'counts-*' | Sort-Object) -join ', '
             if ($counts -cne 'arm: 1, beam: 2') { throw "Unexpected WordCount output: $counts" }
           } finally {
@@ -126,8 +120,6 @@ runs:
             Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
             Set-Location -LiteralPath $testDir
             & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.complete.autocomplete_test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $mamba --no-rc run --prefix $prefix bash run_pytest.sh $testEnv apache_beam
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         }

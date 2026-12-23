@@ -19,6 +19,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph/coder"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/exec"
@@ -31,6 +32,14 @@ import (
 )
 
 func TestRunnerFlattenCompletesWithoutWorkerProgress(t *testing.T) {
+	// With the old select loop an immediately ready progress tick could race
+	// with the ready completion channels. Exercise that selection repeatedly.
+	for i := range 32 {
+		t.Run(strconv.Itoa(i), checkRunnerFlattenCompletes)
+	}
+}
+
+func checkRunnerFlattenCompletes(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
 	em := engine.NewElementManager(engine.Config{})
@@ -61,6 +70,7 @@ func TestRunnerFlattenCompletesWithoutWorkerProgress(t *testing.T) {
 		inputInfo:       info,
 		OutputsToCoders: map[string]engine.PColInfo{"output": info},
 	}
+	s.baseProgTick.Store(time.Nanosecond)
 	comps := &pipepb.Components{Transforms: map[string]*pipepb.PTransform{
 		"flatten": {
 			Spec:    &pipepb.FunctionSpec{Urn: urns.TransformFlatten},
@@ -72,10 +82,6 @@ func TestRunnerFlattenCompletesWithoutWorkerProgress(t *testing.T) {
 	if err := s.Execute(ctx, &jobservices.Job{}, nil, comps, em, bundle); err != nil {
 		t.Fatalf("Execute runner-owned Flatten: %v", err)
 	}
-	if s.baseProgTick.Load() != nil {
-		t.Error("runner-owned Flatten initialized SDK worker progress polling")
-	}
-
 	sink, ok := <-bundles
 	if !ok || sink.StageID != "sink" {
 		t.Fatalf("downstream bundle = %v, want sink", sink)

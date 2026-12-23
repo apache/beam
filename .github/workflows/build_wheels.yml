@@ -52,7 +52,7 @@ jobs:
     env:
       EVENT_NAME: ${{ github.event_name }}
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
-      PY_VERSIONS_WINDOWS_ARM64: "cp312-* cp313-* cp314-*"
+      PY_VERSIONS_WINDOWS_ARM64: "cp312-win_arm64 cp313-win_arm64 cp314-win_arm64"
     outputs:
       gcp-variables-set: ${{ steps.check_gcp_variables.outputs.gcp-variables-set }}
       py-versions-full: ${{ steps.set-py-versions.outputs.py-versions-full }}
@@ -200,7 +200,7 @@ jobs:
   prepare_gcs:
     name: Prepare GCS
     needs:
-      - build_wheels
+      - build_source
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, main]
     if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
@@ -259,10 +259,10 @@ jobs:
         name: source_rc${{ needs.build_source.outputs.rc_num }}
         path: apache-beam-source-rc
     - name: Install Python
-      if: matrix.os_python.os != 'windows-11-arm'
       uses: actions/setup-python@v7
       with:
-        python-version: '3.11'
+        python-version: ${{ matrix.os_python.os == 'windows-11-arm' && '3.14' || '3.11' }}
+        architecture: ${{ matrix.os_python.os == 'windows-11-arm' && 'arm64' || '' }}
     - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
       # Only needed when cross-compiling, i.e. for rows that don't build
       # natively (the aarch64 row now sets cibw_archs and runs on an arm64
@@ -311,6 +311,7 @@ jobs:
   upload_wheels_to_gcs:
     name: Upload wheels to GCS bucket
     needs:
+      - build_wheels
       - prepare_gcs
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, main]
