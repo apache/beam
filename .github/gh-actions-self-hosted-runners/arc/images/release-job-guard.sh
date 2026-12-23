@@ -20,8 +20,9 @@
 
 # Pre-job hook (ACTIONS_RUNNER_HOOK_JOB_STARTED) for the dedicated
 # `release-runner-2404` ARC pool. Rejects any job before actions/checkout
-# unless it originates from an allowlisted apache/beam release workflow
-# running on refs/heads/master via workflow_dispatch, push, or schedule.
+# unless it originates from an allowlisted apache/beam release or privileged
+# snapshot/infra workflow running on refs/heads/master via workflow_dispatch,
+# push, or schedule.
 
 set -euo pipefail
 
@@ -50,9 +51,13 @@ if [[ "${ref}" != "refs/heads/master" ]]; then
 fi
 
 case "${workflow_ref}" in
+  "apache/beam/.github/workflows/beam_IODatastoresCredentialsRotation.yml@refs/heads/master"|\
+  "apache/beam/.github/workflows/beam_MetricsCredentialsRotation.yml@refs/heads/master"|\
+  "apache/beam/.github/workflows/beam_Publish_Beam_SDK_Snapshots.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_Release_NightlySnapshot.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_Release_Python_NightlySnapshot.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/build_release_candidate.yml@refs/heads/master"|\
+  "apache/beam/.github/workflows/build_runner_image.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/deploy_release_candidate_pypi.yaml@refs/heads/master"|\
   "apache/beam/.github/workflows/finalize_release.yml@refs/heads/master"|\

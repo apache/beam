@@ -57,16 +57,20 @@ expect_deny() {
 }
 
 ALLOWLISTED_WORKFLOWS=(
+  "beam_IODatastoresCredentialsRotation.yml"
+  "beam_MetricsCredentialsRotation.yml"
+  "beam_Publish_Beam_SDK_Snapshots.yml"
   "beam_Release_NightlySnapshot.yml"
   "beam_Release_Python_NightlySnapshot.yml"
   "build_release_candidate.yml"
+  "build_runner_image.yml"
   "build_wheels.yml"
   "deploy_release_candidate_pypi.yaml"
   "finalize_release.yml"
   "republish_released_docker_containers.yml"
 )
 
-# Positive cases: all 7 allowlisted workflows x 3 allowed events on refs/heads/master
+# Positive cases: all 11 allowlisted workflows x 3 allowed events on refs/heads/master
 for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
   for ev in workflow_dispatch push schedule; do
     expect_allow "${wf} on ${ev} @ master" \
@@ -81,6 +85,9 @@ for ev in pull_request pull_request_target workflow_run issue_comment ""; do
     "apache/beam" "${ev}" "refs/heads/master" \
     "apache/beam/.github/workflows/build_wheels.yml@refs/heads/master"
 done
+expect_deny "pull_request on build_runner_image.yml" \
+  "apache/beam" "pull_request" "refs/heads/master" \
+  "apache/beam/.github/workflows/build_runner_image.yml@refs/heads/master"
 
 # Negative cases: disallowed refs
 for ref in refs/heads/release-2.79 refs/tags/v2.79.0-RC1 refs/pull/12345/merge refs/heads/feature ""; do
@@ -99,6 +106,7 @@ done
 # Negative cases: unlisted workflow or non-master workflow ref
 for wf_ref in \
   "apache/beam/.github/workflows/beam_PostCommit_Java.yml@refs/heads/master" \
+  "apache/beam/.github/workflows/beam_Infrastructure_UsersPermissions.yml@refs/heads/master" \
   "apache/beam/.github/workflows/build_wheels.yml@refs/tags/v2.79.0-RC1" \
   "apache/beam/.github/workflows/finalize_release.yml@refs/heads/feature" \
   "damccorm/beam/.github/workflows/finalize_release.yml@refs/heads/master" \
