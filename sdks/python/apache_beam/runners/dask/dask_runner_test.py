@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 import datetime
+import gc
 import inspect
 import logging
 import multiprocessing
@@ -226,6 +227,14 @@ class DaskOptionsTest(unittest.TestCase):
     self.assertEqual(dask.config.no_default, dask_err_options.timeout)
 
   def test_parser_destinations__agree_with_dask_client(self):
+    # Keep an unrelated ValueProvider subclass live to ensure only DaskOptions
+    # destinations are extracted.
+    class UnrelatedValueProviderOptions(PipelineOptions):
+      @classmethod
+      def _add_argparse_args(cls, parser):
+        parser.add_value_provider_argument('drt_vp_arg1', default='some value')
+
+    self.addCleanup(gc.collect)
     options = PipelineOptions(
         '--dask_client_address localhost:8080 --dask_connection_timeout 600 '
         '--dask_scheduler_file foobar.cfg --dask_client_name charlie '
@@ -235,13 +244,24 @@ class DaskOptionsTest(unittest.TestCase):
     # Get the argument names for the constructor.
     client_args = list(inspect.signature(ddist.Client).parameters)
 
-    for opt_name in dask_options.get_all_options(drop_default=True).keys():
+    dask_client_options = dask_options.get_all_options(
+        drop_default=True, current_only=True)
+    for opt_name in dask_client_options.keys():
       with self.subTest(f'{opt_name} in dask.distributed.Client constructor'):
         self.assertIn(opt_name, client_args)
+    self.assertEqual(
+        set(dask_client_options.keys()), {
+            'address',
+            'timeout',
+            'scheduler_file',
+            'name',
+            'connection_limit',
+        })
 
   def test_parser_extract_bag_kwargs__deletes_dask_kwargs(self):
     options = PipelineOptions('--dask_npartitions 8'.split())
-    dask_options = options.view_as(DaskOptions).get_all_options()
+    dask_options = options.view_as(DaskOptions).get_all_options(
+        current_only=True)
 
     self.assertIn('npartitions', dask_options)
     bag_kwargs = DaskOptions._extract_bag_kwargs(dask_options)
@@ -249,8 +269,9 @@ class DaskOptionsTest(unittest.TestCase):
     self.assertEqual(bag_kwargs, {'npartitions': 8})
 
   def test_parser_extract_bag_kwargs__unconfigured(self):
-    options = PipelineOptions()
-    dask_options = options.view_as(DaskOptions).get_all_options()
+    options = PipelineOptions([])
+    dask_options = options.view_as(DaskOptions).get_all_options(
+        current_only=True)
 
     # It's present as a default option.
     self.assertIn('npartitions', dask_options)
@@ -268,6 +289,20 @@ class DaskRunnerRunPipelineTest(unittest.TestCase):
     with self.pipeline as p:
       pcoll = p | beam.Create([1])
       assert_that(pcoll, equal_to([1]))
+
+  def test_create_ignores_unrelated_pipeline_options(self):
+    class UnrelatedOptions(PipelineOptions):
+      @classmethod
+      def _add_argparse_args(cls, parser):
+        parser.add_value_provider_argument('drt_vp_arg2', default='some value')
+        parser.add_argument('--drt_non_vp_arg1', default=None)
+
+    self.addCleanup(gc.collect)
+    options = PipelineOptions(['--drt_non_vp_arg1', 'value'])
+    with test_pipeline.TestPipeline(runner=DaskRunner(), options=options) as p:
+      pcoll = p | beam.Create([1])
+      assert_that(pcoll, equal_to([1]))
+    p.result.client.close()
 
   def test_create_multiple(self):
     with self.pipeline as p:
