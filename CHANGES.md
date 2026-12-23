@@ -186,7 +186,6 @@
 * Added CouchbaseIO for reading with SQL++ queries and writing documents (Java) ([#18381](https://github.com/apache/beam/issues/18381)).
 * (Java) SpannerIO change streams can store metadata in a different project using `withMetadataProjectId` ([#41863](https://github.com/apache/beam/issues/41863)).
 * ClickHouseIO: added bounded SQL and partitioned table reads with schema-aware Row output (Java) ([#40048](https://github.com/apache/beam/issues/40048)).
-* Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java) Added support for specifying a BigQuery reservation for `FILE_LOADS` jobs ([#41212](https://github.com/apache/beam/issues/41212)).
 * Qdrant enrichment handler added (Python) ([#40628](https://github.com/apache/beam/issues/40628)). `QdrantSearchEnrichmentHandler` supports dense, sparse and hybrid (RRF/DBSF fusion) search with payload filters, and reads collections written by `QdrantWriteConfig`.
 * Upgraded Iceberg dependency to 1.12.0 ([#40971](https://github.com/apache/beam/issues/40971)).
@@ -1111,7 +1110,6 @@ Now Beam has full support for Milvus integration including Milvus enrichment and
 ## I/Os
 
 * Support gcs-connector 3.x+ in GcsUtil ([#33368](https://github.com/apache/beam/pull/33368))
-* Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * Introduced `--groupFilesFileLoad` pipeline option to mitigate side-input related issues in BigQueryIO
   batch FILE_LOAD on certain runners (including Dataflow Runner V2) (Java) ([#33587](https://github.com/apache/beam/pull/33587)).
 
@@ -1964,7 +1962,6 @@ as a workaround, a copy of "old" `CountingSource` class should be placed into a 
 
 ## I/Os
 
-* Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * MongoDB IO connector added (Go) ([#24575](https://github.com/apache/beam/issues/24575)).
 
 ## New Features / Improvements
@@ -2028,10 +2025,6 @@ as a workaround, a copy of "old" `CountingSource` class should be placed into a 
   If you were negatively impacted by this change and cannot find a workaround, feel free to chime in on [#16658](https://github.com/apache/beam/pull/16658).
   To disable this behavior, you could upgrade to Beam 2.48.0 and set an environment variable
   `ENV RUN_PYTHON_SDK_IN_DEFAULT_ENVIRONMENT=1` in your Dockerfile.
-
-## Deprecations
-
-* X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Bugfixes
 
