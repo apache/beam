@@ -325,18 +325,24 @@ class _Call(beam.PTransform[beam.PCollection[RequestT],
       should_backoff: Optional[ShouldBackOff] = None,
       repeater: Repeater = None,
       throttler: PreCallThrottler = None,
+      batched: bool = False,
   ):
     self._caller = caller
     self._timeout = timeout
     self._should_backoff = should_backoff
     self._repeater = repeater
     self._throttler = throttler
+    self._batched = batched
 
   def expand(
       self,
       requests: beam.PCollection[RequestT]) -> beam.PCollection[ResponseT]:
-    return requests | beam.ParDo(
-        _CallDoFn(self._caller, self._timeout, self._repeater, self._throttler))
+    dofn = (
+        _BatchedCallDoFn(
+            self._caller, self._timeout, self._repeater, self._throttler)
+        if self._batched else _CallDoFn(
+            self._caller, self._timeout, self._repeater, self._throttler))
+    return requests | beam.ParDo(dofn)
 
 
 class _WindowedElement:
@@ -461,7 +467,7 @@ def _reattach_window_metadata(
   wrapped: list[_WindowedElement] = []
   for resp_item in resp_list:
     matched_w: Optional[_WindowedElement] = None
-    if isinstance(resp_item, tuple) and len(resp_item) == 2:
+    if type(resp_item) is tuple and len(resp_item) == 2:
       req_candidate = resp_item[0]
       cand_id = id(req_candidate)
       if cand_id in by_id and by_id[cand_id]:
@@ -509,12 +515,7 @@ class _CallDoFn(beam.DoFn):
     self._repeater = repeater
     self._throttler = throttler
 
-  def process(
-      self,
-      request: RequestT,
-      timestamp=beam.DoFn.TimestampParam,
-      window=beam.DoFn.WindowParam,
-      pane_info=beam.DoFn.PaneInfoParam):
+  def _invoke_caller(self, caller_request: Any):
     self._metrics_collector.requests.inc(1)
 
     is_throttled_request = False
@@ -530,12 +531,6 @@ class _CallDoFn(beam.DoFn):
     if is_throttled_request:
       self._metrics_collector.throttled_requests.inc(1)
 
-    is_windowed_batch = (
-        isinstance(request, list) and len(request) > 0 and
-        isinstance(request[0], _WindowedElement))
-    caller_request: Any = ([w.value
-                            for w in request] if is_windowed_batch else request)
-
     try:
       req_time = time.time()
       response = self._repeater.repeat(
@@ -543,27 +538,51 @@ class _CallDoFn(beam.DoFn):
       self._metrics_collector.responses.inc(1)
       if self._throttler is not None:
         self._throttler.throttler.successful_request(req_time * MSEC_TO_SEC)
-      if is_windowed_batch:
-        windowed_batch: list[_WindowedElement] = request  # type: ignore[assignment]
-        wrapped_response = _reattach_window_metadata(
-            windowed_batch,
-            response,
-            batch_timestamp=timestamp,
-            batch_windows=(window, ),
-            batch_pane_info=pane_info)
-        min_ts = (
-            min(w.timestamp
-                for w in wrapped_response) if wrapped_response else timestamp)
-        yield windowed_value.WindowedValue(
-            wrapped_response, min_ts, (window, ), pane_info)
-      else:
-        yield response
+      return response
     except Exception as e:
       raise e
+
+  def process(self, request: RequestT, *args, **kwargs):
+    yield self._invoke_caller(request)
 
   def teardown(self):
     self._metrics_collector.teardown_counter.inc(1)
     self._caller.__exit__(*sys.exc_info())
+
+
+class _BatchedCallDoFn(_CallDoFn):
+  """Window-aware `_CallDoFn` used when batching is enabled.
+
+  Kept separate from `_CallDoFn` so unbatched callers and caches remain on
+  `SimpleInvoker` and do not re-invoke RPCs once per overlapping window.
+  """
+  def process(  # type: ignore[override]
+      self,
+      request: RequestT,
+      timestamp=beam.DoFn.TimestampParam,
+      window=beam.DoFn.WindowParam,
+      pane_info=beam.DoFn.PaneInfoParam):
+    is_windowed_batch = (
+        isinstance(request, list) and len(request) > 0 and
+        isinstance(request[0], _WindowedElement))
+    caller_request: Any = ([w.value
+                            for w in request] if is_windowed_batch else request)
+    response = self._invoke_caller(caller_request)
+    if is_windowed_batch:
+      windowed_batch: list[_WindowedElement] = request  # type: ignore[assignment]
+      wrapped_response = _reattach_window_metadata(
+          windowed_batch,
+          response,
+          batch_timestamp=timestamp,
+          batch_windows=(window, ),
+          batch_pane_info=pane_info)
+      min_ts = (
+          min(w.timestamp
+              for w in wrapped_response) if wrapped_response else timestamp)
+      yield windowed_value.WindowedValue(
+          wrapped_response, min_ts, (window, ), pane_info)
+    else:
+      yield response
 
 
 class Cache(abc.ABC):
@@ -1015,7 +1034,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
               timeout=self._timeout,
               should_backoff=self._should_backoff,
               repeater=self._repeater,
-              throttler=self._throttler))
+              throttler=self._throttler,
+              batched=bool(self._batching_kwargs)))
     else:
       # No throttling mechanism. The requests are made to the external source
       # as they come.
@@ -1025,7 +1045,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
               caller=self._caller,
               timeout=self._timeout,
               should_backoff=self._should_backoff,
-              repeater=self._repeater))
+              repeater=self._repeater,
+              batched=bool(self._batching_kwargs)))
 
     # if batching is enabled then handle accordingly.
     if self._batching_kwargs:

@@ -16,6 +16,7 @@
 #
 import logging
 import time
+import typing
 import unittest
 
 from tenacity import retry
@@ -209,7 +210,7 @@ class TestCaller(unittest.TestCase):
     with TestPipeline() as p:
       enriched = (
           p
-          | beam.Create(inputs)
+          | beam.Create(inputs, reshuffle=False)
           | Enrichment(_OutOfOrderBatchedHandler()))
       with_timestamps = enriched | 'CaptureTimestamps' >> beam.Map(
           lambda row, ts=beam.DoFn.TimestampParam:
@@ -237,7 +238,7 @@ class TestCaller(unittest.TestCase):
 
       pre_windowed = (
           p
-          | 'CreatePreWindowed' >> beam.Create(inputs)
+          | 'CreatePreWindowed' >> beam.Create(inputs, reshuffle=False)
           | 'PreWindow' >> beam.WindowInto(FixedWindows(60))
           | 'EnrichPreWindowed' >> Enrichment(_OutOfOrderBatchedHandler())
           | 'CapturePreWindowed' >> beam.Map(
@@ -286,7 +287,7 @@ class TestCaller(unittest.TestCase):
     with TestPipeline() as p:
       out = (
           p
-          | beam.Create(inputs)
+          | beam.Create(inputs, reshuffle=False)
           | RequestResponseIO(caller=_DropAddMergeCaller())
           | beam.Map(lambda elem, ts=beam.DoFn.TimestampParam: (elem, ts)))
       assert_that(
@@ -332,6 +333,21 @@ class TestCaller(unittest.TestCase):
                                                batch_timestamp=batch_ts)
     self.assertEqual([m.timestamp for m in plain_same_len],
                      [batch_ts, batch_ts])
+
+    # 2-field NamedTuple responses must not be mistaken for (request, response)
+    # plain 2-tuples and misattributed to another request's timestamp.
+    class _ApiResult(typing.NamedTuple):
+      status_code: int
+      body: str
+
+    w_int1 = _WindowedElement(1, Timestamp(100), (GlobalWindow(), ))
+    w_int2 = _WindowedElement(2, Timestamp(200), (GlobalWindow(), ))
+    nt_matched = _reattach_window_metadata(
+        [w_int1, w_int2],
+        [_ApiResult(status_code=2, body='err')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([m.timestamp for m in nt_matched], [batch_ts])
 
     # Unmatched tuple after out-of-order match keeps batch metadata.
     mixed_responses = [
@@ -465,6 +481,36 @@ class TestCaller(unittest.TestCase):
               (4, 'b_4', 240.0),
           ]),
       )
+
+  def test_unbatched_caller_sliding_windows_invokes_once_per_element(self):
+    from apache_beam.metrics import MetricsFilter
+    from apache_beam.transforms.window import SlidingWindows
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _CountingCaller(Caller[str, str]):
+      def __enter__(self):
+        pass
+
+      def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+      def __call__(self, request: str, *args, **kwargs) -> str:
+        return f'ack:{request}'
+
+    with TestPipeline() as p:
+      _ = (
+          p
+          | beam.Create([
+              TimestampedValue('a', 15.0),
+              TimestampedValue('b', 25.0),
+          ],
+                        reshuffle=False)
+          | beam.WindowInto(SlidingWindows(size=60, period=10))
+          | RequestResponseIO(caller=_CountingCaller()))
+    res = p.result
+    req_counters = res.metrics().query(
+        MetricsFilter().with_name('requests'))['counters']
+    self.assertEqual(sum(c.committed for c in req_counters), 2)
 
 
 if __name__ == '__main__':
