@@ -1528,13 +1528,19 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       purchases = p | beam.Create([
           snippets.Purchase(
-              'u1', 1, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u1',
+              1,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               2500, []),
           snippets.Purchase(
-              'u2', 2, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u2',
+              2,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               100, []),
           snippets.Purchase(
-              'u3', 3, snippets.ShippingAddress('s', 'c', None, 'us', '1'),
+              'u3',
+              3,
+              snippets.ShippingAddress('s', 'c', None, 'us', '1'),
               3000, []),
       ])
       filtered = snippets.schema_filter(purchases)
@@ -1545,10 +1551,14 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       purchases = p | beam.Create([
           snippets.Purchase(
-              'u1', 1, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u1',
+              1,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               7000, []),
           snippets.Purchase(
-              'u2', 2, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u2',
+              2,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               50, []),
       ])
       augmented = snippets.schema_add_fields(purchases)
@@ -1560,7 +1570,9 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       purchases = p | beam.Create([
           snippets.Purchase(
-              'u1', 7, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u1',
+              7,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               2500, []),
       ])
       dropped = snippets.schema_drop_fields(purchases)
@@ -1574,7 +1586,9 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       purchases = p | beam.Create([
           snippets.Purchase(
-              'u1', 7, snippets.ShippingAddress('s', 'c', None, 'de', '1'),
+              'u1',
+              7,
+              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
               2500, []),
       ])
       renamed = snippets.schema_rename_fields(purchases)
@@ -1586,20 +1600,21 @@ class SchemaTransformsTest(unittest.TestCase):
   def test_schema_convert(self):
     address = snippets.ShippingAddress('s', 'c', None, 'de', '1')
     with TestPipeline() as p:
-      purchases = p | beam.Create([snippets.Purchase('u1', 7, address, 2500, [])])
+      purchases = p | beam.Create(
+          [snippets.Purchase('u1', 7, address, 2500, [])])
       purchase_dataclasses = p | beam.Create(
           [snippets.PurchaseRecord('u1', 7, address, 2500, [])])
       pojo_purchases, purchase_rows = snippets.schema_convert(
           purchases, purchase_dataclasses)
       assert_that(
-          pojo_purchases | beam.Map(
-              lambda row: (row.user_id, row.item_id, row.cost_cents)),
+          pojo_purchases
+          | beam.Map(lambda row: (row.user_id, row.item_id, row.cost_cents)),
           equal_to([('u1', 7, 2500)]))
       assert_that(
           purchase_rows | beam.Map(
-              lambda row:
-              (row.user_id, row.item_id, row.cost_cents,
-               row.shipping_address.country)),
+              lambda row: (
+                  row.user_id, row.item_id, row.cost_cents, row.shipping_address
+                  .country)),
           equal_to([('u1', 7, 2500, 'de')]))
 
   def test_schema_extract_field(self):

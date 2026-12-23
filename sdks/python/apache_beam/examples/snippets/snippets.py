@@ -1984,8 +1984,8 @@ class Purchase(typing.NamedTuple):
 def schema_filter(purchases):
   # [START schema_filter]
   filtered = purchases | beam.Filter(
-      lambda row: row.cost_cents > 100 * 20 and
-      row.shipping_address.country == 'de')
+      lambda row: row.cost_cents > 100 * 20 and row.shipping_address.country ==
+      'de')
   # [END schema_filter]
   return filtered
 
@@ -2018,6 +2018,8 @@ def add_currency(row: Purchase) -> PurchaseWithCurrency:
 def schema_add_fields(purchases):
   augmented = purchases | 'AddFields' >> beam.Map(add_currency)
   return augmented
+
+
 # [END schema_add_fields]
 
 
@@ -2057,6 +2059,8 @@ def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
 def schema_drop_fields(purchases):
   dropped = purchases | beam.Map(drop_user_and_street)
   return dropped
+
+
 # [END schema_drop_fields]
 
 
@@ -2084,8 +2088,9 @@ def rename_user(row: Purchase) -> RenamedPurchase:
 def schema_rename_fields(purchases):
   renamed = purchases | beam.Map(rename_user)
   return renamed
-# [END schema_rename_fields]
 
+
+# [END schema_rename_fields]
 
 # [START schema_convert]
 import dataclasses
@@ -2125,12 +2130,12 @@ def schema_convert(purchases, purchase_dataclasses):
   pojo_purchases = purchases | beam.Map(to_purchase_pojo)
   purchase_rows = purchase_dataclasses | beam.Map(
       lambda row: beam.Row(
-          user_id=row.user_id,
-          item_id=row.item_id,
-          shipping_address=row.shipping_address,
-          cost_cents=row.cost_cents,
-          transactions=row.transactions))
+          user_id=row.user_id, item_id=row.item_id, shipping_address=row.
+          shipping_address, cost_cents=row.cost_cents, transactions=row.
+          transactions))
   return pojo_purchases, purchase_rows
+
+
 # [END schema_convert]
 
 
