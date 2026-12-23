@@ -24,11 +24,7 @@
 # snapshot/infra workflow running on refs/heads/master via workflow_dispatch,
 # push, or schedule.
 #
-# Note: This hook is opt-in (`enable_release_job_guard = false` by default) and
-# is only enabled on `release-runner-2404` in `beam.env` after companion PRs
-# #42487 (beam_Release_NightlySnapshot.yml REF input) and #42489
-# (build_wheels.yml master-only RC_TAG dispatch) move all release-pool runs
-# onto refs/heads/master.
+# Note: This hook is opt-in (`enable_release_job_guard = false` by default).
 
 set -euo pipefail
 
