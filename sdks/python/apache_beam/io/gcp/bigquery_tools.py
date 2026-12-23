@@ -39,7 +39,6 @@ import os
 import re
 import sys
 import time
-import types
 import urllib.parse
 import uuid
 from json.decoder import JSONDecodeError
@@ -357,27 +356,20 @@ def _convert_other_value(value):
   if type(value) is uuid.UUID:
     return str(value)
   if dataclasses.is_dataclass(value) and not isinstance(value, type):
-    # A class that defines __slots__ is written from its fields. Any other
-    # class is written from the instance __dict__ and the fields that a base
-    # class keeps in slots. Fields that are not set and names that start with
-    # an underscore are left out.
+    # Preserve the fields sent to existing schemas. For a plain subclass
+    # of a slotted dataclass, orjson wrote only the instance dictionary.
+    attrs = getattr(value, '__dict__', None)
+    if attrs is None or '__slots__' in vars(type(value)):
+      attrs = {
+          f.name: getattr(value, f.name, _UNSET)
+          for f in dataclasses.fields(value) if not f.name.startswith('_')
+      }
     result = {}
-    value_class = type(value)
-    instance_dict = getattr(value, '__dict__', None)
-    has_slots = instance_dict is None or '__slots__' in vars(value_class)
-    for field in dataclasses.fields(value):
-      name = field.name
-      if not name.startswith('_') and (has_slots or isinstance(
-          getattr(value_class, name, None), types.MemberDescriptorType)):
-        item = getattr(value, name, _UNSET)
-        if item is not _UNSET:
-          result[name] = _to_json_compatible(item)
-    if not has_slots:
-      for k, v in instance_dict.items():
-        if type(k) is not str or not k.isascii():
-          _check_key(k)
-        if not k.startswith('_'):
-          result[k] = _to_json_compatible(v)
+    for k, v in attrs.items():
+      if type(k) is not str or not k.isascii():
+        _check_key(k)
+      if not k.startswith('_') and v is not _UNSET:
+        result[k] = _to_json_compatible(v)
     return result
   return default_encoder(value)
 

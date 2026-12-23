@@ -952,7 +952,7 @@ class TestBigQueryWrapper(unittest.TestCase):
             'x': 2
         },
         'dataclass_inherited': {
-            'x': 3, 'y': 2
+            'y': 2
         },
         'dataclass_attribute': {
             'x': 4, 'note': 'n'
@@ -976,6 +976,22 @@ class TestBigQueryWrapper(unittest.TestCase):
     self.assertIs(int, type(sent['int_subclass']))
     # The client writes the rows with json.dumps.
     json.dumps(sent, allow_nan=False)
+
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_preserves_timestamp_nanoseconds(self):
+    try:
+      import pandas as pd
+    except ImportError:
+      self.skipTest('pandas is not installed')
+    timestamp = '2026-12-23 09:01:02.123456789+00:00'
+    client = mock.Mock()
+    client.insert_rows_json.return_value = []
+    BigQueryWrapper(client).insert_rows(
+        'project', 'dataset', 'table', [{
+            'ts': pd.Timestamp(timestamp)
+        }])
+    rows = client.insert_rows_json.call_args.kwargs['json_rows']
+    self.assertEqual(rows, [{'ts': timestamp}])
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_insert_rows_raises_type_error_for_unsupported_values(self):
