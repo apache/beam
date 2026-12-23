@@ -16,13 +16,18 @@
 #
 # pytype: skip-file
 
-import os
 import argparse
+import io
 import logging
+import os
 import subprocess
-import unittest
 import tempfile
+import types
+import unittest
+from unittest import mock
+
 import pytest
+from google.protobuf import json_format
 
 import apache_beam as beam
 from apache_beam.runners import render
@@ -77,6 +82,22 @@ class RenderRunnerTest(unittest.TestCase):
         if transform.unique_name == 'Create']
     renderer.update(toggle=[create_transform_id])
     self.assertEqual(renderer.to_dot().count('->'), 1)
+
+  def test_render_one_json_from_stdin(self):
+    p = beam.Pipeline()
+    _ = p | beam.Impulse() | 'CustomName' >> beam.Map(lambda x: x)
+    pipeline_proto = p.to_runner_api()
+    json_bytes = json_format.MessageToJson(pipeline_proto).encode('utf-8')
+    fake_stdin = types.SimpleNamespace(buffer=io.BytesIO(json_bytes))
+
+    with mock.patch.object(render.sys, 'stdin', fake_stdin):
+      with mock.patch.object(render.RenderRunner,
+                             'run_portable_pipeline') as mock_run:
+        render.render_one(argparse.Namespace(pipeline_proto='-', flags=[]))
+
+    mock_run.assert_called_once()
+    parsed_proto = mock_run.call_args[0][0]
+    self.assertEqual(parsed_proto, pipeline_proto)
 
 
 class DotRequiringRenderingTest(unittest.TestCase):
