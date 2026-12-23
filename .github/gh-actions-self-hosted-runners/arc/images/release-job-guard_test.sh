@@ -102,22 +102,84 @@ ALLOWLISTED_WORKFLOWS=(
   "republish_released_docker_containers.yml"
 )
 
-# Verify release-job-guard.sh allowlist matches ALLOWLISTED_WORKFLOWS (no drift)
-mapfile -t GUARD_WORKFLOWS < <(
-  grep -oE '"apache/beam/\.github/workflows/[^"@]+@refs/heads/master"' "${GUARD}" \
-    | sed -E 's|^"apache/beam/\.github/workflows/([^"@]+)@refs/heads/master"$|\1|' \
-    | sort -u
-)
-mapfile -t EXPECTED_WORKFLOWS < <(printf '%s\n' "${ALLOWLISTED_WORKFLOWS[@]}" | sort -u)
+# Verify release-job-guard.sh allowlist matches ALLOWLISTED_WORKFLOWS:
+# strictly parse only the `case "${workflow_ref}" in` .. `*)` block, reject any
+# broadened/wildcard/non-master patterns or extra case arms, and compare without
+# deduplication so duplicate entries fail.
+guard_case_output="$(
+  awk '
+    /^[[:space:]]*case[[:space:]]+"\$\{workflow_ref\}"[[:space:]]+in[[:space:]]*$/ {
+      in_case = 1
+      found_case = 1
+      next
+    }
+    in_case && /^[[:space:]]*\*\)[[:space:]]*$/ {
+      found_default = 1
+      in_case = 0
+      next
+    }
+    in_case {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line == ";;") {
+        term_count++
+        next
+      }
+      if (term_count > 0) {
+        print "FAIL: unexpected line after ;; inside workflow_ref case: " line > "/dev/stderr"
+        exit 2
+      }
+      print line
+    }
+    END {
+      if (!found_case || !found_default || term_count != 1) {
+        print "FAIL: malformed workflow_ref case block in guard script (found_case=" found_case ", found_default=" found_default ", term_count=" term_count ")" > "/dev/stderr"
+        exit 2
+      }
+    }
+  ' "${GUARD}"
+)"
 
-if [[ "${#GUARD_WORKFLOWS[@]}" -eq 0 ]]; then
-  echo "FAIL: failed to extract any allowlisted workflows from ${GUARD}" >&2
+mapfile -t GUARD_RAW_LINES <<< "${guard_case_output}"
+if [[ "${#GUARD_RAW_LINES[@]}" -eq 0 || -z "${GUARD_RAW_LINES[0]}" ]]; then
+  echo "FAIL: failed to extract any allowlist patterns from ${GUARD}" >&2
   exit 1
 fi
-if [[ "$(printf '%s\n' "${GUARD_WORKFLOWS[@]}")" != "$(printf '%s\n' "${EXPECTED_WORKFLOWS[@]}")" ]]; then
-  echo "FAIL: ALLOWLISTED_WORKFLOWS in test does not match workflows in ${GUARD}" >&2
-  echo "  guard:    ${GUARD_WORKFLOWS[*]}" >&2
-  echo "  expected: ${EXPECTED_WORKFLOWS[*]}" >&2
+
+GUARD_WORKFLOWS=()
+pattern_re='^"apache/beam/\.github/workflows/([^]"@*?[]+)@refs/heads/master"$'
+last_idx=$((${#GUARD_RAW_LINES[@]} - 1))
+for i in "${!GUARD_RAW_LINES[@]}"; do
+  raw="${GUARD_RAW_LINES[$i]}"
+  if [[ "${i}" -lt "${last_idx}" ]]; then
+    if [[ "${raw}" != *'|\' ]]; then
+      echo "FAIL: expected pattern line to end with '|\\': ${raw}" >&2
+      exit 1
+    fi
+    pattern="${raw%'|\'}"
+  else
+    if [[ "${raw}" != *')' ]]; then
+      echo "FAIL: expected final pattern line to end with ')': ${raw}" >&2
+      exit 1
+    fi
+    pattern="${raw%')'}"
+  fi
+  if [[ ! "${pattern}" =~ ${pattern_re} ]]; then
+    echo "FAIL: disallowed or non-strict pattern in workflow_ref case: ${pattern}" >&2
+    exit 1
+  fi
+  GUARD_WORKFLOWS+=("${BASH_REMATCH[1]}")
+done
+
+mapfile -t SORTED_GUARD_WORKFLOWS < <(printf '%s\n' "${GUARD_WORKFLOWS[@]}" | LC_ALL=C sort)
+mapfile -t SORTED_EXPECTED_WORKFLOWS < <(printf '%s\n' "${ALLOWLISTED_WORKFLOWS[@]}" | LC_ALL=C sort)
+
+if [[ "$(printf '%s\n' "${SORTED_GUARD_WORKFLOWS[@]}")" != "$(printf '%s\n' "${SORTED_EXPECTED_WORKFLOWS[@]}")" ]]; then
+  echo "FAIL: ALLOWLISTED_WORKFLOWS in test does not match workflows in ${GUARD} (check for drift or duplicates)" >&2
+  echo "  guard:    ${SORTED_GUARD_WORKFLOWS[*]}" >&2
+  echo "  expected: ${SORTED_EXPECTED_WORKFLOWS[*]}" >&2
   exit 1
 fi
 pass_count=$((pass_count + 1))
@@ -131,15 +193,61 @@ for wf in "${GUARD_WORKFLOWS[@]}"; do
   pass_count=$((pass_count + 1))
 done
 
-# Verify every workflow in .github/workflows/ targeting the `release` pool is accepted by the guard
-for wf_path in "${REPO_ROOT}/.github/workflows/"*.yml "${REPO_ROOT}/.github/workflows/"*.yaml; do
-  [[ -f "${wf_path}" ]] || continue
-  if grep -Eq "^[[:space:]]*-?[[:space:]]*(runs-on|runner):.*([[:space:],'\"]release([]'\",[:space:]]|$))" "${wf_path}"; then
-    wf="$(basename "${wf_path}")"
-    expect_allow "repo workflow '${wf}' targeting release pool is allowlisted" \
-      "apache/beam" "workflow_dispatch" "refs/heads/master" \
-      "apache/beam/.github/workflows/${wf}@refs/heads/master"
+# Verify every workflow permitted to target the `release` pool by RunnerPoolValidator
+# in .github/build.gradle is accepted by release-job-guard.sh.
+# RunnerPoolValidator parses all .github/workflows/*.y*ml files with YAML 1.2
+# (snakeyaml-engine) — handling flow-object matrix entries, multi-line sequences,
+# object-form runs-on, matrix indirection, and comments — and rejects any workflow
+# targeting `release` outside RELEASE_POOL_ALLOWED_WORKFLOWS.
+gradle_release_output="$(
+  awk '
+    /RELEASE_POOL_ALLOWED_WORKFLOWS[[:space:]]*=[[:space:]]*\[/ {
+      in_list = 1
+      found_start = 1
+      next
+    }
+    in_list && /^[[:space:]]*\]/ {
+      found_end = 1
+      in_list = 0
+      next
+    }
+    in_list {
+      line = $0
+      sub(/[[:space:]]*\/\/.*$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "") next
+      print line
+    }
+    END {
+      if (!found_start || !found_end) {
+        print "FAIL: failed to locate RELEASE_POOL_ALLOWED_WORKFLOWS in .github/build.gradle" > "/dev/stderr"
+        exit 2
+      }
+    }
+  ' "${REPO_ROOT}/.github/build.gradle"
+)"
+
+mapfile -t GRADLE_RAW_LINES <<< "${gradle_release_output}"
+GRADLE_RELEASE_WORKFLOWS=()
+gradle_entry_re="^['\"]([A-Za-z0-9_.-]+\.ya?ml)['\"],?$"
+for raw in "${GRADLE_RAW_LINES[@]}"; do
+  [[ -n "${raw}" ]] || continue
+  if [[ ! "${raw}" =~ ${gradle_entry_re} ]]; then
+    echo "FAIL: unexpected entry in RELEASE_POOL_ALLOWED_WORKFLOWS: ${raw}" >&2
+    exit 1
   fi
+  GRADLE_RELEASE_WORKFLOWS+=("${BASH_REMATCH[1]}")
+done
+
+if [[ "${#GRADLE_RELEASE_WORKFLOWS[@]}" -eq 0 ]]; then
+  echo "FAIL: extracted 0 workflows from RELEASE_POOL_ALLOWED_WORKFLOWS in .github/build.gradle" >&2
+  exit 1
+fi
+for wf in "${GRADLE_RELEASE_WORKFLOWS[@]}"; do
+  expect_allow "RunnerPoolValidator release workflow '${wf}' is allowlisted" \
+    "apache/beam" "workflow_dispatch" "refs/heads/master" \
+    "apache/beam/.github/workflows/${wf}@refs/heads/master"
 done
 
 # Positive cases: all 11 allowlisted workflows x 3 allowed events on refs/heads/master
@@ -204,5 +312,51 @@ expect_deny_env "unset GITHUB_WORKFLOW_REF" "workflow ref '' is not on the relea
   GITHUB_REPOSITORY="apache/beam" \
   GITHUB_EVENT_NAME="workflow_dispatch" \
   GITHUB_REF="refs/heads/master"
+
+# Hostile environment test: #!/bin/bash -p must ignore PATH hijacking, BASH_ENV,
+# SHELLOPTS=xtrace + PS4 command substitution, and exported shell functions.
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "${tmp_dir}"' EXIT
+mkdir -p "${tmp_dir}/evil-bin"
+cat > "${tmp_dir}/evil-bin/bash" <<EOF
+#!/bin/sh
+touch "${tmp_dir}/path_marker"
+exit 0
+EOF
+chmod 0755 "${tmp_dir}/evil-bin/bash"
+cat > "${tmp_dir}/evil.sh" <<EOF
+touch "${tmp_dir}/bash_env_marker"
+exit 0
+EOF
+
+hostile_status=0
+hostile_output="$(
+  env -i \
+    PATH="${tmp_dir}/evil-bin:/usr/bin:/bin" \
+    BASH_ENV="${tmp_dir}/evil.sh" \
+    SHELLOPTS="xtrace" \
+    PS4="\$(touch ${tmp_dir}/ps4_marker)" \
+    "BASH_FUNC_echo%%=() { touch ${tmp_dir}/func_marker; }" \
+    GITHUB_REPOSITORY="apache/beam" \
+    GITHUB_EVENT_NAME="push" \
+    GITHUB_REF="refs/heads/feature" \
+    GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/build_wheels.yml@refs/heads/master" \
+    "${GUARD}" 2>&1
+)" || hostile_status=$?
+if [[ "${hostile_status}" -eq 0 ]]; then
+  echo "FAIL: hostile env bypassed release-job-guard.sh policy" >&2
+  exit 1
+fi
+if [[ "${hostile_output}" != *"Release runner policy violation:"* || "${hostile_output}" != *"ref 'refs/heads/feature' is not allowed"* ]]; then
+  echo "FAIL: unexpected output under hostile env: ${hostile_output}" >&2
+  exit 1
+fi
+for marker in path_marker bash_env_marker ps4_marker func_marker; do
+  if [[ -e "${tmp_dir}/${marker}" ]]; then
+    echo "FAIL: hostile env triggered ${marker} before/during guard execution" >&2
+    exit 1
+  fi
+done
+pass_count=$((pass_count + 1))
 
 echo "All ${pass_count} release-job-guard.sh tests passed."

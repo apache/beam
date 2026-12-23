@@ -24,7 +24,7 @@ on:
     paths: ['.github/gh-actions-self-hosted-runners/arc/images/**','.github/workflows/build_runner_image.yml']
   pull_request:
     branches: ['master']
-    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**']
+    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**', '.github/workflows/build_runner_image.yml']
   workflow_dispatch:
 env:
   docker_registry: us-central1-docker.pkg.dev

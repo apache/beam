@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 #
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
@@ -20,11 +20,21 @@
 
 # Pre-job hook (ACTIONS_RUNNER_HOOK_JOB_STARTED) for the dedicated
 # `release-runner-2404` ARC pool. Rejects any job before actions/checkout
-# unless it originates from an allowlisted apache/beam release or privileged
-# snapshot/infra workflow running on refs/heads/master via workflow_dispatch,
-# push, or schedule.
+# unless its workflow definition and trigger ref originate from an allowlisted
+# apache/beam release or privileged snapshot/infra workflow on refs/heads/master
+# via workflow_dispatch, push, or schedule.
 #
-# Note: This hook is opt-in (`enable_release_job_guard = false` by default).
+# Defense-in-depth notes:
+# - This hook pins the workflow definition and trigger ref (GITHUB_REPOSITORY,
+#   GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_WORKFLOW_REF) to refs/heads/master.
+#   Preventing unreviewed code execution from input-selected checkout refs
+#   inside allowlisted workflows (such as RC tags or release branches) relies
+#   on branch/tag protection and ref validation inside those workflows.
+# - actions/runner invokes `.sh` hooks via JobHookProvider (`bash -e <script>`)
+#   with only runner/GitHub context env (not workflow/job `env:`); `#!/bin/bash -p`
+#   additionally hardens direct execution against PATH, BASH_ENV, SHELLOPTS,
+#   and exported shell functions.
+# - This hook is opt-in (`enable_release_job_guard = false` by default).
 
 set -euo pipefail
 
