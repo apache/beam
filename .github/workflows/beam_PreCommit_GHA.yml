@@ -109,12 +109,6 @@ jobs:
     - name: Build and unit-test pr-bot
       run: npm ci && npm run build && npm test
       working-directory: 'scripts/ci/pr-bot'
-    # Runs `.github/build.gradle` (`:beam-test-gha:preCommit`) to catch accidental workflow
-    # misconfigurations (YAML syntax, missing trigger files/README entries, unlabeled
-    # `self-hosted` runners, or unintended `release` pool / `pull_request` usage).
-    # Note: This is a lightweight CI guardrail, not an adversarial security boundary;
-    # enforcement against untrusted or malicious workflow edits is handled by runtime
-    # repository/runner policy gates.
     - name: run GHA PreCommit script
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:
