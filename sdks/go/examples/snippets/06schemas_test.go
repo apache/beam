@@ -183,43 +183,69 @@ func TestSchemaFilterExample(t *testing.T) {
 }
 
 func TestSchemaAddFieldsExample(t *testing.T) {
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 70}}
 	p, s, purchases := ptest.CreateList([]Purchase{
-		{UserID: "u1", Cost: 7000, ShippingAddress: ShippingAddress{Country: "de"}},
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 7000, Transactions: txs},
 	})
 	passert.Equals(s, addFields(s, purchases),
 		PurchaseWithCurrency{
-			UserID: "u1", Cost: 7000, ShippingAddress: ShippingAddress{Country: "de"}, Currency: "USD",
+			UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 7000,
+			Transactions: txs, Currency: "USD",
 		})
 	ptest.RunAndValidate(t, p)
 }
 
 func TestSchemaDropFieldsExample(t *testing.T) {
-	addr := ShippingAddress{StreetAddress: "s", City: "c", Country: "de"}
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
 	p, s, purchases := ptest.CreateList([]Purchase{
-		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500},
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
 	})
 	passert.Equals(s, dropFields(s, purchases),
-		PurchaseWithoutUser{ItemID: 7, ShippingAddress: addr, Cost: 2500})
+		PurchaseWithoutUser{
+			ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs,
+		})
 	ptest.RunAndValidate(t, p)
 }
 
 func TestSchemaRenameFieldsExample(t *testing.T) {
-	addr := ShippingAddress{StreetAddress: "s", City: "c", Country: "de"}
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
 	p, s, purchases := ptest.CreateList([]Purchase{
-		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500},
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
 	})
 	passert.Equals(s, renameFields(s, purchases),
-		RenamedPurchase{UserIdentifier: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500})
+		RenamedPurchase{
+			UserIdentifier: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500,
+			Transactions: txs,
+		})
 	ptest.RunAndValidate(t, p)
 }
 
 func TestSchemaConvertExample(t *testing.T) {
-	addr := ShippingAddress{StreetAddress: "s", City: "c", Country: "de"}
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
 	p, s, purchases := ptest.CreateList([]Purchase{
-		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500},
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
 	})
 	passert.Equals(s, convertToPojo(s, purchases),
-		PurchasePojo{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500})
+		PurchasePojo{
+			UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500,
+			Transactions: txs,
+		})
 	ptest.RunAndValidate(t, p)
 }
 

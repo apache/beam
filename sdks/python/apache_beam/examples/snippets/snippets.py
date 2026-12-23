@@ -33,7 +33,6 @@ string. The tags can contain only letters, digits and _.
 
 import argparse
 import base64
-import dataclasses
 import json
 import typing
 from decimal import Decimal
@@ -2012,7 +2011,7 @@ def add_currency(row: Purchase) -> PurchaseWithCurrency:
       cost_cents=row.cost_cents,
       transactions=row.transactions,
       currency='USD',
-      is_high_value=row.cost_cents > 60)
+      is_high_value=row.cost_cents > 100 * 60)
 
 
 def schema_add_fields(purchases):
@@ -2126,13 +2125,18 @@ class PurchaseRecord:
   transactions: typing.Sequence[Transaction]
 
 
+def to_purchase_row(row):
+  return beam.Row(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+
 def schema_convert(purchases, purchase_dataclasses):
   pojo_purchases = purchases | beam.Map(to_purchase_pojo)
-  purchase_rows = purchase_dataclasses | beam.Map(
-      lambda row: beam.Row(
-          user_id=row.user_id, item_id=row.item_id, shipping_address=row.
-          shipping_address, cost_cents=row.cost_cents, transactions=row.
-          transactions))
+  purchase_rows = purchase_dataclasses | beam.Map(to_purchase_row)
   return pojo_purchases, purchase_rows
 
 

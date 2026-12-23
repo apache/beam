@@ -28,6 +28,7 @@ import os
 import sys
 import tempfile
 import time
+import typing
 import unittest
 import uuid
 
@@ -1524,6 +1525,11 @@ class ValueProviderInfoTest(unittest.TestCase):
 
 class SchemaTransformsTest(unittest.TestCase):
   """Tests for the schema transform snippets in Section 6.6.2."""
+  def assert_row_coder(self, pcoll):
+    self.assertIsInstance(
+        beam.coders.registry.get_coder(pcoll.element_type),
+        beam.coders.RowCoder)
+
   def test_schema_filter(self):
     with TestPipeline() as p:
       purchases = p | beam.Create([
@@ -1544,6 +1550,7 @@ class SchemaTransformsTest(unittest.TestCase):
               3000, []),
       ])
       filtered = snippets.schema_filter(purchases)
+      self.assertIs(filtered.element_type, snippets.Purchase)
       assert_that(
           filtered | beam.Map(lambda row: row.user_id), equal_to(['u1']))
 
@@ -1559,9 +1566,22 @@ class SchemaTransformsTest(unittest.TestCase):
               'u2',
               2,
               snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              50, []),
+              5000, []),
       ])
       augmented = snippets.schema_add_fields(purchases)
+      self.assertIs(augmented.element_type, snippets.PurchaseWithCurrency)
+      self.assert_row_coder(augmented)
+      self.assertEqual(
+          typing.get_type_hints(snippets.PurchaseWithCurrency),
+          {
+              'user_id': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+              'currency': str,
+              'is_high_value': bool,
+          })
       assert_that(
           augmented | beam.Map(lambda row: (row.currency, row.is_high_value)),
           equal_to([('USD', True), ('USD', False)]))
@@ -1576,6 +1596,19 @@ class SchemaTransformsTest(unittest.TestCase):
               2500, []),
       ])
       dropped = snippets.schema_drop_fields(purchases)
+      self.assertIs(dropped.element_type, snippets.PurchaseWithoutUser)
+      self.assert_row_coder(dropped)
+      self.assertEqual(
+          typing.get_type_hints(snippets.PurchaseWithoutUser),
+          {
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddressWithoutStreet,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
+      self.assertNotIn(
+          'street_address',
+          typing.get_type_hints(snippets.ShippingAddressWithoutStreet))
       assert_that(
           dropped | beam.Map(
               lambda row:
@@ -1592,6 +1625,17 @@ class SchemaTransformsTest(unittest.TestCase):
               2500, []),
       ])
       renamed = snippets.schema_rename_fields(purchases)
+      self.assertIs(renamed.element_type, snippets.RenamedPurchase)
+      self.assert_row_coder(renamed)
+      self.assertEqual(
+          typing.get_type_hints(snippets.RenamedPurchase),
+          {
+              'user_identifier': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
       assert_that(
           renamed | beam.Map(
               lambda row: (row.user_identifier, row.item_id, row.cost_cents)),
@@ -1600,12 +1644,35 @@ class SchemaTransformsTest(unittest.TestCase):
   def test_schema_convert(self):
     address = snippets.ShippingAddress('s', 'c', None, 'de', '1')
     with TestPipeline() as p:
-      purchases = p | beam.Create(
+      purchases = p | 'CreatePurchases' >> beam.Create(
           [snippets.Purchase('u1', 7, address, 2500, [])])
-      purchase_dataclasses = p | beam.Create(
+      purchase_dataclasses = p | 'CreateRecords' >> beam.Create(
           [snippets.PurchaseRecord('u1', 7, address, 2500, [])])
       pojo_purchases, purchase_rows = snippets.schema_convert(
           purchases, purchase_dataclasses)
+      self.assertIs(pojo_purchases.element_type, snippets.PurchasePojo)
+      self.assert_row_coder(pojo_purchases)
+      self.assertEqual(
+          typing.get_type_hints(snippets.PurchasePojo),
+          {
+              'user_id': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
+      self.assert_row_coder(purchase_rows)
+      row_fields = dict(purchase_rows.element_type._fields)
+      self.assertIs(row_fields['user_id'], str)
+      self.assertIs(row_fields['item_id'], int)
+      self.assertIs(row_fields['cost_cents'], int)
+      self.assertIs(row_fields['transactions'].inner_type, snippets.Transaction)
+      address_fields = dict(row_fields['shipping_address']._fields)
+      self.assertIs(address_fields['street_address'], str)
+      self.assertIs(address_fields['city'], str)
+      self.assertEqual(address_fields['state'], typing.Optional[str])
+      self.assertIs(address_fields['country'], str)
+      self.assertIs(address_fields['postal_code'], str)
       assert_that(
           pojo_purchases
           | beam.Map(lambda row: (row.user_id, row.item_id, row.cost_cents)),
@@ -1621,6 +1688,7 @@ class SchemaTransformsTest(unittest.TestCase):
     with TestPipeline() as p:
       value_rows = p | beam.Create([beam.Row(value=41), beam.Row(value=42)])
       longs = snippets.schema_extract_field(value_rows)
+      self.assertIs(longs.element_type, int)
       assert_that(longs, equal_to([41, 42]))
 
 
