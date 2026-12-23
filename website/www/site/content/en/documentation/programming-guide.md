@@ -4756,14 +4756,14 @@ Support for joins hasn't been developed for the Go SDK yet.
 Filtering keeps only the records that satisfy a predicate.
 
 {{< paragraph class="language-java">}}
-The `Filter` transform can be configured with a set of predicates, each one based one specified fields. Only records for
+The `Filter` transform can be configured with a set of predicates, each one based on specified fields. Only records for
 which all predicates return true will pass the filter. For example the following
 {{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(Filter.create()
     .whereFieldName("costCents", c -> c > 100 * 20)
-    .whereFieldName("shippingAddress.country", c -> c.equals("de"));
+    .whereFieldName("shippingAddress.country", c -> c.equals("de")));
 {{< /highlight >}}
 
 {{< paragraph class="language-java">}}
@@ -4825,20 +4825,35 @@ fields added to the schema. All resulting rows will have null values filled in f
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, add fields by mapping each row to a new `beam.Row` with explicit keyword arguments, which keeps schema inference intact. For example:
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the new fields get concrete types instead of `Any`. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
-augmented = purchases | 'AddFields' >> beam.Map(
-    lambda row: beam.Row(
-        user_id=row.user_id,
-        item_id=row.item_id,
-        shipping_address=row.shipping_address,
-        cost_cents=row.cost_cents,
-        transactions=row.transactions,
-        currency='USD',
-        is_high_value=row.cost_cents > 60))
+class PurchaseWithCurrency(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+  currency: str
+  is_high_value: bool
+
+def add_currency(row: Purchase) -> PurchaseWithCurrency:
+  return PurchaseWithCurrency(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions,
+      currency='USD',
+      is_high_value=row.cost_cents > 60)
+
+augmented = purchases | 'AddFields' >> beam.Map(add_currency)
 {{< /highlight >}}
+
+{{< paragraph class="language-py" >}}
+When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types. With a `typing.NamedTuple` input such as `Purchase`, map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
+{{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
 In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
@@ -4891,24 +4906,38 @@ Results in a copy of the input with those two fields and their corresponding val
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, drop fields by mapping each row to a new `beam.Row` with explicit keyword arguments for the fields to keep. For example:
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
-dropped = purchases | beam.Map(
-    lambda row: beam.Row(
-        item_id=row.item_id,
-        shipping_address=beam.Row(
-            city=row.shipping_address.city,
-            state=row.shipping_address.state,
-            country=row.shipping_address.country,
-            postal_code=row.shipping_address.postal_code),
-        cost_cents=row.cost_cents,
-        transactions=row.transactions))
+class ShippingAddressWithoutStreet(typing.NamedTuple):
+  city: str
+  state: typing.Optional[str]
+  country: str
+  postal_code: str
+
+class PurchaseWithoutUser(typing.NamedTuple):
+  item_id: int
+  shipping_address: ShippingAddressWithoutStreet
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
+  return PurchaseWithoutUser(
+      item_id=row.item_id,
+      shipping_address=ShippingAddressWithoutStreet(
+          city=row.shipping_address.city,
+          state=row.shipping_address.state,
+          country=row.shipping_address.country,
+          postal_code=row.shipping_address.postal_code),
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+dropped = purchases | beam.Map(drop_user_and_street)
 {{< /highlight >}}
 
 {{< paragraph class="language-py" >}}
-The nested `beam.Row` rebuilds `shipping_address` without its `street_address` field.
+The nested `ShippingAddressWithoutStreet` rebuilds `shipping_address` without its `street_address` field.
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -4936,6 +4965,10 @@ func init() {
 
 dropped := beam.ParDo(s, dropUser, purchases)
 {{< /highlight >}}
+
+{{< paragraph class="language-go" >}}
+To drop a nested field as well, define a nested target struct that omits that field and use it as the field type in the outer target struct. For example, a `ShippingAddressWithoutStreet` struct without `StreetAddress` used as the `ShippingAddress` field type in `PurchaseWithoutUser` drops `shippingAddress.streetAddress` together with `userId`.
+{{< /paragraph >}}
 
 ##### **Renaming schema fields**
 
@@ -4965,21 +4998,30 @@ Results in the same set of unmodified input elements, however the schema on the 
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, rename fields by mapping each row to a new `beam.Row` with explicit keyword arguments using the new field names. For example:
+In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. For example:
 {{< /paragraph >}}
 
 {{< highlight py >}}
-renamed = purchases | beam.Map(
-    lambda row: beam.Row(
-        user_identifier=row.user_id,
-        item_id=row.item_id,
-        shipping_address=row.shipping_address,
-        cost_cents=row.cost_cents,
-        transactions=row.transactions))
+class RenamedPurchase(typing.NamedTuple):
+  user_identifier: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+def rename_user(row: Purchase) -> RenamedPurchase:
+  return RenamedPurchase(
+      user_identifier=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+renamed = purchases | beam.Map(rename_user)
 {{< /highlight >}}
 
 {{< paragraph class="language-py" >}}
-Nested fields can be renamed by rebuilding the nested `beam.Row` with explicit keyword arguments using the new field names.
+Nested fields can be renamed by defining a nested `typing.NamedTuple` with the new field names and rebuilding it inside the map function.
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -5040,7 +5082,7 @@ PCollection<Row> purchaseRows = purchaseBeans.apply(Convert.toRows());
 
 {{< paragraph class="language-java">}}
 If the source type is a single-field schema, Convert will also convert to the type of the field if asked, effectively
-unboxing the row. For example, give a schema with a single INT64 field, the following will convert it to a
+unboxing the row. For example, given a schema with a single INT64 field, the following will convert it to a
 `PCollection<Long>`
 {{< /paragraph >}}
 
@@ -5054,10 +5096,26 @@ pipeline will fail to launch.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, schema'd values are `beam.Row` objects (or named tuples with a matching schema), so no explicit `Convert` transform is needed. Use `beam.Map` with explicit `beam.Row` keyword arguments to build a row with the target schema, or read a single field directly:
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`. To get a row representation, map to `beam.Row` with explicit keyword arguments; the field types are preserved when the input is a `beam.Row` or dataclass, while mapping from a `NamedTuple` leaves them as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type:
 {{< /paragraph >}}
 
 {{< highlight py >}}
+class PurchasePojo(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+def to_purchase_pojo(row: Purchase) -> PurchasePojo:
+  return PurchasePojo(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+pojo_purchases = purchases | beam.Map(to_purchase_pojo)
 purchase_rows = purchases | beam.Map(
     lambda row: beam.Row(
         user_id=row.user_id,
@@ -5065,7 +5123,7 @@ purchase_rows = purchases | beam.Map(
         shipping_address=row.shipping_address,
         cost_cents=row.cost_cents,
         transactions=row.transactions))
-longs = rows | beam.Map(lambda row: row.value)
+longs = rows | beam.Map(lambda row: row.value).with_output_types(int)
 {{< /highlight >}}
 
 {{< paragraph class="language-go" >}}
