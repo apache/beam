@@ -98,6 +98,10 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
       initial_node_count,
       node_config[0].resource_labels,
     ]
+    precondition {
+      condition     = var.main_runner.enable_taint != true || var.system_pool != null
+      error_message = "system_pool must be configured when main_runner.enable_taint is true so cluster system, cert-manager, and ARC pods have untainted nodes."
+    }
   }
 }
 
@@ -141,6 +145,7 @@ resource "google_container_node_pool" "additional_runner_pools" {
     }
   lifecycle {
     ignore_changes = [
+      initial_node_count,
       node_config[0].resource_labels,
     ]
   }
