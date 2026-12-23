@@ -28,7 +28,7 @@ on:
     paths: ['sdks/python/**', 'model/**', 'release/**']
   pull_request:
     branches: ['master', 'release-*']
-    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
+    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
@@ -52,12 +52,10 @@ jobs:
     env:
       EVENT_NAME: ${{ github.event_name }}
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
-      PY_VERSIONS_WINDOWS_ARM64: "cp312-win_arm64 cp313-win_arm64 cp314-win_arm64"
     outputs:
       gcp-variables-set: ${{ steps.check_gcp_variables.outputs.gcp-variables-set }}
       py-versions-full: ${{ steps.set-py-versions.outputs.py-versions-full }}
       py-versions-test: ${{ steps.set-py-versions.outputs.py-versions-test }}
-      py-versions-windows-arm64: ${{ steps.set-py-versions.outputs.py-versions-windows-arm64 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,11 +77,9 @@ jobs:
           if [ $EVENT_NAME == "pull_request" ]; then
             # run highest supported version on pull request.
             echo "py-versions-test=${PY_VERSIONS_FULL##* }" >> $GITHUB_OUTPUT
-            echo "py-versions-windows-arm64=${PY_VERSIONS_WINDOWS_ARM64##* }" >> $GITHUB_OUTPUT
           else
             # run full version for push and cron jobs.
             echo "py-versions-test=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
-            echo "py-versions-windows-arm64=$PY_VERSIONS_WINDOWS_ARM64" >> $GITHUB_OUTPUT
           fi
           # Output full set of versions so that we can test all languages on pull requests for certain platforms.
           echo "py-versions-full=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
@@ -238,7 +234,7 @@ jobs:
           {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, main], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
           {"os": "macos-15", "runner": "macos-15", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
           {"os": "windows-latest", "runner": "windows-latest", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
-          {"os": "windows-11-arm", "runner": "windows-11-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-windows-arm64 }}", arch: "arm64", cibw_archs: "auto" },
+          {"os": "windows-11-arm", "runner": "windows-11-arm", "python": "${{ github.event_name == 'pull_request' && 'cp314-win_arm64' || 'cp312-win_arm64 cp313-win_arm64 cp314-win_arm64' }}", arch: "arm64", cibw_archs: "auto", bootstrap_python: "3.14", bootstrap_arch: "arm64" },
           {"os": "ubuntu-24.04", "runner": "ubuntu-24.04-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64", cibw_archs: "auto" }
         ]
     steps:
@@ -261,8 +257,8 @@ jobs:
     - name: Install Python
       uses: actions/setup-python@v7
       with:
-        python-version: ${{ matrix.os_python.os == 'windows-11-arm' && '3.14' || '3.11' }}
-        architecture: ${{ matrix.os_python.os == 'windows-11-arm' && 'arm64' || '' }}
+        python-version: ${{ matrix.os_python.bootstrap_python || '3.11' }}
+        architecture: ${{ matrix.os_python.bootstrap_arch }}
     - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
       # Only needed when cross-compiling, i.e. for rows that don't build
       # natively (the aarch64 row now sets cibw_archs and runs on an arm64
@@ -278,11 +274,6 @@ jobs:
         # Native arm64 runners build for their own architecture, so the aarch64
         # leg sets cibw_archs to "auto" instead of the emulated CIBW_ARCHS_LINUX.
         archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
-    - name: Smoke-test Windows ARM64 wheels
-      if: matrix.os_python.os == 'windows-11-arm'
-      uses: ./.github/actions/test-windows-arm64-wheels
-      with:
-        wheel-dir: apache-beam-source/wheelhouse
     - name: Upload wheels as artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -296,11 +287,6 @@ jobs:
         output-dir: apache-beam-source-rc/wheelhouse
         build-identifiers: "${{ matrix.os_python.python }}"
         archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
-    - name: Smoke-test Windows ARM64 RC wheels
-      if: needs.build_source.outputs.is_rc == 1 && matrix.os_python.os == 'windows-11-arm'
-      uses: ./.github/actions/test-windows-arm64-wheels
-      with:
-        wheel-dir: apache-beam-source-rc/wheelhouse
     - name: Upload RC wheels as artifacts
       if: ${{ needs.build_source.outputs.is_rc == 1 }}
       uses: actions/upload-artifact@v7

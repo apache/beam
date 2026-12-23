@@ -31,6 +31,9 @@ inputs:
   archs-linux:
     description: 'cibuildwheel CIBW_ARCHS_LINUX value (e.g. auto, x86_64, aarch64).'
     default: auto
+  unit-tests:
+    description: 'Run the native Windows ARM64 SDK unit suite; requires Go and a full checkout.'
+    default: 'false'
 
 runs:
   using: 'composite'
@@ -42,6 +45,7 @@ runs:
         OUTPUT_DIR: ${{ inputs.output-dir }}
         CIBW_BUILD: ${{ inputs.build-identifiers }}
         CIBW_ARCHS_LINUX: ${{ inputs.archs-linux }}
+        UNIT_TESTS: ${{ inputs.unit-tests }}
         # TODO: https://github.com/apache/beam/issues/23048
         CIBW_SKIP: "*-musllinux_*"
         CIBW_BEFORE_BUILD: 'pip install cython==0.29.36 numpy --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools'
@@ -53,6 +57,9 @@ runs:
           export CIBW_ARCHS_WINDOWS=ARM64
           export CIBW_BUILD_FRONTEND='pip; args: --no-build-isolation --no-index'
           export CIBW_BEFORE_BUILD='python -m pip install --only-binary=:all: setuptools wheel packaging "cython>=3.2.6,<4" "numpy>=1.23.2,<2.6.0"'
+        elif [[ "$CIBW_BUILD" == *win_arm64* || "$UNIT_TESTS" == 'true' ]]; then
+          echo 'Native Windows ARM64 wheels require a Windows ARM64 runner' >&2
+          exit 1
         fi
 
         # Note: sync cibuildwheel version with sdks/python/build.gradle bdistPy* tasks.
@@ -87,21 +94,15 @@ runs:
           patterns=()
           IFS=$' \t\n' read -r -d '' -a patterns <<< "${CIBW_BUILD//$'\r'/}" || true
           missing=()
-          for pattern in ${patterns[@]+"${patterns[@]}"}; do
-            py_tag="${pattern%%-*}"
-            if [[ "$pattern" == *-win_arm64 ]]; then
-              matched=(*-"$py_tag"-"$py_tag"-win_arm64.whl)
-              if (( ${#matched[@]} != 1 )); then
-                echo "Expected exactly one native wheel for ${pattern}" >&2
-                exit 1
-              fi
-            else
+          if [[ "$RUNNER_OS" != 'Windows' || "$RUNNER_ARCH" != 'ARM64' ]]; then
+            for pattern in ${patterns[@]+"${patterns[@]}"}; do
+              py_tag="${pattern%%-*}"
               matched=(*-"${py_tag}"-*.whl)
-            fi
-            if (( ${#matched[@]} == 0 )); then
-              missing+=("${pattern}")
-            fi
-          done
+              if (( ${#matched[@]} == 0 )); then
+                missing+=("${pattern}")
+              fi
+            done
+          fi
           if (( ${#missing[@]} > 0 )); then
             echo "No wheel produced for CIBW_BUILD pattern(s): ${missing[*]}" >&2
             exit 1
@@ -115,3 +116,108 @@ runs:
             "${hash_cmd[@]}" "${file}" > "${file}.sha512"
           done
         )
+    - name: Verify native wheels
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      env:
+        WHEEL_DIR: ${{ inputs.output-dir }}
+        BUILD_IDENTIFIERS: ${{ inputs.build-identifiers }}
+        UNIT_TESTS: ${{ inputs.unit-tests }}
+        GRPC_ENABLE_FORK_SUPPORT: '0'
+        PYTHONNOUSERSITE: '1'
+        RUN_SKIPPED_PY3_TESTS: '0'
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $targets = $env:BUILD_IDENTIFIERS.Trim() -split '\s+'
+        $wheels = @(Get-ChildItem -LiteralPath $env:WHEEL_DIR -Filter '*.whl' -File)
+        if ($wheels.Count -ne $targets.Count -or ($env:UNIT_TESTS -eq 'true' -and $targets.Count -ne 1)) {
+          throw "Unexpected number of Windows ARM64 wheels: $($wheels.Count)"
+        }
+        $selected = [ordered]@{}
+        foreach ($target in $targets) {
+          if ($target -cnotmatch '^(cp31[234])-win_arm64$') { throw "Invalid native target: $target" }
+          $tag = $Matches[1]
+          $matchesForTag = @($wheels | Where-Object Name -CLike "*-$tag-$tag-win_arm64.whl")
+          if ($matchesForTag.Count -ne 1 -or $selected.Contains($tag)) { throw "Expected one wheel for $target" }
+          $selected.Add($tag, $matchesForTag[0])
+        }
+
+        $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+        $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
+        if (!(Test-Path -LiteralPath $mamba)) {
+          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+        }
+        if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+          throw 'Micromamba SHA-256 mismatch.'
+        }
+
+        foreach ($tag in $selected.Keys) {
+          $wheel = $selected[$tag]
+          $prefix = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N').Substring(0, 8))
+          $scratch = New-Item -ItemType Directory -Path "$prefix-smoke"
+          $packages = @("python=3.$($tag.Substring(3))", 'grpcio=1.85.1', 'pyarrow=26.0.1=cpu*', 'pip')
+          if ($env:UNIT_TESTS -eq 'true') {
+            $packages += @('protobuf=7.35.1', 'arrow-cpp=26.0.1=cpu*', 'pandas=2.3.3', 'psycopg2=2.9.12', 'crcmod=1.7', 'numpy>=1.23.2,<2.6.0')
+          }
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix @packages
+          & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName
+
+          if ($env:UNIT_TESTS -eq 'true') {
+            $testRequirements = Join-Path $scratch.FullName 'requirements.txt'
+            @'
+        from configparser import ConfigParser
+        from importlib.metadata import requires, version
+
+        from packaging.requirements import Requirement
+
+        tox = ConfigParser(interpolation=None)
+        with open('sdks/python/tox.ini', encoding='utf-8') as config:
+            tox.read_file(config)
+        extras = [extra.strip() for extra in tox['testenv']['extras'].split(',')]
+        overrides = {
+            'scikit-learn': 'scikit-learn==1.8.0',
+            'psycopg2-binary': 'psycopg2==2.9.12',
+        }
+        # Keep the native gRPC and Protobuf builds when pip resolves the extras.
+        for package in ('grpcio', 'protobuf'):
+            print(f'{package}=={version(package)}')
+        for spec in requires('apache-beam'):
+            requirement = Requirement(spec)
+            marker = requirement.marker
+            if marker and not marker.evaluate({'extra': ''}) and any(
+                marker.evaluate({'extra': extra}) for extra in extras
+            ):
+                requirement.marker = None
+                print(overrides.get(requirement.name, str(requirement)))
+        '@ | & $mamba --no-rc run --prefix $prefix python - | Set-Content -LiteralPath $testRequirements
+            & $mamba --no-rc run --prefix $prefix python -m pip install --pre --requirement $testRequirements
+          }
+
+          & $mamba --no-rc run --prefix $prefix python -m pip check
+          Push-Location -LiteralPath $scratch.FullName
+          & $mamba --no-rc run --prefix $prefix python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('.$tag-win_arm64.pyd')"
+          'beam arm beam' | Set-Content -LiteralPath input.txt
+          & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner --input input.txt --output counts
+          $counts = (Get-Content -Path 'counts-*' | Sort-Object) -join ', '
+          if ($counts -cne 'arm: 1, beam: 2') { throw "Unexpected WordCount output: $counts" }
+          Pop-Location
+
+          if ($env:UNIT_TESTS -eq 'true') {
+            # Run inside the Go module, but outside the Python source and unpacked sdist.
+            Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $env:WHEEL_DIR
+            Set-Location -LiteralPath $env:WHEEL_DIR
+            $env:BEAM_TEST_PRISM_LOCATION = Join-Path $PWD 'prism.exe'
+            go build -buildvcs=true -o $env:BEAM_TEST_PRISM_LOCATION github.com/apache/beam/sdks/v2/go/cmd/prism
+            $revision = go version -m $env:BEAM_TEST_PRISM_LOCATION | Select-String -SimpleMatch "vcs.revision=$env:GITHUB_SHA"
+            if (!$revision) { throw 'Prism binary does not match the checkout' }
+            $revision.Line
+            $log = & $mamba --no-rc run --prefix $prefix python -m pytest -q -o log_cli=true --log-cli-level=INFO --import-mode=importlib --pyargs apache_beam.examples.snippets.transforms.elementwise.partition_test
+            $log
+            if (!($log | Select-String -SimpleMatch "Prism binary path resolved to: $env:BEAM_TEST_PRISM_LOCATION") -or
+                ($log | Select-String 'falling back to DirectRunner')) {
+              throw 'Partition tests did not exclusively exercise checkout-built Prism'
+            }
+            & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.complete.autocomplete_test
+            & $mamba --no-rc run --prefix $prefix bash run_pytest.sh "py$($tag.Substring(2))-win-arm64" apache_beam
+          }
+        }

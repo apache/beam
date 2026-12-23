@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -44,6 +45,27 @@ collect_ignore_glob = [
     '*_py3%d.py' % minor for minor in range(
         sys.version_info.minor + 1, MAX_SUPPORTED_PYTHON_VERSION[1] + 1)
 ]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def use_checkout_prism():
+  """Use the CI-built Prism without enabling integration-test collection."""
+  location = os.environ.get('BEAM_TEST_PRISM_LOCATION')
+  if not location:
+    yield
+    return
+
+  from apache_beam.runners.portability.prism_runner import PrismRunner
+  default_job_server = PrismRunner.default_job_server
+
+  def checkout_job_server(runner, options):
+    prism = options.view_as(pipeline_options.PrismRunnerOptions)
+    if not prism.prism_location and not prism.prism_beam_version_override:
+      prism.prism_location = location
+    return default_job_server(runner, options)
+
+  with patch.object(PrismRunner, 'default_job_server', checkout_job_server):
+    yield
 
 
 @pytest.fixture(scope="session", autouse=True)

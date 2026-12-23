@@ -25,11 +25,11 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**']
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
 
 permissions:
@@ -102,22 +102,22 @@ jobs:
       - name: Install tox
         if: matrix.os != 'windows-11-arm'
         run: pip install tox
-      - name: Set tox environment
-        if: matrix.os != 'windows-11-arm'
-        id: tox_env
+      - name: Set Python identifiers
+        id: python_ids
         shell: bash
         env:
           PY_VER: ${{ matrix.python }}
         run: |
           suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
           echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
+          echo "arm64-wheel=cp${PY_VER//./}-win_arm64" >> "$GITHUB_OUTPUT"
       - name: Setup tox environment
         if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
         env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+          TOX_ENV_NAME: ${{ steps.python_ids.outputs.name }}
       - name: Run WordCount Direct Runner
         if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
@@ -126,14 +126,14 @@ jobs:
           tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
           rm -f counts*
         env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+          TOX_ENV_NAME: ${{ steps.python_ids.outputs.name }}
       - name: Run unit tests
         if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
         env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+          TOX_ENV_NAME: ${{ steps.python_ids.outputs.name }}
       - name: Download Windows ARM64 test source
         if: matrix.os == 'windows-11-arm'
         uses: actions/download-artifact@v8
@@ -145,37 +145,25 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: arm64
-      - name: Set Windows ARM64 wheel identifier
-        if: matrix.os == 'windows-11-arm'
-        id: arm64-wheel
-        shell: bash
-        env:
-          PYTHON_VERSION: ${{ matrix.python }}
-        run: echo "identifier=cp${PYTHON_VERSION//./}-win_arm64" >> "$GITHUB_OUTPUT"
-      - name: Build Windows ARM64 test wheel
-        if: matrix.os == 'windows-11-arm'
-        uses: ./.github/actions/build-python-wheels
-        with:
-          package-dir: apache-beam-source
-          output-dir: wheelhouse
-          build-identifiers: ${{ steps.arm64-wheel.outputs.identifier }}
       - uses: actions/setup-go@v7
         if: matrix.os == 'windows-11-arm'
         with:
           go-version-file: sdks/go.mod
           cache-dependency-path: sdks/go.sum
-      - name: Run Windows ARM64 WordCount and unit tests
+      - name: Build and test Windows ARM64 wheel
         if: matrix.os == 'windows-11-arm'
-        uses: ./.github/actions/test-windows-arm64-wheels
+        uses: ./.github/actions/build-python-wheels
         with:
-          wheel-dir: wheelhouse
+          package-dir: apache-beam-source
+          output-dir: sdks/wheelhouse
+          build-identifiers: ${{ steps.python_ids.outputs.arm64-wheel }}
           unit-tests: 'true'
       - name: Upload test logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
           name: pytest-${{ matrix.os }}-${{ matrix.python }}
-          path: ${{ matrix.os == 'windows-11-arm' && 'sdks/build/beam-unit-tests/pytest_py*-win-arm64*.xml' || 'sdks/python/pytest**.xml' }}
+          path: ${{ matrix.os == 'windows-11-arm' && 'sdks/wheelhouse/pytest_py*-win-arm64*.xml' || 'sdks/python/pytest**.xml' }}
 
   prepare_windows_arm64_source:
     name: Prepare Python source for Windows ARM64 tests
