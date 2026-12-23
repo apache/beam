@@ -75,6 +75,7 @@ pipelines:
               - text: "I love Apache Beam!"
               - text: "I hate this error message, it is very confusing."
               - text: "Awful."
+            reshuffle: false
         - type: RunInference
           config:
             model_handler:
