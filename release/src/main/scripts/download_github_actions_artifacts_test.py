@@ -1,10 +1,11 @@
 #
-# Licensed to the Apache Software Foundation (ASF) under one or more
-# contributor license agreements.  See the NOTICE file distributed with
-# this work for additional information regarding copyright ownership.
-# The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance with
-# the License.  You may obtain a copy of the License at
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
 #
 #    http://www.apache.org/licenses/LICENSE-2.0
 #
@@ -59,6 +60,8 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             "workflow_id": 999,
             "event": "workflow_dispatch",
             "head_branch": "master",
+            "status": "completed",
+            "conclusion": "success",
             "head_repository": {"full_name": "apache/beam"},
             "created_at": "2026-12-23T10:00:00Z",
         },
@@ -67,6 +70,8 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             "workflow_id": 999,
             "event": "workflow_dispatch",
             "head_branch": "master",
+            "status": "completed",
+            "conclusion": "success",
             "head_repository": {"full_name": "apache/beam"},
             "created_at": "2026-12-23T12:00:00Z",
         },
@@ -83,9 +88,19 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertEqual(run_id, 1002)
 
-  def test_find_dispatch_run_rejects_expired_fork_non_master_wrong_workflow_or_pr(self):
+  def test_find_dispatch_run_fails_closed_on_invalid_or_missing_identity_fields(self):
     artifacts_resp = {
         "artifacts": [
+            {
+                "name": "rc-metadata-v2.79.0-RC1-other",  # mismatched name
+                "expired": False,
+                "workflow_run": {
+                    "id": 10,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
             {
                 "name": "rc-metadata-v2.79.0-RC1-abc123",
                 "expired": True,
@@ -120,6 +135,26 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
                 "name": "rc-metadata-v2.79.0-RC1-abc123",
                 "expired": False,
                 "workflow_run": {
+                    "id": 7,
+                    "head_branch": "master",
+                    "repository_id": None,  # missing repo id -> fail closed
+                    "head_repository_id": 42,
+                },
+            },
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 8,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    # missing head_repository_id -> fail closed
+                },
+            },
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
                     "id": 4,
                     "head_branch": "master",
                     "repository_id": 42,
@@ -141,6 +176,16 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
                 "expired": False,
                 "workflow_run": {
                     "id": 6,
+                    "head_branch": "master",
+                    "repository_id": 42,
+                    "head_repository_id": 42,
+                },
+            },
+            {
+                "name": "rc-metadata-v2.79.0-RC1-abc123",
+                "expired": False,
+                "workflow_run": {
+                    "id": 9,
                     "head_branch": "master",
                     "repository_id": 42,
                     "head_repository_id": 42,
@@ -173,6 +218,14 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             "head_repository": {"full_name": "attacker/beam"},
             "created_at": "2026-12-23T12:00:00Z",
         },
+        9: {  # deleted fork (head_repository is null) -> fail closed
+            "id": 9,
+            "workflow_id": 999,
+            "event": "workflow_dispatch",
+            "head_branch": "master",
+            "head_repository": None,
+            "created_at": "2026-12-23T12:00:00Z",
+        },
     }
 
     with mock.patch.object(dl, "request_url", return_value=artifacts_resp), \
@@ -186,10 +239,81 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertIsNone(result)
 
+  def test_find_legacy_push_run_picks_latest_matching_commit(self):
+    resp = {
+        "workflow_runs": [
+            {
+                "id": 1999,
+                "event": "push",
+                "head_sha": "othercommit",
+                "created_at": "2026-12-21T10:00:00Z",
+            },
+            {
+                "id": 2000,
+                "event": "push",
+                "head_sha": "abc123",
+                "created_at": "2026-12-20T10:00:00Z",
+            },
+            {
+                "id": 2001,
+                "event": "push",
+                "head_sha": "abc123",
+                "created_at": "2026-12-20T12:00:00Z",
+            },
+        ]
+    }
+    with mock.patch.object(dl, "request_url", return_value=resp):
+      run = dl.find_legacy_push_run(999, "apache/beam", "v2.79.0-RC1", "abc123", "tok")
+      self.assertEqual(run["id"], 2001)
+
+  def test_has_active_master_dispatch_run(self):
+    for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+      resp = {
+          "workflow_runs": [{
+              "id": 500,
+              "status": status,
+              "event": "workflow_dispatch",
+              "head_branch": "master",
+              "head_repository": {"full_name": "apache/beam"},
+          }]
+      }
+      with mock.patch.object(dl, "request_url", return_value=resp):
+        self.assertTrue(dl.has_active_master_dispatch_run(999, "apache/beam", "tok"))
+
+    inactive_or_foreign = {
+        "workflow_runs": [
+            {
+                "id": 501,
+                "status": "completed",
+                "event": "workflow_dispatch",
+                "head_branch": "master",
+                "head_repository": {"full_name": "apache/beam"},
+            },
+            {
+                "id": 502,
+                "status": "in_progress",
+                "event": "workflow_dispatch",
+                "head_branch": "master",
+                "head_repository": {"full_name": "attacker/beam"},
+            },
+            {
+                "id": 503,
+                "status": "in_progress",
+                "event": "workflow_dispatch",
+                "head_branch": "release-2.79",
+                "head_repository": {"full_name": "apache/beam"},
+            },
+        ]
+    }
+    with mock.patch.object(dl, "request_url", return_value=inactive_or_foreign):
+      self.assertFalse(dl.has_active_master_dispatch_run(999, "apache/beam", "tok"))
+
   def test_get_last_run_id_falls_back_to_legacy_push_run(self):
     legacy_run = {
         "id": 2001,
         "event": "push",
+        "status": "completed",
+        "conclusion": "success",
         "head_sha": "abc123",
         "created_at": "2026-12-20T10:00:00Z",
     }
@@ -204,6 +328,8 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
     found_run = {
         "id": 3001,
         "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": None,
         "created_at": "2026-12-23T14:00:00Z",
     }
     with mock.patch.object(
@@ -222,16 +348,176 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertEqual(run_id, 3001)
 
-  def test_get_last_run_id_raises_actionable_error_when_missing(self):
+  def test_get_last_run_id_polls_past_stale_cancelled_run_when_redispatch_active(self):
+    stale_run = {
+        "id": 4001,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "created_at": "2026-12-23T13:00:00Z",
+    }
+    new_run = {
+        "id": 4002,
+        "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": None,
+        "created_at": "2026-12-23T14:00:00Z",
+    }
+    with mock.patch.object(
+        dl, "find_dispatch_run_by_metadata", side_effect=[stale_run, stale_run, new_run]
+    ), mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+        mock.patch.object(dl.time, "sleep"):
+      run_id = dl.get_last_run_id(
+          999,
+          "apache/beam",
+          "v2.79.0-RC1",
+          "abc123",
+          "tok",
+          poll_timeout_seconds=30,
+          poll_interval_seconds=1,
+      )
+      self.assertEqual(run_id, 4002)
+
+  def test_get_last_run_id_toctou_final_check_finds_just_completed_run(self):
+    completed_run = {
+        "id": 5001,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-23T14:05:00Z",
+    }
+    with mock.patch.object(
+        dl, "find_dispatch_run_by_metadata", side_effect=[None, completed_run]
+    ), mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
+        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=False):
+      run_id = dl.get_last_run_id(
+          999,
+          "apache/beam",
+          "v2.79.0-RC1",
+          "abc123",
+          "tok",
+          poll_timeout_seconds=30,
+          poll_interval_seconds=1,
+      )
+      self.assertEqual(run_id, 5001)
+
+  def test_get_last_run_id_timeout_with_active_run_does_not_suggest_retrigger(self):
     with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
         mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
-        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=False):
+        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+        mock.patch.object(dl.time, "time", side_effect=[0, 5, 31]), \
+        mock.patch.object(dl.time, "sleep"):
       with self.assertRaises(Exception) as ctx:
         dl.get_last_run_id(
-            999, "apache/beam", "v2.79.0-RC1", "abc123", "tok", poll_timeout_seconds=0
+            999,
+            "apache/beam",
+            "v2.79.0-RC1",
+            "abc123",
+            "tok",
+            poll_timeout_seconds=30,
+            poll_interval_seconds=5,
         )
+      self.assertIn("Timed out", str(ctx.exception))
+      self.assertIn("Do not re-trigger", str(ctx.exception))
+      self.assertNotIn("gh workflow run", str(ctx.exception))
+
+  def test_get_last_run_id_raises_actionable_error_when_no_active_run(self):
+    with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
+        mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
+        mock.patch.object(
+            dl, "has_active_master_dispatch_run", return_value=False
+        ) as active_mock:
+      with self.assertRaises(Exception) as ctx:
+        dl.get_last_run_id(
+            999,
+            "apache/beam",
+            "v2.79.0-RC1",
+            "abc123",
+            "tok",
+            poll_timeout_seconds=30,
+            poll_interval_seconds=1,
+        )
+      active_mock.assert_called_once()
       self.assertIn("gh workflow run build_wheels.yml", str(ctx.exception))
       self.assertIn("RC_TAG=v2.79.0-RC1", str(ctx.exception))
+
+  def test_validate_run_waits_for_all_active_statuses(self):
+    for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+      run_data = {"id": 6001, "status": status, "conclusion": None}
+      with mock.patch.object(dl, "get_single_workflow_run_data", return_value=run_data), \
+          mock.patch.object(dl, "wait_for_workflow_run_to_finish") as wait_mock:
+        dl.validate_run(6001, "apache/beam", "tok")
+        wait_mock.assert_called_once()
+
+  def test_validate_overridden_run_checks_workflow_repo_branch_and_metadata(self):
+    valid_dispatch = {
+        "id": 7001,
+        "workflow_id": 999,
+        "event": "workflow_dispatch",
+        "head_branch": "master",
+        "head_repository": {"full_name": "apache/beam"},
+        "artifacts_url": "https://api.github.com/repos/apache/beam/actions/runs/7001/artifacts",
+    }
+    with mock.patch.object(dl, "get_single_workflow_run_data", return_value=valid_dispatch):
+      run_data = dl.validate_overridden_run(
+          7001, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+      self.assertEqual(run_data["id"], 7001)
+
+    with mock.patch.object(
+        dl,
+        "request_url",
+        return_value={
+            "total_count": 1,
+            "artifacts": [{"name": "rc-metadata-v2.79.0-RC1-abc123", "expired": False}],
+        },
+    ):
+      dl.validate_overridden_run_metadata(
+          7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+
+    # Missing metadata artifact fails closed
+    with mock.patch.object(
+        dl,
+        "request_url",
+        return_value={
+            "total_count": 1,
+            "artifacts": [{"name": "rc-metadata-v2.79.0-RC2-def456", "expired": False}],
+        },
+    ):
+      with self.assertRaises(ValueError):
+        dl.validate_overridden_run_metadata(
+            7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+        )
+
+    # Wrong workflow_id, wrong branch, fork repo, or PR event fail closed
+    for bad_run in [
+        {**valid_dispatch, "workflow_id": 123},
+        {**valid_dispatch, "head_branch": "release-2.79"},
+        {**valid_dispatch, "head_repository": {"full_name": "attacker/beam"}},
+        {**valid_dispatch, "head_repository": None},
+        {**valid_dispatch, "event": "pull_request"},
+        {**valid_dispatch, "event": "push", "head_branch": "v2.79.0-RC1", "head_sha": "wrong"},
+    ]:
+      with mock.patch.object(dl, "get_single_workflow_run_data", return_value=bad_run):
+        with self.assertRaises(ValueError):
+          dl.validate_overridden_run(
+              7001, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+          )
+
+  def test_fetch_github_artifacts_raises_when_no_matching_artifacts(self):
+    run_data = {
+        "artifacts_url": "https://api.github.com/repos/apache/beam/actions/runs/8001/artifacts"
+    }
+    artifacts_resp = {
+        "total_count": 1,
+        "artifacts": [{"name": "rc-metadata-v2.79.0-RC1-abc123"}],
+    }
+    with mock.patch.object(dl, "get_single_workflow_run_data", return_value=run_data), \
+        mock.patch.object(dl, "request_url", return_value=artifacts_resp):
+      with self.assertRaises(RuntimeError) as ctx:
+        dl.fetch_github_artifacts(8001, "apache/beam", "/tmp/unused", "tok", "1")
+      self.assertIn("No matching source or wheel artifacts", str(ctx.exception))
 
   def test_filter_artifacts_ignores_rc_metadata(self):
     artifacts = [

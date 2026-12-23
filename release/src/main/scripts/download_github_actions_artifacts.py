@@ -35,7 +35,7 @@ GH_API_URL_WORKFLOW_RUN_FMT = "https://api.github.com/repos/{repo_url}/actions/r
 GH_API_URL_REPO_ARTIFACTS_FMT = "https://api.github.com/repos/{repo_url}/actions/artifacts"
 GH_WEB_URL_WORKLOW_RUN_FMT = "https://github.com/{repo_url}/actions/runs/{run_id}"
 RC_METADATA_ARTIFACT_FMT = "rc-metadata-{rc_tag}-{release_commit}"
-ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending")
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 
 
 def parse_arguments():
@@ -166,6 +166,8 @@ def find_dispatch_run_by_metadata(
   candidate_run_ids = []
   seen = set()
   for artifact in artifacts:
+    if artifact.get("name") != artifact_name:
+      continue
     if artifact.get("expired", False):
       continue
     wf_run = artifact.get("workflow_run") or {}
@@ -176,7 +178,7 @@ def find_dispatch_run_by_metadata(
       continue
     repo_id = wf_run.get("repository_id")
     head_repo_id = wf_run.get("head_repository_id")
-    if repo_id is not None and head_repo_id is not None and repo_id != head_repo_id:
+    if repo_id is None or head_repo_id is None or repo_id != head_repo_id:
       continue
     seen.add(run_id)
     candidate_run_ids.append(run_id)
@@ -191,7 +193,7 @@ def find_dispatch_run_by_metadata(
     if run_data.get("head_branch") != "master":
       continue
     head_repo_name = (run_data.get("head_repository") or {}).get("full_name")
-    if head_repo_name and head_repo_name.lower() != repo_url.lower():
+    if not head_repo_name or head_repo_name.lower() != repo_url.lower():
       continue
     matching_runs.append(run_data)
 
@@ -244,7 +246,25 @@ def has_active_master_dispatch_run(workflow_id, repo_url, github_token):
       },
   )
   runs = safe_get(data, "workflow_runs", url)
-  return any(r.get("status") in ACTIVE_RUN_STATUSES for r in runs)
+  for r in runs:
+    if r.get("status") not in ACTIVE_RUN_STATUSES:
+      continue
+    if r.get("event") != "workflow_dispatch":
+      continue
+    if r.get("head_branch") != "master":
+      continue
+    head_repo_name = (r.get("head_repository") or {}).get("full_name")
+    if not head_repo_name or head_repo_name.lower() != repo_url.lower():
+      continue
+    return True
+  return False
+
+
+def _is_completed_unsuccessful(run_data):
+  return (
+      run_data is not None and
+      run_data.get("status") == "completed" and
+      run_data.get("conclusion") != "success")
 
 
 def get_last_run_id(
@@ -268,19 +288,55 @@ def get_last_run_id(
     last_run = find_legacy_push_run(
         workflow_id, repo_url, rc_tag, release_commit, github_token)
 
-  if last_run is None and poll_timeout_seconds > 0:
+  stale_run_id = (
+      last_run.get("id") if _is_completed_unsuccessful(last_run) else None)
+  timed_out_with_active_run = False
+
+  if (last_run is None or stale_run_id is not None) and poll_timeout_seconds > 0:
     deadline = time.time() + poll_timeout_seconds
-    while time.time() < deadline and has_active_master_dispatch_run(
-        workflow_id, repo_url, github_token):
+    while True:
+      if not has_active_master_dispatch_run(workflow_id, repo_url, github_token):
+        # Final check to avoid TOCTOU if an active run uploaded metadata and completed
+        # between the previous metadata lookup and has_active_master_dispatch_run().
+        candidate = find_dispatch_run_by_metadata(
+            workflow_id, repo_url, rc_tag, release_commit, github_token)
+        if candidate is not None and (
+            stale_run_id is None or candidate.get("id") != stale_run_id):
+          last_run = candidate
+        break
+
+      remaining = deadline - time.time()
+      if remaining <= 0:
+        candidate = find_dispatch_run_by_metadata(
+            workflow_id, repo_url, rc_tag, release_commit, github_token)
+        if candidate is not None and (
+            stale_run_id is None or candidate.get("id") != stale_run_id):
+          last_run = candidate
+        else:
+          timed_out_with_active_run = True
+        break
+
       print(
           f"Waiting for active master workflow_dispatch run of build_wheels.yml "
           f"to upload metadata for {rc_tag} ({release_commit})..."
       )
-      time.sleep(poll_interval_seconds)
-      last_run = find_dispatch_run_by_metadata(
+      time.sleep(min(poll_interval_seconds, remaining))
+      candidate = find_dispatch_run_by_metadata(
           workflow_id, repo_url, rc_tag, release_commit, github_token)
-      if last_run is not None:
+      if candidate is not None and (
+          stale_run_id is None or candidate.get("id") != stale_run_id):
+        last_run = candidate
         break
+
+  if timed_out_with_active_run:
+    raise Exception(
+        f"Timed out after {poll_timeout_seconds}s waiting for an active master "
+        f"workflow_dispatch run of build_wheels.yml to upload metadata for RC tag "
+        f"{rc_tag} (commit {release_commit}). Do not re-trigger build_wheels.yml "
+        f"(which would cancel the in-progress run); check "
+        f"https://github.com/{repo_url}/actions/workflows/build_wheels.yml and "
+        f"retry or pass --run-id <RUN_ID> once the run is ready."
+    )
 
   if last_run is None:
     raise Exception(
@@ -305,6 +361,66 @@ def get_last_run_id(
   return last_run_id
 
 
+def validate_overridden_run(
+    run_id, workflow_id, repo_url, rc_tag, release_commit, github_token):
+  """Validates that an explicit --run-id belongs to build_wheels.yml for the expected repo/ref."""
+  run_data = get_single_workflow_run_data(run_id, repo_url, github_token)
+  if run_data.get("workflow_id") != workflow_id:
+    raise ValueError(
+        f"Run {run_id} belongs to workflow_id={run_data.get('workflow_id')}, "
+        f"expected build_wheels.yml workflow_id={workflow_id}."
+    )
+  head_repo_name = (run_data.get("head_repository") or {}).get("full_name")
+  if not head_repo_name or head_repo_name.lower() != repo_url.lower():
+    raise ValueError(
+        f"Run {run_id} head_repository={head_repo_name!r} does not match {repo_url!r}."
+    )
+  event = run_data.get("event")
+  head_branch = run_data.get("head_branch")
+  if event == "workflow_dispatch":
+    if head_branch != "master":
+      raise ValueError(
+          f"Run {run_id} workflow_dispatch head_branch={head_branch!r}, expected 'master'."
+      )
+  elif event == "push":
+    if head_branch != rc_tag or run_data.get("head_sha") != release_commit:
+      raise ValueError(
+          f"Run {run_id} push run has head_branch={head_branch!r}, "
+          f"head_sha={run_data.get('head_sha')!r}; expected {rc_tag!r} @ {release_commit!r}."
+      )
+  else:
+    raise ValueError(
+        f"Run {run_id} has unsupported event {event!r}; expected 'workflow_dispatch' or 'push'."
+    )
+  return run_data
+
+
+def validate_overridden_run_metadata(
+    run_id, run_data, repo_url, rc_tag, release_commit, github_token):
+  """Verifies a completed workflow_dispatch --run-id built the requested RC tag and commit."""
+  if run_data.get("event") != "workflow_dispatch":
+    return
+  expected_artifact = RC_METADATA_ARTIFACT_FMT.format(
+      rc_tag=rc_tag, release_commit=release_commit)
+  artifacts_url = safe_get(run_data, "artifacts_url")
+  data_artifacts = request_url(artifacts_url + "?per_page=100", github_token)
+  artifacts = safe_get(data_artifacts, "artifacts", artifacts_url)
+  total_count = safe_get(data_artifacts, "total_count", artifacts_url)
+  if int(total_count) != len(artifacts):
+    raise RuntimeError(
+        f"Expected total count {total_count} different than returned list length {len(artifacts)}"
+    )
+  has_metadata = any(
+      a.get("name") == expected_artifact and not a.get("expired", False)
+      for a in artifacts
+  )
+  if not has_metadata:
+    raise ValueError(
+        f"Run {run_id} is missing non-expired metadata artifact '{expected_artifact}'; "
+        f"refusing to stage artifacts from an unverified run."
+    )
+
+
 def validate_run(run_id, repo_url, github_token):
   """Validates workflow run. Verifies succesfull status and waits if run is not finished."""
   run_data = get_single_workflow_run_data(run_id, repo_url, github_token)
@@ -313,7 +429,7 @@ def validate_run(run_id, repo_url, github_token):
 
   if status == "completed" and conclusion == "success":
     return run_id
-  elif status in ["queued", "in_progress"]:
+  elif status in ACTIVE_RUN_STATUSES:
     wait_for_workflow_run_to_finish(
         run_id, repo_url, status, conclusion, github_token)
   else:
@@ -352,7 +468,7 @@ def wait_for_workflow_run_to_finish(
       run_data = get_single_workflow_run_data(run_id, repo_url, github_token)
       status = safe_get(run_data, "status")
       conclusion = safe_get(run_data, "conclusion")
-      if status in ["queued", "in_progress"]:
+      if status in ACTIVE_RUN_STATUSES:
         continue
       elif status == "completed" and conclusion == "success":
         print(
@@ -407,9 +523,14 @@ def fetch_github_artifacts(run_id, repo_url, artifacts_dir, github_token, rc_num
   artifacts = safe_get(data_artifacts, "artifacts", artifacts_url)
   total_count = safe_get(data_artifacts, "total_count", artifacts_url)
   if int(total_count) != len(artifacts):
-    raise RuntimeError(f"Expected total count {total_count} different than returned list length {len(data_artifacts)}")
+    raise RuntimeError(f"Expected total count {total_count} different than returned list length {len(artifacts)}")
   print('Filtering ', len(artifacts), ' artifacts')
   filtered_artifacts = filter_artifacts(artifacts, rc_number)
+  if not filtered_artifacts:
+    raise RuntimeError(
+        f"No matching source or wheel artifacts found for run {run_id} "
+        f"(rc_number={rc_number!r}). Found artifacts: {[a.get('name') for a in artifacts]}"
+    )
   print('Preparing to download ', len(filtered_artifacts), ' artifacts')
   for artifact in filtered_artifacts:
     url = safe_get(artifact, "archive_download_url")
@@ -462,11 +583,18 @@ if __name__ == "__main__":
   ) = parse_arguments()
 
   try:
+    workflow_id = get_build_wheels_workflow_id(repo_url, github_token)
+    overridden_run_data = None
     if run_id is None:
-      workflow_id = get_build_wheels_workflow_id(repo_url, github_token)
       run_id = get_last_run_id(
           workflow_id, repo_url, rc_tag, release_commit, github_token)
+    else:
+      overridden_run_data = validate_overridden_run(
+          run_id, workflow_id, repo_url, rc_tag, release_commit, github_token)
     validate_run(run_id, repo_url, github_token)
+    if overridden_run_data is not None:
+      validate_overridden_run_metadata(
+          run_id, overridden_run_data, repo_url, rc_tag, release_commit, github_token)
     prepare_directory(artifacts_dir, skip_prompts)
     fetch_github_artifacts(run_id, repo_url, artifacts_dir, github_token, rc_number)
     print("Script finished successfully!")

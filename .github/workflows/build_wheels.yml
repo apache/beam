@@ -102,10 +102,15 @@ jobs:
             echo "ref=" >> "${GITHUB_OUTPUT}"
             echo "tag=${GITHUB_REF#refs/*/}" >> "${GITHUB_OUTPUT}"
           elif [[ "${RC_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/master" ]]; then
+              echo "::error::RC_TAG builds must be dispatched from 'master' (got '${GITHUB_REF}')."
+              exit 1
+            fi
             echo "ref=refs/tags/${RC_TAG}" >> "${GITHUB_OUTPUT}"
             echo "tag=${RC_TAG}" >> "${GITHUB_OUTPUT}"
           else
-            echo "::error::Invalid RC_TAG '${RC_TAG}'. Expected empty or an RC tag matching 'vX.Y.Z-RC<N>' (e.g. v2.79.0-RC1)."
+            SAFE_RC_TAG="${RC_TAG//[$'\r\n']/ }"
+            printf "::error::Invalid RC_TAG '%s'. Expected empty or an RC tag matching 'vX.Y.Z-RC<N>' (e.g. v2.79.0-RC1).\n" "${SAFE_RC_TAG}"
             exit 1
           fi
       - name: Checkout code
@@ -117,10 +122,6 @@ jobs:
         id: get_commit
         run: |
           echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
-      - name: Install python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
       - name: Check whether an -RC tag was applied to the commit.
         id: is_rc
         env:
@@ -155,6 +156,10 @@ jobs:
         with:
           name: rc-metadata-${{ steps.resolve_ref.outputs.tag }}-${{ steps.get_commit.outputs.commit }}
           path: ${{ runner.temp }}/rc_metadata.json
+      - name: Install python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
       - name: Build source
         working-directory: ./sdks/python
         run: pip install -U build && python -m build --sdist
