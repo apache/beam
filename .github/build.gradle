@@ -778,13 +778,21 @@ class RunnerPoolValidator {
   }
 
   /**
-   * Canonicalizes strings and map keys to lowercase recursively so we can detect when
-   * two matrix values differ only in string or nested map-key case.
-   * Returns null if any nested map has case-colliding keys.
+   * Canonicalizes strings, map keys (normalized as lowercase strings), and numbers (as IEEE-754
+   * doubles) recursively so we can detect when two matrix values collide under GitHub Actions
+   * matching semantics (case-insensitive strings/keys, stringified YAML map keys, or >53-bit
+   * double precision rounding).
+   * Returns null (fail closed) on NaN, null/collection map keys, or colliding map keys.
    */
   private static Object canonicalizeIgnoreCase(Object val) {
     if (val instanceof String) {
       return ((String) val).toLowerCase(Locale.ROOT)
+    } else if (val instanceof Number) {
+      double d = ((Number) val).doubleValue()
+      if (Double.isNaN(d)) {
+        return null
+      }
+      return d == 0.0d ? 0.0d : d
     } else if (val instanceof List) {
       List<Object> out = []
       for (Object item : (List) val) {
@@ -796,14 +804,12 @@ class RunnerPoolValidator {
       }
       return out
     } else if (val instanceof Map) {
-      Map<Object, Object> out = [:]
+      Map<String, Object> out = [:]
       for (Map.Entry e : ((Map) val).entrySet()) {
-        Object ck = (e.key instanceof String)
-          ? ((String) e.key).toLowerCase(Locale.ROOT)
-          : canonicalizeIgnoreCase(e.key)
-        if (e.key != null && ck == null) {
+        if (e.key == null || e.key instanceof Map || e.key instanceof List) {
           return null
         }
+        String ck = e.key.toString().toLowerCase(Locale.ROOT)
         if (out.containsKey(ck)) {
           return null
         }
@@ -1165,8 +1171,8 @@ class RunnerPoolValidator {
       List<Object> resolved = []
       node.each { Object elem ->
         Object r = resolveRunsOnNode(elem, env)
-        if (r instanceof List) {
-          r.each { Object sub -> resolved.add(sub == null ? '' : sub) }
+        if (r instanceof List || r instanceof Map) {
+          resolved.add('')
         } else {
           resolved.add(r == null ? '' : r)
         }
@@ -1278,7 +1284,7 @@ class RunnerPoolValidator {
     if (runsOn instanceof String) {
       validateRunnerLabels(fname, jobName, jobSpec, triggerNames, [runsOn], false, errs)
     } else if (runsOn instanceof List) {
-      List<String> labels = runsOn.collect { it == null ? '' : it.toString() }
+      List<String> labels = runsOn.collect { (it == null || it instanceof List || it instanceof Map) ? '' : it.toString() }
       validateRunnerLabels(fname, jobName, jobSpec, triggerNames, labels, false, errs)
     } else if (runsOn instanceof Map) {
       Map runsOnMap = (Map) runsOn
@@ -1297,7 +1303,9 @@ class RunnerPoolValidator {
       boolean hasGroup = groupVal != null && !norm(groupVal).isEmpty()
       List<String> labels = []
       if (labelsVal instanceof List) {
-        labels = labelsVal.collect { it == null ? '' : it.toString() }
+        labels = labelsVal.collect { (it == null || it instanceof List || it instanceof Map) ? '' : it.toString() }
+      } else if (labelsVal instanceof Map) {
+        labels = ['']
       } else if (labelsVal != null) {
         labels = [labelsVal.toString()]
       }
@@ -2685,6 +2693,67 @@ jobs:
   j1:
     runs-on: &a [self-hosted, *a]
 ''', 'invalid YAML')
+
+    expectFail('non-string vs string nested map keys in matrix.include fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        cfg: [{ 1: 'x' }]
+        include:
+          - cfg: { 1: 'x' }
+            a: main
+            b: main
+          - cfg: { '1': 'x' }
+            a: ubuntu-24.04
+            b: main
+          - cfg: { 1: 'x' }
+            b: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('colliding int and string keys inside a nested matrix map fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        cfg: [{ 1: 'a', '1': 'b' }]
+        include:
+          - cfg: { 1: 'a', '1': 'b' }
+            pool: main
+''', 'unresolved or dynamic expression')
+
+    expectFail('integers colliding under IEEE-754 double rounding in matrix.include fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        id: [9007199254740992]
+        include:
+          - id: 9007199254740992
+            a: main
+            b: main
+          - id: 9007199254740993
+            a: ubuntu-24.04
+            b: main
+          - id: 9007199254740992
+            b: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('nested list element inside list-form runs-on fails closed instead of being flattened', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: [ubuntu-24.04, '${{ matrix.extra }}']
+    strategy:
+      matrix:
+        extra: [[]]
+''', 'contains an empty label')
   }
 }
 

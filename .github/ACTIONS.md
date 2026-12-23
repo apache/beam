@@ -23,7 +23,7 @@ According to GitHub Docs, we can define a GitHub-hosted runner and a self-hosted
 
 ## Apache Beam GitHub Actions
 
-Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run on Ubuntu run on self-hosted runners, while MacOS, Windows, and the `Monitor Self-Hosted Runners Status` workflow run on GitHub-hosted runners.
+Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run on Ubuntu run on self-hosted runners, while MacOS and Windows workflows run on GitHub-hosted runners.
 
 ### Getting Started with self-hosted runners
 * Refer to [this README](./gh-actions-self-hosted-runners/README.md) for the steps for creating your own self-hosted runners for testing your workflows.
