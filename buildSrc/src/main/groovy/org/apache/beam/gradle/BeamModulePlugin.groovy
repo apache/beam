@@ -1538,7 +1538,7 @@ class BeamModulePlugin implements Plugin<Project> {
       // command-line. This is useful for pre-commit which runs spotless separately.
       def disableSpotlessCheck = project.hasProperty('disableSpotlessCheck') &&
           project.disableSpotlessCheck == 'true'
-      // avoid modify src in-place and reduce overhead in release build
+      // skip spotlessCheck and reduce overhead in release build
       if (isRelease(project)) {
         disableSpotlessCheck = true
       }
