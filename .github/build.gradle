@@ -296,6 +296,7 @@ class RunnerPoolValidator {
   static org.yaml.snakeyaml.Yaml createYaml12Parser() {
     org.yaml.snakeyaml.LoaderOptions loaderOptions = new org.yaml.snakeyaml.LoaderOptions()
     loaderOptions.setAllowDuplicateKeys(false)
+    loaderOptions.setMaxAliasesForCollections(0)
     org.yaml.snakeyaml.DumperOptions dumperOptions = new org.yaml.snakeyaml.DumperOptions()
     return new org.yaml.snakeyaml.Yaml(
       new Yaml12CoreConstructor(loaderOptions),
@@ -321,28 +322,22 @@ class RunnerPoolValidator {
     return value.toString().replaceAll(/\s+/, ' ').trim().toLowerCase(Locale.ROOT)
   }
 
-  static String collapseWhitespace(Object value) {
-    if (value == null) {
-      return ''
-    }
-    return value.toString().replaceAll(/\s+/, ' ').trim()
-  }
-
   static boolean isGitHubHostedLabel(String lowerLabel) {
     return lowerLabel != null && GITHUB_HOSTED_RUNNER_PATTERN.matcher(lowerLabel).matches()
   }
 
   /**
-   * If {@code raw} is a single {@code ${{ ... }}} expression spanning the entire string,
-   * returns its trimmed inner expression; otherwise returns null.
+   * If {@code raw} is a single {@code ${{ ... }}} expression spanning the entire untrimmed string
+   * (with no leading/trailing spaces or newlines outside {@code ${{ ... }}}, which would turn it
+   * into a string-interpolation template in GitHub Actions), returns its trimmed inner expression;
+   * otherwise returns null.
    * Fails closed (returns null) if an unquoted {@code "} appears outside single-quoted literals.
    */
   static String extractSingleExpr(String raw) {
-    String s = collapseWhitespace(raw)
-    if (!s.startsWith('${{') || !s.endsWith('}}')) {
+    if (raw == null || !raw.startsWith('${{') || !raw.endsWith('}}')) {
       return null
     }
-    String inner = s.substring(3, s.length() - 2)
+    String inner = raw.substring(3, raw.length() - 2)
     boolean inSingle = false
     for (int i = 0; i < inner.length(); i++) {
       char ch = inner.charAt(i)
@@ -493,17 +488,21 @@ class RunnerPoolValidator {
     if (jobIf == null) {
       return false
     }
-    String raw = collapseWhitespace(jobIf)
-    if (raw.isEmpty()) {
+    String raw = jobIf.toString()
+    if (raw.trim().isEmpty()) {
       return false
     }
-    String expr = raw
+    String expr
     if (raw.contains('${{')) {
+      // Any characters outside `${{ ... }}` (including spaces or trailing newlines from YAML `|`)
+      // turn `if:` into a truthy string-interpolation template in GitHub Actions.
       String unwrapped = extractSingleExpr(raw)
       if (unwrapped == null) {
         return false
       }
       expr = unwrapped
+    } else {
+      expr = raw.trim()
     }
     return isExpressionGuardedAgainstPullRequest(expr)
   }
@@ -751,7 +750,7 @@ class RunnerPoolValidator {
 
   private static void collectMatrixRootKeys(Object node, Set<String> rootKeys) {
     if (node instanceof String) {
-      String s = collapseWhitespace(node)
+      String s = (String) node
       if (s.contains('${{')) {
         scanUnquotedMatrixRefs(s) { String fullRef, List<String> segs ->
           if (!segs.isEmpty()) {
@@ -1140,8 +1139,8 @@ class RunnerPoolValidator {
 
   private static Object resolveRunsOnNode(Object node, Map<String, Object> env) {
     if (node instanceof String) {
-      String collapsed = collapseWhitespace(node)
-      Matcher pureMatcher = PURE_MATRIX_EXPR.matcher(collapsed)
+      String raw = (String) node
+      Matcher pureMatcher = PURE_MATRIX_EXPR.matcher(raw)
       if (pureMatcher.matches()) {
         String ref = pureMatcher.group(1)
         List<String> segs = parseMatrixSegments(ref.substring('matrix'.length()))
@@ -1151,8 +1150,8 @@ class RunnerPoolValidator {
         }
         return node
       }
-      if (collapsed.contains('${{')) {
-        return scanUnquotedMatrixRefs(collapsed) { String fullRef, List<String> segs ->
+      if (raw.contains('${{')) {
+        return scanUnquotedMatrixRefs(raw) { String fullRef, List<String> segs ->
           Map<String, Object> res = lookupPath(env, segs)
           // Do not quote dynamic `${{ ... }}` matrix values as string literals inside compound expressions.
           if (res.found && !(res.value instanceof String && ((String) res.value).contains('${{'))) {
@@ -1555,7 +1554,7 @@ jobs:
     runs-on:
       - self-hosted
       - ubuntu-24.04
-      - |
+      - |-
         ${{
           github.event_name == 'pull_request' && 'main'
           || 'release'
@@ -2629,6 +2628,63 @@ jobs:
       Group: beam
       labels: [self-hosted, ubuntu-24.04, main]
 ''', "duplicate case-insensitive 'group' key")
+
+    expectFail('YAML clip block scalar if guard with ${{ ... }} trailing newline fails closed', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  release_job:
+    if: |
+      ${{ github.event_name != 'pull_request' }}
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('space-padded ${{ ... }} if guard fails closed', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  release_job:
+    if: " ${{ github.event_name != 'pull_request' }} "
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('YAML clip block scalar runs-on label with trailing newline fails closed', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on:
+      - self-hosted
+      - ubuntu-24.04
+      - |
+        ${{ github.event_name == 'pull_request' && 'main' || 'release' }}
+''', 'unresolved or dynamic expression')
+
+    expectFail('YAML clip block scalar matrix runs-on with trailing newline fails closed', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: |
+      ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner:
+          - [self-hosted, ubuntu-24.04, main]
+''', 'unresolved or dynamic expression')
+
+    expectFail('space-padded compound matrix runs-on label fails closed', 'build_wheels.yml', '''
+on: [push, pull_request]
+jobs:
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, " ${{ github.event_name == 'pull_request' && matrix.pr_pool || 'release' }} "]
+    strategy:
+      matrix:
+        pr_pool: [main]
+''', 'unresolved or dynamic expression')
+
+    expectFail('cyclic YAML collection alias is rejected cleanly without StackOverflowError', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: &a [self-hosted, *a]
+''', 'invalid YAML')
   }
 }
 
