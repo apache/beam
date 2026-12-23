@@ -455,9 +455,11 @@ def validate_overridden_run_metadata(
       for a in artifacts
   )
   if not has_metadata:
+    run_web_url = GH_WEB_URL_WORKLOW_RUN_FMT.format(
+        repo_url=repo_url, run_id=run_id)
     raise ValueError(
-        f"Run {run_id} is missing non-expired metadata artifact '{expected_artifact}'; "
-        f"refusing to stage artifacts from an unverified run."
+        f"Run {run_id} ({run_web_url}) is missing non-expired metadata artifact "
+        f"'{expected_artifact}'; refusing to stage artifacts from an unverified run."
     )
 
 
