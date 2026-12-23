@@ -45,7 +45,7 @@ env:
 
 jobs:
   validate-rc-package:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: self-hosted
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
