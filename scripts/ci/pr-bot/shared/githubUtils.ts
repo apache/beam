@@ -17,7 +17,7 @@
  */
 
 const { Octokit } = require("@octokit/rest");
-const { REPO_OWNER, REPO } = require("./constants");
+const { BOT_NAME, REPO_OWNER, REPO } = require("./constants");
 
 export interface Label {
   name: string;
@@ -152,12 +152,97 @@ export async function checkIfCommitter(username: string): Promise<boolean> {
   );
 }
 
+export function isBotLogin(username?: string): boolean {
+  if (!username) {
+    return false;
+  }
+  const lower = username.toLowerCase();
+  return lower.endsWith("[bot]") || lower === BOT_NAME.toLowerCase();
+}
+
+export function isBotUser(user?: any): boolean {
+  if (!user) {
+    return false;
+  }
+  return user.type === "Bot" || isBotLogin(user.login);
+}
+
+export async function isCommitterOrTrustedContributor(
+  username: string,
+  reviewerConfig?: any,
+  checkIfCommitterFn: (u: string) => Promise<boolean> = checkIfCommitter
+): Promise<boolean> {
+  if (!username) {
+    return false;
+  }
+  if (
+    reviewerConfig &&
+    typeof reviewerConfig.isTrustedContributor === "function" &&
+    reviewerConfig.isTrustedContributor(username)
+  ) {
+    return true;
+  }
+  try {
+    return await checkIfCommitterFn(username);
+  } catch (err) {
+    if ((err as any)?.status === 404) {
+      console.log(
+        `User ${username} not found when checking committer status, treating as non-committer: ${err}`
+      );
+      return false;
+    }
+    throw err;
+  }
+}
+
 export function getPullAuthorFromPayload(payload: any) {
   return payload.issue?.user?.login || payload.pull_request?.user?.login;
 }
 
-export function getPullNumberFromPayload(payload: any) {
-  return payload.issue?.number || payload.pull_request?.number;
+export function getPullNumberFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
+  const fromPayload = payload?.issue?.number || payload?.pull_request?.number;
+  if (fromPayload) {
+    return Number(fromPayload);
+  }
+  const fromEnv = env["PR_SIGNAL_PR_NUMBER"]?.trim();
+  if (fromEnv && /^\d+$/.test(fromEnv)) {
+    const parsed = Number(fromEnv);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function getPrActionFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const fromEnv = env["PR_SIGNAL_ACTION"]?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  // On workflow_run events, payload.action is "completed" rather than a PR action.
+  if (payload?.workflow_run) {
+    return undefined;
+  }
+  return payload?.action;
+}
+
+export function getRequestedReviewerFromPayload(
+  payload: any,
+  env: NodeJS.ProcessEnv = process.env
+): { login: string; type?: string } | undefined {
+  if (payload?.requested_reviewer?.login) {
+    return payload.requested_reviewer;
+  }
+  const login = env["PR_SIGNAL_REQUESTED_REVIEWER_LOGIN"]?.trim();
+  if (!login) {
+    return undefined;
+  }
+  const type = env["PR_SIGNAL_REQUESTED_REVIEWER_TYPE"]?.trim();
+  return type ? { login, type } : { login };
 }
 
 function removeNextActionLabel(existingLabels: Label[]): string[] {

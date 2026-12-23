@@ -17,6 +17,12 @@
  */
 package org.apache.beam.sdk.io.mongodb;
 
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
+
+import java.security.NoSuchAlgorithmException;
+import javax.net.ssl.SSLContext;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -25,8 +31,13 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class SSLUtilsTest {
   @Test
-  public void testIgnoreSSLCertificate() {
-    // smoke test
-    SSLUtils.ignoreSSLCertificate();
+  public void testIgnoreSSLCertificateDoesNotOverrideDefaultSSLContext()
+      throws NoSuchAlgorithmException {
+    SSLContext defaultBefore = SSLContext.getDefault();
+    SSLContext ctx = SSLUtils.ignoreSSLCertificate();
+    assertNotNull(ctx);
+    assertNotNull(ctx.getSocketFactory());
+    assertNotSame(defaultBefore, ctx);
+    assertSame(defaultBefore, SSLContext.getDefault());
   }
 }

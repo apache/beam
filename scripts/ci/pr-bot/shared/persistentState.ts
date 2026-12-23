@@ -23,6 +23,8 @@ const { Pr } = require("./pr");
 const { ReviewersForLabel } = require("./reviewersForLabel");
 const { BOT_NAME, PR_STATE_DIR } = require("./constants");
 
+const MAX_PUSH_ATTEMPTS = 3;
+
 function getPrFileName(prNumber) {
   return `pr-${prNumber}.json`.toLowerCase();
 }
@@ -31,30 +33,65 @@ function getReviewersForLabelFileName(label) {
   return `reviewers-for-label-${label}.json`.toLowerCase();
 }
 
-async function commitStateToRepo() {
-  try {
-    await exec.exec("git pull origin pr-bot-state");
-  } catch (err) {
-    console.log(
-      `Unable to get most recent repo contents, commit may fail: ${err}`
-    );
-  }
+export async function commitStateToRepo(
+  maxPushAttempts: number = MAX_PUSH_ATTEMPTS
+): Promise<boolean> {
   // Print changes for observability
-  await exec.exec("git status", [], { ignoreReturnCode: true });
-  await exec.exec("git add -A state");
+  await exec.exec("git", ["status"], { ignoreReturnCode: true });
+  await exec.exec("git", ["add", "-A", "state"]);
   const changes = await exec.exec(
-    "git diff --quiet --cached origin/pr-bot-state state",
-    [],
+    "git",
+    ["diff", "--quiet", "--cached", "--", "state"],
     { ignoreReturnCode: true }
   );
-  if (changes == 1) {
-    await exec.exec(`git commit -m "Updating config from bot" --allow-empty`);
-    await exec.exec("git push origin pr-bot-state");
-  } else {
+  if (changes !== 1) {
     console.log(
       "Skipping updating state branch since there are no changes to commit"
     );
+    return false;
   }
+
+  await exec.exec("git", ["commit", "-m", "Updating config from bot"]);
+
+  const attempts = Math.max(1, maxPushAttempts);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await exec.exec("git", ["push", "origin", "pr-bot-state"]);
+      return true;
+    } catch (pushErr) {
+      if (attempt >= attempts) {
+        throw pushErr;
+      }
+      console.log(
+        `Push to pr-bot-state failed (attempt ${attempt}/${attempts}), rebasing and retrying: ${pushErr}`
+      );
+      await exec.exec("git", [
+        "fetch",
+        "--deepen=50",
+        "origin",
+        "pr-bot-state",
+      ]);
+      try {
+        await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+      } catch (rebaseErr) {
+        console.log(
+          `Rebase onto origin/pr-bot-state failed, falling back to merge: ${rebaseErr}`
+        );
+        await exec.exec("git", ["rebase", "--abort"], {
+          ignoreReturnCode: true,
+        });
+        await exec.exec("git", [
+          "pull",
+          "--no-rebase",
+          "-X",
+          "ours",
+          "origin",
+          "pr-bot-state",
+        ]);
+      }
+    }
+  }
+  return true;
 }
 
 export class PersistentState {

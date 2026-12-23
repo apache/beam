@@ -20,16 +20,22 @@ package org.apache.beam.sdk.transforms;
 import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
 import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.includesDisplayDataFor;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.ObjectStreamClass;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
@@ -47,6 +53,8 @@ import org.apache.beam.sdk.transforms.Combine.BinaryCombineFn;
 import org.apache.beam.sdk.transforms.CombineFns.CoCombineResult;
 import org.apache.beam.sdk.transforms.CombineWithContext.CombineFnWithContext;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.util.CombineFnUtil;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -276,6 +284,132 @@ public class CombineFnsTest {
 
     assertThat(displayData, includesDisplayDataFor("combineFn1", combineFn1));
     assertThat(displayData, includesDisplayDataFor("combineFn2", combineFn2));
+  }
+
+  @Test
+  public void testComposedCombineExtractOutputAndCoCombineResult() {
+    TupleTag<Integer> maxTag = new TupleTag<>("max");
+    TupleTag<String> nullTag = new TupleTag<>("null");
+    TupleTag<String> missingTag = new TupleTag<>("missing");
+
+    Combine.CombineFn<String, Void, @Nullable String> alwaysNullFn =
+        new Combine.CombineFn<String, Void, @Nullable String>() {
+          @Override
+          public @Nullable Void createAccumulator() {
+            return null;
+          }
+
+          @Override
+          public @Nullable Void addInput(@Nullable Void acc, String input) {
+            return null;
+          }
+
+          @Override
+          public @Nullable Void mergeAccumulators(Iterable<Void> accs) {
+            return null;
+          }
+
+          @Override
+          public @Nullable String extractOutput(@Nullable Void acc) {
+            return null;
+          }
+        };
+
+    CombineFns.ComposedCombineFn<KV<Integer, String>> composed =
+        CombineFns.compose()
+            .with(
+                new SimpleFunction<KV<Integer, String>, Integer>() {
+                  @Override
+                  public Integer apply(KV<Integer, String> input) {
+                    return input.getKey();
+                  }
+                },
+                Max.ofIntegers(),
+                maxTag)
+            .with(
+                new SimpleFunction<KV<Integer, String>, String>() {
+                  @Override
+                  public String apply(KV<Integer, String> input) {
+                    return input.getValue();
+                  }
+                },
+                alwaysNullFn,
+                nullTag);
+
+    Object[] acc = composed.createAccumulator();
+    composed.addInput(acc, KV.of(3, "a"));
+    composed.addInput(acc, KV.of(9, "b"));
+    CoCombineResult result = composed.extractOutput(acc);
+    assertEquals(Integer.valueOf(9), result.get(maxTag));
+    assertNull(result.get(nullTag));
+    assertThrows(IllegalArgumentException.class, () -> result.get(missingTag));
+
+    // Also exercise the package-private Map constructor with non-null and null values.
+    Map<TupleTag<?>, Object> map = new HashMap<>();
+    map.put(maxTag, 42);
+    map.put(nullTag, null);
+    CoCombineResult fromMap = new CoCombineResult(map);
+    assertEquals(Integer.valueOf(42), fromMap.get(maxTag));
+    assertNull(fromMap.get(nullTag));
+    assertThrows(IllegalArgumentException.class, () -> fromMap.get(missingTag));
+
+    // Verify CoCombineResult preserves pre-existing serialVersionUID and Java serialization.
+    assertEquals(
+        -9079187514282743533L,
+        ObjectStreamClass.lookup(CoCombineResult.class).getSerialVersionUID());
+    CoCombineResult cloned = SerializableUtils.clone(result);
+    assertEquals(result, cloned);
+    assertEquals(Integer.valueOf(9), cloned.get(maxTag));
+    assertNull(cloned.get(nullTag));
+
+    // Also exercise ComposedCombineFnWithContext.extractOutput directly (non-null and null tags).
+    CombineFns.ComposedCombineFnWithContext<Integer> composedWithContext =
+        CombineFns.compose()
+            .with(
+                new SimpleFunction<Integer, Integer>() {
+                  @Override
+                  public Integer apply(Integer input) {
+                    return input;
+                  }
+                },
+                CombineFnUtil.toFnWithContext(Max.ofIntegers()),
+                maxTag)
+            .with(
+                new SimpleFunction<Integer, Integer>() {
+                  @Override
+                  public Integer apply(Integer input) {
+                    return input;
+                  }
+                },
+                CombineFnUtil.toFnWithContext(
+                    new Combine.CombineFn<Integer, Integer, @Nullable String>() {
+                      @Override
+                      public Integer createAccumulator() {
+                        return 0;
+                      }
+
+                      @Override
+                      public Integer addInput(Integer acc, Integer input) {
+                        return acc;
+                      }
+
+                      @Override
+                      public Integer mergeAccumulators(Iterable<Integer> accs) {
+                        return 0;
+                      }
+
+                      @Override
+                      public @Nullable String extractOutput(Integer acc) {
+                        return null;
+                      }
+                    }),
+                nullTag);
+    Object[] ctxAcc = composedWithContext.createAccumulator(null);
+    composedWithContext.addInput(ctxAcc, 7, null);
+    CoCombineResult ctxResult = composedWithContext.extractOutput(ctxAcc, null);
+    assertEquals(Integer.valueOf(7), ctxResult.get(maxTag));
+    assertNull(ctxResult.get(nullTag));
+    assertThrows(IllegalArgumentException.class, () -> ctxResult.get(missingTag));
   }
 
   private static class DisplayDataCombineFn extends Combine.CombineFn<String, String, String> {

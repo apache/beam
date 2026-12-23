@@ -26,6 +26,39 @@ resource "google_container_cluster" "actions-runner-gke" {
   remove_default_node_pool   = true
 
 }
+
+resource "google_container_node_pool" "system_pool" {
+  count    = var.system_pool != null ? 1 : 0
+  name     = var.system_pool.name
+  cluster  = google_container_cluster.actions-runner-gke.name
+  location = google_container_cluster.actions-runner-gke.location
+  autoscaling {
+    min_node_count = var.system_pool.min_node_count
+    max_node_count = var.system_pool.max_node_count
+  }
+  initial_node_count = var.system_pool.min_node_count
+  management {
+    auto_repair  = true
+    auto_upgrade = true
+  }
+  node_config {
+    disk_size_gb = var.system_pool.disk_size_gb
+    disk_type    = var.system_pool.disk_type
+    machine_type = var.system_pool.machine_type
+    oauth_scopes = [
+      "https://www.googleapis.com/auth/cloud-platform"
+    ]
+    service_account = data.google_service_account.service_account.email
+    tags            = ["actions-runner-pool"]
+  }
+  lifecycle {
+    ignore_changes = [
+      initial_node_count,
+      node_config[0].resource_labels,
+    ]
+  }
+}
+
 resource "google_container_node_pool" "main-actions-runner-pool" {
   name       = "main-pool"
   cluster    = google_container_cluster.actions-runner-gke.name

@@ -38,6 +38,7 @@ from apache_beam.options.value_provider import StaticValueProvider
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
+from apache_beam.transforms.window import IntervalWindow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,6 +142,21 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
     # Check that any temp files are deleted.
     self.assertCountEqual([shard1, shard2], glob.glob(temp_path + '*'))
 
+  def test_final_name_of_window_outside_datetime_range(self):
+    # FixedWindows(60) assigns this window to elements that have the timestamp
+    # of the end of the global window. datetime does not support its year.
+    w = IntervalWindow(9223371950400, 9223371950460)
+    sink = MyFileBasedSink(
+        '/path/to/file',
+        coder=coders.ToBytesCoder(),
+        shard_name_template='-V-SSSSS-of-NNNNN')
+    self.assertEqual(
+        sink._get_final_name(0, 1, w),
+        '/path/to/file-[294247-01-09T04-00-00, 294247-01-09T04-01-00)'
+        '-00000-of-00001')
+    # Must not raise: finalizing a window builds this glob for every template.
+    self.assertIn('*', sink._get_final_name_glob(1, w))
+
   def _write_and_finalize(self, sink):
     init_token, writer_results = self._common_init(sink)
     pre_finalize_results = sink.pre_finalize(init_token, writer_results)
@@ -219,6 +235,31 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
                 temp_path, '-%(shard_num)05d-of-%(num_shards)05d.output'))
     ]
     hc.assert_that(dd.items, hc.contains_inanyorder(*expected_items))
+
+  def test_file_sink_rejects_as_singleton_num_shards(self):
+    pipeline = beam.Pipeline()
+    count = (pipeline | beam.Create([1, 2]) | beam.combiners.Count.Globally())
+    num_shards = beam.pvalue.AsSingleton(count)
+
+    with self.assertRaisesRegex(TypeError, 'num_shards must be an int'):
+      MyFileBasedSink(
+          os.path.join(self._new_tempdir(), 'output'),
+          coder=coders.ToBytesCoder(),
+          num_shards=num_shards)
+
+  def test_file_sink_validates_num_shards(self):
+    def make_sink(count):
+      return MyFileBasedSink(
+          'output', coder=coders.ToBytesCoder(), num_shards=count)
+
+    for count in (True, False, None, '3', 1.5):
+      with self.subTest(count=count):
+        with self.assertRaisesRegex(TypeError, 'num_shards must be an int'):
+          make_sink(count)
+    with self.assertRaisesRegex(ValueError, 'num_shards must be non-negative'):
+      make_sink(-1)
+    self.assertEqual(make_sink(0).num_shards, 0)
+    self.assertEqual(make_sink(3).num_shards, 3)
 
   def test_empty_write(self):
     temp_path = tempfile.NamedTemporaryFile().name

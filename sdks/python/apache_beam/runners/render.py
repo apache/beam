@@ -516,7 +516,7 @@ def run(argv):
 def render_one(options):
   if options.pipeline_proto == '-':
     content = sys.stdin.buffer.read()
-    if content[0] == b'{':
+    if content.lstrip().startswith(b'{'):
       ext = '.json'
     else:
       try:

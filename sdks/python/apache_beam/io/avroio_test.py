@@ -34,9 +34,11 @@ from collections.abc import Sequence
 from typing import Any
 from typing import NamedTuple
 from typing import Optional
+from unittest import mock
 
 import fastavro
 import hamcrest as hc
+import numpy as np
 
 from fastavro.schema import parse_schema
 from fastavro import writer
@@ -52,6 +54,7 @@ from apache_beam.io.avroio import avro_schema_to_beam_schema  # For testing
 from apache_beam.io.avroio import beam_schema_to_avro_schema  # For testing
 from apache_beam.io.avroio import avro_union_type_to_beam_type  # For testing
 from apache_beam.io.avroio import avro_dict_to_beam_row  # For testing
+from apache_beam.io.avroio import avro_value_to_beam_value  # For testing
 from apache_beam.io.avroio import beam_row_to_avro_dict  # For testing
 from apache_beam.io.avroio import _create_avro_sink  # For testing
 from apache_beam.io.filesystems import FileSystems
@@ -68,6 +71,7 @@ from apache_beam.transforms.util import LogElements
 from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.typehints import schemas
+from datetime import date
 from datetime import datetime
 from datetime import time
 from datetime import timedelta
@@ -201,9 +205,20 @@ class AvroBase(object):
             | beam.Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
+  def _assert_field_types(self, fields, expected_types):
+    self.assertEqual({f.name: f.type
+                      for f in fields},
+                     {
+                         name: schemas.typing_to_runner_api(typ)
+                         for (name, typ) in expected_types.items()
+                     })
+
   def test_read_as_rows_with_logical_types(self):
-    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678123, tzinfo=timezone.utc)
+    ts_millis = ts.replace(microsecond=678000)
+    old_ts = datetime(1969, 12, 31, 23, 59, 59, 999000, tzinfo=timezone.utc)
     uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    other_uid = uuid.UUID('87654321-4321-8765-4321-876543218765')
     avro_schema = {
         'type': 'record',
         'name': 'T',
@@ -251,7 +266,7 @@ class AvroBase(object):
     }
     records = [
         {
-            'ts_millis': ts,
+            'ts_millis': ts_millis,
             'ts_micros': ts,
             'day': ts.date(),
             'amount': decimal.Decimal('12.34'),
@@ -259,11 +274,11 @@ class AvroBase(object):
             'time': time(1, 2, 3)
         },
         {
-            'ts_millis': ts,
+            'ts_millis': old_ts,
             'ts_micros': None,
-            'day': ts.date(),
+            'day': old_ts.date(),
             'amount': decimal.Decimal('-0.50'),
-            'id': uid,
+            'id': other_uid,
             'time': time(0, 0)
         },
     ]
@@ -271,7 +286,6 @@ class AvroBase(object):
       path = os.path.join(tmp_dirname, 'logical.avro')
       with open(path, 'wb') as f:
         writer(f, parse_schema(avro_schema), records)
-      expected_ts = Timestamp.from_utc_datetime(ts)
       with TestPipeline() as p:
         readback = (
             p
@@ -285,24 +299,35 @@ class AvroBase(object):
             readback,
             equal_to([
                 (
-                    expected_ts,
-                    expected_ts,
+                    Timestamp.from_utc_datetime(ts_millis),
+                    Timestamp.from_utc_datetime(ts),
                     ts.date(),
                     decimal.Decimal('12.34'),
                     str(uid),
                     time(1, 2, 3)),
                 (
-                    expected_ts,
+                    Timestamp.from_utc_datetime(old_ts),
                     None,
-                    ts.date(),
+                    old_ts.date(),
                     decimal.Decimal('-0.50'),
-                    str(uid),
+                    str(other_uid),
                     time(0, 0)),
             ]))
+    self._assert_field_types(
+        avro_schema_to_beam_schema(avro_schema).fields,
+        {
+            'ts_millis': Timestamp,
+            'ts_micros': Optional[Timestamp],
+            'day': date,
+            'amount': decimal.Decimal,
+            'id': str,
+            'time': Any,
+        })
 
   def test_read_as_rows_with_more_logical_types(self):
     ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
-    local_ts = datetime(2024, 1, 2, 3, 4, 5, 678000)
+    local_ts = datetime(2024, 1, 2, 3, 4, 5, 678123)
+    local_ts_millis = datetime(2024, 1, 2, 3, 4, 5, 678000)
     avro_schema = {
         'type': 'record',
         'name': 'T',
@@ -325,6 +350,14 @@ class AvroBase(object):
                 }
             },
             {
+                'name': 'local_ts_millis',
+                'type': [
+                    'null', {
+                        'type': 'long', 'logicalType': 'local-timestamp-millis'
+                    }
+                ]
+            },
+            {
                 'name': 'time_micros',
                 'type': {
                     'type': 'long', 'logicalType': 'time-micros'
@@ -332,9 +365,9 @@ class AvroBase(object):
             },
             # Not registered in fastavro, so read as a plain long.
             {
-                'name': 'nanos',
+                'name': 'unregistered',
                 'type': {
-                    'type': 'long', 'logicalType': 'timestamp-nanos'
+                    'type': 'long', 'logicalType': 'unregistered-logical-type'
                 }
             },
             # Wrong base type for timestamp-micros, so read as a plain int.
@@ -368,24 +401,27 @@ class AvroBase(object):
             },
         ]
     }
-    records = [{
+    record = {
         'fixed_amount': decimal.Decimal('12.34'),
         'local_ts': local_ts,
+        'local_ts_millis': local_ts_millis,
         'time_micros': time(1, 2, 3, 4),
-        'nanos': 1234567890123,
+        'unregistered': 1234567890123,
         'mismatched': 42,
         'nested': {
             'ts': ts
         },
         'days': [ts.date(), ts.date() + timedelta(days=1)],
-    }]
+    }
+    records = [record, {**record, 'local_ts_millis': None}]
 
     def to_tuple(r):
       return (
           r.fixed_amount,
           r.local_ts,
+          r.local_ts_millis,
           r.time_micros,
-          r.nanos,
+          r.unregistered,
           r.mismatched,
           r.nested.ts,
           list(r.days))
@@ -406,11 +442,81 @@ class AvroBase(object):
             equal_to([(
                 decimal.Decimal('12.34'),
                 DateTime.from_datetime(local_ts),
+                expected_local_ts_millis,
                 time(1, 2, 3, 4),
                 1234567890123,
                 42,
                 Timestamp.from_utc_datetime(ts),
-                [ts.date(), ts.date() + timedelta(days=1)])]))
+                [ts.date(), ts.date() + timedelta(days=1)])
+                      for expected_local_ts_millis in (
+                          DateTime.from_datetime(local_ts_millis), None)]))
+    fields = avro_schema_to_beam_schema(avro_schema).fields
+    self._assert_field_types([f for f in fields if f.name != 'nested'],
+                             {
+                                 'fixed_amount': decimal.Decimal,
+                                 'local_ts': DateTime,
+                                 'local_ts_millis': Optional[DateTime],
+                                 'time_micros': Any,
+                                 'unregistered': np.int64,
+                                 'mismatched': np.int32,
+                                 'days': Sequence[date],
+                             })
+    nested, = [f for f in fields if f.name == 'nested']
+    self._assert_field_types(
+        nested.type.row_type.schema.fields, {'ts': Timestamp})
+
+  def test_read_as_rows_with_top_level_logical_types(self):
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    beam_ts = Timestamp.from_utc_datetime(ts)
+    local_ts = ts.replace(tzinfo=None)
+    uid = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    ts_type = {'type': 'long', 'logicalType': 'timestamp-millis'}
+    for avro_schema, value, expected in [
+        ('string', 'a', 'a'),
+        (ts_type, ts, beam_ts),
+        (['null', ts_type], ts, beam_ts),
+        (['null', ts_type], None, None),
+        ({'type': 'long', 'logicalType': 'local-timestamp-micros'},
+         local_ts,
+         DateTime.from_datetime(local_ts)),
+        ({'type': 'string', 'logicalType': 'uuid'}, uid, str(uid)),
+        ({'type': 'array', 'items': ts_type}, [ts], [beam_ts]),
+        ({'type': 'map', 'values': ts_type}, {'k': ts}, {'k': beam_ts}),
+    ]:
+      with self.subTest(avro_schema=avro_schema, value=value):
+        with tempfile.TemporaryDirectory() as tmp_dirname:
+          path = os.path.join(tmp_dirname, 'top_level.avro')
+          with open(path, 'wb') as f:
+            writer(f, parse_schema(avro_schema), [value])
+          with TestPipeline() as p:
+            readback = (
+                p
+                | avroio.ReadFromAvro(path, as_rows=True)
+                # Reshuffle so that the rows go through the RowCoder.
+                | beam.Reshuffle()
+                | beam.Map(lambda r: r.record))
+            assert_that(readback, equal_to([expected]))
+
+  def test_logical_type_not_decoded_by_fastavro(self):
+    # fastavro < 1.4.8 has no local-timestamp-* readers and returns raw longs.
+    avro_type = {'type': 'long', 'logicalType': 'local-timestamp-micros'}
+    readers = dict(fastavro.read.LOGICAL_READERS)
+    del readers['long-local-timestamp-micros']
+    with mock.patch.object(fastavro.read, 'LOGICAL_READERS', readers):
+      self._assert_field_types(
+          avro_schema_to_beam_schema(avro_type).fields, {'record': np.int64})
+
+  def test_avro_value_to_beam_value_timestamp_types(self):
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    for logical_type in (schemas.MicrosInstant,
+                         schemas.MillisInstant,
+                         schemas.ParameterizedTimestamp):
+      with self.subTest(urn=logical_type.urn()):
+        convert = avro_value_to_beam_value(
+            schema_pb2.FieldType(
+                logical_type=schema_pb2.LogicalType(urn=logical_type.urn())))
+        self.assertEqual(convert(ts), Timestamp.from_utc_datetime(ts))
+        self.assertIsNone(convert(None))
 
   @unittest.skipUnless(
       'fixed-duration' in fastavro.read.LOGICAL_READERS,

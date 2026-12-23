@@ -619,14 +619,13 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     return avro_union_type_to_beam_type(avro_type)
   type_name = avro_type['type']
   logical_key = f"{type_name}-{avro_type.get('logicalType')}"
-  if logical_key in AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES:
+  # Logical types this fastavro version does not decode, and mismatched ones,
+  # stay raw and keep their primitive type.
+  if logical_key in fastavro.read.LOGICAL_READERS:
+    # Any is for the types that have no matching Beam type (time-*,
+    # fixed-duration).
     return schemas.typing_to_runner_api(
-        AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES[logical_key])
-  elif logical_key in fastavro.read.LOGICAL_READERS:
-    # Other logical types fastavro decodes (time-*, fixed-duration) give
-    # Python objects that have no matching Beam type.
-    # Unregistered or mismatched ones stay raw and keep their primitive type.
-    return schemas.typing_to_runner_api(Any)
+        AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES.get(logical_key, Any))
   elif type_name in AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES:
     return schema_pb2.FieldType(
         atomic_type=AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES[type_name])
@@ -666,15 +665,14 @@ def avro_schema_to_beam_schema(
 def avro_dict_to_beam_row(
     avro_schema: _AvroSchemaType,
     beam_schema: schema_pb2.Schema) -> Callable[[Any], Any]:
-  if isinstance(avro_schema, str):
-    return avro_dict_to_beam_row({'type': avro_schema})
-  if avro_schema['type'] == 'record':
+  if isinstance(avro_schema, dict) and avro_schema['type'] == 'record':
     to_row = avro_value_to_beam_value(
         schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=beam_schema)))
   else:
+    convert = avro_value_to_beam_value(beam_schema.fields[0].type)
 
     def to_row(record):
-      return beam.Row(record=record)
+      return beam.Row(record=convert(record))
 
   return beam.typehints.with_output_types(
       schemas.named_tuple_from_schema(beam_schema))(

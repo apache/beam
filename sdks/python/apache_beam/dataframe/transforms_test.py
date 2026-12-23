@@ -17,6 +17,7 @@
 import typing
 import unittest
 import warnings
+from unittest import mock
 
 import pandas as pd
 
@@ -467,6 +468,13 @@ class TransformPartsTest(unittest.TestCase):
           | 'SumB' >> beam.CombineGlobally(sum),
           equal_to([sB.sum()]),
           label='CheckValuesB')
+
+  def test_total_memory_usage_attribute_error(self):
+    df = pd.DataFrame({'a': [1, 2, 3]})
+    with mock.patch.object(pd.DataFrame,
+                           'memory_usage',
+                           side_effect=AttributeError('no memory_usage')):
+      self.assertEqual(transforms._total_memory_usage(df), float('inf'))
 
 
 if __name__ == '__main__':
