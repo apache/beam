@@ -56,6 +56,11 @@ public enum NexmarkSuite {
   private static List<NexmarkConfiguration> smoke() {
     List<NexmarkConfiguration> configurations = new ArrayList<>();
     for (NexmarkQueryName query : NexmarkQueryName.values()) {
+      if (query == NexmarkQueryName.NEW_KEY_WINDOWS
+          || query == NexmarkQueryName.EARLY_LATE_ACCUMULATING
+          || query == NexmarkQueryName.MIXED_STATE_SIZE) {
+        continue;
+      }
       NexmarkConfiguration configuration = NexmarkConfiguration.DEFAULT.copy();
       configuration.query = query;
       configuration.numEvents = 100_000;

@@ -48,7 +48,13 @@ public enum NexmarkQueryName {
 
   // Other non-numbered queries
   BOUNDED_SIDE_INPUT_JOIN(13),
-  SESSION_SIDE_INPUT_JOIN(14);
+  SESSION_SIDE_INPUT_JOIN(14),
+
+  // Streaming state-access benchmark queries (excluded from
+  // NexmarkSuite.smoke/stress/fullThrottle).
+  NEW_KEY_WINDOWS(17),
+  EARLY_LATE_ACCUMULATING(18),
+  MIXED_STATE_SIZE(19);
 
   private @Nullable Integer number;
 
