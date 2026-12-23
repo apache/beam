@@ -378,6 +378,69 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       )
       self.assertEqual(run_id, 4002)
 
+  def test_get_last_run_id_handles_inplace_rerun_of_failed_run(self):
+    failed_run = {
+        "id": 4001,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-23T13:00:00Z",
+    }
+    rerun_in_progress = {
+        "id": 4001,
+        "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": None,
+        "created_at": "2026-12-23T13:00:00Z",
+    }
+    with mock.patch.object(
+        dl, "find_dispatch_run_by_metadata", side_effect=[failed_run, rerun_in_progress]
+    ), mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+        mock.patch.object(dl.time, "sleep"):
+      run_id = dl.get_last_run_id(
+          999,
+          "apache/beam",
+          "v2.79.0-RC1",
+          "abc123",
+          "tok",
+          poll_timeout_seconds=30,
+          poll_interval_seconds=1,
+      )
+      self.assertEqual(run_id, 4001)
+
+  def test_get_last_run_id_polls_past_intermediate_cancelled_run(self):
+    cancelled_mid_poll = {
+        "id": 4002,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "created_at": "2026-12-23T13:30:00Z",
+    }
+    active_run = {
+        "id": 4003,
+        "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": None,
+        "created_at": "2026-12-23T14:00:00Z",
+    }
+    with mock.patch.object(
+        dl,
+        "find_dispatch_run_by_metadata",
+        side_effect=[None, cancelled_mid_poll, active_run],
+    ), mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
+        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+        mock.patch.object(dl.time, "sleep"):
+      run_id = dl.get_last_run_id(
+          999,
+          "apache/beam",
+          "v2.79.0-RC1",
+          "abc123",
+          "tok",
+          poll_timeout_seconds=30,
+          poll_interval_seconds=1,
+      )
+      self.assertEqual(run_id, 4003)
+
   def test_get_last_run_id_toctou_final_check_finds_just_completed_run(self):
     completed_run = {
         "id": 5001,
@@ -402,8 +465,14 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
       self.assertEqual(run_id, 5001)
 
   def test_get_last_run_id_timeout_with_active_run_does_not_suggest_retrigger(self):
-    with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
-        mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
+    failed_prior = {
+        "id": 4010,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-23T13:00:00Z",
+    }
+    with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=failed_prior), \
         mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
         mock.patch.object(dl.time, "time", side_effect=[0, 5, 31]), \
         mock.patch.object(dl.time, "sleep"):
@@ -417,9 +486,13 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             poll_timeout_seconds=30,
             poll_interval_seconds=5,
         )
-      self.assertIn("Timed out", str(ctx.exception))
-      self.assertIn("Do not re-trigger", str(ctx.exception))
-      self.assertNotIn("gh workflow run", str(ctx.exception))
+      msg = str(ctx.exception)
+      self.assertIn("Timed out", msg)
+      self.assertIn("#4010", msg)
+      self.assertIn("conclusion='failure'", msg)
+      self.assertIn("https://github.com/apache/beam/actions/runs/4010", msg)
+      self.assertIn("only trigger a new run if no active master dispatch for RC_TAG=v2.79.0-RC1", msg)
+      self.assertNotIn("gh workflow run", msg)
 
   def test_get_last_run_id_raises_actionable_error_when_no_active_run(self):
     with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
@@ -476,19 +549,40 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
           7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
       )
 
-    # Missing metadata artifact fails closed
-    with mock.patch.object(
-        dl,
-        "request_url",
-        return_value={
-            "total_count": 1,
-            "artifacts": [{"name": "rc-metadata-v2.79.0-RC2-def456", "expired": False}],
-        },
-    ):
-      with self.assertRaises(ValueError):
-        dl.validate_overridden_run_metadata(
-            7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
-        )
+    # Missing or expired metadata artifact fails closed
+    for bad_artifacts in [
+        [{"name": "rc-metadata-v2.79.0-RC2-def456", "expired": False}],
+        [{"name": "rc-metadata-v2.79.0-RC1-abc123", "expired": True}],
+    ]:
+      with mock.patch.object(
+          dl,
+          "request_url",
+          return_value={"total_count": 1, "artifacts": bad_artifacts},
+      ):
+        with self.assertRaises(ValueError):
+          dl.validate_overridden_run_metadata(
+              7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+          )
+
+    # Valid legacy push-on-tag override succeeds and skips metadata artifact lookup
+    valid_legacy_push = {
+        "id": 7002,
+        "workflow_id": 999,
+        "event": "push",
+        "head_branch": "v2.79.0-RC1",
+        "head_sha": "abc123",
+        "head_repository": {"full_name": "apache/beam"},
+    }
+    with mock.patch.object(dl, "get_single_workflow_run_data", return_value=valid_legacy_push):
+      push_data = dl.validate_overridden_run(
+          7002, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+      self.assertEqual(push_data["id"], 7002)
+    with mock.patch.object(dl, "request_url") as req_mock:
+      dl.validate_overridden_run_metadata(
+          7002, valid_legacy_push, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
+      )
+      req_mock.assert_not_called()
 
     # Wrong workflow_id, wrong branch, fork repo, or PR event fail closed
     for bad_run in [

@@ -99,6 +99,10 @@ jobs:
           RC_TAG: ${{ inputs.RC_TAG }}
         run: |
           if [[ -z "${RC_TAG}" ]]; then
+            if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              echo "::error::Do not dispatch build_wheels.yml from tag '${GITHUB_REF}'. Dispatch from 'master' with RC_TAG=${GITHUB_REF#refs/tags/} instead."
+              exit 1
+            fi
             echo "ref=" >> "${GITHUB_OUTPUT}"
             echo "tag=${GITHUB_REF#refs/*/}" >> "${GITHUB_OUTPUT}"
           elif [[ "${RC_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then

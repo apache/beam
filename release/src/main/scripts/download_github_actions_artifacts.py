@@ -288,11 +288,9 @@ def get_last_run_id(
     last_run = find_legacy_push_run(
         workflow_id, repo_url, rc_tag, release_commit, github_token)
 
-  stale_run_id = (
-      last_run.get("id") if _is_completed_unsuccessful(last_run) else None)
   timed_out_with_active_run = False
 
-  if (last_run is None or stale_run_id is not None) and poll_timeout_seconds > 0:
+  if (last_run is None or _is_completed_unsuccessful(last_run)) and poll_timeout_seconds > 0:
     deadline = time.time() + poll_timeout_seconds
     while True:
       if not has_active_master_dispatch_run(workflow_id, repo_url, github_token):
@@ -300,8 +298,7 @@ def get_last_run_id(
         # between the previous metadata lookup and has_active_master_dispatch_run().
         candidate = find_dispatch_run_by_metadata(
             workflow_id, repo_url, rc_tag, release_commit, github_token)
-        if candidate is not None and (
-            stale_run_id is None or candidate.get("id") != stale_run_id):
+        if candidate is not None:
           last_run = candidate
         break
 
@@ -309,10 +306,9 @@ def get_last_run_id(
       if remaining <= 0:
         candidate = find_dispatch_run_by_metadata(
             workflow_id, repo_url, rc_tag, release_commit, github_token)
-        if candidate is not None and (
-            stale_run_id is None or candidate.get("id") != stale_run_id):
+        if candidate is not None:
           last_run = candidate
-        else:
+        if last_run is None or _is_completed_unsuccessful(last_run):
           timed_out_with_active_run = True
         break
 
@@ -323,19 +319,29 @@ def get_last_run_id(
       time.sleep(min(poll_interval_seconds, remaining))
       candidate = find_dispatch_run_by_metadata(
           workflow_id, repo_url, rc_tag, release_commit, github_token)
-      if candidate is not None and (
-          stale_run_id is None or candidate.get("id") != stale_run_id):
+      if candidate is not None:
         last_run = candidate
-        break
+        if not _is_completed_unsuccessful(candidate):
+          break
 
   if timed_out_with_active_run:
+    prior_run_note = ""
+    if last_run is not None and last_run.get("id") is not None:
+      prior_id = last_run["id"]
+      prior_url = GH_WEB_URL_WORKLOW_RUN_FMT.format(
+          repo_url=repo_url, run_id=prior_id)
+      prior_run_note = (
+          f" Latest matching run was #{prior_id} "
+          f"(conclusion={last_run.get('conclusion')!r}, {prior_url})."
+      )
     raise Exception(
-        f"Timed out after {poll_timeout_seconds}s waiting for an active master "
-        f"workflow_dispatch run of build_wheels.yml to upload metadata for RC tag "
-        f"{rc_tag} (commit {release_commit}). Do not re-trigger build_wheels.yml "
-        f"(which would cancel the in-progress run); check "
-        f"https://github.com/{repo_url}/actions/workflows/build_wheels.yml and "
-        f"retry or pass --run-id <RUN_ID> once the run is ready."
+        f"Timed out after {poll_timeout_seconds}s while an active master "
+        f"workflow_dispatch run of build_wheels.yml was running without "
+        f"an active/successful run for RC tag {rc_tag} (commit {release_commit})."
+        f"{prior_run_note} Check https://github.com/{repo_url}/actions/workflows/build_wheels.yml; "
+        f"only trigger a new run if no active master dispatch for RC_TAG={rc_tag} "
+        f"is in progress (re-triggering for the same RC_TAG cancels the in-progress run), "
+        f"or retry / pass --run-id <RUN_ID> once ready."
     )
 
   if last_run is None:
