@@ -60,12 +60,19 @@ jobs:
         env:
           INPUT_REF: ${{ inputs.REF }}
         run: |
-          if [[ -z "${INPUT_REF}" || "${INPUT_REF}" == "master" ]]; then
+          if [[ -z "${INPUT_REF}" ]]; then
             echo "ref=" >> "${GITHUB_OUTPUT}"
+          elif [[ "${INPUT_REF}" == "master" ]]; then
+            if [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
+              echo "ref=" >> "${GITHUB_OUTPUT}"
+            else
+              echo "ref=refs/heads/master" >> "${GITHUB_OUTPUT}"
+            fi
           elif [[ "${INPUT_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC00$ ]]; then
-            echo "ref=${INPUT_REF}" >> "${GITHUB_OUTPUT}"
+            echo "ref=refs/tags/${INPUT_REF}" >> "${GITHUB_OUTPUT}"
           else
-            echo "::error::Invalid REF '${INPUT_REF}'. Expected 'master' (or empty) or a branch-cut tag matching 'vX.Y.Z-RC00'."
+            SAFE_REF="${INPUT_REF//[$'\r\n']/ }"
+            printf "::error::Invalid REF '%s'. Expected 'master' (or empty) or a branch-cut tag matching 'vX.Y.Z-RC00'.\n" "${SAFE_REF}"
             exit 1
           fi
       - uses: actions/checkout@v7
