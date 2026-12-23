@@ -5069,7 +5069,7 @@ schemas. One way to do this is by using the `Convert` transform, as follows.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). To extract a single field, map to that field and annotate the output type. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses and `value_rows` is a `PCollection` of single-field rows:
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). Register the dataclass with `beam.coders.registry.register_row(...)` as well so its input uses `RowCoder`. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -5104,6 +5104,7 @@ def to_purchase_pojo(row: Purchase) -> PurchasePojo:
 
 pojo_purchases = purchases | beam.Map(to_purchase_pojo)
 
+@beam.coders.registry.register_row
 @dataclasses.dataclass
 class PurchaseRecord:
   user_id: str
@@ -5119,7 +5120,6 @@ purchase_rows = purchase_dataclasses | beam.Map(
         shipping_address=row.shipping_address,
         cost_cents=row.cost_cents,
         transactions=row.transactions))
-longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
 {{< /highlight >}}
 
 {{< highlight go >}}
@@ -5165,18 +5165,22 @@ unboxing the row. For example, given a schema with a single INT64 field, the fol
 `PCollection<Long>`
 {{< /paragraph >}}
 
-{{< highlight java >}}
-PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
-{{< /highlight >}}
-
-{{< paragraph class="language-java">}}
-In all cases, type checking is done at pipeline graph construction, and if the types do not match the schema then the
-pipeline will fail to launch.
+{{< paragraph class="language-py" >}}
+In the Python SDK, extract a single field by mapping to that field and annotating the output type. For example, if
+`value_rows` is a `PCollection` of single-field rows:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
 For a schema'd struct, a `beam.ParDo` that returns a single field extracts that field, for example:
 {{< /paragraph >}}
+
+{{< highlight java >}}
+PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
+{{< /highlight >}}
+
+{{< highlight py >}}
+longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
+{{< /highlight >}}
 
 {{< highlight go >}}
 func extractCost(p Purchase) int64 {
@@ -5189,6 +5193,11 @@ func init() {
 
 costs := beam.ParDo(s, extractCost, purchases)
 {{< /highlight >}}
+
+{{< paragraph class="language-java">}}
+In all cases, type checking is done at pipeline graph construction, and if the types do not match the schema then the
+pipeline will fail to launch.
+{{< /paragraph >}}
 
 #### 6.6.3. Schemas in ParDo
 
