@@ -63,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          sparse-checkout: scripts/ci
           persist-credentials: false
       - name: "Check are GCP variables set"
         run: "./scripts/ci/ci_check_are_gcp_variables_set.sh"

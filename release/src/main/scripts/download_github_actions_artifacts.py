@@ -247,7 +247,7 @@ def has_active_master_dispatch_run(workflow_id, repo_url, github_token):
       github_token,
       params={
           "event": "workflow_dispatch",
-          "per_page": 10,
+          "per_page": 100,
       },
   )
   runs = safe_get(data, "workflow_runs", url)
@@ -278,7 +278,7 @@ def get_last_run_id(
     rc_tag,
     release_commit,
     github_token,
-    poll_timeout_seconds=180,
+    poll_timeout_seconds=420,
     poll_interval_seconds=10):
   """
   Gets id of last build_wheels.yml master workflow_dispatch run for the given
@@ -341,7 +341,8 @@ def get_last_run_id(
         f"an active/successful run for RC tag {rc_tag} (commit {release_commit})."
         f"{prior_run_note} Check https://github.com/{repo_url}/actions/workflows/build_wheels.yml; "
         f"only trigger a new run if no active master dispatch for RC_TAG={rc_tag} "
-        f"is in progress (re-triggering for the same RC_TAG cancels the in-progress run), "
+        f"is in progress (same-user re-triggers for the same RC_TAG cancel the "
+        f"in-progress run, while a different user starts a duplicate run), "
         f"or retry / pass --run-id <RUN_ID> once ready."
     )
 
