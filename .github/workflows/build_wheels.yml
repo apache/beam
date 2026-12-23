@@ -24,21 +24,21 @@ on:
     - cron: '10 2 * * *'
   push:
     branches: ['master', 'release-*']
-    tags: 'v*'
     paths: ['sdks/python/**', 'model/**', 'release/**']
   pull_request:
     branches: ['master', 'release-*']
     paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
   workflow_dispatch:
+    inputs:
+      RC_TAG:
+        description: 'Optional RC tag to build wheels for (e.g. v2.79.0-RC1). Leave empty for master.'
+        required: false
+        default: ''
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
+  group: '${{ github.workflow }} @ ${{ inputs.RC_TAG || github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
   cancel-in-progress: true
-
-env:
-  # Use github.* context; workflow env is not bash-evaluated.
-  GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ github.ref_name }}/${{ github.sha }}-${{ github.run_id }}/"
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
   check_env_variables:
     timeout-minutes: 5
     name: "Check environment variables"
-    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') && 'release' || 'main' }}"]
     env:
       EVENT_NAME: ${{ github.event_name }}
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: true
+          persist-credentials: false
       - name: "Check are GCP variables set"
         run: "./scripts/ci/ci_check_are_gcp_variables_set.sh"
         id: check_gcp_variables
@@ -85,40 +85,76 @@ jobs:
           echo "py-versions-full=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
 
   build_source:
-    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') && 'release' || 'main' }}"]
     name: Build python source distribution
     outputs:
       is_rc: ${{ steps.is_rc.outputs.is_rc }}
       rc_num: ${{ steps.get_rc_version.outputs.RC_NUM }}
+      tag: ${{ steps.resolve_ref.outputs.tag }}
+      commit: ${{ steps.get_commit.outputs.commit }}
     steps:
+      - name: Resolve checkout ref
+        id: resolve_ref
+        env:
+          RC_TAG: ${{ inputs.RC_TAG }}
+        run: |
+          if [[ -z "${RC_TAG}" ]]; then
+            echo "ref=" >> "${GITHUB_OUTPUT}"
+            echo "tag=${GITHUB_REF#refs/*/}" >> "${GITHUB_OUTPUT}"
+          elif [[ "${RC_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then
+            echo "ref=refs/tags/${RC_TAG}" >> "${GITHUB_OUTPUT}"
+            echo "tag=${RC_TAG}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::Invalid RC_TAG '${RC_TAG}'. Expected empty or an RC tag matching 'vX.Y.Z-RC<N>' (e.g. v2.79.0-RC1)."
+            exit 1
+          fi
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          persist-credentials: true
+          ref: ${{ steps.resolve_ref.outputs.ref }}
+          persist-credentials: false
+      - name: Record checked-out commit
+        id: get_commit
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
       - name: Install python
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Get tag
-        id: get_tag
-        run: |
-          echo "TAG=${GITHUB_REF#refs/*/}" >> $GITHUB_OUTPUT
       - name: Check whether an -RC tag was applied to the commit.
         id: is_rc
-        run: |
-          echo ${STEPS_GET_TAG_OUTPUTS_TAG} > temp
-          OUTPUT=$( if  grep -e '-RC.' -q temp; then echo 1; else echo 0; fi)
-          echo "is_rc=$OUTPUT" >> $GITHUB_OUTPUT
         env:
-          STEPS_GET_TAG_OUTPUTS_TAG: ${{ steps.get_tag.outputs.TAG }}
+          TAG: ${{ steps.resolve_ref.outputs.tag }}
+        run: |
+          if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then
+            echo "is_rc=1" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_rc=0" >> "${GITHUB_OUTPUT}"
+          fi
       - name: Get RELEASE_VERSION and RC_NUM
         if: steps.is_rc.outputs.is_rc == 1
         id: get_rc_version
+        env:
+          TAG: ${{ steps.resolve_ref.outputs.tag }}
         run: |
-          RC_NUM=$(sed -n "s/^.*-RC\([0-9]*\)/\1/p" temp)
-          RELEASE_VERSION=$(sed -n "s/^v\(.*\)-RC[0-9]/\1/p" temp)
-          echo "RC_NUM=$RC_NUM" >> $GITHUB_OUTPUT
-          echo "RELEASE_VERSION=$RELEASE_VERSION" >> $GITHUB_OUTPUT
+          RC_NUM="${TAG##*-RC}"
+          RELEASE_VERSION="${TAG#v}"
+          RELEASE_VERSION="${RELEASE_VERSION%-RC*}"
+          echo "RC_NUM=${RC_NUM}" >> "${GITHUB_OUTPUT}"
+          echo "RELEASE_VERSION=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Write RC metadata
+        if: steps.is_rc.outputs.is_rc == 1
+        env:
+          RC_TAG: ${{ steps.resolve_ref.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.get_commit.outputs.commit }}
+        run: |
+          printf '{"rc_tag":"%s","release_commit":"%s"}\n' "${RC_TAG}" "${RELEASE_COMMIT}" > "${RUNNER_TEMP}/rc_metadata.json"
+      - name: Upload RC metadata artifact
+        if: steps.is_rc.outputs.is_rc == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: rc-metadata-${{ steps.resolve_ref.outputs.tag }}-${{ steps.get_commit.outputs.commit }}
+          path: ${{ runner.temp }}/rc_metadata.json
       - name: Build source
         working-directory: ./sdks/python
         run: pip install -U build && python -m build --sdist
@@ -199,18 +235,23 @@ jobs:
       - build_source
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, release]
-    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    env:
+      GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ needs.build_source.outputs.tag }}/${{ needs.build_source.outputs.commit }}-${{ github.run_id }}/"
     steps:
       - name: Remove existing files on GCS bucket
-        run: gcloud storage rm -r ${GCP_PATH} || true
+        run: gcloud storage rm -r "${GCP_PATH}" || true
 
   upload_source_to_gcs:
     name: Upload python source distribution to GCS bucket
     needs:
+      - build_source
       - prepare_gcs
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, release]
-    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    env:
+      GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ needs.build_source.outputs.tag }}/${{ needs.build_source.outputs.commit }}-${{ github.run_id }}/"
     steps:
       - name: Download compressed sources from artifacts
         uses: actions/download-artifact@v8
@@ -218,7 +259,7 @@ jobs:
           name: source_zip
           path: source/
       - name: Copy sources to GCS bucket
-        run: gcloud storage cp -r --predefined-acl=publicRead source/* ${GCP_PATH}
+        run: gcloud storage cp -r --predefined-acl=publicRead source/* "${GCP_PATH}"
 
   build_wheels:
     name: Build python wheels on ${{ matrix.os_python.arch }} for ${{ matrix.os_python.os }}
@@ -231,7 +272,7 @@ jobs:
       fail-fast: false
       matrix:
         os_python: [
-          {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
+          {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') && 'release' || 'main' }}"], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
           {"os": "macos-15", "runner": "macos-15", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
           {"os": "windows-latest", "runner": "windows-latest", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
           {"os": "ubuntu-24.04", "runner": "ubuntu-24.04-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64", cibw_archs: "auto" }
@@ -295,10 +336,15 @@ jobs:
   upload_wheels_to_gcs:
     name: Upload wheels to GCS bucket
     needs:
+      - build_source
       - build_wheels
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, release]
-    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    env:
+      GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ needs.build_source.outputs.tag }}/${{ needs.build_source.outputs.commit }}-${{ github.run_id }}/"
+      BUILT_TAG: ${{ needs.build_source.outputs.tag }}
+      BUILT_COMMIT: ${{ needs.build_source.outputs.commit }}
     steps:
     - name: Download wheels from artifacts
       uses: actions/download-artifact@v8
@@ -307,7 +353,7 @@ jobs:
         merge-multiple: true
         path: wheelhouse/
     - name: Copy wheels to GCS bucket
-      run: gcloud storage cp -r --predefined-acl=publicRead wheelhouse/* ${GCP_PATH}
+      run: gcloud storage cp -r --predefined-acl=publicRead wheelhouse/* "${GCP_PATH}"
     - name: Create github action information file on GCS bucket
       run: |
         cat > github_action_info <<EOF
@@ -320,22 +366,27 @@ jobs:
         GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME
         GITHUB_SHA=$GITHUB_SHA
         GITHUB_REF=$GITHUB_REF
+        BUILT_TAG=$BUILT_TAG
+        BUILT_COMMIT=$BUILT_COMMIT
         # only for forked repositiories
         GITHUB_HEAD_REF=$GITHUB_HEAD_REF
         GITHUB_BASE_REF=$GITHUB_BASE_REF
         EOF
         echo $(cat github_action_info)
-        gcloud storage cp --predefined-acl=publicRead github_action_info ${GCP_PATH}
+        gcloud storage cp --predefined-acl=publicRead github_action_info "${GCP_PATH}"
     - name: Upload GitHub event file to GCS bucket
-      run: gcloud storage cp --predefined-acl=publicRead ${GITHUB_EVENT_PATH} ${GCP_PATH}
+      run: gcloud storage cp --predefined-acl=publicRead "${GITHUB_EVENT_PATH}" "${GCP_PATH}"
 
   list_files_on_gcs:
     name: List files on Google Cloud Storage Bucket
     needs:
+     - build_source
      - upload_wheels_to_gcs
      - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, release]
-    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    env:
+      GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ needs.build_source.outputs.tag }}/${{ needs.build_source.outputs.commit }}-${{ github.run_id }}/"
     steps:
     - name: List file on Google Cloud Storage Bucket
       run: gcloud storage ls "${GCP_PATH}*"
@@ -349,7 +400,7 @@ jobs:
       - build_wheels
     runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 60
-    if: github.repository_owner == 'apache' && github.event_name == 'schedule'
+    if: github.repository_owner == 'apache' && github.event_name == 'schedule' && github.ref == 'refs/heads/master'
     steps:
       - name: Checkout code on master branch
         uses: actions/checkout@v7

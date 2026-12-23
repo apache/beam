@@ -32,13 +32,16 @@ import requests
 GH_API_URL_WORKLOW_FMT = "https://api.github.com/repos/{repo_url}/actions/workflows/build_wheels.yml"
 GH_API_URL_WORKFLOW_RUNS_FMT = "https://api.github.com/repos/{repo_url}/actions/workflows/{workflow_id}/runs?branch={ref}"
 GH_API_URL_WORKFLOW_RUN_FMT = "https://api.github.com/repos/{repo_url}/actions/runs/{run_id}"
+GH_API_URL_REPO_ARTIFACTS_FMT = "https://api.github.com/repos/{repo_url}/actions/artifacts"
 GH_WEB_URL_WORKLOW_RUN_FMT = "https://github.com/{repo_url}/actions/runs/{run_id}"
+RC_METADATA_ARTIFACT_FMT = "rc-metadata-{rc_tag}-{release_commit}"
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending")
 
 
 def parse_arguments():
   """
   Gets all neccessary data from the user by parsing arguments or asking for input.
-  Return: github_token, user_github_id, repo_url, rc_tag, release_commit, artifacts_dir, rc_number
+  Return: github_token, repo_url, rc_tag, release_commit, artifacts_dir, rc_number, skip_prompts, run_id
   """
   parser = argparse.ArgumentParser(
       description=
@@ -51,12 +54,13 @@ def parse_arguments():
   parser.add_argument("--artifacts_dir", required=True)
   parser.add_argument("--rc_number", required=False, default="")
   parser.add_argument("--yes", required=False, default=False)
+  parser.add_argument("--run-id", required=False, default=None, type=int)
 
   args = parser.parse_args()
   github_token = get_github_token(args.github_token_var)
 
   print("You passed following arguments:")
-  pprint.pprint({**vars(args), **{"github_token": github_token}})
+  pprint.pprint({**vars(args), **{"github_token": "***" if github_token else ""}})
 
   if not args.yes and not get_yes_or_no_answer("Do you want to continue?"):
     print("You said NO. Quitting ...")
@@ -69,8 +73,18 @@ def parse_arguments():
     else os.path.abspath(args.artifacts_dir)
   rc_number = args.rc_number
   skip_prompts = args.yes
+  run_id = args.run_id
 
-  return github_token, repo_url, rc_tag, release_commit, artifacts_dir, rc_number, skip_prompts
+  return (
+      github_token,
+      repo_url,
+      rc_tag,
+      release_commit,
+      artifacts_dir,
+      rc_number,
+      skip_prompts,
+      run_id,
+  )
 
 
 def get_github_token(github_token_var):
@@ -133,12 +147,67 @@ def get_single_workflow_run_data(run_id, repo_url, github_token):
   return request_url(url, github_token)
 
 
-def get_last_run_id(
+def find_dispatch_run_by_metadata(
     workflow_id, repo_url, rc_tag, release_commit, github_token):
-  """
-  Gets id of last run for given workflow, repo, branch and commit.
-  Raises exception when no run found.
-  """
+  """Finds the latest master workflow_dispatch run matching rc-metadata-<tag>-<commit>."""
+  artifact_name = RC_METADATA_ARTIFACT_FMT.format(
+      rc_tag=rc_tag, release_commit=release_commit)
+  url = GH_API_URL_REPO_ARTIFACTS_FMT.format(repo_url=repo_url)
+  data = request_url(
+      url,
+      github_token,
+      params={
+          "name": artifact_name,
+          "per_page": 100,
+      },
+  )
+  artifacts = safe_get(data, "artifacts", url)
+
+  candidate_run_ids = []
+  seen = set()
+  for artifact in artifacts:
+    if artifact.get("expired", False):
+      continue
+    wf_run = artifact.get("workflow_run") or {}
+    run_id = wf_run.get("id")
+    if not run_id or run_id in seen:
+      continue
+    if wf_run.get("head_branch") != "master":
+      continue
+    repo_id = wf_run.get("repository_id")
+    head_repo_id = wf_run.get("head_repository_id")
+    if repo_id is not None and head_repo_id is not None and repo_id != head_repo_id:
+      continue
+    seen.add(run_id)
+    candidate_run_ids.append(run_id)
+
+  matching_runs = []
+  for run_id in candidate_run_ids:
+    run_data = get_single_workflow_run_data(run_id, repo_url, github_token)
+    if run_data.get("workflow_id") != workflow_id:
+      continue
+    if run_data.get("event") != "workflow_dispatch":
+      continue
+    if run_data.get("head_branch") != "master":
+      continue
+    head_repo_name = (run_data.get("head_repository") or {}).get("full_name")
+    if head_repo_name and head_repo_name.lower() != repo_url.lower():
+      continue
+    matching_runs.append(run_data)
+
+  if not matching_runs:
+    return None
+
+  matching_runs.sort(
+      key=lambda w: dateutil.parser.parse(w["created_at"]),
+      reverse=True,
+  )
+  return matching_runs[0]
+
+
+def find_legacy_push_run(
+    workflow_id, repo_url, rc_tag, release_commit, github_token):
+  """Fallback for RC tags built via legacy push-on-tag trigger."""
   url = GH_API_URL_WORKFLOW_RUNS_FMT.format(
       repo_url=repo_url, workflow_id=workflow_id, ref=rc_tag)
   data = request_url(
@@ -149,27 +218,82 @@ def get_last_run_id(
       },
   )
   runs = safe_get(data, "workflow_runs", url)
-
   filtered_commit_runs = [
       r for r in runs if r.get("head_sha", "") == release_commit
   ]
-
   if not filtered_commit_runs:
-    workflow_run_web_url = GH_API_URL_WORKFLOW_RUNS_FMT.format(
-        repo_url=repo_url, workflow_id=workflow_id, ref=rc_tag)
-    raise Exception(
-        f"No runs for workflow (tag {rc_tag}, commit {release_commit}). Verify at {workflow_run_web_url}"
-    )
+    return None
 
-  sorted_runs = sorted(
-      filtered_commit_runs,
+  filtered_commit_runs.sort(
       key=lambda w: dateutil.parser.parse(w["created_at"]),
       reverse=True,
   )
-  last_run = sorted_runs[0]
+  return filtered_commit_runs[0]
+
+
+def has_active_master_dispatch_run(workflow_id, repo_url, github_token):
+  """Returns True if build_wheels.yml has an active workflow_dispatch run on master."""
+  url = GH_API_URL_WORKFLOW_RUNS_FMT.format(
+      repo_url=repo_url, workflow_id=workflow_id, ref="master")
+  data = request_url(
+      url,
+      github_token,
+      params={
+          "event": "workflow_dispatch",
+          "per_page": 10,
+      },
+  )
+  runs = safe_get(data, "workflow_runs", url)
+  return any(r.get("status") in ACTIVE_RUN_STATUSES for r in runs)
+
+
+def get_last_run_id(
+    workflow_id,
+    repo_url,
+    rc_tag,
+    release_commit,
+    github_token,
+    poll_timeout_seconds=180,
+    poll_interval_seconds=10):
+  """
+  Gets id of last build_wheels.yml run for the given RC tag and commit.
+  Prefers workflow_dispatch runs on master (matched via rc-metadata-<tag>-<commit>),
+  falls back to legacy tag-push runs, and polls briefly if a master dispatch is still
+  starting up before its metadata artifact is uploaded.
+  """
+  last_run = find_dispatch_run_by_metadata(
+      workflow_id, repo_url, rc_tag, release_commit, github_token)
+
+  if last_run is None:
+    last_run = find_legacy_push_run(
+        workflow_id, repo_url, rc_tag, release_commit, github_token)
+
+  if last_run is None and poll_timeout_seconds > 0:
+    deadline = time.time() + poll_timeout_seconds
+    while time.time() < deadline and has_active_master_dispatch_run(
+        workflow_id, repo_url, github_token):
+      print(
+          f"Waiting for active master workflow_dispatch run of build_wheels.yml "
+          f"to upload metadata for {rc_tag} ({release_commit})..."
+      )
+      time.sleep(poll_interval_seconds)
+      last_run = find_dispatch_run_by_metadata(
+          workflow_id, repo_url, rc_tag, release_commit, github_token)
+      if last_run is not None:
+        break
+
+  if last_run is None:
+    raise Exception(
+        f"No build_wheels.yml run found for RC tag {rc_tag} (commit {release_commit}). "
+        f"Trigger build_wheels.yml from master with RC_TAG={rc_tag}: "
+        f"`gh workflow run build_wheels.yml --repo {repo_url} --ref master -f RC_TAG={rc_tag}` "
+        f"or check https://github.com/{repo_url}/actions/workflows/build_wheels.yml"
+    )
+
   last_run_id = safe_get(last_run, "id")
   print(
-      f"Found last run. SHA: {release_commit}, created_at: '{last_run['created_at']}', id: {last_run_id}"
+      f"Found last run. Event: {last_run.get('event')}, RC: {rc_tag}, "
+      f"SHA: {release_commit}, created_at: '{last_run['created_at']}', id: {last_run_id}"
   )
   workflow_run_web_url = GH_WEB_URL_WORKLOW_RUN_FMT.format(
       repo_url=repo_url, run_id=last_run_id)
@@ -334,12 +458,14 @@ if __name__ == "__main__":
       artifacts_dir,
       rc_number,
       skip_prompts,
+      run_id,
   ) = parse_arguments()
 
   try:
-    workflow_id = get_build_wheels_workflow_id(repo_url, github_token)
-    run_id = get_last_run_id(
-        workflow_id, repo_url, rc_tag, release_commit, github_token)
+    if run_id is None:
+      workflow_id = get_build_wheels_workflow_id(repo_url, github_token)
+      run_id = get_last_run_id(
+          workflow_id, repo_url, rc_tag, release_commit, github_token)
     validate_run(run_id, repo_url, github_token)
     prepare_directory(artifacts_dir, skip_prompts)
     fetch_github_artifacts(run_id, repo_url, artifacts_dir, github_token, rc_number)
