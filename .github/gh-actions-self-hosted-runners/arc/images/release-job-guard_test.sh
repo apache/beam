@@ -102,13 +102,44 @@ ALLOWLISTED_WORKFLOWS=(
   "republish_released_docker_containers.yml"
 )
 
-# Verify every allowlisted workflow file actually exists in the repository
-for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
+# Verify release-job-guard.sh allowlist matches ALLOWLISTED_WORKFLOWS (no drift)
+mapfile -t GUARD_WORKFLOWS < <(
+  grep -oE '"apache/beam/\.github/workflows/[^"@]+@refs/heads/master"' "${GUARD}" \
+    | sed -E 's|^"apache/beam/\.github/workflows/([^"@]+)@refs/heads/master"$|\1|' \
+    | sort -u
+)
+mapfile -t EXPECTED_WORKFLOWS < <(printf '%s\n' "${ALLOWLISTED_WORKFLOWS[@]}" | sort -u)
+
+if [[ "${#GUARD_WORKFLOWS[@]}" -eq 0 ]]; then
+  echo "FAIL: failed to extract any allowlisted workflows from ${GUARD}" >&2
+  exit 1
+fi
+if [[ "$(printf '%s\n' "${GUARD_WORKFLOWS[@]}")" != "$(printf '%s\n' "${EXPECTED_WORKFLOWS[@]}")" ]]; then
+  echo "FAIL: ALLOWLISTED_WORKFLOWS in test does not match workflows in ${GUARD}" >&2
+  echo "  guard:    ${GUARD_WORKFLOWS[*]}" >&2
+  echo "  expected: ${EXPECTED_WORKFLOWS[*]}" >&2
+  exit 1
+fi
+pass_count=$((pass_count + 1))
+
+# Verify every workflow encoded in release-job-guard.sh exists under .github/workflows/
+for wf in "${GUARD_WORKFLOWS[@]}"; do
   if [[ ! -f "${REPO_ROOT}/.github/workflows/${wf}" ]]; then
     echo "FAIL: allowlisted workflow '${wf}' does not exist under .github/workflows/" >&2
     exit 1
   fi
   pass_count=$((pass_count + 1))
+done
+
+# Verify every workflow in .github/workflows/ targeting the `release` pool is accepted by the guard
+for wf_path in "${REPO_ROOT}/.github/workflows/"*.yml "${REPO_ROOT}/.github/workflows/"*.yaml; do
+  [[ -f "${wf_path}" ]] || continue
+  if grep -Eq "^[[:space:]]*-?[[:space:]]*(runs-on|runner):.*([[:space:],'\"]release([]'\",[:space:]]|$))" "${wf_path}"; then
+    wf="$(basename "${wf_path}")"
+    expect_allow "repo workflow '${wf}' targeting release pool is allowlisted" \
+      "apache/beam" "workflow_dispatch" "refs/heads/master" \
+      "apache/beam/.github/workflows/${wf}@refs/heads/master"
+  fi
 done
 
 # Positive cases: all 11 allowlisted workflows x 3 allowed events on refs/heads/master
