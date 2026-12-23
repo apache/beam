@@ -84,6 +84,125 @@ class RunnerPoolValidator {
     /^'([^']*)'$/
   )
 
+  static class Yaml12CoreResolver extends org.yaml.snakeyaml.resolver.Resolver {
+    @Override
+    protected void addImplicitResolvers() {
+      addImplicitResolver(
+        org.yaml.snakeyaml.nodes.Tag.BOOL,
+        Pattern.compile(/^(?:true|True|TRUE|false|False|FALSE)$/),
+        'tTfF'
+      )
+      addImplicitResolver(
+        org.yaml.snakeyaml.nodes.Tag.NULL,
+        Pattern.compile(/^(?:~|null|Null|NULL)$/),
+        '~nN'
+      )
+      addImplicitResolver(
+        org.yaml.snakeyaml.nodes.Tag.NULL,
+        Pattern.compile(/^$/),
+        null
+      )
+      addImplicitResolver(
+        org.yaml.snakeyaml.nodes.Tag.INT,
+        Pattern.compile(/^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$/),
+        '-+0123456789'
+      )
+      addImplicitResolver(
+        org.yaml.snakeyaml.nodes.Tag.FLOAT,
+        Pattern.compile(/^(?:[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*)(?:[eE][-+]?[0-9]+)?|[-+]?[0-9]+[eE][-+]?[0-9]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/),
+        '-+0123456789.'
+      )
+    }
+  }
+
+  static class Yaml12CoreConstructor extends org.yaml.snakeyaml.constructor.SafeConstructor {
+    Yaml12CoreConstructor(org.yaml.snakeyaml.LoaderOptions options) {
+      super(options)
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.BOOL, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          if (val == 'true' || val == 'True' || val == 'TRUE') {
+            return Boolean.TRUE
+          }
+          if (val == 'false' || val == 'False' || val == 'FALSE') {
+            return Boolean.FALSE
+          }
+          throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 boolean: ${val}")
+        }
+      })
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.INT, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          try {
+            BigInteger bi
+            if (val.startsWith('0o')) {
+              bi = new BigInteger(val.substring(2), 8)
+            } else if (val.startsWith('0x')) {
+              bi = new BigInteger(val.substring(2), 16)
+            } else {
+              bi = new BigInteger(val, 10)
+            }
+            if (bi.compareTo(BigInteger.valueOf(Integer.MIN_VALUE)) >= 0 &&
+                bi.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) <= 0) {
+              return bi.intValue()
+            }
+            if (bi.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) >= 0 &&
+                bi.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) <= 0) {
+              return bi.longValue()
+            }
+            return bi
+          } catch (NumberFormatException e) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 integer: ${val}", e)
+          }
+        }
+      })
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.FLOAT, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          String lower = val.toLowerCase(Locale.ROOT)
+          if (lower == '.nan') {
+            return Double.NaN
+          }
+          if (lower == '.inf' || lower == '+.inf') {
+            return Double.POSITIVE_INFINITY
+          }
+          if (lower == '-.inf') {
+            return Double.NEGATIVE_INFINITY
+          }
+          try {
+            return Double.valueOf(val)
+          } catch (NumberFormatException e) {
+            throw new org.yaml.snakeyaml.error.YAMLException("Invalid YAML 1.2 float: ${val}", e)
+          }
+        }
+      })
+    }
+  }
+
+  static org.yaml.snakeyaml.Yaml createYaml12Parser() {
+    org.yaml.snakeyaml.LoaderOptions loaderOptions = new org.yaml.snakeyaml.LoaderOptions()
+    loaderOptions.setAllowDuplicateKeys(false)
+    org.yaml.snakeyaml.DumperOptions dumperOptions = new org.yaml.snakeyaml.DumperOptions()
+    return new org.yaml.snakeyaml.Yaml(
+      new Yaml12CoreConstructor(loaderOptions),
+      new org.yaml.snakeyaml.representer.Representer(dumperOptions),
+      dumperOptions,
+      loaderOptions,
+      new Yaml12CoreResolver()
+    )
+  }
+
+  static Object parseWorkflowYaml(String yamlContent) {
+    return createYaml12Parser().load(yamlContent)
+  }
+
+  static Object parseWorkflowYaml(InputStream stream) {
+    return createYaml12Parser().load(stream)
+  }
+
   static String norm(Object value) {
     if (value == null) {
       return ''
@@ -559,9 +678,13 @@ class RunnerPoolValidator {
       return [[:]]
     }
     Map<String, Object> matrixLower = [:]
-    matrix.each { k, v ->
-      if (k != null) {
-        matrixLower[k.toString().toLowerCase(Locale.ROOT)] = v
+    for (Map.Entry e : ((Map) matrix).entrySet()) {
+      if (e.key != null) {
+        String kl = e.key.toString().toLowerCase(Locale.ROOT)
+        if (matrixLower.containsKey(kl)) {
+          return null
+        }
+        matrixLower[kl] = e.value
       }
     }
 
@@ -579,11 +702,15 @@ class RunnerPoolValidator {
 
     List<Map<String, Object>> excludeEntries = []
     if (excludeRaw instanceof List) {
-      excludeRaw.each { Object entry ->
+      for (Object entry : (List) excludeRaw) {
         Map<String, Object> excLower = [:]
-        ((Map) entry).each { k, v ->
-          if (k != null) {
-            excLower[k.toString().toLowerCase(Locale.ROOT)] = v
+        for (Map.Entry e : ((Map) entry).entrySet()) {
+          if (e.key != null) {
+            String kl = e.key.toString().toLowerCase(Locale.ROOT)
+            if (excLower.containsKey(kl)) {
+              return null
+            }
+            excLower[kl] = e.value
           }
         }
         excludeEntries.add(excLower)
@@ -593,11 +720,15 @@ class RunnerPoolValidator {
     // Retain all `include` entries so standalone rows missing `runs-on` keys are never silently dropped.
     List<Map<String, Object>> includeEntries = []
     if (includeRaw instanceof List) {
-      includeRaw.each { Object entry ->
+      for (Object entry : (List) includeRaw) {
         Map<String, Object> incLower = [:]
-        ((Map) entry).each { k, v ->
-          if (k != null) {
-            incLower[k.toString().toLowerCase(Locale.ROOT)] = v
+        for (Map.Entry e : ((Map) entry).entrySet()) {
+          if (e.key != null) {
+            String kl = e.key.toString().toLowerCase(Locale.ROOT)
+            if (incLower.containsKey(kl)) {
+              return null
+            }
+            incLower[kl] = e.value
           }
         }
         includeEntries.add(incLower)
@@ -675,31 +806,31 @@ class RunnerPoolValidator {
 
     // Apply `include` entries cumulatively to post-`exclude` base rows while snapshotting
     // pre-overwrite states so shadowed conflicting values are still validated.
+    // An `include` entry with no base keys matches every base row (vacuously true) and merges
+    // into each of them, falling back to `standaloneIncludeRows` only if `baseRows` is empty
+    // or no base row matches.
     List<Map<String, Object>> extraRows = []
     List<Map<String, Object>> standaloneIncludeRows = []
     for (Map<String, Object> inc : includeEntries) {
-      boolean hasBaseKey = inc.keySet().any { allBaseKeys.contains(it) }
       boolean matchedAnyBase = false
-      if (hasBaseKey) {
-        for (Map<String, Object> row : baseRows) {
-          boolean matchesBaseKeys = expandedBaseKeys.every { String bk ->
-            !inc.containsKey(bk) || (row.containsKey(bk) && row[bk] == inc[bk])
+      for (Map<String, Object> row : baseRows) {
+        boolean matchesBaseKeys = expandedBaseKeys.every { String bk ->
+          !inc.containsKey(bk) || (row.containsKey(bk) && row[bk] == inc[bk])
+        }
+        if (matchesBaseKeys) {
+          matchedAnyBase = true
+          boolean conflictsExisting = inc.any { String ik, Object iv ->
+            row.containsKey(ik) && row[ik] != iv
           }
-          if (matchesBaseKeys) {
-            matchedAnyBase = true
-            boolean conflictsExisting = inc.any { String ik, Object iv ->
-              row.containsKey(ik) && row[ik] != iv
+          if (conflictsExisting) {
+            // Snapshot the pre-overwrite state so earlier conflicting values are still validated,
+            // then apply the overwrite to `row` to track GitHub Actions' cumulative state.
+            extraRows.add(new LinkedHashMap<>(row))
+            if (extraRows.size() > 1000) {
+              return null
             }
-            if (conflictsExisting) {
-              // Snapshot the pre-overwrite state so earlier conflicting values are still validated,
-              // then apply the overwrite to `row` to track GitHub Actions' cumulative state.
-              extraRows.add(new LinkedHashMap<>(row))
-              if (extraRows.size() > 1000) {
-                return null
-              }
-            }
-            row.putAll(inc)
           }
+          row.putAll(inc)
         }
       }
       if (!matchedAnyBase) {
@@ -904,12 +1035,24 @@ class RunnerPoolValidator {
       Map runsOnMap = (Map) runsOn
       Object groupVal = null
       Object labelsVal = null
-      runsOnMap.each { k, v ->
-        String kl = k == null ? '' : k.toString().toLowerCase(Locale.ROOT)
+      boolean seenGroup = false
+      boolean seenLabels = false
+      for (Map.Entry e : runsOnMap.entrySet()) {
+        String kl = e.key == null ? '' : e.key.toString().toLowerCase(Locale.ROOT)
         if (kl == 'group') {
-          groupVal = v
+          if (seenGroup) {
+            errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'group' key in 'runs-on'.")
+            return
+          }
+          seenGroup = true
+          groupVal = e.value
         } else if (kl == 'labels') {
-          labelsVal = v
+          if (seenLabels) {
+            errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'labels' key in 'runs-on'.")
+            return
+          }
+          seenLabels = true
+          labelsVal = e.value
         }
       }
       boolean hasGroup = groupVal != null && !norm(groupVal).isEmpty()
@@ -961,7 +1104,7 @@ class RunnerPoolValidator {
     if (!(workflow instanceof Map) || !(workflow.jobs instanceof Map)) {
       return errs
     }
-    def triggers = workflow.containsKey(true) ? workflow.getAt(true) : workflow['on']
+    def triggers = workflow.containsKey('on') ? workflow['on'] : workflow.getAt(true)
     Set<String> triggerNames = [] as Set
     if (triggers instanceof String) {
       triggerNames.add(norm(triggers))
@@ -988,7 +1131,12 @@ class RunnerPoolValidator {
   }
 
   static List<String> validateWorkflowYaml(String fname, String yamlContent) {
-    Object parsed = new org.yaml.snakeyaml.Yaml().load(yamlContent)
+    Object parsed
+    try {
+      parsed = parseWorkflowYaml(yamlContent)
+    } catch (org.yaml.snakeyaml.error.YAMLException e) {
+      return ["Error validating ${fname}: invalid YAML: ${e.message}".toString()]
+    }
     return validateWorkflow(fname, parsed)
   }
 }
@@ -1178,6 +1326,13 @@ jobs:
     strategy:
       matrix:
         outputs: ['false']
+  j6:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+        include:
+          - pool: main
 ''')
 
     // --- Negative cases ---
@@ -1600,16 +1755,96 @@ jobs:
             pool: main
 ''', 'unresolved or dynamic expression')
 
-    expectFail('matrix.include with no base keys leaves base rows unaugmented', 'some_workflow.yml', '''
-on: push
+    expectFail('matrix.include with no base keys merges into base rows and catches cumulative pool stripping', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        python: ['3.11']
+        include:
+          - python: '3.11'
+            a: main
+            b: main
+          - a: ubuntu-24.04
+            b: main
+          - python: '3.11'
+            b: ubuntu-24.04
+''', 'explicit pool label')
+
+    expectFail('YAML 1.1 boolean job IDs yes and on are distinct strings in YAML 1.2', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  yes:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  on:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+''', 'only allowlisted release workflows')
+
+    expectFail('duplicate YAML keys are rejected', 'some_workflow.yml', '''
+on: pull_request
 jobs:
   j1:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  j1:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+''', 'invalid YAML')
+
+    expectFail('YAML 1.2 does not falsely exclude yes/no via true/false in matrix.exclude', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        flag: [yes, no]
+        runner: [[self-hosted, ubuntu-24.04, main], [self-hosted, ubuntu-24.04, release]]
+        exclude:
+          - flag: true
+            runner: [self-hosted, ubuntu-24.04, release]
+          - flag: false
+            runner: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('YAML 1.2 does not parse leading-zero 010 as octal 8 or 1_000 as 1000 in matrix.exclude', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        num: [010, 1_000]
+        runner: [[self-hosted, ubuntu-24.04, release]]
+        exclude:
+          - num: 8
+            runner: [self-hosted, ubuntu-24.04, release]
+          - num: 1000
+            runner: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('YAML 1.2 does not falsely match yes to true in matrix.include', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
     runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
     strategy:
       matrix:
-        python: ['3.11', '3.12']
+        flag: [yes]
         include:
-          - pool: main
+          - flag: true
+            pool: main
+''', 'unresolved or dynamic expression')
+
+    expectFail('case-colliding matrix keys fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.pool }}']
+    strategy:
+      matrix:
+        pool: [release]
+        Pool: [main]
 ''', 'unresolved or dynamic expression')
 
     expectFail('matrix reference inside single-quoted literal is not substituted (quote break)', 'some_workflow.yml', '''
@@ -1799,8 +2034,14 @@ task check {
       include "*.yaml"
     }.each {
       def fname = it.getName()
-      // attempt load yml to make sure its valid
-      def workflow = new org.yaml.snakeyaml.Yaml().load(it.newInputStream())
+      // attempt load yml with YAML 1.2 Core Schema and duplicate-key rejection
+      def workflow
+      try {
+        workflow = it.withInputStream { stream -> RunnerPoolValidator.parseWorkflowYaml(stream) }
+      } catch (org.yaml.snakeyaml.error.YAMLException e) {
+        errors.add("Error parsing ${fname}: ${e.message}")
+        return
+      }
 
       // Validate self-hosted runner pool labels across all jobs
       errors.addAll(RunnerPoolValidator.validateWorkflow(fname, workflow))
@@ -1809,7 +2050,8 @@ task check {
       if ( fname.startsWith("beam_PreCommit") || fname.startsWith("beam_PostCommit") ) {
         List paths
         try {
-          paths = (workflow.getAt(true).pull_request ?: workflow.getAt(true).pull_request_target).paths as List
+          def workflowTriggers = workflow.containsKey('on') ? workflow['on'] : workflow.getAt(true)
+          paths = (workflowTriggers.pull_request ?: workflowTriggers.pull_request_target).paths as List
         } catch (Exception e) {
           errors.add("Fail to get the trigger path for ${fname}. " +
                     "Make sure it has a pull_request or pull_request_target trigger.")
