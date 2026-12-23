@@ -730,10 +730,10 @@ class ApproximateQuantilesBufferTest(unittest.TestCase):
   def test_extract_output_does_not_mutate_accumulator(self):
     def snapshot(acc):
       return (
-          [(list(b.elements), list(b.weights), b.level, b.min_val, b.max_val)
-           for b in acc.buffers],
+          [(list(b.elements), [(w, type(w)) for w in b.weights], b.level,
+            b.min_val, b.max_val) for b in acc.buffers],
           list(acc.unbuffered_elements),
-          list(acc.unbuffered_weights),
+          [(w, type(w)) for w in acc.unbuffered_weights],
       )
 
     # Unweighted: 13 unsorted inputs trigger collapse_if_needed() (level > 0)

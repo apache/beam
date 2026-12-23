@@ -734,6 +734,24 @@ class RuntimeStateCommitTest(unittest.TestCase):
       self.assertEqual(set_state.read(), set(range(10)))
       mock_deepcopy.assert_not_called()
 
+    # Non-empty persisted state deep-copies once on initial fold, not on
+    # subsequent read() calls.
+    persisted_set = {100, 101}
+    state_handler.blocking_get.return_value = [persisted_set]
+    bag_state = bundle_processor.SynchronousBagRuntimeState(
+        state_handler, state_key, FastPrimitivesCoder())
+    set_state = bundle_processor.CombiningValueRuntimeState(
+        bag_state, beam.transforms.combiners.ToSetCombineFn())
+    with mock.patch.object(
+        bundle_processor.copy, 'deepcopy',
+        wraps=bundle_processor.copy.deepcopy) as mock_deepcopy:
+      self.assertEqual(set_state.read(), {100, 101})
+      set_state.add(102)
+      self.assertEqual(set_state.read(), {100, 101, 102})
+      self.assertEqual(set_state.read(), {100, 101, 102})
+      self.assertEqual(mock_deepcopy.call_count, 1)
+    self.assertEqual(persisted_set, {100, 101})
+
     # 7. Repeated read() / add() calls with ApproximateQuantilesCombineFn
     # (unsorted inputs spanning both buffers and unbuffered_elements) do not
     # corrupt _QuantileState buffers or weights.

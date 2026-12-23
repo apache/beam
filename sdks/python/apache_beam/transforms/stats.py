@@ -680,7 +680,10 @@ def _collapse(buffers, offset_fn, spec):
     # to violate this condition when combining buffers from independently
     # computed shards. If they differ we take the max.
     new_level = max([new_level, buffer.level + 1])
-    new_weight = new_weight + sum(buffer.weights)
+    if spec.weighted:
+      new_weight = new_weight + float(sum(buffer.weights))
+    else:
+      new_weight = new_weight + sum(buffer.weights)
   if spec.weighted:
     step = new_weight / (spec.buffer_size - 1)
     offset = new_weight / (2 * spec.buffer_size)
