@@ -1551,22 +1551,17 @@ class SchemaTransformsTest(unittest.TestCase):
       ])
       filtered = snippets.schema_filter(purchases)
       self.assertIs(filtered.element_type, snippets.Purchase)
+      self.assert_row_coder(filtered)
       assert_that(
           filtered | beam.Map(lambda row: row.user_id), equal_to(['u1']))
 
   def test_schema_add_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 70.0)]
     with TestPipeline() as p:
       purchases = p | beam.Create([
-          snippets.Purchase(
-              'u1',
-              1,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              7000, []),
-          snippets.Purchase(
-              'u2',
-              2,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              5000, []),
+          snippets.Purchase('u1', 1, address, 7000, transactions),
+          snippets.Purchase('u2', 2, address, 5000, transactions),
       ])
       augmented = snippets.schema_add_fields(purchases)
       self.assertIs(augmented.element_type, snippets.PurchaseWithCurrency)
@@ -1583,17 +1578,20 @@ class SchemaTransformsTest(unittest.TestCase):
               'is_high_value': bool,
           })
       assert_that(
-          augmented | beam.Map(lambda row: (row.currency, row.is_high_value)),
-          equal_to([('USD', True), ('USD', False)]))
+          augmented,
+          equal_to([
+              snippets.PurchaseWithCurrency(
+                  'u1', 1, address, 7000, transactions, 'USD', True),
+              snippets.PurchaseWithCurrency(
+                  'u2', 2, address, 5000, transactions, 'USD', False),
+          ]))
 
   def test_schema_drop_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
     with TestPipeline() as p:
       purchases = p | beam.Create([
-          snippets.Purchase(
-              'u1',
-              7,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              2500, []),
+          snippets.Purchase('u1', 7, address, 2500, transactions),
       ])
       dropped = snippets.schema_drop_fields(purchases)
       self.assertIs(dropped.element_type, snippets.PurchaseWithoutUser)
@@ -1610,19 +1608,22 @@ class SchemaTransformsTest(unittest.TestCase):
           'street_address',
           typing.get_type_hints(snippets.ShippingAddressWithoutStreet))
       assert_that(
-          dropped | beam.Map(
-              lambda row:
-              (row.item_id, row.shipping_address.city, row.cost_cents)),
-          equal_to([(7, 'c', 2500)]))
+          dropped,
+          equal_to([
+              snippets.PurchaseWithoutUser(
+                  7,
+                  snippets.ShippingAddressWithoutStreet(
+                      'c', 'BY', 'de', '80331'),
+                  2500,
+                  transactions),
+          ]))
 
   def test_schema_rename_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
     with TestPipeline() as p:
       purchases = p | beam.Create([
-          snippets.Purchase(
-              'u1',
-              7,
-              snippets.ShippingAddress('s', 'c', None, 'de', '1'),
-              2500, []),
+          snippets.Purchase('u1', 7, address, 2500, transactions),
       ])
       renamed = snippets.schema_rename_fields(purchases)
       self.assertIs(renamed.element_type, snippets.RenamedPurchase)
@@ -1637,17 +1638,19 @@ class SchemaTransformsTest(unittest.TestCase):
               'transactions': typing.Sequence[snippets.Transaction],
           })
       assert_that(
-          renamed | beam.Map(
-              lambda row: (row.user_identifier, row.item_id, row.cost_cents)),
-          equal_to([('u1', 7, 2500)]))
+          renamed,
+          equal_to([
+              snippets.RenamedPurchase('u1', 7, address, 2500, transactions),
+          ]))
 
   def test_schema_convert(self):
-    address = snippets.ShippingAddress('s', 'c', None, 'de', '1')
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
     with TestPipeline() as p:
       purchases = p | 'CreatePurchases' >> beam.Create(
-          [snippets.Purchase('u1', 7, address, 2500, [])])
+          [snippets.Purchase('u1', 7, address, 2500, transactions)])
       purchase_dataclasses = p | 'CreateRecords' >> beam.Create(
-          [snippets.PurchaseRecord('u1', 7, address, 2500, [])])
+          [snippets.PurchaseRecord('u1', 7, address, 2500, transactions)])
       pojo_purchases, purchase_rows = snippets.schema_convert(
           purchases, purchase_dataclasses)
       self.assertIs(pojo_purchases.element_type, snippets.PurchasePojo)
@@ -1674,15 +1677,33 @@ class SchemaTransformsTest(unittest.TestCase):
       self.assertIs(address_fields['country'], str)
       self.assertIs(address_fields['postal_code'], str)
       assert_that(
-          pojo_purchases
-          | beam.Map(lambda row: (row.user_id, row.item_id, row.cost_cents)),
-          equal_to([('u1', 7, 2500)]))
+          pojo_purchases,
+          equal_to([
+              snippets.PurchasePojo('u1', 7, address, 2500, transactions),
+          ]))
       assert_that(
           purchase_rows | beam.Map(
               lambda row: (
-                  row.user_id, row.item_id, row.cost_cents, row.shipping_address
-                  .country)),
-          equal_to([('u1', 7, 2500, 'de')]))
+                  row.user_id,
+                  row.item_id,
+                  row.shipping_address.street_address,
+                  row.shipping_address.city,
+                  row.shipping_address.state,
+                  row.shipping_address.country,
+                  row.shipping_address.postal_code,
+                  row.cost_cents,
+                  [(t.bank, t.purchase_amount) for t in row.transactions], )),
+          equal_to([(
+              'u1',
+              7,
+              's',
+              'c',
+              'BY',
+              'de',
+              '80331',
+              2500,
+              [('bank', 25.0)],
+          )]))
 
   def test_schema_extract_field(self):
     with TestPipeline() as p:

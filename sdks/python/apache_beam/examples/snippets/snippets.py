@@ -1980,6 +1980,9 @@ class Purchase(typing.NamedTuple):
   transactions: typing.Sequence[Transaction]
 
 
+beam.coders.registry.register_row(Purchase)
+
+
 def schema_filter(purchases):
   # [START schema_filter]
   filtered = purchases | beam.Filter(
