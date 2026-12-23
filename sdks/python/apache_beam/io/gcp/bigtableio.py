@@ -107,6 +107,7 @@ def _get_shared_client(project_id):
   if client is not None:
     return client
   with _CLIENT_CACHE_LOCK:
+    cache_key = _client_cache_key(project_id)
     client = _CLIENT_CACHE.get(cache_key)
     if client is None:
       client = Client(
@@ -250,20 +251,12 @@ class _BigTableWriteFn(beam.DoFn):
           self.beam_options['table_id'])
 
   def teardown(self):
-    try:
-      if self.batcher:
-        self.batcher.close()
-    except Exception:  # pylint: disable=broad-except
-      # Best-effort: a close failure here must not abort BundleProcessor
-      # shutdown or mask the original bundle exception.
-      _LOGGER.warning(
-          'Failed to close Bigtable MutationsBatcher during teardown.',
-          exc_info=True)
-    finally:
-      # Drop DoFn-local refs. Do not close the process-wide shared Client.
-      self.batcher = None
-      self.table = None
-      self.service_call_metric = None
+    # Drop DoFn-local refs without flushing. finish_bundle() is the commit
+    # path; teardown after an aborted bundle must not MutateRows. Do not
+    # close the process-wide shared Client.
+    self.batcher = None
+    self.table = None
+    self.service_call_metric = None
 
   def display_data(self):
     return {

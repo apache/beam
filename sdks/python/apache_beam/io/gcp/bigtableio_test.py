@@ -17,6 +17,7 @@
 
 """Unit tests for Bigtable service."""
 
+import atexit
 import logging
 import os
 import pickle
@@ -349,23 +350,18 @@ class TestWriteBigTable(unittest.TestCase):
 
   @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
   @patch.object(bigtableio, 'Client', autospec=True)
-  def test_teardown_releases_references_when_batcher_close_fails(
+  def test_teardown_does_not_close_batcher_when_bundle_is_aborted(
       self, client_factory, batcher_factory):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID, self._INSTANCE_ID, self._TABLE_ID, 1000, 5242880)
     write_fn.start_bundle()
-    close_error = RuntimeError('close failed')
-    batcher_factory.return_value.close.side_effect = close_error
-    with self.assertLogs(bigtableio.__name__, level='WARNING') as logs:
-      write_fn.teardown()
-    self.assertIn('Failed to close Bigtable MutationsBatcher', logs.output[0])
-    self.assertIs(logs.records[0].exc_info[1], close_error)
-
+    write_fn.teardown()
+    batcher_factory.return_value.close.assert_not_called()
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.service_call_metric)
     write_fn.teardown()
-    batcher_factory.return_value.close.assert_called_once_with()
+    batcher_factory.return_value.close.assert_not_called()
     client_factory.return_value.close.assert_not_called()
 
   @patch.object(bigtableio, 'Client', autospec=True)
@@ -591,7 +587,7 @@ class TestWriteBigTable(unittest.TestCase):
     mock_client_a.close.assert_not_called()
     mock_client_b.close.assert_not_called()
 
-  def test_teardown_closes_batcher_and_clears_references(self):
+  def test_teardown_clears_references_without_closing_batcher(self):
     write_fn = bigtableio._BigTableWriteFn(
         self._PROJECT_ID,
         self._INSTANCE_ID,
@@ -605,7 +601,7 @@ class TestWriteBigTable(unittest.TestCase):
     batcher = write_fn.batcher
     with patch.object(batcher, 'close') as mock_close:
       write_fn.teardown()
-      mock_close.assert_called_once()
+      mock_close.assert_not_called()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.service_call_metric)
@@ -627,6 +623,31 @@ class TestWriteBigTable(unittest.TestCase):
       mock_close.assert_called_once()
       write_fn.teardown()
       mock_close.assert_called_once()
+    self.assertIsNone(write_fn.batcher)
+    self.assertIsNone(write_fn.table)
+    self.assertIsNone(write_fn.service_call_metric)
+
+  def test_teardown_does_not_flush_uncommitted_rows_from_aborted_bundle(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    mock_client = MagicMock()
+    mock_client.instance.return_value.table.return_value = self.table
+    with patch.object(bigtableio, 'Client', return_value=mock_client):
+      write_fn.start_bundle()
+      self.assertIsInstance(write_fn.batcher, MutationsBatcher)
+      batcher = write_fn.batcher
+      with patch.object(Table, 'mutate_rows') as mock_mutate:
+        write_fn.process(self.generate_row(0))
+        write_fn.teardown()
+        mock_mutate.assert_not_called()
+      # Dropping the batcher without close() is the teardown contract; prevent
+      # MutationsBatcher's atexit handler from flushing on interpreter exit.
+      atexit.unregister(batcher.close)
+      mock_client.close.assert_not_called()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
     self.assertIsNone(write_fn.service_call_metric)
