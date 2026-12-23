@@ -582,41 +582,14 @@ class SchemaTest(unittest.TestCase):
       row_type.RowTypeConstraint.from_fields(
           [('foo', np.int8)], field_options={'foo': [('field_flag', None)]})
 
-  def test_legacy_typeless_option_from_runner_api(self):
-    self.assertEqual(
-        schemas.option_from_runner_api(schema_pb2.Option(name='legacy_flag')),
-        ('legacy_flag', True))
+  def test_typeless_option_from_runner_api_rejected(self):
+    # Typeless option (no type or value) must raise.
+    with self.assertRaisesRegex(
+        ValueError, r"Schema option 'legacy_flag' is missing a FieldType"):
+      schemas.option_from_runner_api(schema_pb2.Option(name='legacy_flag'))
 
-    legacy_schema_id = 'a-legacy-typeless-flag-schema'
-    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, legacy_schema_id, None)
-    legacy_schema = schema_pb2.Schema(
-        id=legacy_schema_id,
-        fields=[
-            schema_pb2.Field(
-                name='foo',
-                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
-                options=[schema_pb2.Option(name='legacy_field_flag')],
-            ),
-        ],
-        options=[schema_pb2.Option(name='legacy_schema_flag')],
-    )
-    registry = SchemaTypeRegistry()
-    rtc = typing_from_runner_api(
-        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=legacy_schema)),
-        schema_registry=registry)
-    self.assertEqual(rtc.schema_options, [('legacy_schema_flag', True)])
-    self.assertEqual(rtc.field_options('foo'), [('legacy_field_flag', True)])
-
-    reencoded = typing_to_runner_api(rtc, schema_registry=registry)
-    self.assertEqual(
-        list(reencoded.row_type.schema.options),
-        [_bool_flag_option('legacy_schema_flag')])
-    self.assertEqual(
-        list(reencoded.row_type.schema.fields[0].options),
-        [_bool_flag_option('legacy_field_flag')])
-
-    # Malformed option with populated value (atomic or empty container) and
-    # missing type must raise.
+    # Option with populated value (atomic or empty container) and missing type
+    # must raise.
     malformed_opt = schema_pb2.Option(
         name='timeout',
         value=schema_pb2.FieldValue(
@@ -625,20 +598,57 @@ class SchemaTest(unittest.TestCase):
         name='empty_row_opt',
         value=schema_pb2.FieldValue(row_value=schema_pb2.Row()))
     with self.assertRaisesRegex(
-        ValueError, r"Malformed schema option 'timeout'.*without a FieldType"):
+        ValueError, r"Schema option 'timeout' is missing a FieldType"):
       schemas.option_from_runner_api(malformed_opt)
     with self.assertRaisesRegex(
-        ValueError,
-        r"Malformed schema option 'empty_row_opt'.*without a FieldType"):
+        ValueError, r"Schema option 'empty_row_opt' is missing a FieldType"):
       schemas.option_from_runner_api(malformed_empty_row_opt)
 
-    # Malformed option with an explicitly set empty FieldType() must raise.
+    # Option with an explicitly set empty FieldType() must raise.
     empty_type_opt = schema_pb2.Option(
         name='empty_type_opt', type=schema_pb2.FieldType())
     with self.assertRaisesRegex(
-        ValueError,
-        r"Malformed schema option 'empty_type_opt'.*empty FieldType"):
+        ValueError, r"Schema option 'empty_type_opt' is missing a FieldType"):
       schemas.option_from_runner_api(empty_type_opt)
+
+    # Decoding a Schema proto containing a typeless schema or field option must
+    # raise.
+    schema_with_typeless_opt = schema_pb2.Schema(
+        id='a-typeless-schema-opt-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+            ),
+        ],
+        options=[schema_pb2.Option(name='typeless_schema_flag')],
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Schema option 'typeless_schema_flag' is missing a FieldType"):
+      typing_from_runner_api(
+          schema_pb2.FieldType(
+              row_type=schema_pb2.RowType(schema=schema_with_typeless_opt)),
+          schema_registry=SchemaTypeRegistry())
+
+    schema_with_typeless_field_opt = schema_pb2.Schema(
+        id='a-typeless-field-opt-schema',
+        fields=[
+            schema_pb2.Field(
+                name='foo',
+                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+                options=[schema_pb2.Option(name='typeless_field_flag')],
+            ),
+        ],
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Schema option 'typeless_field_flag' is missing a FieldType"):
+      typing_from_runner_api(
+          schema_pb2.FieldType(
+              row_type=schema_pb2.RowType(
+                  schema=schema_with_typeless_field_opt)),
+          schema_registry=SchemaTypeRegistry())
 
   def test_row_type_constraint_to_schema_with_field_descriptions(self):
     row_type_with_options = row_type.RowTypeConstraint.from_fields(

@@ -641,21 +641,11 @@ class SchemaTranslation(object):
 
   def option_from_runner_api(
       self, option_proto: schema_pb2.Option) -> tuple[str, Any]:
-    if not option_proto.HasField('type'):
-      if (option_proto.HasField('value') and
-          option_proto.value.WhichOneof('field_value') is not None):
-        raise ValueError(
-            f"Malformed schema option {option_proto.name!r}: option has a "
-            "value without a FieldType.")
-      # Older Python SDKs emitted flag options without type/value. Decode
-      # them as boolean True per schema.proto so decoded options stay valid
-      # if re-encoded.
-      return option_proto.name, True
-
-    if option_proto.type.WhichOneof("type_info") is None:
+    if (not option_proto.HasField('type') or
+        option_proto.type.WhichOneof("type_info") is None):
       raise ValueError(
-          f"Malformed schema option {option_proto.name!r}: option has an empty "
-          "FieldType without type_info.")
+          f"Schema option {option_proto.name!r} is missing a FieldType "
+          "(required by schema.proto).")
 
     value = self.value_from_runner_api(option_proto.type, option_proto.value)
     return option_proto.name, value
