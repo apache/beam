@@ -28,7 +28,7 @@ on:
     paths: ['sdks/python/**', 'model/**', 'release/**']
   pull_request:
     branches: ['master', 'release-*']
-    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
+    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
   workflow_dispatch:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
@@ -52,10 +52,12 @@ jobs:
     env:
       EVENT_NAME: ${{ github.event_name }}
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
+      PY_VERSIONS_WINDOWS_ARM64: "cp312-* cp313-* cp314-*"
     outputs:
       gcp-variables-set: ${{ steps.check_gcp_variables.outputs.gcp-variables-set }}
       py-versions-full: ${{ steps.set-py-versions.outputs.py-versions-full }}
       py-versions-test: ${{ steps.set-py-versions.outputs.py-versions-test }}
+      py-versions-windows-arm64: ${{ steps.set-py-versions.outputs.py-versions-windows-arm64 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,9 +79,11 @@ jobs:
           if [ $EVENT_NAME == "pull_request" ]; then
             # run highest supported version on pull request.
             echo "py-versions-test=${PY_VERSIONS_FULL##* }" >> $GITHUB_OUTPUT
+            echo "py-versions-windows-arm64=${PY_VERSIONS_WINDOWS_ARM64##* }" >> $GITHUB_OUTPUT
           else
             # run full version for push and cron jobs.
             echo "py-versions-test=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
+            echo "py-versions-windows-arm64=$PY_VERSIONS_WINDOWS_ARM64" >> $GITHUB_OUTPUT
           fi
           # Output full set of versions so that we can test all languages on pull requests for certain platforms.
           echo "py-versions-full=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
@@ -196,7 +200,7 @@ jobs:
   prepare_gcs:
     name: Prepare GCS
     needs:
-      - build_source
+      - build_wheels
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, main]
     if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
@@ -234,6 +238,7 @@ jobs:
           {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, main], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
           {"os": "macos-15", "runner": "macos-15", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
           {"os": "windows-latest", "runner": "windows-latest", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
+          {"os": "windows-11-arm", "runner": "windows-11-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-windows-arm64 }}", arch: "arm64", cibw_archs: "auto" },
           {"os": "ubuntu-24.04", "runner": "ubuntu-24.04-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64", cibw_archs: "auto" }
         ]
     steps:
@@ -254,6 +259,7 @@ jobs:
         name: source_rc${{ needs.build_source.outputs.rc_num }}
         path: apache-beam-source-rc
     - name: Install Python
+      if: matrix.os_python.os != 'windows-11-arm'
       uses: actions/setup-python@v7
       with:
         python-version: '3.11'
@@ -272,6 +278,11 @@ jobs:
         # Native arm64 runners build for their own architecture, so the aarch64
         # leg sets cibw_archs to "auto" instead of the emulated CIBW_ARCHS_LINUX.
         archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
+    - name: Smoke-test Windows ARM64 wheels
+      if: matrix.os_python.os == 'windows-11-arm'
+      uses: ./.github/actions/test-windows-arm64-wheels
+      with:
+        wheel-dir: apache-beam-source/wheelhouse
     - name: Upload wheels as artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -285,6 +296,11 @@ jobs:
         output-dir: apache-beam-source-rc/wheelhouse
         build-identifiers: "${{ matrix.os_python.python }}"
         archs-linux: ${{ matrix.os_python.cibw_archs || matrix.os_python.arch }}
+    - name: Smoke-test Windows ARM64 RC wheels
+      if: needs.build_source.outputs.is_rc == 1 && matrix.os_python.os == 'windows-11-arm'
+      uses: ./.github/actions/test-windows-arm64-wheels
+      with:
+        wheel-dir: apache-beam-source-rc/wheelhouse
     - name: Upload RC wheels as artifacts
       if: ${{ needs.build_source.outputs.is_rc == 1 }}
       uses: actions/upload-artifact@v7
@@ -292,49 +308,10 @@ jobs:
         name: wheelhouse-rc${{ needs.build_source.outputs.rc_num }}-${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
         path: apache-beam-source-rc/wheelhouse/
 
-  build_windows_arm64:
-    name: Build experimental CPython ${{ matrix.python }} Windows ARM64 wheel
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    needs: build_source
-    runs-on: windows-11-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {python: '3.12', tag: cp312}
-          - {python: '3.13', tag: cp313}
-          - {python: '3.14', tag: cp314}
-    steps:
-    - name: Download Python source distribution
-      uses: actions/download-artifact@v8
-      with:
-        name: source
-        path: apache-beam-source
-    - name: Set up native Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: ${{ matrix.python }}
-        architecture: arm64
-    - name: Install build dependencies
-      run: >
-        python -m pip install --only-binary=:all: setuptools wheel packaging
-        "cython>=3.2.6,<4" "numpy>=1.23.2,<2.6.0"
-    - name: Build ARM64 wheel
-      run: |
-        # The sdist already contains generated stubs, so no grpcio-tools is needed here.
-        python -m pip wheel --no-build-isolation --no-deps --no-index --wheel-dir experimental-wheelhouse .\apache-beam-source
-    - name: Upload experimental wheel
-      uses: actions/upload-artifact@v7
-      with:
-        name: experimental-windows-arm64-${{ matrix.tag }}
-        path: experimental-wheelhouse/*-${{ matrix.tag }}-${{ matrix.tag }}-win_arm64.whl
-        if-no-files-found: error
-
   upload_wheels_to_gcs:
     name: Upload wheels to GCS bucket
     needs:
-      - build_wheels
+      - prepare_gcs
       - check_env_variables
     runs-on: [self-hosted, ubuntu-24.04, main]
     if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'

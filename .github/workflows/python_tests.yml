@@ -25,11 +25,11 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
+    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml', '.github/actions/build-python-wheels/**', '.github/actions/test-windows-arm64-wheels/**']
   workflow_dispatch:
 
 permissions:
@@ -43,6 +43,7 @@ concurrency:
 env:
   # Supported Python versions in ascending order (highest is used for PRs on macOS/Windows).
   PY_VERSIONS: "3.11 3.12 3.13 3.14"
+  PY_VERSIONS_WINDOWS_ARM64: "3.12 3.13 3.14"
 
 jobs:
 
@@ -53,6 +54,7 @@ jobs:
     outputs:
       py-versions-full: ${{ steps.set-matrix.outputs.py-versions-full }}
       py-versions-hosted: ${{ steps.set-matrix.outputs.py-versions-hosted }}
+      windows-arm64-rows: ${{ steps.set-matrix.outputs.windows-arm64-rows }}
     steps:
       - name: Compute Python version matrices
         id: set-matrix
@@ -61,20 +63,27 @@ jobs:
         run: |
           set -euo pipefail
           full=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS")
+          arm64=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS_WINDOWS_ARM64")
           if [ "$EVENT_NAME" = "pull_request" ]; then
             # Run only the highest supported version on pull requests for macOS/Windows.
             hosted=$(jq -c '[last]' <<< "$full")
+            arm64=$(jq -c '[last]' <<< "$arm64")
           else
             # Run the full version set for push, schedule, and manual runs.
             hosted="$full"
           fi
           echo "py-versions-full=${full}" >> "$GITHUB_OUTPUT"
           echo "py-versions-hosted=${hosted}" >> "$GITHUB_OUTPUT"
+          rows=$(jq -c 'map({os: "windows-11-arm", python: ., wheel: ("cp" + gsub("\\."; "") + "-*")})' <<< "$arm64")
+          echo "windows-arm64-rows=${rows}" >> "$GITHUB_OUTPUT"
 
   python_unit_tests:
     name: 'Python Unit Tests'
+    # A failed sdist preparation must not skip the existing Mac and Windows x64 jobs.
+    if: ${{ !cancelled() && needs.prepare_matrix.result == 'success' }}
     needs:
       - prepare_matrix
+      - prepare_windows_arm64_source
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -82,19 +91,23 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
         python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
+        include: ${{ fromJSON(needs.prepare_matrix.outputs.windows-arm64-rows) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Setup environment
+        if: matrix.os != 'windows-11-arm'
         uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python }}
           disable-cache: true
       - name: Install tox
+        if: matrix.os != 'windows-11-arm'
         run: pip install tox
       - name: Set tox environment
+        if: matrix.os != 'windows-11-arm'
         id: tox_env
         shell: bash
         env:
@@ -103,12 +116,14 @@ jobs:
           suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
           echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
       - name: Setup tox environment
+        if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
       - name: Run WordCount Direct Runner
+        if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: |
@@ -117,17 +132,42 @@ jobs:
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
       - name: Run unit tests
+        if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Download Windows ARM64 test source
+        if: matrix.os == 'windows-11-arm'
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-arm64-test-source
+          path: apache-beam-source
+      - name: Build Windows ARM64 test wheel
+        if: matrix.os == 'windows-11-arm'
+        uses: ./.github/actions/build-python-wheels
+        with:
+          package-dir: apache-beam-source
+          output-dir: wheelhouse
+          build-identifiers: ${{ matrix.wheel }}
+      - uses: actions/setup-go@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          go-version-file: sdks/go.mod
+          cache-dependency-path: sdks/go.sum
+      - name: Run Windows ARM64 WordCount and unit tests
+        if: matrix.os == 'windows-11-arm'
+        uses: ./.github/actions/test-windows-arm64-wheels
+        with:
+          wheel-dir: wheelhouse
+          unit-tests: 'true'
       - name: Upload test logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
           name: pytest-${{ matrix.os }}-${{ matrix.python }}
-          path: sdks/python/pytest**.xml
+          path: ${{ matrix.os == 'windows-11-arm' && 'sdks/build/beam-unit-tests/pytest_py*-win-arm64*.xml' || 'sdks/python/pytest**.xml' }}
 
   prepare_windows_arm64_source:
     name: Prepare Python source for Windows ARM64 tests
@@ -142,126 +182,16 @@ jobs:
           python-version: '3.11'
       - name: Build source distribution
         working-directory: ./sdks/python
-        run: python -m pip install build && python -m build --sdist
+        run: |
+          python -m pip install build
+          python -m build --sdist
+          mkdir -p apache-beam-source
+          tar -xzf dist/*.tar.gz -C apache-beam-source --strip-components=1
       - uses: actions/upload-artifact@v7
         with:
           name: windows-arm64-test-source
-          path: sdks/python/dist/*.tar.gz
+          path: sdks/python/apache-beam-source
           if-no-files-found: error
-
-  python_windows_arm64_tests:
-    name: Python ${{ matrix.python }} tests on Windows ARM64
-    needs: prepare_windows_arm64_source
-    runs-on: windows-11-arm
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.12', '3.13', '3.14']
-    env:
-      GRPC_ENABLE_FORK_SUPPORT: '0'
-      PYTHONNOUSERSITE: '1'
-      PYTHON_VERSION: ${{ matrix.python }}
-      RUN_SKIPPED_PY3_TESTS: '0'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: windows-arm64-test-source
-          path: windows-arm64-test-source
-      - name: Install the SDK and test dependencies
-        run: |
-          $source = @(Get-ChildItem -LiteralPath windows-arm64-test-source -Filter '*.tar.gz' -File)
-          if ($source.Count -ne 1) { throw 'Expected exactly one Beam source distribution.' }
-          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-          $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'mamba'
-          "MAMBA_ROOT_PREFIX=$env:MAMBA_ROOT_PREFIX" >> $env:GITHUB_ENV
-          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
-          if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
-            throw 'Micromamba SHA-256 mismatch.'
-          }
-
-          # Conda provides native ARM64 packages missing from PyPI.
-          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --name beam-arm64 `
-            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'protobuf=7.35.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' `
-            'pandas=2.3.3' 'psycopg2=2.9.12' 'crcmod=1.7' 'numpy>=1.23.2,<2.6.0' pip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Keep version operators out of the cmd.exe invocation used by micromamba run.
-          $buildRequirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-build-requirements.txt'
-          @'
-          setuptools
-          wheel
-          packaging
-          cython>=3.2.6,<4
-          '@ | Set-Content -LiteralPath $buildRequirements
-          & $mamba --no-rc run --name beam-arm64 python -m pip install --only-binary=:all: --requirement $buildRequirements
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $mamba --no-rc run --name beam-arm64 python -m pip install --no-build-isolation --only-binary=:all: $source[0].FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # Use the same extras as Windows tox, substituting only the unavailable builds.
-          $testRequirements = Join-Path $env:RUNNER_TEMP 'beam-arm64-test-requirements.txt'
-          @'
-          from configparser import ConfigParser
-          from importlib.metadata import requires, version
-
-          from packaging.requirements import Requirement
-
-          tox = ConfigParser(interpolation=None)
-          with open('sdks/python/tox.ini', encoding='utf-8') as config:
-              tox.read_file(config)
-          extras = [extra.strip() for extra in tox['testenv']['extras'].split(',')]
-          overrides = {
-              'scikit-learn': 'scikit-learn==1.8.0',
-              'psycopg2-binary': 'psycopg2==2.9.12',
-          }
-          # Keep the native gRPC and Protobuf builds when pip resolves the extras.
-          for package in ('grpcio', 'protobuf'):
-              print(f'{package}=={version(package)}')
-          for spec in requires('apache-beam'):
-              requirement = Requirement(spec)
-              marker = requirement.marker
-              if marker and not marker.evaluate({'extra': ''}) and any(
-                  marker.evaluate({'extra': extra}) for extra in extras
-              ):
-                  requirement.marker = None
-                  print(overrides.get(requirement.name, str(requirement)))
-          '@ | & $mamba --no-rc run --name beam-arm64 python - | Set-Content -LiteralPath $testRequirements
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $mamba --no-rc run --name beam-arm64 python -m pip install --pre --requirement $testRequirements
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $mamba --no-rc run --name beam-arm64 python -m pip check
-      - name: Run WordCount Direct Runner
-        run: |
-          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-          & $mamba --no-rc run --name beam-arm64 python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd')"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
-            --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: sdks/go.mod
-          cache-dependency-path: sdks/go.sum
-      - name: Run unit tests
-        run: |
-          # Stay inside the Go module for Prism, but outside the Python source tree.
-          $testDir = Join-Path $env:GITHUB_WORKSPACE 'sdks\build\beam-unit-tests'
-          New-Item -ItemType Directory -Path $testDir | Out-Null
-          Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
-          Set-Location -LiteralPath $testDir
-          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
-          & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.complete.autocomplete_test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testEnv = "py$($env:PYTHON_VERSION.Replace('.', ''))-win-arm64"
-          & $mamba --no-rc run --name beam-arm64 bash run_pytest.sh $testEnv apache_beam
-      - name: Upload test logs
-        uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: pytest-windows-11-arm-${{ matrix.python }}
-          path: sdks/build/beam-unit-tests/pytest_py*-win-arm64*.xml
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'

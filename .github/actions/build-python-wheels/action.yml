@@ -16,7 +16,7 @@
 # under the License.
 
 name: 'Build Python wheels'
-description: 'Builds Apache Beam Python wheels using cibuildwheel.'
+description: 'Builds Apache Beam Python wheels using cibuildwheel or native Windows ARM64 Python.'
 
 inputs:
   package-dir:
@@ -30,12 +30,57 @@ inputs:
     required: true
   archs-linux:
     description: 'cibuildwheel CIBW_ARCHS_LINUX value (e.g. auto, x86_64, aarch64).'
-    required: true
+    default: auto
 
 runs:
   using: 'composite'
   steps:
+    - uses: actions/setup-python@v7
+      id: python312
+      if: runner.os == 'Windows' && runner.arch == 'ARM64' && contains(inputs.build-identifiers, 'cp312-*')
+      with:
+        python-version: '3.12'
+        architecture: arm64
+    - uses: actions/setup-python@v7
+      id: python313
+      if: runner.os == 'Windows' && runner.arch == 'ARM64' && contains(inputs.build-identifiers, 'cp313-*')
+      with:
+        python-version: '3.13'
+        architecture: arm64
+    - uses: actions/setup-python@v7
+      id: python314
+      if: runner.os == 'Windows' && runner.arch == 'ARM64' && contains(inputs.build-identifiers, 'cp314-*')
+      with:
+        python-version: '3.14'
+        architecture: arm64
+    - name: Build native Windows ARM64 wheels
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        BUILD_IDENTIFIERS: ${{ inputs.build-identifiers }}
+        PYTHON_CP312: ${{ steps.python312.outputs.python-path }}
+        PYTHON_CP313: ${{ steps.python313.outputs.python-path }}
+        PYTHON_CP314: ${{ steps.python314.outputs.python-path }}
+      run: |
+        $source = (Resolve-Path -LiteralPath $env:PACKAGE_DIR).Path
+        foreach ($identifier in ($env:BUILD_IDENTIFIERS.Trim() -split '\s+')) {
+          if ($identifier -cnotmatch '^(cp31[234])-\*$') { throw "Unsupported Windows ARM64 target: $identifier" }
+          $tag = $Matches[1]
+          $python = [Environment]::GetEnvironmentVariable("PYTHON_$tag")
+          if (!$python) { throw "Native Python not set up for $tag" }
+
+          & $python -m pip install --only-binary=:all: setuptools wheel packaging 'cython>=3.2.6,<4' 'numpy>=1.23.2,<2.6.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The Linux-built sdist already contains generated stubs.
+          & $python -m pip wheel --no-build-isolation --no-deps --no-index --wheel-dir $env:OUTPUT_DIR $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheels = @(Get-ChildItem -LiteralPath $env:OUTPUT_DIR -Filter "*-$tag-$tag-win_arm64.whl" -File)
+          if ($wheels.Count -ne 1) { throw "Expected one $tag Windows ARM64 wheel" }
+        }
     - name: Build wheels with cibuildwheel
+      if: runner.os != 'Windows' || runner.arch != 'ARM64'
       shell: bash
       env:
         PACKAGE_DIR: ${{ inputs.package-dir }}
@@ -69,6 +114,13 @@ runs:
           exit 1
         fi
 
+    - name: Verify wheel targets and write SHA-512 checksums
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        BUILD_IDENTIFIERS: ${{ inputs.build-identifiers }}
+      run: |
+        set -euo pipefail
         if command -v sha512sum >/dev/null 2>&1; then
           hash_cmd=(sha512sum)
         else
@@ -78,7 +130,7 @@ runs:
           cd "${OUTPUT_DIR}"
           shopt -s nullglob
           patterns=()
-          IFS=$' \t\n' read -r -d '' -a patterns <<< "${CIBW_BUILD//$'\r'/}" || true
+          IFS=$' \t\n' read -r -d '' -a patterns <<< "${BUILD_IDENTIFIERS//$'\r'/}" || true
           missing=()
           for pattern in ${patterns[@]+"${patterns[@]}"}; do
             py_tag="${pattern%%-*}"

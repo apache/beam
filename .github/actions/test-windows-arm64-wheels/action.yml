@@ -1,0 +1,133 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+# either express or implied.  See the License for the specific
+# language governing permissions and limitations under the License.
+
+name: 'Test Windows ARM64 wheels'
+description: 'Installs native Beam wheels with pip and runs WordCount or the Python unit suite.'
+
+inputs:
+  wheel-dir:
+    description: 'Directory containing the Windows ARM64 wheels to install.'
+    required: true
+  unit-tests:
+    description: 'Install the Windows tox extras and run the SDK unit tests; requires Go and a full checkout.'
+    default: 'false'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install and test the native wheels
+      shell: pwsh
+      env:
+        WHEEL_DIR: ${{ inputs.wheel-dir }}
+        UNIT_TESTS: ${{ inputs.unit-tests }}
+        GRPC_ENABLE_FORK_SUPPORT: '0'
+        PYTHONNOUSERSITE: '1'
+        RUN_SKIPPED_PY3_TESTS: '0'
+      run: |
+        $wheels = @(Get-ChildItem -LiteralPath $env:WHEEL_DIR -Filter '*.whl' -File)
+        if (!$wheels.Count) { throw 'No Windows ARM64 wheels to test' }
+        if ($env:UNIT_TESTS -eq 'true' -and $wheels.Count -ne 1) {
+          throw 'The unit-test matrix must provide one wheel per job'
+        }
+
+        $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+        $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
+        if (!(Test-Path -LiteralPath $mamba)) {
+          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+        }
+        if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+          throw 'Micromamba SHA-256 mismatch.'
+        }
+
+        foreach ($wheel in $wheels) {
+          if ($wheel.Name -cnotmatch '-cp(3)(1[234])-cp\1\2-win_arm64\.whl$') {
+            throw "Unexpected Windows ARM64 wheel tag: $($wheel.Name)"
+          }
+          $python = "$($Matches[1]).$($Matches[2])"
+          $testEnv = "py$($Matches[1])$($Matches[2])-win-arm64"
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+          $prefix = Join-Path $scratch.FullName 'env'
+
+          $packages = @("python=$python", 'grpcio=1.85.1', 'pyarrow=26.0.1=cpu*', 'pip')
+          if ($env:UNIT_TESTS -eq 'true') {
+            $packages += @('protobuf=7.35.1', 'arrow-cpp=26.0.1=cpu*', 'pandas=2.3.3', 'psycopg2=2.9.12', 'crcmod=1.7', 'numpy>=1.23.2,<2.6.0')
+          }
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix @packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Do not bypass pip's resolver: this is the same dependency check as a PyPI install.
+          & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($env:UNIT_TESTS -eq 'true') {
+            $testRequirements = Join-Path $scratch.FullName 'requirements.txt'
+            @'
+        from configparser import ConfigParser
+        from importlib.metadata import requires, version
+
+        from packaging.requirements import Requirement
+
+        tox = ConfigParser(interpolation=None)
+        with open('sdks/python/tox.ini', encoding='utf-8') as config:
+            tox.read_file(config)
+        extras = [extra.strip() for extra in tox['testenv']['extras'].split(',')]
+        overrides = {
+            'scikit-learn': 'scikit-learn==1.8.0',
+            'psycopg2-binary': 'psycopg2==2.9.12',
+        }
+        # Keep the native gRPC and Protobuf builds when pip resolves the extras.
+        for package in ('grpcio', 'protobuf'):
+            print(f'{package}=={version(package)}')
+        for spec in requires('apache-beam'):
+            requirement = Requirement(spec)
+            marker = requirement.marker
+            if marker and not marker.evaluate({'extra': ''}) and any(
+                marker.evaluate({'extra': extra}) for extra in extras
+            ):
+                requirement.marker = None
+                print(overrides.get(requirement.name, str(requirement)))
+        '@ | & $mamba --no-rc run --prefix $prefix python - | Set-Content -LiteralPath $testRequirements
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $mamba --no-rc run --prefix $prefix python -m pip install --pre --requirement $testRequirements
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          & $mamba --no-rc run --prefix $prefix python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location -LiteralPath $scratch.FullName
+          try {
+            & $mamba --no-rc run --prefix $prefix python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd')"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            'beam arm beam' | Set-Content -LiteralPath input.txt
+            & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner --input input.txt --output counts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $counts = (Get-Content -Path 'counts-*' | Sort-Object) -join ', '
+            if ($counts -cne 'arm: 1, beam: 2') { throw "Unexpected WordCount output: $counts" }
+          } finally {
+            Pop-Location
+          }
+
+          if ($env:UNIT_TESTS -eq 'true') {
+            # Stay inside the Go module for Prism, but outside the Python source tree.
+            $testDir = Join-Path $env:GITHUB_WORKSPACE 'sdks\build\beam-unit-tests'
+            New-Item -ItemType Directory -Path $testDir | Out-Null
+            Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
+            Set-Location -LiteralPath $testDir
+            & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.complete.autocomplete_test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $mamba --no-rc run --prefix $prefix bash run_pytest.sh $testEnv apache_beam
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+        }
