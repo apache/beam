@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -26,6 +27,7 @@ import threading
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 from apache_beam.cli import sql
@@ -41,6 +43,147 @@ def _write_dummy_jar(path: str) -> None:
   os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
   with zipfile.ZipFile(path, 'w') as zf:
     zf.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\n')
+
+
+class SqlClasspathTest(unittest.TestCase):
+  def setUp(self):
+    self.home = tempfile.mkdtemp(prefix='sql classpath ')
+    self.addCleanup(shutil.rmtree, self.home)
+    self.jar_path = os.path.join(
+        self.home, 'cache', 'beam-2.78.0_runner-direct_ios-.jar')
+    self.dependency = os.path.join(
+        self.home, 'maven repository', 'dependency.jar')
+    self.maven_calls = []
+
+  def fake_maven(self, cmd, **kwargs):
+    self.maven_calls.append(cmd)
+    self.assertNotIn('package', cmd)
+    self.assertIn('-Daether.artifactResolver.snapshotNormalization=false', cmd)
+    self.assertIn(
+        '-Dmdep.unpack.includes=META-INF/versions/*/org/xbill/**', cmd)
+    pom = Path(cmd[cmd.index('-f') + 1])
+    self.assertIn('org.bouncycastle', pom.read_text())
+    self.assertIn('<Multi-Release>true</Multi-Release>', pom.read_text())
+    _write_dummy_jar(self.dependency)
+    (pom.parent / 'classpath').write_text(self.dependency, encoding='utf-8')
+    _write_dummy_jar(str(pom.parent / 'target/beam-sql-shell-runner-1.0.jar'))
+    return _proc()
+
+  def resolve(self):
+    return sql._resolve_classpath(
+        '/wrapper.jar',
+        '/jdk',
+        '2.78.0',
+        'direct', [],
+        self.jar_path,
+        False,
+        java_bin='/java')
+
+  def test_resolution_reuses_cache_and_repairs_missing_dependencies(self):
+    with mock.patch('subprocess.run', side_effect=self.fake_maven), \
+         contextlib.redirect_stderr(io.StringIO()):
+      first = self.resolve()
+      self.assertEqual(self.resolve(), first)
+      self.assertEqual(len(self.maven_calls), 1)
+      os.remove(self.dependency)
+      self.assertEqual(self.resolve(), first)
+      self.assertEqual(len(self.maven_calls), 2)
+      Path(self.jar_path[:-4] + '_dnsjava.jar').write_bytes(b'truncated')
+      self.assertEqual(self.resolve(), first)
+      self.assertEqual(len(self.maven_calls), 3)
+    self.assertEqual(first.split(os.pathsep)[0], self.dependency)
+    self.assertTrue(sql._is_valid_jar(first.split(os.pathsep)[-1]))
+    self.assertFalse(os.path.exists(self.jar_path))
+    self.assertFalse(
+        any(
+            name.startswith('.tmp_')
+            for name in os.listdir(os.path.dirname(self.jar_path))))
+
+  def test_concurrent_classpath_requests_resolve_once(self):
+    with mock.patch('subprocess.run', side_effect=self.fake_maven), \
+         contextlib.redirect_stderr(io.StringIO()), \
+         concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+      results = list(pool.map(lambda _: self.resolve(), range(4)))
+    self.assertEqual(len(self.maven_calls), 1)
+    self.assertEqual(len(set(results)), 1)
+
+  def test_failed_resolution_does_not_publish_a_cache(self):
+    for failure in ['maven', 'empty', 'missing', 'leading_separator', 'helper']:
+      with self.subTest(failure=failure):
+
+        def fail_maven(cmd, **kwargs):
+          self.fake_maven(cmd, **kwargs)
+          directory = Path(cmd[cmd.index('-f') + 1]).parent
+          if failure == 'empty':
+            (directory / 'classpath').write_text('')
+          elif failure == 'missing':
+            os.remove(self.dependency)
+          elif failure == 'leading_separator':
+            (directory / 'classpath').write_text(os.pathsep + self.dependency)
+          elif failure == 'helper':
+            (directory /
+             'target/beam-sql-shell-runner-1.0.jar').write_bytes(b'bad')
+          return _proc(
+              1 if failure == 'maven' else 0, stderr='resolution failed')
+        with mock.patch('subprocess.run', side_effect=fail_maven), \
+             contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaisesRegex(SqlError, 'Maven dependency resolution'):
+            self.resolve()
+        self.assertFalse(os.path.exists(self.jar_path[:-4] + '.classpath'))
+        self.assertFalse(os.path.exists(self.jar_path[:-4] + '_dnsjava.jar'))
+
+  def test_classpath_symlinks_are_refused(self):
+    os.makedirs(os.path.dirname(self.jar_path))
+    for suffix in ['.classpath', '_dnsjava.jar']:
+      path = self.jar_path[:-4] + suffix
+      try:
+        os.symlink(self.dependency, path)
+      except (OSError, NotImplementedError):
+        self.skipTest('requires symlink support')
+      try:
+        with mock.patch.object(sql,
+                               '_find_java',
+                               return_value=('/java', '/jdk')):
+          with self.assertRaisesRegex(SqlError, 'refusing symlinked'):
+            sql.run(version='2.78.0', beam_home=self.home)
+      finally:
+        os.unlink(path)
+
+  def test_cached_classpath_skips_maven_and_uses_java_argument_file(self):
+    with tempfile.TemporaryDirectory(prefix='sql home ') as home:
+      cache = Path(home) / 'cache'
+      cache.mkdir()
+      dependency = cache / 'dependency with spaces.jar'
+      dns_jar = cache / 'beam-2.78.0_runner-direct_ios-_dnsjava.jar'
+      for jar in [dependency, dns_jar]:
+        _write_dummy_jar(str(jar))
+      classpath = os.pathsep.join(map(str, [dependency, dns_jar]))
+      (cache / 'beam-2.78.0_runner-direct_ios-.classpath').write_text(
+          classpath, encoding='utf-8')
+
+      def launch(cmd, **kwargs):
+        self.assertTrue(cmd[1].startswith('@'))
+        self.assertIn(str(dependency), Path(cmd[1][1:]).read_text())
+        self.assertEqual(cmd[2:], [sql._MAIN_CLASS, '-e', 'SELECT 1'])
+        self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+        proc = mock.MagicMock()
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = 0
+        return proc
+
+      with mock.patch.object(sql, '_find_java', return_value=('/java', '/jdk')), \
+           mock.patch.object(sql, '_ensure_maven_wrapper') as wrapper, \
+           mock.patch.object(sql, '_build_shaded_jar',
+                             side_effect=AssertionError('cached classpath ignored')), \
+           mock.patch('subprocess.Popen', side_effect=launch), \
+           contextlib.redirect_stderr(io.StringIO()):
+        self.assertEqual(
+            sql.run(
+                version='2.78.0',
+                beam_home=home,
+                sqlline_args=['-e', 'SELECT 1']),
+            0)
+      wrapper.assert_not_called()
 
 
 class SqlShellTest(unittest.TestCase):
@@ -130,6 +273,7 @@ class SqlShellTest(unittest.TestCase):
       self.assertEqual(
           sql.run(
               version='2.75.0',
+              uber_jar=True,
               runner='dataflow',
               ios=['csv'],
               beam_home=self.beam_home),
