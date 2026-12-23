@@ -114,6 +114,54 @@ func TestSchemaTypes(t *testing.T) {
 			},
 		},
 	}, {
+		rt: reflect.TypeOf(PurchaseWithCurrency{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userId", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+				atomicSchemaField("currency", pipepb.AtomicType_STRING),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(PurchaseWithoutUser{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(RenamedPurchase{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userIdentifier", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(PurchasePojo{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userId", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
 		rt: tnType,
 		st: &pipepb.Schema{
 			Fields: []*pipepb.Field{

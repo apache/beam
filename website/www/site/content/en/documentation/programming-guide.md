@@ -4802,7 +4802,7 @@ For example, the following application
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the output keeps concrete field types instead of falling back to `Any`. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are registered recursively) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the output keeps concrete field types instead of falling back to `Any`. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -4849,7 +4849,7 @@ For example, the following snippet
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are registered recursively) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -4897,7 +4897,7 @@ For example, the following snippet
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are registered recursively) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
@@ -4937,7 +4937,7 @@ schemas. One way to do this is by using the `Convert` transform, as follows.
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` (nested row types are registered recursively) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). Register the dataclass with `beam.coders.registry.register_row(...)` as well so its input uses `RowCoder`. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses:
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). Register the dataclass with `beam.coders.registry.register_row(...)` as well so its input uses `RowCoder`. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
