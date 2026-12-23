@@ -140,10 +140,6 @@ public class DataflowOperationContext implements OperationContext {
     return scope != null ? scope.enter() : executionStateTracker.enterState(processElementState);
   }
 
-  ExecutionState processElementState() {
-    return processElementState;
-  }
-
   @Override
   public Closeable enterProcessTimers() {
     // TODO: It could be useful to capture enough context to report per-timer

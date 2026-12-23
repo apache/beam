@@ -92,6 +92,8 @@ import org.joda.time.format.PeriodFormat;
 final class FastStatelessParDoFn<InputT, OutputT>
     extends SimpleParDoFn<InputT, OutputT, BoundedWindow> {
   private static final String COUNTER_NAME = "per-element-output-count";
+  private static final long MIN_TIMESTAMP_MILLIS = BoundedWindow.TIMESTAMP_MIN_VALUE.getMillis();
+  private static final long MAX_TIMESTAMP_MILLIS = BoundedWindow.TIMESTAMP_MAX_VALUE.getMillis();
 
   private final PipelineOptions options;
   private final DoFnInstanceManager doFnInstanceManager;
@@ -118,6 +120,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
   private @Nullable SchemaCoder<OutputT> mainOutputSchemaCoder;
   private @Nullable DirectWindowedElementFn<InputT, OutputT> directFn;
   private @Nullable FastProcessContext processContext;
+  // Cached on bundle initialization and refreshed after @StartBundle (matching SimpleDoFnRunner).
+  private Duration allowedTimestampSkew = Duration.ZERO;
+  private long allowedTimestampSkewMillis;
 
   static boolean canUse(
       PipelineOptions options,
@@ -185,23 +190,29 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
   @Override
   public void startBundle(Receiver... receivers) throws Exception {
+    checkState(
+        fnInfo == null && !bundleStarted, "bundle already started (or not properly finished)");
     checkArgument(
         receivers.length == outputTupleTagsToReceiverIndices.size(),
         "unexpected number of receivers for DoFn");
     this.receivers = receivers;
     Integer mainIdx = outputTupleTagsToReceiverIndices.get(mainOutputTag);
     this.mainReceiver = mainIdx != null ? receivers[mainIdx] : null;
-    if (!hasBundleLifecycle) {
-      initializeBundleState(false);
+  }
+
+  private void lazyStartBundle() throws Exception {
+    try (Closeable start = operationContext.enterStart()) {
+      initializeBundleState();
     }
   }
 
-  private void initializeBundleState(boolean enterStartState) throws Exception {
+  private void initializeBundleState() throws Exception {
     checkState(fnInfo == null, "bundle already started (or not properly finished)");
     fnInfo = (DoFnInfo<InputT, OutputT>) doFnInstanceManager.get();
     fn = fnInfo.getDoFn();
     invoker = DoFnInvokers.invokerFor(fn);
     isSystemDoFn = invoker.getClass().isAnnotationPresent(SystemDoFnInternal.class);
+    refreshAllowedTimestampSkew();
 
     Map<TupleTag<?>, Coder<?>> outputCoders = fnInfo.getOutputCoders();
     if (outputCoders != null && !outputCoders.isEmpty()) {
@@ -221,15 +232,17 @@ final class FastStatelessParDoFn<InputT, OutputT>
     }
 
     if (hasBundleLifecycle) {
-      if (enterStartState) {
-        try (Closeable start = operationContext.enterStart()) {
-          invokeStartBundle();
-        }
-      } else {
-        invokeStartBundle();
-      }
+      invokeStartBundle();
+      refreshAllowedTimestampSkew();
     }
     bundleStarted = true;
+  }
+
+  @SuppressWarnings("deprecation") // Allowed skew is deprecated for users, but must be respected.
+  private void refreshAllowedTimestampSkew() {
+    Duration rawSkew = fn.getAllowedTimestampSkew();
+    this.allowedTimestampSkew = rawSkew != null ? rawSkew : Duration.ZERO;
+    this.allowedTimestampSkewMillis = this.allowedTimestampSkew.getMillis();
   }
 
   private void invokeStartBundle() {
@@ -243,7 +256,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
   @Override
   public void processElement(Object untypedElem) throws Exception {
     if (!bundleStarted) {
-      initializeBundleState(true);
+      lazyStartBundle();
     }
     if (outputsPerElemCounter != null) {
       currentElemOutputs = 0;
@@ -251,8 +264,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
     WindowedValue<InputT> elem = (WindowedValue<InputT>) untypedElem;
     Context otel = elem.getOpenTelemetryContext();
-    if (otel != null && otel != Context.current()) {
-      processElementWithOtel(elem, otel);
+    Context desiredOtel = otel != null ? otel : Context.root();
+    if (desiredOtel != Context.current()) {
+      processElementWithOtel(elem, desiredOtel);
     } else if (directFn != null) {
       processDirect(elem);
     } else {
@@ -279,8 +293,18 @@ final class FastStatelessParDoFn<InputT, OutputT>
     return currentOtel != elemOtel && !(currentOtel == Context.root() && elemOtel == null);
   }
 
-  private boolean isValidOutputTag(TupleTag<?> tag) {
-    return mainOutputTag.equals(tag) || outputTupleTagsToReceiverIndices.containsKey(tag);
+  private static <T> WindowedValue<T> outputValueWithCurrentContext(
+      WindowedValue<?> template, T output) {
+    // Preserve ValueInEmptyWindows / legacy zero-window elements without triggering non-empty
+    // window validation (matching SimpleDoFnRunner.DoFnProcessContext).
+    return (WindowedValues.singleWindowOrNull(template) == null && template.getWindows().isEmpty())
+        ? template.withValue(output)
+        : WindowedValues.ofWithCurrentContext(template, output);
+  }
+
+  private boolean isValidOutputTag(@Nullable TupleTag<?> tag) {
+    return tag != null
+        && (mainOutputTag.equals(tag) || outputTupleTagsToReceiverIndices.containsKey(tag));
   }
 
   private void processElementWithOtel(WindowedValue<InputT> elem, Context otel) throws Exception {
@@ -318,7 +342,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
       return;
     }
     if (hasChangedOtel(elem)) {
-      outVal = WindowedValues.builder(outVal).build();
+      outVal = outputValueWithCurrentContext(outVal, outVal.getValue());
     }
     dispatchMain(outVal);
   }
@@ -346,10 +370,13 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
   @Override
   public void abort() throws Exception {
-    if (fnInfo != null) {
-      doFnInstanceManager.abort(fnInfo);
+    try {
+      if (fnInfo != null) {
+        doFnInstanceManager.abort(fnInfo);
+      }
+    } finally {
+      resetBundleState();
     }
-    resetBundleState();
   }
 
   @Override
@@ -359,23 +386,28 @@ final class FastStatelessParDoFn<InputT, OutputT>
   }
 
   private void resetBundleState() {
+    receivers = null;
+    mainReceiver = null;
     fnInfo = null;
     fn = null;
     invoker = null;
+    mainOutputSchemaCoder = null;
     processContext = null;
     directFn = null;
     undeclaredOutputs = null;
+    allowedTimestampSkew = Duration.ZERO;
+    allowedTimestampSkewMillis = 0L;
     bundleStarted = false;
   }
 
   private void dispatchMain(WindowedValue<OutputT> output) {
-    if (outputsPerElemCounter != null) {
-      currentElemOutputs++;
-    }
     Receiver r = mainReceiver;
     if (r == null) {
       dispatchTagged(mainOutputTag, output);
       return;
+    }
+    if (outputsPerElemCounter != null) {
+      currentElemOutputs++;
     }
     try {
       r.process(output);
@@ -431,12 +463,30 @@ final class FastStatelessParDoFn<InputT, OutputT>
     }
   }
 
-  @SuppressWarnings("deprecation")
+  private void checkCurrentElementTimestamp(Instant elemTimestamp) {
+    if (allowedTimestampSkewMillis < 0L || elemTimestamp.getMillis() > MAX_TIMESTAMP_MILLIS) {
+      checkTimestampSlowPath(elemTimestamp, elemTimestamp);
+    }
+  }
+
   private void checkTimestamp(Instant elemTimestamp, Instant timestamp) {
-    Duration skew = fn.getAllowedTimestampSkew();
+    long tsMillis = timestamp.getMillis();
+    long skewMillis = allowedTimestampSkewMillis;
+    if (skewMillis >= 0L) {
+      long elemMillis = elemTimestamp.getMillis();
+      long lowerBoundMillis =
+          elemMillis < Long.MIN_VALUE + skewMillis ? MIN_TIMESTAMP_MILLIS : elemMillis - skewMillis;
+      if (tsMillis >= lowerBoundMillis && tsMillis <= MAX_TIMESTAMP_MILLIS) {
+        return;
+      }
+    }
+    checkTimestampSlowPath(elemTimestamp, timestamp);
+  }
+
+  private void checkTimestampSlowPath(Instant elemTimestamp, Instant timestamp) {
     Instant lowerBound;
     try {
-      lowerBound = elemTimestamp.minus(skew);
+      lowerBound = elemTimestamp.minus(allowedTimestampSkew);
     } catch (ArithmeticException e) {
       lowerBound = BoundedWindow.TIMESTAMP_MIN_VALUE;
     }
@@ -444,14 +494,14 @@ final class FastStatelessParDoFn<InputT, OutputT>
       throw new IllegalArgumentException(
           String.format(
               "Cannot output with timestamp %s. Output timestamps must be no earlier than the "
-                  + "timestamp of the current input or timer (%s) minus the allowed skew (%s) and no "
-                  + "later than %s. See the DoFn#getAllowedTimestampSkew() Javadoc for details "
+                  + "timestamp of the current input or timer (%s) minus the allowed skew (%s) and "
+                  + "no later than %s. See the DoFn#getAllowedTimestampSkew() Javadoc for details "
                   + "on changing the allowed skew.",
               timestamp,
               elemTimestamp,
-              skew.getMillis() >= Integer.MAX_VALUE
-                  ? skew
-                  : PeriodFormat.getDefault().print(skew.toPeriod()),
+              allowedTimestampSkewMillis >= Integer.MAX_VALUE
+                  ? allowedTimestampSkew
+                  : PeriodFormat.getDefault().print(allowedTimestampSkew.toPeriod()),
               BoundedWindow.TIMESTAMP_MAX_VALUE));
     }
   }
@@ -550,7 +600,37 @@ final class FastStatelessParDoFn<InputT, OutputT>
         new OutputBuilderSupplier() {
           @Override
           public <T> WindowedValues.Builder<T> builder(T value) {
-            return WindowedValues.builder((WindowedValue<T>) elem).withValue(value);
+            return WindowedValues.builder(elem, value);
+          }
+
+          @Override
+          public <T> WindowedValue<T> build(T value) {
+            return outputValueWithCurrentContext(elem, value);
+          }
+
+          @Override
+          public <T> WindowedValue<T> buildWithTimestamp(T value, Instant timestamp) {
+            return WindowedValues.ofWithCurrentContext(elem, value, timestamp);
+          }
+
+          @Override
+          public <T> WindowedValue<T> buildWindowedValue(
+              T value,
+              Instant timestamp,
+              Collection<? extends BoundedWindow> windows,
+              PaneInfo paneInfo) {
+            return WindowedValues.ofWithCurrentContext(elem, value, timestamp, windows, paneInfo);
+          }
+
+          @Override
+          public <T> WindowedValue<T> buildWindowedValue(
+              T value,
+              Instant timestamp,
+              Collection<? extends BoundedWindow> windows,
+              PaneInfo paneInfo,
+              ValueKind valueKind) {
+            return WindowedValues.ofWithCurrentContext(
+                elem, value, timestamp, windows, paneInfo, valueKind);
           }
         };
     private DoFn.@Nullable OutputReceiver<Row> cachedRowReceiver;
@@ -652,13 +732,14 @@ final class FastStatelessParDoFn<InputT, OutputT>
 
     @Override
     public OutputBuilder<OutputT> builder(OutputT value) {
-      return WindowedValues.builder(dynamicBuilderSupplier.builder(value)).setReceiver(this);
+      return WindowedValues.builder(elem, value).setReceiver(this);
     }
 
     @Override
     public void output(OutputT output) {
+      checkCurrentElementTimestamp(elem.getTimestamp());
       if (hasChangedOtel(elem)) {
-        builder(output).output();
+        dispatchMain(outputValueWithCurrentContext(elem, output));
         return;
       }
       dispatchMain(elem.withValue(output));
@@ -667,21 +748,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
     @Override
     public void outputWithTimestamp(OutputT output, Instant timestamp) {
       checkTimestamp(elem.getTimestamp(), timestamp);
-      if (hasChangedOtel(elem)) {
-        builder(output).setTimestamp(timestamp).output();
-        return;
-      }
-      dispatchMain(
-          WindowedValues.of(
-              output,
-              timestamp,
-              elem.getWindows(),
-              elem.getPaneInfo(),
-              elem.getRecordId(),
-              elem.getRecordOffset(),
-              elem.causedByDrain(),
-              elem.getOpenTelemetryContext(),
-              elem.getValueKind()));
+      dispatchMain(WindowedValues.ofWithCurrentContext(elem, output, timestamp));
     }
 
     @Override
@@ -712,9 +779,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
         return;
       }
       checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
+      checkCurrentElementTimestamp(elem.getTimestamp());
       if (hasChangedOtel(elem)) {
-        outputWindowedValue(
-            tag, output, elem.getTimestamp(), elem.getWindows(), elem.getPaneInfo());
+        dispatchTagged(tag, outputValueWithCurrentContext(elem, output));
         return;
       }
       dispatchTagged(tag, elem.withValue(output));
@@ -729,22 +796,7 @@ final class FastStatelessParDoFn<InputT, OutputT>
       }
       checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
       checkTimestamp(elem.getTimestamp(), timestamp);
-      if (hasChangedOtel(elem)) {
-        outputWindowedValue(tag, output, timestamp, elem.getWindows(), elem.getPaneInfo());
-        return;
-      }
-      dispatchTagged(
-          tag,
-          WindowedValues.of(
-              output,
-              timestamp,
-              elem.getWindows(),
-              elem.getPaneInfo(),
-              elem.getRecordId(),
-              elem.getRecordOffset(),
-              elem.causedByDrain(),
-              elem.getOpenTelemetryContext(),
-              elem.getValueKind()));
+      dispatchTagged(tag, WindowedValues.ofWithCurrentContext(elem, output, timestamp));
     }
 
     @Override
@@ -762,17 +814,9 @@ final class FastStatelessParDoFn<InputT, OutputT>
         Collection<? extends BoundedWindow> windows,
         PaneInfo paneInfo) {
       checkArgument(isValidOutputTag(tag), "Unknown output tag %s", tag);
-      dynamicBuilderSupplier
-          .builder(output)
-          .setTimestamp(timestamp)
-          .setWindows(windows)
-          .setPaneInfo(paneInfo)
-          .setReceiver(
-              wv -> {
-                checkTimestamp(elem.getTimestamp(), wv.getTimestamp());
-                dispatchTagged(tag, wv);
-              })
-          .output();
+      checkTimestamp(elem.getTimestamp(), timestamp);
+      dispatchTagged(
+          tag, WindowedValues.ofWithCurrentContext(elem, output, timestamp, windows, paneInfo));
     }
 
     @Override
