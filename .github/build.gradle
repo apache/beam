@@ -116,12 +116,32 @@ class RunnerPoolValidator {
   }
 
   static class Yaml12CoreConstructor extends org.yaml.snakeyaml.constructor.SafeConstructor {
+    private static org.yaml.snakeyaml.nodes.ScalarNode requireScalar(org.yaml.snakeyaml.nodes.Node node) {
+      if (!(node instanceof org.yaml.snakeyaml.nodes.ScalarNode)) {
+        throw new org.yaml.snakeyaml.error.YAMLException("Expected scalar node for tag ${node.tag}, got ${node.nodeId}")
+      }
+      return (org.yaml.snakeyaml.nodes.ScalarNode) node
+    }
+
     Yaml12CoreConstructor(org.yaml.snakeyaml.LoaderOptions options) {
       super(options)
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.NULL, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          requireScalar(node)
+          return null
+        }
+      })
+      this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.STR, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
+        @Override
+        Object construct(org.yaml.snakeyaml.nodes.Node node) {
+          return constructScalar(requireScalar(node))
+        }
+      })
       this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.BOOL, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
-          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          String val = constructScalar(requireScalar(node))
           if (val == 'true' || val == 'True' || val == 'TRUE') {
             return Boolean.TRUE
           }
@@ -134,7 +154,7 @@ class RunnerPoolValidator {
       this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.INT, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
-          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          String val = constructScalar(requireScalar(node))
           try {
             BigInteger bi
             if (val.startsWith('0o')) {
@@ -161,7 +181,7 @@ class RunnerPoolValidator {
       this.yamlConstructors.put(org.yaml.snakeyaml.nodes.Tag.FLOAT, new org.yaml.snakeyaml.constructor.AbstractConstruct() {
         @Override
         Object construct(org.yaml.snakeyaml.nodes.Node node) {
-          String val = constructScalar((org.yaml.snakeyaml.nodes.ScalarNode) node)
+          String val = constructScalar(requireScalar(node))
           String lower = val.toLowerCase(Locale.ROOT)
           if (lower == '.nan') {
             return Double.NaN
@@ -180,6 +200,25 @@ class RunnerPoolValidator {
         }
       })
     }
+  }
+
+  /**
+   * Looks up {@code targetKeyLower} case-insensitively in {@code map}.
+   * Returns {@code [found: boolean, duplicate: boolean, value: Object]}.
+   */
+  static Map<String, Object> findUniqueKeyIgnoreCase(Map map, String targetKeyLower) {
+    boolean found = false
+    Object value = null
+    for (Map.Entry e : map.entrySet()) {
+      if (e.key != null && e.key.toString().toLowerCase(Locale.ROOT) == targetKeyLower) {
+        if (found) {
+          return [found: true, duplicate: true, value: null]
+        }
+        found = true
+        value = e.value
+      }
+    }
+    return [found: found, duplicate: false, value: value]
   }
 
   static org.yaml.snakeyaml.Yaml createYaml12Parser() {
@@ -668,6 +707,47 @@ class RunnerPoolValidator {
   }
 
   /**
+   * Canonicalizes strings and map keys to lowercase recursively so we can detect when
+   * two matrix values differ only in string or nested map-key case.
+   * Returns null if any nested map has case-colliding keys.
+   */
+  private static Object canonicalizeIgnoreCase(Object val) {
+    if (val instanceof String) {
+      return ((String) val).toLowerCase(Locale.ROOT)
+    } else if (val instanceof List) {
+      List<Object> out = []
+      for (Object item : (List) val) {
+        Object c = canonicalizeIgnoreCase(item)
+        if (item != null && c == null) {
+          return null
+        }
+        out.add(c)
+      }
+      return out
+    } else if (val instanceof Map) {
+      Map<Object, Object> out = [:]
+      for (Map.Entry e : ((Map) val).entrySet()) {
+        Object ck = (e.key instanceof String)
+          ? ((String) e.key).toLowerCase(Locale.ROOT)
+          : canonicalizeIgnoreCase(e.key)
+        if (e.key != null && ck == null) {
+          return null
+        }
+        if (out.containsKey(ck)) {
+          return null
+        }
+        Object cv = canonicalizeIgnoreCase(e.value)
+        if (e.value != null && cv == null) {
+          return null
+        }
+        out[ck] = cv
+      }
+      return out
+    }
+    return val
+  }
+
+  /**
    * Expands static matrix environments for the referenced {@code rootKeys}, applying static
    * {@code matrix.exclude} before {@code matrix.include}.
    * Returns null if {@code matrix.include} or {@code matrix.exclude} is dynamic or if expansion
@@ -764,44 +844,66 @@ class RunnerPoolValidator {
       }
     }
 
+    // Check unconstrained base dimensions when `include` is present: an empty or dynamic
+    // unconstrained base dimension can yield 0 base rows at runtime, causing `include` entries
+    // to execute standalone rather than inheriting keys from earlier `include` entries.
+    boolean hasEmptyUnconstrainedBase = false
+    boolean hasDynamicUnconstrainedBase = false
+    if (!includeEntries.isEmpty()) {
+      for (String k : allBaseKeys) {
+        if (!expandedBaseKeys.contains(k)) {
+          Object v = matrixLower[k]
+          if (v instanceof List) {
+            if (((List) v).isEmpty()) {
+              hasEmptyUnconstrainedBase = true
+            }
+          } else {
+            hasDynamicUnconstrainedBase = true
+          }
+        }
+      }
+    }
+
     List<Map<String, Object>> baseRows = []
-    if (!expandedBaseKeys.isEmpty()) {
-      List<Map<String, Object>> baseCombos = [[:]]
-      for (String key : expandedBaseKeys) {
-        Object rawVal = matrixLower[key]
-        if (!(rawVal instanceof List)) {
-          return null
+    if (!hasEmptyUnconstrainedBase) {
+      if (!expandedBaseKeys.isEmpty()) {
+        List<Map<String, Object>> baseCombos = [[:]]
+        for (String key : expandedBaseKeys) {
+          Object rawVal = matrixLower[key]
+          if (!(rawVal instanceof List)) {
+            return null
+          }
+          List<Object> vals = (List<Object>) rawVal
+          if (constrainedBaseKeys.contains(key) && containsDynamicExpr(vals)) {
+            return null
+          }
+          List<Map<String, Object>> next = []
+          for (Map<String, Object> combo : baseCombos) {
+            for (Object val : vals) {
+              Map<String, Object> copy = new LinkedHashMap<>(combo)
+              copy[key] = val
+              next.add(copy)
+              if (next.size() > 1000) {
+                return null
+              }
+            }
+          }
+          baseCombos = next
         }
-        List<Object> vals = (List<Object>) rawVal
-        if (constrainedBaseKeys.contains(key) && containsDynamicExpr(vals)) {
-          return null
-        }
-        List<Map<String, Object>> next = []
-        for (Map<String, Object> combo : baseCombos) {
-          for (Object val : vals) {
-            Map<String, Object> copy = new LinkedHashMap<>(combo)
-            copy[key] = val
-            next.add(copy)
-            if (next.size() > 1000) {
-              return null
+
+        // Apply static `exclude` before `include` (matching GitHub Actions evaluation order).
+        baseRows = baseCombos.findAll { Map<String, Object> base ->
+          !excludeEntries.any { Map<String, Object> exc ->
+            !exc.isEmpty() && exc.every { String ek, Object ev ->
+              base.containsKey(ek) && base[ek] == ev
             }
           }
         }
-        baseCombos = next
+      } else if (!allBaseKeys.isEmpty()) {
+        // Base matrix rows exist, but neither `runs-on`, `exclude`, nor `include` constrains them:
+        // emit an unaugmented base environment so missing `matrix.<key>` references fail closed.
+        baseRows.add([:])
       }
-
-      // Apply static `exclude` before `include` (matching GitHub Actions evaluation order).
-      baseRows = baseCombos.findAll { Map<String, Object> base ->
-        !excludeEntries.any { Map<String, Object> exc ->
-          !exc.isEmpty() && exc.every { String ek, Object ev ->
-            base.containsKey(ek) && base[ek] == ev
-          }
-        }
-      }
-    } else if (!allBaseKeys.isEmpty()) {
-      // Base matrix rows exist, but neither `runs-on`, `exclude`, nor `include` constrains them:
-      // emit an unaugmented base environment so missing `matrix.<key>` references fail closed.
-      baseRows.add([:])
     }
 
     // Apply `include` entries cumulatively to post-`exclude` base rows while snapshotting
@@ -814,10 +916,36 @@ class RunnerPoolValidator {
     for (Map<String, Object> inc : includeEntries) {
       boolean matchedAnyBase = false
       for (Map<String, Object> row : baseRows) {
-        boolean matchesBaseKeys = expandedBaseKeys.every { String bk ->
-          !inc.containsKey(bk) || (row.containsKey(bk) && row[bk] == inc[bk])
+        boolean exactMatch = true
+        boolean ciMatch = true
+        for (String bk : expandedBaseKeys) {
+          if (!inc.containsKey(bk)) {
+            continue
+          }
+          if (!row.containsKey(bk)) {
+            exactMatch = false
+            ciMatch = false
+            break
+          }
+          Object rv = row[bk]
+          Object iv = inc[bk]
+          Object cRow = canonicalizeIgnoreCase(rv)
+          Object cInc = canonicalizeIgnoreCase(iv)
+          if ((rv != null && cRow == null) || (iv != null && cInc == null)) {
+            return null
+          }
+          if (rv != iv) {
+            exactMatch = false
+          }
+          if (cRow != cInc) {
+            ciMatch = false
+          }
         }
-        if (matchesBaseKeys) {
+        if (ciMatch && !exactMatch) {
+          // Base-key value differs only in string or nested map-key case: fail closed.
+          return null
+        }
+        if (exactMatch) {
           matchedAnyBase = true
           boolean conflictsExisting = inc.any { String ik, Object iv ->
             row.containsKey(ik) && row[ik] != iv
@@ -836,6 +964,12 @@ class RunnerPoolValidator {
       if (!matchedAnyBase) {
         standaloneIncludeRows.add(inc)
       }
+    }
+
+    // If an unconstrained base dimension is dynamic, it may evaluate to [] at runtime,
+    // causing every `include` entry to execute standalone.
+    if (hasDynamicUnconstrainedBase) {
+      standaloneIncludeRows.addAll(includeEntries)
     }
 
     List<Map<String, Object>> results = []
@@ -860,9 +994,11 @@ class RunnerPoolValidator {
       Object nextVal = null
       for (Map.Entry e : currMap.entrySet()) {
         if (e.key != null && e.key.toString().toLowerCase(Locale.ROOT) == seg) {
+          if (matched) {
+            return [found: false, value: null]
+          }
           matched = true
           nextVal = e.value
-          break
         }
       }
       if (!matched) {
@@ -918,16 +1054,16 @@ class RunnerPoolValidator {
       node.each { Object elem ->
         Object r = resolveRunsOnNode(elem, env)
         if (r instanceof List) {
-          resolved.addAll(r)
-        } else if (r != null) {
-          resolved.add(r)
+          r.each { Object sub -> resolved.add(sub == null ? '' : sub) }
+        } else {
+          resolved.add(r == null ? '' : r)
         }
       }
       return resolved
     } else if (node instanceof Map) {
-      Map<String, Object> resolvedMap = [:]
+      Map<Object, Object> resolvedMap = [:]
       node.each { k, v ->
-        resolvedMap[k.toString()] = resolveRunsOnNode(v, env)
+        resolvedMap[k == null ? null : k.toString()] = resolveRunsOnNode(v, env)
       }
       return resolvedMap
     }
@@ -987,7 +1123,8 @@ class RunnerPoolValidator {
         errs.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool must define an explicit allowed trigger (${RELEASE_POOL_ALLOWED_TRIGGERS.sort().join(', ')}).")
       }
       if (triggerNames.contains('pull_request')) {
-        boolean guardedByIf = isJobGuardedAgainstPullRequest(jobSpec['if'])
+        Map<String, Object> ifRes = findUniqueKeyIgnoreCase(jobSpec, 'if')
+        boolean guardedByIf = !ifRes.duplicate && isJobGuardedAgainstPullRequest(ifRes.value)
         boolean guardedByLabels = releaseLabels.every { String l -> labelRoutesPullRequestAwayFromRelease(l) }
         if (!guardedByIf && !guardedByLabels) {
           errs.add("Error validating ${fname} (job '${jobName}'): job uses the 'release' runner pool in a workflow with a 'pull_request' trigger and must either exclude 'pull_request' in its job-level 'if' condition or route 'pull_request' to a non-release pool in 'runs-on'.")
@@ -1033,28 +1170,18 @@ class RunnerPoolValidator {
       validateRunnerLabels(fname, jobName, jobSpec, triggerNames, labels, false, errs)
     } else if (runsOn instanceof Map) {
       Map runsOnMap = (Map) runsOn
-      Object groupVal = null
-      Object labelsVal = null
-      boolean seenGroup = false
-      boolean seenLabels = false
-      for (Map.Entry e : runsOnMap.entrySet()) {
-        String kl = e.key == null ? '' : e.key.toString().toLowerCase(Locale.ROOT)
-        if (kl == 'group') {
-          if (seenGroup) {
-            errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'group' key in 'runs-on'.")
-            return
-          }
-          seenGroup = true
-          groupVal = e.value
-        } else if (kl == 'labels') {
-          if (seenLabels) {
-            errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'labels' key in 'runs-on'.")
-            return
-          }
-          seenLabels = true
-          labelsVal = e.value
-        }
+      Map<String, Object> groupRes = findUniqueKeyIgnoreCase(runsOnMap, 'group')
+      if (groupRes.duplicate) {
+        errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'group' key in 'runs-on'.")
+        return
       }
+      Map<String, Object> labelsRes = findUniqueKeyIgnoreCase(runsOnMap, 'labels')
+      if (labelsRes.duplicate) {
+        errs.add("Error validating ${fname} (job '${jobName}'): duplicate case-insensitive 'labels' key in 'runs-on'.")
+        return
+      }
+      Object groupVal = groupRes.value
+      Object labelsVal = labelsRes.value
       boolean hasGroup = groupVal != null && !norm(groupVal).isEmpty()
       List<String> labels = []
       if (labelsVal instanceof List) {
@@ -1101,10 +1228,23 @@ class RunnerPoolValidator {
 
   static List<String> validateWorkflow(String fname, Object workflow) {
     List<String> errs = []
-    if (!(workflow instanceof Map) || !(workflow.jobs instanceof Map)) {
+    if (!(workflow instanceof Map)) {
       return errs
     }
-    def triggers = workflow.containsKey('on') ? workflow['on'] : workflow.getAt(true)
+    Map workflowMap = (Map) workflow
+    Map<String, Object> onRes = findUniqueKeyIgnoreCase(workflowMap, 'on')
+    if (onRes.duplicate) {
+      errs.add("Error validating ${fname}: duplicate case-insensitive 'on' key in workflow.")
+    }
+    Map<String, Object> jobsRes = findUniqueKeyIgnoreCase(workflowMap, 'jobs')
+    if (jobsRes.duplicate) {
+      errs.add("Error validating ${fname}: duplicate case-insensitive 'jobs' key in workflow.")
+      return errs
+    }
+    if (!(jobsRes.value instanceof Map)) {
+      return errs
+    }
+    def triggers = onRes.duplicate ? null : onRes.value
     Set<String> triggerNames = [] as Set
     if (triggers instanceof String) {
       triggerNames.add(norm(triggers))
@@ -1114,18 +1254,49 @@ class RunnerPoolValidator {
       triggers.keySet().each { triggerNames.add(norm(it)) }
     }
 
-    workflow.jobs.each { jobName, jobSpec ->
+    Set<String> seenJobIdsLower = [] as Set
+    ((Map) jobsRes.value).each { jobName, jobSpec ->
+      String jobNameStr = jobName == null ? '<null>' : jobName.toString()
+      if (jobName != null) {
+        String jobLower = jobNameStr.toLowerCase(Locale.ROOT)
+        if (!seenJobIdsLower.add(jobLower)) {
+          errs.add("Error validating ${fname} (job '${jobNameStr}'): duplicate case-insensitive job ID '${jobNameStr}'.")
+        }
+      }
       if (!(jobSpec instanceof Map)) {
         return
       }
-      def runsOn = jobSpec['runs-on']
-      if (runsOn == null) {
+      Map jobMap = (Map) jobSpec
+      Map<String, Object> runsOnRes = findUniqueKeyIgnoreCase(jobMap, 'runs-on')
+      if (runsOnRes.duplicate) {
+        errs.add("Error validating ${fname} (job '${jobNameStr}'): duplicate case-insensitive 'runs-on' key.")
         return
       }
-      Map matrix = (jobSpec.strategy instanceof Map && jobSpec.strategy.matrix instanceof Map)
-        ? (Map) jobSpec.strategy.matrix
-        : null
-      expandAndValidateRunsOn(fname, jobName.toString(), (Map) jobSpec, triggerNames, runsOn, matrix, 0, errs)
+      if (!runsOnRes.found) {
+        return
+      }
+      if (runsOnRes.value == null) {
+        errs.add("Error validating ${fname} (job '${jobNameStr}'): 'runs-on' must not be empty or null.")
+        return
+      }
+      Map<String, Object> ifRes = findUniqueKeyIgnoreCase(jobMap, 'if')
+      if (ifRes.duplicate) {
+        errs.add("Error validating ${fname} (job '${jobNameStr}'): duplicate case-insensitive 'if' key.")
+      }
+      Map<String, Object> strategyRes = findUniqueKeyIgnoreCase(jobMap, 'strategy')
+      if (strategyRes.duplicate) {
+        errs.add("Error validating ${fname} (job '${jobNameStr}'): duplicate case-insensitive 'strategy' key.")
+      }
+      Map matrix = null
+      if (!strategyRes.duplicate && strategyRes.value instanceof Map) {
+        Map<String, Object> matrixRes = findUniqueKeyIgnoreCase((Map) strategyRes.value, 'matrix')
+        if (matrixRes.duplicate) {
+          errs.add("Error validating ${fname} (job '${jobNameStr}'): duplicate case-insensitive 'matrix' key.")
+        } else if (matrixRes.value instanceof Map) {
+          matrix = (Map) matrixRes.value
+        }
+      }
+      expandAndValidateRunsOn(fname, jobNameStr, jobMap, triggerNames, runsOnRes.value, matrix, 0, errs)
     }
     return errs
   }
@@ -2020,6 +2191,155 @@ jobs:
           - python: '${{ inputs.py }}'
             pool: main
 ''', 'unresolved or dynamic expression')
+
+    expectFail('case-variant top-level Jobs key is validated', 'some_workflow.yml', '''
+on: pull_request
+Jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('case-variant job Runs-On key is validated', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    Runs-On: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('case-variant On and If keys are validated', 'build_wheels.yml', '''
+On: [push, pull_request]
+jobs:
+  pwn:
+    If: "!(github.event_name != 'pull_request')"
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('case-colliding runs-on keys fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+    Runs-On: [self-hosted, ubuntu-24.04, main]
+''', "duplicate case-insensitive 'runs-on' key")
+
+    expectFail('case-colliding Jobs keys fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  ok:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+Jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "duplicate case-insensitive 'jobs' key")
+
+    expectFail('unconstrained dynamic base dimension with multi-entry include validates standalone rows', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        items: ${{ fromJSON(needs.prep.outputs.items) }}
+        include:
+          - a: main
+            b: main
+          - a: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('unconstrained empty base dimension with multi-entry include validates standalone rows', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        items: []
+        include:
+          - a: main
+            b: main
+          - a: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('case-colliding nested matrix object keys fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.cfg.runner }}
+    strategy:
+      matrix:
+        cfg:
+          - runner: [self-hosted, ubuntu-24.04, main]
+            Runner: [self-hosted, ubuntu-24.04, release]
+''', 'unresolved or dynamic expression')
+
+    expectFail('case-only difference in matrix.include string matching fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        python: ['abc']
+        include:
+          - python: 'abc'
+            a: main
+            b: main
+          - python: 'ABC'
+            a: ubuntu-24.04
+            b: main
+          - python: 'abc'
+            b: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('case-only difference in matrix.include nested map key fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        cfg: [{ id: 1 }]
+        include:
+          - cfg: { id: 1 }
+            a: main
+            b: main
+          - cfg: { ID: 1 }
+            a: ubuntu-24.04
+            b: main
+          - cfg: { id: 1 }
+            b: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('null element in matrix-expanded runs-on list is not silently dropped', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: ['${{ matrix.os }}', ~]
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+''', 'contains an empty label')
+
+    expectFail('null YAML job key does not throw NPE and is still validated', 'some_workflow.yml', '''
+on: push
+jobs:
+  ~:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('explicit scalar tags on non-scalar nodes return structured YAML error', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!bool []
+''', 'invalid YAML')
+
+    expectFail('explicit int tag on map returns structured YAML error', 'some_workflow.yml', '''
+on: push
+jobs:
+  j1:
+    runs-on: !!int {}
+''', 'invalid YAML')
   }
 }
 
@@ -2050,7 +2370,7 @@ task check {
       if ( fname.startsWith("beam_PreCommit") || fname.startsWith("beam_PostCommit") ) {
         List paths
         try {
-          def workflowTriggers = workflow.containsKey('on') ? workflow['on'] : workflow.getAt(true)
+          def workflowTriggers = RunnerPoolValidator.findUniqueKeyIgnoreCase(workflow, 'on').value
           paths = (workflowTriggers.pull_request ?: workflowTriggers.pull_request_target).paths as List
         } catch (Exception e) {
           errors.add("Fail to get the trigger path for ${fname}. " +
