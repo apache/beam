@@ -778,18 +778,29 @@ class RunnerPoolValidator {
   }
 
   /**
-   * Canonicalizes strings, map keys (normalized as lowercase strings), and numbers (as IEEE-754
-   * doubles) recursively so we can detect when two matrix values collide under GitHub Actions
-   * matching semantics (case-insensitive strings/keys, stringified YAML map keys, or >53-bit
-   * double precision rounding).
-   * Returns null (fail closed) on NaN, null/collection map keys, or colliding map keys.
+   * Canonicalizes strings, map keys (requiring String keys), and exact finite numbers
+   * recursively so we can detect when two matrix values collide under GitHub Actions
+   * matching semantics (case-insensitive strings/keys).
+   * Returns null (fail closed) on non-finite numbers, Long/BigInteger values outside the exact
+   * 53-bit IEEE-754 integer range [-2^53, 2^53], non-String map keys, or colliding map keys.
    */
   private static Object canonicalizeIgnoreCase(Object val) {
     if (val instanceof String) {
       return ((String) val).toLowerCase(Locale.ROOT)
     } else if (val instanceof Number) {
+      if (val instanceof Long) {
+        long l = ((Long) val).longValue()
+        if (l < -9007199254740992L || l > 9007199254740992L) {
+          return null
+        }
+      } else if (val instanceof BigInteger) {
+        BigInteger bi = (BigInteger) val
+        if (bi.abs().compareTo(BigInteger.valueOf(9007199254740992L)) > 0) {
+          return null
+        }
+      }
       double d = ((Number) val).doubleValue()
-      if (Double.isNaN(d)) {
+      if (!Double.isFinite(d)) {
         return null
       }
       return d == 0.0d ? 0.0d : d
@@ -806,10 +817,10 @@ class RunnerPoolValidator {
     } else if (val instanceof Map) {
       Map<String, Object> out = [:]
       for (Map.Entry e : ((Map) val).entrySet()) {
-        if (e.key == null || e.key instanceof Map || e.key instanceof List) {
+        if (!(e.key instanceof String)) {
           return null
         }
-        String ck = e.key.toString().toLowerCase(Locale.ROOT)
+        String ck = ((String) e.key).toLowerCase(Locale.ROOT)
         if (out.containsKey(ck)) {
           return null
         }
@@ -836,10 +847,10 @@ class RunnerPoolValidator {
     }
     Map<String, Object> matrixLower = [:]
     for (Map.Entry e : ((Map) matrix).entrySet()) {
-      if (e.key == null) {
+      if (!(e.key instanceof String)) {
         return null
       }
-      String kl = e.key.toString().toLowerCase(Locale.ROOT)
+      String kl = ((String) e.key).toLowerCase(Locale.ROOT)
       if (matrixLower.containsKey(kl)) {
         return null
       }
@@ -868,10 +879,10 @@ class RunnerPoolValidator {
         }
         Map<String, Object> excLower = [:]
         for (Map.Entry e : entryMap.entrySet()) {
-          if (e.key == null) {
+          if (!(e.key instanceof String)) {
             return null
           }
-          String kl = e.key.toString().toLowerCase(Locale.ROOT)
+          String kl = ((String) e.key).toLowerCase(Locale.ROOT)
           if (excLower.containsKey(kl)) {
             return null
           }
@@ -887,10 +898,10 @@ class RunnerPoolValidator {
       for (Object entry : (List) includeRaw) {
         Map<String, Object> incLower = [:]
         for (Map.Entry e : ((Map) entry).entrySet()) {
-          if (e.key == null) {
+          if (!(e.key instanceof String)) {
             return null
           }
-          String kl = e.key.toString().toLowerCase(Locale.ROOT)
+          String kl = ((String) e.key).toLowerCase(Locale.ROOT)
           if (incLower.containsKey(kl)) {
             return null
           }
@@ -1111,7 +1122,10 @@ class RunnerPoolValidator {
       boolean matched = false
       Object nextVal = null
       for (Map.Entry e : currMap.entrySet()) {
-        if (e.key != null && e.key.toString().toLowerCase(Locale.ROOT) == seg) {
+        if (!(e.key instanceof String)) {
+          return [found: false, value: null]
+        }
+        if (((String) e.key).toLowerCase(Locale.ROOT) == seg) {
           if (matched) {
             return [found: false, value: null]
           }
@@ -2754,6 +2768,65 @@ jobs:
       matrix:
         extra: [[]]
 ''', 'contains an empty label')
+
+    expectFail('mixed Long vs Double beyond 53 bits in matrix.exclude fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        id: [9007199254740993]
+        runner: [[self-hosted, ubuntu-24.04, release]]
+        exclude:
+          - id: 9007199254740992.0
+            runner: [self-hosted, ubuntu-24.04, release]
+''', 'unresolved or dynamic expression')
+
+    expectFail('BigInteger overflow vs .inf in matrix.exclude fails closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        id: [1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]
+        runner: [[self-hosted, ubuntu-24.04, release]]
+        exclude:
+          - id: .inf
+            runner: [self-hosted, ubuntu-24.04, release]
+''', 'unresolved or dynamic expression')
+
+    expectFail('int vs float nested map keys in matrix.include fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: [self-hosted, ubuntu-24.04, '${{ matrix.a }}', '${{ matrix.b }}']
+    strategy:
+      matrix:
+        cfg: [{ 1: 'x' }]
+        include:
+          - cfg: { 1: 'x' }
+            a: main
+            b: main
+          - cfg: { 1.0: 'x' }
+            a: ubuntu-24.04
+            b: main
+          - cfg: { 1: 'x' }
+            b: ubuntu-24.04
+''', 'unresolved or dynamic expression')
+
+    expectFail('non-string numeric keys in nested matrix map lookupPath fail closed', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  pwn:
+    runs-on: ${{ matrix.cfg['1'] }}
+    strategy:
+      matrix:
+        cfg:
+          - 1: [self-hosted, ubuntu-24.04, main]
+            1.0: [self-hosted, ubuntu-24.04, release]
+''', 'unresolved or dynamic expression')
   }
 }
 
