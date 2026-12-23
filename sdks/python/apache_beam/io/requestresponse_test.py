@@ -415,6 +415,36 @@ class TestCaller(unittest.TestCase):
                 repeater=NoOpsRepeater(),
             ).with_exception_handling(threshold=0.5))
 
+  def test_with_exception_handling_type_hints_validation_and_binding(self):
+    from apache_beam.transforms.core import DeadLetter
+    from apache_beam.typehints import typehints
+    from apache_beam.typehints.decorators import TypeCheckError
+
+    T = typehints.TypeVariable('T')
+    caller = CallerWithRuntimeError()
+
+    with TestPipeline() as test_pipeline:
+      good, bad = (
+          test_pipeline
+          | beam.Create(["valid", ""])
+          | RequestResponseIO(
+              caller=caller,
+              repeater=NoOpsRepeater(),
+          ).with_exception_handling().with_input_types(T).with_output_types(
+              T, bad=DeadLetter[T]))
+      self.assertEqual(good.element_type, str)
+      self.assertEqual(bad.element_type, DeadLetter[str])
+
+    with self.assertRaises(TypeCheckError):
+      with TestPipeline() as test_pipeline:
+        _ = (
+            test_pipeline
+            | beam.Create(["valid"])
+            | RequestResponseIO(
+                caller=caller,
+                repeater=NoOpsRepeater(),
+            ).with_exception_handling().with_output_types(str, bad=int))
+
 
 if __name__ == '__main__':
   unittest.main()

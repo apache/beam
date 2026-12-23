@@ -39,9 +39,11 @@ from apache_beam import pvalue
 from apache_beam.coders import coders
 from apache_beam.io.components.adaptive_throttler import AdaptiveThrottler
 from apache_beam.metrics import Metrics
+from apache_beam.options.pipeline_options import TypeOptions
 from apache_beam.transforms.core import DeadLetter
 from apache_beam.transforms.util import BatchElements
 from apache_beam.typehints import typehints
+from apache_beam.typehints.decorators import TypeCheckError
 from apache_beam.utils import retry
 
 try:
@@ -766,28 +768,49 @@ def _build_do_outputs_tuple(
     dead_letter_tag: str,
     main_pcoll: beam.PCollection,
     error_pcoll: beam.PCollection,
-    transform: Optional[beam.PTransform] = None) -> pvalue.DoOutputsTuple:
+    transform: Optional[beam.PTransform] = None,
+    input_element_type: Any = None) -> pvalue.DoOutputsTuple:
   """Wrap main and dead-letter PCollections in a DoOutputsTuple."""
   if transform is not None:
     type_hints = transform.get_type_hints()
     if type_hints._has_output_types():
+      bindings: dict[Any, Any] = {}
+      if input_element_type is not None:
+        input_types = type_hints.input_types
+        if input_types and input_types[0]:
+          bindings = typehints.match_type_variables(
+              input_types[0][0], input_element_type)
+
+      def _bind(hint):
+        bound = (
+            typehints.bind_type_variables(hint, bindings) if bindings else hint)
+        return typehints.bind_type_variables(bound, {'*': typehints.Any})
+
+      check_types = pipeline._options.view_as(TypeOptions).pipeline_type_check
+
+      def _apply_hint(pcoll: beam.PCollection, hint: Any, tag_name: str):
+        bound = _bind(hint)
+        if bound is None or bound == typehints.Any:
+          return
+        if (check_types and pcoll.element_type is not None and
+            pcoll.element_type != typehints.Any and
+            not typehints.is_consistent_with(pcoll.element_type, bound)):
+          raise TypeCheckError(
+              f'Output type hint violation at {transform.label} '
+              f'(output {tag_name!r}): expected {bound}, '
+              f'got {pcoll.element_type}')
+        pcoll.element_type = bound
+
       if type_hints.has_simple_output_type():
-        simple_type = typehints.bind_type_variables(
+        _apply_hint(
+            main_pcoll,
             type_hints.simple_output_type(transform.label),
-            {'*': typehints.Any})
-        if simple_type is not None and simple_type != typehints.Any:
-          main_pcoll.element_type = simple_type
+            main_tag or 'main')
       tagged_types = type_hints.tagged_output_types()
       if main_tag is not None and main_tag in tagged_types:
-        bound_main = typehints.bind_type_variables(
-            tagged_types[main_tag], {'*': typehints.Any})
-        if bound_main is not None and bound_main != typehints.Any:
-          main_pcoll.element_type = bound_main
+        _apply_hint(main_pcoll, tagged_types[main_tag], main_tag)
       if dead_letter_tag in tagged_types:
-        bound_err = typehints.bind_type_variables(
-            tagged_types[dead_letter_tag], {'*': typehints.Any})
-        if bound_err is not None and bound_err != typehints.Any:
-          error_pcoll.element_type = bound_err
+        _apply_hint(error_pcoll, tagged_types[dead_letter_tag], dead_letter_tag)
   result = pvalue.DoOutputsTuple(
       pipeline,
       None,  # type: ignore[arg-type]
@@ -974,6 +997,7 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
           dead_letter_tag,
           responses,
           errors,
-          transform=self)  # type: ignore[return-value]
+          transform=self,
+          input_element_type=requests.element_type)  # type: ignore[return-value]
 
     return responses

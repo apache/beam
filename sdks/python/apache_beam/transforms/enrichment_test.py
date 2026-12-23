@@ -18,12 +18,14 @@
 import collections
 import logging
 import unittest
+from typing import Any
 
 import apache_beam as beam
 from apache_beam.coders import coders
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.transforms import error_handling
+from apache_beam.transforms.core import DeadLetter
 
 # pylint: disable=ungrouped-imports
 try:
@@ -198,6 +200,7 @@ class TestEnrichmentTransform(unittest.TestCase):
       self.assertIs(good, res.good)
       self.assertIs(bad, res.bad)
       self.assertEqual(good.element_type, typehints.Any)
+      self.assertEqual(bad.element_type, DeadLetter[typehints.Any])
       assert_that(
           good | beam.Map(lambda r: r._asdict()),
           equal_to([{
@@ -557,6 +560,7 @@ class TestEnrichmentTransform(unittest.TestCase):
               repeater=NoOpsRepeater(),
           ).with_exception_handling().with_output_types(beam.Row))
       self.assertEqual(good.element_type, beam.Row)
+      self.assertEqual(bad.element_type, DeadLetter[Any])
       assert_that(
           good | beam.Map(lambda r: r._asdict()),
           equal_to([{
@@ -601,6 +605,72 @@ class TestEnrichmentTransform(unittest.TestCase):
           bad | beam.Map(lambda err: (err[0].id, err[1][0])),
           equal_to([(3, UserCodeTimeoutException)]),
           label='CheckEnrichCacheBad',
+      )
+
+  def test_with_exception_handling_distinct_tags_required(self):
+    handler = _StaticDictHandler({1: {'value': 'ok'}})
+    with self.assertRaisesRegex(ValueError, 'must be distinct'):
+      with beam.Pipeline() as p:
+        _ = (
+            p
+            | beam.Create([beam.Row(id=1)])
+            | Enrichment(handler,
+                         repeater=NoOpsRepeater()).with_exception_handling(
+                             main_tag='bad'))
+
+  def test_with_exception_handling_enrichment_with_cache_and_batching(self):
+    class _CachedBatchedHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
+      def batch_elements_kwargs(self):
+        return {'min_batch_size': 2, 'max_batch_size': 2}
+
+      def get_cache_key(self, request):
+        return str(request.id)
+
+      def __call__(self, requests, *args, **kwargs):
+        if any(r.id in (4, 5) for r in requests):
+          raise UserCodeTimeoutException('batch timed out')
+        return [(r, beam.Row(value=f'live_{r.id}')) for r in requests]
+
+    cache = _InMemoryCache(pre_populated={1: beam.Row(value='cached')})
+    enrich = Enrichment(
+        _CachedBatchedHandler(),
+        repeater=NoOpsRepeater()).with_exception_handling()
+    enrich._cache = cache
+    with beam.Pipeline() as p:
+      good, bad = (
+          p
+          | beam.Create([
+              beam.Row(id=1),
+              beam.Row(id=2),
+              beam.Row(id=3),
+              beam.Row(id=4),
+              beam.Row(id=5),
+          ],
+                        reshuffle=False)
+          | enrich)
+      self.assertEqual(bad.element_type, DeadLetter[Any])
+      assert_that(
+          good | beam.Map(lambda r: r._asdict()),
+          equal_to([
+              {
+                  'id': 1, 'value': 'cached'
+              },
+              {
+                  'id': 2, 'value': 'live_2'
+              },
+              {
+                  'id': 3, 'value': 'live_3'
+              },
+          ]),
+          label='CheckEnrichCacheBatchGood',
+      )
+      assert_that(
+          bad | beam.Map(lambda err: (err[0].id, err[1][0])),
+          equal_to([
+              (4, UserCodeTimeoutException),
+              (5, UserCodeTimeoutException),
+          ]),
+          label='CheckEnrichCacheBatchBad',
       )
 
 

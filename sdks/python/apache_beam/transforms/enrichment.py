@@ -243,7 +243,8 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
               (type(x[0]) is tuple or isinstance(x[0], list)) and len(x[
                   0]) == 2 else x).with_output_types(DeadLetter[Any]))
       all_errors = ((rrio_errors, join_errors)
-                    | "FlattenEnrichmentErrors" >> beam.Flatten())
+                    | "FlattenEnrichmentErrors" >>
+                    beam.Flatten().with_output_types(DeadLetter[Any]))
       if error_handler is not None:
         error_handler.add_error_pcollection(all_errors)
         return join_result[main_tag]
@@ -253,7 +254,8 @@ class Enrichment(beam.PTransform[beam.PCollection[InputT],
           dead_letter_tag,
           join_result[main_tag],
           all_errors,
-          transform=self)  # type: ignore[return-value]
+          transform=self,
+          input_element_type=input_row.element_type)  # type: ignore[return-value]
 
     fetched_data = input_row | "Enrichment-RRIO" >> rrio
 
