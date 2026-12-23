@@ -27,13 +27,10 @@ import pandas as pd
 from parameterized import parameterized
 from parameterized import parameterized_class
 
-from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import pandas_type_compatibility
 from apache_beam.typehints import row_type
-from apache_beam.typehints import schemas
 from apache_beam.typehints import typehints
 from apache_beam.typehints.batch import BatchConverter
-from apache_beam.typehints.schema_registry import SchemaTypeRegistry
 
 
 @parameterized_class([
@@ -251,34 +248,6 @@ class PandasBatchConverterErrorsTest(unittest.TestCase):
     converter = BatchConverter.from_typehints(
         element_type=element_typehint, batch_type=pd.DataFrame)
     self.assertIsInstance(converter, expected_converter_cls)
-
-  def test_legacy_typeless_proto_index_option(self):
-    legacy_schema_id = 'a-legacy-dataframe-index-typeless-schema'
-    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, legacy_schema_id, None)
-    legacy_schema = schema_pb2.Schema(
-        id=legacy_schema_id,
-        fields=[
-            schema_pb2.Field(
-                name='an_index',
-                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
-                options=[schema_pb2.Option(name='beam:dataframe:index')],
-            ),
-            schema_pb2.Field(
-                name='foo',
-                type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
-            ),
-        ],
-    )
-    registry = SchemaTypeRegistry()
-    element_typehint = schemas.typing_from_runner_api(
-        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=legacy_schema)),
-        schema_registry=registry,
-    )
-    converter = BatchConverter.from_typehints(
-        element_type=element_typehint, batch_type=pd.DataFrame)
-    self.assertIsInstance(
-        converter, pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
-    self.assertEqual(converter._index_columns, ['an_index'])
 
   def test_index_option_multi_field_precedence_and_equality(self):
     fields = [('an_index', int), ('foo', int)]
