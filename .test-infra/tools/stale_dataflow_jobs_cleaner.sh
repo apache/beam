@@ -20,6 +20,7 @@
 set -euo pipefail
 
 REGIONS=("us-central1" "us-west1")
+FAILED_COUNT=0
 
 for REGION in "${REGIONS[@]}"; do
   STALE_JOBS=$(gcloud dataflow jobs list --created-before=-P4H \
@@ -27,8 +28,15 @@ for REGION in "${REGIONS[@]}"; do
 
   if [[ -n ${STALE_JOBS} ]]; then
     echo "Cancelling stale jobs in ${REGION}: ${STALE_JOBS}"
-    gcloud dataflow jobs cancel --region="${REGION}" ${STALE_JOBS}
+    if ! gcloud dataflow jobs cancel --region="${REGION}" ${STALE_JOBS}; then
+      FAILED_COUNT=$((FAILED_COUNT + 1))
+    fi
   else
     echo "No stale jobs found in ${REGION}."
   fi
 done
+
+if [[ ${FAILED_COUNT} -ne 0 ]]; then
+  echo "Failed to cancel stale jobs in ${FAILED_COUNT} region(s)."
+  exit 1
+fi
