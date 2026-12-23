@@ -297,6 +297,16 @@ class LocalFileSystemTest(unittest.TestCase):
     self.fs.copy([path1], [path2])
     self.assertTrue(filecmp.cmp(path1, path2))
 
+  @parameterized.expand([('copy', ), ('rename', )])
+  def test_mismatched_lengths_raise_value_error(self, method):
+    path = os.path.join(self.tmpdir, 'f1')
+    with open(path, 'w') as f:
+      f.write('data')
+
+    with self.assertRaisesRegex(ValueError, 'should be equal in length'):
+      getattr(self.fs, method)([path], [])
+    self.assertTrue(os.path.exists(path))
+
   def test_copy_error(self):
     path1 = os.path.join(self.tmpdir, 'f1')
     path2 = os.path.join(self.tmpdir, 'f2')
