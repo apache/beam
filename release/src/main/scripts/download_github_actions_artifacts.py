@@ -201,7 +201,10 @@ def find_dispatch_run_by_metadata(
     return None
 
   matching_runs.sort(
-      key=lambda w: dateutil.parser.parse(w["created_at"]),
+      key=lambda w: (
+          dateutil.parser.parse(w.get("run_started_at") or w["created_at"]),
+          dateutil.parser.parse(w["created_at"]),
+      ),
       reverse=True,
   )
   return matching_runs[0]
@@ -227,7 +230,10 @@ def find_legacy_push_run(
     return None
 
   filtered_commit_runs.sort(
-      key=lambda w: dateutil.parser.parse(w["created_at"]),
+      key=lambda w: (
+          dateutil.parser.parse(w.get("run_started_at") or w["created_at"]),
+          dateutil.parser.parse(w["created_at"]),
+      ),
       reverse=True,
   )
   return filtered_commit_runs[0]

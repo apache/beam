@@ -37,7 +37,7 @@ on:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
-  group: '${{ github.workflow }} @ ${{ inputs.RC_TAG || github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
+  group: "${{ github.workflow }} @ ${{ (inputs.RC_TAG && format('{0}@{1}', inputs.RC_TAG, github.ref)) || github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login }}"
   cancel-in-progress: true
 
 permissions:
@@ -100,7 +100,12 @@ jobs:
         run: |
           if [[ -z "${RC_TAG}" ]]; then
             if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-              echo "::error::Do not dispatch build_wheels.yml from tag '${GITHUB_REF}'. Dispatch from 'master' with RC_TAG=${GITHUB_REF#refs/tags/} instead."
+              TAG_NAME="${GITHUB_REF#refs/tags/}"
+              if [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC[0-9]+$ ]]; then
+                echo "::error::Do not dispatch build_wheels.yml from tag '${GITHUB_REF}'. Dispatch from 'master' with RC_TAG=${TAG_NAME} instead."
+              else
+                echo "::error::Do not dispatch build_wheels.yml from tag '${GITHUB_REF}'. Dispatch from 'master' with an RC tag matching 'vX.Y.Z-RC<N>' (e.g. RC_TAG=v2.79.0-RC1) instead."
+              fi
               exit 1
             fi
             echo "ref=" >> "${GITHUB_OUTPUT}"

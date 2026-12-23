@@ -540,6 +540,13 @@ https://github.com/apache/beam/actions/workflows/build_wheels.yml, click
 "Run workflow" from the **master** branch, and set `RC_TAG` to
 `v${RELEASE_VERSION}-RC${RC_NUM}`.
 
+> **Note for emergency patch releases:** Because `build_wheels.yml` always runs
+> from `master`, RC tags cut from older release branches inherit `master`'s
+> `PY_VERSIONS_FULL` matrix and `.github/actions/build-python-wheels` action
+> definition. Verify that the older branch supports `master`'s Python versions
+> (and doesn't require an older Python version already dropped from `master`)
+> before building wheels for an emergency patch release.
+
 - [ ] `build_wheels.yml` has been triggered from `master` with `RC_TAG=v${RELEASE_VERSION}-RC${RC_NUM}`.
 
 ### Create a draft, pre-release Github release for the RC Tag
