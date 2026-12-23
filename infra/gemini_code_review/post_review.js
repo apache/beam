@@ -29,8 +29,129 @@ const WAITING_ON_AUTHOR_COMMENT =
   'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)';
 const TURN_LIMITED_PATH = path.join('pr_context', 'gemini_turn_limited.txt');
 const BOT_LOGIN = 'github-actions[bot]';
+const BOT_NAME = 'github-actions';
+const PR_BOT_STATE_BRANCH = 'pr-bot-state';
+const PR_BOT_STATE_DIR = 'scripts/ci/pr-bot/state/pr-state';
 const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
 const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
+
+function isBotUser(user) {
+  if (!user) {
+    return false;
+  }
+  const login = typeof user.login === 'string' ? user.login.toLowerCase() : '';
+  return (
+    user.type === 'Bot' || login.endsWith('[bot]') || login === BOT_NAME
+  );
+}
+
+function hasLabel(pull, labelName) {
+  const target = labelName.toLowerCase();
+  return (pull && Array.isArray(pull.labels) ? pull.labels : []).some(
+    (label) =>
+      (typeof label === 'string' ? label : (label && label.name) || '')
+        .toLowerCase() === target
+  );
+}
+
+async function hasAssignedHumanReviewer({
+  github,
+  context,
+  core,
+  pull,
+  prNumber,
+}) {
+  const hasRequestedHuman = (pull.requested_reviewers || []).some(
+    (r) => r && r.login && !isBotUser(r)
+  );
+  if (hasRequestedHuman) {
+    return true;
+  }
+  if (
+    github &&
+    github.rest &&
+    github.rest.repos &&
+    typeof github.rest.repos.getContent === 'function'
+  ) {
+    try {
+      const { data } = await github.rest.repos.getContent({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        path: `${PR_BOT_STATE_DIR}/pr-${prNumber}.json`,
+        ref: PR_BOT_STATE_BRANCH,
+      });
+      if (data && typeof data.content === 'string') {
+        const state = JSON.parse(
+          Buffer.from(data.content, data.encoding || 'base64').toString('utf8')
+        );
+        if (
+          state &&
+          state.reviewersAssignedForLabels &&
+          Object.values(state.reviewersAssignedForLabels).some(
+            (r) =>
+              typeof r === 'string' &&
+              r.trim().length > 0 &&
+              !isBotUser({ login: r.trim() })
+          )
+        ) {
+          return true;
+        }
+      }
+    } catch (err) {
+      if (!err || err.status !== 404) {
+        core.warning(
+          `Unable to read ${PR_BOT_STATE_BRANCH} for PR #${prNumber}: ${err && err.message ? err.message : err}`
+        );
+      }
+    }
+  }
+  return false;
+}
+
+async function shouldRestoreNextActionReviewers({
+  github,
+  context,
+  core,
+  prNumber,
+}) {
+  if (
+    !github ||
+    !github.rest ||
+    !github.rest.pulls ||
+    typeof github.rest.pulls.get !== 'function'
+  ) {
+    return false;
+  }
+  let pull;
+  try {
+    ({ data: pull } = await github.rest.pulls.get({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      pull_number: prNumber,
+    }));
+  } catch (err) {
+    core.warning(
+      `Unable to inspect PR #${prNumber} before syncing review labels: ${err && err.message ? err.message : err}`
+    );
+    return false;
+  }
+  if (!pull || pull.draft || (pull.state && pull.state !== 'open')) {
+    return false;
+  }
+  const hadReviewedByGemini = hasLabel(pull, REVIEWED_BY_GEMINI_LABEL);
+  const hadReadyForHuman = hasLabel(pull, READY_FOR_HUMAN_LABEL);
+  const hadNextActionAuthor = hasLabel(pull, NEXT_ACTION_AUTHOR_LABEL);
+  if (!hadReviewedByGemini || hadReadyForHuman || !hadNextActionAuthor) {
+    return false;
+  }
+  return await hasAssignedHumanReviewer({
+    github,
+    context,
+    core,
+    pull,
+    prNumber,
+  });
+}
 
 function isBlockingSeverity(severity) {
   return typeof severity === 'string' && BLOCKING_SEVERITY_RE.test(severity);
@@ -174,6 +295,38 @@ async function setWaitingOnAuthor({ github, context, core, prNumber, dryRun }) {
   core.info(`Posted waiting-on-author comment on PR #${prNumber}.`);
 }
 
+async function restoreNextActionReviewers({
+  github,
+  context,
+  core,
+  prNumber,
+  dryRun,
+}) {
+  if (dryRun) {
+    core.info(
+      `[DRY RUN] Would restore label \`${NEXT_ACTION_REVIEWERS_LABEL}\` (removing \`${NEXT_ACTION_AUTHOR_LABEL}\`) on PR #${prNumber}.`
+    );
+    return;
+  }
+
+  await removeLabelIfPresent({
+    github,
+    context,
+    core,
+    prNumber,
+    name: NEXT_ACTION_AUTHOR_LABEL,
+  });
+  await github.rest.issues.addLabels({
+    owner: context.repo.owner,
+    repo: context.repo.repo,
+    issue_number: prNumber,
+    labels: [NEXT_ACTION_REVIEWERS_LABEL],
+  });
+  core.info(
+    `Restored label \`${NEXT_ACTION_REVIEWERS_LABEL}\` on PR #${prNumber}.`
+  );
+}
+
 async function postReview({ github, context, core, env = process.env }) {
   const prNumber = Number(env.PR_NUMBER);
   const dryRun = env.DRY_RUN === 'true';
@@ -187,6 +340,14 @@ async function postReview({ github, context, core, env = process.env }) {
       : null;
     const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
     const shouldApply = priorBlockingCount === 0;
+    const shouldRestoreReviewers = shouldApply
+      ? await shouldRestoreNextActionReviewers({
+          github,
+          context,
+          core,
+          prNumber,
+        })
+      : false;
     const statusSentence = shouldApply
       ? `The \`${READY_FOR_HUMAN_LABEL}\` label has been added so this PR can proceed to human review; you can also comment \`/gemini review\` to retry.`
       : `Because ${priorBlockingCount} prior unresolved Critical/High/Medium review thread(s) remain, \`${READY_FOR_HUMAN_LABEL}\` was not applied. Please resolve those threads and comment \`/gemini review\` to retry.`;
@@ -194,12 +355,12 @@ async function postReview({ github, context, core, env = process.env }) {
 
     if (dryRun) {
       core.info(
-        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment, ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\`, and ${shouldApply ? 'not ' : ''}set \`${NEXT_ACTION_AUTHOR_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment, ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\`, ${shouldApply ? 'not ' : ''}set \`${NEXT_ACTION_AUTHOR_LABEL}\`, and ${shouldRestoreReviewers ? '' : 'not '}restore \`${NEXT_ACTION_REVIEWERS_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
       );
       if (env.GITHUB_STEP_SUMMARY) {
         fs.appendFileSync(
           env.GITHUB_STEP_SUMMARY,
-          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!shouldApply}\n\n${fullNotice}\n`,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!shouldApply}\n- **Would restore \`${NEXT_ACTION_REVIEWERS_LABEL}\`:** ${shouldRestoreReviewers}\n\n${fullNotice}\n`,
           'utf8'
         );
       }
@@ -219,6 +380,15 @@ async function postReview({ github, context, core, env = process.env }) {
         issue_number: prNumber,
         labels: [READY_FOR_HUMAN_LABEL],
       });
+      if (shouldRestoreReviewers) {
+        await restoreNextActionReviewers({
+          github,
+          context,
+          core,
+          prNumber,
+          dryRun,
+        });
+      }
     } else {
       await removeLabelIfPresent({
         github,
@@ -430,6 +600,15 @@ async function postReview({ github, context, core, env = process.env }) {
     reviewPayload.commit_id = headSha;
   }
 
+  const shouldRestoreReviewers = readyForHuman
+    ? await shouldRestoreNextActionReviewers({
+        github,
+        context,
+        core,
+        prNumber,
+      })
+    : false;
+
   if (dryRun) {
     const headerLines = [
       '========== GEMINI CODE REVIEW DRY RUN (NOT POSTED) ==========',
@@ -441,6 +620,7 @@ async function postReview({ github, context, core, env = process.env }) {
       `Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`: ${!parseFailed}`,
       `Would apply \`${READY_FOR_HUMAN_LABEL}\`: ${readyForHuman}`,
       `Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author: ${!parseFailed && totalBlockingCount > 0}`,
+      `Would restore \`${NEXT_ACTION_REVIEWERS_LABEL}\`: ${shouldRestoreReviewers}`,
       '--- REVIEW BODY ---',
       reviewBody,
       '--- INLINE COMMENTS ---',
@@ -471,6 +651,7 @@ async function postReview({ github, context, core, env = process.env }) {
         `- **Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`:** ${!parseFailed}`,
         `- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${readyForHuman}`,
         `- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!parseFailed && totalBlockingCount > 0}`,
+        `- **Would restore \`${NEXT_ACTION_REVIEWERS_LABEL}\`:** ${shouldRestoreReviewers}`,
         '- **Posted to GitHub:** No (`dry_run=true`)',
         '',
         reviewBody,
@@ -544,6 +725,14 @@ async function postReview({ github, context, core, env = process.env }) {
         prNumber,
         dryRun,
       });
+    } else if (shouldRestoreReviewers) {
+      await restoreNextActionReviewers({
+        github,
+        context,
+        core,
+        prNumber,
+        dryRun,
+      });
     }
   }
 }
@@ -559,6 +748,10 @@ postReview.countPriorUnresolvedBlockingThreads =
   countPriorUnresolvedBlockingThreads;
 postReview.resolveThreadsPath = resolveThreadsPath;
 postReview.isValidReviewPayload = isValidReviewPayload;
+postReview.isBotUser = isBotUser;
+postReview.hasAssignedHumanReviewer = hasAssignedHumanReviewer;
+postReview.shouldRestoreNextActionReviewers = shouldRestoreNextActionReviewers;
 postReview.setWaitingOnAuthor = setWaitingOnAuthor;
+postReview.restoreNextActionReviewers = restoreNextActionReviewers;
 
 module.exports = postReview;
