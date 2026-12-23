@@ -371,33 +371,6 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             999, "apache/beam", "v2.79.0-RC1", "abc123", "tok", max_pages=2
         )
 
-  def test_find_legacy_push_run_picks_latest_matching_commit(self):
-    resp = {
-        "workflow_runs": [
-            {
-                "id": 1999,
-                "event": "push",
-                "head_sha": "othercommit",
-                "created_at": "2026-12-21T10:00:00Z",
-            },
-            {
-                "id": 2000,
-                "event": "push",
-                "head_sha": "abc123",
-                "created_at": "2026-12-20T10:00:00Z",
-            },
-            {
-                "id": 2001,
-                "event": "push",
-                "head_sha": "abc123",
-                "created_at": "2026-12-20T12:00:00Z",
-            },
-        ]
-    }
-    with mock.patch.object(dl, "request_url", return_value=resp):
-      run = dl.find_legacy_push_run(999, "apache/beam", "v2.79.0-RC1", "abc123", "tok")
-      self.assertEqual(run["id"], 2001)
-
   def test_has_active_master_dispatch_run(self):
     for status in ("queued", "in_progress", "waiting", "pending", "requested"):
       resp = {
@@ -440,22 +413,6 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
     with mock.patch.object(dl, "request_url", return_value=inactive_or_foreign):
       self.assertFalse(dl.has_active_master_dispatch_run(999, "apache/beam", "tok"))
 
-  def test_get_last_run_id_falls_back_to_legacy_push_run(self):
-    legacy_run = {
-        "id": 2001,
-        "event": "push",
-        "status": "completed",
-        "conclusion": "success",
-        "head_sha": "abc123",
-        "created_at": "2026-12-20T10:00:00Z",
-    }
-    with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
-        mock.patch.object(dl, "find_legacy_push_run", return_value=legacy_run):
-      run_id = dl.get_last_run_id(
-          999, "apache/beam", "v2.79.0-RC1", "abc123", "tok", poll_timeout_seconds=0
-      )
-      self.assertEqual(run_id, 2001)
-
   def test_get_last_run_id_polls_while_master_dispatch_starting(self):
     found_run = {
         "id": 3001,
@@ -466,8 +423,7 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
     }
     with mock.patch.object(
         dl, "find_dispatch_run_by_metadata", side_effect=[None, found_run]
-    ), mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
-        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+    ), mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
         mock.patch.object(dl.time, "sleep"):
       run_id = dl.get_last_run_id(
           999,
@@ -559,8 +515,7 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
         dl,
         "find_dispatch_run_by_metadata",
         side_effect=[None, cancelled_mid_poll, active_run],
-    ), mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
-        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
+    ), mock.patch.object(dl, "has_active_master_dispatch_run", return_value=True), \
         mock.patch.object(dl.time, "sleep"):
       run_id = dl.get_last_run_id(
           999,
@@ -583,8 +538,7 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
     }
     with mock.patch.object(
         dl, "find_dispatch_run_by_metadata", side_effect=[None, completed_run]
-    ), mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
-        mock.patch.object(dl, "has_active_master_dispatch_run", return_value=False):
+    ), mock.patch.object(dl, "has_active_master_dispatch_run", return_value=False):
       run_id = dl.get_last_run_id(
           999,
           "apache/beam",
@@ -628,7 +582,6 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
 
   def test_get_last_run_id_raises_actionable_error_when_no_active_run(self):
     with mock.patch.object(dl, "find_dispatch_run_by_metadata", return_value=None), \
-        mock.patch.object(dl, "find_legacy_push_run", return_value=None), \
         mock.patch.object(
             dl, "has_active_master_dispatch_run", return_value=False
         ) as active_mock:
@@ -664,9 +617,7 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
         "artifacts_url": "https://api.github.com/repos/apache/beam/actions/runs/7001/artifacts",
     }
     with mock.patch.object(dl, "get_single_workflow_run_data", return_value=valid_dispatch):
-      run_data = dl.validate_overridden_run(
-          7001, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
-      )
+      run_data = dl.validate_overridden_run(7001, 999, "apache/beam", "tok")
       self.assertEqual(run_data["id"], 7001)
 
     with mock.patch.object(
@@ -714,40 +665,18 @@ class DownloadGithubActionsArtifactsTest(unittest.TestCase):
             7001, valid_dispatch, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
         )
 
-    # Valid legacy push-on-tag override succeeds and skips metadata artifact lookup
-    valid_legacy_push = {
-        "id": 7002,
-        "workflow_id": 999,
-        "event": "push",
-        "head_branch": "v2.79.0-RC1",
-        "head_sha": "abc123",
-        "head_repository": {"full_name": "apache/beam"},
-    }
-    with mock.patch.object(dl, "get_single_workflow_run_data", return_value=valid_legacy_push):
-      push_data = dl.validate_overridden_run(
-          7002, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
-      )
-      self.assertEqual(push_data["id"], 7002)
-    with mock.patch.object(dl, "request_url") as req_mock:
-      dl.validate_overridden_run_metadata(
-          7002, valid_legacy_push, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
-      )
-      req_mock.assert_not_called()
-
-    # Wrong workflow_id, wrong branch, fork repo, or PR event fail closed
+    # Wrong workflow_id, wrong branch, fork repo, or non-dispatch event fail closed
     for bad_run in [
         {**valid_dispatch, "workflow_id": 123},
         {**valid_dispatch, "head_branch": "release-2.79"},
         {**valid_dispatch, "head_repository": {"full_name": "attacker/beam"}},
         {**valid_dispatch, "head_repository": None},
         {**valid_dispatch, "event": "pull_request"},
-        {**valid_dispatch, "event": "push", "head_branch": "v2.79.0-RC1", "head_sha": "wrong"},
+        {**valid_dispatch, "event": "push"},
     ]:
       with mock.patch.object(dl, "get_single_workflow_run_data", return_value=bad_run):
         with self.assertRaises(ValueError):
-          dl.validate_overridden_run(
-              7001, 999, "apache/beam", "v2.79.0-RC1", "abc123", "tok"
-          )
+          dl.validate_overridden_run(7001, 999, "apache/beam", "tok")
 
   def test_fetch_github_artifacts_raises_when_no_matching_artifacts(self):
     run_data = {

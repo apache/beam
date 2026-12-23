@@ -238,35 +238,6 @@ def find_dispatch_run_by_metadata(
   return matching_runs[0]
 
 
-def find_legacy_push_run(
-    workflow_id, repo_url, rc_tag, release_commit, github_token):
-  """Fallback for RC tags built via legacy push-on-tag trigger."""
-  url = GH_API_URL_WORKFLOW_RUNS_FMT.format(
-      repo_url=repo_url, workflow_id=workflow_id, ref=rc_tag)
-  data = request_url(
-      url,
-      github_token,
-      params={
-          "event": "push", "tag": rc_tag
-      },
-  )
-  runs = safe_get(data, "workflow_runs", url)
-  filtered_commit_runs = [
-      r for r in runs if r.get("head_sha", "") == release_commit
-  ]
-  if not filtered_commit_runs:
-    return None
-
-  filtered_commit_runs.sort(
-      key=lambda w: (
-          dateutil.parser.parse(w.get("run_started_at") or w["created_at"]),
-          dateutil.parser.parse(w["created_at"]),
-      ),
-      reverse=True,
-  )
-  return filtered_commit_runs[0]
-
-
 def has_active_master_dispatch_run(workflow_id, repo_url, github_token):
   """Returns True if build_wheels.yml has an active workflow_dispatch run on master."""
   url = GH_API_URL_WORKFLOW_RUNS_FMT.format(
@@ -310,17 +281,13 @@ def get_last_run_id(
     poll_timeout_seconds=180,
     poll_interval_seconds=10):
   """
-  Gets id of last build_wheels.yml run for the given RC tag and commit.
-  Prefers workflow_dispatch runs on master (matched via rc-metadata-<tag>-<commit>),
-  falls back to legacy tag-push runs, and polls briefly if a master dispatch is still
-  starting up before its metadata artifact is uploaded.
+  Gets id of last build_wheels.yml master workflow_dispatch run for the given
+  RC tag and commit (matched via rc-metadata-<tag>-<commit>), polling briefly
+  if a master dispatch is still starting up before its metadata artifact is
+  uploaded.
   """
   last_run = find_dispatch_run_by_metadata(
       workflow_id, repo_url, rc_tag, release_commit, github_token)
-
-  if last_run is None:
-    last_run = find_legacy_push_run(
-        workflow_id, repo_url, rc_tag, release_commit, github_token)
 
   timed_out_with_active_run = False
 
@@ -401,9 +368,8 @@ def get_last_run_id(
   return last_run_id
 
 
-def validate_overridden_run(
-    run_id, workflow_id, repo_url, rc_tag, release_commit, github_token):
-  """Validates that an explicit --run-id belongs to build_wheels.yml for the expected repo/ref."""
+def validate_overridden_run(run_id, workflow_id, repo_url, github_token):
+  """Validates that an explicit --run-id is a master workflow_dispatch run of build_wheels.yml."""
   run_data = get_single_workflow_run_data(run_id, repo_url, github_token)
   if run_data.get("workflow_id") != workflow_id:
     raise ValueError(
@@ -416,21 +382,14 @@ def validate_overridden_run(
         f"Run {run_id} head_repository={head_repo_name!r} does not match {repo_url!r}."
     )
   event = run_data.get("event")
-  head_branch = run_data.get("head_branch")
-  if event == "workflow_dispatch":
-    if head_branch != "master":
-      raise ValueError(
-          f"Run {run_id} workflow_dispatch head_branch={head_branch!r}, expected 'master'."
-      )
-  elif event == "push":
-    if head_branch != rc_tag or run_data.get("head_sha") != release_commit:
-      raise ValueError(
-          f"Run {run_id} push run has head_branch={head_branch!r}, "
-          f"head_sha={run_data.get('head_sha')!r}; expected {rc_tag!r} @ {release_commit!r}."
-      )
-  else:
+  if event != "workflow_dispatch":
     raise ValueError(
-        f"Run {run_id} has unsupported event {event!r}; expected 'workflow_dispatch' or 'push'."
+        f"Run {run_id} has unsupported event {event!r}; expected 'workflow_dispatch'."
+    )
+  head_branch = run_data.get("head_branch")
+  if head_branch != "master":
+    raise ValueError(
+        f"Run {run_id} workflow_dispatch head_branch={head_branch!r}, expected 'master'."
     )
   return run_data
 
@@ -438,8 +397,6 @@ def validate_overridden_run(
 def validate_overridden_run_metadata(
     run_id, run_data, repo_url, rc_tag, release_commit, github_token):
   """Verifies a completed workflow_dispatch --run-id built the requested RC tag and commit."""
-  if run_data.get("event") != "workflow_dispatch":
-    return
   expected_artifact = RC_METADATA_ARTIFACT_FMT.format(
       rc_tag=rc_tag, release_commit=release_commit)
   artifacts_url = safe_get(run_data, "artifacts_url")
@@ -632,7 +589,7 @@ if __name__ == "__main__":
           workflow_id, repo_url, rc_tag, release_commit, github_token)
     else:
       overridden_run_data = validate_overridden_run(
-          run_id, workflow_id, repo_url, rc_tag, release_commit, github_token)
+          run_id, workflow_id, repo_url, github_token)
     validate_run(run_id, repo_url, github_token)
     if overridden_run_data is not None:
       validate_overridden_run_metadata(
