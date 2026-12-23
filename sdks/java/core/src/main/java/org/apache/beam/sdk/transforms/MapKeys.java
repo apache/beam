@@ -19,7 +19,6 @@ package org.apache.beam.sdk.transforms;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import org.apache.beam.sdk.transforms.Contextful.Fn;
 import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
@@ -48,7 +47,7 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 public class MapKeys<K1, K2, V> extends PTransform<PCollection<KV<K1, V>>, PCollection<KV<K2, V>>> {
 
   private final transient TypeDescriptor<K2> outputType;
-  private final @Nullable Contextful<Fn<KV<K1, V>, KV<K2, V>>> fn;
+  private final @Nullable ProcessFunction<KV<K1, V>, KV<K2, V>> fn;
 
   /**
    * Returns a {@code MapKeys<K1, K2, V>} {@code PTransform} for a {@code ProcessFunction<NewK1,
@@ -60,10 +59,7 @@ public class MapKeys<K1, K2, V> extends PTransform<PCollection<KV<K1, V>>, PColl
   public <NewValueT, NewKeyT> MapKeys<NewKeyT, K2, NewValueT> via(
       SerializableFunction<NewKeyT, K2> fn) {
     return new MapKeys<>(
-        Contextful.fn(
-            (element, c) -> KV.of(fn.apply(element.getKey()), element.getValue()),
-            Requirements.empty()),
-        outputType);
+        element -> KV.of(fn.apply(element.getKey()), element.getValue()), outputType);
   }
 
   /**
@@ -75,7 +71,7 @@ public class MapKeys<K1, K2, V> extends PTransform<PCollection<KV<K1, V>>, PColl
   }
 
   private MapKeys(
-      @Nullable Contextful<Fn<KV<K1, V>, KV<K2, V>>> fn, TypeDescriptor<K2> outputType) {
+      @Nullable ProcessFunction<KV<K1, V>, KV<K2, V>> fn, TypeDescriptor<K2> outputType) {
     this.fn = fn;
     this.outputType = outputType;
   }
@@ -106,7 +102,11 @@ public class MapKeys<K1, K2, V> extends PTransform<PCollection<KV<K1, V>>, PColl
   public <FailureT> SimpleMapWithFailures<KV<K1, V>, KV<K2, V>, FailureT> exceptionsInto(
       TypeDescriptor<FailureT> failureTypeDescriptor) {
     return new SimpleMapWithFailures<>(
-        "MapKeysWithFailures", fn, getKvTypeDescriptor(), null, failureTypeDescriptor);
+        "MapKeysWithFailures",
+        checkNotNull(fn, "Must specify a function on MapKeys using .via()"),
+        getKvTypeDescriptor(),
+        null,
+        failureTypeDescriptor);
   }
 
   /**
@@ -142,7 +142,7 @@ public class MapKeys<K1, K2, V> extends PTransform<PCollection<KV<K1, V>>, PColl
       InferableFunction<ExceptionElement<KV<K1, V>>, FailureT> exceptionHandler) {
     return new SimpleMapWithFailures<>(
         "MapKeysWithFailures",
-        fn,
+        checkNotNull(fn, "Must specify a function on MapKeys using .via()"),
         getKvTypeDescriptor(),
         exceptionHandler,
         exceptionHandler.getOutputTypeDescriptor());

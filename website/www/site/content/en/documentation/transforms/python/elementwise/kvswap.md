@@ -37,5 +37,6 @@ Then, we apply `KvSwap` to swap the keys and values.
 
 * [Keys](/documentation/transforms/python/elementwise/keys) for extracting the key of each component.
 * [Values](/documentation/transforms/python/elementwise/values) for extracting the value of each element.
+* [WithKeys](/documentation/transforms/python/elementwise/withkeys) for converting each element into a key-value pair.
 
 {{< button-pydoc path="apache_beam.transforms.util" class="KvSwap" >}}

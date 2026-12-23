@@ -23,23 +23,30 @@
 import dataclasses
 import datetime
 import itertools
+import os
 import pickle
+import sys
 import unittest
 from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any
 from typing import NamedTuple
 from typing import Optional
+from typing import Union
 
 import numpy as np
 import pytest
+from google.protobuf import descriptor_pb2
+from google.protobuf import message as proto_message
 from hypothesis import given
 from hypothesis import settings
 from parameterized import parameterized
 from parameterized import parameterized_class
 
+from apache_beam.coders import proto2_coder_test_messages_pb2 as test_message
 from apache_beam.internal.cloudpickle import cloudpickle
 from apache_beam.portability import common_urns
+from apache_beam.portability.api import beam_runner_api_pb2
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import row_type
 from apache_beam.typehints import schemas
@@ -638,6 +645,15 @@ class SchemaTest(unittest.TestCase):
         ValueError, lambda: typing_from_runner_api(
             schema_pb2.FieldType(atomic_type=schema_pb2.UNSPECIFIED)))
 
+  def test_unknown_atomic_value_encoding_error_message(self):
+    with self.assertRaises(ValueError) as cm:
+      schemas.SchemaTranslation().atomic_value_to_runner_api(
+          schema_pb2.UNSPECIFIED, 'abc')
+    self.assertEqual(
+        str(cm.exception),
+        f"Unrecognized atomic_type ({schema_pb2.UNSPECIFIED}) "
+        "when encoding value 'abc'")
+
   def test_int_maps_to_int64(self):
     self.assertEqual(
         schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
@@ -1138,6 +1154,374 @@ class PickleTest(unittest.TestCase):
     self.assertEqual(
         row_type_constraint,
         self.pickler.loads(self.pickler.dumps(row_type_constraint)))
+
+
+class _NestedProtoContainer(NamedTuple):
+  msg: test_message.MessageA
+  nested_msg: descriptor_pb2.DescriptorProto.ExtensionRange
+
+
+class _ProtoRow(NamedTuple):
+  label: str
+  msg: test_message.MessageA
+  opt_msg: Optional[test_message.MessageA]
+  msg_list: list[test_message.MessageA]
+  msg_map: dict[str, test_message.MessageA]
+  msg_tuple: tuple[int, test_message.MessageA]
+  nested: _NestedProtoContainer
+
+
+@dataclasses.dataclass
+class _ProtoDataclass:
+  label: str
+  msg: test_message.MessageA
+
+
+class _AbstractProto(proto_message.Message):
+  pass
+
+
+class _FakeDescriptorProto(proto_message.Message):
+  DESCRIPTOR = object()
+
+
+class _TrapNonProto:
+  @property
+  def boom(self):
+    raise AssertionError('Should not traverse non-proto attribute')
+
+
+_TRAP_NON_PROTO = _TrapNonProto()
+_MessageAAlias = test_message.MessageA
+
+
+class _CustomMessageALogicalType(schemas.NoArgumentLogicalType[Any, bytes]):
+  @classmethod
+  def urn(cls):
+    return 'test:logical_type:custom_message_a:v1'
+
+  @classmethod
+  def language_type(cls):
+    return test_message.MessageA
+
+  @classmethod
+  def representation_type(cls):
+    return bytes
+
+  def to_representation_type(self, value):
+    return value.SerializeToString()
+
+  def to_language_type(self, value):
+    msg = test_message.MessageA()
+    msg.ParseFromString(value)
+    return msg
+
+
+class ProtoLogicalTypeTest(unittest.TestCase):
+  def test_top_level_proto_roundtrip(self):
+    field_type = typing_to_runner_api(test_message.MessageA)
+    self.assertEqual(field_type.logical_type.urn, schemas.PROTO_URN)
+    self.assertEqual(
+        field_type.logical_type.representation.atomic_type, schema_pb2.BYTES)
+    self.assertEqual(
+        field_type.logical_type.argument_type.atomic_type, schema_pb2.STRING)
+    self.assertEqual(
+        field_type.logical_type.argument.atomic_value.string,
+        'apache_beam.coders.proto2_coder_test_messages_pb2:MessageA')
+    self.assertIs(typing_from_runner_api(field_type), test_message.MessageA)
+
+  def test_nested_proto_roundtrip(self):
+    nested_cls = descriptor_pb2.DescriptorProto.ExtensionRange
+    field_type = typing_to_runner_api(nested_cls)
+    self.assertEqual(field_type.logical_type.urn, schemas.PROTO_URN)
+    self.assertEqual(
+        field_type.logical_type.argument.atomic_value.string,
+        f'{nested_cls.__module__}:DescriptorProto.ExtensionRange')
+    self.assertIs(typing_from_runner_api(field_type), nested_cls)
+
+  def test_proto_logical_type_basics(self):
+    self.assertIsNone(schemas.ProtoLogicalType.language_type())
+    self.assertNotIn(
+        None, schemas.LogicalType._known_logical_types.by_language_type)
+    with self.assertRaises(ValueError):
+      schemas.LogicalType.from_typing(None)
+
+    lt = schemas.LogicalType.from_typing(test_message.MessageA)
+    self.assertEqual(lt.urn(), schemas.PROTO_URN)
+    self.assertIs(lt.representation_type(), bytes)
+    self.assertIs(lt.argument_type(), str)
+    self.assertIs(lt.language_type(), test_message.MessageA)
+    self.assertEqual(
+        lt.argument(),
+        'apache_beam.coders.proto2_coder_test_messages_pb2:MessageA')
+    msg = test_message.MessageA(field1='hello')
+    encoded = lt.to_representation_type(msg)
+    self.assertIsInstance(encoded, bytes)
+    self.assertEqual(lt.to_language_type(encoded), msg)
+
+  def test_proto_logical_type_map_determinism(self):
+    map_lt = schemas.LogicalType.from_typing(test_message.MessageWithMap)
+    m1 = test_message.MessageWithMap()
+    m1.field1['b'].field1 = '2'
+    m1.field1['a'].field1 = '1'
+    m2 = test_message.MessageWithMap()
+    m2.field1['a'].field1 = '1'
+    m2.field1['b'].field1 = '2'
+    self.assertEqual(
+        map_lt.to_representation_type(m1), map_lt.to_representation_type(m2))
+    self.assertEqual(
+        map_lt.to_language_type(map_lt.to_representation_type(m1)), m1)
+
+  def test_proto_logical_type_pickle_and_equality(self):
+    nested_lt = schemas.LogicalType.from_typing(
+        descriptor_pb2.DescriptorProto.ExtensionRange)
+    self.assertEqual(pickle.loads(pickle.dumps(nested_lt)), nested_lt)
+    self.assertEqual(cloudpickle.loads(cloudpickle.dumps(nested_lt)), nested_lt)
+
+    lt = schemas.LogicalType.from_typing(test_message.MessageA)
+    same = schemas.ProtoLogicalType(
+        'apache_beam.coders.proto2_coder_test_messages_pb2:MessageA')
+    aliased = schemas.LogicalType.from_typing(_MessageAAlias)
+    aliased_path = schemas.ProtoLogicalType(f'{__name__}:_MessageAAlias')
+    other = schemas.LogicalType.from_typing(test_message.MessageB)
+    self.assertEqual(lt, same)
+    self.assertEqual(hash(lt), hash(same))
+    self.assertEqual(lt, aliased)
+    self.assertEqual(hash(lt), hash(aliased))
+    self.assertEqual(lt, aliased_path)
+    self.assertEqual(hash(lt), hash(aliased_path))
+    self.assertNotEqual(lt, other)
+
+  def test_proto_in_containers_and_registered_types(self):
+    dc_schema = schemas.schema_from_element_type(_ProtoDataclass)
+    self.assertEqual(
+        dc_schema.fields[1].type.logical_type.urn, schemas.PROTO_URN)
+
+    schema = schemas.schema_from_element_type(_ProtoRow)
+    by_name = {f.name: f.type for f in schema.fields}
+    self.assertEqual(by_name['msg'].logical_type.urn, schemas.PROTO_URN)
+    self.assertTrue(by_name['opt_msg'].nullable)
+    self.assertEqual(by_name['opt_msg'].logical_type.urn, schemas.PROTO_URN)
+    self.assertEqual(
+        by_name['msg_list'].array_type.element_type.logical_type.urn,
+        schemas.PROTO_URN)
+    self.assertEqual(
+        by_name['msg_map'].map_type.value_type.logical_type.urn,
+        schemas.PROTO_URN)
+    tuple_schema = (
+        by_name['msg_tuple'].logical_type.representation.row_type.schema)
+    self.assertEqual(
+        tuple_schema.fields[1].type.logical_type.urn, schemas.PROTO_URN)
+    self.assertIn(
+        schemas._SCHEMA_OPTION_STATIC_ENCODING,
+        [opt.name for opt in tuple_schema.options])
+    nested_fields = {
+        f.name: f.type
+        for f in by_name['nested'].row_type.schema.fields
+    }
+    self.assertEqual(nested_fields['msg'].logical_type.urn, schemas.PROTO_URN)
+    self.assertEqual(
+        nested_fields['nested_msg'].logical_type.urn, schemas.PROTO_URN)
+
+  def test_named_tuple_from_schema_nested_proto_roundtrip(self):
+    inner_schema = schema_pb2.Schema(
+        id='proto-nested-rt-inner',
+        fields=[
+            schema_pb2.Field(
+                name='msg', type=typing_to_runner_api(test_message.MessageA)),
+        ])
+    outer_schema = schema_pb2.Schema(
+        id='proto-nested-rt-outer',
+        fields=[
+            schema_pb2.Field(
+                name='nested',
+                type=schema_pb2.FieldType(
+                    row_type=schema_pb2.RowType(schema=inner_schema))),
+        ])
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, inner_schema.id, None)
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, outer_schema.id, None)
+
+    row_cls = named_tuple_from_schema(outer_schema)
+    nested_cls = row_cls.__annotations__['nested']
+    self.assertIs(nested_cls.__annotations__['msg'], test_message.MessageA)
+    rt_ft = typing_to_runner_api(row_cls)
+    rt_nested = rt_ft.row_type.schema.fields[0].type.row_type.schema
+    self.assertEqual(
+        rt_nested.fields[0].type.logical_type.urn, schemas.PROTO_URN)
+
+  def test_proto_fallback_to_python_any(self):
+    class LocalProto(proto_message.Message):
+      DESCRIPTOR = test_message.MessageA.DESCRIPTOR
+
+    class _ShadowProto(proto_message.Message):
+      __module__ = test_message.MessageA.__module__
+      DESCRIPTOR = test_message.MessageA.DESCRIPTOR
+
+    class MainProto(proto_message.Message):
+      __module__ = '__main__'
+      DESCRIPTOR = test_message.MessageA.DESCRIPTOR
+
+    main_mod = sys.modules['__main__']
+    had_attr = hasattr(main_mod, 'MainProto')
+    prev_attr = getattr(main_mod, 'MainProto', None)
+    setattr(main_mod, 'MainProto', MainProto)
+    if had_attr:
+      self.addCleanup(setattr, main_mod, 'MainProto', prev_attr)
+    else:
+      self.addCleanup(delattr, main_mod, 'MainProto')
+
+    fallback_types = [
+        proto_message.Message,
+        test_message.MessageWithMap.Field1Entry,
+        beam_runner_api_pb2.ExecutableStagePayload.SideInputId,
+        _AbstractProto,
+        _FakeDescriptorProto,
+        LocalProto,
+        _ShadowProto,
+        MainProto,
+    ]
+    for typ in fallback_types:
+      with self.subTest(typ=typ):
+        field_type = typing_to_runner_api(typ)
+        self.assertEqual(field_type.logical_type.urn, schemas.PYTHON_ANY_URN)
+
+  def test_optional_union_with_proto_falls_back_to_python_any(self):
+    class _RowWithOptMsgA(NamedTuple):
+      msg: Optional[test_message.MessageA]
+
+    class _RowWithOptMsgB(NamedTuple):
+      msg: Optional[test_message.MessageB]
+
+    opt_a = typing_to_runner_api(Optional[test_message.MessageA])
+    self.assertTrue(opt_a.nullable)
+    self.assertEqual(opt_a.logical_type.urn, schemas.PROTO_URN)
+
+    for typ in (
+        Optional[Union[test_message.MessageA, test_message.MessageB]],
+        Optional[Union[test_message.MessageA, str]],
+    ):
+      with self.subTest(typ=typ):
+        ft = typing_to_runner_api(typ)
+        self.assertTrue(ft.nullable)
+        self.assertEqual(ft.logical_type.urn, schemas.PYTHON_ANY_URN)
+
+    union_row = schemas.union_schema_type([_RowWithOptMsgA, _RowWithOptMsgB])
+    union_ft = typing_to_runner_api(union_row).row_type.schema.fields[0].type
+    self.assertTrue(union_ft.nullable)
+    self.assertEqual(union_ft.logical_type.urn, schemas.PYTHON_ANY_URN)
+
+  def test_custom_logical_type_takes_precedence(self):
+    saved_registry = schemas.LogicalType._known_logical_types.copy()
+    self.addCleanup(
+        setattr, schemas.LogicalType, '_known_logical_types', saved_registry)
+    schemas.LogicalType.register_logical_type(_CustomMessageALogicalType)
+    ft = typing_to_runner_api(test_message.MessageA)
+    self.assertEqual(ft.logical_type.urn, _CustomMessageALogicalType.urn())
+
+  def test_schema_from_element_type_row_type_constraint(self):
+    anon_rtc = row_type.RowTypeConstraint([('msg', test_message.MessageA)],
+                                          user_type=None)
+    anon_schema = schemas.schema_from_element_type(anon_rtc)
+    self.assertEqual(
+        anon_schema.fields[0].type.logical_type.urn, schemas.PROTO_URN)
+
+    schema_id = 'test-rtc-preserves-schema-id'
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, schema_id, None)
+    rtc = row_type.RowTypeConstraint.from_fields(
+        [('msg', test_message.MessageA)], schema_id=schema_id)
+    schema = schemas.schema_from_element_type(rtc)
+    self.assertEqual(schema.id, schema_id)
+    self.assertEqual(schema.fields[0].type.logical_type.urn, schemas.PROTO_URN)
+
+  def test_security_hardening(self):
+    def _string_lt(arg):
+      return schema_pb2.LogicalType(
+          urn=schemas.PROTO_URN,
+          argument_type=schema_pb2.FieldType(atomic_type=schema_pb2.STRING),
+          argument=schema_pb2.FieldValue(
+              atomic_value=schema_pb2.AtomicTypeValue(string=arg)))
+
+    class MainProto(proto_message.Message):
+      __module__ = '__main__'
+      DESCRIPTOR = test_message.MessageA.DESCRIPTOR
+
+    main_mod = sys.modules['__main__']
+    had_attr = hasattr(main_mod, 'MainProto')
+    prev_attr = getattr(main_mod, 'MainProto', None)
+    setattr(main_mod, 'MainProto', MainProto)
+    if had_attr:
+      self.addCleanup(setattr, main_mod, 'MainProto', prev_attr)
+    else:
+      self.addCleanup(delattr, main_mod, 'MainProto')
+
+    secret_val = 'super-secret-env-token'
+    os.environ['BEAM_TEST_PROTO_SECRET'] = secret_val
+    self.addCleanup(os.environ.pop, 'BEAM_TEST_PROTO_SECRET', None)
+    with self.assertRaises(ValueError) as env_ctx:
+      schemas.LogicalType.from_runner_api(_string_lt('os:environ'))
+    self.assertNotIn(secret_val, str(env_ctx.exception))
+
+    # Missing argument and non-STRING argument types (including row_type)
+    with self.assertRaises(ValueError):
+      schemas.LogicalType.from_runner_api(
+          schema_pb2.LogicalType(urn=schemas.PROTO_URN))
+    with self.assertRaisesRegex(ValueError, 'atomic_type=INT64'):
+      schemas.LogicalType.from_runner_api(
+          schema_pb2.LogicalType(
+              urn=schemas.PROTO_URN,
+              argument_type=schema_pb2.FieldType(atomic_type=schema_pb2.INT64),
+              argument=schema_pb2.FieldValue(
+                  atomic_value=schema_pb2.AtomicTypeValue(int64=42))))
+    with self.assertRaises(ValueError):
+      schemas.LogicalType.from_runner_api(
+          schema_pb2.LogicalType(
+              urn=schemas.PROTO_URN,
+              argument_type=schema_pb2.FieldType(
+                  row_type=schema_pb2.RowType(
+                      schema=schema_pb2.Schema(
+                          fields=[
+                              schema_pb2.Field(
+                                  name='x',
+                                  type=schema_pb2.FieldType(
+                                      atomic_type=schema_pb2.STRING))
+                          ])))))
+
+    map_entry_cls = test_message.MessageWithMap.Field1Entry
+    invalid_paths = [
+        '',
+        'no_colon',
+        ':MessageA',
+        'mod:',
+        'a.b:.C',
+        '.rel:Bar',
+        'a:b:c',
+        '__main__:MainProto',
+        'os:__dict__',
+        'os.__dict__:environ',
+        'apache_beam.coders.proto2_coder_test_messages_pb2:MessageA.__class__',
+        'apache_beam.coders.proto2_coder_test_messages_pb2:\u039cessageA',
+        'no_such_module_xyz:Foo',
+        'apache_beam.typehints.schemas:SchemaTranslation',
+        'google.protobuf.message:Message',
+        f'{map_entry_cls.__module__}:MessageWithMap.Field1Entry',
+        f'{__name__}:_AbstractProto',
+        f'{__name__}:_FakeDescriptorProto',
+        f'{__name__}:_TRAP_NON_PROTO.boom',
+    ]
+    for bad_arg in invalid_paths:
+      with self.subTest(bad_arg=bad_arg):
+        with self.assertRaises(ValueError):
+          schemas.LogicalType.from_runner_api(_string_lt(bad_arg))
+
+    lt_a = schemas.LogicalType.from_typing(test_message.MessageA)
+    with self.assertRaises(TypeError):
+      lt_a.to_representation_type(test_message.MessageB(field1=True))
+
+    lt_b = schemas.LogicalType.from_typing(test_message.MessageB)
+    sensitive_text = 'sensitive-pii-payload'
+    with self.assertRaises(TypeError) as type_ctx:
+      lt_b.to_representation_type(test_message.MessageA(field1=sensitive_text))
+    self.assertNotIn(sensitive_text, str(type_ctx.exception))
 
 
 if __name__ == '__main__':
