@@ -2256,7 +2256,7 @@ public class SpannerIO {
       return toBuilder().setMetadataTable(metadataTable).build();
     }
 
-    /** Specifies the time that the change stream should be read from. */
+    /** Specifies the time that the change stream should be read from. Must not be in the future. */
     public ReadChangeStream withInclusiveStartAt(Timestamp timestamp) {
       return toBuilder().setInclusiveStartAt(timestamp).build();
     }
@@ -2440,6 +2440,15 @@ public class SpannerIO {
           && getInclusiveStartAt().toSqlTimestamp().after(getInclusiveEndAt().toSqlTimestamp())) {
         throw new IllegalArgumentException("Start time cannot be after end time.");
       }
+      // Unbounded queries end at now + realTimeCheckpointInterval, and Spanner rejects
+      // start > end. Fail fast here rather than repeatedly on workers.
+      final Timestamp latestStartAt =
+          Timestamp.ofTimeMicroseconds(
+              Instant.now().plus(getRealTimeCheckpointInterval()).getMillis() * 1000L);
+      checkArgument(
+          getInclusiveStartAt().compareTo(latestStartAt) <= 0,
+          "SpannerIO.readChangeStream() requires the start time to not be in the future, but got: %s.",
+          getInclusiveStartAt());
 
       final DatabaseId changeStreamDatabaseId =
           DatabaseId.of(
