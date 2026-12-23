@@ -19,10 +19,10 @@ on:
   push:
     tags: ['v*']
     branches: ['master', 'release-*']
-    paths: ['.github/**/*.yml', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**']
+    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**']
   pull_request:
     branches: ['master', 'release-*' ]
-    paths: ['.github/**/*.yml', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
+    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
   schedule:
   - cron: '0 */6 * * *'
   workflow_dispatch:
