@@ -239,9 +239,9 @@ public final class FirestoreV1 {
    * Whether {@code updateCompatibilityVersion} requests the batch write pipeline shape from before
    * the pipeline-wide ramp-up start side input was introduced.
    */
-  private static boolean useBatchWriteExpand_2_78_0(PCollection<?> input) {
+  private static boolean useBatchWriteExpand_2_79_0(PCollection<?> input) {
     return StreamingOptions.updateCompatibilityVersionLessThan(
-        input.getPipeline().getOptions(), "2.79.0");
+        input.getPipeline().getOptions(), "2.80.0");
   }
 
   /**
@@ -1515,8 +1515,8 @@ public final class FirestoreV1 {
     @Override
     public PCollection<WriteSuccessSummary> expand(
         PCollection<com.google.firestore.v1.Write> input) {
-      if (useBatchWriteExpand_2_78_0(input)) {
-        return expand_2_78_0(input);
+      if (useBatchWriteExpand_2_79_0(input)) {
+        return expand_2_79_0(input);
       }
       PCollectionView<Instant> rampUpStartView = createRampUpStartView(input, clock);
       return input.apply(
@@ -1533,7 +1533,7 @@ public final class FirestoreV1 {
               .withSideInputs(rampUpStartView));
     }
 
-    private PCollection<WriteSuccessSummary> expand_2_78_0(
+    private PCollection<WriteSuccessSummary> expand_2_79_0(
         PCollection<com.google.firestore.v1.Write> input) {
       return input.apply(
           "batchWrite",
@@ -1669,8 +1669,8 @@ public final class FirestoreV1 {
 
     @Override
     public PCollection<WriteFailure> expand(PCollection<com.google.firestore.v1.Write> input) {
-      if (useBatchWriteExpand_2_78_0(input)) {
-        return expand_2_78_0(input);
+      if (useBatchWriteExpand_2_79_0(input)) {
+        return expand_2_79_0(input);
       }
       PCollectionView<Instant> rampUpStartView = createRampUpStartView(input, clock);
       return input.apply(
@@ -1687,7 +1687,7 @@ public final class FirestoreV1 {
               .withSideInputs(rampUpStartView));
     }
 
-    private PCollection<WriteFailure> expand_2_78_0(
+    private PCollection<WriteFailure> expand_2_79_0(
         PCollection<com.google.firestore.v1.Write> input) {
       return input.apply(
           "batchWrite",
