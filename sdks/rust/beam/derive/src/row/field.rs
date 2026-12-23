@@ -115,8 +115,8 @@ impl SchemaField {
                 quote!(false),
                 quote!(false),
                 quote!(#krate::schema::derive_support::bytes_to_field_value(&self.#ident)?),
-                quote!(#krate::schema::derive_support::bytes_encode_field(&self.#ident, writer)?),
-                quote!(#krate::schema::derive_support::bytes_decode_field(reader)?),
+                quote!(#krate::schema::derive_support::bytes_encode_field(&self.#ident, output)?),
+                quote!(#krate::schema::derive_support::bytes_decode_field(input)?),
                 quote!(#krate::schema::derive_support::bytes_decode_null()?),
             )
         } else {
@@ -126,8 +126,8 @@ impl SchemaField {
                 quote!(<#ty as #krate::schema::BeamField>::NULLABLE),
                 quote!(<#ty as #krate::schema::BeamField>::is_null(&self.#ident)),
                 quote!(<#ty as #krate::schema::BeamField>::to_field_value(&self.#ident)?),
-                quote!(<#ty as #krate::schema::BeamField>::encode_field(&self.#ident, writer)?),
-                quote!(<#ty as #krate::schema::BeamField>::decode_field(reader)?),
+                quote!(<#ty as #krate::schema::BeamField>::encode_field(&self.#ident, output)?),
+                quote!(<#ty as #krate::schema::BeamField>::decode_field(input)?),
                 quote!(<#ty as #krate::schema::BeamField>::decode_null()?),
             )
         };

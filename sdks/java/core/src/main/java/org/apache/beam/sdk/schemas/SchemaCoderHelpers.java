@@ -65,6 +65,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -95,24 +97,6 @@ class SchemaCoderHelpers {
     return !rowSchema.isEncodingPositionsOverridden()
         && !rowSchema.isStaticEncoding()
         && !RowCoderGenerator.hasEncodingPositionOverride(rowSchema.getUUID());
-  }
-
-  private static boolean isBaseTypeAlwaysCheap(FieldType baseType) {
-    switch (baseType.getTypeName()) {
-      case BYTE:
-      case INT16:
-      case INT32:
-      case INT64:
-      case FLOAT:
-      case DOUBLE:
-      case BOOLEAN:
-      case DATETIME:
-      case BYTES:
-      case DECIMAL:
-        return true;
-      default:
-        return false;
-    }
   }
 
   private static boolean isIdentityPassThrough(LogicalType<?, ?> logicalType) {
@@ -257,6 +241,35 @@ class SchemaCoderHelpers {
         throw new CoderException("cannot encode a null UUID");
       }
       return RowWireCodec.sizeOfUuid(value);
+    }
+  }
+
+  /**
+   * Direct zero-Row-alloc coder for {@link VariantLogicalType} matching {@code beam:coder:row:v1}.
+   */
+  private static final class VariantLogicalTypeCoder extends DirectLogicalTypeCoder<Variant> {
+    static final VariantLogicalTypeCoder INSTANCE = new VariantLogicalTypeCoder();
+
+    @Override
+    public void encode(Variant value, OutputStream outStream) throws IOException {
+      RowWireCodec.writeVariant(value, outStream);
+    }
+
+    @Override
+    public Variant decode(InputStream inStream) throws IOException {
+      return RowWireCodec.readVariant(inStream);
+    }
+
+    @Override
+    protected long getEncodedElementByteSize(Variant value) throws Exception {
+      if (value == null) {
+        throw new CoderException("cannot encode a null Variant");
+      }
+      try {
+        return RowWireCodec.sizeOfVariant(value);
+      } catch (IllegalArgumentException e) {
+        throw new CoderException("Failed to encode Variant", e);
+      }
     }
   }
 
@@ -417,14 +430,12 @@ class SchemaCoderHelpers {
     private final LogicalType<InputT, BaseT> logicalType;
     private final Coder<BaseT> baseTypeCoder;
     private final boolean isDateTime;
-    private final boolean baseTypeAlwaysCheap;
 
     LogicalTypeCoder(LogicalType<InputT, BaseT> logicalType, Coder baseTypeCoder) {
       this.logicalType = logicalType;
       this.baseTypeCoder = baseTypeCoder;
       FieldType baseType = logicalType.getBaseType();
       this.isDateTime = baseType.getTypeName() == TypeName.DATETIME;
-      this.baseTypeAlwaysCheap = isBaseTypeAlwaysCheap(baseType);
     }
 
     @Override
@@ -469,18 +480,6 @@ class SchemaCoderHelpers {
     }
 
     @Override
-    public boolean isRegisterByteSizeObserverCheap(InputT value) {
-      if (baseTypeAlwaysCheap) {
-        return true;
-      }
-      BaseT base = logicalType.toBaseType(value);
-      if (isDateTime) {
-        base = (BaseT) ((ReadableInstant) base).toInstant();
-      }
-      return baseTypeCoder.isRegisterByteSizeObserverCheap(base);
-    }
-
-    @Override
     public void registerByteSizeObserver(InputT value, ElementByteSizeObserver observer)
         throws Exception {
       BaseT base = logicalType.toBaseType(value);
@@ -507,6 +506,10 @@ class SchemaCoderHelpers {
     }
     if (clazz == UuidLogicalType.class && canUseDirectRowEncoding(UuidLogicalType.UUID_SCHEMA)) {
       return UuidLogicalTypeCoder.INSTANCE;
+    }
+    if (clazz == VariantLogicalType.class
+        && canUseDirectRowEncoding(VariantLogicalType.BASE_SCHEMA)) {
+      return VariantLogicalTypeCoder.INSTANCE;
     }
     if (clazz == Timestamp.class) {
       Schema baseSchema = logicalType.getBaseType().getRowSchema();

@@ -131,6 +131,9 @@ def getLoadTestArgs = {
   Collections.addAll(loadTestArgsList as Collection<? super Collection>, loadTestArgs.split())
 
   if (isDataflowRunner) {
+    if (!loadTestArgs.contains("--usePublicIps")) {
+      loadTestArgsList.add("--usePublicIps=false")
+    }
     if (isDataflowRunnerV2) {
       loadTestArgsList.add("--experiments=beam_fn_api,use_unified_worker,use_runner_v2,shuffle_mode=service")
       def sdkContainerImage = project.findProperty('sdkContainerImage') ?: project(":runners:google-cloud-dataflow-java").dockerJavaImageName

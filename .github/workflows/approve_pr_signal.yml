@@ -36,7 +36,7 @@ concurrency:
 jobs:
   approve:
     if: github.repository == 'apache/beam'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ubuntu-24.04, small]
     timeout-minutes: 10
     permissions:
       actions: write
