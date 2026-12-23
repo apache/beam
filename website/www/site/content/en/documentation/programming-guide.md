@@ -4831,7 +4831,7 @@ fields added to the schema. All resulting rows will have null values filled in f
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types. With a `typing.NamedTuple` input such as `Purchase`, map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
+When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types for top-level fields and nested dataclasses. With a `typing.NamedTuple` input such as `Purchase` (or when rebuilding a nested `typing.NamedTuple` field from a dataclass), map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
 {{< /paragraph >}}
 
 ##### **Removing fields from a schema**
@@ -4849,7 +4849,7 @@ For example, the following snippet
 {{< /paragraph >}}
 
 {{< paragraph class="language-py" >}}
-In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row` or dataclass). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row`, or a dataclass for top-level fields and nested dataclasses; rebuilding a nested `typing.NamedTuple` field on a dataclass still requires a target `typing.NamedTuple` to preserve concrete field types). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
 {{< /paragraph >}}
 
 {{< paragraph class="language-go" >}}
