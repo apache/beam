@@ -17,10 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.api.client.util.Clock;
 import com.google.api.services.dataflow.model.SideInputInfo;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
+import com.google.common.io.Closer;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
@@ -50,6 +53,7 @@ import org.apache.beam.runners.dataflow.worker.counters.CounterFactory;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingHandler;
 import org.apache.beam.runners.dataflow.worker.logging.DataflowWorkerLoggingInitializer;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ElementExecutionTracker;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.metrics.MetricsContainer;
@@ -57,9 +61,6 @@ import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.PCollectionView;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Closer;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -76,7 +77,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
 
   private final CounterFactory counterFactory;
   private final MetricsContainerRegistry<?> metricsContainerRegistry;
-  private final ExecutionStateTracker executionStateTracker;
+  private final DataflowExecutionStateTracker executionStateTracker;
   protected final DataflowExecutionStateRegistry executionStateRegistry;
   // Desired limit on amount of data sinked. Cumulative
   // across all the sinks, when there are more than one sinks.
@@ -244,7 +245,8 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         nameContext,
         metricsContainer,
         executionStateTracker,
-        executionStateRegistry);
+        executionStateRegistry,
+        executionStateTracker.getScopedProfiler());
   }
 
   protected MetricsContainerRegistry<?> getMetricsContainerRegistry() {
@@ -524,6 +526,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
     }
 
     private final ElementExecutionTracker elementExecutionTracker;
+    private final ScopedProfiler scopedProfiler;
     private final DataflowOperationContext.DataflowExecutionState otherState;
     private final ContextActivationObserverRegistry contextActivationObserverRegistry;
     private final String workItemId;
@@ -594,6 +597,7 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
       super(sampler);
       this.elementExecutionTracker =
           DataflowElementExecutionTracker.create(counterFactory, options);
+      this.scopedProfiler = ScopedProfiler.fromOptions(options);
       this.otherState = otherState;
       this.workItemId = workItemId;
       this.contextActivationObserverRegistry = ContextActivationObserverRegistry.createDefault();
@@ -741,6 +745,10 @@ public abstract class DataflowExecutionContext<T extends DataflowStepContext> {
         clearActiveMessage();
       }
       exitStateDirect(previous);
+    }
+
+    ScopedProfiler getScopedProfiler() {
+      return scopedProfiler;
     }
 
     @Override

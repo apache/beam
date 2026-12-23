@@ -17,11 +17,15 @@
  */
 package org.apache.beam.sdk.schemas;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -33,9 +37,9 @@ import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** {@link SchemaCoder} is used as the coder for types that have schemas registered. */
@@ -43,11 +47,35 @@ import org.checkerframework.checker.nullness.qual.Nullable;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class SchemaCoder<T> extends CustomCoder<T> {
+  // Explicitly preserve the historical pre-2.80.0 computed default serialVersionUID so internal
+  // static fields and helper methods do not break Java deserialization of SchemaCoder or RowCoder
+  // across pipeline updates and savepoints.
+  private static final long serialVersionUID = 1411400112479973484L;
+
+  private static final Coder<Object> NO_DIRECT_CODER =
+      new CustomCoder<Object>() {
+        @Override
+        public void encode(Object value, OutputStream outStream) {
+          throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object decode(InputStream inStream) {
+          throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<? extends Coder<?>> getCoderArguments() {
+          return Collections.emptyList();
+        }
+      };
+
   protected final Schema schema;
   private final TypeDescriptor<T> typeDescriptor;
   private final SerializableFunction<T, Row> toRowFunction;
   private final SerializableFunction<Row, T> fromRowFunction;
-  private transient @Nullable Coder<Row> delegateCoder;
+  private transient volatile @Nullable Coder<Row> delegateCoder;
+  private transient volatile @Nullable Coder<T> directCoder;
 
   protected SchemaCoder(
       Schema schema,
@@ -108,31 +136,76 @@ public class SchemaCoder<T> extends CustomCoder<T> {
   }
 
   private Coder<Row> getDelegateCoder() {
-    if (delegateCoder == null) {
+    Coder<Row> coder = delegateCoder;
+    if (coder == null) {
       // RowCoderGenerator caches based on id, so if a new instance of this RowCoder is
-      // deserialized, we don't need to run ByteBuddy again to construct the class.
-      delegateCoder = RowCoderGenerator.generate(schema);
+      // deserialized, we don't need to construct it again.
+      coder = RowCoderGenerator.generate(schema);
+      delegateCoder = coder;
     }
-    return delegateCoder;
+    return coder;
+  }
+
+  @SuppressWarnings("unchecked")
+  private @Nullable Coder<T> getDirectCoder() {
+    Coder<T> coder = directCoder;
+    if (coder == null) {
+      if (Row.class.equals(typeDescriptor.getRawType())
+          && SchemaUtils.isIdentityFunction(toRowFunction)
+          && SchemaUtils.isIdentityFunction(fromRowFunction)) {
+        coder = (Coder<T>) getDelegateCoder();
+      } else {
+        Coder<T> generated =
+            DirectSchemaCoderGenerator.tryGenerate(
+                schema, typeDescriptor, toRowFunction, fromRowFunction);
+        coder = generated != null ? generated : (Coder<T>) NO_DIRECT_CODER;
+      }
+      directCoder = coder;
+    }
+    return coder == NO_DIRECT_CODER ? null : coder;
+  }
+
+  @VisibleForTesting
+  boolean hasDirectCoder() {
+    return getDirectCoder() instanceof DirectSchemaCoderGenerator.DirectSchemaCoderBase;
   }
 
   @Override
   public void encode(T value, OutputStream outStream) throws IOException {
+    Coder<T> direct = getDirectCoder();
+    if (direct != null) {
+      direct.encode(value, outStream);
+      return;
+    }
     getDelegateCoder().encode(toRowFunction.apply(value), outStream);
   }
 
   @Override
   public T decode(InputStream inStream) throws IOException {
+    Coder<T> direct = getDirectCoder();
+    if (direct != null) {
+      return direct.decode(inStream);
+    }
     return fromRowFunction.apply(getDelegateCoder().decode(inStream));
+  }
+
+  @Override
+  public void registerByteSizeObserver(T value, ElementByteSizeObserver observer) throws Exception {
+    Coder<T> direct = getDirectCoder();
+    if (direct != null) {
+      direct.registerByteSizeObserver(value, observer);
+      return;
+    }
+    getDelegateCoder().registerByteSizeObserver(toRowFunction.apply(value), observer);
   }
 
   @Override
   public void verifyDeterministic()
       throws org.apache.beam.sdk.coders.Coder.NonDeterministicException {
-    verifyDeterministic(schema);
+    verifyDeterministic(this, schema);
   }
 
-  private void verifyDeterministic(Schema schema)
+  static void verifyDeterministic(Coder<?> coder, Schema schema)
       throws org.apache.beam.sdk.coders.Coder.NonDeterministicException {
 
     ImmutableList<Coder<?>> coders =
@@ -141,7 +214,7 @@ public class SchemaCoder<T> extends CustomCoder<T> {
             .map(SchemaCoderHelpers::coderForFieldType)
             .collect(ImmutableList.toImmutableList());
 
-    Coder.verifyDeterministic(this, "All fields must have deterministic encoding", coders);
+    Coder.verifyDeterministic(coder, "All fields must have deterministic encoding", coders);
   }
 
   @Override

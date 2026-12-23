@@ -17,12 +17,18 @@
  */
 package org.apache.beam.sdk.values;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.io.ByteStreams;
+import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextStorage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -30,6 +36,7 @@ import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -44,16 +51,15 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.CollectionCoder;
 import org.apache.beam.sdk.coders.InstantCoder;
+import org.apache.beam.sdk.coders.IterableLikeCoder;
 import org.apache.beam.sdk.coders.StructuredCoder;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
+import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.WindowedValueReceiver;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
@@ -73,17 +79,61 @@ public class WindowedValues {
     return new Builder<>();
   }
 
-  /** Create a Builder that takes element metadata from the provideed delegate. */
+  /**
+   * Creates a {@link Builder} that copies element metadata (excluding OpenTelemetry {@link
+   * Context}) from the provided {@code template}.
+   *
+   * <p>The template's OpenTelemetry {@link Context} is intentionally not copied; {@link
+   * Builder#getOpenTelemetryContext()} captures the current thread's OpenTelemetry {@link Context}
+   * when built, normalizing {@link Context#root()} to {@code null}.
+   */
   public static <T> Builder<T> builder(WindowedValue<T> template) {
-    return new Builder<T>()
-        .setValue(template.getValue())
-        .setTimestamp(template.getTimestamp())
-        .setWindows(template.getWindows())
+    return builder(template, template.getValue());
+  }
+
+  /**
+   * Creates a {@link Builder} that copies element metadata (excluding OpenTelemetry {@link
+   * Context}) from the provided {@code template} with a new element {@code value}, without invoking
+   * {@link WindowedValue#getValue()} on {@code template}.
+   *
+   * <p>The template's OpenTelemetry {@link Context} is intentionally not copied; {@link
+   * Builder#getOpenTelemetryContext()} captures the current thread's OpenTelemetry {@link Context}
+   * when built, normalizing {@link Context#root()} to {@code null}.
+   *
+   * @param template the template {@link WindowedValue} supplying metadata
+   * @param value the value to set on the returned builder
+   * @return a fresh mutable {@link Builder} containing {@code value} and metadata from {@code
+   *     template}
+   */
+  public static <T> Builder<T> builder(WindowedValue<?> template, T value) {
+    Builder<T> builder = new Builder<T>().setValue(value).setTimestamp(template.getTimestamp());
+    if (template instanceof SimpleWindowedValue) {
+      @Nullable BoundedWindow singleWindow =
+          ((SimpleWindowedValue<?>) template).singleWindowOrNull();
+      if (singleWindow != null) {
+        builder.setWindow(singleWindow);
+      } else {
+        builder.setWindows(template.getWindows());
+      }
+    } else if (template instanceof Builder) {
+      Builder<?> templateBuilder = (Builder<?>) template;
+      if (templateBuilder.singleWindow != null) {
+        builder.setWindow(templateBuilder.singleWindow);
+      } else if (templateBuilder.windows != null) {
+        builder.setWindows(templateBuilder.windows);
+      } else {
+        throw new IllegalStateException("Windows not set");
+      }
+    } else if (template instanceof SingleWindowedValue) {
+      builder.setWindow(((SingleWindowedValue) template).getWindow());
+    } else {
+      builder.setWindows(template.getWindows());
+    }
+    return builder
         .setPaneInfo(template.getPaneInfo())
         .setRecordOffset(template.getRecordOffset())
         .setRecordId(template.getRecordId())
         .setCausedByDrain(template.causedByDrain())
-        .setOpenTelemetryContext(template.getOpenTelemetryContext())
         .setValueKind(template.getValueKind());
   }
 
@@ -103,7 +153,8 @@ public class WindowedValues {
     private @MonotonicNonNull WindowedValueReceiver<T> receiver;
     private @MonotonicNonNull PaneInfo paneInfo;
     private @MonotonicNonNull Instant timestamp;
-    private @MonotonicNonNull Collection<? extends BoundedWindow> windows;
+    private @Nullable Collection<? extends BoundedWindow> windows;
+    private @Nullable BoundedWindow singleWindow;
     private @Nullable String recordId;
     private @Nullable Long recordOffset;
     private CausedByDrain causedByDrain = CausedByDrain.NORMAL;
@@ -125,6 +176,7 @@ public class WindowedValues {
     @Override
     public Builder<T> setWindows(Collection<? extends BoundedWindow> windows) {
       this.windows = windows;
+      this.singleWindow = null;
       return this;
     }
 
@@ -136,7 +188,9 @@ public class WindowedValues {
 
     @Override
     public Builder<T> setWindow(BoundedWindow window) {
-      return setWindows(Collections.singleton(window));
+      this.singleWindow = window;
+      this.windows = null;
+      return this;
     }
 
     @Override
@@ -196,17 +250,28 @@ public class WindowedValues {
       return timestamp;
     }
 
+    /**
+     * Returns the current thread's OpenTelemetry {@link Context}, or {@code null} when no non-root
+     * context is active (normalizing {@link Context#root()} to {@code null} by identity
+     * comparison).
+     */
     @Override
     public @Nullable Context getOpenTelemetryContext() {
-      // builder may have different context set at the beginning of parDo
-      // when building WindowedValue we should take current context from storage.
-      return Context.current();
+      // Builder may have been created under a different context at the beginning of a ParDo;
+      // when building a WindowedValue we take the current context from storage and omit root.
+      return currentOpenTelemetryContextOrNull();
     }
 
     @Override
     public Collection<? extends BoundedWindow> getWindows() {
-      checkStateNotNull(windows, "Windows not set");
-      return windows;
+      Collection<? extends BoundedWindow> result = windows;
+      if (result != null) {
+        return result;
+      }
+      BoundedWindow sw = checkStateNotNull(singleWindow, "Windows not set");
+      result = sw == GlobalWindow.INSTANCE ? GLOBAL_WINDOWS : Collections.singletonList(sw);
+      this.windows = result;
+      return result;
     }
 
     @Override
@@ -246,8 +311,7 @@ public class WindowedValues {
     @Override
     @Pure
     public <OtherT> Builder<OtherT> withValue(OtherT newValue) {
-      // because of erasure, this type system lie is safe
-      return ((Builder<OtherT>) builder(this)).setValue(newValue);
+      return WindowedValues.builder(this, newValue);
     }
 
     @Override
@@ -265,9 +329,24 @@ public class WindowedValues {
     }
 
     public WindowedValue<T> build() {
+      T val = getValue();
+      Instant ts = getTimestamp();
+      BoundedWindow sw = singleWindow;
+      if (sw != null) {
+        return WindowedValues.of(
+            val,
+            ts,
+            sw,
+            getPaneInfo(),
+            getRecordId(),
+            getRecordOffset(),
+            causedByDrain(),
+            getOpenTelemetryContext(),
+            getValueKind());
+      }
       return WindowedValues.of(
-          getValue(),
-          getTimestamp(),
+          val,
+          ts,
           getWindows(),
           getPaneInfo(),
           getRecordId(),
@@ -305,101 +384,32 @@ public class WindowedValues {
         ValueKind.INSERT);
   }
 
-  /** Returns a {@code WindowedValue} with the given value, timestamp, and windows. */
-  public static <T> WindowedValue<T> of(
-      T value,
-      Instant timestamp,
-      Collection<? extends BoundedWindow> windows,
-      PaneInfo paneInfo,
-      @Nullable String currentRecordId,
-      @Nullable Long currentRecordOffset,
-      CausedByDrain causedByDrain,
-      @Nullable Context openTelemetryContext,
-      ValueKind valueKind) {
-    checkArgument(paneInfo != null, "WindowedValue requires PaneInfo, but it was null");
-    checkArgument(windows.size() > 0, "WindowedValue requires windows, but there were none");
-    checkArgument(causedByDrain != null, "WindowedValue requires CausedByDrain, but it was null");
-    checkArgument(valueKind != null, "WindowedValue requires ValueKind, but it was null");
-    if (windows.size() == 1) {
-      return of(
-          value,
-          timestamp,
-          windows.iterator().next(),
-          paneInfo,
-          currentRecordId,
-          currentRecordOffset,
-          causedByDrain,
-          openTelemetryContext,
-          valueKind);
-    } else {
-      return new TimestampedValueInMultipleWindows<>(
-          value,
-          timestamp,
-          windows,
-          paneInfo,
-          currentRecordId,
-          currentRecordOffset,
-          causedByDrain,
-          openTelemetryContext,
-          valueKind);
+  private static final long MIN_TIMESTAMP_MILLIS = BoundedWindow.TIMESTAMP_MIN_VALUE.getMillis();
+
+  @SuppressWarnings("ReferenceEquality")
+  private static boolean isMinTimestamp(@Nullable Instant timestamp) {
+    return timestamp == BoundedWindow.TIMESTAMP_MIN_VALUE
+        || (timestamp != null && timestamp.getMillis() == MIN_TIMESTAMP_MILLIS);
+  }
+
+  @SuppressWarnings("ReferenceEquality")
+  private static boolean isGlobalWindow(@Nullable BoundedWindow window) {
+    return window == GlobalWindow.INSTANCE || GlobalWindow.INSTANCE.equals(window);
+  }
+
+  private static BoundedWindow extractSingleWindow(Collection<? extends BoundedWindow> windows) {
+    if (windows instanceof AbstractList) {
+      // Primary-super class check avoids JDK-8180450 _secondary_super_cache contention for
+      // SingletonList, ArrayList, Arrays$ArrayList, etc.
+      return ((AbstractList<? extends BoundedWindow>) windows).get(0);
     }
-  }
-
-  /**
-   * @deprecated for use only in compatibility with old broken code
-   */
-  @Deprecated
-  static <T> WindowedValue<T> createWithoutValidation(
-      T value,
-      Instant timestamp,
-      Collection<? extends BoundedWindow> windows,
-      PaneInfo paneInfo,
-      CausedByDrain causedByDrain,
-      @Nullable Context openTelemetryContext,
-      ValueKind valueKind) {
-    if (windows.size() == 1) {
-      return of(
-          value,
-          timestamp,
-          windows.iterator().next(),
-          paneInfo,
-          null,
-          null,
-          causedByDrain,
-          openTelemetryContext,
-          valueKind);
-    } else {
-      return new TimestampedValueInMultipleWindows<>(
-          value,
-          timestamp,
-          windows,
-          paneInfo,
-          null,
-          null,
-          causedByDrain,
-          openTelemetryContext,
-          valueKind);
+    if (windows instanceof List) {
+      return ((List<? extends BoundedWindow>) windows).get(0);
     }
+    return windows.iterator().next();
   }
 
-  /** Returns a {@code WindowedValue} with the given value, timestamp, and window. */
-  public static <T> WindowedValue<T> of(
-      T value, Instant timestamp, BoundedWindow window, PaneInfo paneInfo) {
-    checkArgument(paneInfo != null, "WindowedValue requires PaneInfo, but it was null");
-
-    return of(
-        value,
-        timestamp,
-        window,
-        paneInfo,
-        null,
-        null,
-        CausedByDrain.NORMAL,
-        null,
-        ValueKind.INSERT);
-  }
-
-  public static <T> WindowedValue<T> of(
+  private static <T> WindowedValue<T> ofValidated(
       T value,
       Instant timestamp,
       BoundedWindow window,
@@ -409,12 +419,8 @@ public class WindowedValues {
       CausedByDrain causedByDrain,
       @Nullable Context openTelemetryContext,
       ValueKind valueKind) {
-    checkArgument(paneInfo != null, "WindowedValue requires PaneInfo, but it was null");
-    checkArgument(causedByDrain != null, "WindowedValue requires CausedByDrain, but it was null");
-    checkArgument(valueKind != null, "WindowedValue requires ValueKind, but it was null");
-
-    boolean isGlobal = GlobalWindow.INSTANCE.equals(window);
-    if (isGlobal && BoundedWindow.TIMESTAMP_MIN_VALUE.equals(timestamp)) {
+    boolean isGlobal = isGlobalWindow(window);
+    if (isGlobal && isMinTimestamp(timestamp)) {
       return new ValueInGlobalWindow<>(
           value,
           paneInfo,
@@ -447,6 +453,404 @@ public class WindowedValues {
     }
   }
 
+  /** Returns a {@code WindowedValue} with the given value, timestamp, and windows. */
+  public static <T> WindowedValue<T> of(
+      T value,
+      Instant timestamp,
+      Collection<? extends BoundedWindow> windows,
+      PaneInfo paneInfo,
+      @Nullable String currentRecordId,
+      @Nullable Long currentRecordOffset,
+      CausedByDrain causedByDrain,
+      @Nullable Context openTelemetryContext,
+      ValueKind valueKind) {
+    checkArgument(paneInfo != null, "WindowedValue requires PaneInfo, but it was null");
+    checkArgument(windows != null, "WindowedValue requires windows, but it was null");
+    checkArgument(causedByDrain != null, "WindowedValue requires CausedByDrain, but it was null");
+    checkArgument(valueKind != null, "WindowedValue requires ValueKind, but it was null");
+    if (windows == GLOBAL_WINDOWS) {
+      return ofValidated(
+          value,
+          timestamp,
+          GlobalWindow.INSTANCE,
+          paneInfo,
+          currentRecordId,
+          currentRecordOffset,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    }
+    int size = windows.size();
+    checkArgument(size > 0, "WindowedValue requires windows, but there were none");
+    if (size == 1) {
+      return ofValidated(
+          value,
+          timestamp,
+          extractSingleWindow(windows),
+          paneInfo,
+          currentRecordId,
+          currentRecordOffset,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    } else {
+      return new TimestampedValueInMultipleWindows<>(
+          value,
+          timestamp,
+          windows,
+          paneInfo,
+          currentRecordId,
+          currentRecordOffset,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    }
+  }
+
+  private static @Nullable Context currentOpenTelemetryContextOrNull() {
+    @Nullable Context current = ContextStorage.get().current();
+    return (current == null || current == Context.root()) ? null : current;
+  }
+
+  /**
+   * Returns the single {@link BoundedWindow} associated with {@code value} if {@code value} uses a
+   * known single-window representation without allocating a wrapper collection, or {@code null}
+   * otherwise.
+   *
+   * <p>A {@code null} return indicates only that the fast single-window lookup did not apply (for
+   * example, a multi-window or empty element, an unset {@link Builder}, a {@link Builder} populated
+   * via {@link Builder#setWindows(Collection)}, or a custom {@link WindowedValue} that does not
+   * implement {@link SingleWindowedValue}); callers should fall back to {@link
+   * WindowedValue#getWindows()}.
+   *
+   * <p>Dispatches via the {@code SimpleWindowedValue} / {@link Builder} class hierarchy first
+   * (HotSpot primary-super check) rather than {@code instanceof SingleWindowedValue} to avoid
+   * {@code _secondary_super_cache} contention (JDK-8180450) across concurrent worker threads when
+   * interleaved with {@link WindowedValue} interface casts.
+   *
+   * @param value the {@link WindowedValue} to inspect
+   * @return the single window, or {@code null} if {@code value} is not a known single-window
+   *     representation
+   */
+  public static @Nullable BoundedWindow singleWindowOrNull(WindowedValue<?> value) {
+    if (value instanceof SimpleWindowedValue) {
+      return ((SimpleWindowedValue<?>) value).singleWindowOrNull();
+    }
+    if (value instanceof Builder) {
+      return ((Builder<?>) value).singleWindow;
+    }
+    if (value instanceof SingleWindowedValue) {
+      return ((SingleWindowedValue) value).getWindow();
+    }
+    return null;
+  }
+
+  /**
+   * Returns a {@link WindowedValue} copying {@code timestamp}, {@code windows}, {@code paneInfo},
+   * {@code recordId}, {@code recordOffset}, {@code causedByDrain}, and {@code valueKind} from
+   * {@code template} with a new {@code value}, and replacing the OpenTelemetry {@link Context} with
+   * the current thread's OpenTelemetry {@link Context} (normalizing {@link Context#root()} to
+   * {@code null} by identity comparison).
+   *
+   * <p>Unlike {@link #withValue(WindowedValue, Object)}, which preserves {@code template}'s own
+   * OpenTelemetry {@link Context}, this method intentionally ignores {@code
+   * template.getOpenTelemetryContext()} and captures the current thread's active context.
+   *
+   * @param template the template {@link WindowedValue} supplying metadata
+   * @param value the element value for the returned {@link WindowedValue}
+   * @return a new {@link WindowedValue} containing {@code value} and metadata from {@code template}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(WindowedValue<?> template, T value) {
+    @Nullable Context otelContext = currentOpenTelemetryContextOrNull();
+    if (template instanceof SimpleWindowedValue) {
+      return ((SimpleWindowedValue<?>) template).withValueAndContext(value, otelContext);
+    }
+    return ofWithCurrentContextFallback(template, value, template.getTimestamp(), otelContext);
+  }
+
+  /**
+   * Returns a {@link WindowedValue} copying {@code windows}, {@code paneInfo}, {@code recordId},
+   * {@code recordOffset}, {@code causedByDrain}, and {@code valueKind} from {@code template} with a
+   * new {@code value} and {@code timestamp}, and replacing the OpenTelemetry {@link Context} with
+   * the current thread's OpenTelemetry {@link Context} (normalizing {@link Context#root()} to
+   * {@code null} by identity comparison).
+   *
+   * <p>Unlike {@link #withValue(WindowedValue, Object)}, this method intentionally ignores {@code
+   * template.getOpenTelemetryContext()} and captures the current thread's active context.
+   *
+   * @param template the template {@link WindowedValue} supplying metadata
+   * @param value the element value for the returned {@link WindowedValue}
+   * @param timestamp the non-null event timestamp for the returned {@link WindowedValue}
+   * @return a new {@link WindowedValue} containing {@code value}, {@code timestamp}, and metadata
+   *     from {@code template}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(
+      WindowedValue<?> template, T value, Instant timestamp) {
+    @Nullable Context otelContext = currentOpenTelemetryContextOrNull();
+    if (template instanceof SimpleWindowedValue) {
+      return ((SimpleWindowedValue<?>) template)
+          .withValueAndTimestampAndContext(value, timestamp, otelContext);
+    }
+    return ofWithCurrentContextFallback(template, value, timestamp, otelContext);
+  }
+
+  private static <T> WindowedValue<T> ofWithCurrentContextFallback(
+      WindowedValue<?> template, T value, Instant timestamp, @Nullable Context otelContext) {
+    @Nullable BoundedWindow singleWindow = singleWindowOrNull(template);
+    if (singleWindow != null) {
+      return of(
+          value,
+          timestamp,
+          singleWindow,
+          template.getPaneInfo(),
+          template.getRecordId(),
+          template.getRecordOffset(),
+          template.causedByDrain(),
+          otelContext,
+          template.getValueKind());
+    }
+    return of(
+        value,
+        timestamp,
+        template.getWindows(),
+        template.getPaneInfo(),
+        template.getRecordId(),
+        template.getRecordOffset(),
+        template.causedByDrain(),
+        otelContext,
+        template.getValueKind());
+  }
+
+  /**
+   * Returns a {@link WindowedValue} copying {@code recordId}, {@code recordOffset}, {@code
+   * causedByDrain}, and {@code valueKind} from {@code template} with the specified {@code value},
+   * {@code timestamp}, {@code windows}, and {@code paneInfo}, and replacing the OpenTelemetry
+   * {@link Context} with the current thread's OpenTelemetry {@link Context} (normalizing {@link
+   * Context#root()} to {@code null} by identity comparison).
+   *
+   * @param template the template {@link WindowedValue} supplying record metadata, drain status, and
+   *     {@link ValueKind}
+   * @param value the element value
+   * @param timestamp the non-null event timestamp
+   * @param windows the non-empty collection of windows
+   * @param paneInfo the non-null {@link PaneInfo}
+   * @return a new {@link WindowedValue} with the specified attributes and metadata from {@code
+   *     template}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(
+      WindowedValue<?> template,
+      T value,
+      Instant timestamp,
+      Collection<? extends BoundedWindow> windows,
+      PaneInfo paneInfo) {
+    return of(
+        value,
+        timestamp,
+        windows,
+        paneInfo,
+        template.getRecordId(),
+        template.getRecordOffset(),
+        template.causedByDrain(),
+        currentOpenTelemetryContextOrNull(),
+        template.getValueKind());
+  }
+
+  /**
+   * Returns a {@link WindowedValue} copying {@code recordId}, {@code recordOffset}, and {@code
+   * causedByDrain} from {@code template} with the specified {@code value}, {@code timestamp},
+   * {@code windows}, {@code paneInfo}, and {@code valueKind}, and replacing the OpenTelemetry
+   * {@link Context} with the current thread's OpenTelemetry {@link Context} (normalizing {@link
+   * Context#root()} to {@code null} by identity comparison).
+   *
+   * @param template the template {@link WindowedValue} supplying record metadata and drain status
+   * @param value the element value
+   * @param timestamp the non-null event timestamp
+   * @param windows the non-empty collection of windows
+   * @param paneInfo the non-null {@link PaneInfo}
+   * @param valueKind the non-null {@link ValueKind}
+   * @return a new {@link WindowedValue} with the specified attributes and metadata from {@code
+   *     template}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(
+      WindowedValue<?> template,
+      T value,
+      Instant timestamp,
+      Collection<? extends BoundedWindow> windows,
+      PaneInfo paneInfo,
+      ValueKind valueKind) {
+    return of(
+        value,
+        timestamp,
+        windows,
+        paneInfo,
+        template.getRecordId(),
+        template.getRecordOffset(),
+        template.causedByDrain(),
+        currentOpenTelemetryContextOrNull(),
+        valueKind);
+  }
+
+  /**
+   * Returns a {@link WindowedValue} in a single {@code window} using the current thread's
+   * OpenTelemetry {@link Context} (normalizing {@link Context#root()} to {@code null} by identity
+   * comparison).
+   *
+   * @param value the element value
+   * @param timestamp the non-null event timestamp
+   * @param window the non-null {@link BoundedWindow}
+   * @param paneInfo the non-null {@link PaneInfo}
+   * @param currentRecordId the optional record id
+   * @param currentRecordOffset the optional record offset
+   * @param causedByDrain the non-null {@link CausedByDrain}
+   * @param valueKind the non-null {@link ValueKind}
+   * @return a new single-window {@link WindowedValue}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(
+      T value,
+      Instant timestamp,
+      BoundedWindow window,
+      PaneInfo paneInfo,
+      @Nullable String currentRecordId,
+      @Nullable Long currentRecordOffset,
+      CausedByDrain causedByDrain,
+      ValueKind valueKind) {
+    return of(
+        value,
+        timestamp,
+        window,
+        paneInfo,
+        currentRecordId,
+        currentRecordOffset,
+        causedByDrain,
+        currentOpenTelemetryContextOrNull(),
+        valueKind);
+  }
+
+  /**
+   * Returns a {@link WindowedValue} with the given {@code windows} using the current thread's
+   * OpenTelemetry {@link Context} (normalizing {@link Context#root()} to {@code null} by identity
+   * comparison).
+   *
+   * @param value the element value
+   * @param timestamp the non-null event timestamp
+   * @param windows the non-empty collection of windows
+   * @param paneInfo the non-null {@link PaneInfo}
+   * @param currentRecordId the optional record id
+   * @param currentRecordOffset the optional record offset
+   * @param causedByDrain the non-null {@link CausedByDrain}
+   * @param valueKind the non-null {@link ValueKind}
+   * @return a new {@link WindowedValue}
+   */
+  public static <T> WindowedValue<T> ofWithCurrentContext(
+      T value,
+      Instant timestamp,
+      Collection<? extends BoundedWindow> windows,
+      PaneInfo paneInfo,
+      @Nullable String currentRecordId,
+      @Nullable Long currentRecordOffset,
+      CausedByDrain causedByDrain,
+      ValueKind valueKind) {
+    return of(
+        value,
+        timestamp,
+        windows,
+        paneInfo,
+        currentRecordId,
+        currentRecordOffset,
+        causedByDrain,
+        currentOpenTelemetryContextOrNull(),
+        valueKind);
+  }
+
+  /**
+   * @deprecated for use only in compatibility with old broken code
+   */
+  @Deprecated
+  static <T> WindowedValue<T> createWithoutValidation(
+      T value,
+      Instant timestamp,
+      Collection<? extends BoundedWindow> windows,
+      PaneInfo paneInfo,
+      CausedByDrain causedByDrain,
+      @Nullable Context openTelemetryContext,
+      ValueKind valueKind) {
+    if (windows == GLOBAL_WINDOWS) {
+      return of(
+          value,
+          timestamp,
+          GlobalWindow.INSTANCE,
+          paneInfo,
+          null,
+          null,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    }
+    if (windows.size() == 1) {
+      return of(
+          value,
+          timestamp,
+          extractSingleWindow(windows),
+          paneInfo,
+          null,
+          null,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    } else {
+      return new TimestampedValueInMultipleWindows<>(
+          value,
+          timestamp,
+          windows,
+          paneInfo,
+          null,
+          null,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
+    }
+  }
+
+  /** Returns a {@code WindowedValue} with the given value, timestamp, and window. */
+  public static <T> WindowedValue<T> of(
+      T value, Instant timestamp, BoundedWindow window, PaneInfo paneInfo) {
+    return of(
+        value,
+        timestamp,
+        window,
+        paneInfo,
+        null,
+        null,
+        CausedByDrain.NORMAL,
+        null,
+        ValueKind.INSERT);
+  }
+
+  public static <T> WindowedValue<T> of(
+      T value,
+      Instant timestamp,
+      BoundedWindow window,
+      PaneInfo paneInfo,
+      @Nullable String currentRecordId,
+      @Nullable Long currentRecordOffset,
+      CausedByDrain causedByDrain,
+      @Nullable Context openTelemetryContext,
+      ValueKind valueKind) {
+    checkArgument(paneInfo != null, "WindowedValue requires PaneInfo, but it was null");
+    checkArgument(causedByDrain != null, "WindowedValue requires CausedByDrain, but it was null");
+    checkArgument(valueKind != null, "WindowedValue requires ValueKind, but it was null");
+    return ofValidated(
+        value,
+        timestamp,
+        window,
+        paneInfo,
+        currentRecordId,
+        currentRecordOffset,
+        causedByDrain,
+        openTelemetryContext,
+        valueKind);
+  }
+
   /**
    * Returns a {@code WindowedValue} with the given value in the {@link GlobalWindow} using the
    * default timestamp and pane.
@@ -470,7 +874,7 @@ public class WindowedValues {
    * default pane.
    */
   public static <T> WindowedValue<T> timestampedValueInGlobalWindow(T value, Instant timestamp) {
-    if (BoundedWindow.TIMESTAMP_MIN_VALUE.equals(timestamp)) {
+    if (isMinTimestamp(timestamp)) {
       return valueInGlobalWindow(value);
     } else {
       return new TimestampedValueInGlobalWindow<>(
@@ -501,10 +905,27 @@ public class WindowedValues {
 
   /**
    * Returns a new {@code WindowedValue} that is a copy of this one, but with a different value,
-   * which may have a new type {@code NewT}.
+   * which may have a new type {@code NewT}. Unlike {@link #ofWithCurrentContext(WindowedValue,
+   * Object)}, this preserves {@code windowedValue}'s existing OpenTelemetry {@link Context}.
    */
   public static <OldT, NewT> WindowedValue<NewT> withValue(
       WindowedValue<OldT> windowedValue, NewT newValue) {
+    if (windowedValue instanceof SimpleWindowedValue) {
+      return ((SimpleWindowedValue<OldT>) windowedValue).withValue(newValue);
+    }
+    @Nullable BoundedWindow singleWindow = singleWindowOrNull(windowedValue);
+    if (singleWindow != null) {
+      return WindowedValues.of(
+          newValue,
+          windowedValue.getTimestamp(),
+          singleWindow,
+          windowedValue.getPaneInfo(),
+          windowedValue.getRecordId(),
+          windowedValue.getRecordOffset(),
+          windowedValue.causedByDrain(),
+          windowedValue.getOpenTelemetryContext(),
+          windowedValue.getValueKind());
+    }
     return WindowedValues.of(
         newValue,
         windowedValue.getTimestamp(),
@@ -645,6 +1066,16 @@ public class WindowedValues {
       return WindowedValues.equals(this, (WindowedValue<T>) other);
     }
 
+    @Nullable BoundedWindow singleWindowOrNull() {
+      return null;
+    }
+
+    abstract <NewT> WindowedValue<NewT> withValueAndContext(
+        NewT newValue, @Nullable Context newContext);
+
+    abstract <NewT> WindowedValue<NewT> withValueAndTimestampAndContext(
+        NewT newValue, Instant newTimestamp, @Nullable Context newContext);
+
     @Override
     public int hashCode() {
       return WindowedValues.hashCode(this);
@@ -672,7 +1103,7 @@ public class WindowedValues {
   }
 
   /** The representation of a WindowedValue where timestamp == MIN and windows == {GlobalWindow}. */
-  private static class ValueInGlobalWindow<T> extends MinTimestampWindowedValue<T>
+  private static final class ValueInGlobalWindow<T> extends MinTimestampWindowedValue<T>
       implements SingleWindowedValue {
 
     public ValueInGlobalWindow(
@@ -698,6 +1129,16 @@ public class WindowedValues {
     }
 
     @Override
+    BoundedWindow singleWindowOrNull() {
+      return GlobalWindow.INSTANCE;
+    }
+
+    @Override
+    public Iterable<WindowedValue<T>> explodeWindows() {
+      return Collections.singletonList(this);
+    }
+
+    @Override
     public <NewT> WindowedValue<NewT> withValue(NewT newValue) {
       return new ValueInGlobalWindow<>(
           newValue,
@@ -706,6 +1147,42 @@ public class WindowedValues {
           getRecordOffset(),
           causedByDrain(),
           getOpenTelemetryContext(),
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndContext(NewT newValue, @Nullable Context newContext) {
+      return new ValueInGlobalWindow<>(
+          newValue,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndTimestampAndContext(
+        NewT newValue, Instant newTimestamp, @Nullable Context newContext) {
+      if (isMinTimestamp(newTimestamp)) {
+        return new ValueInGlobalWindow<>(
+            newValue,
+            getPaneInfo(),
+            getRecordId(),
+            getRecordOffset(),
+            causedByDrain(),
+            newContext,
+            getValueKind());
+      }
+      return new TimestampedValueInGlobalWindow<>(
+          newValue,
+          newTimestamp,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
           getValueKind());
     }
 
@@ -763,7 +1240,7 @@ public class WindowedValues {
    * The representation of a WindowedValue where timestamp {@code >} MIN and windows ==
    * {GlobalWindow}.
    */
-  private static class TimestampedValueInGlobalWindow<T> extends TimestampedWindowedValue<T>
+  private static final class TimestampedValueInGlobalWindow<T> extends TimestampedWindowedValue<T>
       implements SingleWindowedValue {
 
     public TimestampedValueInGlobalWindow(
@@ -797,6 +1274,16 @@ public class WindowedValues {
     }
 
     @Override
+    BoundedWindow singleWindowOrNull() {
+      return GlobalWindow.INSTANCE;
+    }
+
+    @Override
+    public Iterable<WindowedValue<T>> explodeWindows() {
+      return Collections.singletonList(this);
+    }
+
+    @Override
     public <NewT> WindowedValue<NewT> withValue(NewT newValue) {
       return new TimestampedValueInGlobalWindow<>(
           newValue,
@@ -806,6 +1293,43 @@ public class WindowedValues {
           getRecordOffset(),
           causedByDrain(),
           getOpenTelemetryContext(),
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndContext(NewT newValue, @Nullable Context newContext) {
+      return new TimestampedValueInGlobalWindow<>(
+          newValue,
+          getTimestamp(),
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndTimestampAndContext(
+        NewT newValue, Instant newTimestamp, @Nullable Context newContext) {
+      if (isMinTimestamp(newTimestamp)) {
+        return new ValueInGlobalWindow<>(
+            newValue,
+            getPaneInfo(),
+            getRecordId(),
+            getRecordOffset(),
+            causedByDrain(),
+            newContext,
+            getValueKind());
+      }
+      return new TimestampedValueInGlobalWindow<>(
+          newValue,
+          newTimestamp,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
           getValueKind());
     }
 
@@ -845,7 +1369,7 @@ public class WindowedValues {
    * The representation of a WindowedValue where timestamp is arbitrary and windows == a single
    * non-Global window.
    */
-  private static class TimestampedValueInSingleWindow<T> extends TimestampedWindowedValue<T>
+  private static final class TimestampedValueInSingleWindow<T> extends TimestampedWindowedValue<T>
       implements SingleWindowedValue {
 
     private final BoundedWindow window;
@@ -887,6 +1411,35 @@ public class WindowedValues {
     }
 
     @Override
+    <NewT> WindowedValue<NewT> withValueAndContext(NewT newValue, @Nullable Context newContext) {
+      return new TimestampedValueInSingleWindow<>(
+          newValue,
+          getTimestamp(),
+          window,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndTimestampAndContext(
+        NewT newValue, Instant newTimestamp, @Nullable Context newContext) {
+      return new TimestampedValueInSingleWindow<>(
+          newValue,
+          newTimestamp,
+          window,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
+          getValueKind());
+    }
+
+    @Override
     public Collection<? extends BoundedWindow> getWindows() {
       return Collections.singletonList(window);
     }
@@ -894,6 +1447,16 @@ public class WindowedValues {
     @Override
     public BoundedWindow getWindow() {
       return window;
+    }
+
+    @Override
+    BoundedWindow singleWindowOrNull() {
+      return window;
+    }
+
+    @Override
+    public Iterable<WindowedValue<T>> explodeWindows() {
+      return Collections.singletonList(this);
     }
 
     @Override
@@ -931,7 +1494,8 @@ public class WindowedValues {
   }
 
   /** The representation of a WindowedValue, excluding the special cases captured above. */
-  private static class TimestampedValueInMultipleWindows<T> extends TimestampedWindowedValue<T> {
+  private static final class TimestampedValueInMultipleWindows<T>
+      extends TimestampedWindowedValue<T> {
     private Collection<? extends BoundedWindow> windows;
 
     public TimestampedValueInMultipleWindows(
@@ -972,6 +1536,38 @@ public class WindowedValues {
           getRecordOffset(),
           causedByDrain(),
           getOpenTelemetryContext(),
+          getValueKind());
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndContext(NewT newValue, @Nullable Context newContext) {
+      return withValueAndTimestampAndContext(newValue, getTimestamp(), newContext);
+    }
+
+    @Override
+    <NewT> WindowedValue<NewT> withValueAndTimestampAndContext(
+        NewT newValue, Instant newTimestamp, @Nullable Context newContext) {
+      if (windows.size() > 1) {
+        return new TimestampedValueInMultipleWindows<>(
+            newValue,
+            newTimestamp,
+            windows,
+            getPaneInfo(),
+            getRecordId(),
+            getRecordOffset(),
+            causedByDrain(),
+            newContext,
+            getValueKind());
+      }
+      return of(
+          newValue,
+          newTimestamp,
+          windows,
+          getPaneInfo(),
+          getRecordId(),
+          getRecordOffset(),
+          causedByDrain(),
+          newContext,
           getValueKind());
     }
 
@@ -1114,6 +1710,177 @@ public class WindowedValues {
       return new FullWindowedValueCoder<>(valueCoder, windowCoder);
     }
 
+    @SuppressWarnings("unchecked")
+    private Collection<? extends BoundedWindow> decodeMultipleWindows(
+        int numWindows, InputStream inStream) throws IOException {
+      return ((CollectionCoder<BoundedWindow>) (Coder<?>) windowsCoder)
+          .decodeAfterSizeHeader(numWindows, inStream);
+    }
+
+    private static final int VALUE_KIND_COUNT = ValueKind.values().length;
+
+    private static final byte[] @Nullable [] NON_TRACED_LENGTH_PREFIXED_METADATA =
+        buildNonTracedLengthPrefixedMetadata();
+
+    private static byte[] @Nullable [] buildNonTracedLengthPrefixedMetadata() {
+      ValueKind[] valueKinds = ValueKind.values();
+      byte[] @Nullable [] table = new byte[VALUE_KIND_COUNT * 2][];
+      for (int drainBit = 0; drainBit <= 1; drainBit++) {
+        CausedByDrain drain = drainBit == 1 ? CausedByDrain.CAUSED_BY_DRAIN : CausedByDrain.NORMAL;
+        for (ValueKind vk : valueKinds) {
+          if (drain == CausedByDrain.NORMAL && vk == ValueKind.INSERT) {
+            continue;
+          }
+          BeamFnApi.Elements.ElementMetadata.Builder builder =
+              BeamFnApi.Elements.ElementMetadata.newBuilder();
+          if (drain == CausedByDrain.CAUSED_BY_DRAIN) {
+            builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+          }
+          if (vk != ValueKind.INSERT) {
+            builder.setValueKind(ValueKindUtil.toProto(vk));
+          }
+          ByteArrayOutputStream baos = new ByteArrayOutputStream(8);
+          try {
+            ByteArrayCoder.of().encode(builder.buildPartial().toByteArray(), baos);
+          } catch (IOException e) {
+            throw new ExceptionInInitializerError(e);
+          }
+          table[nonTracedMetadataIndex(drain, vk)] = baos.toByteArray();
+        }
+      }
+      return table;
+    }
+
+    private static int nonTracedMetadataIndex(CausedByDrain causedByDrain, ValueKind valueKind) {
+      return (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN ? VALUE_KIND_COUNT : 0)
+          + valueKind.ordinal();
+    }
+
+    /**
+     * Returns whether {@code openTelemetryContext} carries a valid W3C trace {@link Span} that
+     * {@link OpenTelemetryContextPropagator} will serialize.
+     */
+    @Internal
+    public static boolean hasValidTraceContext(
+        io.opentelemetry.context.@Nullable Context openTelemetryContext) {
+      return openTelemetryContext != null
+          && openTelemetryContext != io.opentelemetry.context.Context.root()
+          && Span.fromContext(openTelemetryContext).getSpanContext().isValid();
+    }
+
+    /**
+     * Returns whether any {@code ElementMetadata} field differs from its wire default ({@link
+     * CausedByDrain#NORMAL}, no valid OpenTelemetry trace {@link Span}, {@link ValueKind#INSERT}).
+     * When {@code false}, encoders omit the {@code ElementMetadata} payload and clear the {@code
+     * 0x80} metadata bit in {@link PaneInfo} per {@code beam:coder:windowed_value:v2}.
+     */
+    @Internal
+    public static boolean hasNonDefaultElementMetadata(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind) {
+      return causedByDrain == CausedByDrain.CAUSED_BY_DRAIN
+          || valueKind != ValueKind.INSERT
+          || hasValidTraceContext(openTelemetryContext);
+    }
+
+    static void encodeElementMetadata(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind,
+        OutputStream outStream)
+        throws IOException {
+      boolean hasNonDefaultDrainOrKind =
+          causedByDrain == CausedByDrain.CAUSED_BY_DRAIN || valueKind != ValueKind.INSERT;
+      // Callers already verified hasNonDefaultElementMetadata(...), so if drain and valueKind are
+      // both default, openTelemetryContext is guaranteed to carry a valid trace context.
+      boolean hasValidTrace =
+          !hasNonDefaultDrainOrKind || hasValidTraceContext(openTelemetryContext);
+      if (!hasValidTrace) {
+        byte @Nullable [] precomputed =
+            NON_TRACED_LENGTH_PREFIXED_METADATA[nonTracedMetadataIndex(causedByDrain, valueKind)];
+        if (precomputed != null) {
+          outStream.write(precomputed);
+          return;
+        }
+      }
+      BeamFnApi.Elements.ElementMetadata.Builder builder =
+          BeamFnApi.Elements.ElementMetadata.newBuilder();
+      if (hasValidTrace && openTelemetryContext != null) {
+        OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
+      }
+      if (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN) {
+        builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+      }
+      if (valueKind != ValueKind.INSERT) {
+        builder.setValueKind(ValueKindUtil.toProto(valueKind));
+      }
+      BeamFnApi.Elements.ElementMetadata metadata = builder.buildPartial();
+      VarInt.encode(metadata.getSerializedSize(), outStream);
+      metadata.writeTo(outStream);
+    }
+
+    private static int getEncodedElementMetadataByteSize(
+        CausedByDrain causedByDrain,
+        io.opentelemetry.context.@Nullable Context openTelemetryContext,
+        ValueKind valueKind) {
+      boolean hasNonDefaultDrainOrKind =
+          causedByDrain == CausedByDrain.CAUSED_BY_DRAIN || valueKind != ValueKind.INSERT;
+      boolean hasValidTrace =
+          !hasNonDefaultDrainOrKind || hasValidTraceContext(openTelemetryContext);
+      if (!hasValidTrace) {
+        byte @Nullable [] precomputed =
+            NON_TRACED_LENGTH_PREFIXED_METADATA[nonTracedMetadataIndex(causedByDrain, valueKind)];
+        if (precomputed != null) {
+          return precomputed.length;
+        }
+      }
+      BeamFnApi.Elements.ElementMetadata.Builder builder =
+          BeamFnApi.Elements.ElementMetadata.newBuilder();
+      if (hasValidTrace && openTelemetryContext != null) {
+        OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
+      }
+      if (causedByDrain == CausedByDrain.CAUSED_BY_DRAIN) {
+        builder.setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+      }
+      if (valueKind != ValueKind.INSERT) {
+        builder.setValueKind(ValueKindUtil.toProto(valueKind));
+      }
+      int serializedSize = builder.buildPartial().getSerializedSize();
+      return VarInt.getLength(serializedSize) + serializedSize;
+    }
+
+    static BeamFnApi.Elements.@Nullable ElementMetadata decodeElementMetadata(
+        InputStream inStream, boolean metadataSupported) throws IOException {
+      int length = VarInt.decodeInt(inStream);
+      if (length < 0) {
+        throw new CoderException("Invalid negative ElementMetadata length: " + length);
+      }
+      if (length == 0) {
+        return null;
+      }
+      if (!metadataSupported) {
+        // Always consume framed metadata bytes even when metadata support is disabled so
+        // stream framing remains synchronized across rollbacks.
+        ByteStreams.skipFully(inStream, length);
+        return null;
+      }
+      byte[] bytes = new byte[length];
+      ByteStreams.readFully(inStream, bytes);
+      return BeamFnApi.Elements.ElementMetadata.parseFrom(bytes);
+    }
+
+    static io.opentelemetry.context.@Nullable Context extractOpenTelemetryContext(
+        BeamFnApi.Elements.ElementMetadata elementMetadata) {
+      if ((elementMetadata.hasTraceparent() && !elementMetadata.getTraceparent().isEmpty())
+          || (elementMetadata.hasTracestate() && !elementMetadata.getTracestate().isEmpty())) {
+        io.opentelemetry.context.Context extracted =
+            OpenTelemetryContextPropagator.read(elementMetadata);
+        return extracted == io.opentelemetry.context.Context.root() ? null : extracted;
+      }
+      return null;
+    }
+
     @Override
     public void encode(WindowedValue<T> windowedElem, OutputStream outStream)
         throws CoderException, IOException {
@@ -1124,28 +1891,28 @@ public class WindowedValues {
     public void encode(WindowedValue<T> windowedElem, OutputStream outStream, Coder.Context context)
         throws CoderException, IOException {
       InstantCoder.of().encode(windowedElem.getTimestamp(), outStream);
-      windowsCoder.encode(windowedElem.getWindows(), outStream);
-      boolean metadataSupported = isMetadataSupported();
-      PaneInfoCoder.INSTANCE.encode(
-          windowedElem.getPaneInfo().withElementMetadata(metadataSupported), outStream);
-      if (metadataSupported) {
-        BeamFnApi.Elements.ElementMetadata.Builder builder =
-            BeamFnApi.Elements.ElementMetadata.newBuilder();
-        io.opentelemetry.context.Context openTelemetryContext =
-            windowedElem.getOpenTelemetryContext();
-        if (openTelemetryContext != null) {
-          OpenTelemetryContextPropagator.set(openTelemetryContext, builder);
-        }
-        BeamFnApi.Elements.ElementMetadata em =
-            builder
-                .setDrain(
-                    windowedElem.causedByDrain() == CausedByDrain.CAUSED_BY_DRAIN
-                        ? BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                        : BeamFnApi.Elements.DrainMode.Enum.NOT_DRAINING)
-                .setValueKind(ValueKindUtil.toProto(windowedElem.getValueKind()))
-                .build();
-
-        ByteArrayCoder.of().encode(em.toByteArray(), outStream);
+      @Nullable BoundedWindow singleWindow = singleWindowOrNull(windowedElem);
+      if (singleWindow != null) {
+        // Same invariant as constructor: callers must ensure windows match windowCoder.
+        @SuppressWarnings("unchecked")
+        Coder<BoundedWindow> typedWindowCoder = (Coder<BoundedWindow>) windowCoder;
+        IterableLikeCoder.encodeSingleElement(typedWindowCoder, singleWindow, outStream);
+      } else {
+        windowsCoder.encode(windowedElem.getWindows(), outStream);
+      }
+      boolean writeMetadata =
+          isMetadataSupported()
+              && hasNonDefaultElementMetadata(
+                  windowedElem.causedByDrain(),
+                  windowedElem.getOpenTelemetryContext(),
+                  windowedElem.getValueKind());
+      PaneInfoCoder.INSTANCE.encode(windowedElem.getPaneInfo(), writeMetadata, outStream);
+      if (writeMetadata) {
+        encodeElementMetadata(
+            windowedElem.causedByDrain(),
+            windowedElem.getOpenTelemetryContext(),
+            windowedElem.getValueKind(),
+            outStream);
       }
       valueCoder.encode(windowedElem.getValue(), outStream, context);
     }
@@ -1159,27 +1926,83 @@ public class WindowedValues {
     public WindowedValue<T> decode(InputStream inStream, Coder.Context context)
         throws CoderException, IOException {
       Instant timestamp = InstantCoder.of().decode(inStream);
-      Collection<? extends BoundedWindow> windows = windowsCoder.decode(inStream);
+      int numWindows = IterableLikeCoder.readSizeHeader(inStream);
+      @Nullable BoundedWindow singleWindow = null;
+      @Nullable Collection<? extends BoundedWindow> windows = null;
+      if (numWindows == 1) {
+        singleWindow =
+            checkNotNull(windowCoder.decode(inStream), "Decoded single window must not be null");
+      } else {
+        windows = decodeMultipleWindows(numWindows, inStream);
+      }
       PaneInfo paneInfo = PaneInfoCoder.INSTANCE.decode(inStream);
-      CausedByDrain causedByDrain = CausedByDrain.NORMAL;
-      io.opentelemetry.context.Context openTelemetryContext = null;
-      ValueKind valueKind = ValueKind.INSERT;
-      if (isMetadataSupported() && paneInfo.isElementMetadata()) {
-        BeamFnApi.Elements.ElementMetadata elementMetadata =
-            BeamFnApi.Elements.ElementMetadata.parseFrom(ByteArrayCoder.of().decode(inStream));
-        causedByDrain =
-            elementMetadata.getDrain().equals(BeamFnApi.Elements.DrainMode.Enum.DRAINING)
-                ? CausedByDrain.CAUSED_BY_DRAIN
-                : CausedByDrain.NORMAL;
-        openTelemetryContext = OpenTelemetryContextPropagator.read(elementMetadata);
-        valueKind = ValueKindUtil.fromProto(elementMetadata.getValueKind());
+      // Fast path checks plain paneInfo field with zero volatile loads or metadata locals.
+      if (paneInfo.isElementMetadata()) {
+        return decodeWithElementMetadata(
+            inStream, context, timestamp, numWindows, singleWindow, windows, paneInfo);
       }
       T value = valueCoder.decode(inStream, context);
-
+      if (numWindows == 1) {
+        return WindowedValues.of(value, timestamp, checkStateNotNull(singleWindow), paneInfo);
+      }
       // Because there are some remaining (incorrect) uses of WindowedValue with no windows,
       // we call this deprecated no-validation path when decoding
       return WindowedValues.createWithoutValidation(
-          value, timestamp, windows, paneInfo, causedByDrain, openTelemetryContext, valueKind);
+          value,
+          timestamp,
+          checkStateNotNull(windows),
+          paneInfo,
+          CausedByDrain.NORMAL,
+          null,
+          ValueKind.INSERT);
+    }
+
+    private WindowedValue<T> decodeWithElementMetadata(
+        InputStream inStream,
+        Coder.Context context,
+        Instant timestamp,
+        int numWindows,
+        @Nullable BoundedWindow singleWindow,
+        @Nullable Collection<? extends BoundedWindow> windows,
+        PaneInfo paneInfo)
+        throws IOException {
+      boolean metadataSupported = isMetadataSupported();
+      BeamFnApi.Elements.@Nullable ElementMetadata elementMetadata =
+          decodeElementMetadata(inStream, metadataSupported);
+      PaneInfo effectivePaneInfo =
+          metadataSupported ? paneInfo : paneInfo.withElementMetadata(false);
+      CausedByDrain causedByDrain = CausedByDrain.NORMAL;
+      io.opentelemetry.context.@Nullable Context openTelemetryContext = null;
+      ValueKind valueKind = ValueKind.INSERT;
+      if (elementMetadata != null) {
+        causedByDrain =
+            elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
+                ? CausedByDrain.CAUSED_BY_DRAIN
+                : CausedByDrain.NORMAL;
+        openTelemetryContext = extractOpenTelemetryContext(elementMetadata);
+        valueKind = ValueKindUtil.fromProto(elementMetadata.getValueKind());
+      }
+      T value = valueCoder.decode(inStream, context);
+      if (numWindows == 1) {
+        return WindowedValues.of(
+            value,
+            timestamp,
+            checkStateNotNull(singleWindow),
+            effectivePaneInfo,
+            null,
+            null,
+            causedByDrain,
+            openTelemetryContext,
+            valueKind);
+      }
+      return WindowedValues.createWithoutValidation(
+          value,
+          timestamp,
+          checkStateNotNull(windows),
+          effectivePaneInfo,
+          causedByDrain,
+          openTelemetryContext,
+          valueKind);
     }
 
     @Override
@@ -1194,8 +2017,23 @@ public class WindowedValues {
     public void registerByteSizeObserver(WindowedValue<T> value, ElementByteSizeObserver observer)
         throws Exception {
       InstantCoder.of().registerByteSizeObserver(value.getTimestamp(), observer);
-      windowsCoder.registerByteSizeObserver(value.getWindows(), observer);
+      @Nullable BoundedWindow singleWindow = singleWindowOrNull(value);
+      if (singleWindow != null) {
+        // Same invariant as constructor: callers must ensure windows match windowCoder.
+        @SuppressWarnings("unchecked")
+        Coder<BoundedWindow> typedWindowCoder = (Coder<BoundedWindow>) windowCoder;
+        IterableLikeCoder.registerSingleElementByteSize(typedWindowCoder, singleWindow, observer);
+      } else {
+        windowsCoder.registerByteSizeObserver(value.getWindows(), observer);
+      }
       PaneInfoCoder.INSTANCE.registerByteSizeObserver(value.getPaneInfo(), observer);
+      if (isMetadataSupported()
+          && hasNonDefaultElementMetadata(
+              value.causedByDrain(), value.getOpenTelemetryContext(), value.getValueKind())) {
+        observer.update(
+            getEncodedElementMetadataByteSize(
+                value.causedByDrain(), value.getOpenTelemetryContext(), value.getValueKind()));
+      }
       valueCoder.registerByteSizeObserver(value.getValue(), observer);
     }
 

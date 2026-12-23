@@ -23,6 +23,16 @@ import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 import static org.apache.beam.sdk.util.construction.PTransformTranslation.READ_TRANSFORM_URN;
 
 import com.google.auto.service.AutoService;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CaseFormat;
+import com.google.common.base.Converter;
+import com.google.common.base.Joiner;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -90,16 +100,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.alts.AltsServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Converter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -689,7 +689,7 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
           Environments.createAnyOfEnvironment(
               defaultEnvironment, Environments.createOrGetDefaultEnvironment(externalOptions));
     }
-    sdkComponents.registerEnvironment(defaultEnvironment);
+    String defaultEnvironmentId = sdkComponents.registerEnvironment(defaultEnvironment);
     Map<String, String> outputMap =
         outputs.entrySet().stream()
             .collect(
@@ -714,12 +714,27 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
                 .filter(id -> !existingTransformIds.contains(id))
                 .collect(Collectors.toList()));
     RunnerApi.Components components = pipelineProto.getComponents();
-    RunnerApi.PTransform expandedTransform =
+    RunnerApi.PTransform.Builder expandedTransformBuilder =
         components.getTransformsOrThrow(expandedTransformId).toBuilder()
             .setUniqueName(expandedTransformId)
             .clearOutputs()
-            .putAllOutputs(outputMap)
-            .build();
+            .putAllOutputs(outputMap);
+    if (getUrn(SCHEMA_TRANSFORM).equals(urn)
+        && (!expandedTransformBuilder.hasSpec()
+            || expandedTransformBuilder.getSpec().getUrn().isEmpty())) {
+      RunnerApi.FunctionSpec requestSpec = request.getTransform().getSpec();
+      expandedTransformBuilder.setSpec(requestSpec);
+      if (expandedTransformBuilder.getEnvironmentId().isEmpty()) {
+        expandedTransformBuilder.setEnvironmentId(defaultEnvironmentId);
+      }
+      try {
+        PTransformTranslation.addSchemaTransformAnnotations(expandedTransformBuilder, requestSpec);
+      } catch (IOException e) {
+        throw new RuntimeException(
+            "Failed to attach SchemaTransform annotations for transform " + expandedTransformId, e);
+      }
+    }
+    RunnerApi.PTransform expandedTransform = expandedTransformBuilder.build();
     LOG.debug("Expanded to {}", expandedTransform);
 
     return ExpansionApi.ExpansionResponse.newBuilder()

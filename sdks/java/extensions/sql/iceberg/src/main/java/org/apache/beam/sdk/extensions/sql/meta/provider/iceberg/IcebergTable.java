@@ -17,11 +17,14 @@
  */
 package org.apache.beam.sdk.extensions.sql.meta.provider.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,7 +37,6 @@ import org.apache.beam.sdk.extensions.sql.meta.ProjectSupport;
 import org.apache.beam.sdk.extensions.sql.meta.SchemaBaseBeamTable;
 import org.apache.beam.sdk.extensions.sql.meta.Table;
 import org.apache.beam.sdk.extensions.sql.meta.provider.ManagedOptions;
-import org.apache.beam.sdk.extensions.sql.meta.provider.bigquery.BeamSqlUnparseContext;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergWriteSchemaTransformProvider;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
@@ -44,16 +46,14 @@ import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.POutput;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.rel2sql.RelToSqlConverter;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.rel2sql.SqlImplementor;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlIdentifier;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlNode;
-import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.dialect.BigQuerySqlDialect;
+import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.dialect.CalciteSqlDialect;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.parser.SqlParserPos;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -310,7 +310,14 @@ final class IcebergTable extends SchemaBaseBeamTable {
     final IntFunction<SqlNode> field =
         i -> new SqlIdentifier(schema.getField(i).getName(), SqlParserPos.ZERO);
 
-    SqlImplementor.Context context = new BeamSqlUnparseContext(field);
+    final SqlImplementor implementor = new RelToSqlConverter(CalciteSqlDialect.DEFAULT);
+    SqlImplementor.Context context =
+        new SqlImplementor.SimpleContext(CalciteSqlDialect.DEFAULT, field) {
+          @Override
+          public SqlImplementor implementor() {
+            return implementor;
+          }
+        };
 
     // Create a single SqlNode from a list of RexNodes
     SqlNode andSqlNode = null;
@@ -325,6 +332,6 @@ final class IcebergTable extends SchemaBaseBeamTable {
           SqlStdOperatorTable.AND.createCall(
               SqlParserPos.ZERO, ImmutableList.of(andSqlNode, sqlNode));
     }
-    return checkStateNotNull(andSqlNode).toSqlString(BigQuerySqlDialect.DEFAULT).getSql();
+    return checkStateNotNull(andSqlNode).toSqlString(CalciteSqlDialect.DEFAULT).getSql();
   }
 }

@@ -17,20 +17,22 @@
  */
 package org.apache.beam.sdk.transforms;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import org.apache.beam.sdk.transforms.Contextful.Fn;
 import org.apache.beam.sdk.transforms.WithFailures.ExceptionElement;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.display.HasDisplayData;
+import org.apache.beam.sdk.util.NameUtils.NameOverride;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** {@code PTransform}s for mapping a simple function over the elements of a {@link PCollection}. */
@@ -141,19 +143,38 @@ public class MapElements<InputT, OutputT>
               .withSideInputs(
                   ((Contextful<Fn<InputT, OutputT>>) fn).getRequirements().getSideInputs()));
     } else if (fn instanceof ProcessFunction) {
-      return input.apply(
-          "Map",
-          ParDo.of(
-              new MapDoFn() {
-                @ProcessElement
-                public void processElement(
-                    @Element InputT element, OutputReceiver<OutputT> receiver) throws Exception {
-                  receiver.output(((ProcessFunction<InputT, OutputT>) fn).apply(element));
-                }
-              }));
+      return input.apply("Map", ParDo.of(new SimpleMapDoFn()));
     } else {
       throw new IllegalArgumentException(
           String.format("Unknown type of fn class %s", fn.getClass()));
+    }
+  }
+
+  private class SimpleMapDoFn extends MapDoFn
+      implements DirectWindowedElementFn<InputT, OutputT>, NameOverride {
+    private final ProcessFunction<InputT, OutputT> mapFn;
+
+    @SuppressWarnings("unchecked")
+    private SimpleMapDoFn() {
+      this.mapFn = (ProcessFunction<InputT, OutputT>) checkNotNull(fn);
+    }
+
+    @Override
+    public String getNameOverride() {
+      return "Anonymous";
+    }
+
+    @ProcessElement
+    public void processElement(@Element InputT element, OutputReceiver<OutputT> receiver)
+        throws Exception {
+      receiver.output(mapFn.apply(element));
+    }
+
+    // Optimized path that runner can take advantage of to keep fusion call chains short.
+    @Override
+    public WindowedValue<OutputT> processElementDirect(WindowedValue<InputT> elem)
+        throws Exception {
+      return elem.withValue(mapFn.apply(elem.getValue()));
     }
   }
 

@@ -78,22 +78,22 @@ impl RowDerive<'_> {
 
                 fn encode_field(
                     &self,
-                    writer: &mut ::std::vec::Vec<u8>,
+                    output: &mut ::std::vec::Vec<u8>,
                 ) -> ::core::result::Result<(), #krate::coders::CoderError> {
-                    <Self as #krate::schema::BeamRow>::encode_row_bytes(self, writer)
+                    <Self as #krate::schema::BeamRow>::encode_row_bytes(self, output)
                 }
 
                 fn decode_field(
-                    reader: &mut &[u8],
+                    input: &mut &[u8],
                 ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                    <Self as #krate::schema::BeamRow>::decode_row_bytes(reader)
+                    <Self as #krate::schema::BeamRow>::decode_row_bytes(input)
                 }
 
                 fn decode_field_with_type(
                     field_type: &#krate::schema::FieldType,
-                    reader: &mut &[u8],
+                    input: &mut &[u8],
                 ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                    #support::row_decode_field_with_type(field_type, reader)
+                    #support::row_decode_field_with_type(field_type, input)
                 }
 
                 fn matches_type_info(type_info: &#krate::schema::TypeInfo) -> bool {
@@ -117,26 +117,23 @@ impl RowDerive<'_> {
 
                 fn encode_element(
                     &self,
-                    writer: &mut ::std::vec::Vec<u8>,
+                    output: &mut ::std::vec::Vec<u8>,
                 ) -> ::core::result::Result<(), #krate::coders::CoderError> {
-                    <Self as #krate::schema::BeamRow>::encode_row_bytes(self, writer)
+                    <Self as #krate::schema::BeamRow>::encode_row_bytes(self, output)
                 }
 
                 fn decode_element(
-                    reader: &mut &[u8],
+                    input: &mut &[u8],
                 ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                    <Self as #krate::schema::BeamRow>::decode_row_bytes(reader)
+                    <Self as #krate::schema::BeamRow>::decode_row_bytes(input)
                 }
 
-                fn decode_element_with_context(
-                    reader: &mut &[u8],
-                    schema: ::core::option::Option<&::std::sync::Arc<#krate::schema::Schema>>,
-                    field_map: ::core::option::Option<&#krate::coders::FieldMap>,
-                    _state_reader: ::core::option::Option<
-                        &::std::sync::Arc<dyn #krate::coders::StateStreamReader>,
-                    >,
+                fn decode_in_context(
+                    input: &mut &[u8],
+                    _context: #krate::coders::Context,
+                    decode_cx: &#krate::coders::DecodeContext<'_>,
                 ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                    #support::row_decode_element(reader, schema, field_map)
+                    #support::row_decode_element(input, decode_cx.schema, decode_cx.field_map)
                 }
 
                 fn resolve_field_map(

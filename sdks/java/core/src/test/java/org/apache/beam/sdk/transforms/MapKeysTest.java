@@ -17,19 +17,31 @@
  */
 package org.apache.beam.sdk.transforms;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
+
+import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
 import org.apache.beam.sdk.coders.DoubleCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -115,5 +127,63 @@ public class MapKeysTest {
     PAssert.that(output).empty();
 
     p.run();
+  }
+
+  @Test
+  public void testMapKeysDirectWindowedElementFnAndNames() throws Exception {
+    Pipeline pipeline = Pipeline.create();
+    pipeline
+        .apply(
+            Create.of(TABLE)
+                .withCoder(KvCoder.of(BigEndianIntegerCoder.of(), StringUtf8Coder.of())))
+        .apply(
+            "MyMapKeys",
+            MapKeys.into(TypeDescriptors.doubles())
+                .via((SerializableFunction<Integer, Double>) i -> i * 2d))
+        .setCoder(KvCoder.of(DoubleCoder.of(), StringUtf8Coder.of()));
+
+    AtomicReference<String> primitiveName = new AtomicReference<>();
+    AtomicReference<DoFn<?, ?>> capturedDoFn = new AtomicReference<>();
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyMapKeys/")
+                && node.getTransform() instanceof ParDo.MultiOutput) {
+              primitiveName.set(node.getFullName());
+              capturedDoFn.set(((ParDo.MultiOutput<?, ?>) node.getTransform()).getFn());
+            }
+          }
+        });
+
+    assertEquals("MyMapKeys/MapKeys/Map/ParMultiDo(Anonymous)", primitiveName.get());
+    assertThat(capturedDoFn.get(), instanceOf(DirectWindowedElementFn.class));
+
+    @SuppressWarnings("unchecked")
+    DirectWindowedElementFn<KV<Integer, String>, KV<Double, String>> directFn =
+        (DirectWindowedElementFn<KV<Integer, String>, KV<Double, String>>)
+            SerializableUtils.clone(capturedDoFn.get());
+    WindowedValue<KV<Double, String>> out =
+        directFn.processElementDirect(WindowedValues.valueInGlobalWindow(KV.of(3, "three")));
+    assertNotNull(out);
+    assertEquals(KV.of(6.0d, "three"), out.getValue());
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes", "nullness"})
+  public void testMapKeysExceptionsWithoutViaFailsFast() {
+    MapKeys<Object, Double, Object> withoutVia = (MapKeys) MapKeys.into(TypeDescriptors.doubles());
+    assertThrows(
+        NullPointerException.class, () -> withoutVia.exceptionsInto(TypeDescriptors.strings()));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            withoutVia.exceptionsVia(
+                new InferableFunction<WithFailures.ExceptionElement<KV<Object, Object>>, String>() {
+                  @Override
+                  public String apply(WithFailures.ExceptionElement<KV<Object, Object>> input) {
+                    return input.exception().getMessage();
+                  }
+                }));
   }
 }

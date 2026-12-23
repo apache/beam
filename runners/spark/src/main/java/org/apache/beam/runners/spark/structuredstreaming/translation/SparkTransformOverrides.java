@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming.translation;
 
+import com.google.common.collect.ImmutableList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -29,22 +30,24 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverride;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.construction.EmptyFlattenAsCreateFactory;
 import org.apache.beam.sdk.util.construction.PTransformMatchers;
+import org.apache.beam.sdk.util.construction.PTransformReplacements;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ReplacementOutputs;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.util.construction.SplittableParDoNaiveBounded;
 import org.apache.beam.sdk.util.construction.UnboundedReadFromBoundedSource.BoundedToUnboundedSourceAdapter;
 import org.apache.beam.sdk.util.construction.UnsupportedOverrideFactory;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollection.IsBounded;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.joda.time.Instant;
 
 /** {@link PTransform} overrides for Spark runner. */
@@ -82,7 +85,14 @@ class SparkTransformOverrides {
                   new BoundedToUnboundedReadOverrideFactory()))
           .add(
               PTransformOverride.of(
-                  PTransformMatchers.classEqualTo(Impulse.class), new ImpulseOverrideFactory()));
+                  PTransformMatchers.classEqualTo(Impulse.class), new ImpulseOverrideFactory()))
+          .add(
+              PTransformOverride.of(
+                  app ->
+                      app.getTransform() instanceof Combine.PerKeyWithHotKeyFanout
+                          && ((Combine.PerKeyWithHotKeyFanout<?, ?, ?>) app.getTransform()).getFn()
+                              instanceof Combine.CombineFn,
+                  new HotKeyFanoutOverrideFactory()));
     }
     return builder.build();
   }
@@ -118,6 +128,35 @@ class SparkTransformOverrides {
     @Override
     public Map<PCollection<?>, ReplacementOutput> mapOutputs(
         Map<TupleTag<?>, PCollection<?>> outputs, PCollection<byte[]> newOutput) {
+      return ReplacementOutputs.singleton(outputs, newOutput);
+    }
+  }
+
+  private static class HotKeyFanoutOverrideFactory<K, InputT, AccumT, OutputT>
+      implements PTransformOverrideFactory<
+          PCollection<KV<K, InputT>>,
+          PCollection<KV<K, OutputT>>,
+          Combine.PerKeyWithHotKeyFanout<K, InputT, OutputT>> {
+    @Override
+    @SuppressWarnings("unchecked")
+    public PTransformReplacement<PCollection<KV<K, InputT>>, PCollection<KV<K, OutputT>>>
+        getReplacementTransform(
+            AppliedPTransform<
+                    PCollection<KV<K, InputT>>,
+                    PCollection<KV<K, OutputT>>,
+                    Combine.PerKeyWithHotKeyFanout<K, InputT, OutputT>>
+                transform) {
+      Combine.PerKeyWithHotKeyFanout<K, InputT, OutputT> combine = transform.getTransform();
+      return PTransformReplacement.of(
+          PTransformReplacements.getSingletonMainInput(transform),
+          new HotKeyFanoutStreaming<>(
+              (Combine.CombineFn<InputT, AccumT, OutputT>) combine.getFn(),
+              combine.getHotKeyFanout()));
+    }
+
+    @Override
+    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
+        Map<TupleTag<?>, PCollection<?>> outputs, PCollection<KV<K, OutputT>> newOutput) {
       return ReplacementOutputs.singleton(outputs, newOutput);
     }
   }

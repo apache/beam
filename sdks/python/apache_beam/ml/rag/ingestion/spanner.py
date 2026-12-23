@@ -62,6 +62,7 @@ Spanner schema example:
 
 import functools
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
@@ -437,7 +438,8 @@ class _SpannerSchemaBuilder:
 
     # Create NamedTuple type
     fields = [(col.column_name, col.python_type) for col in column_specs]
-    type_name = f"SpannerVectorRecord_{table_name}"
+    safe_table_name = re.sub(r"\W+", "_", table_name)
+    type_name = f"SpannerVectorRecord_{safe_table_name}"
     self.record_type = NamedTuple(type_name, fields)  # type: ignore
 
     # Register coder

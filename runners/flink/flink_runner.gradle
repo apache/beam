@@ -226,7 +226,7 @@ configurations {
 
 dependencies {
   compileOnly project(":sdks:java:build-tools")
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation project(path: ":sdks:java:core", configuration: "shadow")
   implementation project(":runners:core-java")
   implementation project(":runners:java-fn-execution")
@@ -284,6 +284,8 @@ dependencies {
   // TODO(https://github.com/apache/beam/issues/34056) remove powermock once remove Whitebox usages
   testImplementation "org.powermock:powermock-reflect:2.0.9"
   testImplementation library.java.google_api_services_bigquery
+  testImplementation project(":sdks:java:extensions:avro")
+  testImplementation library.java.avro
   testImplementation project(":sdks:java:io:google-cloud-platform")
   testImplementation library.java.jackson_dataformat_yaml
   testImplementation "org.apache.flink:flink-core:$flink_version:tests"

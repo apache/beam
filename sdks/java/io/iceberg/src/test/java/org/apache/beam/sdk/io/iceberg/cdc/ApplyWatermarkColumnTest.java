@@ -22,6 +22,7 @@ import static org.junit.Assert.assertThrows;
 import java.time.LocalDateTime;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -85,6 +86,26 @@ public class ApplyWatermarkColumnTest {
             .addValues("instant", java.time.Instant.parse("1969-12-31T23:59:59.123Z"))
             .build(),
         new Instant(-877L));
+
+    // the types nanos columns read as
+    Schema dateTimeNanos =
+        Schema.builder().addStringField("id").addLogicalTypeField("wm", DateTime.NANOS).build();
+    assertWatermarkTimestamp(
+        "dateTimeNanos",
+        dateTimeNanos,
+        Row.withSchema(dateTimeNanos)
+            .addValues("ldt", LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_456_789))
+            .build(),
+        new Instant(1_704_067_200_123L));
+    Schema timestampNanos =
+        Schema.builder().addStringField("id").addLogicalTypeField("wm", Timestamp.NANOS).build();
+    assertWatermarkTimestamp(
+        "timestampNanos",
+        timestampNanos,
+        Row.withSchema(timestampNanos)
+            .addValues("instant", java.time.Instant.parse("2024-01-01T00:00:00.123456789Z"))
+            .build(),
+        new Instant(1_704_067_200_123L));
 
     pipeline.run();
   }

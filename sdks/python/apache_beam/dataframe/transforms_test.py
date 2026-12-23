@@ -17,6 +17,7 @@
 import typing
 import unittest
 import warnings
+from unittest import mock
 
 import pandas as pd
 
@@ -186,6 +187,15 @@ class TransformTest(unittest.TestCase):
     self.run_scenario(df, lambda df: df[df.x > 5].x.idxmax())
     self.run_scenario(df, lambda df: df[df.x > 5].idxmin())
     self.run_scenario(df, lambda df: df[df.x > 5].idxmax())
+
+  def test_min_max_skipna_false_with_empty_partition(self):
+    # run_scenario splits the input into two batches, and the filter leaves
+    # the second one empty.
+    df = pd.DataFrame({'x': [10.0, 1.0, 30.0, 2.0, 20.0]})
+    self.run_scenario(df, lambda df: df[df.x > 5].x.min(skipna=False))
+    self.run_scenario(df, lambda df: df[df.x > 5].x.max(skipna=False))
+    self.run_scenario(df, lambda df: df[df.x > 5].min(skipna=False))
+    self.run_scenario(df, lambda df: df[df.x > 5].max(skipna=False))
 
   def test_getitem_projection(self):
     df = pd.DataFrame({
@@ -458,6 +468,13 @@ class TransformPartsTest(unittest.TestCase):
           | 'SumB' >> beam.CombineGlobally(sum),
           equal_to([sB.sum()]),
           label='CheckValuesB')
+
+  def test_total_memory_usage_attribute_error(self):
+    df = pd.DataFrame({'a': [1, 2, 3]})
+    with mock.patch.object(pd.DataFrame,
+                           'memory_usage',
+                           side_effect=AttributeError('no memory_usage')):
+      self.assertEqual(transforms._total_memory_usage(df), float('inf'))
 
 
 if __name__ == '__main__':
