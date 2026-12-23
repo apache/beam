@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -681,8 +682,7 @@ public class SpannerIOReadChangeStreamTest {
     public void testFutureStartTimeIsRejected() {
       assertStartTimeRejected(reader(), Duration.standardMinutes(3));
       assertStartTimeRejected(reader(), Duration.standardDays(365));
-      // Low latency queries end one second from now, so the horizon is shorter.
-      assertStartTimeRejected(reader().withLowLatency(), Duration.standardSeconds(30));
+      assertStartTimeRejected(reader().withLowLatency(), Duration.standardMinutes(3));
     }
 
     @Test
@@ -718,6 +718,9 @@ public class SpannerIOReadChangeStreamTest {
       assertExpanded(reader().withInclusiveStartAt(Timestamp.now()));
       assertExpanded(reader().withInclusiveStartAt(fromNow(Duration.standardSeconds(30))));
       assertExpanded(reader().withLowLatency().withInclusiveStartAt(Timestamp.now()));
+      // Keep the default 2-minute clock-skew allowance even when low latency mode is enabled.
+      assertExpanded(
+          reader().withLowLatency().withInclusiveStartAt(fromNow(Duration.standardSeconds(30))));
     }
 
     private void assertStartTimeRejected(SpannerIO.ReadChangeStream reader, Duration ahead) {
@@ -731,13 +734,26 @@ public class SpannerIOReadChangeStreamTest {
             .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
             .thenThrow(
                 new AssertionError("Start time validation must precede client construction"));
+        Timestamp minExpectedLatest =
+            fromNow(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL.minus(Duration.standardSeconds(5)));
         IllegalArgumentException error =
             assertThrows(IllegalArgumentException.class, () -> Pipeline.create().apply(reader));
-        assertEquals(
+        Timestamp maxExpectedLatest =
+            fromNow(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL.plus(Duration.standardSeconds(5)));
+        String expectedPrefix =
             "SpannerIO.readChangeStream() requires the start time to not be in the future, but got: "
                 + startAt
-                + ".",
-            error.getMessage());
+                + " (latest allowed: ";
+        String message = error.getMessage();
+        assertNotNull(message);
+        assertTrue(
+            "Unexpected error message: " + message,
+            message.startsWith(expectedPrefix) && message.endsWith(")."));
+        Timestamp reportedLatest =
+            Timestamp.parseTimestamp(
+                message.substring(expectedPrefix.length(), message.length() - 2));
+        assertTrue(reportedLatest.compareTo(minExpectedLatest) >= 0);
+        assertTrue(reportedLatest.compareTo(maxExpectedLatest) <= 0);
       }
     }
 
