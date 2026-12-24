@@ -620,6 +620,65 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
             }
         }])
 
+  def test_produce_batch_with_wrong_length_tuple_raises(self):
+    geo_type = row_type.RowTypeConstraint.from_fields([
+        ('lat', Optional[float]),
+        ('lng', Optional[float]),
+    ])
+    address_type = row_type.RowTypeConstraint.from_fields([
+        ('city', Optional[str]),
+        ('geo', Optional[geo_type]),
+    ])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[address_type]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    invalid_addresses = [
+        ('NYC', ),
+        ('NYC', Row(lat=40.7, lng=-74.0), 'extra'),
+    ]
+
+    for address in invalid_addresses:
+      with self.subTest(address=address):
+        with self.assertRaises(pa.ArrowInvalid):
+          converter.produce_batch([Row(id=1, address=address)])
+
+  def test_produce_batch_with_dict_struct_nested_rows(self):
+    geo_type = row_type.RowTypeConstraint.from_fields([
+        ('lat', Optional[float]),
+        ('lng', Optional[float]),
+    ])
+    address_type = row_type.RowTypeConstraint.from_fields([
+        ('city', Optional[str]),
+        ('geo', Optional[geo_type]),
+    ])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[address_type]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address={
+            'city': 'NYC', 'geo': Row(lat=40.7, lng=-74.0)
+        }),
+        Row(id=2, address={'city': 'SF'}),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(),
+        [{
+            'city': 'NYC', 'geo': {
+                'lat': 40.7, 'lng': -74.0
+            }
+        }, {
+            'city': 'SF', 'geo': None
+        }])
+
   def test_produce_batch_with_custom_as_dict_object_raises(self):
     class AddressWithAsDict:
       def __init__(self):
@@ -723,12 +782,34 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     ])
     converter = BatchConverter.from_typehints(
         element_type=element_type, batch_type=pa.Table)
+
+    class PairRow(NamedTuple):
+      key: str
+      value: str
+
+    class EmptyRow(NamedTuple):
+      pass
+
+    class TuplePairRow(NamedTuple):
+      first: tuple
+      second: tuple
+
     malformed_values = [
         [('home', )],
         [('home', Row(city='NYC', zip='10001'), 'extra')],
         [None],
         [123],
         ['ab'],
+        '',
+        b'',
+        bytearray(b''),
+        memoryview(b''),
+        'home',
+        b'home',
+        PairRow('home', '101'),
+        EmptyRow(),
+        TuplePairRow(('home', 1), ('work', 2)),
+        [PairRow('home', '101')],
     ]
     for value in malformed_values:
       with self.subTest(value=value):
