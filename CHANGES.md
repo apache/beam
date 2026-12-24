@@ -90,7 +90,9 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).
 * pgvector enrichment handler added (Python) ([#41713](https://github.com/apache/beam/issues/41713)). `PostgresVectorSearchEnrichmentHandler` runs vector similarity search (cosine, L2 or inner product) with optional filters on PostgreSQL, AlloyDB and Cloud SQL for PostgreSQL, and reads tables written by `PostgresVectorWriterConfig`.
+* (Python) Transforms built on `FileBasedSource` and `FileBasedSink`, such as `ReadFromText`, `WriteToText`, `ReadFromAvro` and `WriteToParquet`, now accept `os.PathLike[str]` objects such as `pathlib.Path` for local file paths. The pandas-based `ReadFromCsv`, `WriteToCsv`, `ReadFromJson` and `WriteToJson`, and the `ReadAllFrom*` and `ReadAllFrom*Continuously` transforms, still need strings ([#20580](https://github.com/apache/beam/issues/20580)).
 
 ## Improvements
 
@@ -118,6 +120,7 @@
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
 * (Python) File-based sinks such as `WriteToText` now fail at construction if `num_shards` is a boolean, negative or not an `int`. `None` is accepted and means 0, the default ([#40331](https://github.com/apache/beam/pull/40331)).
+* (Python) Schema and field options encoded via `option_to_runner_api`, `named_fields_to_schema`, `RowTypeConstraint.from_fields`, or `typing_to_runner_api` no longer accept `None` values per `schema.proto`; pass a boolean value (e.g. `(name, True)`) for flag options instead. `option_from_runner_api` now also raises `ValueError` for `Option` protos missing a `FieldType` (or with an empty `FieldType`) ([#42407](https://github.com/apache/beam/pull/42407)).
 
 ### Package upgrades
 
@@ -163,6 +166,7 @@
 * (Python) Fixed vLLM `RunInference` handlers silently dropping their `num_loaded_models_<tag>` GPU autoscaling signal after `#40816` began spawning shared models in dedicated processes, by keeping the vLLM server coordinator in the owning SDK worker process via `ModelHandler.should_spawn_model_process()` ([#42308](https://github.com/apache/beam/pull/42308)).
 * (Python) Local filesystem copies reject ancestor/descendant paths before deleting an existing destination, preserving source and neighboring data ([#41747](https://github.com/apache/beam/issues/41747)).
 * (Python) DataFrame API: grouping by a categorical column with `observed=False` no longer returns duplicate groups with null values. Like grouping by a categorical index level, it now requires Singleton partitioning, so it raises `NonParallelOperation` unless non-parallel operations are allowed ([#41321](https://github.com/apache/beam/issues/41321)).
+* (Python) Model Handlers for Remote Inference such as `OpenAIModelHandler`, `AnthropicModelHandler`, `GeminiModelHandler` and `VertexAIModelHandlerJSON`, now accept `env_vars` ([#41712](https://github.com/apache/beam/issues/41712)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -351,7 +355,7 @@
 * (Python) Updated `ml_cpu` extras in `sdks/python/setup.py`: `torch` to `2.13.0+cpu` ([#41478](https://github.com/apache/beam/pull/41478)) and `transformers` to `<5.21.0` ([#41630](https://github.com/apache/beam/pull/41630)).
 * (TypeScript) Updated dependencies in `sdks/typescript`: `js-yaml` to `4.3.2` ([#41363](https://github.com/apache/beam/pull/41363)), `protobufjs` to `7.6.6` ([#41398](https://github.com/apache/beam/pull/41398)), `minimatch` to `^11.0.1` ([#41415](https://github.com/apache/beam/pull/41415)), and `uuid` to `^11.1.1` (replacing direct `uuid.v4` calls with `crypto.randomUUID`) ([#41599](https://github.com/apache/beam/pull/41599)).
 * Advisories fixed across the dependency updates above (146 unique CVEs, 10 GHSA-only, see [#42026](https://github.com/apache/beam/pull/42026) for details). <!-- no-issue-link: PR linked inline -->
-* (Java) Hardened `ElasticsearchIO.DocToBulk` to validate each input record as a single JSON object with no trailing tokens (preventing `_bulk` NDJSON framing and JSON wrapper injection) and added `ErrorHandler<BadRecord, ?>` support via `withErrorHandler(...)` ([#41923](https://github.com/apache/beam/issues/41923)).
+* (Java) Fixed [CVE-2026-146782](https://www.cve.org/CVERecord?id=CVE-2026-146782) (ElasticsearchIO bulk request injection in `org.apache.beam:beam-sdks-java-io-elasticsearch`): hardened `ElasticsearchIO.write()` / `ElasticsearchIO.docToBulk()` to validate each input record as a single JSON object with no trailing tokens (preventing `_bulk` NDJSON framing and JSON wrapper injection), compacted valid multi-line JSON objects onto a single line, and added `ErrorHandler<BadRecord, ?>` support via `withErrorHandler(...)` ([#41923](https://github.com/apache/beam/pull/41923)).
 
 # [2.78.0] - 2026-11-17
 
