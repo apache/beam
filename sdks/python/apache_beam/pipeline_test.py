@@ -20,6 +20,8 @@
 # pytype: skip-file
 
 import copy
+import gc
+import os
 import platform
 import unittest
 import uuid
@@ -438,6 +440,26 @@ class PipelineTest(unittest.TestCase):
       with Pipeline() as p:
         # pylint: disable=expression-not-assigned
         p | Create([ValueError('msg')]) | Map(raise_exception)
+
+  def test_local_tempdir_removed_after_run(self):
+    p = Pipeline()
+    _ = p | beam.Create([1, 2, 3])
+    local_tempdir = p.local_tempdir
+    self.assertTrue(os.path.isdir(local_tempdir))
+    p.run().wait_until_finish()
+    self.assertFalse(os.path.exists(local_tempdir))
+
+  def test_local_tempdir_removed_when_pipeline_is_not_run(self):
+    p = Pipeline()
+    # pylint: disable=expression-not-assigned
+    p | beam.Create([1, 2, 3])
+    local_tempdir = p.local_tempdir
+    with open(os.path.join(local_tempdir, 'artifact.jar'), 'wb') as f:
+      f.write(b'staged artifact')
+    p.to_runner_api()
+    del p
+    gc.collect()
+    self.assertFalse(os.path.exists(local_tempdir))
 
   def test_ptransform_overrides(self):
     class MyParDoOverride(PTransformOverride):
