@@ -27,6 +27,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from tempfile import TemporaryDirectory
+from typing import Optional
 
 import hamcrest as hc
 import pandas
@@ -56,6 +57,8 @@ from apache_beam.testing.util import equal_to
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.util import LogElements
+from apache_beam.typehints import row_type
+from apache_beam.typehints.decorators import with_output_types
 
 try:
   import pyarrow as pa
@@ -460,6 +463,89 @@ class TestParquet(unittest.TestCase):
               },
               {
                   'id': 2, 'address': None
+              },
+          ])
+
+  def test_schema_write_rows_in_lists(self):
+    address_type = row_type.RowTypeConstraint.from_fields([('name', str)])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', int), ('tags', Optional[list[address_type]])
+    ])
+
+    @with_output_types(element_type)
+    class _Identity(beam.DoFn):
+      def process(self, element):
+        yield element
+
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(id=1, tags=[beam.Row(name='a'), beam.Row(name='b')]),
+          beam.Row(id=2, tags=[]),
+          beam.Row(id=3, tags=None),
+      ]
+      with TestPipeline() as p:
+        _ = (
+            p
+            | Create(rows)
+            | beam.ParDo(_Identity())
+            | WriteToParquet(path, num_shards=1, shard_name_template=''))
+
+      table = pq.read_table(path)
+      self.assertCountEqual(
+          table.to_pylist(),
+          [
+              {
+                  'id': 1, 'tags': [{
+                      'name': 'a'
+                  }, {
+                      'name': 'b'
+                  }]
+              },
+              {
+                  'id': 2, 'tags': []
+              },
+              {
+                  'id': 3, 'tags': None
+              },
+          ])
+
+  def test_schema_write_rows_in_maps(self):
+    address_type = row_type.RowTypeConstraint.from_fields([('city', str),
+                                                           ('zip', str)])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', int), ('addrs', dict[str, address_type])
+    ])
+
+    @with_output_types(element_type)
+    class _Identity(beam.DoFn):
+      def process(self, element):
+        yield element
+
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(id=1, addrs={'home': beam.Row(city='NYC', zip='10001')}),
+          beam.Row(id=2, addrs={}),
+      ]
+      with TestPipeline() as p:
+        _ = (
+            p
+            | Create(rows)
+            | beam.ParDo(_Identity())
+            | WriteToParquet(path, num_shards=1, shard_name_template=''))
+
+      table = pq.read_table(path)
+      self.assertCountEqual(
+          table.to_pylist(),
+          [
+              {
+                  'id': 1, 'addrs': [('home', {
+                      'city': 'NYC', 'zip': '10001'
+                  })]
+              },
+              {
+                  'id': 2, 'addrs': []
               },
           ])
 
