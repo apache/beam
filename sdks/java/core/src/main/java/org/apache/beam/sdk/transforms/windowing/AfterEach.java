@@ -62,12 +62,12 @@ public class AfterEach extends Trigger {
   public Instant getWatermarkThatGuaranteesFiring(BoundedWindow window) {
     // This trigger will fire at least once when the first trigger in the sequence
     // fires at least once.
-    return subTriggers.get(0).getWatermarkThatGuaranteesFiring(window);
+    return subTriggers().get(0).getWatermarkThatGuaranteesFiring(window);
   }
 
   @Override
   public boolean mayFinish() {
-    return subTriggers.stream().allMatch(Trigger::mayFinish);
+    return subTriggers().stream().allMatch(Trigger::mayFinish);
   }
 
   @Override
@@ -83,7 +83,7 @@ public class AfterEach extends Trigger {
   @Override
   public String toString() {
     StringBuilder builder = new StringBuilder("AfterEach.inOrder(");
-    Joiner.on(", ").appendTo(builder, subTriggers);
+    Joiner.on(", ").appendTo(builder, subTriggers());
     builder.append(")");
 
     return builder.toString();
