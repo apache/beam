@@ -681,9 +681,18 @@ public class IcebergWriteSchemaTransformProviderTest {
     readOptions.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.75.0");
     Pipeline p = Pipeline.create(readOptions);
     PCollection<Row> readRows =
-        p.apply(Managed.read(Managed.ICEBERG).withConfig(config)).getSinglePCollection();
+        p.apply(Managed.read(Managed.ICEBERG).withConfig(readConfig(identifier)))
+            .getSinglePCollection();
     PAssert.that(readRows).containsInAnyOrder(rows);
     p.run();
+  }
+
+  private Map<String, Object> readConfig(String identifier) {
+    return ImmutableMap.of(
+        "table",
+        identifier,
+        "catalog_properties",
+        ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
   }
 
   @Test
@@ -753,7 +762,8 @@ public class IcebergWriteSchemaTransformProviderTest {
     readOptions.as(StreamingOptions.class).setUpdateCompatibilityVersion("2.75.0");
     Pipeline p = Pipeline.create(readOptions);
     PCollection<Row> readRows =
-        p.apply(Managed.read(Managed.ICEBERG).withConfig(config)).getSinglePCollection();
+        p.apply(Managed.read(Managed.ICEBERG).withConfig(readConfig(identifier)))
+            .getSinglePCollection();
     PAssert.that(readRows).containsInAnyOrder(rows);
     p.run().waitUntilFinish();
 
@@ -816,7 +826,8 @@ public class IcebergWriteSchemaTransformProviderTest {
     // Read back and check records are correct
     Pipeline p = Pipeline.create(TestPipeline.testingPipelineOptions());
     PCollection<Row> readRows =
-        p.apply(Managed.read(Managed.ICEBERG).withConfig(config)).getSinglePCollection();
+        p.apply(Managed.read(Managed.ICEBERG).withConfig(readConfig(identifier)))
+            .getSinglePCollection();
     PAssert.that(readRows).containsInAnyOrder(rows);
     p.run().waitUntilFinish();
 
@@ -871,7 +882,8 @@ public class IcebergWriteSchemaTransformProviderTest {
     // Read back and check records are correct
     Pipeline p = Pipeline.create(TestPipeline.testingPipelineOptions());
     PCollection<Row> readRows =
-        p.apply(Managed.read(Managed.ICEBERG).withConfig(config)).getSinglePCollection();
+        p.apply(Managed.read(Managed.ICEBERG).withConfig(readConfig(identifier)))
+            .getSinglePCollection();
     PAssert.that(readRows).containsInAnyOrder(rows);
     p.run().waitUntilFinish();
 
