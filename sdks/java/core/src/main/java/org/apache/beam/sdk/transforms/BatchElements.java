@@ -809,44 +809,43 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
    */
   static class StatefulBatchingDoFn<T> extends DoFn<KV<String, T>, List<T>> {
     // State IDs (all state is automatically scoped per (key, window) by Beam).
-    private static final String BUFFERED_ELEMENTS_STATE_ID = "buffered_elements";
-    private static final String BUFFERED_COUNT_STATE_ID = "buffered_count";
-    private static final String BUFFERED_WEIGHT_STATE_ID = "buffered_weight";
-    private static final String TARGET_BATCH_SIZE_STATE_ID = "target_batch_size";
-    private static final String BATCH_ESTIMATOR_STATE_ID = "batch_estimator";
+    private static final String BUFFERED_ELEMENTS_STATE = "buffered_elements";
+    private static final String BUFFERED_COUNT_STATE = "buffered_count";
+    private static final String BUFFERED_WEIGHT_STATE = "buffered_weight";
+    private static final String TARGET_BATCH_SIZE_STATE = "target_batch_size";
+    private static final String BATCH_ESTIMATOR_STATE = "batch_estimator";
 
     // Timer IDs (scoped per (key, window)).
     private static final String WINDOW_END_TIMER_ID = "window_end";
     private static final String BUFFERING_TIMER_ID = "buffering_end";
 
-    // Pipeline-wide configuration (immutable, shared across all keys and windows).
     private final BatchConfig config;
     private final @Nullable SerializableFunction<T, Integer> elementSizeFn;
     private final @Nullable Long maxBatchWeight;
     private final Duration maxBatchDuration;
 
     // Elements currently buffered in the in-progress batch, cleared on flush.
-    @StateId(BUFFERED_ELEMENTS_STATE_ID)
+    @StateId(BUFFERED_ELEMENTS_STATE)
     private final StateSpec<BagState<T>> bufferedElementsSpec;
 
     // Number of elements currently buffered in the in-progress batch, cleared on flush.
-    @StateId(BUFFERED_COUNT_STATE_ID)
+    @StateId(BUFFERED_COUNT_STATE)
     private final StateSpec<ValueState<Integer>> bufferedCountSpec =
         StateSpecs.value(VarIntCoder.of());
 
     // Total weight of elements currently buffered in the in-progress batch, cleared on flush.
-    @StateId(BUFFERED_WEIGHT_STATE_ID)
+    @StateId(BUFFERED_WEIGHT_STATE)
     private final StateSpec<ValueState<Long>> bufferedWeightSpec =
         StateSpecs.value(VarLongCoder.of());
 
     // Target batch size chosen by the estimator, persists across flushes within a (key, window).
-    @StateId(TARGET_BATCH_SIZE_STATE_ID)
+    @StateId(TARGET_BATCH_SIZE_STATE)
     private final StateSpec<ValueState<Integer>> targetBatchSizeSpec =
         StateSpecs.value(VarIntCoder.of());
 
     // Adaptive batch size estimator, initialized once per (key, window) and persists across
     // flushes.
-    @StateId(BATCH_ESTIMATOR_STATE_ID)
+    @StateId(BATCH_ESTIMATOR_STATE)
     private final StateSpec<ValueState<BatchSizeEstimator>> batchEstimatorSpec =
         StateSpecs.value(SerializableCoder.of(BatchSizeEstimator.class));
 
@@ -891,11 +890,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     public void processElement(
         @Element KV<String, T> element,
         BoundedWindow window,
-        @StateId(BUFFERED_ELEMENTS_STATE_ID) BagState<T> bufferedElementsState,
-        @StateId(BUFFERED_COUNT_STATE_ID) ValueState<Integer> bufferedCountState,
-        @StateId(BUFFERED_WEIGHT_STATE_ID) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE_ID) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE_ID) ValueState<BatchSizeEstimator> batchEstimatorState,
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
+        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
@@ -906,22 +905,22 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       T value = element.getValue();
       int elementWeight = measureElementSize(elementSizeFn, value);
 
-      @Nullable Integer storedTargetSize = targetBatchSizeState.read();
+      @Nullable Integer targetBatchSize = targetBatchSizeState.read();
       int targetSize;
       // Initialize the estimator and target batch size once per (key, window).
-      if (storedTargetSize == null) {
+      if (targetBatchSize == null) {
         BatchSizeEstimator estimator = new BatchSizeEstimator(config);
         targetSize = estimator.nextBatchSize();
         targetBatchSizeState.write(targetSize);
         batchEstimatorState.write(estimator);
       } else {
-        targetSize = storedTargetSize;
+        targetSize = targetBatchSize;
       }
 
-      @Nullable Integer storedCount = bufferedCountState.read();
-      int count = storedCount == null ? 0 : storedCount;
-      @Nullable Long storedWeight = bufferedWeightState.read();
-      long weight = storedWeight == null ? 0L : storedWeight;
+      @Nullable Integer bufferedCount = bufferedCountState.read();
+      int count = bufferedCount == null ? 0 : bufferedCount;
+      @Nullable Long bufferedWeight = bufferedWeightState.read();
+      long weight = bufferedWeight == null ? 0L : bufferedWeight;
 
       // Emit buffered elements first if adding this element would exceed the limits.
       // An element that exceeds the limits on its own is emitted in a singleton batch below.
@@ -966,11 +965,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
 
     @OnTimer(WINDOW_END_TIMER_ID)
     public void onWindowEndTimer(
-        @StateId(BUFFERED_ELEMENTS_STATE_ID) BagState<T> bufferedElementsState,
-        @StateId(BUFFERED_COUNT_STATE_ID) ValueState<Integer> bufferedCountState,
-        @StateId(BUFFERED_WEIGHT_STATE_ID) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE_ID) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE_ID) ValueState<BatchSizeEstimator> batchEstimatorState,
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
+        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
@@ -987,11 +986,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
 
     @OnTimer(BUFFERING_TIMER_ID)
     public void onBufferingTimer(
-        @StateId(BUFFERED_ELEMENTS_STATE_ID) BagState<T> bufferedElementsState,
-        @StateId(BUFFERED_COUNT_STATE_ID) ValueState<Integer> bufferedCountState,
-        @StateId(BUFFERED_WEIGHT_STATE_ID) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE_ID) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE_ID) ValueState<BatchSizeEstimator> batchEstimatorState,
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
+        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
@@ -1008,11 +1007,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
 
     @OnWindowExpiration
     public void onWindowExpiration(
-        @StateId(BUFFERED_ELEMENTS_STATE_ID) BagState<T> bufferedElementsState,
-        @StateId(BUFFERED_COUNT_STATE_ID) ValueState<Integer> bufferedCountState,
-        @StateId(BUFFERED_WEIGHT_STATE_ID) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE_ID) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE_ID) ValueState<BatchSizeEstimator> batchEstimatorState,
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
+        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         OutputReceiver<List<T>> receiver) {
       flushBatch(
           bufferedElementsState,
@@ -1042,8 +1041,8 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         @Nullable Integer existingTarget = targetBatchSizeState.read();
         return existingTarget == null ? config.minBatchSize : existingTarget;
       }
-      @Nullable Long storedWeight = bufferedWeightState.read();
-      long currentWeight = storedWeight == null ? 0L : storedWeight;
+      @Nullable Long bufferedWeight = bufferedWeightState.read();
+      long currentWeight = bufferedWeight == null ? 0L : bufferedWeight;
       int recordedSize = (int) Math.min(Integer.MAX_VALUE, batchSize(batch.size(), currentWeight));
       bufferedElementsState.clear();
       bufferedCountState.clear();
