@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import pickle
 import types
 import unittest
@@ -32,6 +33,7 @@ from vertexai.vision_models import Image
 from vertexai.vision_models import Video
 from vertexai.vision_models import VideoSegmentConfig
 
+from apache_beam.ml.transforms.base import EmbeddingsManager
 from apache_beam.ml.transforms.embeddings import vertex_ai
 
 
@@ -136,6 +138,35 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
             'min_batch_size': 1, 'max_batch_size': 3
         })
     self.assertEqual(ptransform._inference_args, {'auto_truncate': True})
+
+  def test_embeddings_manager_kwargs_in_sync_with_signature(self):
+    sig_params = {
+        name
+        for name, param in inspect.signature(
+            EmbeddingsManager.__init__).parameters.items()
+        if param.kind != inspect.Parameter.VAR_KEYWORD and name not in (
+            'self', 'columns', 'type_adapter')
+    }
+    expected = sig_params | {'inference_args'}
+    self.assertEqual(vertex_ai._EMBEDDINGS_MANAGER_KWARGS, expected)
+
+  def test_remove_embeddings_manager_kwargs_preserves_handler_kwargs(self):
+    original = {
+        'load_model_args': {
+            'device': 'cpu'
+        },
+        'min_batch_size': 2,
+        'max_batch_size': 8,
+        'large_model': True,
+        'inference_args': {
+            'auto_truncate': False
+        },
+        'num_retries': 3,
+        'throttle_delay_secs': 5,
+    }
+    filtered = vertex_ai._remove_embeddings_manager_kwargs(original)
+    self.assertEqual(filtered, {'num_retries': 3, 'throttle_delay_secs': 5})
+    self.assertIn('min_batch_size', original)
 
 
 if __name__ == '__main__':

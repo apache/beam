@@ -83,7 +83,7 @@ _EMBEDDINGS_MANAGER_KWARGS = frozenset({
 })
 
 
-def _handler_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+def _remove_embeddings_manager_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
   """Filters EmbeddingsManager-only options out before RemoteModelHandler init."""
   return {
       k: v
@@ -212,7 +212,7 @@ class VertexAITextEmbeddings(EmbeddingsManager):
     self.credentials = credentials
     self.title = title
     self.task_type = task_type
-    self.kwargs = _handler_kwargs(kwargs)
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     super().__init__(columns=columns, **kwargs)
 
   def get_model_handler(self) -> ModelHandler:
@@ -312,7 +312,7 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = _handler_kwargs(kwargs)
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
@@ -535,7 +535,7 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = _handler_kwargs(kwargs)
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
