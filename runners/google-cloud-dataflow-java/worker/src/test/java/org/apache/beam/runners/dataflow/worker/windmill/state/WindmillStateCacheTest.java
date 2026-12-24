@@ -940,4 +940,98 @@ public class WindmillStateCacheTest {
     // 16 MB cache with 16 MB/segment -> 1 segment regardless of host vCPU count.
     assertEquals(16L * 1024L * 1024L, sized.getMaxSegmentWeight());
   }
+
+  @Test
+  public void testHeapSampler() {
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag = new TestStateTag("h");
+    WindmillStateCache.ForKeyAndFamily wi =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 1L).forFamily(STATE_FAMILY);
+    putInCache(wi, ns, tag, new TestState("hello"), 500L);
+    wi.persist();
+
+    CacheHeapSampler.Sample sample = cache.sampleHeapToWeight(16);
+    assertEquals("structural", sample.method);
+    assertEquals(1, sample.sampledEntries);
+    assertTrue(sample.totalWeightBytes > 500L);
+    assertTrue(sample.totalHeapBytes >= sample.totalWeightBytes);
+    assertTrue(sample.ratio() >= 1.0);
+  }
+
+  @Test
+  public void testHeapSamplerStaysBoundedAcrossManyEntries() {
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag = new TestStateTag("v");
+    InternedByteString encoded = windmillTagEncoding.stateTag(ns, tag);
+    for (int i = 0; i < 200; i++) {
+      WindmillComputationKey ck =
+          WindmillComputationKey.create(COMPUTATION, ByteString.copyFromUtf8("k" + i), i);
+      WindmillStateCache.ForKeyAndFamily wi =
+          cache.forComputation(COMPUTATION).forKey(ck, 1L, 1L).forFamily(STATE_FAMILY);
+      WindmillValue<String> val =
+          new WindmillValue<>(ns, encoded, STATE_FAMILY, StringUtf8Coder.of(), true);
+      val.write("hello");
+      putInCache(wi, ns, tag, val, 5L + encoded.byteString().size());
+      wi.persist();
+    }
+
+    CacheHeapSampler.Sample sample = cache.sampleHeapToWeight(64);
+    assertEquals("structural", sample.method);
+    assertEquals(64, sample.sampledEntries);
+    assertTrue("Expected ratio >= 1.0, got " + sample.ratio(), sample.ratio() >= 1.0);
+    // Guard against walking ForKey.this$0 into the enclosing cache (which produced ~N* ratio).
+    assertTrue("Expected ratio < 10.0, got " + sample.ratio(), sample.ratio() < 10.0);
+  }
+
+  @Test
+  public void testHeapSamplerSkipsInFlightInspectsPayloadAndAvoidsLazyIterables() {
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag = new TestStateTag("p");
+    InternedByteString encoded = windmillTagEncoding.stateTag(ns, tag);
+
+    // 1. In-flight WindmillState (reader != null) is skipped until cleanupAfterWorkItem().
+    WindmillValue<String> inFlight =
+        new WindmillValue<>(ns, encoded, STATE_FAMILY, StringUtf8Coder.of(), true);
+    inFlight.write("x");
+    inFlight.initializeForWorkItem(mock(WindmillStateReader.class), () -> null);
+    WindmillStateCache.ForKeyAndFamily wi1 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 1L, 1L).forFamily(STATE_FAMILY);
+    putInCache(wi1, ns, tag, inFlight, 10L);
+    wi1.persist();
+    assertEquals(0, cache.sampleHeapToWeight(16).sampledEntries);
+
+    inFlight.cleanupAfterWorkItem();
+    assertEquals(1, cache.sampleHeapToWeight(16).sampledEntries);
+
+    // 2. Non-Collection Iterable inside WindmillBag is never iterated (e.g. PagingIterable).
+    WindmillStateCache bagCache = WindmillStateCache.builder().setSizeMb(4).build();
+    WindmillBag<String> bag =
+        new WindmillBag<>(ns, encoded, STATE_FAMILY, StringUtf8Coder.of(), true);
+    java.util.List<String> inflated = new java.util.ArrayList<>();
+    for (int i = 0; i < 60; i++) {
+      inflated.add("s" + i);
+    }
+    ConcatIterables<String> cached = bag.getCachedValuesForSizing();
+    org.junit.Assert.assertNotNull(cached);
+    cached.extendWith(inflated);
+    cached.extendWith(
+        () -> {
+          throw new AssertionError("CacheHeapSampler must not iterate non-Collection Iterable");
+        });
+    WindmillStateCache.ForKeyAndFamily wi2 =
+        bagCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 1L)
+            .forFamily(STATE_FAMILY);
+    putInCache(wi2, ns, tag, bag, 120L);
+    wi2.persist();
+
+    CacheHeapSampler.Sample bagSample = bagCache.sampleHeapToWeight(16);
+    assertEquals("structural", bagSample.method);
+    assertEquals(1, bagSample.sampledEntries);
+    // 60 short Java Strings occupy ~60 * 48 B = 2880 B plus list overhead, far above 120 B encoded.
+    assertTrue(
+        "Expected heap estimate to reflect String payload bloat: " + bagSample.formatSummary(),
+        bagSample.totalHeapBytes > bagSample.totalWeightBytes + 2_000L);
+  }
 }

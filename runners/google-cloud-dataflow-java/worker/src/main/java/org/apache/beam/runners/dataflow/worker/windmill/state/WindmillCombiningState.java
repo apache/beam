@@ -91,6 +91,10 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     return bag.isKnownEmptyInBackend();
   }
 
+  WindmillBag<AccumT> getBagForSizing() {
+    return bag;
+  }
+
   @Override
   void initializeForWorkItem(
       WindmillStateReader reader, Supplier<Closeable> scopedReadStateSupplier) {

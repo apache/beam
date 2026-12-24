@@ -29,6 +29,7 @@ import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
@@ -76,6 +77,10 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   @Override
   boolean isKnownEmptyInBackend() {
     return knownEmptyInBackend;
+  }
+
+  @Nullable Object getCachedValueForSizing() {
+    return valueIsKnown ? value : null;
   }
 
   @Override
