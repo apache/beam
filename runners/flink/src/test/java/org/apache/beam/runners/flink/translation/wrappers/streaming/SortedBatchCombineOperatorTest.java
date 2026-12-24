@@ -19,43 +19,86 @@ package org.apache.beam.runners.flink.translation.wrappers.streaming;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
+import static java.util.Collections.singletonList;
 import static org.apache.beam.runners.flink.translation.wrappers.streaming.StreamRecordStripper.stripStreamRecordFromWindowedValue;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.core.Is.is;
+import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.SystemReduceFn;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.runners.flink.FlinkPipelineOptions;
+import org.apache.beam.runners.flink.FlinkRunner;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
+import org.apache.beam.runners.flink.translation.types.CoderTypeSerializer;
+import org.apache.beam.runners.flink.translation.types.DiskBackedIterable;
+import org.apache.beam.runners.flink.translation.types.LazyKvWindowedValue;
+import org.apache.beam.runners.flink.translation.types.LengthPrefixedCoderTypeSerializer;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.DoFnOperator.MultiOutputOutputManagerFactory;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
+import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
+import org.apache.beam.sdk.io.GenerateSequence;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.CombineWithContext;
+import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.GroupByKey;
+import org.apache.beam.sdk.transforms.MapElements;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.join.CoGbkResult;
+import org.apache.beam.sdk.transforms.join.CoGroupByKey;
+import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.util.AppliedCombineFn;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.flink.api.java.typeutils.ValueTypeInfo;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.flink.runtime.io.disk.iomanager.IOManagerAsync;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
@@ -201,39 +244,39 @@ public class SortedBatchCombineOperatorTest {
   }
 
   @Test
-  public void bufferingCombinerKeepsAllAccumulatorsInOrder() throws Exception {
+  public void bufferingCombinerConcatenatesAccumulatorsInOrder() throws Exception {
     KeyedOneInputStreamOperatorTestHarness<
             FlinkKey,
             WindowedValue<KV<Long, Iterable<Long>>>,
-            WindowedValue<KV<Long, Iterable<Iterable<Long>>>>>
+            WindowedValue<KV<Long, Iterable<Long>>>>
         harness =
             harness(
                 sortedOperator(
-                    new SortedBatchCombineOperator.BufferingCombiner<Iterable<Long>>(),
+                    new SortedBatchCombineOperator.BufferingCombiner<Long>(),
                     TimestampCombiner.END_OF_WINDOW,
                     options()));
+    harness.setup(
+        new CoderTypeSerializer<>(
+            WindowedValues.getFullCoder(
+                KvCoder.of(VarLongCoder.of(), IterableCoder.of(VarLongCoder.of())),
+                GlobalWindow.Coder.INSTANCE),
+            false));
     harness.open();
     harness.processElement(element(1L, Arrays.asList(1L, 2L), 0), 0);
     harness.processElement(element(1L, Arrays.asList(3L), 0), 0);
     harness.processElement(element(2L, Arrays.asList(4L), 0), 0);
     harness.endInput();
 
-    List<KV<Long, List<List<Long>>>> actual = new ArrayList<>();
+    List<KV<Long, List<Long>>> actual = new ArrayList<>();
     for (Object o : stripStreamRecordFromWindowedValue(harness.getOutput())) {
-      KV<Long, Iterable<Iterable<Long>>> kv =
-          ((WindowedValue<KV<Long, Iterable<Iterable<Long>>>>) o).getValue();
-      List<List<Long>> lists = new ArrayList<>();
-      kv.getValue().forEach(l -> lists.add(new ArrayList<>((List<Long>) l)));
-      actual.add(KV.of(kv.getKey(), lists));
+      KV<Long, Iterable<Long>> kv = ((WindowedValue<KV<Long, Iterable<Long>>>) o).getValue();
+      actual.add(KV.of(kv.getKey(), Lists.newArrayList(kv.getValue())));
     }
     harness.close();
 
     assertThat(
         actual,
-        is(
-            Arrays.asList(
-                KV.of(1L, Arrays.asList(Arrays.asList(1L, 2L), Arrays.asList(3L))),
-                KV.of(2L, Arrays.asList(Arrays.asList(4L))))));
+        is(Arrays.asList(KV.of(1L, Arrays.asList(1L, 2L, 3L)), KV.of(2L, Arrays.asList(4L)))));
   }
 
   /** Sums accumulators and appends the job name, read from the combine context. */
@@ -375,5 +418,564 @@ public class SortedBatchCombineOperatorTest {
     harness.endInput();
     assertThat(stripStreamRecordFromWindowedValue(harness.getOutput()), emptyIterable());
     harness.close();
+  }
+
+  @Test
+  public void bufferingCombinerSpillsLargeKeyToDiskReIterablyAndCleansUp() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-spill-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      // Exceed the 16 * 32 KiB = 512 KiB of write buffers.
+      String bigPayload = "x".repeat(64 * 1024);
+      List<String> expected = new ArrayList<>();
+      for (int i = 0; i < 12; i++) {
+        List<String> batch = Arrays.asList("k-" + i, bigPayload + i);
+        expected.addAll(batch);
+        combiner.add(batch, opts);
+      }
+      // At least one IOManager spill channel file must exist on disk.
+      File[] spillFiles = ioDir.listFiles();
+      assertThat(spillFiles != null && spillFiles.length >= 1, is(true));
+
+      Iterable<String> result = combiner.finish(opts);
+      // Must be sequentially re-iterable (required by Beam's GroupByKey contract).
+      for (int pass = 0; pass < 2; pass++) {
+        assertThat(Lists.newArrayList(result), is(expected));
+      }
+
+      combiner.close();
+      File[] remaining = ioDir.listFiles();
+      assertThat(remaining != null && remaining.length == 0, is(true));
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void bufferingCombinerSpillsByCountAndCleansUpOnCloseWithoutFinish() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-count-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 3);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      // Key 1: below count threshold -> stays in memory, no spill file.
+      combiner.add(singletonList("a"), opts);
+      combiner.add(singletonList("b"), opts);
+      assertThat(ioDir.listFiles().length, is(0));
+      List<String> key1 = new ArrayList<>();
+      combiner.finish(opts).forEach(key1::add);
+      assertThat(key1, is(Arrays.asList("a", "b")));
+
+      // Key 2: crosses count threshold and exceeds 512 KiB segment pool -> spills to disk,
+      // then aborts via close() without finish().
+      String big = "y".repeat(128 * 1024);
+      for (int i = 0; i < 6; i++) {
+        combiner.add(singletonList(big + i), opts);
+      }
+      assertThat(ioDir.listFiles().length >= 1, is(true));
+
+      combiner.close();
+      assertThat(ioDir.listFiles().length, is(0));
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  private static final class CountingStringCoder extends AtomicCoder<String> {
+    private final AtomicInteger encodes = new AtomicInteger();
+    private final AtomicInteger decodes = new AtomicInteger();
+
+    @Override
+    public void encode(String value, OutputStream outStream) throws IOException {
+      encodes.incrementAndGet();
+      StringUtf8Coder.of().encode(value, outStream);
+    }
+
+    @Override
+    public String decode(InputStream inStream) throws IOException {
+      decodes.incrementAndGet();
+      return StringUtf8Coder.of().decode(inStream);
+    }
+  }
+
+  @Test
+  public void spillingLazyKvWindowedValueAvoidsExtraSerdeRoundtrip() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-lazy-spill-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      CountingStringCoder valueCoder = new CountingStringCoder();
+      FullWindowedValueCoder<KV<Long, Iterable<String>>> windowedCoder =
+          WindowedValues.getFullCoder(
+              KvCoder.of(VarLongCoder.of(), IterableCoder.of(valueCoder)),
+              GlobalWindow.Coder.INSTANCE);
+      LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+          new LengthPrefixedCoderTypeSerializer<>(windowedCoder, false, true);
+
+      // Prepare 5 lazy records for key 1L.
+      List<String> expected = Arrays.asList("v0", "v1", "v2", "v3", "v4");
+      List<WindowedValue<KV<Long, Iterable<String>>>> lazyRecords = new ArrayList<>();
+      for (int i = 0; i < expected.size(); i++) {
+        DataOutputSerializer out = new DataOutputSerializer(64);
+        serializer.serialize(element(1L, singletonList(expected.get(i)), 10L + i), out);
+        lazyRecords.add(serializer.deserialize(new DataInputDeserializer(out.getCopyOfBuffer())));
+      }
+      // Reset counters after fixture creation.
+      valueCoder.encodes.set(0);
+      valueCoder.decodes.set(0);
+
+      // Threshold of 1 byte: record 0 is added normally (first record of key, 1 decode);
+      // records 1..4 go through tryAddLazy (record 1 flushes record 0 = 1 encode, then appends
+      // records 1..4 as raw bytes with 0 decodes and 0 encodes).
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(valueCoder), 1L, Integer.MAX_VALUE);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      combiner.add(lazyRecords.get(0).getValue().getValue(), opts);
+      assertThat(valueCoder.decodes.get(), is(1));
+      assertThat(valueCoder.encodes.get(), is(0));
+
+      for (int i = 1; i < lazyRecords.size(); i++) {
+        assertThat(
+            combiner.tryAddLazy(
+                (LazyKvWindowedValue<?, Iterable<String>>) lazyRecords.get(i), opts),
+            is(true));
+      }
+      assertThat(valueCoder.decodes.get(), is(1));
+      assertThat(valueCoder.encodes.get(), is(1));
+
+      // Iterating the emitted Iterable decodes all 5 values exactly once.
+      Iterable<String> result = combiner.finish(opts);
+      List<String> actual = new ArrayList<>();
+      result.forEach(actual::add);
+      assertThat(actual, is(expected));
+      assertThat(valueCoder.decodes.get(), is(1 + expected.size()));
+      assertThat(valueCoder.encodes.get(), is(1));
+
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void manySmallLazyRecordsBelowByteThresholdDoNotSpill() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-small-lazy-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      // Count threshold is 2, byte threshold is 1 MiB: 100 tiny lazy records (~50 B each) must stay
+      // in memory because byte accounting is active (count threshold is non-lazy fallback only).
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), 1024L * 1024L, 2);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      List<String> expected = new ArrayList<>();
+      for (int i = 0; i < 100; i++) {
+        String val = "s" + i;
+        expected.add(val);
+        combiner.add(singletonList(val), 50, opts);
+      }
+      assertThat(ioDir.listFiles().length, is(0));
+      List<String> actual = new ArrayList<>();
+      combiner.finish(opts).forEach(actual::add);
+      assertThat(actual, is(expected));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  private static WindowedValue<KV<Long, Iterable<String>>> lazyElement(
+      LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer,
+      long key,
+      String value)
+      throws IOException {
+    DataOutputSerializer out = new DataOutputSerializer(64);
+    serializer.serialize(element(key, singletonList(value), 0), out);
+    return serializer.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+  }
+
+  @Test
+  public void operatorSpillsLazyRecordsWithoutDecodingThem() throws Exception {
+    CountingStringCoder valueCoder = new CountingStringCoder();
+    FullWindowedValueCoder<KV<Long, Iterable<String>>> windowedCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(VarLongCoder.of(), IterableCoder.of(valueCoder)),
+            GlobalWindow.Coder.INSTANCE);
+    LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+        new LengthPrefixedCoderTypeSerializer<>(windowedCoder, false, true);
+    int recordSize = ((LazyKvWindowedValue<?, ?>) lazyElement(serializer, 1L, "a0")).encodedSize();
+
+    // The second record of a key only reaches the threshold if the size of the first one counts.
+    KeyedOneInputStreamOperatorTestHarness<
+            FlinkKey,
+            WindowedValue<KV<Long, Iterable<String>>>,
+            WindowedValue<KV<Long, Iterable<String>>>>
+        harness =
+            harness(
+                sortedOperator(
+                    new SortedBatchCombineOperator.BufferingCombiner<>(
+                        IterableCoder.of(valueCoder), 2L * recordSize, Integer.MAX_VALUE),
+                    TimestampCombiner.END_OF_WINDOW,
+                    options()));
+    harness.setup(new CoderTypeSerializer<>(windowedCoder, false));
+    harness.open();
+
+    for (String value : Arrays.asList("a0", "a1", "a2")) {
+      harness.processElement(lazyElement(serializer, 1L, value), 0);
+    }
+    for (String value : Arrays.asList("b0", "b1", "b2")) {
+      harness.processElement(lazyElement(serializer, 2L, value), 0);
+    }
+    harness.endInput();
+    // Only the first record of each key is decoded.
+    assertThat(valueCoder.decodes.get(), is(2));
+
+    List<KV<Long, Iterable<String>>> groups = new ArrayList<>();
+    for (Object o : stripStreamRecordFromWindowedValue(harness.getOutput())) {
+      groups.add(((WindowedValue<KV<Long, Iterable<String>>>) o).getValue());
+    }
+    assertThat(groups.size(), is(2));
+    assertThat(groups.get(0).getKey(), is(1L));
+    assertThat(groups.get(0).getValue(), instanceOf(DiskBackedIterable.class));
+    assertThat(groups.get(0).getValue(), contains("a0", "a1", "a2"));
+    assertThat(groups.get(1).getKey(), is(2L));
+    assertThat(groups.get(1).getValue(), instanceOf(DiskBackedIterable.class));
+    assertThat(groups.get(1).getValue(), contains("b0", "b1", "b2"));
+
+    // Closing the operator releases the spilled values.
+    harness.close();
+    assertThrows(IllegalStateException.class, () -> groups.get(0).getValue().iterator());
+  }
+
+  /** Values that exceed the write buffers of a {@link SpillFile}. */
+  private static List<String> largeValues(String key) {
+    List<String> values = new ArrayList<>();
+    for (int i = 0; i < 12; i++) {
+      values.add(key + i + "x".repeat(64 * 1024));
+    }
+    return values;
+  }
+
+  private static Iterable<String> spill(
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner, List<String> values)
+      throws IOException {
+    for (String value : values) {
+      combiner.add(singletonList(value), options());
+    }
+    return combiner.finish(options());
+  }
+
+  @Test
+  public void smallSpillDoesNotAffectTheNextOne() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-multi-key-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      // Fits in the first write buffer, while the next key needs all of them more than once.
+      Iterable<String> small = spill(combiner, Arrays.asList("a", "b", "c"));
+      Iterable<String> large = spill(combiner, largeValues("d"));
+
+      assertThat(small, instanceOf(DiskBackedIterable.class));
+      assertThat(Lists.newArrayList(large), is(largeValues("d")));
+      assertThat(Lists.newArrayList(small), is(Arrays.asList("a", "b", "c")));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void spillIsKeptWhileItsIterableIsReachable() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-reachable-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      // Only the iterator of the first key is retained.
+      Iterator<String> retained = spill(combiner, largeValues("a")).iterator();
+      spill(combiner, largeValues("b"));
+
+      // Each new spill releases the unreachable ones: only "a" and the latest spill remain.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      do {
+        System.gc();
+        Thread.sleep(10);
+        spill(combiner, largeValues("c"));
+      } while (ioDir.listFiles().length > 2 && System.nanoTime() < deadline);
+      assertThat(ioDir.listFiles().length, is(2));
+
+      List<String> actual = new ArrayList<>();
+      retained.forEachRemaining(actual::add);
+      assertThat(actual, is(largeValues("a")));
+
+      combiner.close();
+      assertThat(ioDir.listFiles().length, is(0));
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void onlySpilledGroupsAreSharedInsteadOfCopied() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-copy-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      CoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+          new CoderTypeSerializer<>(
+              WindowedValues.getFullCoder(
+                  KvCoder.of(VarLongCoder.of(), IterableCoder.of(StringUtf8Coder.of())),
+                  GlobalWindow.Coder.INSTANCE),
+              false);
+
+      WindowedValue<KV<Long, Iterable<String>>> spilled =
+          element(1L, spill(combiner, largeValues("a")), 0);
+      assertThat(serializer.copy(spilled), sameInstance(spilled));
+
+      WindowedValue<KV<Long, Iterable<String>>> inMemory = element(1L, singletonList("b"), 0);
+      assertThat(serializer.copy(inMemory), not(sameInstance(inMemory)));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void spilledValuesSupportNestedIteration() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-nested-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      List<String> expected = largeValues("a");
+      Iterable<String> values = spill(combiner, expected);
+
+      List<String> outer = new ArrayList<>();
+      for (String value : values) {
+        outer.add(value);
+        assertThat(Lists.newArrayList(values), is(expected));
+      }
+      assertThat(outer, is(expected));
+      combiner.close();
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void readingASpillAfterCloseFails() throws Exception {
+    File spillDir = Files.createTempDirectory("sorted-batch-combine-invalid-test").toFile();
+    IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
+    try {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      Iterable<String> values = spill(combiner, largeValues("a"));
+
+      Iterator<String> iterator = values.iterator();
+      assertThat(iterator.next(), is(largeValues("a").get(0)));
+
+      combiner.close();
+      assertThrows(IllegalStateException.class, iterator::next);
+      assertThrows(IllegalStateException.class, values::iterator);
+    } finally {
+      ioManager.close();
+      Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  private static final int VALUES_PER_KEY = 400;
+
+  private static class GenerateValues extends DoFn<String, KV<String, String>> {
+    @ProcessElement
+    public void processElement(@Element String key, OutputReceiver<KV<String, String>> out) {
+      String padding = "x".repeat(4 * 1024);
+      for (int i = 0; i < VALUES_PER_KEY; i++) {
+        out.output(KV.of(key, key + i + padding));
+      }
+    }
+  }
+
+  private static class RekeyWithoutIterating
+      extends DoFn<KV<String, Iterable<String>>, KV<String, KV<String, Iterable<String>>>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<String>> group,
+        OutputReceiver<KV<String, KV<String, Iterable<String>>>> out) {
+      out.output(KV.of("all", group));
+    }
+  }
+
+  private static class CountOwnValues
+      extends DoFn<KV<String, Iterable<KV<String, Iterable<String>>>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<KV<String, Iterable<String>>>> all,
+        OutputReceiver<KV<String, Integer>> out) {
+      for (KV<String, Iterable<String>> group : all.getValue()) {
+        Set<String> ownValues = new HashSet<>();
+        for (String value : group.getValue()) {
+          if (value.startsWith(group.getKey())) {
+            ownValues.add(value);
+          }
+        }
+        out.output(KV.of(group.getKey(), ownValues.size()));
+      }
+    }
+  }
+
+  /** Options of a local pipeline that spills groups of {@link #VALUES_PER_KEY} values. */
+  private static FlinkPipelineOptions spillingPipelineOptions() {
+    FlinkPipelineOptions options = options();
+    options.setRunner(FlinkRunner.class);
+    options.setFlinkMaster("[local]");
+    options.setParallelism(1);
+    options.setUseDataStreamForBatch(true);
+    // Spill by number of accumulators, so that small groups are enough.
+    options.setLazyBatchGroupingInputs(false);
+    options.setMaxBundleSize(4L);
+    return options;
+  }
+
+  private static class CountValuesNotInMemory
+      extends DoFn<KV<String, Iterable<String>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<String>> group, OutputReceiver<KV<String, Integer>> out) {
+      // Decoding a copy of the group would produce a collection.
+      boolean inMemory = group.getValue() instanceof Collection;
+      out.output(KV.of(group.getKey(), inMemory ? -1 : Iterables.size(group.getValue())));
+    }
+  }
+
+  @Test
+  public void spilledGroupsAreNotCopiedIntoMemoryWithDefaultCopyOptions() {
+    Pipeline pipeline = Pipeline.create(spillingPipelineOptions());
+    PCollection<KV<String, Iterable<String>>> groups =
+        pipeline
+            .apply(Create.of("a", "b"))
+            .apply(ParDo.of(new GenerateValues()))
+            .apply(GroupByKey.create());
+    for (String consumer : Arrays.asList("First", "Second")) {
+      PAssert.that(groups.apply(consumer, ParDo.of(new CountValuesNotInMemory())))
+          .containsInAnyOrder(KV.of("a", VALUES_PER_KEY), KV.of("b", VALUES_PER_KEY));
+    }
+    pipeline.run().waitUntilFinish();
+  }
+
+  private static class CountPairs extends DoFn<KV<String, CoGbkResult>, Integer> {
+    private final TupleTag<Integer> left;
+    private final TupleTag<Integer> right;
+
+    CountPairs(TupleTag<Integer> left, TupleTag<Integer> right) {
+      this.left = left;
+      this.right = right;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, CoGbkResult> group, OutputReceiver<Integer> out) {
+      Iterator<Integer> leftValues = group.getValue().getAll(left).iterator();
+      Iterator<Integer> rightValues = group.getValue().getAll(right).iterator();
+      Set<Integer> seenLeft = new HashSet<>();
+      Set<Integer> seenRight = new HashSet<>();
+      while (leftValues.hasNext() && rightValues.hasNext()) {
+        seenLeft.add(leftValues.next());
+        seenRight.add(rightValues.next());
+      }
+      out.output(seenLeft.equals(seenRight) ? seenLeft.size() : -1);
+    }
+  }
+
+  /** Above 10,000 elements, CoGbkResult reads the values of each input with its own iterator. */
+  @Test
+  public void spilledCoGroupByKeyCanReadItsInputsTogether() {
+    int valuesPerInput = 8_000;
+    TupleTag<Integer> left = new TupleTag<>("left");
+    TupleTag<Integer> right = new TupleTag<>("right");
+    FlinkPipelineOptions options = spillingPipelineOptions();
+    // Otherwise the CoGbkResult is copied into memory before it is read.
+    options.setObjectReuse(true);
+    options.setFasterCopy(true);
+    Pipeline pipeline = Pipeline.create(options);
+    PCollection<KV<String, Integer>> input =
+        pipeline
+            .apply(GenerateSequence.from(0).to(valuesPerInput))
+            .apply(
+                MapElements.into(
+                        TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptors.integers()))
+                    .via(i -> KV.of("key", i.intValue())));
+    PAssert.that(
+            KeyedPCollectionTuple.of(left, input)
+                .and(right, input)
+                .apply(CoGroupByKey.create())
+                .apply(ParDo.of(new CountPairs(left, right))))
+        .containsInAnyOrder(valuesPerInput);
+    pipeline.run().waitUntilFinish();
+  }
+
+  /** The second GroupByKey buffers several spilled groups in its bundle before reading them. */
+  @Test
+  public void spilledGroupsCanBeBufferedByAChainedOperator() {
+    FlinkPipelineOptions options = spillingPipelineOptions();
+    // Hands the group to the chained operators without copying it.
+    options.setObjectReuse(true);
+    options.setFasterCopy(true);
+
+    Pipeline pipeline = Pipeline.create(options);
+    PCollection<KV<String, Integer>> counts =
+        pipeline
+            .apply(Create.of("a", "b", "c", "d"))
+            .apply(ParDo.of(new GenerateValues()))
+            .apply("First", GroupByKey.create())
+            .apply(ParDo.of(new RekeyWithoutIterating()))
+            .apply("Second", GroupByKey.create())
+            .apply(ParDo.of(new CountOwnValues()));
+    PAssert.that(counts)
+        .containsInAnyOrder(
+            KV.of("a", VALUES_PER_KEY),
+            KV.of("b", VALUES_PER_KEY),
+            KV.of("c", VALUES_PER_KEY),
+            KV.of("d", VALUES_PER_KEY));
+    pipeline.run().waitUntilFinish();
   }
 }
