@@ -16,87 +16,29 @@
 #
 
 """Unbounded source and sink transforms for
-   `Kafka <href="http://kafka.apache.org/>`_.
+`Kafka <https://kafka.apache.org/>`_.
 
-  These transforms are currently supported by Beam portable runners (for
-  example, portable Flink and Spark) as well as Dataflow runner.
+These are cross-language transforms implemented in the Beam Java SDK. For
+expansion-service setup, see the `Use cross-language transforms
+<https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+section of the Beam Programming Guide.
 
-  **Setup**
+The KafkaIO read transform supports two modes:
 
-  Transforms provided in this module are cross-language transforms
-  implemented in the Beam Java SDK. During the pipeline construction, Python SDK
-  will connect to a Java expansion service to expand these transforms.
-  To facilitate this, a small amount of setup is needed before using these
-  transforms in a Beam Python pipeline.
+* `ReadFromKafkaViaUnbounded` (legacy)
+* `ReadFromKafkaViaSDF` (default)
 
-  There are several ways to setup cross-language Kafka transforms.
-
-  * Option 1: use the default expansion service
-  * Option 2: specify a custom expansion service
-
-  See below for details regarding each of these options.
-
-  *Option 1: Use the default expansion service*
-
-  This is the recommended and easiest setup option for using Python Kafka
-  transforms. This option is only available for Beam 2.22.0 and later.
-
-  This option requires following pre-requisites before running the Beam
-  pipeline.
-
-  * Install Java runtime in the computer from where the pipeline is constructed
-    and make sure that 'java' command is available or set JAVA_HOME environment
-    variable.
-
-  In this option, Python SDK will either download (for released Beam version) or
-  build (when running from a Beam Git clone) an expansion service jar and use
-  that to expand transforms. Currently Kafka transforms use the
-  'beam-sdks-java-io-expansion-service' jar for this purpose.
-
-  Note that the KafkaIO read transform can be compiled in two modes
-
-  * `ReadFromKafkaViaUnbounded` (legacy)
-  * `ReadFromKafkaViaSDF` (default)
-
-  To use the legacy mode, the `use_deprecated_read` flag should be specified
-  within the IO expansion service. For example,
+To use the legacy mode, set the `use_deprecated_read` flag in the IO
+expansion service. For example:
 
     kafka.default_io_expansion_service(
-        append_args=["--experiments=use_deprecated_read"]
-    )
+        append_args=["--experiments=use_deprecated_read"])
 
-  To use the legacy mode using Dataflow runner, the `use_unbounded_sdf_wrapper`
-  flag should be specified within the IO expansion service. For example,
+To use the legacy mode with Dataflow, set the `use_unbounded_sdf_wrapper`
+flag in the IO expansion service. For example:
 
     kafka.default_io_expansion_service(
-        append_args=["--experiments=use_unbounded_sdf_wrapper"]
-    )
-
-  *Option 2: specify a custom expansion service*
-
-  In this option, you startup your own expansion service and provide that as
-  a parameter when using the transforms provided in this module.
-
-  This option requires following pre-requisites before running the Beam
-  pipeline.
-
-  * Startup your own expansion service.
-  * Update your pipeline to provide the expansion service address when
-    initiating Kafka transforms provided in this module.
-
-  Flink Users can use the built-in Expansion Service of the Flink Runner's
-  Job Server. If you start Flink's Job Server, the expansion service will be
-  started on port 8097. For a different address, please set the
-  expansion_service parameter.
-
-  **More information**
-
-  For more information regarding cross-language transforms see:
-  - https://beam.apache.org/roadmap/portability/
-
-  For more information specific to Flink runner see:
-  - https://beam.apache.org/documentation/runners/flink/
-"""
+        append_args=["--experiments=use_unbounded_sdf_wrapper"])"""
 
 # pytype: skip-file
 

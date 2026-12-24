@@ -22,29 +22,22 @@ from apache_beam.transforms.external import ImplicitSchemaPayloadBuilder
 
 
 class GenerateSequence(ExternalTransform):
-  """
-    An external PTransform which provides a bounded or unbounded stream of
-    integers.
+  """An external PTransform which provides a bounded or unbounded stream of
+integers using the Beam Java SDK.
 
-    Note: To use this transform, you need to start the Java expansion service.
-    Please refer to the portability documentation on how to do that. The
-    expansion service address has to be provided when instantiating this
-    transform. During pipeline translation this transform will be replaced by
-    the Java SDK's GenerateSequence.
+The default Java expansion service address is `localhost:8097`. Start an
+expansion service at that address before constructing the pipeline, or pass a
+different address with `expansion_service`. Flink's Job Server provides a
+built-in expansion service on port 8097.
 
-    If you start Flink's job server, the expansion service will be started on
-    port 8097. This is also the configured default for this transform. For a
-    different address, please set the expansion_service parameter.
+For general setup details, see the `Use cross-language transforms
+<https://beam.apache.org/documentation/programming-guide/#use-x-lang-transforms>`__
+section of the Beam Programming Guide.
 
-    For more information see:
-    - https://beam.apache.org/documentation/runners/flink/
-    - https://beam.apache.org/roadmap/portability/
+Note: Runners need to support translating Read operations in order to use
+this source.
 
-    Note: Runners need to support translating Read operations in order to use
-    this source. At the moment only the Flink Runner supports this.
-
-    Experimental; no backwards compatibility guarantees.
-  """
+Experimental; no backwards compatibility guarantees."""
   URN = 'beam:external:java:generate_sequence:v1'
 
   def __init__(
