@@ -347,16 +347,15 @@ def _to_arrow_value_fn(
         return None
       if isinstance(value, Mapping):
         items = value.items()
-      elif isinstance(value, (list, tuple)):
-        if not all(isinstance(pair, (tuple, list)) and len(pair) == 2
-                   for pair in value):
+      elif isinstance(value, (list, tuple)) and not _is_row_like(value):
+        if not all(isinstance(pair, (tuple, list)) and
+                   not _is_row_like(pair) and len(pair) == 2 for pair in value):
           # PyArrow crashes on some malformed pairs (e.g. [None]).
           raise pa.ArrowTypeError(
               f'Could not convert {value!r} to a map value.')
         items = value
       else:
-        # Let pyarrow report unsupported values with its own error.
-        return value
+        raise pa.ArrowTypeError(f'Could not convert {value!r} to a map value.')
       # A list of pairs (unlike a dict) keeps duplicate and unhashable keys.
       return [(
           convert_key(key) if convert_key is not None else key,
@@ -391,15 +390,13 @@ def _row_to_dict_fn(fields, is_row_like):
           for name, convert_field in fields
       }
     if isinstance(value, tuple):
-      if not needs_conversion:
+      if not needs_conversion or len(value) != len(fields):
         return value
-      result = {}
-      for index, (name, convert_field) in enumerate(fields):
-        field_value = value[index] if index < len(value) else None
-        result[name] = (
-            convert_field(field_value)
-            if convert_field is not None else field_value)
-      return result
+      return {
+          name: convert_field(field_value)
+          if convert_field is not None else field_value
+          for (name, convert_field), field_value in zip(fields, value)
+      }
     # Let pyarrow report the unsupported value with its own error.
     return value
 
