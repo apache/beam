@@ -22,6 +22,7 @@ For internal use only, no backward compatibility guarantees.
 
 # ruff: noqa: UP006
 import dataclasses
+from collections.abc import Iterable
 from functools import partial
 from typing import Any
 from typing import Callable
@@ -310,9 +311,16 @@ def _to_arrow_value_fn(
     convert_element = _to_arrow_value_fn(arrow_type.value_type)
     if convert_element is None:
       return None
-    return lambda value: None if value is None else [
-        convert_element(element) for element in value
-    ]
+
+    def convert_list(value):
+      if value is None:
+        return None
+      # Let pyarrow report non-iterable values with its own error.
+      if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        return value
+      return [convert_element(element) for element in value]
+
+    return convert_list
 
   if isinstance(arrow_type, pa.MapType):
     convert_key = _to_arrow_value_fn(arrow_type.key_type)
@@ -323,7 +331,14 @@ def _to_arrow_value_fn(
     def convert_map(value):
       if value is None:
         return None
-      items = value.items() if hasattr(value, 'items') else value
+      if not isinstance(value, type) and callable(getattr(
+          type(value), 'items', None)):
+        items = value.items()
+      elif isinstance(value, (list, tuple)):
+        items = value
+      else:
+        # Let pyarrow report unsupported values with its own error.
+        return value
       # A list of pairs (unlike a dict) keeps duplicate and unhashable keys.
       return [(
           convert_key(key) if convert_key is not None else key,
@@ -372,10 +387,11 @@ class PyarrowBatchConverter(BatchConverter):
     arrow_schema = arrow_schema_from_beam_schema(self._beam_schema)
 
     self._arrow_schema = arrow_schema
-    self._write_converters = [
-        (name, _to_arrow_value_fn(self._arrow_schema.field(name).type))
-        for name, _ in self._element_type._fields
-    ]
+    self._write_converters = [(
+        name,
+        self._arrow_schema.field(name).type,
+        _to_arrow_value_fn(self._arrow_schema.field(name).type))
+                              for name, _ in self._element_type._fields]
 
   @staticmethod
   def from_typehints(element_type,
@@ -393,12 +409,15 @@ class PyarrowBatchConverter(BatchConverter):
     return PyarrowBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    arrays = []
-    for name, convert in self._write_converters:
-      values = [getattr(el, name) for el in elements]
-      if convert is not None:
-        values = [convert(value) for value in values]
-      arrays.append(pa.array(values, type=self._arrow_schema.field(name).type))
+    columns = [[] for _ in self._write_converters]
+    for element in elements:
+      for column, (name, _, convert) in zip(columns, self._write_converters):
+        value = getattr(element, name)
+        column.append(convert(value) if convert is not None else value)
+    arrays = [
+        pa.array(column, type=field_type)
+        for column, (_, field_type, _) in zip(columns, self._write_converters)
+    ]
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
@@ -437,6 +456,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
     self._element_type = element_type
     beam_fieldtype = typing_to_runner_api(element_type)
     self._arrow_type = _arrow_type_from_beam_fieldtype(beam_fieldtype)
+    self._write_converter = _to_arrow_value_fn(self._arrow_type)
 
   @staticmethod
   def from_typehints(element_type,
@@ -446,14 +466,14 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    # Converter closures are not picklable and this class has no __reduce__
-    # (unlike PyarrowBatchConverter), so build it per batch instead of
-    # caching it on the instance.
-    convert = _to_arrow_value_fn(self._arrow_type)
-    if convert is None:
+    if self._write_converter is None:
       return pa.array(list(elements), type=self._arrow_type)
-    return pa.array([convert(element) for element in elements],
+    return pa.array([self._write_converter(element) for element in elements],
                     type=self._arrow_type)
+
+  def __reduce__(self):
+    # Converter closures are not picklable; rebuild on unpickle.
+    return PyarrowArrayBatchConverter, (self._element_type, )
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
