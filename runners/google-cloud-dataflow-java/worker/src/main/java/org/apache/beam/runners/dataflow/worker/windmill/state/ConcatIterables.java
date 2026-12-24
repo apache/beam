@@ -22,6 +22,7 @@ import com.google.common.collect.Iterators;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Consumer;
 
 class ConcatIterables<T> implements Iterable<T> {
   // List of component iterables.  Should only be appended to in order to support snapshot().
@@ -38,6 +39,13 @@ class ConcatIterables<T> implements Iterable<T> {
   @Override
   public Iterator<T> iterator() {
     return Iterators.concat(Iterables.transform(iterables, Iterable::iterator).iterator());
+  }
+
+  void forEachComponentForSizing(Consumer<Iterable<T>> consumer) {
+    int limit = iterables.size();
+    for (int i = 0; i < limit; i++) {
+      consumer.accept(iterables.get(i));
+    }
   }
 
   /**

@@ -25,6 +25,7 @@ import com.google.common.cache.CacheStats;
 import com.google.common.collect.MapMaker;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Objects;
@@ -83,6 +84,7 @@ public class WindmillStateCache implements StatusDataProvider {
   public static final String MB_PER_SEGMENT_EXPERIMENT = "windmill_state_cache_mb_per_segment";
 
   static final long DEFAULT_MB_PER_SEGMENT = 16L;
+  private static final int DEFAULT_HEAP_SAMPLE_SIZE = 256;
 
   // Sentinel stored in ForKeyAndFamily.localCache to remember a stateCache miss for the remainder
   // of a work item without repeating lookups against the backing cache. Never mutated or inserted
@@ -240,6 +242,10 @@ public class WindmillStateCache implements StatusDataProvider {
     return maxSegmentWeight;
   }
 
+  CacheHeapSampler.Sample sampleHeapToWeight(int maxSamples) {
+    return CacheHeapSampler.sample(stateCache.asMap(), maxSamples);
+  }
+
   public CacheStats getCacheStats() {
     return stateCache.stats();
   }
@@ -298,6 +304,10 @@ public class WindmillStateCache implements StatusDataProvider {
     response.println("<tr><th>Max Weight</th><td>" + getMaxWeight() / MEGABYTES + "MB</td></tr>");
     response.println(
         "<tr><th>Max Segment Weight</th><td>" + maxSegmentWeight / MEGABYTES + "MB</td></tr>");
+    response.println(
+        "<tr><th>Sampled Heap / Weight Ratio</th><td>"
+            + sampleHeapToWeight(DEFAULT_HEAP_SAMPLE_SIZE).formatSummary()
+            + "</td></tr>");
     response.println("<tr><th>Keys</th><td>" + keyIndex.size() + "</td></tr>");
     response.println(
         "<tr><th>Entry Size Limit</th><td>" + getMaxCachedEntryBytesLimit() + " bytes</td></tr>");
@@ -358,7 +368,7 @@ public class WindmillStateCache implements StatusDataProvider {
   /**
    * Struct identifying a cache entry that contains all data for a ForKey instance and namespace.
    */
-  private static class StateId implements Weighted {
+  static class StateId implements Weighted {
 
     private final ForKey forKey;
     private final String stateFamily;
@@ -392,6 +402,18 @@ public class WindmillStateCache implements StatusDataProvider {
       return hashCode;
     }
 
+    int keyByteSize() {
+      return forKey.computationKey.key().size();
+    }
+
+    String stateFamily() {
+      return stateFamily;
+    }
+
+    Object namespaceKey() {
+      return namespaceKey;
+    }
+
     @Override
     public long getWeight() {
       return forKey.computationKey.key().size() + stateFamily.length() + PER_STATE_ID_OVERHEAD;
@@ -399,7 +421,7 @@ public class WindmillStateCache implements StatusDataProvider {
   }
 
   /** Entry in the state cache that stores a map of values. */
-  private static class StateCacheEntry implements Weighted {
+  static class StateCacheEntry implements Weighted {
 
     private final HashMap<InternedByteString, WeightedValue<? extends State>> values;
     private long weight;
@@ -458,6 +480,19 @@ public class WindmillStateCache implements StatusDataProvider {
 
     public boolean isEmpty() {
       return values.isEmpty();
+    }
+
+    boolean forEachCellForSizing(CacheHeapSampler.CellVisitor visitor) {
+      try {
+        for (WeightedValue<? extends State> wv : values.values()) {
+          if (wv != null && !visitor.visit(wv.value, wv.weight)) {
+            return false;
+          }
+        }
+        return true;
+      } catch (ConcurrentModificationException e) {
+        return false;
+      }
     }
 
     @Override

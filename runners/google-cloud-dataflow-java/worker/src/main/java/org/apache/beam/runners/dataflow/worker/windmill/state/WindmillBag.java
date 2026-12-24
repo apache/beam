@@ -35,6 +35,7 @@ import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 @SuppressWarnings({
   "rawtypes", // TODO(https://github.com/apache/beam/issues/20447)
@@ -86,6 +87,10 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   @Override
   boolean isKnownEmptyInBackend() {
     return knownEmptyInBackend;
+  }
+
+  @Nullable ConcatIterables<T> getCachedValuesForSizing() {
+    return cachedValues;
   }
 
   @Override
