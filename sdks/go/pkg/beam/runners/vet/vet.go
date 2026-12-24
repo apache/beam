@@ -21,7 +21,53 @@
 // can use this as a sanity check on whether a given pipeline avoids known
 // performance bottlenecks.
 //
-// TODO(https://github.com/apache/beam/issues/19402): Add usage documentation.
+// # Usage
+//
+// The vet runner does not execute the pipeline. It builds the pipeline graph
+// and checks that every function, DoFn and type used by the pipeline is
+// registered, and that the needed function shims, emitters and iterators
+// exist. It also checks that exported string fields of structural DoFns are
+// valid UTF-8, since they are JSON encoded when the pipeline is serialized.
+//
+// Importing this package registers the runner under the name "vet". The
+// direct and universal runners import it, so a pipeline that is launched with
+// beamx.Run can select it with the runner flag:
+//
+//	go run ./mypipeline --runner=vet
+//
+// To run the same check before a pipeline is executed, set the --beam_strict
+// flag. The direct runner, and the runners built on the universal runner
+// (prism, flink, spark and universal), then run the vet check first and fail
+// with "strictness check failed" if the pipeline does not pass:
+//
+//	go run ./mypipeline --runner=prism --beam_strict
+//
+// Execute can also be called directly from Go code. Evaluate runs the same
+// analysis and returns an Eval, whose Performant method reports the result
+// without turning it into an error.
+//
+// # Reading the output
+//
+// If the pipeline passes, Execute returns a nil error and prints nothing.
+// Otherwise it returns an error with the message "pipeline is not
+// performant". The error holds a diagnostic report, followed by generated Go
+// source for package main. The report lists each transform with markers for
+// what is missing:
+//
+//   - NEED_FUNCTION: the function or DoFn is not registered.
+//   - NEED_TYPE: the type is not registered.
+//   - NEED_SHIM: no function shim exists for the signature.
+//   - NEED_EMIT[...] and NEED_INPUT[...]: no emitter or iterator is
+//     registered for the parameter type.
+//
+// A summary follows, with counts of what is missing, and states whether all
+// identifiers are exported. Only then can the pipeline's package be patched
+// with the generated source.
+//
+// To fix the pipeline, register its functions, DoFns, emitters and iterators
+// with the beam/register package (for example register.Function1x1,
+// register.DoFn2x1, register.Emitter1 and register.Iter1) in an init function
+// or before beam.Init is called, and run the vet runner again.
 package vet
 
 import (
