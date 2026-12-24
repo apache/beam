@@ -297,15 +297,28 @@ class LocalFileSystemTest(unittest.TestCase):
     self.fs.copy([path1], [path2])
     self.assertTrue(filecmp.cmp(path1, path2))
 
-  @parameterized.expand([('copy', ), ('rename', )])
-  def test_mismatched_lengths_raise_value_error(self, method):
-    path = os.path.join(self.tmpdir, 'f1')
-    with open(path, 'w') as f:
-      f.write('data')
+  @parameterized.expand([
+      (method, sources, destinations) for method in ('copy', 'rename')
+      for sources, destinations in ((['f1', 'f2'], ['d1']),
+                                    (['f1'], ['d1', 'd2']), (['f1'],
+                                                             []), ([], ['d1']))
+  ])
+  def test_mismatched_lengths_raise_beam_io_error(
+      self, method, sources, destinations):
+    source_paths = [os.path.join(self.tmpdir, name) for name in sources]
+    destination_paths = [
+        os.path.join(self.tmpdir, name) for name in destinations
+    ]
+    for path in source_paths:
+      with open(path, 'w') as f:
+        f.write('data')
 
-    with self.assertRaisesRegex(ValueError, 'should be equal in length'):
-      getattr(self.fs, method)([path], [])
-    self.assertTrue(os.path.exists(path))
+    with self.assertRaisesRegex(BeamIOError, 'should be equal in length'):
+      getattr(self.fs, method)(source_paths, destination_paths)
+    for path in source_paths:
+      self.assertTrue(os.path.exists(path))
+    for path in destination_paths:
+      self.assertFalse(os.path.exists(path))
 
   def test_copy_error(self):
     path1 = os.path.join(self.tmpdir, 'f1')
