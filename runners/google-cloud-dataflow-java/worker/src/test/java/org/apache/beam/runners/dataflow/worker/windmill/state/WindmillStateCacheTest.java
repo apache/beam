@@ -928,4 +928,16 @@ public class WindmillStateCacheTest {
     assertEquals(4L, cache.getCellMisses());
     assertEquals(0.2, cache.getCellHitRatio(), 1e-9);
   }
+
+  @Test
+  public void testSizedSegments() {
+    WindmillStateCache sized =
+        WindmillStateCache.builder()
+            .setSizeMb(16)
+            .setEnableSizedSegments(true)
+            .setMbPerSegment(16)
+            .build();
+    // 16 MB cache with 16 MB/segment -> 1 segment regardless of host vCPU count.
+    assertEquals(16L * 1024L * 1024L, sized.getMaxSegmentWeight());
+  }
 }

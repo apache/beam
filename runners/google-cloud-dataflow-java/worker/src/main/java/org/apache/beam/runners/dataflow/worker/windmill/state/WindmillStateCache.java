@@ -72,6 +72,18 @@ public class WindmillStateCache implements StatusDataProvider {
   public static final String DISABLE_CACHE_HYGIENE_EXPERIMENT =
       "disable_windmill_state_cache_hygiene";
 
+  /**
+   * Experiment sizing Guava cache segment count from cache capacity instead of vCPU count so
+   * high-vCPU workers do not shrink {@code maxSegmentWeight}.
+   */
+  public static final String ENABLE_SIZED_SEGMENTS_EXPERIMENT =
+      "enable_windmill_state_cache_sized_segments";
+
+  /** Target megabytes per Guava segment when {@link #ENABLE_SIZED_SEGMENTS_EXPERIMENT} is set. */
+  public static final String MB_PER_SEGMENT_EXPERIMENT = "windmill_state_cache_mb_per_segment";
+
+  static final long DEFAULT_MB_PER_SEGMENT = 16L;
+
   // Sentinel stored in ForKeyAndFamily.localCache to remember a stateCache miss for the remainder
   // of a work item without repeating lookups against the backing cache. Never mutated or inserted
   // into stateCache.
@@ -112,6 +124,8 @@ public class WindmillStateCache implements StatusDataProvider {
       boolean supportMapViaMultimap,
       boolean enableWriteElision,
       boolean enableCacheHygiene,
+      boolean enableSizedSegments,
+      long mbPerSegment,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     this.workerCacheBytes = sizeMb * MEGABYTES;
@@ -119,8 +133,17 @@ public class WindmillStateCache implements StatusDataProvider {
     this.enableHistogram = enableHistogram;
     this.enableWriteElision = enableWriteElision;
     this.enableCacheHygiene = enableCacheHygiene;
-    int stateCacheConcurrencyLevel =
-        Math.max(STATE_CACHE_CONCURRENCY_LEVEL, Runtime.getRuntime().availableProcessors());
+    int processors = Runtime.getRuntime().availableProcessors();
+    int keyIndexConcurrencyLevel = Math.max(STATE_CACHE_CONCURRENCY_LEVEL, processors);
+    int stateCacheConcurrencyLevel;
+    if (enableSizedSegments) {
+      long perSeg = Math.max(1L, mbPerSegment);
+      int maxProcs = Math.max(1, processors);
+      stateCacheConcurrencyLevel =
+          (int) Math.min(maxProcs, Math.max(1L, (sizeMb + perSeg - 1L) / perSeg));
+    } else {
+      stateCacheConcurrencyLevel = keyIndexConcurrencyLevel;
+    }
     int segmentCount = 1;
     while (segmentCount < stateCacheConcurrencyLevel && segmentCount < (1 << 16)) {
       segmentCount <<= 1;
@@ -134,7 +157,7 @@ public class WindmillStateCache implements StatusDataProvider {
             .concurrencyLevel(stateCacheConcurrencyLevel)
             .build();
     this.keyIndex =
-        new MapMaker().weakValues().concurrencyLevel(stateCacheConcurrencyLevel).makeMap();
+        new MapMaker().weakValues().concurrencyLevel(keyIndexConcurrencyLevel).makeMap();
     this.supportMapViaMultimap = supportMapViaMultimap;
   }
 
@@ -149,6 +172,10 @@ public class WindmillStateCache implements StatusDataProvider {
 
     Builder setEnableCacheHygiene(boolean enableCacheHygiene);
 
+    Builder setEnableSizedSegments(boolean enableSizedSegments);
+
+    Builder setMbPerSegment(long mbPerSegment);
+
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
     Builder setEnableHistogram(boolean enableHistogram);
@@ -161,6 +188,8 @@ public class WindmillStateCache implements StatusDataProvider {
         .setSupportMapViaMultimap(false)
         .setEnableWriteElision(true)
         .setEnableCacheHygiene(true)
+        .setEnableSizedSegments(false)
+        .setMbPerSegment(DEFAULT_MB_PER_SEGMENT)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
   }
@@ -205,6 +234,10 @@ public class WindmillStateCache implements StatusDataProvider {
 
   public long getMaxWeight() {
     return workerCacheBytes;
+  }
+
+  long getMaxSegmentWeight() {
+    return maxSegmentWeight;
   }
 
   public CacheStats getCacheStats() {
@@ -263,6 +296,8 @@ public class WindmillStateCache implements StatusDataProvider {
     response.println(
         "<tr><th>Entry Weight</th><td>" + entryStats.entryWeight / MEGABYTES + "MB</td></tr>");
     response.println("<tr><th>Max Weight</th><td>" + getMaxWeight() / MEGABYTES + "MB</td></tr>");
+    response.println(
+        "<tr><th>Max Segment Weight</th><td>" + maxSegmentWeight / MEGABYTES + "MB</td></tr>");
     response.println("<tr><th>Keys</th><td>" + keyIndex.size() + "</td></tr>");
     response.println(
         "<tr><th>Entry Size Limit</th><td>" + getMaxCachedEntryBytesLimit() + " bytes</td></tr>");
