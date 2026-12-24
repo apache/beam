@@ -71,4 +71,8 @@ public class AfterSynchronizedProcessingTime extends OnceTrigger {
   public int hashCode() {
     return Objects.hashCode(AfterSynchronizedProcessingTime.class);
   }
+
+  private Object readResolve() {
+    return AfterSynchronizedProcessingTime.ofFirstElement();
+  }
 }
