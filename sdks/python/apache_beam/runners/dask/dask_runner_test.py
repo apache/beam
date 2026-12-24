@@ -232,31 +232,35 @@ class DaskOptionsTest(unittest.TestCase):
     class UnrelatedValueProviderOptions(PipelineOptions):
       @classmethod
       def _add_argparse_args(cls, parser):
-        parser.add_value_provider_argument('drt_vp_arg1', default='some value')
+        parser.add_value_provider_argument(
+            '--drt_vp_arg1', default='some value')
 
-    self.addCleanup(gc.collect)
-    options = PipelineOptions(
-        '--dask_client_address localhost:8080 --dask_connection_timeout 600 '
-        '--dask_scheduler_file foobar.cfg --dask_client_name charlie '
-        '--dask_connection_limit 1024'.split())
-    dask_options = options.view_as(DaskOptions)
+    try:
+      options = PipelineOptions(
+          '--dask_client_address localhost:8080 --dask_connection_timeout 600 '
+          '--dask_scheduler_file foobar.cfg --dask_client_name charlie '
+          '--dask_connection_limit 1024'.split())
+      dask_options = options.view_as(DaskOptions)
 
-    # Get the argument names for the constructor.
-    client_args = list(inspect.signature(ddist.Client).parameters)
+      # Get the argument names for the constructor.
+      client_args = list(inspect.signature(ddist.Client).parameters)
 
-    dask_client_options = dask_options.get_all_options(
-        drop_default=True, current_only=True)
-    for opt_name in dask_client_options.keys():
-      with self.subTest(f'{opt_name} in dask.distributed.Client constructor'):
-        self.assertIn(opt_name, client_args)
-    self.assertEqual(
-        set(dask_client_options.keys()), {
-            'address',
-            'timeout',
-            'scheduler_file',
-            'name',
-            'connection_limit',
-        })
+      dask_client_options = dask_options.get_all_options(
+          drop_default=True, current_only=True)
+      for opt_name in dask_client_options.keys():
+        with self.subTest(f'{opt_name} in dask.distributed.Client constructor'):
+          self.assertIn(opt_name, client_args)
+      self.assertEqual(
+          set(dask_client_options.keys()), {
+              'address',
+              'timeout',
+              'scheduler_file',
+              'name',
+              'connection_limit',
+          })
+    finally:
+      del UnrelatedValueProviderOptions
+      gc.collect()
 
   def test_parser_extract_bag_kwargs__deletes_dask_kwargs(self):
     options = PipelineOptions('--dask_npartitions 8'.split())
@@ -294,15 +298,24 @@ class DaskRunnerRunPipelineTest(unittest.TestCase):
     class UnrelatedOptions(PipelineOptions):
       @classmethod
       def _add_argparse_args(cls, parser):
-        parser.add_value_provider_argument('drt_vp_arg2', default='some value')
+        parser.add_value_provider_argument(
+            '--drt_vp_arg2', default='some value')
         parser.add_argument('--drt_non_vp_arg1', default=None)
 
-    self.addCleanup(gc.collect)
-    options = PipelineOptions(['--drt_non_vp_arg1', 'value'])
-    with test_pipeline.TestPipeline(runner=DaskRunner(), options=options) as p:
+    try:
+      options = PipelineOptions(['--drt_non_vp_arg1', 'value'])
+      p = test_pipeline.TestPipeline(
+          runner=DaskRunner(), options=options, blocking=False)
       pcoll = p | beam.Create([1])
       assert_that(pcoll, equal_to([1]))
-    p.result.client.close()
+      result = p.run()
+      try:
+        result.wait_until_finish()
+      finally:
+        result.client.close()
+    finally:
+      del UnrelatedOptions
+      gc.collect()
 
   def test_create_multiple(self):
     with self.pipeline as p:
