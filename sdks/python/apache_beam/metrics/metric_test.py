@@ -109,16 +109,17 @@ class MetricResultsTest(unittest.TestCase):
     self.assertIsNone(MetricResults._merge_filter(None))
 
   def test_merge_filter_combines_filter_and_keywords(self):
-    filter = MetricsFilter().with_name('name1')
+    filter = MetricsFilter().with_name('name1').with_namespace('ns1').with_step(
+        'Step1')
     merged = MetricResults._merge_filter(
-        filter, names=['name2'], namespaces=['ns1'], steps=['Step1'])
+        filter, names=['name2'], namespaces=['ns2'], steps=['Step2'])
 
     self.assertEqual(merged.names, frozenset({'name1', 'name2'}))
-    self.assertEqual(merged.namespaces, frozenset({'ns1'}))
-    self.assertEqual(merged.steps, frozenset({'Step1'}))
+    self.assertEqual(merged.namespaces, frozenset({'ns1', 'ns2'}))
+    self.assertEqual(merged.steps, frozenset({'Step1', 'Step2'}))
     self.assertEqual(filter.names, frozenset({'name1'}))
-    self.assertEqual(filter.namespaces, frozenset())
-    self.assertEqual(filter.steps, frozenset())
+    self.assertEqual(filter.namespaces, frozenset({'ns1'}))
+    self.assertEqual(filter.steps, frozenset({'Step1'}))
 
   def test_merge_filter_from_keywords_only(self):
     merged = MetricResults._merge_filter(
