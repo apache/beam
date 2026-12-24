@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.concurrent.ThreadSafe;
+import org.apache.beam.runners.dataflow.DataflowRunner;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
 import org.apache.beam.runners.dataflow.worker.DataflowExecutionStateSampler;
 import org.apache.beam.runners.dataflow.worker.DataflowMapTaskExecutorFactory;
@@ -78,6 +79,9 @@ public class StreamingWorkScheduler {
 
   private static final Logger LOG = LoggerFactory.getLogger(StreamingWorkScheduler.class);
 
+  public static final String STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT =
+      "streaming_engine_getwork_budgeting";
+
   private final Supplier<Instant> clock;
   private final ComputationWorkExecutorFactory computationWorkExecutorFactory;
   private final WorkFailureProcessor workFailureProcessor;
@@ -87,8 +91,9 @@ public class StreamingWorkScheduler {
   private final DataflowExecutionStateSampler sampler;
   private final BoundedQueueExecutor workExecutor;
   private final MultiKeyBundleOptions multiKeyBundleOptions;
+  private final boolean useWorkReservation;
 
-  public StreamingWorkScheduler(
+  private StreamingWorkScheduler(
       Supplier<Instant> clock,
       BoundedQueueExecutor workExecutor,
       ComputationWorkExecutorFactory computationWorkExecutorFactory,
@@ -97,7 +102,8 @@ public class StreamingWorkScheduler {
       StreamingCounters streamingCounters,
       ConcurrentMap<String, StageInfo> stageInfoMap,
       DataflowExecutionStateSampler sampler,
-      MultiKeyBundleOptions multiKeyBundleOptions) {
+      MultiKeyBundleOptions multiKeyBundleOptions,
+      boolean useWorkReservation) {
     this.clock = clock;
     this.workExecutor = workExecutor;
     this.computationWorkExecutorFactory = computationWorkExecutorFactory;
@@ -107,6 +113,7 @@ public class StreamingWorkScheduler {
     this.stageInfoMap = stageInfoMap;
     this.sampler = sampler;
     this.multiKeyBundleOptions = multiKeyBundleOptions;
+    this.useWorkReservation = useWorkReservation;
   }
 
   public static StreamingWorkScheduler create(
@@ -144,6 +151,11 @@ public class StreamingWorkScheduler {
             sideInputStateFetcherFactory,
             multiKeyBundleOptions);
 
+    boolean useWorkReservation =
+        options.isEnableStreamingEngine()
+            && options.getIsWindmillServiceDirectPathEnabled()
+            && DataflowRunner.hasExperiment(options, STREAMING_ENGINE_GETWORK_BUDGETING_EXPERIMENT);
+
     return new StreamingWorkScheduler(
         clock,
         workExecutor,
@@ -153,7 +165,8 @@ public class StreamingWorkScheduler {
         streamingCounters,
         stageInfoMap,
         sampler,
-        multiKeyBundleOptions);
+        multiKeyBundleOptions,
+        useWorkReservation);
   }
 
   private static long computeShuffleBytesRead(Windmill.WorkItem workItem) {
@@ -195,7 +208,7 @@ public class StreamingWorkScheduler {
       ImmutableList<LatencyAttribution> getWorkStreamLatencies) {
     // Before any processing starts, call any pending OnCommit callbacks
     commitFinalizer.finalizeCommits(workItem.getSourceState().getFinalizeIdsList());
-    computationState.activateWork(
+    ExecutableWork executableWork =
         ExecutableWork.create(
             Work.create(
                 workItem,
@@ -205,7 +218,23 @@ public class StreamingWorkScheduler {
                 drainMode,
                 clock,
                 getWorkStreamLatencies),
-            (work, handle) -> processWork(computationState, work, handle)));
+            (work, handle) -> processWork(computationState, work, handle));
+    if (usesWorkReservation(processingContext)) {
+      computationState.tryActivateWork(executableWork);
+    } else {
+      computationState.activateWork(executableWork);
+    }
+  }
+
+  /**
+   * Returns whether work is admitted with a non-blocking executor reservation rather than the
+   * blocking path. Only work from a DirectPath backend stream is, and those streams always carry a
+   * backend worker token. Work fetched through the dispatcher (CloudPath, or DirectPath falling
+   * back to the dispatcher endpoint) has no token. The dispatcher splits and resets budgets across
+   * backends, so that work keeps the blocking path.
+   */
+  public boolean usesWorkReservation(Work.ProcessingContext processingContext) {
+    return useWorkReservation && !processingContext.backendWorkerToken().isEmpty();
   }
 
   /** Adds any applied finalize ids to the commit finalizer to have their callbacks executed. */
