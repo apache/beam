@@ -23,6 +23,7 @@ For internal use only, no backward compatibility guarantees.
 # ruff: noqa: UP006
 import dataclasses
 from collections.abc import Iterable
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 from typing import Callable
@@ -312,11 +313,17 @@ def _to_arrow_value_fn(
     if convert_element is None:
       return None
 
+    # Local import: pvalue imports typehints, which imports this module.
+    from apache_beam.pvalue import Row
+
     def convert_list(value):
       if value is None:
         return None
-      # Let pyarrow report non-iterable values with its own error.
-      if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+      # PyArrow coerces empty str/bytes to [] and iterates Row/Mapping
+      # values, so reject non-list iterables here with its error type.
+      if isinstance(value, (str, bytes, bytearray, memoryview, Mapping, Row)):
+        raise pa.ArrowTypeError(f'Could not convert {value!r} to a list value.')
+      if not isinstance(value, Iterable):
         return value
       return [convert_element(element) for element in value]
 
@@ -331,10 +338,14 @@ def _to_arrow_value_fn(
     def convert_map(value):
       if value is None:
         return None
-      if not isinstance(value, type) and callable(getattr(
-          type(value), 'items', None)):
+      if isinstance(value, Mapping):
         items = value.items()
       elif isinstance(value, (list, tuple)):
+        if not all(isinstance(pair, (tuple, list)) and len(pair) == 2
+                   for pair in value):
+          # PyArrow crashes on some malformed pairs (e.g. [None]).
+          raise pa.ArrowTypeError(
+              f'Could not convert {value!r} to a map value.')
         items = value
       else:
         # Let pyarrow report unsupported values with its own error.
