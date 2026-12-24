@@ -51,6 +51,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -250,6 +251,9 @@ public abstract class RowCoderGenerator {
   private static final Map<UUID, WithStackTrace<Coder<Row>>> GENERATED_CODERS = Maps.newHashMap();
 
   @GuardedBy("cacheLock")
+  private static final Map<UUID, WithStackTrace<int[]>> REALIZED_DIRECT_CODERS = Maps.newHashMap();
+
+  @GuardedBy("cacheLock")
   private static final Map<UUID, WithStackTrace<Map<String, Integer>>> ENCODING_POSITION_OVERRIDES =
       Maps.newHashMap();
 
@@ -269,6 +273,119 @@ public abstract class RowCoderGenerator {
     }
     synchronized (cacheLock) {
       return ENCODING_POSITION_OVERRIDES.containsKey(uuid);
+    }
+  }
+
+  /** Snapshot of resolved encoding positions for coordinating direct coder generation. */
+  @Internal
+  public static final class EncodingPositionSnapshot {
+    final UUID uuid;
+    final int[] encodingPosToRowIndex;
+    final boolean alreadyCommitted;
+    final @Nullable WithStackTrace<Map<String, Integer>> observedOverride;
+
+    EncodingPositionSnapshot(
+        UUID uuid,
+        int[] encodingPosToRowIndex,
+        boolean alreadyCommitted,
+        @Nullable WithStackTrace<Map<String, Integer>> observedOverride) {
+      this.uuid = uuid;
+      this.encodingPosToRowIndex = encodingPosToRowIndex;
+      this.alreadyCommitted = alreadyCommitted;
+      this.observedOverride = observedOverride;
+    }
+
+    public int[] getEncodingPosToRowIndex() {
+      return encodingPosToRowIndex.clone();
+    }
+  }
+
+  /**
+   * Snapshots {@code encodingPosition -> rowFieldIndex} for {@code schema} under {@link #cacheLock}
+   * so direct schema coder generation coordinates consistently with {@link #generate(Schema)} and
+   * {@link #overrideEncodingPositions(UUID, Map)}.
+   */
+  @Internal
+  public static EncodingPositionSnapshot snapshotEncodingPositions(Schema schema) {
+    UUID uuid = Preconditions.checkNotNull(schema.getUUID());
+    synchronized (cacheLock) {
+      @Nullable WithStackTrace<int[]> existingDirect = REALIZED_DIRECT_CODERS.get(uuid);
+      if (existingDirect != null) {
+        return new EncodingPositionSnapshot(uuid, existingDirect.getValue(), true, null);
+      }
+      @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+      if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
+        return new EncodingPositionSnapshot(
+            uuid, ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex, true, null);
+      }
+      @Nullable
+      WithStackTrace<Map<String, Integer>> observedOverride = ENCODING_POSITION_OVERRIDES.get(uuid);
+      int[] resolved = resolveEncodingPosToRowIndexLocked(schema, uuid);
+      return new EncodingPositionSnapshot(uuid, resolved, false, observedOverride);
+    }
+  }
+
+  /**
+   * Atomically validates and commits resolved encoding positions for an outer direct coder and all
+   * of its nested direct coders under {@link #cacheLock}. Returns {@code false} (without committing
+   * any entry) if a concurrent override or coder creation established different positions for any
+   * snapshot UUID, signaling the caller to re-snapshot and rebuild.
+   */
+  @Internal
+  public static boolean commitDirectEncodingPositions(List<EncodingPositionSnapshot> snapshots) {
+    synchronized (cacheLock) {
+      Map<UUID, int[]> seenInBatch = Maps.newHashMapWithExpectedSize(snapshots.size());
+      for (EncodingPositionSnapshot snapshot : snapshots) {
+        UUID uuid = snapshot.uuid;
+        int[] previousInBatch = seenInBatch.put(uuid, snapshot.encodingPosToRowIndex);
+        if (previousInBatch != null
+            && !Arrays.equals(previousInBatch, snapshot.encodingPosToRowIndex)) {
+          return false;
+        }
+        @Nullable WithStackTrace<int[]> existingDirect = REALIZED_DIRECT_CODERS.get(uuid);
+        if (existingDirect != null) {
+          if (!Arrays.equals(existingDirect.getValue(), snapshot.encodingPosToRowIndex)) {
+            return false;
+          }
+          continue;
+        }
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
+          int[] rowPositions = ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex;
+          if (!Arrays.equals(rowPositions, snapshot.encodingPosToRowIndex)) {
+            return false;
+          }
+          continue;
+        }
+        if (!snapshot.alreadyCommitted) {
+          @Nullable
+          WithStackTrace<Map<String, Integer>> currentOverride =
+              ENCODING_POSITION_OVERRIDES.get(uuid);
+          if (currentOverride != snapshot.observedOverride
+              && !Objects.equals(
+                  snapshot.observedOverride != null ? snapshot.observedOverride.getValue() : null,
+                  currentOverride != null ? currentOverride.getValue() : null)) {
+            return false;
+          }
+        }
+      }
+
+      String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
+      for (EncodingPositionSnapshot snapshot : snapshots) {
+        UUID uuid = snapshot.uuid;
+        if (REALIZED_DIRECT_CODERS.containsKey(uuid)) {
+          continue;
+        }
+        @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
+        if (existingRowCoder != null && existingRowCoder.getValue() instanceof GeneratedRowCoder) {
+          int[] rowPositions = ((GeneratedRowCoder) existingRowCoder.getValue()).encodingPosToIndex;
+          REALIZED_DIRECT_CODERS.put(uuid, new WithStackTrace<>(rowPositions, stackTrace));
+        } else {
+          REALIZED_DIRECT_CODERS.put(
+              uuid, new WithStackTrace<>(snapshot.encodingPosToRowIndex.clone(), stackTrace));
+        }
+      }
+      return true;
     }
   }
 
@@ -351,7 +468,10 @@ public abstract class RowCoderGenerator {
       WithStackTrace<Map<String, Integer>> previousEncodingPositions =
           ENCODING_POSITION_OVERRIDES.put(
               uuid, new WithStackTrace<>(encodingPositions, stackTrace));
-      @Nullable WithStackTrace<Coder<Row>> existingCoder = GENERATED_CODERS.get(uuid);
+      @Nullable WithStackTrace<?> existingCoder = GENERATED_CODERS.get(uuid);
+      if (existingCoder == null) {
+        existingCoder = REALIZED_DIRECT_CODERS.get(uuid);
+      }
       if (previousEncodingPositions == null) {
         if (existingCoder != null) {
           LOG.error(
@@ -390,6 +510,7 @@ public abstract class RowCoderGenerator {
   static void clearRowCoderCache() {
     synchronized (cacheLock) {
       GENERATED_CODERS.clear();
+      REALIZED_DIRECT_CODERS.clear();
     }
   }
 
@@ -423,15 +544,20 @@ public abstract class RowCoderGenerator {
       long fixedPayloadSize;
 
       // Avoid using computeIfAbsent which may cause issues with nested schemas.
+      @Nullable WithStackTrace<int[]> realizedDirect;
       synchronized (cacheLock) {
         @Nullable WithStackTrace<Coder<Row>> existingRowCoder = GENERATED_CODERS.get(uuid);
         if (existingRowCoder != null) {
           return existingRowCoder.getValue();
         }
 
-        observedOverride = ENCODING_POSITION_OVERRIDES.get(uuid);
+        realizedDirect = REALIZED_DIRECT_CODERS.get(uuid);
+        observedOverride = realizedDirect == null ? ENCODING_POSITION_OVERRIDES.get(uuid) : null;
         fieldCount = schema.getFieldCount();
-        encodingPosToRowIndex = resolveEncodingPosToRowIndexLocked(schema, uuid);
+        encodingPosToRowIndex =
+            realizedDirect != null
+                ? realizedDirect.getValue()
+                : resolveEncodingPosToRowIndexLocked(schema, uuid);
         identityPositions = true;
         for (int i = 0; i < fieldCount; i++) {
           if (encodingPosToRowIndex[i] != i) {
@@ -514,16 +640,26 @@ public abstract class RowCoderGenerator {
         if (existingRowCoder != null) {
           return existingRowCoder.getValue();
         }
-        // If overrideEncodingPositions(uuid, ...) arrived while generating bytecode outside
-        // cacheLock, rebuild with the new encoding positions instead of caching a stale coder.
-        @Nullable
-        WithStackTrace<Map<String, Integer>> currentOverride =
-            ENCODING_POSITION_OVERRIDES.get(uuid);
-        if (currentOverride != observedOverride
-            && !Objects.equals(
-                observedOverride != null ? observedOverride.getValue() : null,
-                currentOverride != null ? currentOverride.getValue() : null)) {
-          continue;
+        // If a direct coder or overrideEncodingPositions(uuid, ...) arrived while generating
+        // bytecode outside cacheLock, rebuild with the committed/new encoding positions instead
+        // of caching a stale coder.
+        if (realizedDirect == null) {
+          @Nullable WithStackTrace<int[]> currentDirect = REALIZED_DIRECT_CODERS.get(uuid);
+          if (currentDirect != null) {
+            if (!Arrays.equals(currentDirect.getValue(), encodingPosToRowIndex)) {
+              continue;
+            }
+          } else {
+            @Nullable
+            WithStackTrace<Map<String, Integer>> currentOverride =
+                ENCODING_POSITION_OVERRIDES.get(uuid);
+            if (currentOverride != observedOverride
+                && !Objects.equals(
+                    observedOverride != null ? observedOverride.getValue() : null,
+                    currentOverride != null ? currentOverride.getValue() : null)) {
+              continue;
+            }
+          }
         }
         String stackTrace = LOG.isDebugEnabled() ? getStackTrace() : "";
         GENERATED_CODERS.put(uuid, new WithStackTrace<>(rowCoder, stackTrace));
