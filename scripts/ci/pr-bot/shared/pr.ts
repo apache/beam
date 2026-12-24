@@ -26,6 +26,10 @@ export class Pr {
   public remindAfterTestsPass: string[];
   public committerAssigned: boolean;
   public reviewersAssignedAt: number;
+  public lastMissingAttestationCommentAt: number;
+  public lastAutomatedReviewCommentAt: number;
+  public firstAwaitingAutomatedReviewAt: number;
+  public lastAutomatedReviewFallbackCommentAt: number;
 
   constructor(propertyDictionary) {
     this.commentedAboutFailingChecks = false;
@@ -35,6 +39,10 @@ export class Pr {
     this.remindAfterTestsPass = []; // List of handles
     this.committerAssigned = false;
     this.reviewersAssignedAt = 0;
+    this.lastMissingAttestationCommentAt = 0;
+    this.lastAutomatedReviewCommentAt = 0;
+    this.firstAwaitingAutomatedReviewAt = 0;
+    this.lastAutomatedReviewFallbackCommentAt = 0;
 
     if (!propertyDictionary) {
       return;
@@ -63,6 +71,23 @@ export class Pr {
       }
       if ("reviewersAssignedAt" in propertyDictionary) {
         this.reviewersAssignedAt = propertyDictionary["reviewersAssignedAt"];
+      }
+      if ("lastMissingAttestationCommentAt" in propertyDictionary) {
+        this.lastMissingAttestationCommentAt =
+          Number(propertyDictionary["lastMissingAttestationCommentAt"]) || 0;
+      }
+      if ("lastAutomatedReviewCommentAt" in propertyDictionary) {
+        this.lastAutomatedReviewCommentAt =
+          Number(propertyDictionary["lastAutomatedReviewCommentAt"]) || 0;
+      }
+      if ("firstAwaitingAutomatedReviewAt" in propertyDictionary) {
+        this.firstAwaitingAutomatedReviewAt =
+          Number(propertyDictionary["firstAwaitingAutomatedReviewAt"]) || 0;
+      }
+      if ("lastAutomatedReviewFallbackCommentAt" in propertyDictionary) {
+        this.lastAutomatedReviewFallbackCommentAt =
+          Number(propertyDictionary["lastAutomatedReviewFallbackCommentAt"]) ||
+          0;
       }
     }
   }

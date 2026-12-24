@@ -73,18 +73,18 @@ impl<K: Send + Sync + 'static, V: Send + Sync + 'static, KC: Coder<K>, VC: Coder
     fn encode(
         &self,
         value: &(K, V),
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
         // The key is always nested. The value takes the enclosing context.
-        self.key_coder.encode(&value.0, writer, Context::Nested)?;
-        self.value_coder.encode(&value.1, writer, context)?;
+        self.key_coder.encode(&value.0, output, Context::Nested)?;
+        self.value_coder.encode(&value.1, output, context)?;
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<(K, V), CoderError> {
-        let k = self.key_coder.decode(reader, Context::Nested)?;
-        let v = self.value_coder.decode(reader, context)?;
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<(K, V), CoderError> {
+        let k = self.key_coder.decode(input, Context::Nested)?;
+        let v = self.value_coder.decode(input, context)?;
         Ok((k, v))
     }
 }
@@ -97,28 +97,28 @@ impl<K: DefaultCoder, V: DefaultCoder> DefaultCoder for (K, V) {
         KvCoder::new(K::coder(), V::coder())
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        self.0.encode_element(writer)?;
-        self.1.encode_element(writer)?;
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        self.0.encode_element(output)?;
+        self.1.encode_element(output)?;
         Ok(())
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        K::skip_nested(reader)?;
-        V::skip_nested(reader)
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        K::skip_nested(input)?;
+        V::skip_nested(input)
     }
 
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
-        let k = K::decode_in_context(reader, Context::Nested, decode_cx)?;
-        let v = V::decode_in_context(reader, context, decode_cx)?;
+        let k = K::decode_in_context(input, Context::Nested, decode_cx)?;
+        let v = V::decode_in_context(input, context, decode_cx)?;
         Ok((k, v))
     }
 

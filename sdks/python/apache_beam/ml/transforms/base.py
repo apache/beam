@@ -691,7 +691,11 @@ class _EmbeddingHandler(ModelHandler):
   def __init__(self, embeddings_manager: EmbeddingsManager):
     self.embedding_config = embeddings_manager
     self._underlying = self.embedding_config.get_model_handler()
+    self._env_vars = getattr(self._underlying, '_env_vars', None) or {}
     self.columns = self.embedding_config.get_columns_to_apply()
+
+  def set_environment_vars(self):
+    self._underlying.set_environment_vars()
 
   def load_model(self):
     model = self._underlying.load_model()

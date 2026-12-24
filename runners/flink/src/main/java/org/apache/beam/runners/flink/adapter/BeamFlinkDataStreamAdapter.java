@@ -212,7 +212,10 @@ public class BeamFlinkDataStreamAdapter {
                       PipelineOptionsTranslation.toProto(pipelineOptions)),
                   pipelineOptions.as(FlinkPipelineOptions.class),
                   env);
-          translator.translate(context, translator.prepareForTranslation(pipelineProto));
+          translator.translate(
+              context,
+              translator.prepareForTranslation(
+                  pipelineProto, pipelineOptions.as(FlinkPipelineOptions.class)));
           return flinkOutputs;
         });
   }

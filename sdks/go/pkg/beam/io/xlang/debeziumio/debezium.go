@@ -80,6 +80,7 @@ type readFromDebeziumSchema struct {
 	StartOffset          []string
 	OffsetStoragePath    *string
 	FullMetadata         *bool
+	SchemaChangeEvents   *bool
 }
 
 type debeziumConfig struct {
@@ -205,6 +206,27 @@ func FullMetadata() readOption {
 	return func(cfg *debeziumConfig) {
 		b := true
 		cfg.readSchema.FullMetadata = &b
+	}
+}
+
+// SchemaChangeEvents adds databaseName, schemaName, ddl, ts_ms and tableChanges
+// to the schema change records that the MySQL, Oracle, SQL Server and Db2
+// connectors emit, including during the initial snapshot. MySQL and Oracle
+// emit one for each DDL statement they capture. SQL Server and Db2 only emit a
+// CREATE or ALTER when a table's CDC capture instance is added or replaced,
+// and never a DROP. They don't capture the DDL statement, so their ddl is null
+// for snapshot records and "N/A" for live changes. The records keep metadata,
+// before and after. Debezium emits these records unless
+// include.schema.changes=false.
+//
+// Example:
+//
+//	debeziumio.Read(s, username, password, host, port, debeziumio.MySQL,
+//	                reflectx.String, debeziumio.SchemaChangeEvents())
+func SchemaChangeEvents() readOption {
+	return func(cfg *debeziumConfig) {
+		b := true
+		cfg.readSchema.SchemaChangeEvents = &b
 	}
 }
 

@@ -22,15 +22,22 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from parameterized import parameterized
 
+import apache_beam as beam
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
+from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.util import assert_that
+from apache_beam.testing.util import equal_to
 
 # pylint: disable=ungrouped-imports
 try:
   from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchEnrichmentHandler
   from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchParameters
+  from apache_beam.ml.rag.enrichment.bigquery_vector_search import join_fn
+  from apache_beam.transforms.enrichment import Enrichment
 except ImportError:
   raise unittest.SkipTest('BigQuery dependencies not installed')
 
@@ -278,6 +285,120 @@ class MetadataRestrictionTemplateTest(unittest.TestCase):
     params = _params(lambda item: f"price >= {item.metadata['p']}")
     self.assertEqual(
         params._format_restrict(_item(metadata={'p': 5})), 'price >= 5')
+
+
+def _items_with_shared_metadata(unused_element):
+  metadata = {'source': 'doc'}
+  return [_item(str(i), metadata=metadata, value=float(i)) for i in range(3)]
+
+
+class BigQueryVectorSearchJoinTest(unittest.TestCase):
+  @parameterized.expand([(metadata, search_result) for metadata in ({}, {
+      'source': 'doc'
+  }, {
+      'source': 'doc', 'enrichment_data': {
+          'previous': True
+      }
+  }) for search_result in ({}, {
+      'id': 'query', 'chunks': [{
+          'content': 'neighbor'
+      }]
+  })])
+  def test_join_fn_preserves_input(self, metadata, search_result):
+    metadata = dict(metadata)
+    original_metadata = dict(metadata)
+    item = EmbeddableItem(
+        id='query',
+        content=Content(text='question', image=b'image'),
+        index=7,
+        embedding=Embedding(
+            dense_embedding=[0.1, 0.2], sparse_embedding=([1, 3], [0.4, 0.6])),
+        metadata=metadata)
+
+    joined = join_fn(item, search_result)
+
+    self.assertEqual(
+        joined.metadata, {
+            **original_metadata, 'enrichment_data': search_result
+        })
+    self.assertIsNot(joined, item)
+    self.assertIsNot(joined.metadata, metadata)
+    self.assertIs(item.metadata, metadata)
+    self.assertEqual(item.metadata, original_metadata)
+    self.assertEqual(joined.id, item.id)
+    self.assertEqual(joined.index, item.index)
+    self.assertEqual(joined.content, item.content)
+    self.assertEqual(joined.embedding, item.embedding)
+
+  def test_join_fn_shared_metadata(self):
+    items = _items_with_shared_metadata(None)
+    search_results = [{
+        'id': item.id, 'chunks': [{
+            'content': f'neighbor-{item.id}'
+        }]
+    } for item in items]
+
+    joined = [
+        join_fn(item, result) for item, result in zip(items, search_results)
+    ]
+
+    self.assertEqual([item.metadata['enrichment_data'] for item in joined],
+                     search_results)
+    self.assertEqual(items[0].metadata, {'source': 'doc'})
+    for i, item in enumerate(joined):
+      self.assertIsNot(item.metadata, items[i].metadata)
+      for other in joined[i + 1:]:
+        self.assertIsNot(item.metadata, other.metadata)
+
+  def test_join_fn_repeated_enrichment(self):
+    item = EmbeddableItem(
+        content=Content(text='question'), metadata={'source': 'doc'})
+    first_result = {'id': 'query', 'chunks': []}
+
+    first = join_fn(item, first_result)
+    join_fn(item, {})
+    join_fn(first, {})
+
+    self.assertEqual(item.metadata, {'source': 'doc'})
+    self.assertEqual(
+        first.metadata, {
+            'source': 'doc', 'enrichment_data': first_result
+        })
+
+  @mock.patch(
+      'apache_beam.ml.rag.enrichment.bigquery_vector_search.bigquery.Client')
+  def test_enrichment_with_shared_metadata_direct_runner(self, client_class):
+    client_class.return_value.query.return_value.result.return_value = [
+        _FakeRow(idx=i, chunks=[{
+            'content': f'neighbor-{i}'
+        }]) for i in range(3)
+    ]
+    handler = BigQueryVectorSearchEnrichmentHandler(
+        _params(), min_batch_size=3, max_batch_size=3)
+    expected = [(
+        item.id,
+        {
+            'source': 'doc',
+            'enrichment_data': {
+                'id': item.id, 'chunks': [{
+                    'content': f'neighbor-{item.id}'
+                }]
+            }
+        }) for item in _items_with_shared_metadata(None)]
+
+    # Create aliases on the worker, then retain all joins in a downstream batch.
+    # Serializing each item before enrichment could hide metadata aliasing.
+    # Keep client patches in process and avoid runner auto-selection of Prism.
+    with TestPipeline(runner='BundleBasedDirectRunner') as pipeline:
+      actual = (
+          pipeline
+          | beam.Create([None])
+          | beam.FlatMap(_items_with_shared_metadata)
+          | Enrichment(handler)
+          | beam.BatchElements(min_batch_size=3, max_batch_size=3)
+          | beam.FlatMap(
+              lambda batch: [(item.id, item.metadata) for item in batch]))
+      assert_that(actual, equal_to(expected))
 
 
 if __name__ == '__main__':

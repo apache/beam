@@ -69,6 +69,7 @@ class AsyncWrapper(beam.DoFn):
   # value.
   _event_loop: Optional[asyncio.AbstractEventLoop] = None
   _event_loop_thread: Optional[threading.Thread] = None
+  _stopping_event_loop_thread: Optional[threading.Thread] = None
   _loop_started: Optional[threading.Event] = None
   _processing_elements = {}
   _items_in_buffer = {}
@@ -152,8 +153,16 @@ class AsyncWrapper(beam.DoFn):
     asyncio.set_event_loop(loop)
     AsyncWrapper._event_loop = loop
     AsyncWrapper._loop_started.set()
-    loop.run_forever()
-    loop.close()
+    try:
+      loop.run_forever()
+    finally:
+      pending = asyncio.all_tasks(loop)
+      for task in pending:
+        task.cancel()
+      if pending:
+        loop.run_until_complete(
+            asyncio.gather(*pending, return_exceptions=True))
+      loop.close()
 
   @staticmethod
   def reset_state():
@@ -164,6 +173,9 @@ class AsyncWrapper(beam.DoFn):
             AsyncWrapper._event_loop.stop)
       if AsyncWrapper._event_loop_thread:
         event_loop_thread_to_join = AsyncWrapper._event_loop_thread
+        AsyncWrapper._stopping_event_loop_thread = event_loop_thread_to_join
+      elif AsyncWrapper._stopping_event_loop_thread:
+        event_loop_thread_to_join = AsyncWrapper._stopping_event_loop_thread
 
       AsyncWrapper._event_loop = None
       AsyncWrapper._event_loop_thread = None
@@ -178,6 +190,9 @@ class AsyncWrapper(beam.DoFn):
     # event loop thread, resulting in a deadlock.
     if event_loop_thread_to_join:
       event_loop_thread_to_join.join()
+      with AsyncWrapper._lock:
+        if AsyncWrapper._stopping_event_loop_thread is event_loop_thread_to_join:
+          AsyncWrapper._stopping_event_loop_thread = None
 
     # We must acquire and shut down the thread pools outside of the lock block.
     # If shutdown(wait=True) is called inside the lock, the caller blocks holding
@@ -216,12 +231,29 @@ class AsyncWrapper(beam.DoFn):
   def teardown(self):
     """Waits for this instance's work before tearing down the wrapped dofn."""
     if self._use_asyncio:
-      # setup() starts the loop and reset_state() stops it. Without a loop, no
-      # work of this instance can still be running.
-      event_loop = AsyncWrapper._event_loop
-      if event_loop is not None:
-        asyncio.run_coroutine_threadsafe(
-            self._wait_for_async_tasks(), event_loop).result()
+      wait_future = None
+      event_loop_thread = None
+      with AsyncWrapper._lock:
+        event_loop = AsyncWrapper._event_loop
+        if event_loop is not None:
+          event_loop_thread = AsyncWrapper._event_loop_thread
+          wait_future = asyncio.run_coroutine_threadsafe(
+              self._wait_for_async_tasks(), event_loop)
+        else:
+          event_loop_thread = AsyncWrapper._stopping_event_loop_thread
+      if wait_future is not None:
+        try:
+          wait_future.result()
+        except CancelledError:
+          # The event loop was stopped concurrently (e.g., via reset_state()).
+          # Wait for the loop thread to finish draining cancelled tasks before
+          # tearing down the wrapped DoFn.
+          if (event_loop_thread is not None and
+              threading.current_thread() is not event_loop_thread):
+            event_loop_thread.join()
+      elif (event_loop_thread is not None and
+            threading.current_thread() is not event_loop_thread):
+        event_loop_thread.join()
     else:
       with AsyncWrapper._lock:
         pending_futures = list(self._pending_futures)

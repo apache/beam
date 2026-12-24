@@ -68,8 +68,8 @@ from apache_beam.typehints.typehints import normalize
 # implementations.
 __all__ = []
 
-# Name for a valueless field-level option which, when present, indicates that
-# a field should map to an index in the Beam DataFrame API.
+# Name for a boolean field-level option which, when truthy (or legacy None),
+# indicates that a field should map to an index in the Beam DataFrame API.
 INDEX_OPTION_NAME = 'beam:dataframe:index'
 
 # Generate type map (presented visually in the docstring)
@@ -170,11 +170,14 @@ class DataFrameBatchConverter(BatchConverter):
             "https://beam.apache.org/documentation/programming-guide/#schemas) "
             "for batch type pd.DataFrame")
 
-    index_columns = [
-        field_name
-        for (field_name, field_options) in element_type._field_options.items()
-        if any(key == INDEX_OPTION_NAME for key, value in field_options)
-    ]
+    index_columns = []
+    for field_name, _ in element_type._fields:
+      index_values = [
+          value for key, value in element_type.field_options(field_name)
+          if key == INDEX_OPTION_NAME
+      ]
+      if index_values and (index_values[-1] is None or bool(index_values[-1])):
+        index_columns.append(field_name)
 
     if index_columns:
       return DataFrameBatchConverterKeepIndex(element_type, index_columns)
@@ -218,7 +221,7 @@ class DataFrameBatchConverterDropIndex(DataFrameBatchConverter):
   When exploding a DataFrame into Rows, the index will be dropped.
   """
   def _get_series(self, batch: pd.DataFrame):
-    return [batch[column] for column in batch.columns]
+    return [batch[column] for column in self._columns]
 
   def produce_batch(self, elements):
     batch = pd.DataFrame.from_records(elements, columns=self._columns)
@@ -233,17 +236,31 @@ class DataFrameBatchConverterKeepIndex(DataFrameBatchConverter):
   """A DataFrameBatchConverter that preserves the DataFrame index.
 
   This is tracked via options on the Beam schema. Each field in the schema that
-  should map to the index is tagged in an option with name 'dataframe:index'.
+  should map to the index is tagged with the 'beam:dataframe:index' option set
+  to boolean True (or legacy None).
   """
   def __init__(self, element_type: RowTypeConstraint, index_columns: List[Any]):
     super().__init__(element_type)
     self._index_columns = index_columns
 
+  def _equality_key(self):
+    return (
+        type(self),
+        self._element_type,
+        self._batch_type,
+        tuple(self._index_columns),
+    )
+
   def _get_series(self, batch: pd.DataFrame):
     assert list(batch.index.names) == self._index_columns
+    index_levels = {
+        name: batch.index.get_level_values(i)
+        for i, name in enumerate(batch.index.names)
+    }
     return [
-        batch.index.get_level_values(i) for i in range(len(batch.index.names))
-    ] + [batch[column] for column in batch.columns]
+        index_levels[column] if column in index_levels else batch[column]
+        for column in self._columns
+    ]
 
   def produce_batch(self, elements):
     # Note from_records has an index= parameter
@@ -261,7 +278,7 @@ class SeriesBatchConverter(BatchConverter):
       element_type: type,
       dtype,
   ):
-    super().__init__(pd.DataFrame, element_type)
+    super().__init__(pd.Series, element_type)
     self._dtype = dtype
 
     if is_nullable(element_type):
