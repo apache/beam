@@ -43,7 +43,11 @@ type jarGetter struct {
 	jarCache   string
 }
 
-var defaultJarGetter = newJarGetter()
+var (
+	defaultJarGetter = newJarGetter()
+	userHomeDir      = os.UserHomeDir
+	currentUser      = user.Current
+)
 
 const (
 	apacheRepository = url("https://repo.maven.apache.org/maven2")
@@ -53,9 +57,32 @@ const (
 )
 
 func newJarGetter() *jarGetter {
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
-	return &jarGetter{repository: apacheRepository, groupID: beamGroupID, jarCache: cacheDir}
+	return &jarGetter{repository: apacheRepository, groupID: beamGroupID}
+}
+
+func defaultJarCacheDir() (string, error) {
+	homeDir, homeErr := userHomeDir()
+	if homeErr == nil && homeDir != "" {
+		return filepath.Join(homeDir, jarCache[2:]), nil
+	}
+	usr, userErr := currentUser()
+	if userErr == nil && usr != nil && usr.HomeDir != "" {
+		return filepath.Join(usr.HomeDir, jarCache[2:]), nil
+	}
+	if userErr == nil {
+		userErr = errors.New("current user has empty home directory")
+	}
+	if homeErr != nil {
+		return "", fmt.Errorf("unable to determine user home directory: %w; %w", homeErr, userErr)
+	}
+	return "", fmt.Errorf("unable to determine user home directory: %w", userErr)
+}
+
+func (j *jarGetter) getCacheDir() (string, error) {
+	if j.jarCache != "" {
+		return j.jarCache, nil
+	}
+	return defaultJarCacheDir()
 }
 
 // GetDefaultRepositoryURL returns the current target URL for the defaultJarGetter,
@@ -99,8 +126,10 @@ func expandJar(jar string) string {
 
 func getLocalJar(url string) (string, error) {
 	jarName := path.Base(url)
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
+	cacheDir, err := defaultJarCacheDir()
+	if err != nil {
+		return "", err
+	}
 	jarPath := filepath.Join(cacheDir, jarName)
 
 	if jarExists(jarPath) {
@@ -258,8 +287,10 @@ func packJar(source, dest string) error {
 // MakeJar fetches additional classpath JARs and adds it to the classpath of
 // main JAR file and compiles a fresh JAR.
 func MakeJar(mainJar string, classpath string) (string, error) {
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
+	cacheDir, err := defaultJarCacheDir()
+	if err != nil {
+		return "", err
+	}
 
 	// fetch jars required in classpath
 	classpaths := strings.Split(classpath, " ")
@@ -347,12 +378,17 @@ func (j *jarGetter) getJar(gradleTarget, version string) (string, error) {
 	strippedTarget := dropEndOfGradleTarget(gradleTarget)
 	fullURL, jarName := j.getURLForBeamJar(strippedTarget, version)
 
-	err := os.MkdirAll(j.jarCache, 0700)
+	cacheDir, err := j.getCacheDir()
 	if err != nil {
 		return "", err
 	}
 
-	jarPath := filepath.Join(j.jarCache, jarName)
+	err = os.MkdirAll(cacheDir, 0700)
+	if err != nil {
+		return "", err
+	}
+
+	jarPath := filepath.Join(cacheDir, jarName)
 
 	if jarExists(jarPath) {
 		return jarPath, nil
