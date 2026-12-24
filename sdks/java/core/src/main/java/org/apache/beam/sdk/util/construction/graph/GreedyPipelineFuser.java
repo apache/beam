@@ -61,10 +61,10 @@ public class GreedyPipelineFuser {
   private final QueryablePipeline pipeline;
   private final FusedPipeline fusedPipeline;
 
-  private GreedyPipelineFuser(Pipeline p) {
+  private GreedyPipelineFuser(Pipeline p, boolean breakBeforeStableInput) {
     // Validate that the original pipeline is well-formed.
     PipelineValidator.validate(p);
-    this.pipeline = QueryablePipeline.forPrimitivesIn(p.getComponents());
+    this.pipeline = QueryablePipeline.forPrimitivesIn(p.getComponents(), breakBeforeStableInput);
     Set<PipelineNode.PTransformNode> unfusedRootNodes = new LinkedHashSet<>();
     NavigableSet<CollectionConsumer> rootConsumers = new TreeSet<>();
     for (PipelineNode.PTransformNode pTransformNode : pipeline.getRootTransforms()) {
@@ -87,7 +87,19 @@ public class GreedyPipelineFuser {
    * must be rooted at Impulse, or other runner-executed primitive transforms.
    */
   public static FusedPipeline fuse(Pipeline p) {
-    return new GreedyPipelineFuser(p).fusedPipeline;
+    return fuse(p, false);
+  }
+
+  /**
+   * Fuses a {@link Pipeline} into a collection of {@link ExecutableStage ExecutableStages}.
+   *
+   * <p>If {@code breakBeforeStableInput} is true, a ParDo that requires stable input is never fused
+   * into the stage that produces its input, and never shares a stage with other consumers of its
+   * input. It always starts a stage of its own, which reads a materialized PCollection. Otherwise
+   * this is the same as {@link #fuse(Pipeline)}.
+   */
+  public static FusedPipeline fuse(Pipeline p, boolean breakBeforeStableInput) {
+    return new GreedyPipelineFuser(p, breakBeforeStableInput).fusedPipeline;
   }
 
   /**
@@ -348,6 +360,17 @@ public class GreedyPipelineFuser {
   private ExecutableStage fuseSiblings(Set<CollectionConsumer> mutuallyCompatible) {
     PipelineNode.PCollectionNode rootCollection =
         mutuallyCompatible.iterator().next().consumedCollection();
+    if (pipeline.breakBeforeStableInput()) {
+      for (CollectionConsumer sibling : mutuallyCompatible) {
+        if (GreedyPCollectionFusers.requiresStableInput(sibling.consumingTransform())) {
+          LOG.info(
+              "{} requires stable input, so it starts its own stage, which reads the materialized"
+                  + " PCollection {}.",
+              sibling.consumingTransform().getTransform().getUniqueName(),
+              rootCollection.getId());
+        }
+      }
+    }
     return GreedyStageFuser.forGrpcPortRead(
         pipeline,
         rootCollection,

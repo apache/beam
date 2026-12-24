@@ -115,11 +115,14 @@ public class JobServerDriverTest {
       assertThat(response.getArtifactStagingEndpoint().getUrl(), is(expectedArtifactUrl));
       assertTrue(acceptsConnections(bindAddress, artifactPort));
     } finally {
-      if (channel != null) {
-        channel.shutdownNow();
-        channel.awaitTermination(5, TimeUnit.SECONDS);
+      try {
+        if (channel != null) {
+          channel.shutdownNow();
+          channel.awaitTermination(5, TimeUnit.SECONDS);
+        }
+      } finally {
+        driver.stop();
       }
-      driver.stop();
     }
   }
 

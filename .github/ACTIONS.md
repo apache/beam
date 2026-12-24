@@ -23,13 +23,13 @@ According to GitHub Docs, we can define a GitHub-hosted runner and a self-hosted
 
 ## Apache Beam GitHub Actions
 
-Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run in Ubuntu and Windows run in self-hosted runners, except for those that runs on MacOS and the `Monitor Self-Hosted Runners Status` workflow that monitors our GCP self-hosted runners.
+Currently, we have both GitHub-hosted and self-hosted runners for running the GitHub Actions workflows, hosted on Google Cloud Platform(GCP) Virtual Machines and Google Kubernetes Engine(GKE). The majority of our workflows that run on Ubuntu run on self-hosted runners, while MacOS and Windows workflows run on GitHub-hosted runners.
 
 ### Getting Started with self-hosted runners
 * Refer to [this README](./gh-actions-self-hosted-runners/README.md) for the steps for creating your own self-hosted runners for testing your workflows.
 * Depending on your workflow's needs, it must specify the following `runs-on` tags to run in the specified operating system:
-  * Ubuntu 24.04 self-hosted runner: `[self-hosted, ubuntu-24.04, main]` (also `small`, `highmem`, or `highmem22` pool labels as needed)
-  * Windows Server 2019 self-hosted runner: `[self-hosted, windows-server-2019]`
+  * Ubuntu 24.04 self-hosted runner: `[self-hosted, ubuntu-24.04, main]` (also `small`, `highmem`, or `highmem22` pool labels as needed; always include an explicit pool label and never use bare `self-hosted`. The `release` pool is restricted exclusively to allowlisted release artifact-building/publishing workflows.)
+  * Windows GitHub-hosted runner: `windows-latest`
   * MacOS GitHub-hosted runner: `macos-latest`
 * Every workflow that tests the source code needs to have the workflow trigger `pull_request`.
 * The workflow must have set read permissions for all the available scopes and jobs: `permissions: read-all`. It must be set at the top of the `jobs` directive.
@@ -42,7 +42,7 @@ Currently, we have both GitHub-hosted and self-hosted runners for running the Gi
 ```
 * You can find the GitHub-hosted runner installations in the following links:
   * [Ubuntu-24.04](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md#installed-apt-packages)
-  * [Windows-2019](https://github.com/actions/runner-images/blob/main/images/win/Windows2019-Readme.md)
+  * [Windows-2025](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md)
 
 #### GitHub Actions Example
 ```yaml
