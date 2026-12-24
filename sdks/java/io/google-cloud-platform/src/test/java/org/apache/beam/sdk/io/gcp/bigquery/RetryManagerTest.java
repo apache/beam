@@ -224,4 +224,63 @@ public class RetryManagerTest {
           assertEquals(1, c.numFailed);
         });
   }
+
+  @Test
+  public void testPipelinedAddAndRunResetsBackoffAcrossOperations() throws Exception {
+    // maxRetries=2: if backoff were NOT reset on operation success, 4 sequential operations each
+    // failing once transiently would exhaust the 2-retry budget on the 3rd operation.
+    MetricName metricName = MetricName.named("TEST_NAMESPACE", "THROTTLED_COUNTER");
+    CounterCell throttleTimeCounter = new CounterCell(metricName);
+    RetryManager<String, RetryManagerTest.Context> retryManager =
+        new RetryManager<>(Duration.millis(1), Duration.millis(1), 2, throttleTimeCounter);
+
+    List<Context> contexts = Lists.newArrayList();
+    for (int i = 0; i < 4; ++i) {
+      Context context = new Context();
+      contexts.add(context);
+      String value = "ok-" + i;
+      retryManager.addAndRunOperation(
+          c -> {
+            ++c.numStarted;
+            if (c.numStarted == 1) {
+              return ApiFutures.immediateFailedFuture(new RuntimeException("transient"));
+            }
+            return ApiFutures.immediateFuture(value);
+          },
+          cs -> {
+            cs.forEach(c -> ++c.numFailed);
+            return RetryType.RETRY_ALL_OPERATIONS;
+          },
+          c -> ++c.numSucceeded,
+          context);
+      assertEquals(1, retryManager.getRemainingOperationCount());
+      retryManager.awaitHead();
+      assertEquals(0, retryManager.getRemainingOperationCount());
+    }
+    // Also exercise drainCompleted() once an immediate future callback has completed.
+    Context drainCtx = new Context();
+    retryManager.addAndRunOperation(
+        c -> {
+          ++c.numStarted;
+          return ApiFutures.immediateFuture("drain-ok");
+        },
+        cs -> RetryType.DONT_RETRY,
+        c -> ++c.numSucceeded,
+        drainCtx);
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (!retryManager.isHeadDone() && System.nanoTime() < deadline) {
+      Thread.sleep(1);
+    }
+    retryManager.drainCompleted();
+    assertEquals(0, retryManager.getRemainingOperationCount());
+    assertEquals(1, drainCtx.numSucceeded);
+
+    retryManager.await();
+    for (Context c : contexts) {
+      assertEquals(2, c.numStarted);
+      assertEquals(1, c.numFailed);
+      assertEquals(1, c.numSucceeded);
+    }
+    assertEquals(4L, (long) throttleTimeCounter.getCumulative());
+  }
 }
