@@ -245,17 +245,11 @@ func (t *TriggerAfterAll) shouldFire(state *StateData) bool {
 }
 
 func (t *TriggerAfterAll) onFire(state *StateData) {
-	unfinished := false
-	for _, sub := range t.SubTriggers {
-		if sub.shouldFire(state) {
-			sub.onFire(state)
-		}
-		if !state.getTriggerState(sub).finished {
-			unfinished = true
-		}
-	}
-	if unfinished {
+	if !t.shouldFire(state) {
 		return
+	}
+	for _, sub := range t.SubTriggers {
+		sub.onFire(state)
 	}
 	triggerClearAndFinish(t, state)
 }

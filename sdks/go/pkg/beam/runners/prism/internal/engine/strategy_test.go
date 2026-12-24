@@ -337,6 +337,41 @@ func TestTriggers_isReady(t *testing.T) {
 				{triggerInput{newElementCount: 1}, false},
 			},
 		}, {
+			name: "repeated_afterAll_2_repeated_1",
+			trig: &TriggerRepeatedly{&TriggerAfterAll{
+				SubTriggers: []Trigger{
+					&TriggerElementCount{2},
+					&TriggerRepeatedly{&TriggerElementCount{1}}, // Never finishes.
+				},
+			}},
+			inputs: []io{
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, true}, // Both are ready, so fire and finish.
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, true}, // Reset by the outer Repeatedly.
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, true},
+			},
+		}, {
+			name: "afterEach_afterAll_2_repeated_1_count_3",
+			trig: &TriggerAfterEach{
+				SubTriggers: []Trigger{
+					&TriggerAfterAll{SubTriggers: []Trigger{
+						&TriggerElementCount{2},
+						&TriggerRepeatedly{&TriggerElementCount{1}},
+					}},
+					&TriggerElementCount{3},
+				},
+			},
+			inputs: []io{
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, true}, // AfterAll fires and finishes.
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, false},
+				{triggerInput{newElementCount: 1}, true}, // AfterEach moved on to ElmCount 3.
+				{triggerInput{newElementCount: 1}, false},
+			},
+		}, {
 			name: "repeated_orFinally_2_7",
 			trig: &TriggerRepeatedly{&TriggerOrFinally{
 				Main:    &TriggerElementCount{2},
