@@ -88,6 +88,8 @@
 
 ## I/Os
 
+* (Go) Added optional positional reads for local, in-memory, GCS, and S3 filesystems through `SeekableOpener` and `fileio.ReadableFile.OpenSeekable` ([#39176](https://github.com/apache/beam/issues/39176)).
+
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).
