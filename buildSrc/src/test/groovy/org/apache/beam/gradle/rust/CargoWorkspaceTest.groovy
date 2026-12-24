@@ -135,6 +135,30 @@ class CargoWorkspaceTest {
             ]
           },
           {
+            "id": "path+file:///ws/ffi-cdylib#crate-cdylib@0.1.0",
+            "name": "crate-cdylib",
+            "manifest_path": "/ws/ffi-cdylib/Cargo.toml",
+            "targets": [
+              { "kind": ["cdylib", "staticlib", "dylib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "path+file:///ws/ffi-hybrid#crate-hybrid@0.1.0",
+            "name": "crate-hybrid",
+            "manifest_path": "/ws/ffi-hybrid/Cargo.toml",
+            "targets": [
+              { "kind": ["cdylib", "rlib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "path+file:///ws/example-lib#crate-example@0.1.0",
+            "name": "crate-example",
+            "manifest_path": "/ws/example-lib/Cargo.toml",
+            "targets": [
+              { "kind": ["example"], "crate_types": ["rlib"], "doctest": true }
+            ]
+          },
+          {
             "id": "path+file:///ws/no-parent#crate-orphan@0.1.0",
             "name": "crate-orphan",
             "manifest_path": "Cargo.toml",
@@ -156,23 +180,31 @@ class CargoWorkspaceTest {
           "path+file:///ws/lib-disabled#crate-nodoc@0.1.0",
           "path+file:///ws/lib-default#crate-lib@0.1.0",
           "path+file:///ws/macro#crate-macro@0.1.0",
+          "path+file:///ws/ffi-cdylib#crate-cdylib@0.1.0",
+          "path+file:///ws/ffi-hybrid#crate-hybrid@0.1.0",
+          "path+file:///ws/example-lib#crate-example@0.1.0",
           "path+file:///ws/no-parent#crate-orphan@0.1.0"
         ]
       }
     '''
 
     CargoWorkspace ws = CargoWorkspace.fromMetadataJson(json)
-    assertEquals(['crate-bin', 'crate-lib', 'crate-macro', 'crate-nodoc'], ws.packages)
+    assertEquals(
+        ['crate-bin', 'crate-cdylib', 'crate-example', 'crate-hybrid', 'crate-lib', 'crate-macro', 'crate-nodoc'],
+        ws.packages)
     assertEquals(new File('/ws/lib-default'), ws.crateDir['crate-lib'])
     assertFalse(ws.crateDir.containsKey('external-dep'))
     assertFalse(ws.crateDir.containsKey('crate-orphan'))
     assertFalse(ws.hasDoctests('crate-orphan'))
     assertTrue(ws.hasDoctests('crate-lib'))
     assertTrue(ws.hasDoctests('crate-macro'))
+    assertTrue(ws.hasDoctests('crate-hybrid'))
+    assertFalse(ws.hasDoctests('crate-cdylib'))
+    assertFalse(ws.hasDoctests('crate-example'))
     assertFalse(ws.hasDoctests('crate-nodoc'))
     assertFalse(ws.hasDoctests('crate-bin'))
-    assertTrue(ws.hasAnyDoctests(['crate-macro']))
-    assertFalse(ws.hasAnyDoctests(['crate-lib', 'crate-macro']))
+    assertTrue(ws.hasAnyDoctests(['crate-macro', 'crate-hybrid']))
+    assertFalse(ws.hasAnyDoctests(['crate-lib', 'crate-macro', 'crate-hybrid']))
   }
 
   @Test

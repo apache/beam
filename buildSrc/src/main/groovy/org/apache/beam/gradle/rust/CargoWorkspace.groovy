@@ -37,6 +37,10 @@ import org.gradle.process.ExecSpec
 @CompileStatic
 class CargoWorkspace {
 
+  /** Target kinds that {@code cargo test --doc} runs, matching Cargo's {@code Target::doctestable()}. */
+  private static final Set<String> DOCTESTABLE_TARGET_KINDS =
+      Collections.unmodifiableSet(['lib', 'rlib', 'proc-macro'] as Set<String>)
+
   /** The directory of each member crate, by package name. */
   final Map<String, File> crateDir
   /** Member package names in sorted order. */
@@ -86,8 +90,7 @@ class CargoWorkspace {
     return fromMetadataJson(stdoutBuf.toString('UTF-8'))
   }
 
-  /** Parses {@code cargo metadata --no-deps --format-version 1} JSON into a {@link CargoWorkspace}. */
-  static CargoWorkspace fromMetadataJson(String rawJson) {
+  private static Map<?, ?> parseRootObject(String rawJson) {
     if (rawJson == null || rawJson.trim().isEmpty()) {
       throw new GradleException('Failed to parse cargo metadata JSON: empty output')
     }
@@ -100,13 +103,35 @@ class CargoWorkspace {
     if (!(parsed instanceof Map)) {
       throw new GradleException('Unexpected cargo metadata JSON: expected a JSON object')
     }
-    Map<?, ?> root = (Map<?, ?>) parsed
-    Set<String> memberIds = null
-    if (root['workspace_members'] instanceof List) {
-      memberIds = ((List<?>) root['workspace_members'])
-          .findAll { Object id -> id != null }
-          .collect { Object id -> id.toString() } as Set<String>
+    return (Map<?, ?>) parsed
+  }
+
+  private static List<String> asStringList(Object raw) {
+    if (!(raw instanceof List)) {
+      return Collections.emptyList()
     }
+    return ((List<?>) raw)
+        .findAll { Object item -> item != null }
+        .collect { Object item -> item.toString() }
+  }
+
+  private static boolean isDoctestableTarget(Object rawTarget) {
+    if (!(rawTarget instanceof Map)) {
+      return false
+    }
+    Map<?, ?> target = (Map<?, ?>) rawTarget
+    if (Boolean.TRUE != target['doctest']) {
+      return false
+    }
+    return asStringList(target['kind']).any { String kind -> kind in DOCTESTABLE_TARGET_KINDS }
+  }
+
+  /** Parses {@code cargo metadata --no-deps --format-version 1} JSON into a {@link CargoWorkspace}. */
+  static CargoWorkspace fromMetadataJson(String rawJson) {
+    Map<?, ?> root = parseRootObject(rawJson)
+    Set<String> memberIds = root['workspace_members'] instanceof List
+        ? new LinkedHashSet<String>(asStringList(root['workspace_members']))
+        : null
     List<?> rawPackages = root['packages'] instanceof List
         ? (List<?>) root['packages']
         : Collections.emptyList()
@@ -134,10 +159,7 @@ class CargoWorkspace {
       List<?> targets = pkg['targets'] instanceof List
           ? (List<?>) pkg['targets']
           : Collections.emptyList()
-      boolean hasDoc = targets.any { Object t ->
-        t instanceof Map && Boolean.TRUE == ((Map<?, ?>) t)['doctest']
-      }
-      if (hasDoc) {
+      if (targets.any { Object t -> isDoctestableTarget(t) }) {
         doctests.add(name)
       }
     }

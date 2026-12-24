@@ -43,7 +43,7 @@ class RustTestTasksTest {
     assertEquals(Integer.valueOf(1), RustTestTasks.parseTestConcurrency('1'))
     assertEquals(Integer.valueOf(8), RustTestTasks.parseTestConcurrency(' 8 '))
 
-    for (String bad : ['', '   ', '0', '-2', 'abc']) {
+    for (String bad : ['', '   ', '0', '-2', '+2', 'abc', '999999999999']) {
       GradleException e = assertThrows(GradleException) {
         RustTestTasks.parseTestConcurrency(bad)
       }
@@ -148,6 +148,7 @@ class RustTestTasksTest {
     assertTrue(RustTestTasks.shouldRunDoctests(null, null, true, null, failIfLoaded, ['crate-lib']))
     assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, '0', failIfLoaded, []))
     assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, 'abc', failIfLoaded, []))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, '999999999999', failIfLoaded, []))
     assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, '4', failIfLoaded, []))
 
     // Unknown or empty package stays enabled so validateScope reports the error.
