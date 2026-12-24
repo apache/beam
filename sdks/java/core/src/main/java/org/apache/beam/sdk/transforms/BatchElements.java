@@ -242,6 +242,8 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
    * <p>Controls how batch sizes are selected and adapted over time.
    */
   public static final class BatchConfig implements Serializable {
+    private static final long serialVersionUID = 3572006362914944579L;
+
     final int minBatchSize;
     final int maxBatchSize;
     final double targetBatchOverhead;
@@ -395,6 +397,8 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
   }
 
   static class BatchSizeEstimator implements Serializable {
+    private static final long serialVersionUID = 3155008779513260305L;
+
     private List<long[]> data = new ArrayList<>();
     private final BatchConfig config;
     private @Nullable Integer replayLastBatchSize = null; // null = no replay pending
