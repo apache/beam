@@ -888,7 +888,10 @@ public class StreamingModeExecutionContext
       // work token is reused.
       WindmillStateCache.ForKey cacheForKey =
           stateCache.forKey(
-              getComputationKey(), newWork.getWorkItem().getCacheToken(), getWorkToken());
+              getComputationKey(),
+              newWork.getWorkItem().getCacheToken(),
+              getWorkToken(),
+              newWork.getWorkItem().getIsNewKey());
       this.activeStateReader = newWork.createWindmillStateReader(this::workIsFailed);
       startStepContexts(this.activeStateReader, processingTime, cacheForKey, newWork.watermarks());
     }

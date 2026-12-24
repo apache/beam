@@ -104,6 +104,10 @@ final class CachingStateTable {
     return stateTable.values();
   }
 
+  private boolean isMissingCellKnownEmpty(StateNamespace namespace) {
+    return isNewKey || cache.isMissingCellKnownEmpty(namespace);
+  }
+
   @SuppressWarnings("deprecation")
   private StateTag.StateBinder binderForNamespace(StateNamespace namespace, StateContext<?> c) {
     // Look up state objects in the cache or create new ones if not found.  The state will
@@ -117,7 +121,13 @@ final class CachingStateTable {
 
         @Nullable WindmillBag<T> bag = (WindmillBag<T>) cache.get(namespace, encodedKey);
         if (bag == null) {
-          bag = new WindmillBag<>(namespace, encodedKey, stateFamily, elemCoder, isNewKey);
+          bag =
+              new WindmillBag<>(
+                  namespace,
+                  encodedKey,
+                  stateFamily,
+                  elemCoder,
+                  isMissingCellKnownEmpty(namespace));
         }
         bag.initializeForWorkItem(reader, scopedReadStateSupplier);
         return bag;
@@ -148,7 +158,12 @@ final class CachingStateTable {
           if (result == null) {
             result =
                 new WindmillMap<>(
-                    namespace, encodedKey, stateFamily, keyCoder, valueCoder, isNewKey);
+                    namespace,
+                    encodedKey,
+                    stateFamily,
+                    keyCoder,
+                    valueCoder,
+                    isMissingCellKnownEmpty(namespace));
           }
         }
         result.initializeForWorkItem(reader, scopedReadStateSupplier);
@@ -166,7 +181,12 @@ final class CachingStateTable {
         if (result == null) {
           result =
               new WindmillMultimap<>(
-                  namespace, encodedKey, stateFamily, keyCoder, valueCoder, isNewKey);
+                  namespace,
+                  encodedKey,
+                  stateFamily,
+                  keyCoder,
+                  valueCoder,
+                  isMissingCellKnownEmpty(namespace));
         }
         result.initializeForWorkItem(reader, scopedReadStateSupplier);
         return result;
@@ -185,7 +205,12 @@ final class CachingStateTable {
         if (result == null) {
           result =
               new WindmillOrderedList<>(
-                  namespace, encodedKey, specOrInternalTag, stateFamily, elemCoder, isNewKey);
+                  namespace,
+                  encodedKey,
+                  specOrInternalTag,
+                  stateFamily,
+                  elemCoder,
+                  isMissingCellKnownEmpty(namespace));
         }
 
         result.initializeForWorkItem(
@@ -207,7 +232,11 @@ final class CachingStateTable {
         if (result == null) {
           result =
               new WindmillWatermarkHold(
-                  namespace, encodedKey, stateFamily, timestampCombiner, isNewKey);
+                  namespace,
+                  encodedKey,
+                  stateFamily,
+                  timestampCombiner,
+                  isMissingCellKnownEmpty(namespace));
         }
         result.initializeForWorkItem(reader, scopedReadStateSupplier);
         return result;
@@ -254,7 +283,9 @@ final class CachingStateTable {
 
         WindmillValue<T> result = (WindmillValue<T>) cache.get(namespace, encodedKey);
         if (result == null) {
-          result = new WindmillValue<>(namespace, encodedKey, stateFamily, coder, isNewKey);
+          result =
+              new WindmillValue<>(
+                  namespace, encodedKey, stateFamily, coder, isMissingCellKnownEmpty(namespace));
         }
         result.initializeForWorkItem(reader, scopedReadStateSupplier);
         return result;

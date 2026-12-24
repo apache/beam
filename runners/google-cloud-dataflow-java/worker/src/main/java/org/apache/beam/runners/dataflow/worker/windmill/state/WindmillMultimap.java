@@ -79,6 +79,8 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   // propagated to windmill.
   private boolean hasLocalAdditions = false;
   private boolean hasLocalRemovals = false;
+  // Reflects persisted backend emptiness only (updated at construction and in persistDirectly).
+  private boolean knownEmptyInBackend;
 
   WindmillMultimap(
       StateNamespace namespace,
@@ -94,6 +96,26 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     this.valueCoder = valueCoder;
     this.complete = isNewShardingKey;
     this.allKeysKnown = isNewShardingKey;
+    this.knownEmptyInBackend = isNewShardingKey;
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return knownEmptyInBackend;
+  }
+
+  private void recomputeKnownEmptyInBackend() {
+    if (!allKeysKnown) {
+      knownEmptyInBackend = false;
+      return;
+    }
+    for (KeyState ks : keyStateMap.values()) {
+      if (ks.existence == KeyExistence.KNOWN_EXIST) {
+        knownEmptyInBackend = false;
+        return;
+      }
+    }
+    knownEmptyInBackend = true;
   }
 
   private static <K, V> Iterable<Map.Entry<K, V>> unnestCachedEntries(
@@ -173,6 +195,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     if (!cleared && !hasLocalAdditions && !hasLocalRemovals) {
+      recomputeKnownEmptyInBackend();
       updateCache(cache);
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
@@ -236,6 +259,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     hasLocalRemovals = false;
     cleared = false;
 
+    recomputeKnownEmptyInBackend();
     updateCache(cache);
     return commitBuilder.buildPartial();
   }
@@ -252,9 +276,10 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
           it.remove();
           complete = false;
           allKeysKnown = false;
+          knownEmptyInBackend = false;
         }
         if (cacheWeight() - keySize > budget) {
-          cache.remove(namespace, stateKey);
+          cache.remove(namespace, stateKey, knownEmptyInBackend);
           return;
         }
       }

@@ -1034,4 +1034,142 @@ public class WindmillStateCacheTest {
         "Expected heap estimate to reflect String payload bloat: " + bagSample.formatSummary(),
         bagSample.totalHeapBytes > bagSample.totalWeightBytes + 2_000L);
   }
+
+  @Test
+  public void testTrackedNewKeysIsNoOpOnGuavaAndIsNewKeyResetsEntry() {
+    WindmillStateCache defaultCache = WindmillStateCache.builder().setSizeMb(16).build();
+    org.junit.Assert.assertFalse(defaultCache.isTrackedNewKeysEnabled());
+
+    WindmillStateCache trackedCache =
+        WindmillStateCache.builder().setSizeMb(16).setEnableTrackedNewKeys(true).build();
+    assertTrue(trackedCache.isTrackedNewKeysEnabled());
+
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag = new TestStateTag("t");
+    WindmillStateCache.ForKeyAndFamily wi1 =
+        trackedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 1L, true)
+            .forFamily(STATE_FAMILY);
+    org.junit.Assert.assertFalse(wi1.isTrackedKey());
+    org.junit.Assert.assertFalse(wi1.isMissingCellKnownEmpty(ns));
+    wi1.persist();
+    // Default Guava backend does not register sentinel entries.
+    assertEquals(0L, trackedCache.getWeight());
+
+    WindmillStateCache.ForKeyAndFamily wi2 =
+        trackedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 2L, false)
+            .forFamily(STATE_FAMILY);
+    putInCache(wi2, ns, tag, new TestState("v1"), 32L);
+    wi2.persist();
+    assertTrue(trackedCache.getWeight() > 0L);
+
+    // Passing isNewKey=true replaces the ForKey entry and discards prior cached state.
+    WindmillStateCache.ForKeyAndFamily wi3 =
+        trackedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 3L, true)
+            .forFamily(STATE_FAMILY);
+    org.junit.Assert.assertFalse(getFromCache(wi3, ns, tag).isPresent());
+    putInCache(wi3, ns, tag, new TestState("v2"), 32L);
+    wi3.persist();
+
+    // 3-arg remove drops the cached cell on Guava.
+    WindmillStateCache.ForKeyAndFamily wi4 =
+        trackedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 4L, false)
+            .forFamily(STATE_FAMILY);
+    wi4.remove(ns, windmillTagEncoding.stateTag(ns, tag), false);
+    wi4.persist();
+    WindmillStateCache.ForKeyAndFamily wi5 =
+        trackedCache
+            .forComputation(COMPUTATION)
+            .forKey(COMPUTATION_KEY, 1L, 5L, false)
+            .forFamily(STATE_FAMILY);
+    org.junit.Assert.assertFalse(getFromCache(wi5, ns, tag).isPresent());
+  }
+
+  @Test
+  public void testKnownEmptyInBackendAndPlumbingForTrackedKeys() throws Exception {
+    StateNamespace ns = StateNamespaces.global();
+    WindmillStateCache.ForKeyAndFamily mockCache = mock(WindmillStateCache.ForKeyAndFamily.class);
+    org.mockito.Mockito.when(mockCache.getStateFamily()).thenReturn(STATE_FAMILY);
+    org.mockito.Mockito.when(mockCache.isMissingCellKnownEmpty(ns)).thenReturn(true);
+    org.mockito.Mockito.when(mockCache.isCacheHygieneEnabled()).thenReturn(true);
+    org.mockito.Mockito.when(
+            mockCache.getMaxCellCacheBytes(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+        .thenReturn(0L);
+    WindmillStateReader reader = mock(WindmillStateReader.class);
+
+    // CachingStateTable and WindmillCombiningState consult cache.isMissingCellKnownEmpty(ns) when
+    // isNewKey is false.
+    WindmillStateInternals<String> internals =
+        new WindmillStateInternals<>(
+            "k", STATE_FAMILY, reader, false, mockCache, windmillTagEncoding, () -> null);
+    StateTag<ValueState<String>> valTag = StateTags.value("v", StringUtf8Coder.of());
+    org.junit.Assert.assertNull(internals.state(ns, valTag).read());
+    StateTag<org.apache.beam.sdk.state.CombiningState<Integer, int[], Integer>> combTag =
+        StateTags.combiningValueFromInputInternal(
+            "c",
+            org.apache.beam.sdk.coders.VarIntCoder.of(),
+            org.apache.beam.sdk.transforms.Sum.ofIntegers());
+    assertEquals(Integer.valueOf(0), internals.state(ns, combTag).read());
+    org.mockito.Mockito.verifyNoInteractions(reader);
+
+    // WindmillMultimap reports isKnownEmptyInBackend=true when new/empty, and stays false after
+    // budget trimming empties keyStateMap.
+    InternedByteString mmKey = windmillTagEncoding.stateTag(ns, new TestStateTag("mm"));
+    WindmillMultimap<String, String> mm =
+        new WindmillMultimap<>(
+            ns, mmKey, STATE_FAMILY, StringUtf8Coder.of(), StringUtf8Coder.of(), true);
+    assertTrue(mm.isKnownEmptyInBackend());
+    mm.initializeForWorkItem(reader, () -> null);
+    mm.put("k", "val");
+    mm.persist(mockCache).get();
+    org.junit.Assert.assertFalse(mm.isKnownEmptyInBackend());
+    org.mockito.Mockito.verify(mockCache)
+        .put(
+            org.mockito.ArgumentMatchers.eq(ns),
+            org.mockito.ArgumentMatchers.eq(mmKey),
+            org.mockito.ArgumentMatchers.eq(mm),
+            org.mockito.ArgumentMatchers.anyLong());
+
+    // WindmillMap, WindmillMapViaMultimap, and WindmillSet reflect persisted emptiness.
+    InternedByteString mapKey = windmillTagEncoding.stateTag(ns, new TestStateTag("m"));
+    WindmillMap<String, Boolean> map =
+        new WindmillMap<>(
+            ns,
+            mapKey,
+            STATE_FAMILY,
+            StringUtf8Coder.of(),
+            org.apache.beam.sdk.coders.BooleanCoder.of(),
+            true);
+    assertTrue(map.isKnownEmptyInBackend());
+    WindmillMapViaMultimap<String, String> mvmm = new WindmillMapViaMultimap<>(mm);
+    org.junit.Assert.assertFalse(mvmm.isKnownEmptyInBackend());
+    WindmillSet<String> set = new WindmillSet<>(map);
+    assertTrue(set.isKnownEmptyInBackend());
+    map.initializeForWorkItem(reader, () -> null);
+    map.put("k", Boolean.TRUE);
+    map.persist(mockCache).get();
+    org.junit.Assert.assertFalse(map.isKnownEmptyInBackend());
+    org.junit.Assert.assertFalse(set.isKnownEmptyInBackend());
+
+    // WindmillOrderedList reports isKnownEmptyInBackend=true when new, false after a write, and
+    // passes knownEmptyInBackend=false to cache.remove when trimmed under a zero budget.
+    StateTag<org.apache.beam.sdk.state.OrderedListState<String>> olTag =
+        StateTags.orderedList("ol", StringUtf8Coder.of());
+    org.apache.beam.sdk.state.OrderedListState<String> ol = internals.state(ns, olTag);
+    WindmillOrderedList<String> wol = (WindmillOrderedList<String>) ol;
+    assertTrue(wol.isKnownEmptyInBackend());
+    wol.add(org.apache.beam.sdk.values.TimestampedValue.of("e", Instant.ofEpochMilli(10)));
+    wol.persist(mockCache).get();
+    org.junit.Assert.assertFalse(wol.isKnownEmptyInBackend());
+    org.mockito.Mockito.verify(mockCache)
+        .remove(ns, windmillTagEncoding.stateTag(ns, olTag), false);
+  }
 }

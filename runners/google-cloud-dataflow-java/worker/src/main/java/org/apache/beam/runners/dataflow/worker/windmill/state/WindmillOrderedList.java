@@ -93,6 +93,8 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
   private @Nullable NavigableMap<Long, TimestampBucket<T>> pendingAdds;
   private @Nullable RangeSet<Long> pendingDeletesMicros;
   private boolean cleared = false;
+  // Reflects persisted backend emptiness only (updated at construction and in persistDirectly).
+  private boolean knownEmptyInBackend;
 
   WindmillOrderedList(
       StateNamespace namespace,
@@ -108,6 +110,12 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     this.orderedListCache = new OrderedListCache<>(isNewKey);
     this.idsAvailableTag = IdTracker.idsAvailableTag(spec);
     this.subRangeDeletionsTag = IdTracker.subRangeDeletionsTag(spec);
+    this.knownEmptyInBackend = isNewKey;
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return knownEmptyInBackend;
   }
 
   @Override
@@ -465,7 +473,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     if (orderedListCache.shouldRetainInCache()) {
       cache.put(namespace, stateKey, this, cacheWeight());
     } else {
-      cache.remove(namespace, stateKey);
+      cache.remove(namespace, stateKey, knownEmptyInBackend);
     }
   }
 
@@ -483,6 +491,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
         computeEffectiveMaxCachedBytes(cache.getMaxOrderedListCacheBytes(namespace, stateKey));
 
     if (!cleared && !hasPendingDeletes() && !hasPendingAdds()) {
+      knownEmptyInBackend = Boolean.TRUE.equals(orderedListCache.checkIsEmpty(false, null));
       updateStateCacheEntry(cache);
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
@@ -578,6 +587,8 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       }
     }
 
+    knownEmptyInBackend =
+        !hasAdds && Boolean.TRUE.equals(orderedListCache.checkIsEmpty(false, null));
     updateStateCacheEntry(cache);
     return commitBuilder.buildPartial();
   }
