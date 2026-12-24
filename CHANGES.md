@@ -165,6 +165,7 @@
 * (Python) Local filesystem copies reject ancestor/descendant paths before deleting an existing destination, preserving source and neighboring data ([#41747](https://github.com/apache/beam/issues/41747)).
 * (Python) DataFrame API: grouping by a categorical column with `observed=False` no longer returns duplicate groups with null values. Like grouping by a categorical index level, it now requires Singleton partitioning, so it raises `NonParallelOperation` unless non-parallel operations are allowed ([#41321](https://github.com/apache/beam/issues/41321)).
 * (Python) Model Handlers for Remote Inference such as `OpenAIModelHandler`, `AnthropicModelHandler`, `GeminiModelHandler` and `VertexAIModelHandlerJSON`, now accept `env_vars` ([#41712](https://github.com/apache/beam/issues/41712)).
+* (Python) Fixed `WriteToParquet` failing on schema'd `beam.Row` elements whose fields hold nested `Row` values, including rows in lists and maps, by converting them to pyarrow-compatible structs ([#41101](https://github.com/apache/beam/issues/41101)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
@@ -278,7 +279,6 @@
 * (Java) Fixed `ElasticsearchIO.write()` / `DocToBulk` generating invalid `_bulk` NDJSON payloads for valid multi-line (pretty-printed) JSON documents by compacting them onto a single line ([#41923](https://github.com/apache/beam/issues/41923)).
 * (Python) Fixed `DecimalCoder` silently rounding decimals with more than 28 significant digits ([#41706](https://github.com/apache/beam/issues/41706)).
 * (Java) Fixed the JDBC read schema transform (`ReadFromJdbc` and `ReadFromMySql` in YAML, Managed MySQL) dropping `fetch_size: -2147483648`, the value MySQL needs to stream results, allowed `useCursorFetch=true` in `connection_properties` for `ReadFromMySql`, and allowed `Integer.MIN_VALUE` in `JdbcIO.readWithPartitions()`. Other negative `fetch_size` values (and `-2147483648` on non-MySQL `jdbc_type` providers), which were previously ignored, are now rejected ([#26661](https://github.com/apache/beam/issues/26661)).
-* (Python) Fixed `WriteToParquet` failing on schema'd `beam.Row` elements whose fields hold nested `Row` values, including rows in lists and maps, by converting them to pyarrow-compatible structs ([#41101](https://github.com/apache/beam/issues/41101)).
 * (Python) Fixed `WriteToBigQuery` rejecting string schemas that include spaces around field names or types, for example `name: STRING` ([#25704](https://github.com/apache/beam/issues/25704)).
 * (Java) Fixed `Combine.perKey` failing on the Spark 4 runner in batch with `Couldn't find method fromByteArray` for keys without a native Spark encoder, for example a `KV` or `Void` key ([#41466](https://github.com/apache/beam/issues/41466)).
 * (Python) `apache_beam.ml.rag.utils.parse_chunk_strings` now parses chunk strings with a literal parser instead of `eval`, accepting only literals and `Chunk`/`EmbeddableItem`/`Content`/`Embedding`/`defaultdict` constructors ([#41982](https://github.com/apache/beam/pull/41982)).
