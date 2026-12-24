@@ -1457,19 +1457,26 @@ class _CustomBigQueryStorageStreamSource(BoundedSource):
     read_rows_kwargs = {'retry_delay_callback': self.retry_delay_callback}
     if self.timeout is not None:
       read_rows_kwargs['timeout'] = self.timeout
-    row_iter = iter(
-        storage_client.read_rows(self.read_stream_name,
-                                 **read_rows_kwargs).rows())
-    row = next(row_iter, None)
-    # Handling the case where the user might provide very selective filters
-    # which can result in read_rows_response being empty.
-    if row is None:
-      return iter([])
+    rows_iterable = storage_client.read_rows(
+        self.read_stream_name, **read_rows_kwargs).rows()
 
-    while row is not None:
-      py_row = dict(map(lambda item: (item[0], item[1].as_py()), row.items()))
-      row = next(row_iter, None)
-      yield py_row
+    # Fast path: decode entire Arrow RecordBatch pages directly in C++ via
+    # to_pylist() instead of per-row / per-cell pa.Scalar iteration.
+    pages = getattr(rows_iterable, 'pages', None)
+    if pages is not None:
+      for page in pages:
+        parser = getattr(page, '_stream_parser', None)
+        msg = getattr(page, '_message', None)
+        if parser is not None and msg is not None:
+          batch = parser.to_arrow(msg)
+        else:
+          batch = page.to_arrow()
+        yield from batch.to_pylist()
+      return
+
+    row_iter = iter(rows_iterable)
+    for row in row_iter:
+      yield {k: v.as_py() for k, v in row.items()}
 
   def read_avro(self):
     storage_client = bigquery_tools.create_bq_storage_client(
