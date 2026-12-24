@@ -48,7 +48,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
-class FlinkStreamingTranslationContext {
+class FlinkStreamingTranslationContext implements FlinkStreamingTransformTranslator.Context {
 
   private final StreamExecutionEnvironment env;
   private final PipelineOptions options;
@@ -71,10 +71,12 @@ class FlinkStreamingTranslationContext {
     this.isStreaming = isStreaming;
   }
 
+  @Override
   public StreamExecutionEnvironment getExecutionEnvironment() {
     return env;
   }
 
+  @Override
   public PipelineOptions getPipelineOptions() {
     return options;
   }
@@ -83,11 +85,13 @@ class FlinkStreamingTranslationContext {
     return isStreaming;
   }
 
+  @Override
   @SuppressWarnings("unchecked")
   public <T> DataStream<T> getInputDataStream(PValue value) {
     return (DataStream<T>) dataStreams.get(value);
   }
 
+  @Override
   public void setOutputDataStream(PValue value, DataStream<?> set) {
     final PTransform<?, ?> previousProducer = producers.put(value, currentTransform.getTransform());
     Preconditions.checkArgument(
@@ -127,15 +131,18 @@ class FlinkStreamingTranslationContext {
         .collect(Collectors.toMap(e -> e.getKey(), e -> ((PCollection) e.getValue()).getCoder()));
   }
 
+  @Override
   @SuppressWarnings("unchecked")
   public <T> TypeInformation<WindowedValue<T>> getTypeInfo(PCollection<T> collection) {
     return new CoderTypeInformation<>(getWindowedInputCoder(collection), options);
   }
 
+  @Override
   public AppliedPTransform<?, ?, ?> getCurrentTransform() {
     return currentTransform;
   }
 
+  @Override
   @SuppressWarnings("unchecked")
   public <T extends PValue> T getInput(PTransform<T, ?> transform) {
     return (T) Iterables.getOnlyElement(TransformInputs.nonAdditionalInputs(currentTransform));
@@ -145,6 +152,7 @@ class FlinkStreamingTranslationContext {
     return currentTransform.getInputs();
   }
 
+  @Override
   @SuppressWarnings("unchecked")
   public <T extends PValue> T getOutput(PTransform<?, T> transform) {
     return (T) Iterables.getOnlyElement(currentTransform.getOutputs().values());
