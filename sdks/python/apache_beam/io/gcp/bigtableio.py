@@ -90,13 +90,14 @@ __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 # the emulator or to production Bigtable, so the emulator host is part of the
 # key. Otherwise a process that changes BIGTABLE_EMULATOR_HOST would reuse a
 # client bound to the previous endpoint. On production workers the variable is
-# unset, so there is still one client per project.
+# unset or empty, so there is still one client per project. Empty and unset
+# both map to None in the cache key.
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE = {}
 
 
 def _client_cache_key(project_id):
-  return (project_id, os.environ.get('BIGTABLE_EMULATOR_HOST'))
+  return (project_id, os.environ.get('BIGTABLE_EMULATOR_HOST') or None)
 
 
 def _get_shared_client(project_id):
@@ -190,7 +191,10 @@ def _abort_delegated_data_batcher(batcher):
     else:
       _discard_staged()
   except Exception:  # pylint: disable=broad-except
-    _discard_staged()
+    try:
+      _discard_staged()
+    except Exception:  # pylint: disable=broad-except
+      pass
   on_exit = getattr(inner, '_on_exit', None)
   if callable(on_exit):
     atexit.unregister(on_exit)
@@ -323,8 +327,10 @@ class _BigTableWriteFn(beam.DoFn):
     batcher = self.batcher
     self.batcher = None
     if batcher is not None:
+      closed = False
       try:
         batcher.close()
+        closed = True
         # Report Lineage metrics on write
         Lineage.sinks().add(
             'bigtable',
@@ -332,13 +338,13 @@ class _BigTableWriteFn(beam.DoFn):
             self.beam_options['instance_id'],
             self.beam_options['table_id'])
       finally:
-        # MutationsBatcher.close() unregisters its atexit hook after flush();
-        # if close() raises before that, keep the batcher from pinning the
-        # process via atexit. Also abort the >=2.48 inner data-client batcher
-        # if close() never reached its teardown (it always flushes, so abort
-        # discards leftover rows instead of calling inner close()).
-        atexit.unregister(batcher.close)
-        _abort_delegated_data_batcher(batcher)
+        # MutationsBatcher.close() unregisters its atexit hook after flush()
+        # and, on >=2.48, closes the inner data-client batcher. If close()
+        # raises before that, unregister atexit and abort the inner batcher
+        # (its close() always flushes, so abort discards leftover rows).
+        if not closed:
+          atexit.unregister(batcher.close)
+          _abort_delegated_data_batcher(batcher)
 
   def teardown(self):
     # Drop DoFn-local refs without flushing. finish_bundle() is the commit
@@ -353,8 +359,8 @@ class _BigTableWriteFn(beam.DoFn):
     self.table = None
     self.service_call_metric = None
     if batcher is not None:
-      _abort_delegated_data_batcher(batcher)
       atexit.unregister(batcher.close)
+      _abort_delegated_data_batcher(batcher)
 
   def display_data(self):
     return {
