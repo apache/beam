@@ -57,6 +57,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class WindmillStateCache implements StatusDataProvider {
 
+  /** Kill switch experiment disabling no-op write elisions across Windmill state cells. */
+  public static final String DISABLE_WRITE_ELISION_EXPERIMENT =
+      "disable_windmill_state_write_elision";
+
   private static final int STATE_CACHE_CONCURRENCY_LEVEL = 4;
   // Convert Megabytes to bytes
   private static final long MEGABYTES = 1024 * 1024;
@@ -79,6 +83,7 @@ public class WindmillStateCache implements StatusDataProvider {
   private final long workerCacheBytes; // Copy workerCacheMb and convert to bytes.
   private final long maxSegmentWeight;
   private final boolean supportMapViaMultimap;
+  private final boolean enableWriteElision;
   private final long defaultMaxCachedEntryBytes;
   private final boolean enableHistogram;
   private volatile long maxCachedEntryBytesOverride = -1L;
@@ -86,11 +91,13 @@ public class WindmillStateCache implements StatusDataProvider {
   WindmillStateCache(
       long sizeMb,
       boolean supportMapViaMultimap,
+      boolean enableWriteElision,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     this.workerCacheBytes = sizeMb * MEGABYTES;
     this.defaultMaxCachedEntryBytes = maxCachedEntryBytes;
     this.enableHistogram = enableHistogram;
+    this.enableWriteElision = enableWriteElision;
     int stateCacheConcurrencyLevel =
         Math.max(STATE_CACHE_CONCURRENCY_LEVEL, Runtime.getRuntime().availableProcessors());
     int segmentCount = 1;
@@ -117,6 +124,8 @@ public class WindmillStateCache implements StatusDataProvider {
 
     Builder setSupportMapViaMultimap(boolean supportMapViaMultimap);
 
+    Builder setEnableWriteElision(boolean enableWriteElision);
+
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
     Builder setEnableHistogram(boolean enableHistogram);
@@ -127,6 +136,7 @@ public class WindmillStateCache implements StatusDataProvider {
   public static Builder builder() {
     return new AutoBuilder_WindmillStateCache_Builder()
         .setSupportMapViaMultimap(false)
+        .setEnableWriteElision(true)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
   }
@@ -490,6 +500,10 @@ public class WindmillStateCache implements StatusDataProvider {
 
     public boolean supportMapStateViaMultimapState() {
       return supportMapViaMultimap;
+    }
+
+    boolean isWriteElisionEnabled() {
+      return enableWriteElision;
     }
 
     long getMaxCachedEntryBytesLimit() {

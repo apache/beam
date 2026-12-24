@@ -3560,11 +3560,8 @@ public class WindmillStateInternalsTest {
         Windmill.WorkItemCommitRequest.newBuilder();
     underTest.persist(commitBuilder);
 
-    assertEquals(1, commitBuilder.getWatermarkHoldsCount());
-
-    Windmill.WatermarkHold watermarkHold = commitBuilder.getWatermarkHolds(0);
-    assertEquals(key(NAMESPACE, "watermark"), watermarkHold.getTag());
-    assertEquals(TimeUnit.MILLISECONDS.toMicros(4000), watermarkHold.getTimestamps(0));
+    // Windmill's existing hold (4000) is already >= local additions (2000), so commit is elided.
+    assertEquals(0, commitBuilder.getWatermarkHoldsCount());
 
     Mockito.verify(mockReader).watermarkFuture(key(NAMESPACE, "watermark"), STATE_FAMILY);
     Mockito.verifyNoMoreInteractions(mockReader);

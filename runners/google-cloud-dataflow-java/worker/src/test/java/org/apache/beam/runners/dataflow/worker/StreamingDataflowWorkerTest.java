@@ -2815,20 +2815,11 @@ public class StreamingDataflowWorkerTest {
         Collections.singletonList(WINDOW_AT_ZERO),
         Lists.newArrayList(DEFAULT_WINDOW_COLLECTION_CODER.decode(inStream, Coder.Context.OUTER)));
 
-    // Data was deleted
+    // paneInfo was read empty, so its delete is elided (1.1).
     assertThat(
         "" + actualOutput.getValueUpdatesList(),
         actualOutput.getValueUpdatesList(),
-        Matchers.contains(
-            Matchers.equalTo(
-                Windmill.TagValue.newBuilder()
-                    .setTag(paneInfoTag)
-                    .setStateFamily(stateFamily)
-                    .setValue(
-                        Windmill.Value.newBuilder()
-                            .setTimestamp(Long.MAX_VALUE)
-                            .setData(ByteString.EMPTY))
-                    .build())));
+        Matchers.empty());
 
     assertThat(
         "" + actualOutput.getBagUpdatesList(),
@@ -3118,20 +3109,11 @@ public class StreamingDataflowWorkerTest {
         Collections.singletonList(WINDOW_AT_ZERO),
         Lists.newArrayList(DEFAULT_WINDOW_COLLECTION_CODER.decode(inStream, Coder.Context.OUTER)));
 
-    // Data was deleted
+    // paneInfo was read empty, so its delete is elided (1.1).
     assertThat(
         "" + actualOutput.getValueUpdatesList(),
         actualOutput.getValueUpdatesList(),
-        Matchers.contains(
-            Matchers.equalTo(
-                Windmill.TagValue.newBuilder()
-                    .setTag(paneInfoTag)
-                    .setStateFamily(stateFamily)
-                    .setValue(
-                        Windmill.Value.newBuilder()
-                            .setTimestamp(Long.MAX_VALUE)
-                            .setData(ByteString.EMPTY))
-                    .build())));
+        Matchers.empty());
 
     assertThat(
         "" + actualOutput.getBagUpdatesList(),
@@ -3300,10 +3282,7 @@ public class StreamingDataflowWorkerTest {
                 .withTimers(
                     buildWatermarkTimer("/s/gAAAAAAAABIR/+0", 3600017),
                     buildWatermarkTimer("/s/gAAAAAAAAAsK/+0", 10, true),
-                    buildWatermarkTimer("/s/gAAAAAAAAAsK/+0", 3600010, true))
-                .withHolds(
-                    buildHold("/gAAAAAAAAAsK/+uhold", -1, true),
-                    buildHold("/gAAAAAAAAAsK/+uextra", -1, true)),
+                    buildWatermarkTimer("/s/gAAAAAAAAAsK/+0", 3600010, true)),
             new Action(
                     buildSessionInput(
                         4, 30, 0, Collections.singletonList(31L), Collections.EMPTY_LIST))

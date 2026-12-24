@@ -50,6 +50,13 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   private boolean cleared = false;
 
   /**
+   * Whether the persisted bag in Windmill is known to be empty. Tracked explicitly (not via {@code
+   * encodedSize == 0}) because coders may encode elements to zero bytes. Updated only on
+   * construction ({@code isNewKey}), completed single-page read, and {@link #persistDirectly}.
+   */
+  private boolean knownEmptyInBackend;
+
+  /**
    * If non-{@literal null}, this contains the complete contents of the bag, except for any local
    * additions. If {@literal null} then we don't know if Windmill contains additional values which
    * should be part of the bag. We'll need to read them if the work item actually wants the bag
@@ -70,9 +77,15 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
     this.stateKey = encodeKey;
     this.stateFamily = stateFamily;
     this.elemCoder = elemCoder;
+    this.knownEmptyInBackend = isNewKey;
     if (isNewKey) {
       this.cachedValues = new ConcatIterables<>();
     }
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return knownEmptyInBackend;
   }
 
   @Override
@@ -95,6 +108,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
       Iterable<T> data = persistedData.get();
       if (data instanceof Weighted) {
         // We have a known bounded amount of data; cache it.
+        knownEmptyInBackend = Iterables.isEmpty(data);
         cachedValues = new ConcatIterables<>();
         cachedValues.extendWith(data);
         encodedSize = ((Weighted) data).getWeight();
@@ -157,13 +171,15 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
     Windmill.TagBag.Builder bagUpdatesBuilder = null;
 
-    if (cleared) {
+    boolean wasCleared = cleared;
+    if (wasCleared && !(cache.isWriteElisionEnabled() && knownEmptyInBackend)) {
       bagUpdatesBuilder = commitBuilder.addBagUpdatesBuilder();
       bagUpdatesBuilder.setDeleteAll(true);
-      cleared = false;
     }
+    cleared = false;
 
-    if (!localAdditions.isEmpty()) {
+    boolean hadLocalAdditions = !localAdditions.isEmpty();
+    if (hadLocalAdditions) {
       // Tell Windmill to capture the local additions.
       if (bagUpdatesBuilder == null) {
         bagUpdatesBuilder = commitBuilder.addBagUpdatesBuilder();
@@ -187,6 +203,12 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
     if (bagUpdatesBuilder != null) {
       bagUpdatesBuilder.setTag(stateKey.byteString()).setStateFamily(stateFamily);
+    }
+
+    if (hadLocalAdditions) {
+      knownEmptyInBackend = false;
+    } else if (wasCleared) {
+      knownEmptyInBackend = true;
     }
 
     if (cachedValues != null) {

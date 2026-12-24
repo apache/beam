@@ -52,6 +52,20 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   private boolean knownEmpty = false;
 
   /**
+   * If non-{@literal null}, the exact persisted hold in Windmill, or absent if known empty in
+   * Windmill. Updated only on construction ({@code isNewKey}), completed backend read, {@link
+   * #setKnownEmpty()}, and {@link #persist}. Never mutated solely by local {@code clear()} or
+   * {@code add()}.
+   */
+  private Optional<Instant> persistedValue = null;
+
+  /**
+   * On the blind-add (MIN-combining) path, an upper bound on the hold persisted in Windmill when
+   * the exact {@link #persistedValue} is unknown. Never used to satisfy {@link #read()}.
+   */
+  private Instant persistedUpperBound = null;
+
+  /**
    * If non-{@literal null}, the known current hold value, or absent if we know there are no output
    * watermark holds. If {@literal null}, the current hold value could depend on holds in Windmill
    * we do not yet know.
@@ -72,7 +86,13 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
     this.timestampCombiner = timestampCombiner;
     if (isNewKey) {
       cachedValue = Optional.absent();
+      persistedValue = Optional.absent();
     }
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return persistedValue != null && !persistedValue.isPresent();
   }
 
   @Override
@@ -94,6 +114,8 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
         cachedValue == null || !cachedValue.isPresent(),
         "setKnownEmpty called with a cached value");
     cachedValue = Optional.absent();
+    persistedValue = Optional.absent();
+    persistedUpperBound = null;
     knownEmpty = true;
   }
 
@@ -107,11 +129,16 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   @Override
   public Instant read() {
     try (Closeable scope = scopedReadState()) {
+      boolean wasKnown = cachedValue != null;
       Instant persistedHold = getFuture().get();
       if (persistedHold == null) {
         cachedValue = Optional.absent();
       } else {
         cachedValue = Optional.of(persistedHold);
+      }
+      if (!wasKnown) {
+        persistedValue = cachedValue;
+        persistedUpperBound = persistedHold;
       }
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {
@@ -151,6 +178,8 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   public Future<Windmill.WorkItemCommitRequest> persist(
       final WindmillStateCache.ForKeyAndFamily cache) {
 
+    final boolean writeElision = cache.isWriteElisionEnabled();
+    final int estimatedByteSize = ENCODED_SIZE + stateKey.byteString().size();
     Future<Windmill.WorkItemCommitRequest> result;
 
     if (knownEmpty) {
@@ -165,49 +194,73 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
             .addTimestamps(WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions));
 
         cachedValue = Optional.of(localAdditions);
+        persistedValue = cachedValue;
+        persistedUpperBound = localAdditions;
         result = Futures.immediateFuture(commitBuilder.buildPartial());
       } else {
         // 2. State is known to be empty and there are no local additions.
         // Whether 'cleared' was called or not, the desired state is empty.
         // So no need to update Windmill.
+        persistedValue = Optional.absent();
+        persistedUpperBound = null;
         result =
             Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
       }
     } else if (cleared) {
       if (localAdditions == null) {
-        // 3. Just clearing the persisted state; blind delete
-        Windmill.WorkItemCommitRequest.Builder commitBuilder =
-            Windmill.WorkItemCommitRequest.newBuilder();
-        commitBuilder
-            .addWatermarkHoldsBuilder()
-            .setTag(stateKey.byteString())
-            .setStateFamily(stateFamily)
-            .setReset(true);
-
-        result = Futures.immediateFuture(commitBuilder.buildPartial());
+        // 3. Just clearing the persisted state; skip if already known empty in backend.
+        if (writeElision && persistedValue != null && !persistedValue.isPresent()) {
+          result =
+              Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
+        } else {
+          Windmill.WorkItemCommitRequest.Builder commitBuilder =
+              Windmill.WorkItemCommitRequest.newBuilder();
+          commitBuilder
+              .addWatermarkHoldsBuilder()
+              .setTag(stateKey.byteString())
+              .setStateFamily(stateFamily)
+              .setReset(true);
+          result = Futures.immediateFuture(commitBuilder.buildPartial());
+        }
+        persistedValue = Optional.absent();
+        persistedUpperBound = null;
       } else {
-        // 4. Since we cleared before adding, we can do an overwrite of persisted state
-        Windmill.WorkItemCommitRequest.Builder commitBuilder =
-            Windmill.WorkItemCommitRequest.newBuilder();
-        commitBuilder
-            .addWatermarkHoldsBuilder()
-            .setTag(stateKey.byteString())
-            .setStateFamily(stateFamily)
-            .setReset(true)
-            .addTimestamps(WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions));
+        // 4. Since we cleared before adding, overwrite persisted state unless unchanged.
+        long addMicros = WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions);
+        boolean unchanged =
+            writeElision
+                && persistedValue != null
+                && persistedValue.isPresent()
+                && WindmillTimeUtils.harnessToWindmillTimestamp(persistedValue.get()) == addMicros;
+        if (unchanged) {
+          result =
+              Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
+        } else {
+          Windmill.WorkItemCommitRequest.Builder commitBuilder =
+              Windmill.WorkItemCommitRequest.newBuilder();
+          commitBuilder
+              .addWatermarkHoldsBuilder()
+              .setTag(stateKey.byteString())
+              .setStateFamily(stateFamily)
+              .setReset(true)
+              .addTimestamps(addMicros);
+          result = Futures.immediateFuture(commitBuilder.buildPartial());
+        }
 
         cachedValue = Optional.of(localAdditions);
-        result = Futures.immediateFuture(commitBuilder.buildPartial());
+        persistedValue = cachedValue;
+        persistedUpperBound = localAdditions;
       }
     } else if (localAdditions != null) {
       // 5. Otherwise, we need to combine the local additions with the already persisted data
-      result = combineWithPersisted();
+      result = combineWithPersisted(writeElision);
     } else {
-      // No changes, so no need to update Windmill and no need to cache any value.
+      // No changes; still retain a known hold (including known-empty reads) in the cache.
+      if (cachedValue != null || (writeElision && persistedUpperBound != null)) {
+        cache.put(namespace, stateKey, this, estimatedByteSize);
+      }
       return Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
     }
-
-    final int estimatedByteSize = ENCODED_SIZE + stateKey.byteString().size();
 
     return Futures.lazyTransform(
         result,
@@ -215,7 +268,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
           cleared = false;
           knownEmpty = false;
           localAdditions = null;
-          if (cachedValue != null) {
+          if (cachedValue != null || (writeElision && persistedUpperBound != null)) {
             cache.put(namespace, stateKey, WindmillWatermarkHold.this, estimatedByteSize);
           }
           return result1;
@@ -232,7 +285,8 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
    * Combines local additions with persisted data and mutates the {@code commitBuilder} to write the
    * result.
    */
-  private Future<Windmill.WorkItemCommitRequest> combineWithPersisted() {
+  private Future<Windmill.WorkItemCommitRequest> combineWithPersisted(boolean writeElision) {
+    final Instant additions = localAdditions;
     boolean windmillCanCombine = false;
 
     // If the combined output time depends only on the window, then we are just blindly adding
@@ -248,6 +302,36 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
     windmillCanCombine |= timestampCombiner.dependsOnlyOnEarliestTimestamp();
 
     if (windmillCanCombine) {
+      // On the blind-add path Windmill keeps the MIN timestamp. Compare timestamps directly rather
+      // than calling timestampCombiner.combine (END_OF_WINDOW.combine returns its first argument).
+      long addMicros = WindmillTimeUtils.harnessToWindmillTimestamp(additions);
+      Instant knownBound =
+          (persistedValue != null && persistedValue.isPresent())
+              ? persistedValue.get()
+              : persistedUpperBound;
+      boolean unchanged =
+          writeElision
+              && knownBound != null
+              && addMicros >= WindmillTimeUtils.harnessToWindmillTimestamp(knownBound);
+
+      if (cachedValue != null) {
+        Instant next =
+            cachedValue.isPresent()
+                    && WindmillTimeUtils.harnessToWindmillTimestamp(cachedValue.get()) <= addMicros
+                ? cachedValue.get()
+                : additions;
+        cachedValue = Optional.of(next);
+        persistedValue = cachedValue;
+        persistedUpperBound = next;
+      } else if (knownBound == null
+          || addMicros < WindmillTimeUtils.harnessToWindmillTimestamp(knownBound)) {
+        persistedUpperBound = additions;
+      }
+
+      if (unchanged) {
+        return Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
+      }
+
       // We do a blind write and let Windmill take the MIN
       Windmill.WorkItemCommitRequest.Builder commitBuilder =
           Windmill.WorkItemCommitRequest.newBuilder();
@@ -255,15 +339,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
           .addWatermarkHoldsBuilder()
           .setTag(stateKey.byteString())
           .setStateFamily(stateFamily)
-          .addTimestamps(WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions));
-
-      if (cachedValue != null) {
-        cachedValue =
-            Optional.of(
-                cachedValue.isPresent()
-                    ? timestampCombiner.combine(cachedValue.get(), localAdditions)
-                    : localAdditions);
-      }
+          .addTimestamps(addMicros);
 
       return Futures.immediateFuture(commitBuilder.buildPartial());
     } else {
@@ -273,11 +349,19 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
               ? Futures.immediateFuture(cachedValue.orNull())
               : reader.watermarkFuture(stateKey.byteString(), stateFamily),
           priorHold -> {
-            cachedValue =
-                Optional.of(
-                    (priorHold != null)
-                        ? timestampCombiner.combine(priorHold, localAdditions)
-                        : localAdditions);
+            Instant combined =
+                (priorHold != null) ? timestampCombiner.combine(priorHold, additions) : additions;
+            long combinedMicros = WindmillTimeUtils.harnessToWindmillTimestamp(combined);
+            boolean unchanged =
+                writeElision
+                    && priorHold != null
+                    && WindmillTimeUtils.harnessToWindmillTimestamp(priorHold) == combinedMicros;
+            cachedValue = Optional.of(combined);
+            persistedValue = cachedValue;
+            persistedUpperBound = combined;
+            if (unchanged) {
+              return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
+            }
             Windmill.WorkItemCommitRequest.Builder commitBuilder =
                 Windmill.WorkItemCommitRequest.newBuilder();
             commitBuilder
@@ -285,7 +369,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
                 .setTag(stateKey.byteString())
                 .setStateFamily(stateFamily)
                 .setReset(true)
-                .addTimestamps(WindmillTimeUtils.harnessToWindmillTimestamp(cachedValue.get()));
+                .addTimestamps(combinedMicros);
 
             return commitBuilder.buildPartial();
           });

@@ -62,6 +62,15 @@ abstract class WindmillState {
     this.scopedReadStateSupplier = null;
   }
 
+  /**
+   * Returns {@code true} if the persisted backend state of this cell is known to be empty. Must
+   * reflect persisted state only (updated on creation for a new key, completed read, or persist —
+   * never solely on an uncommitted local {@code clear()}).
+   */
+  boolean isKnownEmptyInBackend() {
+    return false;
+  }
+
   Closeable scopedReadState() {
     return scopedReadStateSupplier.get();
   }

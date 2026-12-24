@@ -1,0 +1,338 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.beam.runners.dataflow.worker.windmill.state;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.io.Closeable;
+import org.apache.beam.runners.core.StateNamespace;
+import org.apache.beam.runners.core.StateNamespaces;
+import org.apache.beam.runners.core.StateTag;
+import org.apache.beam.runners.core.StateTags;
+import org.apache.beam.runners.dataflow.worker.WindmillComputationKey;
+import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItemCommitRequest;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VoidCoder;
+import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.state.WatermarkHoldState;
+import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.joda.time.Instant;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+/** Unit tests for Phase 1 write elision and Phase 5.1 read-only watermark hold caching. */
+@RunWith(JUnit4.class)
+public class WindmillStateWriteElisionTest {
+
+  private static final String COMP = "comp";
+  private static final String FAMILY = "family";
+  private static final ByteString KEY = ByteString.copyFromUtf8("k");
+  private static final long SHARDING_KEY = 1L;
+  private static final StateNamespace NS = StateNamespaces.global();
+  private static final StateTag<ValueState<String>> VAL =
+      StateTags.value("v", StringUtf8Coder.of());
+  private static final StateTag<BagState<String>> BAG = StateTags.bag("b", StringUtf8Coder.of());
+  private static final StateTag<BagState<Void>> VOID_BAG = StateTags.bag("vb", VoidCoder.of());
+
+  private InMemoryWindmillStateBackend backend;
+  private WindmillStateCache cache;
+  private long workToken = 1L;
+  private long cacheToken = 1L;
+
+  private static Closeable noopScope() {
+    return () -> {};
+  }
+
+  @Before
+  public void setUp() {
+    backend = new InMemoryWindmillStateBackend();
+    cache = WindmillStateCache.builder().setSizeMb(16).build();
+  }
+
+  private WindmillStateInternals<String> next(boolean isNewKey) {
+    long token = workToken++;
+    return new WindmillStateInternals<>(
+        "k",
+        FAMILY,
+        backend.newReader(KEY, SHARDING_KEY, token),
+        isNewKey,
+        cache
+            .forComputation(COMP)
+            .forKey(WindmillComputationKey.create(COMP, KEY, SHARDING_KEY), cacheToken, token)
+            .forFamily(FAMILY),
+        WindmillTagEncodingV1.instance(),
+        WindmillStateWriteElisionTest::noopScope);
+  }
+
+  private WorkItemCommitRequest commit(WindmillStateInternals<?> s) {
+    WorkItemCommitRequest.Builder b =
+        WorkItemCommitRequest.newBuilder()
+            .setKey(KEY)
+            .setShardingKey(SHARDING_KEY)
+            .setWorkToken(workToken)
+            .setCacheToken(cacheToken);
+    s.persist(b);
+    WorkItemCommitRequest req = b.build();
+    backend.applyCommit(req);
+    return req;
+  }
+
+  @Test
+  public void testValueClearAfterEmptyReadSkipsDelete() {
+    WindmillStateInternals<String> s = next(false);
+    ValueState<String> v = s.state(NS, VAL);
+    assertNull(v.read());
+    v.clear();
+    assertEquals(0, commit(s).getValueUpdatesCount());
+  }
+
+  @Test
+  public void testValueWriteThenClearOnKnownEmptySkipsDelete() {
+    WindmillStateInternals<String> s = next(true);
+    ValueState<String> v = s.state(NS, VAL);
+    v.write("x");
+    v.clear();
+    assertEquals(0, commit(s).getValueUpdatesCount());
+  }
+
+  @Test
+  public void testValueClearOnUnknownStillDeletes() {
+    WindmillStateInternals<String> s = next(false);
+    s.state(NS, VAL).clear();
+    WorkItemCommitRequest c = commit(s);
+    assertEquals(1, c.getValueUpdatesCount());
+    assertTrue(c.getValueUpdates(0).getValue().getData().isEmpty());
+  }
+
+  @Test
+  public void testValueClearWriteClearOnNonEmptyStillDeletes() {
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, VAL).write("persisted");
+    commit(s1);
+
+    WindmillStateInternals<String> s2 = next(false);
+    ValueState<String> v = s2.state(NS, VAL);
+    v.clear();
+    v.write("temp");
+    v.clear();
+    WorkItemCommitRequest c = commit(s2);
+    assertEquals(1, c.getValueUpdatesCount());
+    assertTrue(c.getValueUpdates(0).getValue().getData().isEmpty());
+    assertTrue(backend.getValues().isEmpty());
+  }
+
+  @Test
+  public void testBagClearPatterns() {
+    // 1. Clear after empty read.
+    WindmillStateInternals<String> s1 = next(false);
+    BagState<String> b1 = s1.state(NS, BAG);
+    assertFalse(b1.read().iterator().hasNext());
+    b1.clear();
+    assertEquals(0, commit(s1).getBagUpdatesCount());
+
+    // 2. Add then clear on known-empty.
+    WindmillStateInternals<String> s2 = next(false);
+    BagState<String> b2 = s2.state(NS, BAG);
+    b2.add("x");
+    b2.clear();
+    assertEquals(0, commit(s2).getBagUpdatesCount());
+
+    // 3. Clear on unknown still deletes.
+    cacheToken++;
+    WindmillStateInternals<String> s3 = next(false);
+    s3.state(NS, BAG).clear();
+    WorkItemCommitRequest c3 = commit(s3);
+    assertEquals(1, c3.getBagUpdatesCount());
+    assertTrue(c3.getBagUpdates(0).getDeleteAll());
+
+    // 4. clear(), add(), clear() on non-empty still deletes.
+    WindmillStateInternals<String> s4 = next(false);
+    s4.state(NS, BAG).add("persisted");
+    commit(s4);
+    assertEquals(1, backend.getBags().size());
+
+    WindmillStateInternals<String> s5 = next(false);
+    BagState<String> b5 = s5.state(NS, BAG);
+    b5.clear();
+    b5.add("temp");
+    b5.clear();
+    WorkItemCommitRequest c5 = commit(s5);
+    assertEquals(1, c5.getBagUpdatesCount());
+    assertTrue(c5.getBagUpdates(0).getDeleteAll());
+    assertTrue(backend.getBags().isEmpty());
+  }
+
+  @Test
+  public void testBagZeroByteCoderNotTreatedAsEmpty() {
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, VOID_BAG).add(null);
+    commit(s1);
+    assertEquals(1, backend.getBags().values().iterator().next().size());
+
+    // Warm clear must emit delete_all even though encodedSize == 0.
+    WindmillStateInternals<String> s2 = next(false);
+    s2.state(NS, VOID_BAG).clear();
+    WorkItemCommitRequest c2 = commit(s2);
+    assertEquals(1, c2.getBagUpdatesCount());
+    assertTrue(c2.getBagUpdates(0).getDeleteAll());
+    assertTrue(backend.getBags().isEmpty());
+
+    // Cold read of zero-byte element followed by clear must also emit delete_all.
+    WindmillStateInternals<String> s3 = next(false);
+    s3.state(NS, VOID_BAG).add(null);
+    commit(s3);
+    cacheToken++;
+
+    WindmillStateInternals<String> s4 = next(false);
+    BagState<Void> b4 = s4.state(NS, VOID_BAG);
+    assertTrue(b4.read().iterator().hasNext());
+    b4.clear();
+    WorkItemCommitRequest c4 = commit(s4);
+    assertEquals(1, c4.getBagUpdatesCount());
+    assertTrue(c4.getBagUpdates(0).getDeleteAll());
+    assertTrue(backend.getBags().isEmpty());
+  }
+
+  @Test
+  public void testWatermarkHoldElisionEarliestAndEndOfWindow() {
+    for (TimestampCombiner combiner :
+        new TimestampCombiner[] {TimestampCombiner.EARLIEST, TimestampCombiner.END_OF_WINDOW}) {
+      backend.clearAll();
+      cacheToken++;
+      StateTag<WatermarkHoldState> tag = StateTags.watermarkStateInternal("h", combiner);
+
+      WindmillStateInternals<String> s1 = next(true);
+      s1.state(NS, tag).add(Instant.ofEpochMilli(1000));
+      assertEquals(1, commit(s1).getWatermarkHoldsCount());
+
+      // Adding later timestamp is elided.
+      WindmillStateInternals<String> s2 = next(false);
+      s2.state(NS, tag).add(Instant.ofEpochMilli(2000));
+      assertEquals(0, commit(s2).getWatermarkHoldsCount());
+
+      // Clear + same timestamp is elided.
+      WindmillStateInternals<String> s3 = next(false);
+      WatermarkHoldState h3 = s3.state(NS, tag);
+      h3.clear();
+      h3.add(Instant.ofEpochMilli(1000));
+      assertEquals(0, commit(s3).getWatermarkHoldsCount());
+
+      // Adding earlier timestamp MUST be sent (even under END_OF_WINDOW, whose combine returns
+      // arg0).
+      WindmillStateInternals<String> s4 = next(false);
+      s4.state(NS, tag).add(Instant.ofEpochMilli(500));
+      WorkItemCommitRequest c4 = commit(s4);
+      assertEquals(1, c4.getWatermarkHoldsCount());
+      assertEquals(500_000L, c4.getWatermarkHolds(0).getTimestamps(0));
+
+      // Clear + different + clear on non-empty still resets.
+      WindmillStateInternals<String> s5 = next(false);
+      WatermarkHoldState h5 = s5.state(NS, tag);
+      h5.clear();
+      h5.add(Instant.ofEpochMilli(700));
+      h5.clear();
+      WorkItemCommitRequest c5 = commit(s5);
+      assertEquals(1, c5.getWatermarkHoldsCount());
+      assertTrue(c5.getWatermarkHolds(0).getReset());
+      assertTrue(backend.getHolds().isEmpty());
+    }
+  }
+
+  @Test
+  public void testWatermarkHoldUpperBoundDoesNotAnswerRead() {
+    StateTag<WatermarkHoldState> tag =
+        StateTags.watermarkStateInternal("h", TimestampCombiner.EARLIEST);
+    // Seed persisted hold = 500 without caching.
+    WindmillStateInternals<String> seed = next(true);
+    seed.state(NS, tag).add(Instant.ofEpochMilli(500));
+    commit(seed);
+    cacheToken++;
+
+    // Cold blind add of 1000 establishes upper bound 1000.
+    WindmillStateInternals<String> s1 = next(false);
+    s1.state(NS, tag).add(Instant.ofEpochMilli(1000));
+    assertEquals(1, commit(s1).getWatermarkHoldsCount());
+
+    // Subsequent add of 1500 >= upper bound 1000 is elided.
+    WindmillStateInternals<String> s2 = next(false);
+    s2.state(NS, tag).add(Instant.ofEpochMilli(1500));
+    assertEquals(0, commit(s2).getWatermarkHoldsCount());
+
+    // Read must still fetch the true backend value (500), not return the upper bound (1000).
+    backend.clearRecorded();
+    WindmillStateInternals<String> s3 = next(false);
+    assertEquals(Instant.ofEpochMilli(500), s3.state(NS, tag).read());
+    assertEquals(1, backend.getRecordedRequests().size());
+    assertEquals(0, commit(s3).getWatermarkHoldsCount());
+
+    // Subsequent read is now cached (5.1).
+    backend.clearRecorded();
+    WindmillStateInternals<String> s4 = next(false);
+    assertEquals(Instant.ofEpochMilli(500), s4.state(NS, tag).read());
+    assertEquals(0, backend.getRecordedRequests().size());
+  }
+
+  @Test
+  public void testWatermarkHoldElisionLatest() {
+    StateTag<WatermarkHoldState> tag =
+        StateTags.watermarkStateInternal("hl", TimestampCombiner.LATEST);
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, tag).add(Instant.ofEpochMilli(1000));
+    assertEquals(1, commit(s1).getWatermarkHoldsCount());
+
+    // Earlier timestamp does not change LATEST -> elided.
+    WindmillStateInternals<String> s2 = next(false);
+    s2.state(NS, tag).add(Instant.ofEpochMilli(500));
+    assertEquals(0, commit(s2).getWatermarkHoldsCount());
+
+    // Later timestamp updates LATEST -> sent.
+    WindmillStateInternals<String> s3 = next(false);
+    s3.state(NS, tag).add(Instant.ofEpochMilli(2000));
+    WorkItemCommitRequest c3 = commit(s3);
+    assertEquals(1, c3.getWatermarkHoldsCount());
+    assertEquals(2_000_000L, c3.getWatermarkHolds(0).getTimestamps(0));
+
+    // Clear + same timestamp -> elided.
+    WindmillStateInternals<String> s4 = next(false);
+    WatermarkHoldState h4 = s4.state(NS, tag);
+    h4.clear();
+    h4.add(Instant.ofEpochMilli(2000));
+    assertEquals(0, commit(s4).getWatermarkHoldsCount());
+  }
+
+  @Test
+  public void testKillSwitchDisablesWriteElision() {
+    cache = WindmillStateCache.builder().setSizeMb(16).setEnableWriteElision(false).build();
+    WindmillStateInternals<String> s = next(true);
+    s.state(NS, VAL).clear();
+    s.state(NS, BAG).clear();
+    WorkItemCommitRequest c = commit(s);
+    assertEquals(1, c.getValueUpdatesCount());
+    assertEquals(1, c.getBagUpdatesCount());
+    assertThat(backend.getValues().keySet(), containsInAnyOrder());
+  }
+}
