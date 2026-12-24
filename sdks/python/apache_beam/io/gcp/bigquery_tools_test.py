@@ -866,6 +866,14 @@ class TestBigQueryWrapper(unittest.TestCase):
     class ChildPoint(SlotsPoint):
       y: int = 2
 
+    @dataclasses.dataclass
+    class PlainBase:
+      x: int
+
+    @dataclasses.dataclass(slots=True)
+    class SlotsChildPoint(PlainBase):
+      y: int = 2
+
     noted = Point(4)
     noted.note = 'n'
 
@@ -911,6 +919,7 @@ class TestBigQueryWrapper(unittest.TestCase):
         'dataclass': Point(1),
         'slots_dataclass': SlotsPoint(2),
         'dataclass_inherited': ChildPoint(3),
+        'dataclass_slots_child': SlotsChildPoint(5),
         'dataclass_attribute': noted,
         'ordered_dict': collections.OrderedDict(a=decimal.Decimal('1')),
         'str_subclass': Name('n'),
@@ -954,6 +963,9 @@ class TestBigQueryWrapper(unittest.TestCase):
         'dataclass_inherited': {
             'y': 2
         },
+        'dataclass_slots_child': {
+            'x': 5, 'y': 2
+        },
         'dataclass_attribute': {
             'x': 4, 'note': 'n'
         },
@@ -974,6 +986,7 @@ class TestBigQueryWrapper(unittest.TestCase):
     self.assertIs(dict, type(sent['ordered_dict']))
     self.assertIs(str, type(sent['str_subclass']))
     self.assertIs(int, type(sent['int_subclass']))
+    self.assertIs(list, type(sent['list_subclass']))
     # The client writes the rows with json.dumps.
     json.dumps(sent, allow_nan=False)
 
@@ -1002,6 +1015,9 @@ class TestBigQueryWrapper(unittest.TestCase):
     class Name(str):
       pass
 
+    class Count(int):
+      pass
+
     class Ratio(float):
       pass
 
@@ -1023,8 +1039,11 @@ class TestBigQueryWrapper(unittest.TestCase):
         object(), {1, 2},
         b'\xff',
         '\ud800',
+        Name('\ud800'),
         2**64,
         -2**63 - 1,
+        Count(2**64),
+        Count(-2**63 - 1),
         Ratio(1.5),
         Pair((1, 2)),
         Id(int=5),
