@@ -59,5 +59,9 @@ public final class Never {
     public <OutputT> OutputT accept(TriggerVisitor<OutputT> visitor) {
       return visitor.visit(this);
     }
+
+    private Object readResolve() {
+      return Never.ever();
+    }
   }
 }
