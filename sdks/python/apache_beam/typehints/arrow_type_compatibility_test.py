@@ -631,6 +631,95 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     with self.assertRaises(pa.ArrowTypeError):
       converter.produce_batch(elements)
 
+  def test_produce_batch_with_invalid_list_values_raise(self):
+    class Address(NamedTuple):
+      city: str
+      zip: str
+
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[list[Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    invalid_values = [
+        '',
+        b'',
+        bytearray(b''),
+        memoryview(b''),
+        {},
+        Row(),
+        Row(city='NYC', zip='10001'),
+        {
+            Address(city='NYC', zip='10001'): 'home'
+        },
+    ]
+    for value in invalid_values:
+      with self.subTest(value=value):
+        with self.assertRaises(pa.ArrowTypeError):
+          converter.produce_batch([Row(id=1, addresses=value)])
+
+  def test_produce_batch_with_malformed_map_pairs_raise(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[dict[str, Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    malformed_values = [
+        [('home', )],
+        [('home', Row(city='NYC', zip='10001'), 'extra')],
+        [None],
+        [123],
+        ['ab'],
+    ]
+    for value in malformed_values:
+      with self.subTest(value=value):
+        with self.assertRaises(pa.ArrowTypeError):
+          converter.produce_batch([Row(id=1, addresses=value)])
+
+  def test_produce_batch_with_non_mapping_items_object_raises(self):
+    class WithItems:
+      def items(self):
+        return [('home', Row(city='NYC', zip='10001'))]
+
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[dict[str, Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch([Row(id=1, addresses=WithItems())])
+
+  def test_produce_batch_with_empty_and_generator_inputs(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[list[Optional[address_type]]]),
+    ])
+    table_converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    self.assertEqual([], table_converter.produce_batch([]).to_pylist())
+    self.assertEqual([{
+        'id': 1, 'addresses': []
+    }],
+                     table_converter.produce_batch(
+                         iter([Row(id=1, addresses=[])])).to_pylist())
+
+    array_converter = BatchConverter.from_typehints(
+        element_type=address_type, batch_type=pa.Array)
+    self.assertEqual([], array_converter.produce_batch([]).to_pylist())
+    self.assertEqual([{
+        'city': 'NYC', 'zip': '10001'
+    }],
+                     array_converter.produce_batch(
+                         iter([Row(city='NYC', zip='10001')])).to_pylist())
+
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):
   @parameterized.expand([
