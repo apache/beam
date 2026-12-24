@@ -230,7 +230,7 @@ class RustSdkBuild {
       String javaHomeProp = System.getProperty('java.home'),
       boolean isWindows = isWindowsOs(System.getProperty('os.name'))) {
     Map<String, String> env = new LinkedHashMap<>(versions.cargoEnv())
-    String javaHome = lookupEnv(parentEnv, 'JAVA_HOME', isWindows) ?: javaHomeProp
+    String javaHome = lookupEnv(parentEnv, 'JAVA_HOME', isWindows)?.trim() ?: javaHomeProp?.trim()
     if (javaHome) {
       env.put('JAVA_HOME', javaHome)
     }

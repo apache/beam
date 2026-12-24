@@ -287,6 +287,11 @@ class RustTestTasks {
       task.mustRunAfter(PRE_TEST_TASKS)
       task.outputs.upToDateWhen { false }
       task.doLast {
+        boolean ciEnv = isCiEnv()
+        if (ciEnv) {
+          // Delete any stale JUnit report before validation so early failures never publish an earlier run.
+          ciJunitReportFile(build.rustDir).delete()
+        }
         build.validateScope(task.execOps)
         Integer testConcurrency = parseTestConcurrency(testConcurrencyProp.orNull)
         String runnerMode = parseTestRunner(testRunnerProp.orNull)
@@ -305,11 +310,6 @@ class RustTestTasks {
                 "Falling back to cargo test because -PtestArgs contains flag(s) not supported by " +
                     "cargo-nextest: ${unsupported.join(', ')}")
           }
-        }
-        boolean ciEnv = isCiEnv()
-        if (ciEnv) {
-          // Remove any stale JUnit report so failed compiles or cargo fallback never publish an earlier run.
-          ciJunitReportFile(build.rustDir).delete()
         }
         boolean useCiProfile = useNextest && ciEnv && new File(build.rustDir, '.config/nextest.toml').isFile()
         List<String> cmd = buildTestCommand(

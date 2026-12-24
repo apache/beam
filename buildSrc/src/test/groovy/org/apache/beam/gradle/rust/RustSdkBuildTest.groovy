@@ -226,6 +226,14 @@ class RustSdkBuildTest {
         versions, ['JAVA_HOME': '/env/jdk'], '/opt/jdk-21', false)
     assertEquals('/env/jdk', fromParent['JAVA_HOME'])
 
+    Map<String, String> fromBlankParent = RustSdkBuild.testEnvironment(
+        versions, ['JAVA_HOME': '   '], ' /opt/jdk-21 ', false)
+    assertEquals('/opt/jdk-21', fromBlankParent['JAVA_HOME'])
+
+    Map<String, String> fromBlankBoth = RustSdkBuild.testEnvironment(
+        versions, ['JAVA_HOME': '   '], '   ', false)
+    assertFalse(fromBlankBoth.containsKey('JAVA_HOME'))
+
     Map<String, String> fromWindows = RustSdkBuild.testEnvironment(
         versions, ['Java_Home': 'C:\\jdk'], 'C:\\fallback', true)
     assertEquals('C:\\jdk', fromWindows['JAVA_HOME'])
