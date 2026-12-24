@@ -592,6 +592,45 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     with self.assertRaises(pa.ArrowTypeError):
       converter.produce_batch(elements)
 
+  def test_produce_batch_with_map_class_value_raises(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[dict[str, Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, addresses=dict)]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
+
+  def test_produce_batch_with_row_items_attribute_raises(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[dict[str, Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, addresses=Row(items=123))]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
+
+  def test_produce_batch_with_non_iterable_list_value_raises(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[list[Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, addresses=123)]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
+
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):
   @parameterized.expand([
