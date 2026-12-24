@@ -65,7 +65,7 @@ public class Repeatedly extends Trigger {
   @Override
   public Instant getWatermarkThatGuaranteesFiring(BoundedWindow window) {
     // This trigger fires once the repeated trigger fires.
-    return subTriggers.get(REPEATED).getWatermarkThatGuaranteesFiring(window);
+    return subTriggers().get(REPEATED).getWatermarkThatGuaranteesFiring(window);
   }
 
   @Override
@@ -85,6 +85,6 @@ public class Repeatedly extends Trigger {
 
   @Override
   public String toString() {
-    return String.format("Repeatedly.forever(%s)", subTriggers.get(REPEATED));
+    return String.format("Repeatedly.forever(%s)", subTriggers().get(REPEATED));
   }
 }
