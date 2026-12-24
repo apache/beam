@@ -25,6 +25,7 @@ from typing import Any
 from typing import NamedTuple
 from typing import Optional
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from parameterized import parameterized
@@ -768,11 +769,65 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
         {
             Address(city='NYC', zip='10001'): 'home'
         },
+        frozenset(),
+        frozenset({Address(city='NYC', zip='10001')}),
     ]
     for value in invalid_values:
       with self.subTest(value=value):
         with self.assertRaises(pa.ArrowTypeError):
           converter.produce_batch([Row(id=1, addresses=value)])
+
+  def test_produce_batch_with_non_1d_numpy_array_list_values_raise(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[list[Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    invalid_values = [
+        np.array(1),
+        np.array(Row(city='NYC', zip='10001'), dtype=object),
+        np.array([[1, 2]]),
+    ]
+    for value in invalid_values:
+      with self.subTest(value=value):
+        with self.assertRaises(pa.ArrowInvalid):
+          converter.produce_batch([Row(id=1, addresses=value)])
+
+  def test_produce_batch_with_set_and_1d_numpy_array_in_list(self):
+    class Address(NamedTuple):
+      city: str
+      zip: str
+
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[list[Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, addresses={Address(city='NYC', zip='10001')}),
+        Row(id=2, addresses=set()),
+        Row(
+            id=3,
+            addresses=np.array([Row(city='SF', zip='94105')], dtype=object)),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('addresses').to_pylist(),
+        [
+            [{
+                'city': 'NYC', 'zip': '10001'
+            }],
+            [],
+            [{
+                'city': 'SF', 'zip': '94105'
+            }],
+        ])
 
   def test_produce_batch_with_malformed_map_pairs_raise(self):
     address_type = self._address_type()
