@@ -454,6 +454,7 @@ class TestParquet(unittest.TestCase):
       rows = [
           beam.Row(id=1, address=beam.Row(city='NYC', zip='10001')),
           beam.Row(id=2, address=None),
+          beam.Row(id=3, address=beam.Row(city='SF', zip='94105')),
       ]
       with TestPipeline() as p:
         _ = (
@@ -473,12 +474,17 @@ class TestParquet(unittest.TestCase):
               {
                   'id': 2, 'address': None
               },
+              {
+                  'id': 3, 'address': {
+                      'city': 'SF', 'zip': '94105'
+                  }
+              },
           ])
 
   def test_schema_write_rows_in_lists(self):
-    address_type = row_type.RowTypeConstraint.from_fields([('name', str)])
+    tag_type = row_type.RowTypeConstraint.from_fields([('name', str)])
     element_type = row_type.RowTypeConstraint.from_fields([
-        ('id', int), ('tags', Optional[list[address_type]])
+        ('id', int), ('tags', Optional[list[tag_type]])
     ])
 
     with TemporaryDirectory() as tmp_dirname:
@@ -518,19 +524,28 @@ class TestParquet(unittest.TestCase):
     address_type = row_type.RowTypeConstraint.from_fields([('city', str),
                                                            ('zip', str)])
     element_type = row_type.RowTypeConstraint.from_fields([
-        ('id', int), ('addrs', dict[str, address_type])
+        ('id', int), ('addrs', Optional[dict[str, address_type]])
     ])
 
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'tmp_filename')
       rows = [
-          beam.Row(id=1, addrs={'home': beam.Row(city='NYC', zip='10001')}),
+          beam.Row(
+              id=1,
+              addrs={
+                  'home': beam.Row(city='NYC', zip='10001'),
+                  'work': beam.Row(city='SF', zip='94105'),
+              }),
           beam.Row(id=2, addrs={}),
+          beam.Row(id=3, addrs=None),
       ]
       with TestPipeline() as p:
+        # Avoid Create's row-type inference, which collapses
+        # Union[Dict[str, Row], Dict[Any, Any], None] and drops nullability.
         _ = (
             p
-            | Create(rows)
+            | Create(range(len(rows)))
+            | beam.Map(lambda i: rows[i])
             | beam.ParDo(_typed_identity_dofn(element_type))
             | WriteToParquet(path, num_shards=1, shard_name_template=''))
 
@@ -539,12 +554,21 @@ class TestParquet(unittest.TestCase):
           table.to_pylist(),
           [
               {
-                  'id': 1, 'addrs': [('home', {
-                      'city': 'NYC', 'zip': '10001'
-                  })]
+                  'id': 1,
+                  'addrs': [
+                      ('home', {
+                          'city': 'NYC', 'zip': '10001'
+                      }),
+                      ('work', {
+                          'city': 'SF', 'zip': '94105'
+                      }),
+                  ],
               },
               {
                   'id': 2, 'addrs': []
+              },
+              {
+                  'id': 3, 'addrs': None
               },
           ])
 
