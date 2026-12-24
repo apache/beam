@@ -27,9 +27,6 @@
 #    HADOOP_DOWNLOAD_URL: Url to a pre-packaged Hadoop jar
 #    FLINK_NUM_WORKERS: Number of Flink workers
 #    FLINK_TASKMANAGER_SLOTS: Number of slots per Flink task manager
-#    FLINK_TM_PROCESS_SIZE: Optional TaskManager process memory (e.g. 4096m)
-#    FLINK_JM_PROCESS_SIZE: Optional JobManager process memory (default 1600m)
-#    FLINK_TM_MANAGED_FRACTION: Optional managed memory fraction
 #    DETACHED_MODE: Detached mode: should the SSH tunnel run in detached mode?
 #
 #    Example usage:
@@ -78,19 +75,16 @@ FLINK_TASKMANAGER_SLOTS="${FLINK_TASKMANAGER_SLOTS:=1}"
 # During large load tests, this causes the TaskManager to hang and time out:
 #   "TimeoutException: The heartbeat of TaskManager with id ... timed out"
 #
-# Keep existing defaults for callers without explicit memory settings.
+# These options are tuned for the default CI machine (n1-standard-2) and
+# are only applied if a custom machine type is not specified.
 FLINK_PROPS="flink:taskmanager.memory.task.off-heap.size=256m"
-if [[ -z "${HIGH_MEM_MACHINE:-}" ]]; then
-  : "${FLINK_TM_PROCESS_SIZE:=2048m}"
-  : "${FLINK_TM_MANAGED_FRACTION:=0.1}"
+if [[ -z "${HIGH_MEM_MACHINE:=}" ]]; then
+  # Increase process size to 2GB and reduce managed memory to 10%
+  # to expand the usable Task Heap to ~750MB.
+  FLINK_PROPS+=",flink:taskmanager.memory.process.size=2048m"
+  FLINK_PROPS+=",flink:taskmanager.memory.managed.fraction=0.1"
 fi
-if [[ -n "${FLINK_TM_PROCESS_SIZE:-}" ]]; then
-  FLINK_PROPS+=",flink:taskmanager.memory.process.size=${FLINK_TM_PROCESS_SIZE}"
-fi
-if [[ -n "${FLINK_TM_MANAGED_FRACTION:-}" ]]; then
-  FLINK_PROPS+=",flink:taskmanager.memory.managed.fraction=${FLINK_TM_MANAGED_FRACTION}"
-fi
-FLINK_PROPS+=",flink:jobmanager.memory.process.size=${FLINK_JM_PROCESS_SIZE:-1600m}"
+FLINK_PROPS+=",flink:jobmanager.memory.process.size=1600m"
 FLINK_PROPS+=",flink:taskmanager.numberOfTaskSlots=${FLINK_TASKMANAGER_SLOTS}"
 
 YARN_APPLICATION_MASTER=""
