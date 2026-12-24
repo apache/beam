@@ -592,6 +592,54 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     with self.assertRaises(pa.ArrowTypeError):
       converter.produce_batch(elements)
 
+  def test_produce_batch_with_plain_tuple_nested_rows(self):
+    geo_type = row_type.RowTypeConstraint.from_fields([
+        ('lat', Optional[float]),
+        ('lng', Optional[float]),
+    ])
+    address_type = row_type.RowTypeConstraint.from_fields([
+        ('city', Optional[str]),
+        ('geo', Optional[geo_type]),
+    ])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[address_type]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=('NYC', Row(lat=40.7, lng=-74.0))),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(), [{
+            'city': 'NYC', 'geo': {
+                'lat': 40.7, 'lng': -74.0
+            }
+        }])
+
+  def test_produce_batch_with_custom_as_dict_object_raises(self):
+    class AddressWithAsDict:
+      def __init__(self):
+        self.city = 'NYC'
+        self.zip = '10001'
+
+      def as_dict(self):
+        return {'city': self.city, 'zip': self.zip}
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, address=AddressWithAsDict())]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
+
   def test_produce_batch_with_map_class_value_raises(self):
     address_type = self._address_type()
     element_type = row_type.RowTypeConstraint.from_fields([
@@ -636,6 +684,11 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
       city: str
       zip: str
 
+    @dataclasses.dataclass
+    class AddressDataclass:
+      city: str
+      zip: str
+
     address_type = self._address_type()
     element_type = row_type.RowTypeConstraint.from_fields([
         ('id', Optional[int]),
@@ -651,6 +704,8 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
         {},
         Row(),
         Row(city='NYC', zip='10001'),
+        Address(city='NYC', zip='10001'),
+        AddressDataclass(city='NYC', zip='10001'),
         {
             Address(city='NYC', zip='10001'): 'home'
         },
