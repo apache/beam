@@ -315,15 +315,20 @@ def _to_arrow_value_fn(
     ]
 
   if isinstance(arrow_type, pa.MapType):
+    convert_key = _to_arrow_value_fn(arrow_type.key_type)
     convert_item = _to_arrow_value_fn(arrow_type.item_type)
-    if convert_item is None:
+    if convert_key is None and convert_item is None:
       return None
 
     def convert_map(value):
       if value is None:
         return None
       items = value.items() if hasattr(value, 'items') else value
-      return {key: convert_item(item) for key, item in items}
+      # A list of pairs (unlike a dict) keeps duplicate and unhashable keys.
+      return [(
+          convert_key(key) if convert_key is not None else key,
+          convert_item(item) if convert_item is not None else item,
+      ) for key, item in items]
 
     return convert_map
 
@@ -337,24 +342,25 @@ def _row_to_dict_fn(
     if value is None:
       return None
     if isinstance(value, dict):
-      values = value
-    elif hasattr(value, '_asdict'):
-      values = value._asdict()
-    elif hasattr(value, 'as_dict'):
-      values = value.as_dict()
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-      values = {
-          field.name: getattr(value, field.name)
-          for field in dataclasses.fields(value)
+      return {
+          name: convert_field(value.get(name))
+          if convert_field is not None else value.get(name)
+          for name, convert_field in fields
       }
-    else:
-      # Let pyarrow report the unsupported value with its own error.
-      return value
-    return {
-        name: convert_field(values.get(name))
-        if convert_field is not None else values.get(name)
-        for name, convert_field in fields
-    }
+    # getattr makes missing schema fields fail fast. Dataclasses and
+    # class-level as_dict/_asdict only, so instance attributes cannot shadow them.
+    if ((isinstance(value, tuple) and hasattr(type(value), '_fields')) or
+        (dataclasses.is_dataclass(value) and not isinstance(value, type)) or
+        (not isinstance(value, type) and
+         (callable(getattr(type(value), 'as_dict', None)) or
+          callable(getattr(type(value), '_asdict', None))))):
+      return {
+          name: convert_field(getattr(value, name))
+          if convert_field is not None else getattr(value, name)
+          for name, convert_field in fields
+      }
+    # Let pyarrow report the unsupported value with its own error.
+    return value
 
   return convert
 
