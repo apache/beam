@@ -539,10 +539,10 @@ class TopCombineFn(core.CombineFn):
       assert not holds_comparables
 
     assert len(heap) <= self._n
-    heap.sort(reverse=True)
+    sorted_heap = sorted(heap, reverse=True)
     return [
         comparable.value if holds_comparables else comparable
-        for comparable in heap
+        for comparable in sorted_heap
     ]
 
 

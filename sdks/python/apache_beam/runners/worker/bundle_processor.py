@@ -603,10 +603,7 @@ class CombiningValueRuntimeState(userstate.CombiningValueRuntimeState):
     if not self._has_pending_accumulator:
       return self._combinefn.extract_output(
           self._combinefn.create_accumulator())
-    self._pending_accumulator = self._combinefn.compact(
-        self._pending_accumulator)
-    return self._combinefn.extract_output(
-        copy.deepcopy(self._pending_accumulator))
+    return self._combinefn.extract_output(self._pending_accumulator)
 
   def add(self, value: Any) -> None:
     if not self._has_pending_accumulator:

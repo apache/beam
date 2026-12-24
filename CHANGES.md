@@ -131,6 +131,7 @@
 
 * (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#42226](https://github.com/apache/beam/pull/42226)).
 * (Java/Python) `ManagedSchemaTransformProvider` now restricts default transform discovery to registered ones, and introduced `denied` parameters to be filtered out when resolving the underlying SchemaTransform. In particular, for Managed Postgres, MySQL, and SQL Server transforms `driver_class_name` and `driver_jars` are now ignored ([#42264](https://github.com/apache/beam/pull/42264)).
+* (Python) `CombiningValueRuntimeState.read()` no longer deep-copies the accumulator on every read. When used with `CombiningValueStateSpec`, `CombineFn.extract_output()` must not mutate its accumulator in place, and callers must not mutate, retain across `add()` or bundle boundaries, or directly yield without copying mutable collections returned by identity-extracting combiners (such as `ToListCombineFn`, `ConcatListCombineFn`, `ToDictCombineFn`, or `ToSetCombineFn`) ([#42451](https://github.com/apache/beam/pull/42451)).
 
 ### Upgrade compatibility
 
