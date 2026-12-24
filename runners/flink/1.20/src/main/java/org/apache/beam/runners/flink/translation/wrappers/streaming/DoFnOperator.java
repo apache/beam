@@ -276,7 +276,7 @@ public class DoFnOperator<PreInputT, InputT, OutputT>
   // Watermark state.
   // Volatile because these can be set in two mutually exclusive threads (see above).
   private transient volatile long currentInputWatermark;
-  private transient volatile long currentSideInputWatermark;
+  protected transient volatile long currentSideInputWatermark;
   private transient volatile long currentOutputWatermark;
   private transient volatile long pushedBackWatermark;
 
@@ -773,15 +773,19 @@ public class DoFnOperator<PreInputT, InputT, OutputT>
       throws Exception {
     for (WindowedValue<InputT> e : preProcess(streamRecord.getValue())) {
       checkInvokeStartBundle();
-      Iterable<WindowedValue<InputT>> justPushedBack =
-          pushbackDoFnRunner.processElementInReadyWindows(e);
+      if (currentSideInputWatermark >= BoundedWindow.TIMESTAMP_MAX_VALUE.getMillis()) {
+        doFnRunner.processElement(e);
+      } else {
+        Iterable<WindowedValue<InputT>> justPushedBack =
+            pushbackDoFnRunner.processElementInReadyWindows(e);
 
-      long min = pushedBackWatermark;
-      for (WindowedValue<InputT> pushedBackValue : justPushedBack) {
-        min = Math.min(min, pushedBackValue.getTimestamp().getMillis());
-        pushedBackElementsHandler.pushBack(pushedBackValue);
+        long min = pushedBackWatermark;
+        for (WindowedValue<InputT> pushedBackValue : justPushedBack) {
+          min = Math.min(min, pushedBackValue.getTimestamp().getMillis());
+          pushedBackElementsHandler.pushBack(pushedBackValue);
+        }
+        pushedBackWatermark = min;
       }
-      pushedBackWatermark = min;
 
       checkInvokeFinishBundleByCount();
     }
