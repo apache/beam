@@ -36,9 +36,11 @@ import com.google.api.client.http.GenericUrl;
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.client.testing.http.MockHttpTransport;
 import com.google.api.client.testing.http.MockLowLevelHttpResponse;
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.services.storage.model.StorageObject;
 import com.google.auth.Credentials;
 import com.google.cloud.NoCredentials;
+import com.google.cloud.ServiceOptions;
 import com.google.cloud.WriteChannel;
 import com.google.cloud.hadoop.util.AsyncWriteChannelOptions;
 import com.google.cloud.http.HttpTransportOptions;
@@ -70,6 +72,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -364,6 +367,39 @@ public class GcsUtilV2Test {
     assertThrows(IllegalArgumentException.class, () -> new GcsUtilV2(options));
   }
 
+  private static RetrySettings retrySettingsOf(GcsOptions options) {
+    return storageOptionsOf(new GcsUtilV2(options)).getRetrySettings();
+  }
+
+  /** An attempt that ran into the read timeout must leave room in the retry budget for a retry. */
+  @Test
+  public void testRetryBudgetCoversReadTimeout() {
+    RetrySettings defaults = ServiceOptions.getDefaultRetrySettings();
+    GcsOptions options = gcsOptions();
+
+    assertEquals(
+        defaults.toBuilder().setTotalTimeoutDuration(Duration.ofMinutes(4)).build(),
+        retrySettingsOf(options));
+
+    options.setGcsHttpRequestReadTimeout(123_000);
+    assertEquals(
+        defaults.toBuilder().setTotalTimeoutDuration(Duration.ofSeconds(369)).build(),
+        retrySettingsOf(options));
+  }
+
+  @Test
+  public void testRetryBudgetIsNotLoweredBelowDefault() {
+    RetrySettings defaults = ServiceOptions.getDefaultRetrySettings();
+    GcsOptions options = gcsOptions();
+
+    options.setGcsHttpRequestReadTimeout(10_000);
+    assertEquals(defaults, retrySettingsOf(options));
+
+    // No read timeout, so no attempt can run into it.
+    options.setGcsHttpRequestReadTimeout(0);
+    assertEquals(defaults, retrySettingsOf(options));
+  }
+
   // ---------------------------------------------------------------------------------------------
   // HTTP metrics binding
   // ---------------------------------------------------------------------------------------------
@@ -394,6 +430,7 @@ public class GcsUtilV2Test {
     assertEquals(shared.getOptions().getProjectId(), scoped.getOptions().getProjectId());
     assertEquals(shared.getOptions().getHost(), scoped.getOptions().getHost());
     assertSame(shared.getOptions().getCredentials(), scoped.getOptions().getCredentials());
+    assertEquals(shared.getOptions().getRetrySettings(), scoped.getOptions().getRetrySettings());
   }
 
   private static long counter(MetricsContainerImpl container, String name) {

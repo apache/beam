@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.io.FileSystemUtils.wildcardToRegexp;
 
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.gax.paging.Page;
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.auth.Credentials;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.NoCredentials;
@@ -70,6 +71,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -153,6 +155,13 @@ class GcsUtilV2 {
    * rewrite that copies an object's bytes.
    */
   private static final int DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 80 * 1000;
+
+  /**
+   * Retry budget of the storage client as a multiple of the read timeout: room for 3 attempts that
+   * each time out. java-storage's default budget of 50 seconds counts the time spent in attempts,
+   * so an attempt that hit the default read timeout would not be retried.
+   */
+  private static final int RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER = 3;
 
   /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
@@ -251,6 +260,15 @@ class GcsUtilV2 {
     // matching GcsUtilV1's HttpRequestInitializer retry behavior.
     storageOptionsBuilder.setStorageRetryStrategy(
         StorageRetryStrategy.getUniformStorageRetryStrategy());
+
+    // Let an attempt that hit the read timeout be retried.
+    RetrySettings defaultRetrySettings = ServiceOptions.getDefaultRetrySettings();
+    Duration retryBudget =
+        Duration.ofMillis((long) RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER * readTimeoutMillis);
+    if (retryBudget.compareTo(defaultRetrySettings.getTotalTimeoutDuration()) > 0) {
+      storageOptionsBuilder.setRetrySettings(
+          defaultRetrySettings.toBuilder().setTotalTimeoutDuration(retryBudget).build());
+    }
 
     storage = storageOptionsBuilder.build().getService();
     uploadBufferSizeBytes = gcsOptions.getGcsUploadBufferSizeBytes();
