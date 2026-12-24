@@ -100,15 +100,20 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
 
   @Override
   public T read() {
+    if (valueIsKnown) {
+      return value;
+    }
     try (Closeable scope = scopedReadState()) {
-      boolean wasKnown = valueIsKnown;
-      if (!wasKnown) {
-        cachedSize = -1;
-      }
       value = getFuture().get();
       valueIsKnown = true;
-      if (!wasKnown) {
-        knownEmptyInBackend = (value == null);
+      knownEmptyInBackend = (value == null);
+      Integer decodedBytes = reader.getDecodedValueSize(stateKey.byteString(), stateFamily);
+      if (decodedBytes != null) {
+        cachedSize = (long) decodedBytes + stateKey.byteString().size();
+      } else if (value == null) {
+        cachedSize = stateKey.byteString().size();
+      } else {
+        cachedSize = -1;
       }
       return value;
     } catch (InterruptedException | ExecutionException | IOException e) {
@@ -130,11 +135,21 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   @Override
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    persistDirectly(cache, commitBuilder);
+    return commitBuilder.buildPartial();
+  }
+
+  @Override
+  protected void persistDirectly(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
     if (!valueIsKnown) {
       // The value was never read, written or cleared.
-      // Thus nothing to update in Windmill.
-      // And no need to add to global cache.
-      return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
+      // Thus nothing to update in Windmill, and no need to add to global cache.
+      return;
     }
 
     ByteString encoded = null;
@@ -166,13 +181,10 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
     }
 
     if (!emitUpdate) {
-      // Nothing to update in Windmill (read-only or no-op delete of an already absent value).
-      return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
+      return;
     }
 
-    // The value was written or cleared. Commit that change to Windmill.
-    Windmill.WorkItemCommitRequest.Builder commitBuilder =
-        Windmill.WorkItemCommitRequest.newBuilder();
+    // The value was written or cleared. Commit that change directly into the shared builder.
     commitBuilder
         .addValueUpdatesBuilder()
         .setTag(stateKey.byteString())
@@ -180,7 +192,6 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
         .getValueBuilder()
         .setData(encoded)
         .setTimestamp(Long.MAX_VALUE);
-    return commitBuilder.buildPartial();
   }
 
   private Future<T> getFuture() {

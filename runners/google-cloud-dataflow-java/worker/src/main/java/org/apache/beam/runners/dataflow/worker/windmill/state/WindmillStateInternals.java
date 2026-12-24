@@ -116,11 +116,19 @@ public class WindmillStateInternals<K> implements StateInternals {
     return key;
   }
 
-  private void persist(
-      List<Future<WorkItemCommitRequest>> commitsToMerge, CachingStateTable stateTable) {
+  private @Nullable List<Future<WorkItemCommitRequest>> persist(
+      @Nullable List<Future<WorkItemCommitRequest>> commitsToMerge,
+      WorkItemCommitRequest.Builder commitBuilder,
+      CachingStateTable stateTable) {
     for (WindmillState location : stateTable.values()) {
       try {
-        commitsToMerge.add(location.persist(cache));
+        @Nullable Future<WorkItemCommitRequest> future = location.persistInto(cache, commitBuilder);
+        if (future != null) {
+          if (commitsToMerge == null) {
+            commitsToMerge = new ArrayList<>();
+          }
+          commitsToMerge.add(future);
+        }
       } catch (IOException e) {
         throw new RuntimeException("Unable to persist state", e);
       }
@@ -136,11 +144,11 @@ public class WindmillStateInternals<K> implements StateInternals {
 
     // Clear out the map of already retrieved state instances.
     stateTable.clear();
+    return commitsToMerge;
   }
 
   public void persist(final Windmill.WorkItemCommitRequest.Builder commitBuilder) {
     checkNotPoisoned();
-    List<Future<WorkItemCommitRequest>> commitsToMerge = new ArrayList<>();
 
     // Register persist-time reads across all touched states before any persist() call blocks.
     for (WindmillState location : workItemState.values()) {
@@ -150,19 +158,22 @@ public class WindmillStateInternals<K> implements StateInternals {
       location.prefetchBeforePersist();
     }
 
-    // Call persist on each first, which may schedule some futures for reading.
-    persist(commitsToMerge, workItemState);
-    persist(commitsToMerge, workItemDerivedState);
+    // Persist synchronous states directly into commitBuilder and collect any async futures.
+    @Nullable List<Future<WorkItemCommitRequest>> commitsToMerge =
+        persist(null, commitBuilder, workItemState);
+    commitsToMerge = persist(commitsToMerge, commitBuilder, workItemDerivedState);
 
-    try (Closeable ignored = scopedReadStateSupplier.get()) {
-      for (Future<WorkItemCommitRequest> commitFuture : commitsToMerge) {
-        commitBuilder.mergeFrom(commitFuture.get());
+    if (commitsToMerge != null) {
+      try (Closeable ignored = scopedReadStateSupplier.get()) {
+        for (Future<WorkItemCommitRequest> commitFuture : commitsToMerge) {
+          commitBuilder.mergeFrom(commitFuture.get());
+        }
+      } catch (ExecutionException | InterruptedException | IOException exc) {
+        if (exc instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+        }
+        throw new RuntimeException("Failed to retrieve Windmill state during persist()", exc);
       }
-    } catch (ExecutionException | InterruptedException | IOException exc) {
-      if (exc instanceof InterruptedException) {
-        Thread.currentThread().interrupt();
-      }
-      throw new RuntimeException("Failed to retrieve Windmill state during persist()", exc);
     }
 
     cache.persist();

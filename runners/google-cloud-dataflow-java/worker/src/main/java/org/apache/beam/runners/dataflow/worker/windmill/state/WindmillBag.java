@@ -18,10 +18,14 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import org.apache.beam.runners.core.StateNamespace;
@@ -65,7 +69,8 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
    */
   private ConcatIterables<T> cachedValues = null;
 
-  private List<T> localAdditions = new ArrayList<>();
+  // Lazily allocated on the first add() so cached or read-only bags retain no list allocation.
+  private List<T> localAdditions = null;
   private long encodedSize = 0;
 
   WindmillBag(
@@ -97,7 +102,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   public void clear() {
     cleared = true;
     cachedValues = new ConcatIterables<>();
-    localAdditions = new ArrayList<>();
+    localAdditions = null;
     encodedSize = 0;
   }
 
@@ -106,16 +111,22 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
    * contents.
    */
   private Iterable<T> fetchData(Future<Iterable<T>> persistedData) {
+    if (cachedValues != null) {
+      return cachedValues.snapshot();
+    }
     try (Closeable scope = scopedReadState()) {
-      if (cachedValues != null) {
-        return cachedValues.snapshot();
-      }
       Iterable<T> data = persistedData.get();
       if (data instanceof Weighted) {
         // We have a known bounded amount of data; cache it.
         knownEmptyInBackend = Iterables.isEmpty(data);
         cachedValues = new ConcatIterables<>();
-        cachedValues.extendWith(data);
+        if (!knownEmptyInBackend) {
+          if (data instanceof List && ((List<T>) data).size() == 1) {
+            cachedValues.extendWith(Collections.singletonList(((List<T>) data).get(0)));
+          } else {
+            cachedValues.extendWith(data);
+          }
+        }
         encodedSize = ((Weighted) data).getWeight();
         return cachedValues.snapshot();
       } else {
@@ -143,8 +154,39 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   @Override
   public Iterable<T> read() {
-    return Iterables.concat(
-        fetchData(getFuture()), Iterables.limit(localAdditions, localAdditions.size()));
+    Iterable<T> persisted = fetchData(getFuture());
+    if (localAdditions == null || localAdditions.isEmpty()) {
+      return persisted;
+    }
+    final List<T> additions = localAdditions;
+    final int limit = additions.size();
+    final Iterable<T> localSnapshot;
+    if (limit == 1) {
+      final T only = additions.get(0);
+      localSnapshot = () -> Iterators.singletonIterator(only);
+    } else {
+      localSnapshot =
+          () ->
+              new Iterator<T>() {
+                private int index = 0;
+
+                @Override
+                public boolean hasNext() {
+                  return index < limit;
+                }
+
+                @Override
+                public T next() {
+                  if (index >= limit) {
+                    throw new NoSuchElementException();
+                  }
+                  return additions.get(index++);
+                }
+              };
+    }
+    return persisted == ConcatIterables.empty()
+        ? localSnapshot
+        : Iterables.concat(persisted, localSnapshot);
   }
 
   @Override
@@ -158,13 +200,19 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
       @Override
       public Boolean read() {
-        return Iterables.isEmpty(fetchData(getFuture())) && localAdditions.isEmpty();
+        if (localAdditions != null && !localAdditions.isEmpty()) {
+          return false;
+        }
+        return Iterables.isEmpty(fetchData(getFuture()));
       }
     };
   }
 
   @Override
   public void add(T input) {
+    if (localAdditions == null) {
+      localAdditions = new ArrayList<>(2);
+    }
     localAdditions.add(input);
   }
 
@@ -173,7 +221,15 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
       throws IOException {
     Windmill.WorkItemCommitRequest.Builder commitBuilder =
         Windmill.WorkItemCommitRequest.newBuilder();
+    persistDirectly(cache, commitBuilder);
+    return commitBuilder.buildPartial();
+  }
 
+  @Override
+  protected void persistDirectly(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
     Windmill.TagBag.Builder bagUpdatesBuilder = null;
 
     boolean wasCleared = cleared;
@@ -183,7 +239,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
     }
     cleared = false;
 
-    boolean hadLocalAdditions = !localAdditions.isEmpty();
+    boolean hadLocalAdditions = localAdditions != null && !localAdditions.isEmpty();
     if (hadLocalAdditions) {
       // Tell Windmill to capture the local additions.
       if (bagUpdatesBuilder == null) {
@@ -217,10 +273,14 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
     }
 
     if (cachedValues != null) {
-      if (!localAdditions.isEmpty()) {
+      if (hadLocalAdditions) {
         // Capture the local additions in the cached value since we and
-        // Windmill are now in agreement.
-        cachedValues.extendWith(localAdditions);
+        // Windmill are now in agreement. Use singletonList for 1-element writes to avoid
+        // retaining an ArrayList wrapper.
+        cachedValues.extendWith(
+            localAdditions.size() == 1
+                ? Collections.singletonList(localAdditions.get(0))
+                : localAdditions);
       }
       if (cache.isCacheHygieneEnabled()
           && encodedSize > cache.getMaxCellCacheBytes(namespace, stateKey)) {
@@ -236,11 +296,9 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
       }
     }
 
-    // Don't reuse the localAdditions object; we don't want future changes to it to
-    // modify the value of cachedValues.
-    localAdditions = new ArrayList<>();
-
-    return commitBuilder.buildPartial();
+    // Release reference so future adds cannot mutate any list captured in cachedValues, and leave
+    // null until the next add().
+    localAdditions = null;
   }
 
   private Future<Iterable<T>> getFuture() {

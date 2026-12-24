@@ -21,6 +21,7 @@ import com.google.common.util.concurrent.Futures;
 import java.io.IOException;
 import java.util.concurrent.Future;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Base class for implementations of {@link WindmillState} where the {@link #persist} call does not
@@ -31,6 +32,27 @@ abstract class SimpleWindmillState extends WindmillState {
   public final Future<Windmill.WorkItemCommitRequest> persist(
       WindmillStateCache.ForKeyAndFamily cache) throws IOException {
     return Futures.immediateFuture(persistDirectly(cache));
+  }
+
+  @Override
+  @Nullable
+  final Future<Windmill.WorkItemCommitRequest> persistInto(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
+    persistDirectly(cache, commitBuilder);
+    return null;
+  }
+
+  /**
+   * Writes mutations for this state directly into {@code commitBuilder}, avoiding per-state {@link
+   * Windmill.WorkItemCommitRequest} allocation and {@code mergeFrom} overhead.
+   */
+  protected void persistDirectly(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
+    commitBuilder.mergeFrom(persistDirectly(cache));
   }
 
   /**
