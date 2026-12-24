@@ -243,7 +243,9 @@ class ReadFromParquetBatched(PTransform):
     See also: :class:`~ReadFromParquet`.
 
     Args:
-      file_pattern (str): the file glob to read
+      file_pattern: the file glob to read, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only)
       min_bundle_size (int): the minimum size in bytes, to be considered when
         splitting the input into bundles.
       validate (bool): flag to verify that the files exist during the pipeline
@@ -313,7 +315,9 @@ class ReadFromParquet(PTransform):
     See also: :class:`~ReadFromParquetBatched`.
 
     Args:
-      file_pattern (str): the file glob to read
+      file_pattern: the file glob to read, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only)
       min_bundle_size (int): the minimum size in bytes, to be considered when
         splitting the input into bundles.
       validate (bool): flag to verify that the files exist during the pipeline
@@ -338,7 +342,8 @@ class ReadFromParquet(PTransform):
         top_level_columns = set(c.split('.')[0] for c in columns)
         filter_schema = lambda schema: schema_pb2.Schema(
             fields=[f for f in schema.fields if f.name in top_level_columns])
-      path = FileSystems.match([file_pattern], [1])[0].metadata_list[0].path
+      path = FileSystems.match([self._source._pattern.get()],
+                               [1])[0].metadata_list[0].path
       with FileSystems.open(path) as fin:
         self._schema = filter_schema(
             arrow_type_compatibility.beam_schema_from_arrow_schema(
@@ -556,7 +561,9 @@ class WriteToParquet(PTransform):
     document.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix. In most cases,
         only this argument is specified and num_shards, shard_name_template, and
@@ -576,7 +583,8 @@ class WriteToParquet(PTransform):
       use_deprecated_int96_timestamps: Write nanosecond resolution timestamps to
         INT96 Parquet format. Defaults to False.
       use_compliant_nested_type: Write compliant Parquet nested type (lists).
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       num_shards: The number of files (shards) used for output. If not set, the
         service will decide on the optimal number of shards.
         Constraining the number of shards is likely to reduce
@@ -719,7 +727,9 @@ class WriteToParquetBatched(PTransform):
     document.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix. In most cases,
         only this argument is specified and num_shards, shard_name_template, and
@@ -730,7 +740,8 @@ class WriteToParquetBatched(PTransform):
       use_deprecated_int96_timestamps: Write nanosecond resolution timestamps to
         INT96 Parquet format. Defaults to False.
       use_compliant_nested_type: Write compliant Parquet nested type (lists).
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       num_shards: The number of files (shards) used for output. If not set, the
         service will decide on the optimal number of shards.
         Constraining the number of shards is likely to reduce

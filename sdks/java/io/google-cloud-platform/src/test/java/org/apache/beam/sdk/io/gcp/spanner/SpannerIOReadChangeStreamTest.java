@@ -416,8 +416,13 @@ public class SpannerIOReadChangeStreamTest {
       SpannerIO.ReadChangeStream sameConfig = reader();
       sameConfig =
           sameConfig.withSpannerConfig(
-              sameConfig.getSpannerConfig().withCommitDeadline(Duration.standardSeconds(60)));
-      assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+              sameConfig
+                  .getSpannerConfig()
+                  .withCommitDeadline(Duration.standardSeconds(60))
+                  .withRetryableCodes(ImmutableSet.of(Code.UNAVAILABLE)));
+      SpannerConfig sharedMetadata =
+          assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+      assertEquals(sameConfig.buildChangeStreamSpannerConfig(), sharedMetadata);
       assertRouting(
           reader().withMetadataDatabase(TEST_METADATA_DATABASE),
           TEST_PROJECT,

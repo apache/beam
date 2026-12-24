@@ -243,10 +243,10 @@ impl RowDerive<'_> {
         quote! {
             fn encode_row_bytes(
                 &self,
-                writer: &mut ::std::vec::Vec<u8>,
+                output: &mut ::std::vec::Vec<u8>,
             ) -> ::core::result::Result<(), #krate::coders::CoderError> {
                 let __nulls: [bool; #num_fields] = [#(#null_flags),*];
-                #support::write_row_header(#num_fields, |__position| __nulls[__position], writer);
+                #support::write_row_header(#num_fields, |__position| __nulls[__position], output);
                 #(#encodes)*
                 ::core::result::Result::Ok(())
             }
@@ -277,9 +277,9 @@ impl RowDerive<'_> {
         });
         quote! {
             fn decode_row_bytes(
-                reader: &mut &[u8],
+                input: &mut &[u8],
             ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                let __null_bits = #support::read_row_header(#num_fields, reader)?;
+                let __null_bits = #support::read_row_header(#num_fields, input)?;
                 #(#decodes)*
                 ::core::result::Result::Ok(Self {
                     #(#struct_inits,)*
@@ -316,14 +316,14 @@ impl RowDerive<'_> {
             fn decode_row_bytes_mapped(
                 writer: &::std::sync::Arc<#krate::schema::Schema>,
                 indices: &[::core::option::Option<usize>],
-                reader: &mut &[u8],
+                input: &mut &[u8],
             ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
                 #(#slots)*
                 #support::decode_mapped_fields(
                     writer,
                     indices,
-                    reader,
-                    |__reader_index, __field_type, __reader| {
+                    input,
+                    |__reader_index, __field_type, __input| {
                         #dispatch
                         ::core::result::Result::Ok(())
                     },
@@ -347,13 +347,13 @@ impl RowDerive<'_> {
             .map(|(idx, f)| {
                 let var = format_ident!("__field_{idx}");
                 let decode = if f.is_bytes {
-                    quote!(#support::bytes_decode_matched_field(__field_type, __reader)?)
+                    quote!(#support::bytes_decode_matched_field(__field_type, __input)?)
                 } else {
                     let ty = &f.ty;
                     quote! {
                         <#ty as #krate::schema::BeamField>::decode_field_with_type(
                             __field_type,
-                            __reader,
+                            __input,
                         )?
                     }
                 };
@@ -362,7 +362,7 @@ impl RowDerive<'_> {
             .collect();
         match decodes.as_slice() {
             // No reader field: the caller skips each writer field.
-            [] => quote!(let _ = (__reader_index, __field_type, __reader);),
+            [] => quote!(let _ = (__reader_index, __field_type, __input);),
             // One reader field needs no `match`.
             [only] => quote! {
                 if __reader_index == 0 {

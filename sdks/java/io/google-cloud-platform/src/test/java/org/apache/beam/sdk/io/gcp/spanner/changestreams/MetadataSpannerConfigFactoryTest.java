@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.gcp.spanner.changestreams;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import com.google.api.gax.grpc.testing.MockServiceHelper;
 import com.google.api.gax.rpc.StatusCode.Code;
@@ -27,6 +28,7 @@ import com.google.cloud.spanner.Mutation;
 import com.google.common.collect.ImmutableSet;
 import com.google.spanner.v1.CommitRequest;
 import java.util.Collections;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerAccessor;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
@@ -39,19 +41,20 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class MetadataSpannerConfigFactoryTest {
-  private static final String SPANNER_HOST = "my-host";
   private static final String TEST_PROJECT = "my-project";
   private static final String TEST_INSTANCE = "my-instance";
   private static final String TEST_DATABASE = "my-database";
 
+  private String spannerHost;
   private MockSpannerServiceImpl mockSpannerService;
   private MockServiceHelper serviceHelper;
 
   @Before
   public void setUp() throws Exception {
+    spannerHost = "my-host-" + UUID.randomUUID();
     mockSpannerService = new MockSpannerServiceImpl();
     serviceHelper =
-        new MockServiceHelper(SPANNER_HOST, Collections.singletonList(mockSpannerService));
+        new MockServiceHelper(spannerHost, Collections.singletonList(mockSpannerService));
     serviceHelper.start();
     serviceHelper.reset();
   }
@@ -68,7 +71,7 @@ public class MetadataSpannerConfigFactoryTest {
     // SpannerIO.readChangeStream() adds ABORTED to the primary config for its streaming queries.
     SpannerConfig primaryConfig =
         SpannerConfig.create()
-            .withEmulatorHost(StaticValueProvider.of(SPANNER_HOST))
+            .withEmulatorHost(StaticValueProvider.of(spannerHost))
             .withIsLocalChannelProvider(StaticValueProvider.of(true))
             .withProjectId(TEST_PROJECT)
             .withInstanceId(TEST_INSTANCE)
@@ -95,5 +98,30 @@ public class MetadataSpannerConfigFactoryTest {
     } finally {
       accessor.close();
     }
+  }
+
+  @Test
+  public void testCreateRemovesOnlyAbortedFromRetryableCodes() {
+    SpannerConfig nullCodes =
+        MetadataSpannerConfigFactory.create(SpannerConfig.create(), TEST_INSTANCE, TEST_DATABASE);
+    assertNull(nullCodes.getRetryableCodes());
+
+    SpannerConfig abortedOnly =
+        MetadataSpannerConfigFactory.create(
+            SpannerConfig.create().withRetryableCodes(ImmutableSet.of(Code.ABORTED)),
+            TEST_INSTANCE,
+            TEST_DATABASE);
+    assertEquals(ImmutableSet.of(), abortedOnly.getRetryableCodes());
+
+    SpannerConfig multipleCodes =
+        MetadataSpannerConfigFactory.create(
+            SpannerConfig.create()
+                .withRetryableCodes(
+                    ImmutableSet.of(Code.UNAVAILABLE, Code.DEADLINE_EXCEEDED, Code.ABORTED)),
+            TEST_INSTANCE,
+            TEST_DATABASE);
+    assertEquals(
+        ImmutableSet.of(Code.UNAVAILABLE, Code.DEADLINE_EXCEEDED),
+        multipleCodes.getRetryableCodes());
   }
 }
