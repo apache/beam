@@ -101,8 +101,10 @@ public class ServerFactoryTest {
         TestStreams.withOnNext((Elements unused) -> {}).withOnCompleted(() -> {}).build();
     TestDataService service = new TestDataService(observer);
     ApiServiceDescriptor.Builder descriptorBuilder = ApiServiceDescriptor.newBuilder();
-    grpcCleanupRule.register(
-        serverFactory.allocateAddressAndCreate(ImmutableList.of(service), descriptorBuilder));
+    Server server =
+        grpcCleanupRule.register(
+            serverFactory.allocateAddressAndCreate(ImmutableList.of(service), descriptorBuilder));
+    assertThat(listenAddress(server).isLoopbackAddress(), is(true));
     assertThat(descriptorBuilder.getUrl(), is("foo"));
   }
 
@@ -146,6 +148,67 @@ public class ServerFactoryTest {
   }
 
   @Test
+  public void createListensOnRequestedHost() throws Exception {
+    ApiServiceDescriptor descriptor =
+        ApiServiceDescriptor.newBuilder().setUrl("localhost:0").build();
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault().create(ImmutableList.of(noOpService()), descriptor));
+    assertThat(listenAddress(server).isLoopbackAddress(), is(true));
+  }
+
+  @Test
+  public void createListensOnSpecificNonLoopbackHost() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    String url = HostAndPort.fromParts(nonLoopbackAddress.getHostAddress(), 0).toString();
+    ApiServiceDescriptor descriptor = ApiServiceDescriptor.newBuilder().setUrl(url).build();
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault().create(ImmutableList.of(noOpService()), descriptor));
+    assertThat(listenAddress(server), is(nonLoopbackAddress));
+  }
+
+  @Test
+  public void createListensOnAllInterfacesWhenRequested() throws Exception {
+    ApiServiceDescriptor descriptor = ApiServiceDescriptor.newBuilder().setUrl("0.0.0.0:0").build();
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault().create(ImmutableList.of(noOpService()), descriptor));
+    assertThat(listenAddress(server).isAnyLocalAddress(), is(true));
+  }
+
+  @Test
+  public void allocatedAddressListensOnLoopback() throws Exception {
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault()
+                .allocateAddressAndCreate(
+                    ImmutableList.of(noOpService()), ApiServiceDescriptor.newBuilder()));
+    assertThat(listenAddress(server).isLoopbackAddress(), is(true));
+  }
+
+  @Test
+  public void allocatedAddressListensOnAllInterfacesWhenRequested() throws Exception {
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createWithUrlFactoryAndPortSupplierOnAllInterfaces(
+                    (host, port) -> "foo", () -> 0)
+                .allocateAddressAndCreate(
+                    ImmutableList.of(noOpService()), ApiServiceDescriptor.newBuilder()));
+    assertThat(listenAddress(server).isAnyLocalAddress(), is(true));
+  }
+
+  private static TestDataService noOpService() {
+    return new TestDataService(
+        TestStreams.withOnNext((Elements unused) -> {}).withOnCompleted(() -> {}).build());
+  }
+
+  private static InetAddress listenAddress(Server server) {
+    return ((InetSocketAddress) server.getListenSockets().get(0)).getAddress();
+  }
+
+  @Test
   public void testCreatingEpollServer() throws Exception {
     assumeTrue(Epoll.isAvailable());
     // tcnative only supports the ipv4 address family
@@ -186,21 +249,32 @@ public class ServerFactoryTest {
     assertFalse(acceptsConnections(nonLoopbackAddress, server.getPort()));
   }
 
-  /** Regression guard: servers created for an explicit address keep listening on all interfaces. */
   @Test
-  public void createdServerListensOnAllInterfaces() throws Exception {
+  public void createdServerForLocalhostRejectsNonLoopbackConnections() throws Exception {
     InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
     assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
-    int port;
-    try (ServerSocket socket = new ServerSocket(0)) {
-      port = socket.getLocalPort();
-    }
     Server server =
         grpcCleanupRule.register(
             ServerFactory.createDefault()
                 .create(
                     ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
-                    ApiServiceDescriptor.newBuilder().setUrl("localhost:" + port).build()));
+                    ApiServiceDescriptor.newBuilder().setUrl("localhost:0").build()));
+
+    assertTrue(acceptsConnections(listenAddress(server), server.getPort()));
+    assertFalse(acceptsConnections(nonLoopbackAddress, server.getPort()));
+  }
+
+  @Test
+  public void createdServerAcceptsNonLoopbackConnectionsWhenRequested() throws Exception {
+    InetAddress nonLoopbackAddress = nonLoopbackLocalAddress();
+    assumeTrue("No non-loopback local address available", nonLoopbackAddress != null);
+    String wildcardUrl = nonLoopbackAddress instanceof Inet4Address ? "0.0.0.0:0" : "[::]:0";
+    Server server =
+        grpcCleanupRule.register(
+            ServerFactory.createDefault()
+                .create(
+                    ImmutableList.of(new BeamFnDataGrpc.BeamFnDataImplBase() {}),
+                    ApiServiceDescriptor.newBuilder().setUrl(wildcardUrl).build()));
 
     assertTrue(acceptsConnections(nonLoopbackAddress, server.getPort()));
   }
@@ -209,7 +283,10 @@ public class ServerFactoryTest {
   public static @Nullable InetAddress nonLoopbackLocalAddress() throws SocketException {
     for (NetworkInterface networkInterface :
         Collections.list(NetworkInterface.getNetworkInterfaces())) {
-      if (!networkInterface.isUp() || networkInterface.isLoopback()) {
+      // A point-to-point interface may not accept connections to its own address.
+      if (!networkInterface.isUp()
+          || networkInterface.isLoopback()
+          || networkInterface.isPointToPoint()) {
         continue;
       }
       for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
