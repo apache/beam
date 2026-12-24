@@ -227,8 +227,8 @@ class DaskOptionsTest(unittest.TestCase):
     self.assertEqual(dask.config.no_default, dask_err_options.timeout)
 
   def test_parser_destinations__agree_with_dask_client(self):
-    # Keep an unrelated ValueProvider subclass live to ensure only DaskOptions
-    # destinations are extracted.
+    # Keep an unrelated PipelineOptions subclass with a ValueProvider argument
+    # live to ensure only DaskOptions destinations are extracted.
     class UnrelatedValueProviderOptions(PipelineOptions):
       @classmethod
       def _add_argparse_args(cls, parser):
@@ -284,16 +284,7 @@ class DaskOptionsTest(unittest.TestCase):
     self.assertEqual(bag_kwargs, {})
 
 
-class DaskRunnerRunPipelineTest(unittest.TestCase):
-  """Test class used to introspect the dask runner via a debugger."""
-  def setUp(self) -> None:
-    self.pipeline = test_pipeline.TestPipeline(runner=DaskRunner())
-
-  def test_create(self):
-    with self.pipeline as p:
-      pcoll = p | beam.Create([1])
-      assert_that(pcoll, equal_to([1]))
-
+class DaskRunnerPipelineOptionsTest(unittest.TestCase):
   def test_create_ignores_unrelated_pipeline_options(self):
     class UnrelatedOptions(PipelineOptions):
       @classmethod
@@ -316,6 +307,17 @@ class DaskRunnerRunPipelineTest(unittest.TestCase):
     finally:
       del UnrelatedOptions
       gc.collect()
+
+
+class DaskRunnerRunPipelineTest(unittest.TestCase):
+  """Test class used to introspect the dask runner via a debugger."""
+  def setUp(self) -> None:
+    self.pipeline = test_pipeline.TestPipeline(runner=DaskRunner())
+
+  def test_create(self):
+    with self.pipeline as p:
+      pcoll = p | beam.Create([1])
+      assert_that(pcoll, equal_to([1]))
 
   def test_create_multiple(self):
     with self.pipeline as p:
