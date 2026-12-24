@@ -1,13 +1,15 @@
 {
   "commentedAboutFailingChecks": false,
-  "reviewersAssignedForLabels": {},
-  "nextAction": "Author",
+  "reviewersAssignedForLabels": {
+    "python": "claudevdm"
+  },
+  "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
   "committerAssigned": false,
-  "reviewersAssignedAt": 0,
+  "reviewersAssignedAt": 1798083312847,
   "lastMissingAttestationCommentAt": 0,
   "lastAutomatedReviewCommentAt": 0,
-  "firstAwaitingAutomatedReviewAt": 1798079709979,
+  "firstAwaitingAutomatedReviewAt": 0,
   "lastAutomatedReviewFallbackCommentAt": 0
 }
