@@ -58,6 +58,8 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
   // (clamped to 2) so read-only access of 0 or 1 accumulator does not rewrite the bag.
   private boolean folded;
   private int persistedAccumCount;
+  private boolean compactNowChecked;
+  private boolean compactNow;
 
   WindmillCombiningState(
       StateNamespace namespace,
@@ -100,6 +102,8 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
   void cleanupAfterWorkItem() {
     super.cleanupAfterWorkItem();
     bag.cleanupAfterWorkItem();
+    compactNowChecked = false;
+    compactNow = false;
   }
 
   @Override
@@ -127,6 +131,23 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     hasLocalAdditions = false;
     folded = false;
     persistedAccumCount = 0;
+    compactNowChecked = false;
+    compactNow = false;
+  }
+
+  private boolean shouldCompactNow() {
+    return compactNowChecked ? compactNow : WindmillStateInternals.COMPACT_NOW.get().get();
+  }
+
+  @Override
+  void prefetchBeforePersist() {
+    if (hasLocalAdditions && (!writeElisionEnabled || !folded) && !bag.valuesAreCached()) {
+      compactNowChecked = true;
+      compactNow = WindmillStateInternals.COMPACT_NOW.get().get();
+      if (compactNow) {
+        bag.readLater();
+      }
+    }
   }
 
   @Override
@@ -134,7 +155,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
       throws IOException {
     if (!writeElisionEnabled) {
       if (hasLocalAdditions) {
-        if (WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
+        if (shouldCompactNow() || bag.valuesAreCached()) {
           // Implicitly clears the bag and combines local and persisted accumulators.
           localAdditionsAccumulator = getAccum();
         }
@@ -142,11 +163,13 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
         localAdditionsAccumulator = combineFn.createAccumulator();
         hasLocalAdditions = false;
       }
+      compactNowChecked = false;
+      compactNow = false;
       return bag.persist(cache);
     }
 
     if (hasLocalAdditions) {
-      if (folded || WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
+      if (folded || shouldCompactNow() || bag.valuesAreCached()) {
         localAdditionsAccumulator = getAccum();
         bag.clear();
       }
@@ -161,6 +184,8 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     hasLocalAdditions = false;
     folded = false;
     persistedAccumCount = 0;
+    compactNowChecked = false;
+    compactNow = false;
     return bag.persist(cache);
   }
 
