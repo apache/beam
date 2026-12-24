@@ -50,7 +50,7 @@ See the following pages for performance measures recorded when running various B
 - [PyTorch Image Classification EfficientNet-B0 Streaming (Right-fitting) CPU](/performance/pytorchimagenetrightfitcpu)
 - [PyTorch Image Classification EfficientNet-B0 Streaming (Right-fitting Exactly-once) CPU](/performance/pytorchimagenetrightfitoncecpu)
 - [PyTorch Image Classification EfficientNet-B0 Streaming (Right-fitting) GPU](/performance/pytorchimagenetrightfitgpu)
-- [PyTorch Image Classification EfficientNet-B0 Streaming (Right-fitting Exactly-once)](/performance/pytorchimagenetrightfitoncegpu)
+- [PyTorch Image Classification EfficientNet-B0 Streaming (Right-fitting Exactly-once) GPU](/performance/pytorchimagenetrightfitoncegpu)
 - [PyTorch Image Captioning BLIP + CLIP Streaming CPU](/performance/pytorchimagecaptioningstreamingcpu)
 - [PyTorch Image Captioning BLIP + CLIP Streaming GPU](/performance/pytorchimagecaptioningstreaminggpu)
 - [PyTorch Image Object Detection Faster R-CNN ResNet-50 Streaming CPU](/performance/pytorchimageobjectdetectionstreamingcpu)
