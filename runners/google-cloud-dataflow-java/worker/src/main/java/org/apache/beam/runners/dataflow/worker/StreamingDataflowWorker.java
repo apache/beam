@@ -647,6 +647,25 @@ public final class StreamingDataflowWorker {
         WindmillStreamPool.create(1, GET_DATA_STREAM_TIMEOUT, windmillClient::getDataStream));
   }
 
+  private static long parseMbPerSegment(DataflowWorkerHarnessOptions options) {
+    String raw =
+        ExperimentalOptions.getExperimentValue(
+            options, WindmillStateCache.MB_PER_SEGMENT_EXPERIMENT);
+    if (raw == null) {
+      return 16L;
+    }
+    try {
+      long parsed = Long.parseLong(raw);
+      return parsed > 0L ? parsed : 16L;
+    } catch (NumberFormatException e) {
+      LOG.warn(
+          "Invalid {}='{}'; using default 16 MB.",
+          WindmillStateCache.MB_PER_SEGMENT_EXPERIMENT,
+          raw);
+      return 16L;
+    }
+  }
+
   public static StreamingDataflowWorker fromOptions(DataflowWorkerHarnessOptions options) {
     long clientId = CLIENT_ID_GENERATOR.nextLong();
     MemoryMonitor memoryMonitor = MemoryMonitor.fromOptions(options);
@@ -672,6 +691,10 @@ public final class StreamingDataflowWorker {
             .setEnableCacheHygiene(
                 !ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
+            .setEnableSizedSegments(
+                ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
+            .setMbPerSegment(parseMbPerSegment(options))
             .setMaxCachedEntryBytes(options.getMaxWindmillStateCacheEntryBytes())
             .setEnableHistogram(
                 !ExperimentalOptions.hasExperiment(
@@ -933,6 +956,10 @@ public final class StreamingDataflowWorker {
             .setEnableCacheHygiene(
                 !ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
+            .setEnableSizedSegments(
+                ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
+            .setMbPerSegment(parseMbPerSegment(options))
             .build();
     ComputationConfig.Fetcher configFetcher =
         options.isEnableStreamingEngine()
