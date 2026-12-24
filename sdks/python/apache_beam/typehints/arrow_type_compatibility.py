@@ -303,25 +303,32 @@ def _arrow_type_from_beam_fieldtype(
 def _to_arrow_value_fn(
     arrow_type: pa.DataType) -> Optional[Callable[[Any], Any]]:
   """Build a converter; pa.array rejects row objects for struct fields."""
+  # Local import: pvalue imports typehints, which imports this module.
+  from apache_beam.pvalue import Row
+
+  def _is_row_like(value):
+    return (
+        not isinstance(value, type) and (
+            isinstance(value, Row) or dataclasses.is_dataclass(value) or
+            (isinstance(value, tuple) and hasattr(type(value), '_fields'))))
+
   if isinstance(arrow_type, pa.StructType):
     fields = [(arrow_type[i].name, _to_arrow_value_fn(arrow_type[i].type))
               for i in range(len(arrow_type))]
-    return _row_to_dict_fn(fields)
+    return _row_to_dict_fn(fields, _is_row_like)
 
   if isinstance(arrow_type, (pa.ListType, pa.LargeListType)):
     convert_element = _to_arrow_value_fn(arrow_type.value_type)
     if convert_element is None:
       return None
 
-    # Local import: pvalue imports typehints, which imports this module.
-    from apache_beam.pvalue import Row
-
     def convert_list(value):
       if value is None:
         return None
       # PyArrow coerces empty str/bytes to [] and iterates Row/Mapping
       # values, so reject non-list iterables here with its error type.
-      if isinstance(value, (str, bytes, bytearray, memoryview, Mapping, Row)):
+      if (isinstance(value, (str, bytes, bytearray, memoryview, Mapping)) or
+          _is_row_like(value)):
         raise pa.ArrowTypeError(f'Could not convert {value!r} to a list value.')
       if not isinstance(value, Iterable):
         return value
@@ -361,30 +368,38 @@ def _to_arrow_value_fn(
   return None
 
 
-def _row_to_dict_fn(
-    fields: List[Tuple[str, Optional[Callable[[Any], Any]]]]
-) -> Callable[[Any], Any]:
+def _row_to_dict_fn(fields, is_row_like):
+  needs_conversion = any(
+      convert_field is not None for _, convert_field in fields)
+
   def convert(value):
     if value is None:
       return None
     if isinstance(value, dict):
+      if not needs_conversion:
+        return value
       return {
           name: convert_field(value.get(name))
           if convert_field is not None else value.get(name)
           for name, convert_field in fields
       }
-    # getattr makes missing schema fields fail fast. Dataclasses and
-    # class-level as_dict/_asdict only, so instance attributes cannot shadow them.
-    if ((isinstance(value, tuple) and hasattr(type(value), '_fields')) or
-        (dataclasses.is_dataclass(value) and not isinstance(value, type)) or
-        (not isinstance(value, type) and
-         (callable(getattr(type(value), 'as_dict', None)) or
-          callable(getattr(type(value), '_asdict', None))))):
+    # getattr makes missing schema fields fail fast.
+    if is_row_like(value):
       return {
           name: convert_field(getattr(value, name))
           if convert_field is not None else getattr(value, name)
           for name, convert_field in fields
       }
+    if isinstance(value, tuple):
+      if not needs_conversion:
+        return value
+      result = {}
+      for index, (name, convert_field) in enumerate(fields):
+        field_value = value[index] if index < len(value) else None
+        result[name] = (
+            convert_field(field_value)
+            if convert_field is not None else field_value)
+      return result
     # Let pyarrow report the unsupported value with its own error.
     return value
 
