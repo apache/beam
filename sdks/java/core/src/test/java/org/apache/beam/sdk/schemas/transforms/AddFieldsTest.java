@@ -23,8 +23,12 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
+import javax.annotation.Nullable;
+import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -382,6 +386,94 @@ public class AddFieldsTest {
     pipeline
         .apply(Create.of(Row.withSchema(schema).addValue("value").build()).withRowSchema(schema))
         .apply(AddFields.<Row>create().field("field2", Schema.FieldType.INT32, null));
+    pipeline.run();
+  }
+
+  @DefaultSchema(JavaFieldSchema.class)
+  public static class AddFieldsPojo {
+    public String name;
+    public int value;
+
+    public AddFieldsPojo() {}
+
+    public AddFieldsPojo(String name, int value) {
+      this.name = name;
+      this.value = value;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      return o instanceof AddFieldsPojo
+          && value == ((AddFieldsPojo) o).value
+          && Objects.equals(name, ((AddFieldsPojo) o).name);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(name, value);
+    }
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void addDeeplyNestedFieldWhenExistingNullableParentIsNullAndPojoInput() {
+    // Existing nullable mid row containing a non-nullable empty leaf row: adding mid.leaf.x
+    // when mid is null must populate leaf rather than leaving a null in a non-nullable field.
+    Schema leaf = Schema.of();
+    Schema mid = Schema.builder().addRowField("leaf", leaf).build();
+    Schema top =
+        Schema.builder()
+            .addNullableRowField("mid", mid)
+            .addNullableMapField("m", FieldType.STRING, FieldType.row(leaf))
+            .build();
+
+    Row inputRow = Row.withSchema(top).addValues(null, null).build();
+    PCollection<Row> added =
+        pipeline
+            .apply("CreateTop", Create.of(inputRow).withRowSchema(top))
+            .apply(
+                "AddNested",
+                AddFields.<Row>create()
+                    .field("mid.leaf.x", FieldType.INT32, 42)
+                    .field("m.y", FieldType.STRING, "def"));
+
+    Schema expectedLeaf = Schema.builder().addInt32Field("x").build();
+    Schema expectedMid = Schema.builder().addRowField("leaf", expectedLeaf).build();
+    Schema expectedMapLeaf = Schema.builder().addStringField("y").build();
+    Schema expectedTop =
+        Schema.builder()
+            .addNullableRowField("mid", expectedMid)
+            .addNullableMapField("m", FieldType.STRING, FieldType.row(expectedMapLeaf))
+            .build();
+    Row expectedRow =
+        Row.withSchema(expectedTop)
+            .addValues(
+                Row.withSchema(expectedMid)
+                    .addValue(Row.withSchema(expectedLeaf).addValue(42).build())
+                    .build(),
+                Collections.emptyMap())
+            .build();
+    PAssert.that(added).containsInAnyOrder(expectedRow);
+
+    // Also exercise POJO (RowWithGetters) input path.
+    PCollection<Row> pojoAdded =
+        pipeline
+            .apply("CreatePojo", Create.of(new AddFieldsPojo("p", 3)))
+            .apply(
+                "AddPojoField",
+                AddFields.<AddFieldsPojo>create()
+                    .field("extra", FieldType.STRING)
+                    .field("withDef", FieldType.INT64, 99L));
+    Schema expectedPojoSchema =
+        Schema.builder()
+            .addStringField("name")
+            .addInt32Field("value")
+            .addNullableStringField("extra")
+            .addInt64Field("withDef")
+            .build();
+    PAssert.that(pojoAdded)
+        .containsInAnyOrder(
+            Row.withSchema(expectedPojoSchema).addValues("p", 3, null, 99L).build());
     pipeline.run();
   }
 }
