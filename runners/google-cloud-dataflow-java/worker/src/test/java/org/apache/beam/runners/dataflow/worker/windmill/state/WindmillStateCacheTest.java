@@ -896,4 +896,36 @@ public class WindmillStateCacheTest {
     wi5.persist();
     assertEquals(0L, cache.getWeight());
   }
+
+  @Test
+  public void testMissMemoizationAndCellHitRatio() {
+    StateNamespace ns = StateNamespaces.global();
+    TestStateTag tag1 = new TestStateTag("m1");
+    TestStateTag tag2 = new TestStateTag("m2");
+    TestStateTag tag3 = new TestStateTag("m3");
+    InternedByteString key2 = windmillTagEncoding.stateTag(ns, tag2);
+
+    WindmillStateCache.ForKeyAndFamily wi1 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 1L).forFamily(STATE_FAMILY);
+    assertEquals(Optional.empty(), getFromCache(wi1, ns, tag1));
+    assertEquals(Optional.empty(), getFromCache(wi1, ns, tag2));
+    assertEquals(Optional.empty(), getFromCache(wi1, ns, tag3));
+    wi1.remove(ns, key2);
+    assertEquals(1L, cache.getCacheStats().missCount());
+    assertEquals(0L, cache.getCellHits());
+    assertEquals(3L, cache.getCellMisses());
+    assertEquals(0.0, cache.getCellHitRatio(), 1e-9);
+
+    TestState state1 = new TestState("v1");
+    putInCache(wi1, ns, tag1, state1, 100L);
+    wi1.persist();
+
+    WindmillStateCache.ForKeyAndFamily wi2 =
+        cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 2L).forFamily(STATE_FAMILY);
+    assertEquals(Optional.of(state1), getFromCache(wi2, ns, tag1));
+    assertEquals(Optional.empty(), getFromCache(wi2, ns, tag2));
+    assertEquals(1L, cache.getCellHits());
+    assertEquals(4L, cache.getCellMisses());
+    assertEquals(0.2, cache.getCellHitRatio(), 1e-9);
+  }
 }

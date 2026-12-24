@@ -36,13 +36,16 @@ import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
+import org.apache.beam.sdk.state.MultimapState;
 import org.apache.beam.sdk.state.OrderedListState;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Test;
@@ -79,6 +82,10 @@ public class WindmillStateWriteElisionTest {
   }
 
   private WindmillStateInternals<String> next(boolean isNewKey) {
+    return next(isNewKey, null);
+  }
+
+  private WindmillStateInternals<String> next(boolean isNewKey, @Nullable Instant inputWatermark) {
     long token = workToken++;
     return new WindmillStateInternals<>(
         "k",
@@ -88,7 +95,7 @@ public class WindmillStateWriteElisionTest {
         cache
             .forComputation(COMP)
             .forKey(WindmillComputationKey.create(COMP, KEY, SHARDING_KEY), cacheToken, token)
-            .forFamily(FAMILY),
+            .forFamily(FAMILY, inputWatermark),
         WindmillTagEncodingV1.instance(),
         WindmillStateWriteElisionTest::noopScope);
   }
@@ -436,5 +443,104 @@ public class WindmillStateWriteElisionTest {
     } finally {
       WindmillStateInternals.COMPACT_NOW.remove();
     }
+  }
+
+  private static String repeatChar(char c, int count) {
+    char[] arr = new char[count];
+    java.util.Arrays.fill(arr, c);
+    return new String(arr);
+  }
+
+  @Test
+  public void testPerCellBudgetsKeepSiblingCached() {
+    cache.setMaxCachedEntryBytesOverride(2_000L);
+    StateTag<ValueState<String>> small = StateTags.value("small", StringUtf8Coder.of());
+    StateTag<ValueState<String>> bigVal = StateTags.value("bigVal", StringUtf8Coder.of());
+    StateTag<BagState<String>> bigBag = StateTags.bag("bigBag", StringUtf8Coder.of());
+    String bigV = repeatChar('v', 1_500);
+    String bigB = repeatChar('b', 1_500);
+
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, small).write("ok");
+    s1.state(NS, bigVal).write(bigV);
+    s1.state(NS, bigBag).add(bigB);
+    commit(s1);
+
+    backend.clearRecorded();
+    WindmillStateInternals<String> s2 = next(false);
+    // Small sibling remains cached despite oversized value and bag in the same namespace.
+    assertEquals("ok", s2.state(NS, small).read());
+    assertEquals(0, backend.getRecordedRequests().size());
+    // Oversized value and bag were dropped individually and refetch on read.
+    assertEquals(bigV, s2.state(NS, bigVal).read());
+    assertEquals(1, backend.getRecordedRequests().size());
+    assertEquals(bigB, s2.state(NS, bigBag).read().iterator().next());
+    assertEquals(2, backend.getRecordedRequests().size());
+  }
+
+  @Test
+  public void testMultimapPerCellBudgetEvictsLruEntries() {
+    cache = WindmillStateCache.builder().setSizeMb(16).setMaxCachedEntryBytes(2_000L).build();
+    StateTag<MultimapState<String, String>> mmTag =
+        StateTags.multimap("mm", StringUtf8Coder.of(), StringUtf8Coder.of());
+    String v1 = repeatChar('a', 200);
+    String v2 = repeatChar('b', 200);
+    String v3 = repeatChar('c', 200);
+
+    WindmillStateInternals<String> s1 = next(true);
+    MultimapState<String, String> mm1 = s1.state(NS, mmTag);
+    mm1.put("k1", v1);
+    mm1.put("k2", v2);
+    commit(s1);
+
+    // Touch k1 so k2 becomes least-recently used, then insert k3 to push over the ~900 B budget.
+    WindmillStateInternals<String> s2 = next(false);
+    MultimapState<String, String> mm2 = s2.state(NS, mmTag);
+    assertEquals(v1, mm2.get("k1").read().iterator().next());
+    mm2.put("k3", v3);
+    commit(s2);
+
+    backend.clearRecorded();
+    WindmillStateInternals<String> s3 = next(false);
+    MultimapState<String, String> mm3 = s3.state(NS, mmTag);
+    assertEquals(v1, mm3.get("k1").read().iterator().next());
+    assertEquals(v3, mm3.get("k3").read().iterator().next());
+    assertEquals(0, backend.getRecordedRequests().size());
+    assertEquals(v2, mm3.get("k2").read().iterator().next());
+    assertEquals(1, backend.getRecordedRequests().size());
+  }
+
+  @Test
+  public void testExpiredEmptyWindowEvictedButLiveAndGlobalRetained() {
+    IntervalWindow w = new IntervalWindow(Instant.ofEpochMilli(0), Instant.ofEpochMilli(100));
+    StateNamespace wns = StateNamespaces.window(IntervalWindow.getCoder(), w);
+
+    // Populate both namespaces as known-empty while window is live.
+    WindmillStateInternals<String> s1 = next(true, Instant.ofEpochMilli(50));
+    assertNull(s1.state(NS, VAL).read());
+    assertNull(s1.state(wns, VAL).read());
+    commit(s1);
+
+    // At maxTimestamp (99), window is not yet past watermark -> retained.
+    backend.clearRecorded();
+    WindmillStateInternals<String> s2 = next(false, Instant.ofEpochMilli(99));
+    assertNull(s2.state(wns, VAL).read());
+    assertEquals(0, backend.getRecordedRequests().size());
+    commit(s2);
+
+    // Past maxTimestamp (100) -> window entry is evicted on persist, while global is kept.
+    backend.clearRecorded();
+    WindmillStateInternals<String> s3 = next(false, Instant.ofEpochMilli(100));
+    assertNull(s3.state(wns, VAL).read());
+    assertNull(s3.state(NS, VAL).read());
+    assertEquals(0, backend.getRecordedRequests().size());
+    commit(s3);
+
+    backend.clearRecorded();
+    WindmillStateInternals<String> s4 = next(false, Instant.ofEpochMilli(100));
+    assertNull(s4.state(NS, VAL).read());
+    assertEquals(0, backend.getRecordedRequests().size());
+    assertNull(s4.state(wns, VAL).read());
+    assertEquals(1, backend.getRecordedRequests().size());
   }
 }

@@ -83,6 +83,10 @@ public class GroupAlsoByWindowsParDoFn<InputT, K, V, W extends BoundedWindow> im
     this.stepContext = stepContext;
     this.doFn = doFn;
     this.windowingStrategy = windowingStrategy;
+    if (stepContext instanceof StreamingModeExecutionContext.StreamingModeStepContext) {
+      ((StreamingModeExecutionContext.StreamingModeStepContext) stepContext)
+          .setWindowingStrategy(windowingStrategy);
+    }
     this.sideInputViews = sideInputViews;
     this.inputCoder = inputCoder;
 

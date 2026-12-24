@@ -3155,7 +3155,8 @@ public class StreamingDataflowWorkerTest {
     CacheStats stats = worker.getStateCacheStats();
     LOG.info("cache stats {}", stats);
     assertEquals(1, stats.hitCount());
-    assertEquals(4, stats.missCount());
+    // Repeated misses for the same absent namespace within a work item are memoized locally.
+    assertEquals(1, stats.missCount());
     worker.stop();
   }
 

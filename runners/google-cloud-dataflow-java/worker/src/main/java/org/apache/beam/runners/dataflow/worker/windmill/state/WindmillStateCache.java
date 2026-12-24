@@ -31,6 +31,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -42,9 +43,12 @@ import org.apache.beam.runners.dataflow.worker.streaming.ShardedKey;
 import org.apache.beam.runners.dataflow.worker.util.SimpleByteHistogram;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.InternedByteString;
 import org.apache.beam.sdk.state.State;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 
 /**
  * Process-wide cache of per-key state.
@@ -60,6 +64,18 @@ public class WindmillStateCache implements StatusDataProvider {
   /** Kill switch experiment disabling no-op write elisions across Windmill state cells. */
   public static final String DISABLE_WRITE_ELISION_EXPERIMENT =
       "disable_windmill_state_write_elision";
+
+  /**
+   * Kill switch experiment disabling per-cell cache budgets, expired empty-window eviction, and
+   * per-work-item miss memoization.
+   */
+  public static final String DISABLE_CACHE_HYGIENE_EXPERIMENT =
+      "disable_windmill_state_cache_hygiene";
+
+  // Sentinel stored in ForKeyAndFamily.localCache to remember a stateCache miss for the remainder
+  // of a work item without repeating lookups against the backing cache. Never mutated or inserted
+  // into stateCache.
+  private static final StateCacheEntry MISSING_ENTRY = new StateCacheEntry();
 
   private static final int STATE_CACHE_CONCURRENCY_LEVEL = 4;
   // Convert Megabytes to bytes
@@ -84,20 +100,25 @@ public class WindmillStateCache implements StatusDataProvider {
   private final long maxSegmentWeight;
   private final boolean supportMapViaMultimap;
   private final boolean enableWriteElision;
+  private final boolean enableCacheHygiene;
   private final long defaultMaxCachedEntryBytes;
   private final boolean enableHistogram;
+  private final LongAdder cellHits = new LongAdder();
+  private final LongAdder cellMisses = new LongAdder();
   private volatile long maxCachedEntryBytesOverride = -1L;
 
   WindmillStateCache(
       long sizeMb,
       boolean supportMapViaMultimap,
       boolean enableWriteElision,
+      boolean enableCacheHygiene,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     this.workerCacheBytes = sizeMb * MEGABYTES;
     this.defaultMaxCachedEntryBytes = maxCachedEntryBytes;
     this.enableHistogram = enableHistogram;
     this.enableWriteElision = enableWriteElision;
+    this.enableCacheHygiene = enableCacheHygiene;
     int stateCacheConcurrencyLevel =
         Math.max(STATE_CACHE_CONCURRENCY_LEVEL, Runtime.getRuntime().availableProcessors());
     int segmentCount = 1;
@@ -126,6 +147,8 @@ public class WindmillStateCache implements StatusDataProvider {
 
     Builder setEnableWriteElision(boolean enableWriteElision);
 
+    Builder setEnableCacheHygiene(boolean enableCacheHygiene);
+
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
     Builder setEnableHistogram(boolean enableHistogram);
@@ -137,6 +160,7 @@ public class WindmillStateCache implements StatusDataProvider {
     return new AutoBuilder_WindmillStateCache_Builder()
         .setSupportMapViaMultimap(false)
         .setEnableWriteElision(true)
+        .setEnableCacheHygiene(true)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
   }
@@ -187,6 +211,20 @@ public class WindmillStateCache implements StatusDataProvider {
     return stateCache.stats();
   }
 
+  public long getCellHits() {
+    return cellHits.sum();
+  }
+
+  public long getCellMisses() {
+    return cellMisses.sum();
+  }
+
+  public double getCellHitRatio() {
+    long hits = cellHits.sum();
+    long total = hits + cellMisses.sum();
+    return total == 0L ? 1.0 : (double) hits / total;
+  }
+
   /** Returns a per-computation view of the state cache. */
   public ForComputation forComputation(String computation) {
     return new ForComputation(computation);
@@ -200,6 +238,16 @@ public class WindmillStateCache implements StatusDataProvider {
     EntryStats entryStats = calculateEntryStats();
 
     response.println("<tr><th>Hit Ratio</th><td>" + cacheStats.hitRate() + "</td></tr>");
+    long hits = cellHits.sum();
+    long totalCellLookups = hits + cellMisses.sum();
+    response.println(
+        "<tr><th>Cell Hit Ratio</th><td>"
+            + (totalCellLookups == 0L ? 1.0 : (double) hits / totalCellLookups)
+            + " ("
+            + hits
+            + " / "
+            + totalCellLookups
+            + ")</td></tr>");
     response.println("<tr><th>Evictions</th><td>" + cacheStats.evictionCount() + "</td></tr>");
     response.println(
         "<tr><th>Entries</th><td>"
@@ -465,7 +513,19 @@ public class WindmillStateCache implements StatusDataProvider {
      * access to it is synchronized or single-threaded.
      */
     public ForKeyAndFamily forFamily(String stateFamily) {
-      return new ForKeyAndFamily(this, stateFamily);
+      return forFamily(stateFamily, null);
+    }
+
+    /**
+     * Returns a per-key, per-family cache view. When {@code expiredWindowCutoff} is non-null, a
+     * non-global {@link BoundedWindow} entry whose cached cells are all known empty in the backend
+     * is evicted on {@link ForKeyAndFamily#persist()} once {@code
+     * expiredWindowCutoff.isAfter(window.maxTimestamp())}. Callers must already subtract {@code
+     * allowedLateness} and pass {@code null} for merging window strategies (where an older window
+     * can remain a live merged window's state-address window).
+     */
+    public ForKeyAndFamily forFamily(String stateFamily, @Nullable Instant expiredWindowCutoff) {
+      return new ForKeyAndFamily(this, stateFamily, expiredWindowCutoff);
     }
 
     private boolean updateTokens(long cacheToken, long workToken) {
@@ -485,12 +545,15 @@ public class WindmillStateCache implements StatusDataProvider {
 
     final ForKey forKey;
     final String stateFamily;
+    private final @Nullable Instant expiredWindowCutoff;
     private final HashMap<StateId, StateCacheEntry> localCache;
     private @Nullable Set<StateId> dirtyEntries;
 
-    private ForKeyAndFamily(ForKey forKey, String stateFamily) {
+    private ForKeyAndFamily(
+        ForKey forKey, String stateFamily, @Nullable Instant expiredWindowCutoff) {
       this.forKey = forKey;
       this.stateFamily = stateFamily;
+      this.expiredWindowCutoff = expiredWindowCutoff;
       localCache = new HashMap<>();
     }
 
@@ -506,29 +569,33 @@ public class WindmillStateCache implements StatusDataProvider {
       return enableWriteElision;
     }
 
+    boolean isCacheHygieneEnabled() {
+      return enableCacheHygiene;
+    }
+
     long getMaxCachedEntryBytesLimit() {
       return WindmillStateCache.this.getMaxCachedEntryBytesLimit();
     }
 
     /**
-     * Computes an effective byte cap for an {@code OrderedListCache} bounded by both Guava's
-     * per-segment weight ceiling (avoiding segment-wide eviction storms on high-vCPU workers) and
-     * the remaining headroom inside {@link StateCacheEntry} under {@code maxCachedEntryBytesLimit}
-     * (so sibling states and multiple ordered lists in the same namespace do not trigger whole-
-     * entry invalidation).
+     * Computes an effective payload byte cap for a single cached state cell, bounded by both the
+     * cache's per-segment weight ceiling (avoiding segment-wide eviction storms on high-vCPU
+     * workers) and the remaining headroom inside {@link StateCacheEntry} under {@code
+     * maxCachedEntryBytesLimit} (so sibling states in the same namespace do not trigger whole-entry
+     * invalidation). Excludes {@code encodedAddress.byteString().size()}.
      */
-    long getMaxOrderedListCacheBytes(StateNamespace namespace, InternedByteString encodedAddress) {
+    long getMaxCellCacheBytes(StateNamespace namespace, InternedByteString encodedAddress) {
       long limit = WindmillStateCache.this.getMaxCachedEntryBytesLimit();
       long segmentCap = WindmillStateCache.this.maxSegmentWeight / 4L;
       if (limit <= 0L || segmentCap <= 0L) {
         return 0L;
       }
-      // Callers (CachingStateTable.bindOrderedList and WindmillOrderedList.persistDirectly) have
-      // already looked up this namespace via get(), so localCache already holds the namespace's
-      // StateCacheEntry whenever one exists in stateCache — avoiding a duplicate Guava miss lookup.
+      // Callers have already looked up this namespace via get(), so localCache already holds the
+      // namespace's StateCacheEntry (or MISSING_ENTRY) — avoiding a duplicate backing-cache miss.
       StateId id = new StateId(forKey, stateFamily, namespace);
       @Nullable StateCacheEntry entry = localCache.get(id);
-      long siblingWeight = entry != null ? entry.getWeightWithout(encodedAddress) : 0L;
+      long siblingWeight =
+          (entry != null && entry != MISSING_ENTRY) ? entry.getWeightWithout(encodedAddress) : 0L;
       long fixedOverhead =
           PER_CACHE_ENTRY_OVERHEAD
               + HASH_MAP_ENTRY_OVERHEAD
@@ -540,9 +607,13 @@ public class WindmillStateCache implements StatusDataProvider {
         return 0L;
       }
       // Leave half of remaining budget for sibling states (e.g. IdTracker ValueStates or a second
-      // OrderedListState in the same namespace) that may persist in the same work item.
+      // large cell in the same namespace) that may persist in the same work item.
       long entryCap = remaining / 2L;
       return Math.min(segmentCap, entryCap);
+    }
+
+    long getMaxOrderedListCacheBytes(StateNamespace namespace, InternedByteString encodedAddress) {
+      return getMaxCellCacheBytes(namespace, encodedAddress);
     }
 
     private void markDirty(StateId id) {
@@ -552,16 +623,32 @@ public class WindmillStateCache implements StatusDataProvider {
       dirtyEntries.add(id);
     }
 
-    public @Nullable State get(StateNamespace namespace, InternedByteString encodedAddress) {
-      @Nullable
-      @SuppressWarnings("nullness") // stateCache::getIfPresent returns null
-      StateCacheEntry stateCacheEntry =
-          localCache.computeIfAbsent(
-              new StateId(forKey, stateFamily, namespace), stateCache::getIfPresent);
-      if (stateCacheEntry == null) {
-        return null;
+    private @Nullable StateCacheEntry lookupEntry(StateId id) {
+      @Nullable StateCacheEntry entry = localCache.get(id);
+      if (entry == null) {
+        entry = stateCache.getIfPresent(id);
+        if (entry == null) {
+          if (enableCacheHygiene) {
+            localCache.put(id, MISSING_ENTRY);
+          }
+          return null;
+        }
+        localCache.put(id, entry);
+        return entry;
       }
-      return stateCacheEntry.get(encodedAddress);
+      return entry == MISSING_ENTRY ? null : entry;
+    }
+
+    public @Nullable State get(StateNamespace namespace, InternedByteString encodedAddress) {
+      @Nullable StateCacheEntry stateCacheEntry =
+          lookupEntry(new StateId(forKey, stateFamily, namespace));
+      @Nullable State value = stateCacheEntry == null ? null : stateCacheEntry.get(encodedAddress);
+      if (value != null) {
+        cellHits.increment();
+      } else {
+        cellMisses.increment();
+      }
+      return value;
     }
 
     public <T extends State> void put(
@@ -577,6 +664,10 @@ public class WindmillStateCache implements StatusDataProvider {
         }
         boolean hadValue = localCache.putIfAbsent(id, entry) != null;
         Preconditions.checkState(!hadValue);
+      } else if (entry == MISSING_ENTRY) {
+        entry = new StateCacheEntry();
+        created = true;
+        localCache.put(id, entry);
       }
       boolean changed = entry.put(encodedAddress, value, weight);
       if (created || changed) {
@@ -590,29 +681,49 @@ public class WindmillStateCache implements StatusDataProvider {
      */
     void remove(StateNamespace namespace, InternedByteString encodedAddress) {
       StateId id = new StateId(forKey, stateFamily, namespace);
-      @Nullable StateCacheEntry entry = localCache.get(id);
+      @Nullable StateCacheEntry entry = lookupEntry(id);
       if (entry == null) {
-        entry = stateCache.getIfPresent(id);
-        if (entry == null) {
-          return;
-        }
-        localCache.put(id, entry);
+        return;
       }
       if (entry.remove(encodedAddress)) {
         markDirty(id);
       }
     }
 
+    private boolean shouldEvictEmptyWindowEntry(StateId id, StateCacheEntry entry) {
+      if (!(id.namespaceKey instanceof BoundedWindow)
+          || id.namespaceKey instanceof GlobalWindow
+          || expiredWindowCutoff == null
+          || !expiredWindowCutoff.isAfter(((BoundedWindow) id.namespaceKey).maxTimestamp())) {
+        return false;
+      }
+      if (entry.values.isEmpty()) {
+        return false;
+      }
+      for (StateCacheEntry.WeightedValue<? extends State> wv : entry.values.values()) {
+        if (!(wv.value instanceof WindmillState)
+            || !((WindmillState) wv.value).isKnownEmptyInBackend()) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     public void persist() {
       long limit = WindmillStateCache.this.getMaxCachedEntryBytesLimit();
       localCache.forEach(
           (id, entry) -> {
+            if (entry == MISSING_ENTRY) {
+              return;
+            }
             boolean isDirty = dirtyEntries != null && dirtyEntries.contains(id);
             if (entry.isEmpty()) {
               if (isDirty) {
                 stateCache.invalidate(id);
               }
             } else if (entry.getWeight() > limit) {
+              stateCache.invalidate(id);
+            } else if (enableCacheHygiene && shouldEvictEmptyWindowEntry(id, entry)) {
               stateCache.invalidate(id);
             } else if (isDirty) {
               stateCache.put(id, entry);

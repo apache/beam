@@ -110,6 +110,11 @@ class UserParDoFnFactory implements ParDoFnFactory {
 
     DataflowExecutionContext.DataflowStepContext stepContext =
         executionContext.getStepContext(operationContext);
+    if (stepContext instanceof StreamingModeExecutionContext.StreamingModeStepContext
+        && doFnInfo.getWindowingStrategy() != null) {
+      ((StreamingModeExecutionContext.StreamingModeStepContext) stepContext)
+          .setWindowingStrategy(doFnInfo.getWindowingStrategy());
+    }
 
     Iterable<PCollectionView<?>> sideInputViews = doFnInfo.getSideInputViews();
     SideInputReader sideInputReader =
