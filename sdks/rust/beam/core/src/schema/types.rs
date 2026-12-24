@@ -235,6 +235,7 @@ impl FieldType {
     }
 
     /// Sets whether this field type accepts null values.
+    #[must_use]
     pub fn with_nullable(mut self, nullable: bool) -> Self {
         self.nullable = nullable;
         self
@@ -277,18 +278,21 @@ impl Field {
     }
 
     /// Sets the field description.
+    #[must_use]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
     /// Sets the wire encoding position of this field.
+    #[must_use]
     pub fn with_encoding_position(mut self, pos: i32) -> Self {
         self.encoding_position = Some(pos);
         self
     }
 
     /// Appends a [`SchemaOption`] to this field.
+    #[must_use]
     pub fn with_option(mut self, option: SchemaOption) -> Self {
         self.options.push(option);
         self
@@ -323,6 +327,7 @@ impl Schema {
     }
 
     /// Appends a [`SchemaOption`] to this schema.
+    #[must_use]
     pub fn with_option(mut self, option: SchemaOption) -> Self {
         self.options.push(option);
         self
@@ -362,6 +367,7 @@ impl Schema {
 }
 
 /// Fluent builder for constructing a [`Schema`].
+#[must_use]
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
     fields: Vec<Field>,

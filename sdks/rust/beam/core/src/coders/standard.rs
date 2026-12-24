@@ -75,7 +75,10 @@ pub(super) fn read_varint_len(input: &mut &[u8]) -> Result<usize, CoderError> {
 /// Writes a byte payload, with a varint length prefix in `Nested` context.
 fn write_bytes(value: &[u8], output: &mut Vec<u8>, context: Context) -> Result<(), CoderError> {
     if context == Context::Nested {
-        VarIntCoder::encode_varint(value.len() as i64, output)?;
+        let len = i64::try_from(value.len()).map_err(|_| {
+            CoderError::Format(format!("length {} exceeds the i64 wire limit", value.len()))
+        })?;
+        VarIntCoder::encode_varint(len, output)?;
     }
     output.write_all(value)?;
     Ok(())
@@ -316,7 +319,10 @@ impl Coder<f32> for FloatCoder {
     }
 
     fn decode(&self, input: &mut &[u8], context: Context) -> Result<f32, CoderError> {
-        // The narrowing is the documented behavior: an `f32` written here comes back exactly.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "FloatCoder encodes f32 as f64; f32 values round-trip and out-of-range f64 values narrow to infinity"
+        )]
         DoubleCoder.decode(input, context).map(|value| value as f32)
     }
 }
@@ -351,11 +357,11 @@ pub struct VarIntCoder;
 
 impl VarIntCoder {
     pub(crate) fn encode_varint_bytes(value: i64, buf: &mut [u8; 10]) -> usize {
-        let mut v = value as u64;
+        let mut v = value.cast_unsigned();
         let mut len = 0;
         loop {
             if (v & !0x7F) == 0 {
-                buf[len] = v as u8;
+                buf[len] = (v & 0x7F) as u8;
                 return len + 1;
             }
             buf[len] = ((v & 0x7F) as u8) | 0x80;
@@ -394,14 +400,14 @@ impl VarIntCoder {
                     "varint too long or out of range",
                 ));
             }
-            let bits = (byte & 0x7F) as u64;
+            let bits = u64::from(byte & 0x7F);
             result |= bits << shift;
             if (byte & 0x80) == 0 {
                 break;
             }
             shift += 7;
         }
-        Ok(result as i64)
+        Ok(result.cast_signed())
     }
 }
 
@@ -462,7 +468,7 @@ impl Coder<i32> for VarIntCoder {
         output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        Self::encode_varint(*value as i64, output)?;
+        Self::encode_varint(i64::from(*value), output)?;
         Ok(())
     }
 

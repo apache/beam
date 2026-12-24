@@ -18,6 +18,7 @@
 package org.apache.beam.gradle.rust
 
 import groovy.transform.CompileStatic
+import groovy.transform.PackageScope
 import org.apache.beam.gradle.BeamModulePlugin
 import org.apache.beam.gradle.rust.workspace.RustLintTasks
 import org.apache.beam.gradle.rust.workspace.RustTestTasks
@@ -34,6 +35,14 @@ import org.gradle.api.tasks.Exec
  */
 @CompileStatic
 class BeamRustPlugin implements Plugin<Project> {
+
+  @PackageScope
+  static final List<String> CHECK_TASKS = Collections.unmodifiableList([
+    'fmtCheck',
+    'clippy',
+    'rustdocCheck',
+    'checkFeatures',
+  ])
 
   @Override
   void apply(Project project) {
@@ -52,7 +61,7 @@ class BeamRustPlugin implements Plugin<Project> {
     RustTestTasks.register(build)
 
     project.tasks.named('build').configure { Task task -> task.dependsOn('buildWorkspace') }
-    project.tasks.named('check').configure { Task task -> task.dependsOn('fmtCheck', 'clippy') }
+    project.tasks.named('check').configure { Task task -> task.dependsOn(CHECK_TASKS) }
     project.tasks.named('clean').configure { Task task -> task.dependsOn('cleanSdk') }
   }
 }
