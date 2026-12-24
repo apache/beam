@@ -23,6 +23,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.concurrent.Future;
 import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.beam.runners.core.StateNamespace;
@@ -49,8 +50,14 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
    * localAdditions, because we want to combine multiple InputT's to a single AccumT
    * before adding it.
    */
+  private final boolean writeElisionEnabled;
   private AccumT localAdditionsAccumulator;
   private boolean hasLocalAdditions;
+  // When writeElisionEnabled, tracks whether bag's persisted accumulators have already been folded
+  // into localAdditionsAccumulator in this work item, and how many accumulators the bag held
+  // (clamped to 2) so read-only access of 0 or 1 accumulator does not rewrite the bag.
+  private boolean folded;
+  private int persistedAccumCount;
 
   WindmillCombiningState(
       StateNamespace namespace,
@@ -70,8 +77,16 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     }
     this.bag = bag;
     this.combineFn = combineFn;
+    this.writeElisionEnabled = cache.isWriteElisionEnabled();
     this.localAdditionsAccumulator = combineFn.createAccumulator();
     this.hasLocalAdditions = false;
+    this.folded = false;
+    this.persistedAccumCount = 0;
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return bag.isKnownEmptyInBackend();
   }
 
   @Override
@@ -110,34 +125,90 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     bag.clear();
     localAdditionsAccumulator = combineFn.createAccumulator();
     hasLocalAdditions = false;
+    folded = false;
+    persistedAccumCount = 0;
   }
 
   @Override
   public Future<Windmill.WorkItemCommitRequest> persist(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
-    if (hasLocalAdditions) {
-      if (WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
-        // Implicitly clears the bag and combines local and persisted accumulators.
-        localAdditionsAccumulator = getAccum();
+    if (!writeElisionEnabled) {
+      if (hasLocalAdditions) {
+        if (WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
+          // Implicitly clears the bag and combines local and persisted accumulators.
+          localAdditionsAccumulator = getAccum();
+        }
+        bag.add(combineFn.compact(localAdditionsAccumulator));
+        localAdditionsAccumulator = combineFn.createAccumulator();
+        hasLocalAdditions = false;
       }
-      bag.add(combineFn.compact(localAdditionsAccumulator));
-      localAdditionsAccumulator = combineFn.createAccumulator();
-      hasLocalAdditions = false;
+      return bag.persist(cache);
     }
 
+    if (hasLocalAdditions) {
+      if (folded || WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
+        localAdditionsAccumulator = getAccum();
+        bag.clear();
+      }
+      bag.add(combineFn.compact(localAdditionsAccumulator));
+    } else if (folded && persistedAccumCount > 1) {
+      // Compact multiple persisted accumulators that were already read in this work item.
+      bag.clear();
+      bag.add(combineFn.compact(localAdditionsAccumulator));
+    }
+
+    localAdditionsAccumulator = combineFn.createAccumulator();
+    hasLocalAdditions = false;
+    folded = false;
+    persistedAccumCount = 0;
     return bag.persist(cache);
   }
 
   @Override
   public AccumT getAccum() {
-    Iterable<AccumT> accumulators =
-        Iterables.concat(bag.read(), Collections.singleton(localAdditionsAccumulator));
+    if (!writeElisionEnabled) {
+      Iterable<AccumT> accumulators =
+          Iterables.concat(bag.read(), Collections.singleton(localAdditionsAccumulator));
 
-    // Compact things
-    AccumT merged = combineFn.mergeAccumulators(accumulators);
-    bag.clear();
+      // Compact things
+      AccumT merged = combineFn.mergeAccumulators(accumulators);
+      bag.clear();
+      localAdditionsAccumulator = merged;
+      hasLocalAdditions = true;
+      return merged;
+    }
+
+    if (folded) {
+      return localAdditionsAccumulator;
+    }
+
+    Iterable<AccumT> persisted = bag.read();
+    if (!hasLocalAdditions) {
+      Iterator<AccumT> it = persisted.iterator();
+      if (!it.hasNext()) {
+        persistedAccumCount = 0;
+        folded = true;
+        return localAdditionsAccumulator;
+      }
+      AccumT first = it.next();
+      if (!it.hasNext()) {
+        persistedAccumCount = 1;
+        localAdditionsAccumulator = first;
+        folded = true;
+        return first;
+      }
+      persistedAccumCount = 2;
+      localAdditionsAccumulator = combineFn.mergeAccumulators(persisted);
+      folded = true;
+      return localAdditionsAccumulator;
+    }
+
+    AccumT merged =
+        combineFn.mergeAccumulators(
+            Iterables.concat(persisted, Collections.singleton(localAdditionsAccumulator)));
     localAdditionsAccumulator = merged;
-    hasLocalAdditions = true;
+    persistedAccumCount = 0;
+    folded = true;
     return merged;
   }
 
