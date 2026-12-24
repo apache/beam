@@ -67,15 +67,26 @@ matching `tf-keras` minor.
 `ml_base_core` with `transformers`. If a transformers bump would need a newer
 tokenizers, hold the transformers bump instead of raising the tokenizers cap.
 
+The `torch` extra is capped below `2.16` because PyTorch 2.16 removed
+`torch.jit.script`, and Beam still uses TorchScript in
+`pytorch_inference.py` / `pytorch_inference_test.py`.
+
 ## Workflow
 
 `.github/workflows/update_ml_dependency_bounds.yml` runs weekly (and on
 `workflow_dispatch`), only on `apache/beam`. It runs the unit tests, then the
-script, then opens one PR titled `Update ML dependency bounds` and dispatches
-the Python PostCommit workflows on its branch (all active workflows whose name
-contains "Python" and "PostCommit", except the "With RC" pre-release job). If
-such a PR is already open, the run is skipped so reviewer edits on that branch
-are not overwritten.
+script. If the script changed dependency files, the workflow increments the
+Python PostCommit trigger files for the same suite set previously dispatched
+(all active workflows whose name contains "Python" and "PostCommit", except
+the "With RC" pre-release job, including the three Python XVR workflows).
+Those trigger-file edits make the PostCommit suites run as `pull_request`
+checks on the generated PR. The workflow does not dispatch those PostCommit
+jobs, so they are not started twice. It then opens one PR titled
+`Update ML dependency bounds` and tries to dispatch a Gemini review. GitHub
+may require a maintainer to approve workflow runs on that bot-created PR.
+If such a PR is already open, the run is skipped so reviewer edits on that
+branch are not overwritten. Trigger files are not changed when there are no
+dependency updates.
 
 ## Local commands
 
@@ -88,12 +99,12 @@ python scripts/tools/update_ml_dependency_bounds.py --dry-run
 
 ```text
 This PR was created by automation and has not been reviewed by a human yet.
-The workflow dispatches the Python PostCommit workflows on this branch, but
-GitHub Actions does not run the pull_request PreCommit checks (for example
-PreCommit Python and PreCommit Python ML) by default.
-To review: (1) check the bound changes look right, (2) close and reopen the
-PR so the PreCommit checks run, (3) approve/merge only if the PostCommit and
-PreCommit checks pass.
+The workflow updates the Python PostCommit trigger files so those suites run
+on this pull request and appear on the Checks tab. GitHub may require a
+maintainer to approve workflow runs for bot-created pull requests.
+To review: (1) check the bound changes look right, (2) approve workflow runs
+if GitHub asks, (3) approve/merge only if the PostCommit and PreCommit checks
+pass.
 
 How this bot edits requirements:
 https://github.com/apache/beam/blob/master/scripts/tools/README_ml_dependency_bounds.md
