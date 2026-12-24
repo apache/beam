@@ -27,6 +27,8 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -34,6 +36,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -357,6 +360,9 @@ public class FilterUtils {
             // no row equals a value finer than its column
             .filter(v -> !isFinerThanMicros(type, v))
             .collect(Collectors.toList());
+    if (type == TypeID.DECIMAL) {
+      values = decimalsInColumn(values, (Types.DecimalType) field.type());
+    }
     if (values.isEmpty()) {
       return op == Operation.IN ? Expressions.alwaysFalse() : Expressions.alwaysTrue();
     }
@@ -381,6 +387,9 @@ public class FilterUtils {
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) right, name, type);
+      if (type == TypeID.DECIMAL) {
+        return roundToScale(convertLR.apply(name, value), (Types.DecimalType) field.type(), value);
+      }
       return roundToMicros(convertLR.apply(name, value), type, value);
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
       String caseInsensitiveName = getFieldName((SqlIdentifier) right);
@@ -388,6 +397,9 @@ public class FilterUtils {
       String name = schema.findColumnName(field.fieldId());
       TypeID type = field.type().typeId();
       Object value = convertLiteral((SqlLiteral) left, name, type);
+      if (type == TypeID.DECIMAL) {
+        return roundToScale(convertRL.apply(name, value), (Types.DecimalType) field.type(), value);
+      }
       return roundToMicros(convertRL.apply(name, value), type, value);
     } else {
       throw new IllegalArgumentException("Unsupported operands for expression: " + call);
@@ -427,6 +439,109 @@ public class FilterUtils {
       default:
         throw new IllegalStateException("Unexpected comparison: " + comparison);
     }
+  }
+
+  /**
+   * Where a decimal literal falls among the values of a decimal column. Iceberg expects decimal
+   * literals at the column's scale: IN sets use BigDecimal.equals, bucket and truncate work on the
+   * unscaled value, and CDC serialization rejects other scales.
+   */
+  private enum DecimalFit {
+    /** Equal to a value of the column. */
+    EXACT,
+    /** Between two neighbouring values of the column. */
+    BETWEEN_VALUES,
+    /** Above or below every value of the column. */
+    OUT_OF_RANGE
+  }
+
+  private static DecimalFit fitToColumn(BigDecimal value, Types.DecimalType type) {
+    BigDecimal largest =
+        new BigDecimal(BigInteger.TEN.pow(type.precision()).subtract(BigInteger.ONE), type.scale());
+    // compareTo compares exponents first, so a literal such as 1E+1000000 is never expanded
+    if (value.abs().compareTo(largest) > 0) {
+      return DecimalFit.OUT_OF_RANGE;
+    }
+    if (value.stripTrailingZeros().scale() <= type.scale()) {
+      return DecimalFit.EXACT;
+    }
+    return DecimalFit.BETWEEN_VALUES;
+  }
+
+  /**
+   * Brings a decimal literal to the column's scale, or replaces the comparison with one that
+   * matches the same rows when no value of the column equals the literal. Null rows are left to
+   * {@link #leaveOutNullsAsSqlDoes}, which leaves them out of {@code <}, {@code <=} and {@code <>}.
+   */
+  private static Expression roundToScale(
+      Expression comparison, Types.DecimalType type, Object value) {
+    if (!(value instanceof BigDecimal)) {
+      return comparison;
+    }
+    BigDecimal decimal = (BigDecimal) value;
+    String name = ((UnboundPredicate<?>) comparison).ref().name();
+    DecimalFit fit = fitToColumn(decimal, type);
+    if (fit == DecimalFit.OUT_OF_RANGE) {
+      return compareOutOfRange(comparison.op(), name, decimal.signum() > 0);
+    }
+    if (fit == DecimalFit.BETWEEN_VALUES) {
+      return compareBetweenValues(comparison.op(), name, decimal, type.scale());
+    }
+    return Expressions.predicate(
+        comparison.op(), name, decimal.setScale(type.scale(), RoundingMode.UNNECESSARY));
+  }
+
+  private static Expression compareBetweenValues(
+      Operation operation, String name, BigDecimal value, int scale) {
+    BigDecimal below = value.setScale(scale, RoundingMode.FLOOR);
+    BigDecimal above = value.setScale(scale, RoundingMode.CEILING);
+    switch (operation) {
+      case LT:
+        return Expressions.lessThan(name, above);
+      case LT_EQ:
+        return Expressions.lessThanOrEqual(name, below);
+      case GT:
+        return Expressions.greaterThan(name, below);
+      case GT_EQ:
+        return Expressions.greaterThanOrEqual(name, above);
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalStateException("Unexpected comparison: " + operation);
+    }
+  }
+
+  private static Expression compareOutOfRange(
+      Operation operation, String name, boolean aboveRange) {
+    switch (operation) {
+      case LT:
+      case LT_EQ:
+        return aboveRange ? Expressions.alwaysTrue() : Expressions.alwaysFalse();
+      case GT:
+      case GT_EQ:
+        // notNull rather than alwaysTrue: greaterThan is false on null, and has no null guard
+        return aboveRange ? Expressions.alwaysFalse() : Expressions.notNull(name);
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalStateException("Unexpected comparison: " + operation);
+    }
+  }
+
+  /** The literals that equal a value of the column, at the column's scale. */
+  private static List<Object> decimalsInColumn(List<Object> literals, Types.DecimalType type) {
+    List<Object> inColumn = new ArrayList<>();
+    for (Object literal : literals) {
+      BigDecimal value = (BigDecimal) literal;
+      if (fitToColumn(value, type) == DecimalFit.EXACT) {
+        inColumn.add(value.setScale(type.scale(), RoundingMode.UNNECESSARY));
+      }
+    }
+    return inColumn;
   }
 
   private static Object convertLiteral(SqlLiteral literal, String field, TypeID type) {
