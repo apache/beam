@@ -790,13 +790,31 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     }
   }
 
-  /** Keys elements with a per process UUID for local stateful batching. */
-  static class WithSharedKeyDoFn<T> extends DoFn<T, KV<String, T>> {
-    private static final String KEY = UUID.randomUUID().toString();
+  /**
+   * Keys elements with a per-process UUID sharded across worker threads (bounded by {@link
+   * Runtime#availableProcessors()}).
+   */
+  static class WithSharedKey<T> extends DoFn<T, KV<String, T>> {
+    private static final String[] SHARD_KEYS =
+        createShardKeys(Math.max(1, Runtime.getRuntime().availableProcessors()));
+
+    private static String[] createShardKeys(int numShards) {
+      String workerId = UUID.randomUUID().toString();
+      String[] keys = new String[numShards];
+      for (int i = 0; i < numShards; i++) {
+        keys[i] = workerId + "-" + i;
+      }
+      return keys;
+    }
+
+    static String keyForThreadId(long threadId) {
+      int shard = (int) Math.floorMod(threadId, (long) SHARD_KEYS.length);
+      return SHARD_KEYS[shard];
+    }
 
     @ProcessElement
     public void processElement(@Element T element, OutputReceiver<KV<String, T>> receiver) {
-      receiver.output(KV.of(KEY, element));
+      receiver.output(KV.of(keyForThreadId(Thread.currentThread().getId()), element));
     }
   }
 
@@ -815,8 +833,7 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     private static final String TARGET_BATCH_SIZE_STATE = "target_batch_size";
     private static final String BATCH_ESTIMATOR_STATE = "batch_estimator";
 
-    // Timer IDs (scoped per (key, window)).
-    private static final String WINDOW_END_TIMER_ID = "window_end";
+    // Timer ID (scoped per (key, window)).
     private static final String BUFFERING_TIMER_ID = "buffering_end";
 
     private final BatchConfig config;
@@ -848,10 +865,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     @StateId(BATCH_ESTIMATOR_STATE)
     private final StateSpec<ValueState<BatchSizeEstimator>> batchEstimatorSpec =
         StateSpecs.value(SerializableCoder.of(BatchSizeEstimator.class));
-
-    // Fires at the end of the window to flush any remaining buffered elements.
-    @TimerId(WINDOW_END_TIMER_ID)
-    private final TimerSpec windowEndTimerSpec = TimerSpecs.timer(TimeDomain.EVENT_TIME);
 
     // Fires after maxBatchDuration from the first buffered element to bound buffering latency.
     @TimerId(BUFFERING_TIMER_ID)
@@ -889,13 +902,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     @ProcessElement
     public void processElement(
         @Element KV<String, T> element,
-        BoundedWindow window,
         @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
         @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
         @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
         @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
         @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
-        @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
       targetBatchSizeState.readLater();
@@ -932,7 +943,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
                 bufferedWeightState,
                 targetBatchSizeState,
                 batchEstimatorState,
-                windowEndTimer,
                 bufferingTimer,
                 receiver);
         count = 0;
@@ -952,36 +962,11 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
             bufferedWeightState,
             targetBatchSizeState,
             batchEstimatorState,
-            windowEndTimer,
             bufferingTimer,
             receiver);
-      } else if (count == 1) {
-        windowEndTimer.set(window.maxTimestamp());
-        if (maxBatchDuration.isLongerThan(Duration.ZERO)) {
-          bufferingTimer.offset(maxBatchDuration).setRelative();
-        }
+      } else if (count == 1 && maxBatchDuration.isLongerThan(Duration.ZERO)) {
+        bufferingTimer.offset(maxBatchDuration).setRelative();
       }
-    }
-
-    @OnTimer(WINDOW_END_TIMER_ID)
-    public void onWindowEndTimer(
-        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
-        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
-        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
-        @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
-        @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
-        OutputReceiver<List<T>> receiver) {
-      flushBatch(
-          bufferedElementsState,
-          bufferedCountState,
-          bufferedWeightState,
-          targetBatchSizeState,
-          batchEstimatorState,
-          windowEndTimer,
-          bufferingTimer,
-          receiver);
     }
 
     @OnTimer(BUFFERING_TIMER_ID)
@@ -991,7 +976,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
         @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
         @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
-        @TimerId(WINDOW_END_TIMER_ID) Timer windowEndTimer,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
       flushBatch(
@@ -1000,7 +984,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
           bufferedWeightState,
           targetBatchSizeState,
           batchEstimatorState,
-          windowEndTimer,
           bufferingTimer,
           receiver);
     }
@@ -1020,7 +1003,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
           targetBatchSizeState,
           batchEstimatorState,
           null,
-          null,
           receiver);
     }
 
@@ -1030,7 +1012,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         ValueState<Long> bufferedWeightState,
         ValueState<Integer> targetBatchSizeState,
         ValueState<BatchSizeEstimator> batchEstimatorState,
-        @Nullable Timer windowEndTimer,
         @Nullable Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
       List<T> batch = new ArrayList<>();
@@ -1060,9 +1041,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       if (bufferingTimer != null) {
         bufferingTimer.clear();
       }
-      if (windowEndTimer != null) {
-        windowEndTimer.clear();
-      }
       return nextTargetSize;
     }
   }
@@ -1075,7 +1053,7 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     if (maxBatchDuration != null) {
       Coder<T> inputCoder = input.getCoder();
       return input
-          .apply("WithSharedKey", ParDo.of(new WithSharedKeyDoFn<T>()))
+          .apply("WithSharedKey", ParDo.of(new WithSharedKey<T>()))
           .setCoder(KvCoder.of(StringUtf8Coder.of(), inputCoder))
           .apply(
               "StatefulBatchElements",
