@@ -62,6 +62,32 @@ abstract class WindmillState {
     this.scopedReadStateSupplier = null;
   }
 
+  /**
+   * Returns {@code true} if this cell is read-active rather than write-only/blind-append-only. Used
+   * by {@link TieredWindmillStateCache} to evict blind-append-only bags before read-active cells.
+   */
+  boolean isReadActive() {
+    return true;
+  }
+
+  /**
+   * Attempts to trim at least {@code bytesToFree} (or until empty) from this cached cell in place.
+   * Only invoked by the cache evictor when the owning key is not in flight. Returns the actual
+   * number of bytes freed (which may exceed {@code bytesToFree} or equal/exceed the caller's
+   * tracked weight if emptied).
+   */
+  long shrinkBy(long bytesToFree) {
+    return 0L;
+  }
+
+  /**
+   * Returns {@code true} if this cell still contains useful cached state and should remain cached
+   * after {@link #shrinkBy(long)}.
+   */
+  boolean shouldRetainInCache() {
+    return true;
+  }
+
   Closeable scopedReadState() {
     return scopedReadStateSupplier.get();
   }

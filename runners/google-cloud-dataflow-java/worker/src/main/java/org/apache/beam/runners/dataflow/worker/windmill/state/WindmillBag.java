@@ -59,6 +59,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   private List<T> localAdditions = new ArrayList<>();
   private long encodedSize = 0;
+  private boolean readSinceClear = false;
 
   WindmillBag(
       StateNamespace namespace,
@@ -76,11 +77,21 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   }
 
   @Override
+  boolean isReadActive() {
+    return readSinceClear;
+  }
+
+  void setReadActive(boolean readActive) {
+    this.readSinceClear = readActive;
+  }
+
+  @Override
   public void clear() {
     cleared = true;
     cachedValues = new ConcatIterables<>();
     localAdditions = new ArrayList<>();
     encodedSize = 0;
+    readSinceClear = false;
   }
 
   /**
@@ -124,6 +135,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   @Override
   public Iterable<T> read() {
+    readSinceClear = true;
     return Iterables.concat(
         fetchData(getFuture()), Iterables.limit(localAdditions, localAdditions.size()));
   }
@@ -139,6 +151,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
       @Override
       public Boolean read() {
+        readSinceClear = true;
         return Iterables.isEmpty(fetchData(getFuture())) && localAdditions.isEmpty();
       }
     };

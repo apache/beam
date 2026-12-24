@@ -69,6 +69,8 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -147,6 +149,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItemCommitR
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkerMetadataResponse;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillChannels;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactoryFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
@@ -6677,6 +6680,129 @@ public class StreamingDataflowWorkerTest {
       Arrays.fill(chars, ' ');
       c.output(new String(chars));
     }
+  }
+
+  @Test
+  public void testApplyTieredCacheOptions() {
+    DataflowWorkerHarnessOptions defaultOpts =
+        PipelineOptionsFactory.as(DataflowWorkerHarnessOptions.class);
+    StringWriter defaultHtml = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), defaultOpts)
+        .build()
+        .appendSummaryHtml(new PrintWriter(defaultHtml));
+    assertTrue(defaultHtml.toString().contains("<td>Guava</td>"));
+
+    DataflowWorkerHarnessOptions enabledDefaults =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments=" + WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT)
+            .as(DataflowWorkerHarnessOptions.class);
+    StringWriter enabledHtml = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), enabledDefaults)
+        .build()
+        .appendSummaryHtml(new PrintWriter(enabledHtml));
+    assertTrue(enabledHtml.toString().contains("<td>Tiered</td>"));
+    assertTrue(
+        enabledHtml
+            .toString()
+            .contains(
+                "largeCellThreshold="
+                    + WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES
+                    + "B"));
+    assertTrue(
+        enabledHtml
+            .toString()
+            .contains("smallTierFloor=" + WindmillStateCache.DEFAULT_SMALL_TIER_PERCENT + "%"));
+
+    DataflowWorkerHarnessOptions custom =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments="
+                    + WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT
+                    + ","
+                    + WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT
+                    + "=8192,"
+                    + WindmillStateCache.SMALL_TIER_PERCENT_EXPERIMENT
+                    + "=35")
+            .as(DataflowWorkerHarnessOptions.class);
+    StringWriter customHtml = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), custom)
+        .build()
+        .appendSummaryHtml(new PrintWriter(customHtml));
+    assertTrue(customHtml.toString().contains("largeCellThreshold=8192B"));
+    assertTrue(customHtml.toString().contains("smallTierFloor=35%"));
+
+    String[] invalidValues = {"0", "-1", "abc", "", "2147483648", "9223372036854775808"};
+    for (String bad : invalidValues) {
+      DataflowWorkerHarnessOptions opts =
+          PipelineOptionsFactory.fromArgs(
+                  "--experiments="
+                      + WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT
+                      + ","
+                      + WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT
+                      + "="
+                      + bad
+                      + ","
+                      + WindmillStateCache.SMALL_TIER_PERCENT_EXPERIMENT
+                      + "="
+                      + bad)
+              .as(DataflowWorkerHarnessOptions.class);
+      StringWriter html = new StringWriter();
+      StreamingDataflowWorker.applyTieredCacheOptions(
+              WindmillStateCache.builder().setSizeMb(1), opts)
+          .build()
+          .appendSummaryHtml(new PrintWriter(html));
+      String rendered = html.toString();
+      if ("2147483648".equals(bad)) {
+        assertTrue(rendered.contains("largeCellThreshold=2147483648B"));
+      } else {
+        assertTrue(
+            "bad=" + bad + " html=" + rendered,
+            rendered.contains(
+                "largeCellThreshold="
+                    + WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES
+                    + "B"));
+      }
+      assertTrue(
+          "bad=" + bad + " html=" + rendered,
+          rendered.contains(
+              "smallTierFloor=" + WindmillStateCache.DEFAULT_SMALL_TIER_PERCENT + "%"));
+    }
+
+    // Positive out-of-range values are clamped (in contrast to 0/negative falling back to default).
+    DataflowWorkerHarnessOptions clampedLow =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments="
+                    + WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT
+                    + ","
+                    + WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT
+                    + "=1,"
+                    + WindmillStateCache.SMALL_TIER_PERCENT_EXPERIMENT
+                    + "=1")
+            .as(DataflowWorkerHarnessOptions.class);
+    StringWriter lowHtml = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), clampedLow)
+        .build()
+        .appendSummaryHtml(new PrintWriter(lowHtml));
+    assertTrue(lowHtml.toString().contains("largeCellThreshold=64B"));
+    assertTrue(lowHtml.toString().contains("smallTierFloor=10%"));
+
+    DataflowWorkerHarnessOptions clampedHigh =
+        PipelineOptionsFactory.fromArgs(
+                "--experiments="
+                    + WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT
+                    + ","
+                    + WindmillStateCache.SMALL_TIER_PERCENT_EXPERIMENT
+                    + "=99")
+            .as(DataflowWorkerHarnessOptions.class);
+    StringWriter highHtml = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), clampedHigh)
+        .build()
+        .appendSummaryHtml(new PrintWriter(highHtml));
+    assertTrue(highHtml.toString().contains("smallTierFloor=90%"));
   }
 
   static class ConfigurableMultiKeyDoFn extends DoFn<KV<String, String>, KV<String, String>> {
