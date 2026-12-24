@@ -63,6 +63,7 @@ class CommitDeltas
 
   // test-only attributes
   @VisibleForTesting static volatile @Nullable Runnable preCommitHookForTest = null;
+  @VisibleForTesting static volatile @Nullable Runnable preHeartbeatCommitHookForTest = null;
   @VisibleForTesting static volatile @Nullable BiConsumer<Long, List<Long>> onFireForTest = null;
 
   private final IcebergCatalogConfig catalogConfig;

@@ -154,6 +154,7 @@ public class CommitDeltasTest {
   @After
   public void resetTestSeams() {
     CommitDeltas.preCommitHookForTest = null;
+    CommitDeltas.preHeartbeatCommitHookForTest = null;
     CommitDeltas.onFireForTest = null;
   }
 
@@ -2306,5 +2307,261 @@ public class CommitDeltasTest {
     op.commit();
     t.refresh();
     assertThat(CommitToken.readRunSpec(t, sinkId, "runId-m"), nullValue());
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 27. Concurrent commit and heartbeat races guarded by SnapshotAncestryValidator.
+  // ---------------------------------------------------------------------------------------------
+
+  private static Runnable once(Runnable action) {
+    AtomicInteger calls = new AtomicInteger(0);
+    return () -> {
+      if (calls.incrementAndGet() == 1) {
+        action.run();
+      }
+    };
+  }
+
+  private PipelineResult runWindowedCommitDeltas(
+      TestStream<ShardDeltaFiles> stream,
+      String sinkId,
+      long heartbeatMs,
+      OrderedCommitFn.Clock clock) {
+    CommitDeltas transform = new CommitDeltas(catalogConfig(), sinkId, null, heartbeatMs);
+    if (clock != null) {
+      transform = transform.withClockForTest(clock);
+    }
+    PipelineResult result =
+        p.apply(stream)
+            .apply(Window.into(FixedWindows.of(WINDOW)))
+            .apply(transform)
+            .getPipeline()
+            .run();
+    result.waitUntilFinish();
+    return result;
+  }
+
+  /**
+   * Concurrent commit of W0 after triage must abort cleanly without failing, carry the concurrent
+   * commit's maxSeq into state for subsequent heartbeats, and allow W1 to commit next.
+   */
+  @Test
+  public void concurrentCommitSkipsDuplicatePreservesMaxSeqAndCommitsNextWindow() {
+    TestTable tt = v2Table();
+    String sinkId = "sink-" + System.nanoTime();
+    OrderedCommitFn.Clock skewedClock =
+        () -> System.currentTimeMillis() + Duration.standardMinutes(10).getMillis();
+
+    Instant base = new Instant(0);
+    Instant w0Ts = base.plus(Duration.standardSeconds(1));
+    Instant w1Ts = base.plus(Duration.standardSeconds(61));
+    long w0End = windowEndMs(w0Ts);
+    long w1End = windowEndMs(w1Ts);
+
+    ShardDeltaFiles w0 = stage(tt, 10L, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
+    ShardDeltaFiles w1 = stage(tt, 20L, 20L, Lists.newArrayList(change(2, "b", "y", INSERT)));
+
+    CommitDeltas.preCommitHookForTest =
+        once(
+            () ->
+                seedCommittedSnapshot(
+                    tt, sinkId, w0End, 42L, Lists.newArrayList(change(1, "a", "x", INSERT))));
+
+    TestStream<ShardDeltaFiles> stream =
+        TestStream.create(filesCoder())
+            .advanceWatermarkTo(base)
+            .addElements(TimestampedValue.of(w0, w0Ts))
+            .advanceWatermarkTo(base.plus(Duration.standardSeconds(61))) // W0 races and skips
+            .advanceProcessingTime(Duration.standardSeconds(90)) // heartbeat fires with maxSeq=42
+            .addElements(TimestampedValue.of(w1, w1Ts))
+            .advanceWatermarkToInfinity();
+
+    PipelineResult result = runWindowedCommitDeltas(stream, sinkId, 60_000L, skewedClock);
+
+    List<Snapshot> snaps = snapshotsOf(tt.table);
+    assertThat(snaps, hasSize(3)); // concurrent W0 + heartbeat + W1
+    assertThat(committedThroughMs(snaps.get(0), sinkId), equalTo(w0End));
+    assertThat(
+        snaps.get(1).summary().get(CommitToken.MAX_COMMITTED_SEQ_PREFIX + sinkId), equalTo("42"));
+    assertThat(committedThroughMs(snaps.get(2), sinkId), equalTo(w1End));
+    assertThat(readRows(tt.table), contains("1:a:x", "2:b:y"));
+    assertThat(counter(result, "alreadyCommittedWindowsSkipped"), equalTo(1L));
+    assertThat(counter(result, "heartbeatCommits"), equalTo(1L));
+    assertThat(counter(result, "commitFailures"), equalTo(0L));
+    expectedLogs.verifyWarn("already committed");
+  }
+
+  /** Parked same-fire duplicate twins are also skipped when W0 lands concurrently. */
+  @Test
+  public void concurrentCommitWithSameFireDuplicateSkipsBothCleanly() {
+    TestTable tt = v2Table();
+    String sinkId = "sink-" + System.nanoTime();
+    long w0End = windowEndMs(new Instant(1_000L));
+    ShardDeltaFiles staged = stage(tt, 10L, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
+
+    CommitDeltas.preCommitHookForTest =
+        once(
+            () ->
+                seedCommittedSnapshot(
+                    tt, sinkId, w0End, 10L, Lists.newArrayList(change(1, "a", "x", INSERT))));
+
+    TestStream<KV<String, CommitDeltas.WindowedCommit>> stream =
+        TestStream.create(KvCoder.of(StringUtf8Coder.of(), CommitDeltas.windowedCommitCoder()))
+            .advanceWatermarkTo(new Instant(0))
+            .addElements(windowedCommit(tt, w0End, staged))
+            .addElements(windowedCommit(tt, w0End, staged))
+            .advanceWatermarkToInfinity();
+
+    PipelineResult result =
+        p.apply(stream)
+            .apply(
+                ParDo.of(
+                    new OrderedCommitFn(
+                        catalogConfig(),
+                        sinkId,
+                        "runId",
+                        ImmutableMap.of(),
+                        0L,
+                        System::currentTimeMillis,
+                        true)))
+            .setCoder(committerOutputCoder())
+            .getPipeline()
+            .run();
+    result.waitUntilFinish();
+
+    assertThat(snapshotsOf(tt.table), hasSize(1));
+    assertThat(readRows(tt.table), contains("1:a:x"));
+    assertThat(counter(result, "alreadyCommittedWindowsSkipped"), equalTo(2L));
+    assertThat(counter(result, "commitFailures"), equalTo(0L));
+    expectedLogs.verifyWarn("already committed");
+  }
+
+  /**
+   * Stale older window W0 carrying an equality delete must abort if a concurrent worker already
+   * committed W0 and a newer update W1, preventing W0's delete from corrupting W1's row.
+   */
+  @Test
+  public void concurrentNewerWindowPreventsStaleOlderWindowEqualityDeleteCorruption() {
+    TestTable tt = v2Table();
+    String sinkId = "sink-" + System.nanoTime();
+    Instant base = new Instant(0);
+    Instant w0Ts = base.plus(Duration.standardSeconds(1));
+    long w0End = windowEndMs(w0Ts);
+    long w1End = windowEndMs(base.plus(Duration.standardSeconds(61)));
+
+    ShardDeltaFiles w0 =
+        stage(
+            tt,
+            10L,
+            11L,
+            Lists.newArrayList(
+                change(1, "v0", "x", UPDATE_BEFORE), change(1, "v1", "x", UPDATE_AFTER)));
+
+    CommitDeltas.preCommitHookForTest =
+        once(
+            () -> {
+              seedCommittedSnapshot(
+                  tt, sinkId, w0End, 11L, Lists.newArrayList(change(1, "v1", "x", INSERT)));
+              seedCommittedSnapshot(
+                  tt,
+                  sinkId,
+                  w1End,
+                  20L,
+                  Lists.newArrayList(
+                      change(1, "v1", "x", UPDATE_BEFORE), change(1, "v2", "y", UPDATE_AFTER)));
+            });
+
+    TestStream<ShardDeltaFiles> stream =
+        TestStream.create(filesCoder())
+            .advanceWatermarkTo(base)
+            .addElements(TimestampedValue.of(w0, w0Ts))
+            .advanceWatermarkToInfinity();
+
+    PipelineResult result = runWindowedCommitDeltas(stream, sinkId, 0L, null);
+
+    List<Snapshot> snaps = snapshotsOf(tt.table);
+    assertThat(snaps, hasSize(2));
+    assertThat(committedThroughMs(snaps.get(1), sinkId), equalTo(w1End));
+    assertThat(readRows(tt.table), contains("1:v2:y"));
+    assertThat(counter(result, "alreadyCommittedWindowsSkipped"), equalTo(1L));
+    assertThat(counter(result, "commitFailures"), equalTo(0L));
+    expectedLogs.verifyWarn("already committed");
+  }
+
+  /** Stale heartbeat for W0 must abort if a concurrent real commit W1 lands first. */
+  @Test
+  public void concurrentRealCommitPreventsStaleHeartbeatFromRollingBackToken() {
+    TestTable tt = v2Table();
+    String sinkId = "sink-" + System.nanoTime();
+    OrderedCommitFn.Clock skewedClock =
+        () -> System.currentTimeMillis() + Duration.standardMinutes(10).getMillis();
+
+    Instant base = new Instant(0);
+    Instant w0Ts = base.plus(Duration.standardSeconds(1));
+    long w0End = windowEndMs(w0Ts);
+    long w1End = windowEndMs(base.plus(Duration.standardSeconds(61)));
+    ShardDeltaFiles w0 = stage(tt, 10L, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
+
+    CommitDeltas.preHeartbeatCommitHookForTest =
+        once(
+            () ->
+                seedCommittedSnapshot(
+                    tt, sinkId, w1End, 20L, Lists.newArrayList(change(2, "b", "y", INSERT))));
+
+    TestStream<ShardDeltaFiles> stream =
+        TestStream.create(filesCoder())
+            .advanceWatermarkTo(base)
+            .addElements(TimestampedValue.of(w0, w0Ts))
+            .advanceWatermarkTo(base.plus(Duration.standardSeconds(61)))
+            .advanceProcessingTime(Duration.standardSeconds(90))
+            .advanceWatermarkToInfinity();
+
+    PipelineResult result = runWindowedCommitDeltas(stream, sinkId, 60_000L, skewedClock);
+
+    assertThat(counter(result, "heartbeatCommits"), equalTo(0L));
+    List<Snapshot> snaps = snapshotsOf(tt.table);
+    assertThat(snaps, hasSize(2)); // W0 + concurrent W1 only
+    assertThat(committedThroughMs(snaps.get(0), sinkId), equalTo(w0End));
+    assertThat(committedThroughMs(snaps.get(1), sinkId), equalTo(w1End));
+    assertThat(
+        token(sinkId, "run").recoverFrom(tt.table, tt.dest).committedThroughMs, equalTo(w1End));
+  }
+
+  /** Two concurrent heartbeats must not both append empty snapshots. */
+  @Test
+  public void concurrentHeartbeatPreventsRedundantHeartbeatCommit() throws InterruptedException {
+    TestTable tt = v2Table();
+    String sinkId = "sink-" + System.nanoTime();
+    long w0End = windowEndMs(new Instant(1_000L));
+
+    seedCommittedSnapshot(tt, sinkId, w0End, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
+    long w0CommittedAt = checkStateNotNull(tt.table.currentSnapshot()).timestampMillis();
+    while (System.currentTimeMillis() < w0CommittedAt + 5L) {
+      Thread.sleep(1);
+    }
+    OrderedCommitFn.Clock fixedClock = () -> w0CommittedAt + 3L;
+    ShardDeltaFiles dupW0 = stage(tt, 10L, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
+
+    CommitDeltas.preHeartbeatCommitHookForTest =
+        once(
+            () -> {
+              AppendFiles concurrentHb = tt.table.newAppend();
+              token(sinkId, "run").writeHeartbeatTo(concurrentHb, w0End, 10L, null);
+              concurrentHb.commit();
+            });
+
+    TestStream<ShardDeltaFiles> stream =
+        TestStream.create(filesCoder())
+            .advanceWatermarkTo(new Instant(0))
+            .addElements(TimestampedValue.of(dupW0, new Instant(1_000L)))
+            .advanceWatermarkTo(new Instant(61_000L))
+            .advanceProcessingTime(Duration.millis(10))
+            .advanceWatermarkToInfinity();
+
+    PipelineResult result = runWindowedCommitDeltas(stream, sinkId, 2L, fixedClock);
+
+    assertThat(counter(result, "heartbeatCommits"), equalTo(0L));
+    assertThat(snapshotsOf(tt.table), hasSize(2)); // seeded W0 + concurrent heartbeat only
+    expectedLogs.verifyWarn("already committed");
   }
 }
