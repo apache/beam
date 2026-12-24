@@ -117,11 +117,16 @@ class RustSdkBuildTest {
   }
 
   private RustSdkBuild createWorkspaceBuild(
-      File repo, Map<String, String> props, CargoWorkspace ws, List<String> benchmarks = []) {
+      File repo,
+      Map<String, String> props,
+      CargoWorkspace ws,
+      List<String> benchmarks = [],
+      Map<String, String> env = [:],
+      boolean isWindows = false) {
     Project project = ProjectBuilder.builder().withProjectDir(repo).build()
     RustSdkExtension ext = project.extensions.create('rustSdk', RustSdkExtension)
     ext.benchmarkPackages.set(benchmarks)
-    RustSdkBuild build = new RustSdkBuild(project, ext, ws, gradleProperties(project, props))
+    RustSdkBuild build = new RustSdkBuild(project, ext, ws, gradleProperties(project, props), env, isWindows)
     RustLintTasks.register(build)
     RustTestTasks.register(build)
     return build
@@ -302,6 +307,42 @@ class RustSdkBuildTest {
         assertTrue(ex.message.contains("'-PonlyFeatures' requires '-Ppkg=<crate>'"))
       }
     }
+  }
+
+  @Test
+  void testWorkspaceDeletesStaleCiJunitReportBeforeEarlyValidationFailures() {
+    File repoDefault = tempDir.newFolder('stale-junit-default')
+    CargoWorkspace ws = new CargoWorkspace(['crate-lib': new File(repoDefault, 'sdks/rust/crate-lib')], ['crate-lib'])
+
+    // Invalid -PonlyFeatures fails in validateScope after stale junit.xml is deleted under CI=true.
+    File staleDefault = new File(repoDefault, 'sdks/rust/target/nextest/ci/junit.xml')
+    staleDefault.parentFile.mkdirs()
+    staleDefault.setText('<testsuites/>', 'UTF-8')
+    RustSdkBuild badScope = createWorkspaceBuild(repoDefault, ['onlyFeatures': 'foo'], ws, [], ['CI': 'true'])
+    Task badScopeTask = badScope.project.tasks.named('testWorkspace').get()
+    assertThrows(GradleException) { badScopeTask.actions.each { it.execute(badScopeTask) } }
+    assertFalse(staleDefault.exists())
+
+    // Invalid -PtestConcurrency fails after stale junit.xml under CARGO_TARGET_DIR is deleted.
+    File repoCustom = tempDir.newFolder('stale-junit-custom')
+    File staleCustom = new File(repoCustom, 'sdks/rust/custom-target/nextest/ci/junit.xml')
+    staleCustom.parentFile.mkdirs()
+    staleCustom.setText('<testsuites/>', 'UTF-8')
+    RustSdkBuild badConcurrency = createWorkspaceBuild(
+        repoCustom, ['testConcurrency': '0'], ws, [], ['CI': 'true', 'CARGO_TARGET_DIR': 'custom-target'])
+    Task badConcurrencyTask = badConcurrency.project.tasks.named('testWorkspace').get()
+    assertThrows(GradleException) { badConcurrencyTask.actions.each { it.execute(badConcurrencyTask) } }
+    assertFalse(staleCustom.exists())
+
+    // Outside CI, stale junit.xml is left untouched.
+    File repoLocal = tempDir.newFolder('stale-junit-local')
+    File localReport = new File(repoLocal, 'sdks/rust/target/nextest/ci/junit.xml')
+    localReport.parentFile.mkdirs()
+    localReport.setText('<testsuites/>', 'UTF-8')
+    RustSdkBuild localBuild = createWorkspaceBuild(repoLocal, ['testConcurrency': '0'], ws, [], ['CI': 'false'])
+    Task localTask = localBuild.project.tasks.named('testWorkspace').get()
+    assertThrows(GradleException) { localTask.actions.each { it.execute(localTask) } }
+    assertTrue(localReport.exists())
   }
 
   @Test

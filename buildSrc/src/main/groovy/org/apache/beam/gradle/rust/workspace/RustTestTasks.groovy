@@ -58,6 +58,18 @@ class RustTestTasks {
     registerTest(build)
   }
 
+  private static Integer parsePositiveIntOrNull(String raw) {
+    if (!raw.matches(/\d+/)) {
+      return null
+    }
+    try {
+      int value = Integer.parseInt(raw)
+      return value >= 1 ? value : null
+    } catch (NumberFormatException ignored) {
+      return null
+    }
+  }
+
   /** Parses {@code -PtestConcurrency}, returning null when unset and rejecting non-positive values. */
   @PackageScope
   static Integer parseTestConcurrency(Object rawProp) {
@@ -65,14 +77,8 @@ class RustTestTasks {
       return null
     }
     String raw = rawProp.toString().trim()
-    int concurrency
-    try {
-      concurrency = Integer.parseInt(raw)
-    } catch (NumberFormatException e) {
-      throw new GradleException(
-          "Invalid -PtestConcurrency='${raw}': expected a positive integer", e)
-    }
-    if (concurrency < 1) {
+    Integer concurrency = parsePositiveIntOrNull(raw)
+    if (concurrency == null) {
       throw new GradleException(
           "Invalid -PtestConcurrency='${raw}': expected a positive integer")
     }
@@ -253,10 +259,13 @@ class RustTestTasks {
       String nextestFilter,
       String selectedPkg,
       boolean onlyFeaturesWithoutPkg,
+      Object rawTestConcurrency,
       Supplier<CargoWorkspace> workspaceSupplier,
       Collection<String> benchmarkPackages) {
-    if (onlyFeaturesWithoutPkg) {
-      // Run doLast on invalid options so validateScope reports the error.
+    boolean invalidConcurrency = rawTestConcurrency != null &&
+        parsePositiveIntOrNull(rawTestConcurrency.toString().trim()) == null
+    if (onlyFeaturesWithoutPkg || invalidConcurrency) {
+      // Run doLast on invalid options so task execution reports the error.
       return true
     }
     if (selectedPkg == null && nextestFilter != null) {
@@ -287,15 +296,16 @@ class RustTestTasks {
       task.mustRunAfter(PRE_TEST_TASKS)
       task.outputs.upToDateWhen { false }
       task.doLast {
-        boolean ciEnv = isCiEnv()
+        boolean ciEnv = isCiEnv(build.parentEnv, build.windowsOs)
         if (ciEnv) {
           // Delete any stale JUnit report before validation so early failures never publish an earlier run.
-          ciJunitReportFile(build.rustDir).delete()
+          ciJunitReportFile(build.rustDir, build.parentEnv, build.windowsOs).delete()
         }
         build.validateScope(task.execOps)
         Integer testConcurrency = parseTestConcurrency(testConcurrencyProp.orNull)
         String runnerMode = parseTestRunner(testRunnerProp.orNull)
-        Map<String, String> procEnv = RustSdkBuild.testEnvironment(build.versions)
+        Map<String, String> procEnv = RustSdkBuild.testEnvironment(
+            build.versions, build.parentEnv, System.getProperty('java.home'), build.windowsOs)
         boolean nextestAvailable = runnerMode != 'cargo' &&
             RustSdkBuild.isCargoSubcommandAvailable(task.execOps, 'nextest', build.rustDir, procEnv)
         boolean useNextest = shouldUseNextest(runnerMode, nextestAvailable, build.nextestFilter, build.testArgs)
@@ -342,6 +352,7 @@ class RustTestTasks {
             build.nextestFilter,
             build.selectedPkg,
             build.onlyFeaturesWithoutPkg,
+            testConcurrencyProp.orNull,
             { build.workspace(task.execOps) } as Supplier<CargoWorkspace>,
             build.benchmarkPackages())
       }
@@ -357,7 +368,9 @@ class RustTestTasks {
             build.noFailFast,
             testConcurrency,
             build.testArgs)
-        task.execCargo(build.rustDir, RustSdkBuild.testEnvironment(build.versions), cmd)
+        Map<String, String> procEnv = RustSdkBuild.testEnvironment(
+            build.versions, build.parentEnv, System.getProperty('java.home'), build.windowsOs)
+        task.execCargo(build.rustDir, procEnv, cmd)
       }
     }
   }

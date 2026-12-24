@@ -145,19 +145,21 @@ class RustTestTasksTest {
     Supplier<CargoWorkspace> loadWs = { ws } as Supplier<CargoWorkspace>
 
     // Fast paths avoid calling cargo metadata.
-    assertTrue(RustTestTasks.shouldRunDoctests(null, null, true, failIfLoaded, ['crate-lib']))
-    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, failIfLoaded, []))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, null, true, null, failIfLoaded, ['crate-lib']))
+    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, '0', failIfLoaded, []))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, 'abc', failIfLoaded, []))
+    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', null, false, '4', failIfLoaded, []))
 
     // Unknown or empty package stays enabled so validateScope reports the error.
-    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'typo', false, loadWs, []))
-    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', '', false, loadWs, []))
-    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'crate-lib', false, loadWs, []))
+    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'typo', false, null, loadWs, []))
+    assertTrue(RustTestTasks.shouldRunDoctests('package(=crate-lib)', '', false, null, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests('package(=crate-lib)', 'crate-lib', false, null, loadWs, []))
 
-    assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-lib', false, loadWs, []))
-    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, loadWs, []))
-    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-bin', false, loadWs, []))
-    assertTrue(RustTestTasks.shouldRunDoctests(null, null, false, loadWs, []))
-    assertFalse(RustTestTasks.shouldRunDoctests(null, null, false, loadWs, ['crate-lib']))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, 'crate-lib', false, '2', loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-nodoc', false, '2', loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, 'crate-bin', false, null, loadWs, []))
+    assertTrue(RustTestTasks.shouldRunDoctests(null, null, false, null, loadWs, []))
+    assertFalse(RustTestTasks.shouldRunDoctests(null, null, false, null, loadWs, ['crate-lib']))
   }
 
   @Test

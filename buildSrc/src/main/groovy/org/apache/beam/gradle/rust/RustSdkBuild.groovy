@@ -58,6 +58,8 @@ class RustSdkBuild {
 
   final Project project
   final ProviderFactory providers
+  final Map<String, String> parentEnv
+  final boolean windowsOs
   private final RustSdkExtension extension
   final BeamVersions versions
   /** Limits concurrent Cargo commands on the shared target directory to one. */
@@ -86,9 +88,13 @@ class RustSdkBuild {
       Project project,
       RustSdkExtension extension,
       CargoWorkspace preloadedWorkspace = null,
-      ProviderFactory providers = project.providers) {
+      ProviderFactory providers = project.providers,
+      Map<String, String> parentEnv = System.getenv(),
+      boolean windowsOs = isWindowsOs(System.getProperty('os.name'))) {
     this.project = project
     this.providers = providers
+    this.parentEnv = parentEnv
+    this.windowsOs = windowsOs
     this.extension = extension
     this.cachedWorkspace = preloadedWorkspace
     versions = new BeamVersions(project, providers)
