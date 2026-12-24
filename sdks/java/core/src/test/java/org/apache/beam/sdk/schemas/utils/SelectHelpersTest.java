@@ -19,6 +19,8 @@ package org.apache.beam.sdk.schemas.utils;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -26,10 +28,19 @@ import com.google.common.collect.Lists;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
+import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
+import org.apache.beam.sdk.values.TypeDescriptor;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -689,5 +700,565 @@ public class SelectHelpersTest {
         selectRow(
             NESTED_NULLABLE_SCHEMA, fieldAccessDescriptor2, Row.nullRow(NESTED_NULLABLE_SCHEMA));
     assertEquals(Collections.nCopies(4, null), out2.getValues());
+  }
+
+  @Test
+  public void testNestedFieldOrderDoesNotCollideInCache() {
+    Schema s1 = Schema.builder().addStringField("a").build();
+    Schema s2 = Schema.builder().addInt32Field("b").build();
+    Schema outer = Schema.builder().addRowField("n1", s1).addRowField("n2", s2).build();
+    Row row =
+        Row.withSchema(outer)
+            .addValues(
+                Row.withSchema(s1).addValue("hello").build(),
+                Row.withSchema(s2).addValue(7).build())
+            .build();
+
+    FieldAccessDescriptor descAB =
+        FieldAccessDescriptor.withFieldNames("n1.a", "n2.b").resolve(outer);
+    FieldAccessDescriptor descBA =
+        FieldAccessDescriptor.withFieldNames("n2.b", "n1.a").resolve(outer);
+
+    Row outAB = selectRow(outer, descAB, row);
+    Row outBA = selectRow(outer, descBA, row);
+
+    assertEquals(Arrays.asList("a", "b"), outAB.getSchema().getFieldNames());
+    assertEquals(Arrays.asList("b", "a"), outBA.getSchema().getFieldNames());
+    assertEquals("hello", outAB.getValue(0));
+    assertEquals(Integer.valueOf(7), outAB.getValue(1));
+    assertEquals(Integer.valueOf(7), outBA.getValue(0));
+    assertEquals("hello", outBA.getValue(1));
+  }
+
+  @Test
+  public void testSelectAllRespectsOutputSchemaUuid() {
+    Schema inputSchema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    Schema outputSchema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    UUID inUuid = UUID.randomUUID();
+    UUID outUuid = UUID.randomUUID();
+    inputSchema.setUUID(inUuid);
+    outputSchema.setUUID(outUuid);
+
+    Row input = Row.withSchema(inputSchema).addValues("v", 1).build();
+    FieldAccessDescriptor all = FieldAccessDescriptor.withAllFields().resolve(inputSchema);
+    RowSelector selector =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(inputSchema, all, outputSchema)
+            : SelectHelpers.getRowSelector(inputSchema, all, outputSchema);
+    Row out = selector.select(input);
+    assertEquals(outUuid, out.getSchema().getUUID());
+    assertEquals("v", out.getString("a"));
+    assertEquals(Integer.valueOf(1), out.getInt32("b"));
+  }
+
+  @Test
+  public void testWideFlatSelectFallback() {
+    int count = 300;
+    Schema.Builder builder = Schema.builder();
+    Object[] values = new Object[count];
+    String[] selectedNames = new String[count];
+    for (int i = 0; i < count; i++) {
+      String name = "f" + i;
+      builder.addInt32Field(name);
+      values[i] = i;
+      selectedNames[i] = "f" + (count - 1 - i);
+    }
+    Schema wideSchema = builder.build();
+    Row wideRow = Row.withSchema(wideSchema).addValues(values).build();
+    FieldAccessDescriptor reversed =
+        FieldAccessDescriptor.withFieldNames(selectedNames).resolve(wideSchema);
+    Row out = selectRow(wideSchema, reversed, wideRow);
+    assertEquals(count, out.getFieldCount());
+    for (int i = 0; i < count; i++) {
+      assertEquals(Integer.valueOf(count - 1 - i), out.getValue(i));
+    }
+  }
+
+  @Test
+  public void testSelectListWithNullElementClearsScratch() {
+    Schema elemSchema = Schema.builder().addStringField("s").addInt32Field("i").build();
+    Schema outerSchema =
+        Schema.builder()
+            .addArrayField("items", FieldType.row(elemSchema).withNullable(true))
+            .build();
+    Row r1 = Row.withSchema(elemSchema).addValues("first", 1).build();
+    Row r2 = Row.withSchema(elemSchema).addValues("second", 2).build();
+    Row outer = Row.withSchema(outerSchema).addArray(Arrays.asList(r1, null, r2)).build();
+
+    FieldAccessDescriptor desc =
+        FieldAccessDescriptor.withFieldNames("items.s", "items.i").resolve(outerSchema);
+    Row out = selectRow(outerSchema, desc, outer);
+    assertEquals(Arrays.asList("first", null, "second"), out.getValue(0));
+    assertEquals(Arrays.asList(1, null, 2), out.getValue(1));
+  }
+
+  @Test
+  public void testSelectNullInputOnNonNullableSchemas() {
+    // Wildcard (*) on non-nullable schema (both matching and different outputSchema UUID).
+    FieldAccessDescriptor all = FieldAccessDescriptor.withAllFields().resolve(FLAT_SCHEMA);
+    Row nullAll = selectRow(FLAT_SCHEMA, all, null);
+    assertEquals(Collections.nCopies(4, null), nullAll.getValues());
+
+    Schema otherFlat = Schema.builder().addFields(FLAT_SCHEMA.getFields()).build();
+    RowSelector rewrapSelector =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(FLAT_SCHEMA, all, otherFlat)
+            : SelectHelpers.getRowSelector(FLAT_SCHEMA, all, otherFlat);
+    Row nullRewrap = rewrapSelector.select(null);
+    assertEquals(otherFlat.getUUID(), nullRewrap.getSchema().getUUID());
+    assertEquals(Collections.nCopies(4, null), nullRewrap.getValues());
+
+    // Single nested wildcard (nested.*) on non-nullable schema.
+    FieldAccessDescriptor nestedAll =
+        FieldAccessDescriptor.withFieldNames("nested.*").resolve(NESTED_SCHEMA);
+    Row nullNestedAll = selectRow(NESTED_SCHEMA, nestedAll, null);
+    assertEquals(Collections.nCopies(4, null), nullNestedAll.getValues());
+
+    // Single field, contiguous slice, non-contiguous flat, single nested path, multi-field nested.
+    assertEquals(
+        Collections.singletonList(null),
+        selectRow(
+                FLAT_SCHEMA,
+                FieldAccessDescriptor.withFieldNames("field2").resolve(FLAT_SCHEMA),
+                null)
+            .getValues());
+    assertEquals(
+        Arrays.asList(null, null),
+        selectRow(
+                FLAT_SCHEMA,
+                FieldAccessDescriptor.withFieldNames("field2", "field3").resolve(FLAT_SCHEMA),
+                null)
+            .getValues());
+    assertEquals(
+        Arrays.asList(null, null),
+        selectRow(
+                FLAT_SCHEMA,
+                FieldAccessDescriptor.withFieldNames("field3", "field1").resolve(FLAT_SCHEMA),
+                null)
+            .getValues());
+    assertEquals(
+        Collections.singletonList(null),
+        selectRow(
+                DOUBLE_NESTED_SCHEMA,
+                FieldAccessDescriptor.withFieldNames("nested2.nested.field1")
+                    .resolve(DOUBLE_NESTED_SCHEMA),
+                null)
+            .getValues());
+    assertEquals(
+        Arrays.asList(null, null),
+        selectRow(
+                NESTED_SCHEMA,
+                FieldAccessDescriptor.withFieldNames("nested.field1", "foo").resolve(NESTED_SCHEMA),
+                null)
+            .getValues());
+  }
+
+  @Test
+  public void testSelectEmptyDescriptor() {
+    FieldAccessDescriptor empty = FieldAccessDescriptor.create().resolve(FLAT_SCHEMA);
+    Row outNonNull = selectRow(FLAT_SCHEMA, empty, FLAT_ROW);
+    assertEquals(0, outNonNull.getFieldCount());
+    Row outNull = selectRow(FLAT_SCHEMA, empty, null);
+    assertEquals(0, outNull.getFieldCount());
+  }
+
+  @Test
+  public void testSelectWildcardsWithRuntimeDifferentUuidAndNullabilityWidening() {
+    // 1. Runtime Row with structurally equal Schema carrying a different UUID than outputSchema.
+    Schema flatClone = Schema.builder().addFields(FLAT_SCHEMA.getFields()).build();
+    Row flatCloneRow = Row.withSchema(flatClone).addValues("a", 1, 2.0, "b").build();
+    FieldAccessDescriptor all = FieldAccessDescriptor.withAllFields().resolve(FLAT_SCHEMA);
+    Row outAll = selectRow(FLAT_SCHEMA, all, flatCloneRow);
+    assertEquals(FLAT_SCHEMA.getUUID(), outAll.getSchema().getUUID());
+    assertEquals("a", outAll.getString("field1"));
+
+    // 2. Single nested wildcard where outputSchema == nestedSchema (allowDirectReturn = true),
+    // but runtime nested Row carries a different UUID than nestedSchema.
+    Row outerWithCloneNested = Row.withSchema(NESTED_SCHEMA).addValues(flatCloneRow, "tag").build();
+    FieldAccessDescriptor nestedAll =
+        FieldAccessDescriptor.withFieldNames("nested.*").resolve(NESTED_SCHEMA);
+    RowSelector nestedDirectSelector =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(NESTED_SCHEMA, nestedAll, FLAT_SCHEMA)
+            : SelectHelpers.getRowSelector(NESTED_SCHEMA, nestedAll, FLAT_SCHEMA);
+    Row outNested = nestedDirectSelector.select(outerWithCloneNested);
+    assertEquals(FLAT_SCHEMA.getUUID(), outNested.getSchema().getUUID());
+    assertEquals("a", outNested.getString("field1"));
+
+    // 3. Single nested wildcard on nullable parent with non-null child (widened output
+    // nullability).
+    Row nullableOuterNonNull =
+        Row.withSchema(NESTED_NULLABLE_SCHEMA).addValues(FLAT_ROW, null, null).build();
+    FieldAccessDescriptor nullableNestedAll =
+        FieldAccessDescriptor.withFieldNames("nested.*").resolve(NESTED_NULLABLE_SCHEMA);
+    Schema expectedWidened =
+        SelectHelpers.getOutputSchema(NESTED_NULLABLE_SCHEMA, nullableNestedAll);
+    RowSelector widenedSelector =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(
+                NESTED_NULLABLE_SCHEMA, nullableNestedAll, expectedWidened)
+            : SelectHelpers.getRowSelector(
+                NESTED_NULLABLE_SCHEMA, nullableNestedAll, expectedWidened);
+    Row outWidened = widenedSelector.select(nullableOuterNonNull);
+    assertEquals(expectedWidened, outWidened.getSchema());
+    assertEquals(expectedWidened.getUUID(), outWidened.getSchema().getUUID());
+    assertEquals("first", outWidened.getString("field1"));
+    assertEquals(Integer.valueOf(42), outWidened.getInt32("field2"));
+  }
+
+  @Test
+  public void testSelectExplicitAllFieldsContiguousSliceAndSinglePath() {
+    // Explicit all-fields in index order on a flat schema (including container fields whose
+    // FieldDescriptors carry LIST(ALL)/MAP(ALL) qualifiers from FieldAccessDescriptor.resolve).
+    Schema flatWithContainers =
+        Schema.builder()
+            .addStringField("s")
+            .addArrayField("arr", FieldType.INT32)
+            .addMapField("mp", FieldType.STRING, FieldType.INT32)
+            .build();
+    Row flatContainerRow =
+        Row.withSchema(flatWithContainers)
+            .addValues("v", Arrays.asList(1, 2), ImmutableMap.of("k", 3))
+            .build();
+    FieldAccessDescriptor explicitContainerAll =
+        FieldAccessDescriptor.withFieldNames("s", "arr", "mp").resolve(flatWithContainers);
+    Row outContainerAll = selectRow(flatWithContainers, explicitContainerAll, flatContainerRow);
+    assertSame(flatContainerRow, outContainerAll);
+
+    // Explicit all-fields in index order on FLAT_SCHEMA.
+    FieldAccessDescriptor explicitAll =
+        FieldAccessDescriptor.withFieldNames("field1", "field2", "field3", "field_extra")
+            .resolve(FLAT_SCHEMA);
+    Row outExplicit = selectRow(FLAT_SCHEMA, explicitAll, FLAT_ROW);
+    assertSame(FLAT_ROW, outExplicit);
+
+    // Explicit all-fields with matching outputSchema UUID.
+    RowSelector explicitSameUuid =
+        useOptimizedSelect
+            ? SelectHelpers.getRowSelectorOptimized(FLAT_SCHEMA, explicitAll, FLAT_SCHEMA)
+            : SelectHelpers.getRowSelector(FLAT_SCHEMA, explicitAll, FLAT_SCHEMA);
+    Row outSameUuid = explicitSameUuid.select(FLAT_ROW);
+    assertEquals(FLAT_SCHEMA.getUUID(), outSameUuid.getSchema().getUUID());
+    assertEquals(FLAT_ROW, outSameUuid);
+
+    // Middle contiguous slice (field2, field3).
+    FieldAccessDescriptor slice =
+        FieldAccessDescriptor.withFieldNames("field2", "field3").resolve(FLAT_SCHEMA);
+    Row outSlice = selectRow(FLAT_SCHEMA, slice, FLAT_ROW);
+    assertEquals(Arrays.asList(42, 3.14), outSlice.getValues());
+
+    // Single nested path (2 hops) with non-null and null intermediate rows.
+    FieldAccessDescriptor singlePath =
+        FieldAccessDescriptor.withFieldNames("nested2.nested.field2").resolve(DOUBLE_NESTED_SCHEMA);
+    assertEquals(
+        Integer.valueOf(42),
+        selectRow(DOUBLE_NESTED_SCHEMA, singlePath, DOUBLE_NESTED_ROW).getValue(0));
+
+    Schema nullablePathSchema =
+        Schema.builder()
+            .addNullableRowField("nested", Schema.builder().addNullableStringField("leaf").build())
+            .build();
+    FieldAccessDescriptor nullableLeafPath =
+        FieldAccessDescriptor.withFieldNames("nested.leaf").resolve(nullablePathSchema);
+    Row nullParent = Row.withSchema(nullablePathSchema).addValue(null).build();
+    assertNull(selectRow(nullablePathSchema, nullableLeafPath, nullParent).getValue(0));
+    Row nullLeaf =
+        Row.withSchema(nullablePathSchema)
+            .addValue(
+                Row.withSchema(nullablePathSchema.getField("nested").getType().getRowSchema())
+                    .addValue(null)
+                    .build())
+            .build();
+    assertNull(selectRow(nullablePathSchema, nullableLeafPath, nullLeaf).getValue(0));
+  }
+
+  public static class InnerPojo {
+    public String s;
+    public int i;
+
+    public InnerPojo() {}
+
+    public InnerPojo(String s, int i) {
+      this.s = s;
+      this.i = i;
+    }
+  }
+
+  public static class OuterPojo {
+    public InnerPojo nested;
+    public List<InnerPojo> items;
+    public String tag;
+
+    public OuterPojo() {}
+
+    public OuterPojo(InnerPojo nested, List<InnerPojo> items, String tag) {
+      this.nested = nested;
+      this.items = items;
+      this.tag = tag;
+    }
+  }
+
+  @Test
+  public void testSelectWithRowWithGettersMaterializesNestedRows() {
+    JavaFieldSchema provider = new JavaFieldSchema();
+    TypeDescriptor<OuterPojo> type = TypeDescriptor.of(OuterPojo.class);
+    Schema schema = provider.schemaFor(type);
+    OuterPojo pojo =
+        new OuterPojo(
+            new InnerPojo("in", 7),
+            Arrays.asList(new InnerPojo("a", 1), new InnerPojo("b", 2)),
+            "t");
+    Row rwg = provider.toRowFunction(type).apply(pojo);
+
+    // Wildcard (*) must not leak RowWithGetters with raw POJOs in getValues().
+    Row allOut = selectRow(schema, FieldAccessDescriptor.withAllFields().resolve(schema), rwg);
+    assertTrue(allOut instanceof RowWithStorage);
+    assertTrue(allOut.getValues().get(schema.indexOf("nested")) instanceof Row);
+    assertEquals("in", allOut.getRow("nested").getString("s"));
+
+    // Explicit all-fields.
+    String[] allNames = schema.getFieldNames().toArray(new String[0]);
+    Row explicitOut =
+        selectRow(schema, FieldAccessDescriptor.withFieldNames(allNames).resolve(schema), rwg);
+    assertTrue(explicitOut instanceof RowWithStorage);
+    assertTrue(explicitOut.getValues().get(schema.indexOf("nested")) instanceof Row);
+
+    // Single field, contiguous slice, single nested wildcard, single nested path, list selection.
+    Row singleOut =
+        selectRow(schema, FieldAccessDescriptor.withFieldNames("nested").resolve(schema), rwg);
+    assertTrue(singleOut.getValue(0) instanceof Row);
+    assertEquals("in", ((Row) singleOut.getValue(0)).getString("s"));
+
+    Row nestedAllOut =
+        selectRow(schema, FieldAccessDescriptor.withFieldNames("nested.*").resolve(schema), rwg);
+    assertTrue(nestedAllOut instanceof RowWithStorage);
+    assertEquals("in", nestedAllOut.getString("s"));
+    assertEquals(Integer.valueOf(7), nestedAllOut.getInt32("i"));
+
+    Row nestedLeafOut =
+        selectRow(schema, FieldAccessDescriptor.withFieldNames("nested.s").resolve(schema), rwg);
+    assertEquals("in", nestedLeafOut.getString(0));
+
+    Row multiNestedOut =
+        selectRow(
+            schema, FieldAccessDescriptor.withFieldNames("tag", "nested.i").resolve(schema), rwg);
+    assertEquals("t", multiNestedOut.getString(0));
+    assertEquals(Integer.valueOf(7), multiNestedOut.getInt32(1));
+
+    Row listOut =
+        selectRow(
+            schema,
+            FieldAccessDescriptor.withFieldNames("items.s", "items.i").resolve(schema),
+            rwg);
+    assertEquals(Arrays.asList("a", "b"), listOut.getValue(0));
+    assertEquals(Arrays.asList(1, 2), listOut.getValue(1));
+  }
+
+  @Test
+  public void testScratchClearingAcrossMapPartialSubRowAndNestedContainers() {
+    Schema elemSchema = Schema.builder().addStringField("s").addInt32Field("i").build();
+    Row r1 = Row.withSchema(elemSchema).addValues("first", 1).build();
+    Row r2 = Row.withSchema(elemSchema).addValues("second", 2).build();
+
+    // 1. MAP<String, @Nullable ROW> with null value between non-null values.
+    Schema mapSchema =
+        Schema.builder()
+            .addMapField("m", FieldType.STRING, FieldType.row(elemSchema).withNullable(true))
+            .build();
+    Map<String, Row> orderedMap = new LinkedHashMap<>();
+    orderedMap.put("k1", r1);
+    orderedMap.put("k2", null);
+    orderedMap.put("k3", r2);
+    Row mapRow = Row.withSchema(mapSchema).addValue(orderedMap).build();
+    Row outMap =
+        selectRow(
+            mapSchema,
+            FieldAccessDescriptor.withFieldNames("m.s", "m.i").resolve(mapSchema),
+            mapRow);
+    Map<String, Object> expectedS = new LinkedHashMap<>();
+    expectedS.put("k1", "first");
+    expectedS.put("k2", null);
+    expectedS.put("k3", "second");
+    Map<String, Object> expectedI = new LinkedHashMap<>();
+    expectedI.put("k1", 1);
+    expectedI.put("k2", null);
+    expectedI.put("k3", 2);
+    assertEquals(expectedS, outMap.getValue(0));
+    assertEquals(expectedI, outMap.getValue(1));
+
+    // 2. ARRAY<ROW<tag, @Nullable sub: ROW<s, i>>> (partial-slice clearRange with startSlot > 0).
+    Schema itemSchema =
+        Schema.builder().addStringField("tag").addNullableRowField("sub", elemSchema).build();
+    Schema partialOuterSchema =
+        Schema.builder().addArrayField("items", FieldType.row(itemSchema)).build();
+    Row item1 = Row.withSchema(itemSchema).addValues("t1", r1).build();
+    Row item2 = Row.withSchema(itemSchema).addValues("t2", null).build();
+    Row item3 = Row.withSchema(itemSchema).addValues("t3", r2).build();
+    Row partialOuter =
+        Row.withSchema(partialOuterSchema).addArray(Arrays.asList(item1, item2, item3)).build();
+    Row outPartial =
+        selectRow(
+            partialOuterSchema,
+            FieldAccessDescriptor.withFieldNames("items.tag", "items.sub.s", "items.sub.i")
+                .resolve(partialOuterSchema),
+            partialOuter);
+    assertEquals(Arrays.asList("t1", "t2", "t3"), outPartial.getValue(0));
+    assertEquals(Arrays.asList("first", null, "second"), outPartial.getValue(1));
+    assertEquals(Arrays.asList(1, null, 2), outPartial.getValue(2));
+
+    // 3. ARRAY<@Nullable ARRAY<ROW<s, i>>> (reused-scratch empty + null transitions in
+    // processList).
+    Schema nestedArrSchema =
+        Schema.builder()
+            .addArrayField("lists", FieldType.array(FieldType.row(elemSchema)).withNullable(true))
+            .build();
+    Row nestedArrRow =
+        Row.withSchema(nestedArrSchema)
+            .addArray(
+                Arrays.asList(
+                    Collections.singletonList(r1),
+                    Collections.emptyList(),
+                    null,
+                    Collections.singletonList(r2)))
+            .build();
+    Row outNestedArr =
+        selectRow(
+            nestedArrSchema,
+            FieldAccessDescriptor.withFieldNames("lists.s", "lists.i").resolve(nestedArrSchema),
+            nestedArrRow);
+    assertEquals(
+        Arrays.asList(
+            Collections.singletonList("first"),
+            Collections.emptyList(),
+            null,
+            Collections.singletonList("second")),
+        outNestedArr.getValue(0));
+    assertEquals(
+        Arrays.asList(
+            Collections.singletonList(1),
+            Collections.emptyList(),
+            null,
+            Collections.singletonList(2)),
+        outNestedArr.getValue(1));
+
+    // 4. ARRAY<@Nullable MAP<String, ROW<s, i>>> (reused-scratch empty + null in processMap).
+    Schema nestedMapArrSchema =
+        Schema.builder()
+            .addArrayField(
+                "maps",
+                FieldType.map(FieldType.STRING, FieldType.row(elemSchema)).withNullable(true))
+            .build();
+    Row nestedMapArrRow =
+        Row.withSchema(nestedMapArrSchema)
+            .addArray(
+                Arrays.asList(
+                    ImmutableMap.of("a", r1),
+                    Collections.emptyMap(),
+                    null,
+                    ImmutableMap.of("b", r2)))
+            .build();
+    Row outNestedMapArr =
+        selectRow(
+            nestedMapArrSchema,
+            FieldAccessDescriptor.withFieldNames("maps.s", "maps.i").resolve(nestedMapArrSchema),
+            nestedMapArrRow);
+    assertEquals(
+        Arrays.asList(
+            ImmutableMap.of("a", "first"),
+            Collections.emptyMap(),
+            null,
+            ImmutableMap.of("b", "second")),
+        outNestedMapArr.getValue(0));
+    assertEquals(
+        Arrays.asList(
+            ImmutableMap.of("a", 1), Collections.emptyMap(), null, ImmutableMap.of("b", 2)),
+        outNestedMapArr.getValue(1));
+  }
+
+  @Test
+  public void testSelectNonCollectionIterableAndEmptyContainers() {
+    Schema elemSchema = Schema.builder().addStringField("s").addInt32Field("i").build();
+    Row r1 = Row.withSchema(elemSchema).addValues("one", 1).build();
+    Row r2 = Row.withSchema(elemSchema).addValues("two", 2).build();
+
+    // Single-pass non-Collection Iterable (must only call iterator() once).
+    Schema iterSchema =
+        Schema.builder().addIterableField("items", FieldType.row(elemSchema)).build();
+    AtomicInteger iteratorCalls = new AtomicInteger();
+    Iterable<Row> singlePass =
+        new Iterable<Row>() {
+          @Override
+          public Iterator<Row> iterator() {
+            if (iteratorCalls.incrementAndGet() > 1) {
+              throw new IllegalStateException("Single-pass Iterable iterated more than once");
+            }
+            return Arrays.asList(r1, r2).iterator();
+          }
+        };
+    Row iterRow = Row.attachValues(iterSchema, new Object[] {singlePass});
+    Row outIter =
+        selectRow(
+            iterSchema,
+            FieldAccessDescriptor.withFieldNames("items.s", "items.i").resolve(iterSchema),
+            iterRow);
+    assertEquals(1, iteratorCalls.get());
+    assertEquals(Arrays.asList("one", "two"), outIter.getValue(0));
+    assertEquals(Arrays.asList(1, 2), outIter.getValue(1));
+
+    // Empty ARRAY and empty MAP containers.
+    Schema emptyContainerSchema =
+        Schema.builder()
+            .addArrayField("arr", FieldType.row(elemSchema))
+            .addMapField("mp", FieldType.STRING, FieldType.row(elemSchema))
+            .build();
+    Row emptyRow =
+        Row.withSchema(emptyContainerSchema)
+            .addValues(Collections.emptyList(), Collections.emptyMap())
+            .build();
+    Row outEmpty =
+        selectRow(
+            emptyContainerSchema,
+            FieldAccessDescriptor.create()
+                .withFieldNameAs("arr.s", "arr_s")
+                .withFieldNameAs("arr.i", "arr_i")
+                .withFieldNameAs("mp.s", "mp_s")
+                .withFieldNameAs("mp.i", "mp_i")
+                .resolve(emptyContainerSchema),
+            emptyRow);
+    assertEquals(Collections.emptyList(), outEmpty.getValue(0));
+    assertEquals(Collections.emptyList(), outEmpty.getValue(1));
+    assertEquals(Collections.emptyMap(), outEmpty.getValue(2));
+    assertEquals(Collections.emptyMap(), outEmpty.getValue(3));
+  }
+
+  @Test
+  public void testWideNestedContainerFallback() {
+    // 2-level ARRAY<ARRAY<ROW<120 fields>>> exceeds the 6000-byte bytecode budget once container
+    // distribution loops are properly accounted for, exercising fallback to RowSelectPlan.
+    int count = 120;
+    Schema.Builder elemBuilder = Schema.builder();
+    Object[] values = new Object[count];
+    for (int i = 0; i < count; i++) {
+      elemBuilder.addInt32Field("f" + i);
+      values[i] = i;
+    }
+    Schema elemSchema = elemBuilder.build();
+    Row elemRow = Row.withSchema(elemSchema).addValues(values).build();
+    Schema outerSchema =
+        Schema.builder()
+            .addArrayField("nested", FieldType.array(FieldType.row(elemSchema)))
+            .build();
+    Row outerRow =
+        Row.withSchema(outerSchema)
+            .addArray(Collections.singletonList(Collections.singletonList(elemRow)))
+            .build();
+
+    FieldAccessDescriptor desc =
+        FieldAccessDescriptor.withFieldNames("nested.*").resolve(outerSchema);
+    Row out = selectRow(outerSchema, desc, outerRow);
+    assertEquals(count, out.getFieldCount());
+    for (int i = 0; i < count; i++) {
+      assertEquals(Collections.singletonList(Collections.singletonList(i)), out.getValue(i));
+    }
   }
 }

@@ -20,13 +20,19 @@ package org.apache.beam.sdk.schemas.utils;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.RandomAccess;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor.FieldDescriptor.ListQualifier;
@@ -38,6 +44,8 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithStorage;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Helper methods to select subrows out of rows. */
 @SuppressWarnings({
@@ -101,7 +109,10 @@ public class SelectHelpers {
 
   private static Schema getOutputSchemaTrackingNullable(
       Schema inputSchema, FieldAccessDescriptor fieldAccessDescriptor, boolean isNullable) {
-    if (fieldAccessDescriptor.getAllFields()) {
+    if (fieldAccessDescriptor.getAllFields()
+        || (!isNullable
+            && !inputSchema.getOptions().hasOptions()
+            && isExplicitAllFieldsUnrenamed(inputSchema, fieldAccessDescriptor))) {
       Schema schemaToReturn = inputSchema;
       if (isNullable) {
         // Some parent field in the selector was nullable, so we must mark all of these fields
@@ -209,206 +220,497 @@ public class SelectHelpers {
     return SelectByteBuddyHelpers.getRowSelector(inputSchema, fieldAccessDescriptor);
   }
 
+  /**
+   * Returns an optimized {@link RowSelector} attaching the caller-provided {@code outputSchema}.
+   *
+   * <p>Precondition: {@code outputSchema} must have the same field count and field types as {@link
+   * #getOutputSchema(Schema, FieldAccessDescriptor)} (e.g. from {@code Select.withOutputSchema});
+   * values are attached via {@link Row#attachValues} without per-row re-validation.
+   */
+  @Internal
+  public static RowSelector getRowSelectorOptimized(
+      Schema inputSchema, FieldAccessDescriptor fieldAccessDescriptor, Schema outputSchema) {
+    return SelectByteBuddyHelpers.getRowSelector(inputSchema, fieldAccessDescriptor, outputSchema);
+  }
+
   public static RowSelector getRowSelector(
       Schema inputSchema, FieldAccessDescriptor fieldAccessDescriptor) {
     Schema outputSchema = getOutputSchema(inputSchema, fieldAccessDescriptor);
-    return input -> selectRow(input, fieldAccessDescriptor, inputSchema, outputSchema);
+    return getRowSelector(inputSchema, fieldAccessDescriptor, outputSchema);
+  }
+
+  /**
+   * Returns a precompiled loop-based {@link RowSelector} attaching {@code outputSchema}.
+   *
+   * <p>Precondition: {@code outputSchema} must match the field count and field types of {@link
+   * #getOutputSchema(Schema, FieldAccessDescriptor)}.
+   */
+  @Internal
+  public static RowSelector getRowSelector(
+      Schema inputSchema, FieldAccessDescriptor fieldAccessDescriptor, Schema outputSchema) {
+    return RowSelectPlan.compile(inputSchema, fieldAccessDescriptor, outputSchema);
+  }
+
+  /**
+   * Returns whether two schemas are structurally equal and carry the same UUID (including both
+   * {@code null}).
+   */
+  @SuppressWarnings("ReferenceEquality")
+  static boolean schemaAndUuidEquals(Schema a, Schema b) {
+    return a == b || (a.equals(b) && Objects.equals(a.getUUID(), b.getUUID()));
+  }
+
+  /**
+   * Returns whether {@code descriptor} explicitly selects every top-level field of {@code
+   * inputSchema} in exact index order {@code 0..N-1} with no nested selections. Direct {@code
+   * fieldsAccessed} entries may carry {@code LIST(ALL)}/{@code MAP(ALL)} qualifiers attached by
+   * {@link FieldAccessDescriptor#resolve(Schema)} for container-typed fields; those qualifiers do
+   * not alter direct field extraction.
+   */
+  static boolean isExplicitAllFields(Schema inputSchema, FieldAccessDescriptor descriptor) {
+    if (descriptor.getAllFields() || !descriptor.getNestedFieldsAccessed().isEmpty()) {
+      return false;
+    }
+    Collection<FieldDescriptor> fields = descriptor.getFieldsAccessed();
+    int n = inputSchema.getFieldCount();
+    if (fields.size() != n) {
+      return false;
+    }
+    int idx = 0;
+    for (FieldDescriptor fd : fields) {
+      if (!Integer.valueOf(idx).equals(fd.getFieldId())) {
+        return false;
+      }
+      idx++;
+    }
+    return true;
+  }
+
+  private static boolean isExplicitAllFieldsUnrenamed(
+      Schema inputSchema, FieldAccessDescriptor descriptor) {
+    if (!isExplicitAllFields(inputSchema, descriptor)) {
+      return false;
+    }
+    int idx = 0;
+    for (FieldDescriptor fd : descriptor.getFieldsAccessed()) {
+      String rename = fd.getFieldRename();
+      if (rename != null && !rename.equals(inputSchema.getField(idx).getName())) {
+        return false;
+      }
+      idx++;
+    }
+    return true;
+  }
+
+  /**
+   * Returns {@code row} directly when {@code allowDirectReturn} is enabled and {@code row} is a
+   * {@link RowWithStorage} whose runtime schema matches {@code outputSchema}'s UUID; otherwise
+   * rewraps/materializes it under {@code outputSchema}.
+   */
+  @SuppressWarnings("ReferenceEquality")
+  static Row returnOrRewrap(Row row, Schema outputSchema, boolean allowDirectReturn) {
+    if (allowDirectReturn
+        && row instanceof RowWithStorage
+        && (row.getSchema() == outputSchema
+            || Objects.equals(row.getSchema().getUUID(), outputSchema.getUUID()))) {
+      return row;
+    }
+    return rewrapRow(row, outputSchema);
   }
 
   public static class RowSelectorContainer implements RowSelector, Serializable {
-    private transient RowSelector rowSelector;
+    // Plain transient cache: every RowSelector implementation holds only final fields (JLS §17.5
+    // safe publication), avoiding a per-element volatile barrier on ARM64 / x86-64.
+    private transient @Nullable RowSelector rowSelector;
     private final Schema inputSchema;
     private final FieldAccessDescriptor fieldAccessDescriptor;
+    private final @Nullable Schema outputSchema;
     private final boolean optimized;
 
     public RowSelectorContainer(
         Schema inputSchema, FieldAccessDescriptor fieldAccessDescriptor, boolean optimized) {
+      this(inputSchema, fieldAccessDescriptor, null, optimized);
+    }
+
+    /**
+     * Creates a serializable selector container with an explicit {@code outputSchema}.
+     *
+     * <p>Precondition: if non-null, {@code outputSchema} must match the field count and types of
+     * {@link #getOutputSchema(Schema, FieldAccessDescriptor)}.
+     */
+    @Internal
+    public RowSelectorContainer(
+        Schema inputSchema,
+        FieldAccessDescriptor fieldAccessDescriptor,
+        @Nullable Schema outputSchema,
+        boolean optimized) {
       this.inputSchema = inputSchema;
       this.fieldAccessDescriptor = fieldAccessDescriptor;
+      this.outputSchema = outputSchema;
       this.optimized = optimized;
+    }
+
+    /** Returns the cached {@link RowSelector}, initializing it lazily if needed. */
+    @Internal
+    public RowSelector getOrCreateSelector() {
+      RowSelector selector = this.rowSelector;
+      if (selector == null) {
+        if (outputSchema != null) {
+          selector =
+              optimized
+                  ? getRowSelectorOptimized(inputSchema, fieldAccessDescriptor, outputSchema)
+                  : getRowSelector(inputSchema, fieldAccessDescriptor, outputSchema);
+        } else {
+          selector =
+              optimized
+                  ? getRowSelectorOptimized(inputSchema, fieldAccessDescriptor)
+                  : getRowSelector(inputSchema, fieldAccessDescriptor);
+        }
+        this.rowSelector = selector;
+      }
+      return selector;
     }
 
     @Override
     public Row select(Row input) {
-      if (this.rowSelector == null) {
-        rowSelector =
-            optimized
-                ? getRowSelectorOptimized(inputSchema, fieldAccessDescriptor)
-                : getRowSelector(inputSchema, fieldAccessDescriptor);
+      return getOrCreateSelector().select(input);
+    }
+  }
+
+  /**
+   * Rewraps {@code input} under {@code outputSchema}. When {@code input} is a {@link
+   * RowWithStorage} with a matching backing array length (excluding empty {@code
+   * Row.withSchema(s).build()} rows whose raw array length is 0), reuses the immutable backing
+   * array zero-copy. Otherwise materializes values via {@link Row#getValue(int)} so {@code
+   * RowWithGetters} returns converted {@link Row}/collection values rather than raw POJOs.
+   */
+  static Row rewrapRow(Row input, Schema outputSchema) {
+    int n = outputSchema.getFieldCount();
+    if (input instanceof RowWithStorage) {
+      @Nullable Object[] raw = ((RowWithStorage) input).getRawArray();
+      if (raw.length == n) {
+        return Row.attachValues(outputSchema, raw);
       }
-      return rowSelector.select(input);
     }
+    @Nullable Object[] values = new Object[n];
+    for (int i = 0; i < n; i++) {
+      values[i] = input.getValue(i);
+    }
+    return Row.attachValues(outputSchema, values);
   }
 
-  /** Select a sub Row from an input Row. */
-  private static Row selectRow(
-      Row input,
-      FieldAccessDescriptor fieldAccessDescriptor,
-      Schema inputSchema,
-      Schema outputSchema) {
-    if (fieldAccessDescriptor.getAllFields()) {
-      return input;
-    }
-
-    Row.Builder output = Row.withSchema(outputSchema);
-    selectIntoRow(inputSchema, input, output, fieldAccessDescriptor);
-    return output.build();
-  }
-
-  /** Select out of a given {@link Row} object. */
-  private static void selectIntoRow(
-      Schema inputSchema,
-      Row input,
-      Row.Builder output,
-      FieldAccessDescriptor fieldAccessDescriptor) {
-    if (fieldAccessDescriptor.getAllFields()) {
-      List<Object> values =
-          (input != null)
-              ? input.getValues()
-              : Collections.nCopies(inputSchema.getFieldCount(), null);
-      output.addValues(values);
-      return;
-    }
-
-    for (int fieldId : fieldAccessDescriptor.fieldIdsAccessed()) {
-      // TODO: Once we support specific qualifiers (like array slices), extract them here.
-      output.addValue((input != null) ? input.getValue(fieldId) : null);
-    }
-
-    Schema outputSchema = output.getSchema();
-    for (Map.Entry<FieldDescriptor, FieldAccessDescriptor> nested :
-        fieldAccessDescriptor.getNestedFieldsAccessed().entrySet()) {
-      FieldDescriptor field = nested.getKey();
-      FieldAccessDescriptor nestedAccess = nested.getValue();
-      FieldType nestedInputType = inputSchema.getField(field.getFieldId()).getType();
-      FieldType nestedOutputType = outputSchema.getField(output.nextFieldId()).getType();
-      selectIntoRowWithQualifiers(
-          field.getQualifiers(),
-          0,
-          input.getValue(field.getFieldId()),
-          output,
-          nestedAccess,
-          nestedInputType,
-          nestedOutputType);
-    }
-  }
-
-  private static void selectIntoRowWithQualifiers(
-      List<Qualifier> qualifiers,
-      int qualifierPosition,
-      Object value,
-      Row.Builder output,
-      FieldAccessDescriptor fieldAccessDescriptor,
-      FieldType inputType,
-      FieldType outputType) {
-    if (qualifierPosition >= qualifiers.size()) {
-      // We have already constructed all arrays and maps. What remains must be a Row.
-      Row row = (Row) value;
-      selectIntoRow(inputType.getRowSchema(), row, output, fieldAccessDescriptor);
-      return;
-    }
-
-    Qualifier qualifier = qualifiers.get(qualifierPosition);
-    switch (qualifier.getKind()) {
-      case LIST:
-        {
-          FieldType nestedInputType = checkNotNull(inputType.getCollectionElementType());
-          FieldType nestedOutputType = checkNotNull(outputType.getCollectionElementType());
-          Iterable<Object> iterable = (Iterable) value;
-
-          // When selecting multiple subelements under a list, we distribute the select
-          // resulting in multiple lists. For example, if there is a field "list" with type
-          // {a: string, b: int}[], selecting list.a, list.b results in a schema of type
-          // {a: string[], b: int[]}. This preserves the invariant that the name selected always
-          // appears in the top-level schema.
-          Schema tempSchema = Schema.builder().addField("a", nestedInputType).build();
-          FieldAccessDescriptor tempAccessDescriptor =
-              FieldAccessDescriptor.create()
-                  .withNestedField("a", fieldAccessDescriptor)
-                  .resolve(tempSchema);
-          Schema nestedSchema = getOutputSchema(tempSchema, tempAccessDescriptor);
-
-          List<List<Object>> selectedLists =
-              Lists.newArrayListWithCapacity(nestedSchema.getFieldCount());
-          for (int i = 0; i < nestedSchema.getFieldCount(); i++) {
-            if (iterable == null) {
-              selectedLists.add(null);
-            } else {
-              selectedLists.add(Lists.newArrayListWithCapacity(Iterables.size(iterable)));
-            }
-          }
-          if (iterable != null) {
-            for (Object o : iterable) {
-              Row.Builder selectElementBuilder = Row.withSchema(nestedSchema);
-              selectIntoRowWithQualifiers(
-                  qualifiers,
-                  qualifierPosition + 1,
-                  o,
-                  selectElementBuilder,
-                  fieldAccessDescriptor,
-                  nestedInputType,
-                  nestedOutputType);
-
-              Row elementBeforeDistribution = selectElementBuilder.build();
-              for (int i = 0; i < nestedSchema.getFieldCount(); ++i) {
-                selectedLists.get(i).add(elementBeforeDistribution.getValue(i));
-              }
-            }
-          }
-          for (List aList : selectedLists) {
-            output.addValue(aList);
-          }
+  /** Peels all {@code qualifiers} from {@code inputType} starting at {@code qualifierPosition}. */
+  static FieldType peelQualifiers(
+      FieldType inputType, List<Qualifier> qualifiers, int qualifierPosition) {
+    FieldType type = inputType;
+    for (int i = qualifierPosition; i < qualifiers.size(); i++) {
+      Qualifier q = qualifiers.get(i);
+      switch (q.getKind()) {
+        case LIST:
+          type = checkNotNull(type.getCollectionElementType());
           break;
-        }
-      case MAP:
-        {
-          FieldType nestedInputType = checkNotNull(inputType.getMapValueType());
-          FieldType nestedOutputType = checkNotNull(outputType.getMapValueType());
-
-          // When selecting multiple subelements under a map, we distribute the select
-          // resulting in multiple maps. The semantics are the same as for lists above (except we
-          // only support subelement select for map values, not for map keys).
-          Schema tempSchema = Schema.builder().addField("a", nestedInputType).build();
-          FieldAccessDescriptor tempAccessDescriptor =
-              FieldAccessDescriptor.create()
-                  .withNestedField("a", fieldAccessDescriptor)
-                  .resolve(tempSchema);
-          Schema nestedSchema = getOutputSchema(tempSchema, tempAccessDescriptor);
-          List<Map> selectedMaps = Lists.newArrayListWithExpectedSize(nestedSchema.getFieldCount());
-          for (int i = 0; i < nestedSchema.getFieldCount(); ++i) {
-            if (value == null) {
-              selectedMaps.add(null);
-            } else {
-              selectedMaps.add(Maps.newHashMap());
-            }
-          }
-
-          if (value != null) {
-            Map<Object, Object> map = (Map) value;
-            for (Map.Entry<Object, Object> entry : map.entrySet()) {
-              Row.Builder selectValueBuilder = Row.withSchema(nestedSchema);
-              selectIntoRowWithQualifiers(
-                  qualifiers,
-                  qualifierPosition + 1,
-                  entry.getValue(),
-                  selectValueBuilder,
-                  fieldAccessDescriptor,
-                  nestedInputType,
-                  nestedOutputType);
-
-              Row valueBeforeDistribution = selectValueBuilder.build();
-              for (int i = 0; i < nestedSchema.getFieldCount(); ++i) {
-                selectedMaps.get(i).put(entry.getKey(), valueBeforeDistribution.getValue(i));
-              }
-            }
-          }
-          for (Map aMap : selectedMaps) {
-            output.addValue(aMap);
-          }
+        case MAP:
+          type = checkNotNull(type.getMapValueType());
           break;
+        default:
+          throw new RuntimeException("Unexpected type " + q.getKind());
+      }
+    }
+    return type;
+  }
+
+  /**
+   * Precompiled loop-based {@link RowSelector} plan writing directly into a single {@code Object[]}
+   * without per-row Stream, {@link ArrayList}, or repeated schema-traversal overhead.
+   */
+  private static final class RowSelectPlan implements RowSelector {
+    private static final class NestedStep {
+      final int fieldId;
+      final Qualifier.Kind[] qualifiers;
+      final int nestedFieldCount;
+      final RowSelectPlan childPlan;
+
+      NestedStep(
+          int fieldId, Qualifier.Kind[] qualifiers, int nestedFieldCount, RowSelectPlan childPlan) {
+        this.fieldId = fieldId;
+        this.qualifiers = qualifiers;
+        this.nestedFieldCount = nestedFieldCount;
+        this.childPlan = childPlan;
+      }
+    }
+
+    private final @Nullable Schema outputSchema;
+    private final @Nullable Row nullRow;
+    private final boolean schemaMatches;
+    private final boolean allFields;
+    private final int inputFieldCount;
+    private final int outputFieldCount;
+    private final int[] directFieldIds;
+    private final NestedStep[] nestedSteps;
+
+    private RowSelectPlan(
+        @Nullable Schema outputSchema,
+        boolean schemaMatches,
+        boolean allFields,
+        int inputFieldCount,
+        int outputFieldCount,
+        int[] directFieldIds,
+        NestedStep[] nestedSteps) {
+      this.outputSchema = outputSchema;
+      this.nullRow =
+          outputSchema != null
+              ? Row.attachValues(outputSchema, new Object[outputFieldCount])
+              : null;
+      this.schemaMatches = schemaMatches;
+      this.allFields = allFields;
+      this.inputFieldCount = inputFieldCount;
+      this.outputFieldCount = outputFieldCount;
+      this.directFieldIds = directFieldIds;
+      this.nestedSteps = nestedSteps;
+    }
+
+    static RowSelectPlan compile(
+        Schema inputSchema, FieldAccessDescriptor descriptor, Schema outputSchema) {
+      boolean allFields = descriptor.getAllFields() || isExplicitAllFields(inputSchema, descriptor);
+      boolean schemaMatches = allFields && schemaAndUuidEquals(inputSchema, outputSchema);
+      return compileInternal(inputSchema, descriptor, outputSchema, schemaMatches);
+    }
+
+    private static RowSelectPlan compileInternal(
+        Schema inputSchema,
+        FieldAccessDescriptor descriptor,
+        @Nullable Schema outputSchema,
+        boolean schemaMatches) {
+      int inputFieldCount = inputSchema.getFieldCount();
+      if (descriptor.getAllFields() || isExplicitAllFields(inputSchema, descriptor)) {
+        return new RowSelectPlan(
+            outputSchema,
+            schemaMatches,
+            true,
+            inputFieldCount,
+            inputFieldCount,
+            new int[0],
+            new NestedStep[0]);
+      }
+      Collection<FieldDescriptor> directFields = descriptor.getFieldsAccessed();
+      int[] directFieldIds = new int[directFields.size()];
+      int idx = 0;
+      for (FieldDescriptor fd : directFields) {
+        directFieldIds[idx++] = fd.getFieldId();
+      }
+      Map<FieldDescriptor, FieldAccessDescriptor> nestedMap = descriptor.getNestedFieldsAccessed();
+      NestedStep[] nestedSteps = new NestedStep[nestedMap.size()];
+      int totalOut = directFieldIds.length;
+      int nIdx = 0;
+      for (Map.Entry<FieldDescriptor, FieldAccessDescriptor> entry : nestedMap.entrySet()) {
+        FieldDescriptor fd = entry.getKey();
+        FieldAccessDescriptor childDesc = entry.getValue();
+        FieldType fieldType = inputSchema.getField(fd.getFieldId()).getType();
+        List<Qualifier> qList = fd.getQualifiers();
+        Qualifier.Kind[] qualifiers = new Qualifier.Kind[qList.size()];
+        for (int i = 0; i < qList.size(); i++) {
+          qualifiers[i] = qList.get(i).getKind();
         }
-      default:
-        throw new RuntimeException("Unexpected type " + qualifier.getKind());
+        FieldType leafType = peelQualifiers(fieldType, qList, 0);
+        RowSelectPlan childPlan =
+            compileInternal(checkNotNull(leafType.getRowSchema()), childDesc, null, false);
+        nestedSteps[nIdx++] =
+            new NestedStep(fd.getFieldId(), qualifiers, childPlan.outputFieldCount, childPlan);
+        totalOut += childPlan.outputFieldCount;
+      }
+      return new RowSelectPlan(
+          outputSchema,
+          schemaMatches,
+          false,
+          inputFieldCount,
+          totalOut,
+          directFieldIds,
+          nestedSteps);
+    }
+
+    @Override
+    public Row select(Row input) {
+      if (input == null || outputFieldCount == 0) {
+        return checkNotNull(nullRow);
+      }
+      Schema outSchema = checkNotNull(outputSchema);
+      if (allFields) {
+        return returnOrRewrap(input, outSchema, schemaMatches);
+      }
+      @Nullable Object[] out = new Object[outputFieldCount];
+      selectIntoArray(input, out, 0, false);
+      return Row.attachValues(outSchema, out);
+    }
+
+    private int selectIntoArray(
+        @Nullable Row input, @Nullable Object[] out, int offset, boolean reused) {
+      if (input == null) {
+        if (reused) {
+          Arrays.fill(out, offset, offset + outputFieldCount, null);
+        }
+        return offset + outputFieldCount;
+      }
+      if (allFields) {
+        if (input instanceof RowWithStorage) {
+          @Nullable Object[] raw = ((RowWithStorage) input).getRawArray();
+          if (raw.length == inputFieldCount) {
+            System.arraycopy(raw, 0, out, offset, inputFieldCount);
+            return offset + inputFieldCount;
+          }
+        }
+        // RowWithStorage short array or RowWithGetters: always read via getValue(i) so
+        // RowWithGetters converts nested rows/collections rather than returning getRaw() POJOs.
+        for (int i = 0; i < inputFieldCount; i++) {
+          out[offset + i] = input.getValue(i);
+        }
+        return offset + inputFieldCount;
+      }
+
+      @Nullable Object[] raw = null;
+      if (input instanceof RowWithStorage) {
+        @Nullable Object[] candidate = ((RowWithStorage) input).getRawArray();
+        if (candidate.length == inputFieldCount) {
+          raw = candidate;
+        }
+      }
+      for (int id : directFieldIds) {
+        out[offset++] = raw != null ? raw[id] : input.getValue(id);
+      }
+      for (NestedStep step : nestedSteps) {
+        Object nestedVal = raw != null ? raw[step.fieldId] : input.getValue(step.fieldId);
+        offset = selectWithQualifiers(step, 0, nestedVal, out, offset, reused);
+      }
+      return offset;
+    }
+
+    /**
+     * Distributes selected nested fields across container qualifiers: selecting {@code K} fields
+     * under a list or map produces {@code K} separate output lists/maps (one per selected leaf
+     * field), preserving {@code null} elements and {@code null} map values.
+     */
+    @SuppressWarnings("unchecked")
+    private int selectWithQualifiers(
+        NestedStep step,
+        int qualifierPos,
+        @Nullable Object value,
+        @Nullable Object[] out,
+        int offset,
+        boolean reused) {
+      if (qualifierPos >= step.qualifiers.length) {
+        return step.childPlan.selectIntoArray((Row) value, out, offset, reused);
+      }
+      int k = step.nestedFieldCount;
+      if (value == null) {
+        if (reused) {
+          Arrays.fill(out, offset, offset + k, null);
+        }
+        return offset + k;
+      }
+      Qualifier.Kind kind = step.qualifiers[qualifierPos];
+      switch (kind) {
+        case LIST:
+          return selectList(step, qualifierPos, (Iterable<Object>) value, out, offset, k);
+        case MAP:
+          return selectMap(step, qualifierPos, (Map<Object, Object>) value, out, offset, k);
+        default:
+          throw new RuntimeException("Unexpected type " + kind);
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private int selectList(
+        NestedStep step,
+        int qualifierPos,
+        Iterable<Object> iterable,
+        @Nullable Object[] out,
+        int offset,
+        int k) {
+      boolean isCollection = iterable instanceof Collection;
+      int size = isCollection ? ((Collection<?>) iterable).size() : 0;
+      if (isCollection && size == 0) {
+        Arrays.fill(out, offset, offset + k, Collections.emptyList());
+        return offset + k;
+      }
+      boolean isRandomAccessList = iterable instanceof List && iterable instanceof RandomAccess;
+      if (k == 1) {
+        ArrayList<Object> singleList = isCollection ? new ArrayList<>(size) : new ArrayList<>();
+        @Nullable Object[] singleScratch = new Object[1];
+        if (isRandomAccessList) {
+          List<Object> list = (List<Object>) iterable;
+          for (int i = 0; i < size; i++) {
+            selectWithQualifiers(step, qualifierPos + 1, list.get(i), singleScratch, 0, true);
+            singleList.add(singleScratch[0]);
+          }
+        } else {
+          for (Object elem : iterable) {
+            selectWithQualifiers(step, qualifierPos + 1, elem, singleScratch, 0, true);
+            singleList.add(singleScratch[0]);
+          }
+        }
+        out[offset] = singleList;
+        return offset + 1;
+      }
+      ArrayList<Object>[] selectedLists = new ArrayList[k];
+      for (int i = 0; i < k; i++) {
+        selectedLists[i] = isCollection ? new ArrayList<>(size) : new ArrayList<>();
+      }
+      @Nullable Object[] scratch = new Object[k];
+      if (isRandomAccessList) {
+        List<Object> list = (List<Object>) iterable;
+        for (int idx = 0; idx < size; idx++) {
+          selectWithQualifiers(step, qualifierPos + 1, list.get(idx), scratch, 0, true);
+          for (int i = 0; i < k; i++) {
+            selectedLists[i].add(scratch[i]);
+          }
+        }
+      } else {
+        for (Object elem : iterable) {
+          selectWithQualifiers(step, qualifierPos + 1, elem, scratch, 0, true);
+          for (int i = 0; i < k; i++) {
+            selectedLists[i].add(scratch[i]);
+          }
+        }
+      }
+      System.arraycopy(selectedLists, 0, out, offset, k);
+      return offset + k;
+    }
+
+    @SuppressWarnings("unchecked")
+    private int selectMap(
+        NestedStep step,
+        int qualifierPos,
+        Map<Object, Object> map,
+        @Nullable Object[] out,
+        int offset,
+        int k) {
+      if (map.isEmpty()) {
+        Arrays.fill(out, offset, offset + k, Collections.emptyMap());
+        return offset + k;
+      }
+      if (k == 1) {
+        HashMap<Object, Object> singleMap = Maps.newHashMapWithExpectedSize(map.size());
+        @Nullable Object[] singleScratch = new Object[1];
+        for (Map.Entry<Object, Object> entry : map.entrySet()) {
+          selectWithQualifiers(step, qualifierPos + 1, entry.getValue(), singleScratch, 0, true);
+          singleMap.put(entry.getKey(), singleScratch[0]);
+        }
+        out[offset] = singleMap;
+        return offset + 1;
+      }
+      HashMap<Object, Object>[] selectedMaps = new HashMap[k];
+      for (int i = 0; i < k; i++) {
+        selectedMaps[i] = Maps.newHashMapWithExpectedSize(map.size());
+      }
+      @Nullable Object[] scratch = new Object[k];
+      for (Map.Entry<Object, Object> entry : map.entrySet()) {
+        selectWithQualifiers(step, qualifierPos + 1, entry.getValue(), scratch, 0, true);
+        Object key = entry.getKey();
+        for (int i = 0; i < k; i++) {
+          selectedMaps[i].put(key, scratch[i]);
+        }
+      }
+      System.arraycopy(selectedMaps, 0, out, offset, k);
+      return offset + k;
     }
   }
 
