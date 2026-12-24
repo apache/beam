@@ -522,6 +522,8 @@ class RunInferenceBaseTest(unittest.TestCase):
                   'Sibling process exited before reporting result '
                   f'(exitcode={proc.exitcode})')
       proc.join(timeout=60)
+      if proc.is_alive():
+        self.fail('Timed out waiting for sibling process to exit')
     finally:
       if proc.is_alive():
         proc.terminate()
