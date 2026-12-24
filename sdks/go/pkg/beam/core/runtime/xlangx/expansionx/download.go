@@ -62,20 +62,24 @@ func newJarGetter() *jarGetter {
 
 func defaultJarCacheDir() (string, error) {
 	homeDir, homeErr := userHomeDir()
-	if homeErr == nil && homeDir != "" {
-		return filepath.Join(homeDir, jarCache[2:]), nil
+	if homeErr != nil || homeDir == "" {
+		usr, userErr := currentUser()
+		if userErr != nil || usr == nil || usr.HomeDir == "" {
+			if userErr == nil {
+				userErr = errors.New("current user has empty home directory")
+			}
+			if homeErr != nil {
+				return "", fmt.Errorf("unable to determine user home directory: %w; %w", homeErr, userErr)
+			}
+			return "", fmt.Errorf("unable to determine user home directory: %w", userErr)
+		}
+		homeDir = usr.HomeDir
 	}
-	usr, userErr := currentUser()
-	if userErr == nil && usr != nil && usr.HomeDir != "" {
-		return filepath.Join(usr.HomeDir, jarCache[2:]), nil
+	dir, err := filepath.Abs(filepath.Join(homeDir, jarCache[2:]))
+	if err != nil {
+		return "", fmt.Errorf("unable to resolve jar cache directory: %w", err)
 	}
-	if userErr == nil {
-		userErr = errors.New("current user has empty home directory")
-	}
-	if homeErr != nil {
-		return "", fmt.Errorf("unable to determine user home directory: %w; %w", homeErr, userErr)
-	}
-	return "", fmt.Errorf("unable to determine user home directory: %w", userErr)
+	return dir, nil
 }
 
 func (j *jarGetter) getCacheDir() (string, error) {
@@ -189,6 +193,7 @@ func extractJar(source, dest string) error {
 	if err != nil {
 		return fmt.Errorf("error opening jar for extractJar(%s,%s): %w", source, dest, err)
 	}
+	defer reader.Close()
 
 	if err := os.MkdirAll(dest, 0700); err != nil {
 		return fmt.Errorf("error creating directory %s in extractJar(%s,%s): %w", dest, source, dest, err)
@@ -286,7 +291,7 @@ func packJar(source, dest string) error {
 
 // MakeJar fetches additional classpath JARs and adds it to the classpath of
 // main JAR file and compiles a fresh JAR.
-func MakeJar(mainJar string, classpath string) (string, error) {
+func MakeJar(mainJar string, classpath string) (jarPath string, err error) {
 	cacheDir, err := defaultJarCacheDir()
 	if err != nil {
 		return "", err
@@ -342,14 +347,21 @@ func MakeJar(mainJar string, classpath string) (string, error) {
 	if err = os.Chdir(tmpDir); err != nil {
 		return "", fmt.Errorf("can't change to temp directory %s for creating JAR: %w", tmpDir, err)
 	}
+	defer func() {
+		if chdirErr := os.Chdir(path); chdirErr != nil {
+			restoreErr := fmt.Errorf("can't change to old working directory %s: %w", path, chdirErr)
+			if err == nil {
+				jarPath = ""
+				err = restoreErr
+			} else {
+				err = fmt.Errorf("%w; %w", err, restoreErr)
+			}
+		}
+	}()
 
 	tmpJar := filepath.Join(cacheDir, "tmp.jar")
-	if err = packJar(".", tmpJar); err != nil {
-		return "", fmt.Errorf("error in packJar(): %w", err)
-	}
-
-	if err = os.Chdir(path); err != nil {
-		return "", fmt.Errorf("can't change to old working directory %s: %w", path, err)
+	if packErr := packJar(".", tmpJar); packErr != nil {
+		return "", fmt.Errorf("error in packJar(): %w", packErr)
 	}
 
 	return tmpJar, nil

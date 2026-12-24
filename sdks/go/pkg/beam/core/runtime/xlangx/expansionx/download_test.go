@@ -16,6 +16,7 @@
 package expansionx
 
 import (
+	"archive/zip"
 	"errors"
 	"os"
 	"os/user"
@@ -169,6 +170,12 @@ func TestDefaultJarCacheDir(t *testing.T) {
 	homeErr := errors.New("$HOME is not defined")
 	userErr := errors.New("user: unknown userid 1000")
 	relCache := filepath.FromSlash(jarCache[2:])
+	customHome := filepath.Join(t.TempDir(), "custom")
+	passwdHome := filepath.Join(t.TempDir(), "passwd")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd() returned unexpected error: %v", err)
+	}
 
 	tests := []struct {
 		name           string
@@ -177,37 +184,50 @@ func TestDefaultJarCacheDir(t *testing.T) {
 		usr            *user.User
 		userErr        error
 		wantDir        string
-		wantErr        bool
+		wantErrMsg     string
 		wantErrTargets []error
-		wantErrSubstr  string
 		wantUserCalled bool
 	}{
 		{
 			name:           "uses os.UserHomeDir without calling user.Current",
-			homeDir:        "/custom/home",
+			homeDir:        customHome,
 			userErr:        userErr,
-			wantDir:        filepath.Join("/custom/home", relCache),
+			wantDir:        filepath.Join(customHome, relCache),
+			wantUserCalled: false,
+		},
+		{
+			name:           "normalizes relative os.UserHomeDir to absolute path",
+			homeDir:        "./home",
+			userErr:        userErr,
+			wantDir:        filepath.Join(wd, "home", relCache),
 			wantUserCalled: false,
 		},
 		{
 			name:           "falls back to user.Current when os.UserHomeDir fails",
 			homeErr:        homeErr,
-			usr:            &user.User{HomeDir: "/passwd/home"},
-			wantDir:        filepath.Join("/passwd/home", relCache),
+			usr:            &user.User{HomeDir: passwdHome},
+			wantDir:        filepath.Join(passwdHome, relCache),
 			wantUserCalled: true,
 		},
 		{
 			name:           "falls back to user.Current when os.UserHomeDir returns empty",
 			homeDir:        "",
-			usr:            &user.User{HomeDir: "/passwd/home"},
-			wantDir:        filepath.Join("/passwd/home", relCache),
+			usr:            &user.User{HomeDir: passwdHome},
+			wantDir:        filepath.Join(passwdHome, relCache),
+			wantUserCalled: true,
+		},
+		{
+			name:           "normalizes relative user.Current HomeDir to absolute path",
+			homeErr:        homeErr,
+			usr:            &user.User{HomeDir: "./passwd-home"},
+			wantDir:        filepath.Join(wd, "passwd-home", relCache),
 			wantUserCalled: true,
 		},
 		{
 			name:           "returns error when both lookups fail",
 			homeErr:        homeErr,
 			userErr:        userErr,
-			wantErr:        true,
+			wantErrMsg:     "unable to determine user home directory: $HOME is not defined; user: unknown userid 1000",
 			wantErrTargets: []error{homeErr, userErr},
 			wantUserCalled: true,
 		},
@@ -215,16 +235,15 @@ func TestDefaultJarCacheDir(t *testing.T) {
 			name:           "returns error when os.UserHomeDir fails and user has empty HomeDir",
 			homeErr:        homeErr,
 			usr:            &user.User{HomeDir: ""},
-			wantErr:        true,
+			wantErrMsg:     "unable to determine user home directory: $HOME is not defined; current user has empty home directory",
 			wantErrTargets: []error{homeErr},
-			wantErrSubstr:  "current user has empty home directory",
 			wantUserCalled: true,
 		},
 		{
 			name:           "returns error when os.UserHomeDir returns empty and user.Current fails",
 			homeDir:        "",
 			userErr:        userErr,
-			wantErr:        true,
+			wantErrMsg:     "unable to determine user home directory: user: unknown userid 1000",
 			wantErrTargets: []error{userErr},
 			wantUserCalled: true,
 		},
@@ -233,8 +252,7 @@ func TestDefaultJarCacheDir(t *testing.T) {
 			homeDir:        "",
 			usr:            nil,
 			userErr:        nil,
-			wantErr:        true,
-			wantErrSubstr:  "current user has empty home directory",
+			wantErrMsg:     "unable to determine user home directory: current user has empty home directory",
 			wantUserCalled: true,
 		},
 	}
@@ -254,18 +272,22 @@ func TestDefaultJarCacheDir(t *testing.T) {
 			if userCalled != tc.wantUserCalled {
 				t.Errorf("currentUser called = %v, want %v", userCalled, tc.wantUserCalled)
 			}
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("defaultJarCacheDir() error = %v, wantErr %v", err, tc.wantErr)
+			wantErr := tc.wantErrMsg != ""
+			if (err != nil) != wantErr {
+				t.Fatalf("defaultJarCacheDir() error = %v, wantErr %v", err, wantErr)
 			}
-			for _, target := range tc.wantErrTargets {
-				if !errors.Is(err, target) {
-					t.Errorf("defaultJarCacheDir() error = %v, want errors.Is(%v)", err, target)
+			if wantErr {
+				if err.Error() != tc.wantErrMsg {
+					t.Errorf("defaultJarCacheDir() error = %q, want %q", err.Error(), tc.wantErrMsg)
 				}
+				for _, target := range tc.wantErrTargets {
+					if !errors.Is(err, target) {
+						t.Errorf("defaultJarCacheDir() error = %v, want errors.Is(%v)", err, target)
+					}
+				}
+				return
 			}
-			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
-				t.Errorf("defaultJarCacheDir() error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
-			}
-			if !tc.wantErr && got != tc.wantDir {
+			if got != tc.wantDir {
 				t.Errorf("defaultJarCacheDir() = %q, want %q", got, tc.wantDir)
 			}
 		})
@@ -277,17 +299,134 @@ func TestDefaultJarCacheDir_envHome(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		homeEnv = "USERPROFILE"
 	}
-	tmpHome := t.TempDir()
-	t.Setenv(homeEnv, tmpHome)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd() returned unexpected error: %v", err)
+	}
+	t.Setenv(homeEnv, "./relhome")
 
 	got, err := defaultJarCacheDir()
 	if err != nil {
 		t.Fatalf("defaultJarCacheDir() returned unexpected error: %v", err)
 	}
-	want := filepath.Join(tmpHome, jarCache[2:])
+	want := filepath.Join(wd, "relhome", jarCache[2:])
 	if got != want {
 		t.Errorf("defaultJarCacheDir() = %q, want %q", got, want)
 	}
+}
+
+func writeTestMainJar(t *testing.T, jarPath string) {
+	t.Helper()
+	f, err := os.Create(jarPath)
+	if err != nil {
+		t.Fatalf("failed to create test jar %q: %v", jarPath, err)
+	}
+	zw := zip.NewWriter(f)
+	if _, err := zw.Create("META-INF/"); err != nil {
+		zw.Close()
+		f.Close()
+		t.Fatalf("failed to create META-INF directory entry: %v", err)
+	}
+	w, err := zw.Create("META-INF/MANIFEST.MF")
+	if err != nil {
+		zw.Close()
+		f.Close()
+		t.Fatalf("failed to create MANIFEST.MF entry: %v", err)
+	}
+	if _, err := w.Write([]byte("Manifest-Version: 1.0\n\n")); err != nil {
+		zw.Close()
+		f.Close()
+		t.Fatalf("failed to write MANIFEST.MF: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		f.Close()
+		t.Fatalf("failed to close zip writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("failed to close test jar %q: %v", jarPath, err)
+	}
+}
+
+func setupMakeJarTest(t *testing.T, homeDir string) (wd, cacheDir, mainJar string) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd() returned unexpected error: %v", err)
+	}
+	if filepath.IsAbs(homeDir) {
+		cacheDir = filepath.Join(homeDir, jarCache[2:])
+	} else {
+		cacheDir = filepath.Join(wd, homeDir, jarCache[2:])
+	}
+
+	stubHomeLookups(t,
+		func() (string, error) { return homeDir, nil },
+		func() (*user.User, error) {
+			t.Error("MakeJar() unexpectedly called currentUser")
+			return nil, errors.New("unknown user")
+		},
+	)
+
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatalf("failed to create cache dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "extra.jar"), []byte("extra"), 0600); err != nil {
+		t.Fatalf("failed to create cached classpath jar: %v", err)
+	}
+	mainJar = filepath.Join(wd, "main.jar")
+	writeTestMainJar(t, mainJar)
+	return wd, cacheDir, mainJar
+}
+
+func TestMakeJar(t *testing.T) {
+	t.Run("relative home directory", func(t *testing.T) {
+		wd, cacheDir, mainJar := setupMakeJarTest(t, "./home")
+
+		gotJar, err := MakeJar(mainJar, "https://example.com/extra.jar")
+		if err != nil {
+			t.Fatalf("MakeJar() returned unexpected error: %v", err)
+		}
+		wantJar := filepath.Join(cacheDir, "tmp.jar")
+		if gotJar != wantJar {
+			t.Errorf("MakeJar() = %q, want %q", gotJar, wantJar)
+		}
+		if !filepath.IsAbs(gotJar) {
+			t.Errorf("MakeJar() returned non-absolute path %q", gotJar)
+		}
+		if !jarExists(gotJar) {
+			t.Errorf("MakeJar() output %q does not exist", gotJar)
+		}
+		afterWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("os.Getwd() after MakeJar returned unexpected error: %v", err)
+		}
+		if afterWD != wd {
+			t.Errorf("working directory after MakeJar() = %q, want %q", afterWD, wd)
+		}
+	})
+
+	t.Run("restores working directory on packJar error", func(t *testing.T) {
+		wd, cacheDir, mainJar := setupMakeJarTest(t, t.TempDir())
+		if err := os.Mkdir(filepath.Join(cacheDir, "tmp.jar"), 0700); err != nil {
+			t.Fatalf("failed to create blocking tmp.jar directory: %v", err)
+		}
+
+		_, err := MakeJar(mainJar, "https://example.com/extra.jar")
+		if err == nil {
+			t.Fatal("MakeJar() succeeded when tmp.jar is a directory")
+		}
+		if !strings.Contains(err.Error(), "error in packJar()") {
+			t.Errorf("MakeJar() error = %q, want packJar error", err.Error())
+		}
+		afterWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("os.Getwd() after MakeJar error returned unexpected error: %v", err)
+		}
+		if afterWD != wd {
+			t.Errorf("working directory after failed MakeJar() = %q, want %q", afterWD, wd)
+		}
+	})
 }
 
 func TestJarCacheLookupError(t *testing.T) {
@@ -406,6 +545,14 @@ func TestGetJar_present(t *testing.T) {
 }
 
 func TestGetJar_dev(t *testing.T) {
+	homeDir := t.TempDir()
+	stubHomeLookups(t,
+		func() (string, error) { return homeDir, nil },
+		func() (*user.User, error) {
+			t.Error("GetBeamJar() unexpectedly called currentUser")
+			return nil, errors.New("unknown user")
+		},
+	)
 	gradleTarget := ":sdks:java:jake:runJar"
 	_, err := GetBeamJar(gradleTarget, "1.2.3.dev")
 	if err == nil {
