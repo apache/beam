@@ -69,7 +69,6 @@ class AsyncWrapper(beam.DoFn):
   # value.
   _event_loop: Optional[asyncio.AbstractEventLoop] = None
   _event_loop_thread: Optional[threading.Thread] = None
-  _stopping_event_loop_thread: Optional[threading.Thread] = None
   _loop_started: Optional[threading.Event] = None
   _processing_elements = {}
   _items_in_buffer = {}
@@ -126,6 +125,8 @@ class AsyncWrapper(beam.DoFn):
     self._uuid = uuid.uuid4().hex
     self._pending_futures = set()
     self._pending_async_tasks = set()
+    self._owning_event_loop: Optional[asyncio.AbstractEventLoop] = None
+    self._owning_event_loop_thread: Optional[threading.Thread] = None
     self._parallelism = parallelism
     self._timeout = timeout
     self._max_wait_time = max_wait_time
@@ -156,13 +157,17 @@ class AsyncWrapper(beam.DoFn):
     try:
       loop.run_forever()
     finally:
-      pending = asyncio.all_tasks(loop)
-      for task in pending:
-        task.cancel()
-      if pending:
-        loop.run_until_complete(
-            asyncio.gather(*pending, return_exceptions=True))
-      loop.close()
+      try:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+          task.cancel()
+        if pending:
+          loop.run_until_complete(
+              asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+      finally:
+        loop.close()
 
   @staticmethod
   def reset_state():
@@ -173,9 +178,6 @@ class AsyncWrapper(beam.DoFn):
             AsyncWrapper._event_loop.stop)
       if AsyncWrapper._event_loop_thread:
         event_loop_thread_to_join = AsyncWrapper._event_loop_thread
-        AsyncWrapper._stopping_event_loop_thread = event_loop_thread_to_join
-      elif AsyncWrapper._stopping_event_loop_thread:
-        event_loop_thread_to_join = AsyncWrapper._stopping_event_loop_thread
 
       AsyncWrapper._event_loop = None
       AsyncWrapper._event_loop_thread = None
@@ -190,9 +192,6 @@ class AsyncWrapper(beam.DoFn):
     # event loop thread, resulting in a deadlock.
     if event_loop_thread_to_join:
       event_loop_thread_to_join.join()
-      with AsyncWrapper._lock:
-        if AsyncWrapper._stopping_event_loop_thread is event_loop_thread_to_join:
-          AsyncWrapper._stopping_event_loop_thread = None
 
     # We must acquire and shut down the thread pools outside of the lock block.
     # If shutdown(wait=True) is called inside the lock, the caller blocks holding
@@ -214,6 +213,8 @@ class AsyncWrapper(beam.DoFn):
     """Forwards to the wrapped dofn's setup method."""
     self._pending_futures = set()
     self._pending_async_tasks = set()
+    self._owning_event_loop = None
+    self._owning_event_loop_thread = None
     self._sync_fn.setup()
     with AsyncWrapper._lock:
       if self._use_asyncio and AsyncWrapper._event_loop_thread is None:
@@ -232,15 +233,12 @@ class AsyncWrapper(beam.DoFn):
     """Waits for this instance's work before tearing down the wrapped dofn."""
     if self._use_asyncio:
       wait_future = None
-      event_loop_thread = None
       with AsyncWrapper._lock:
-        event_loop = AsyncWrapper._event_loop
-        if event_loop is not None:
-          event_loop_thread = AsyncWrapper._event_loop_thread
+        event_loop = self._owning_event_loop
+        event_loop_thread = self._owning_event_loop_thread
+        if event_loop is not None and event_loop is AsyncWrapper._event_loop:
           wait_future = asyncio.run_coroutine_threadsafe(
               self._wait_for_async_tasks(), event_loop)
-        else:
-          event_loop_thread = AsyncWrapper._stopping_event_loop_thread
       if wait_future is not None:
         try:
           wait_future.result()
@@ -377,10 +375,14 @@ class AsyncWrapper(beam.DoFn):
         return True
       if self.accepting_items() or ignore_buffer:
         if self._use_asyncio:
+          event_loop = AsyncWrapper._event_loop
+          event_loop_thread = AsyncWrapper._event_loop_thread
           result = asyncio.run_coroutine_threadsafe(
               self.async_fn_process(element, *args, **kwargs),
-              AsyncWrapper._event_loop,
+              event_loop,
           )
+          self._owning_event_loop = event_loop
+          self._owning_event_loop_thread = event_loop_thread
         else:
           result = AsyncWrapper._pool[self._uuid].acquire(
               AsyncWrapper.initialize_pool(self._parallelism)).submit(
