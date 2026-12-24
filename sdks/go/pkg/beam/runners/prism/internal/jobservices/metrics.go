@@ -617,6 +617,10 @@ func (m *boundedTrie) trimToBound() {
 	}
 }
 
+func (m *boundedTrie) empty() bool {
+	return m.root == nil && len(m.singleton) == 0
+}
+
 func (m *boundedTrie) accumulate(pyld []byte) error {
 	var incoming pipepb.BoundedTrie
 	if err := proto.Unmarshal(pyld, &incoming); err != nil {
@@ -627,16 +631,9 @@ func (m *boundedTrie) accumulate(pyld []byte) error {
 		inBound = defaultBoundedTrieBound
 	}
 	if incoming.GetRoot() == nil && len(incoming.GetSingleton()) == 0 {
-		if m.root == nil && len(m.singleton) == 0 {
-			if m.bound == 0 {
-				m.bound = inBound
-			} else {
-				m.bound = ordMin(m.bound, inBound)
-			}
-		}
 		return nil
 	}
-	if m.root == nil && len(m.singleton) == 0 {
+	if m.empty() {
 		m.bound = inBound
 		if incoming.GetRoot() != nil {
 			m.root = boundedTrieNodeFromProto(incoming.GetRoot())
@@ -665,6 +662,9 @@ func (m *boundedTrie) accumulate(pyld []byte) error {
 }
 
 func (m *boundedTrie) toProto(key metricKey) *pipepb.MonitoringInfo {
+	if m.empty() {
+		return nil
+	}
 	bound := m.bound
 	if bound <= 0 {
 		bound = defaultBoundedTrieBound
@@ -674,7 +674,7 @@ func (m *boundedTrie) toProto(key metricKey) *pipepb.MonitoringInfo {
 	}
 	if m.root != nil {
 		pb.Root = m.root.toProto()
-	} else if len(m.singleton) > 0 {
+	} else {
 		pb.Singleton = slices.Clone(m.singleton)
 	}
 	pyld, err := proto.MarshalOptions{Deterministic: true}.Marshal(pb)
@@ -784,8 +784,12 @@ func (m *histogramInt64) accumulate(pyld []byte) error {
 	return nil
 }
 
+func (m *histogramInt64) empty() bool {
+	return m.bucketOptions == nil
+}
+
 func (m *histogramInt64) toProto(key metricKey) *pipepb.MonitoringInfo {
-	if m.bucketOptions == nil {
+	if m.empty() {
 		return nil
 	}
 	pb := &pipepb.HistogramValue{
@@ -968,7 +972,7 @@ func (m *metricsStore) accumulatePayload(d durability, key metricKey, payload []
 	if err := a.accumulate(payload); err != nil {
 		panic(fmt.Sprintf("error decoding metrics %v: %+v\n\t%+v :%v", key.Urn(), key, a, err))
 	}
-	if h, ok := a.(*histogramInt64); ok && h.bucketOptions == nil {
+	if e, ok := a.(interface{ empty() bool }); ok && e.empty() {
 		return nil, false
 	}
 	accums[key] = a

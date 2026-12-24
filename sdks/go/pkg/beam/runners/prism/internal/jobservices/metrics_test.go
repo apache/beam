@@ -600,7 +600,7 @@ func Test_metricsStore_BoundedTrieTentativeVsCommitted(t *testing.T) {
 	first := mustMarshal(t, trieSingle(100, "ns", "one"))
 	second := mustMarshal(t, trieSingle(50, "ns", "two"))
 
-	for _, p := range [][]byte{first, second} {
+	for _, p := range [][]byte{first, second, mustMarshal(t, &pipepb.BoundedTrie{Bound: 10})} {
 		ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"t": p}})
 	}
 	assertSingleMetric(t, &ms, tentative, trieSingle(50, "ns", "two"))
@@ -662,9 +662,17 @@ func Test_metricsStore_BoundedTrieEdgeCases(t *testing.T) {
 			tries: []proto.Message{&pipepb.BoundedTrie{Bound: 5}, trieSingle(20, "a")},
 			want:  trieSingle(20, "a"),
 		},
+		{
+			name: "boundLoweringTrimWithoutNewPaths",
+			tries: []proto.Message{
+				trieRoot(100, trieMap{"a": trieNode(trieMap{"x": trieLeaf, "y": trieLeaf}), "b": trieNode(trieMap{"z": trieLeaf})}),
+				trieSingle(2, "b", "z"),
+			},
+			want: trieRoot(2, trieMap{"a": trieTrunc, "b": trieNode(trieMap{"z": trieLeaf})}),
+		},
 	}
 
-	// Symmetric order cases: prefix/extension merges (singleton and root) and all-empty bounds.
+	// Symmetric order cases: prefix/extension merges (singleton and root).
 	symCases := []struct {
 		name string
 		a, b proto.Message
@@ -672,7 +680,6 @@ func Test_metricsStore_BoundedTrieEdgeCases(t *testing.T) {
 	}{
 		{"prefixExtensionSingleton", trieSingle(100, "a"), trieSingle(100, "a", "b"), abTrie},
 		{"prefixExtensionRoot", trieRoot(100, trieMap{"a": trieLeaf}), abTrie, abTrie},
-		{"allEmptyBound", &pipepb.BoundedTrie{Bound: 10}, &pipepb.BoundedTrie{Bound: 5}, &pipepb.BoundedTrie{Bound: 5}},
 	}
 	for _, s := range symCases {
 		tests = append(tests,
@@ -688,6 +695,27 @@ func Test_metricsStore_BoundedTrieEdgeCases(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("onlyEmptyEmitsNothing", func(t *testing.T) {
+		ms := metricsStore{}
+		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+			MonitoringInfo: map[string]*pipepb.MonitoringInfo{"t": makeInfo(pipepb.MonitoringInfoSpecs_USER_BOUNDED_TRIE)},
+		})
+		for _, bound := range []int32{10, 5} {
+			b := mustMarshal(t, &pipepb.BoundedTrie{Bound: bound})
+			ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"t": b}})
+			ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{MonitoringData: map[string][]byte{"t": b}})
+		}
+		if got := ms.Results(tentative); len(got) != 0 {
+			t.Fatalf("Results(tentative) = %v, want empty", got)
+		}
+		if got := ms.Results(committed); len(got) != 0 {
+			t.Fatalf("Results(committed) = %v, want empty", got)
+		}
+		if got := (&boundedTrie{}).toProto(userMetricKey{}); got != nil {
+			t.Fatalf("empty boundedTrie.toProto() = %v, want nil", got)
+		}
+	})
 }
 
 func Test_metricsStore_HistogramEdgeCases(t *testing.T) {
@@ -739,6 +767,7 @@ func Test_metricsStore_HistogramEdgeCases(t *testing.T) {
 		},
 		{name: "expMinScaleAccepted", updates: []proto.Message{histVal(2, exponentialBuckets(-3, 3), 1, 1)}, want: histVal(2, exponentialBuckets(-3, 3), 1, 1)},
 		{name: "expMaxScaleAccepted", updates: []proto.Message{histVal(2, exponentialBuckets(3, 3), 1, 1)}, want: histVal(2, exponentialBuckets(3, 3), 1, 1)},
+		{name: "countExceedsSumOfBucketCounts", updates: []proto.Message{histVal(5, linZero, 1, 2), histVal(4, linZero, 0, 1)}, want: histVal(9, linZero, 1, 3)},
 		{name: "linearThenExponentialMismatch", updates: []proto.Message{validLin, validExp}, want: validLin},
 		{name: "exponentialThenLinearMismatch", updates: []proto.Message{validExp, validLin}, want: validExp},
 		{name: "linearExplicitZeroThenUnsetStart", updates: []proto.Message{histVal(2, linZero, 1, 1), histVal(3, linUnset, 0, 1, 2)}, want: histVal(5, linZero, 1, 2, 2)},
