@@ -204,6 +204,11 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
         ('zip', Optional[str]),
     ])
 
+  def _map_to_pylist(self, column):
+    # Beam map entry fields are named '', which breaks MapScalar.as_py().
+    plain_map = pa.map_(column.type.key_type, column.type.item_type)
+    return column.cast(plain_map).to_pylist()
+
   def test_produce_batch_with_nested_rows(self):
     address_type = self._address_type()
     element_type = row_type.RowTypeConstraint.from_fields([
@@ -275,7 +280,7 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     batch = converter.produce_batch(elements)
 
     self.assertEqual(
-        batch.column('addresses').to_pylist(),
+        self._map_to_pylist(batch.column('addresses')),
         [[('home', {
             'city': 'NYC', 'zip': '10001'
         }), ('work', None)], None])
@@ -301,7 +306,7 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     batch = converter.produce_batch(elements)
 
     self.assertEqual(
-        batch.column('addresses').to_pylist(),
+        self._map_to_pylist(batch.column('addresses')),
         [[('home', {
             'city': 'NYC', 'zip': '10001'
         }), ('work', None)], None])
@@ -405,12 +410,8 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     cases = [
         (
             pa.Table,
-            element_type,
-            [Row(id=1, address=Row(city='NYC', zip='10001'))]),
-        (
-            pa.Array,
-            self._address_type(),
-            [Row(city='NYC', zip='10001'), None]),
+            element_type, [Row(id=1, address=Row(city='NYC', zip='10001'))]),
+        (pa.Array, self._address_type(), [Row(city='NYC', zip='10001'), None]),
     ]
     for batch_type, elem_type, elements in cases:
       converter = BatchConverter.from_typehints(
@@ -418,6 +419,178 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
       restored = pickle.loads(pickle.dumps(converter))
       self.assertEqual(
           restored.produce_batch(elements), converter.produce_batch(elements))
+
+  def test_produce_batch_with_map_duplicate_keys(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('addresses', Optional[dict[str, Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(
+            id=1,
+            addresses=[
+                ('home', Row(city='NYC', zip='10001')),
+                ('home', Row(city='SF', zip='94105')),
+            ]),
+        Row(id=2, addresses=None),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        self._map_to_pylist(batch.column('addresses')),
+        [[('home', {
+            'city': 'NYC', 'zip': '10001'
+        }), ('home', {
+            'city': 'SF', 'zip': '94105'
+        })],
+         None])
+
+  def test_produce_batch_with_struct_map_keys(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('visits', Optional[dict[address_type, Optional[int]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(
+            id=1,
+            visits=[
+                (Row(city='NYC', zip='10001'), 3),
+                (Row(city='SF', zip='94105'), None),
+            ]),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        self._map_to_pylist(batch.column('visits')),
+        [[({
+            'city': 'NYC', 'zip': '10001'
+        }, 3), ({
+            'city': 'SF', 'zip': '94105'
+        }, None)]])
+
+  def test_produce_batch_with_list_map_keys(self):
+    address_type = self._address_type()
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('visits', Optional[dict[list[str], Optional[address_type]]]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, visits=[(['NYC', '10001'], Row(city='NYC', zip='10001'))]),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        self._map_to_pylist(batch.column('visits')),
+        [[(['NYC', '10001'], {
+            'city': 'NYC', 'zip': '10001'
+        })]])
+
+  def test_produce_batch_with_dataclass_as_dict_field(self):
+    @dataclasses.dataclass
+    class AddressWithAsDictField:
+      city: Optional[str]
+      zip: Optional[str]
+      as_dict: bool = True
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=AddressWithAsDictField(city='NYC', zip='10001')),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(), [{
+            'city': 'NYC', 'zip': '10001'
+        }])
+
+  def test_produce_batch_with_dataclass_as_dict_method(self):
+    @dataclasses.dataclass
+    class AddressWithAsDictMethod:
+      city: Optional[str]
+      zip: Optional[str]
+
+      def as_dict(self):
+        return {'city': 'WRONG', 'zip': 'WRONG'}
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=AddressWithAsDictMethod(city='NYC', zip='10001')),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(), [{
+            'city': 'NYC', 'zip': '10001'
+        }])
+
+  def test_produce_batch_with_shadowed_asdict_attribute(self):
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [
+        Row(id=1, address=Row(city='NYC', zip='10001', _asdict=123)),
+    ]
+
+    batch = converter.produce_batch(elements)
+
+    self.assertEqual(
+        batch.column('address').to_pylist(), [{
+            'city': 'NYC', 'zip': '10001'
+        }])
+
+  def test_produce_batch_missing_nested_field_raises(self):
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, address=Row(city='NYC'))]
+
+    with self.assertRaisesRegex(AttributeError, "has no attribute 'zip'"):
+      converter.produce_batch(elements)
+
+  def test_produce_batch_with_namedtuple_class_value_raises(self):
+    class Address(NamedTuple):
+      city: Optional[str]
+      zip: Optional[str]
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, address=Address)]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
 
 
 class ArrowBatchConverterErrorsTest(unittest.TestCase):
