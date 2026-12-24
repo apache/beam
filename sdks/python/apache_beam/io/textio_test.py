@@ -24,6 +24,7 @@ import gzip
 import json
 import logging
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -217,6 +218,29 @@ class TextSourceTest(unittest.TestCase):
         assert_that(dot_slash, equal_to(expected))
         assert_that(no_dot_slash, equal_to(expected))
       os.chdir(cwd)
+
+  def test_read_from_text_pathlike_file_pattern(self):
+    # A bare relative path gets a './' prefix, as it does for a string.
+    read = ReadFromText(pathlib.Path('pathlike.txt'), validate=False)
+    self.assertEqual(
+        read._source._pattern.get(), os.path.join('.', 'pathlike.txt'))
+
+    class EmptyPath(os.PathLike):
+      def __fspath__(self):
+        return ''
+
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'pathlike.txt'
+
+    # An empty os.PathLike stays empty and fails like an empty string, instead
+    # of becoming './' and matching every file in the working directory.
+    self.assertEqual(
+        ReadFromText(EmptyPath(), validate=False)._source._pattern.get(), '')
+    with self.assertRaisesRegex(OSError, 'No files found'):
+      ReadFromText(EmptyPath())
+    with self.assertRaisesRegex(TypeError, 'file_pattern must be'):
+      ReadFromText(BytesPath(), validate=False)
 
   def test_read_from_text_with_value_provider(self):
     class UserDefinedOptions(PipelineOptions):
@@ -1624,6 +1648,17 @@ class TextSinkTest(unittest.TestCase):
         read_result.extend(f.read().splitlines())
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
+
+  def test_write_and_read_pipeline_with_pathlike(self):
+    path = pathlib.Path(self.tempdir) / 'pathlike'
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | beam.core.Create(self.lines)
+      pcoll | 'Write' >> WriteToText(path)  # pylint: disable=expression-not-assigned
+
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | 'Read' >> ReadFromText(
+          path.with_name(path.name + '*'), coder=coders.BytesCoder())
+      assert_that(pcoll, equal_to(self.lines))
 
   def test_write_pipeline_non_globalwindow_input(self):
     with TestPipeline() as p:

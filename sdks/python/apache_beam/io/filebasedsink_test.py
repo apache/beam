@@ -23,6 +23,7 @@
 import glob
 import logging
 import os
+import pathlib
 import shutil
 import tempfile
 import unittest
@@ -142,6 +143,43 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
     # Check that any temp files are deleted.
     self.assertCountEqual([shard1, shard2], glob.glob(temp_path + '*'))
 
+  def test_file_sink_writing_with_pathlike(self):
+    temp_path = os.path.join(self._new_tempdir(), 'FileBasedSink')
+    sink = MyFileBasedSink(
+        pathlib.Path(temp_path),
+        file_name_suffix=pathlib.Path('.output'),
+        coder=coders.ToBytesCoder())
+    self.assertEqual(sink.file_path_prefix.get(), temp_path)
+    self.assertEqual(sink.file_name_suffix.get(), '.output')
+
+    init_token, writer_results = self._common_init(sink)
+    pre_finalize_results = sink.pre_finalize(init_token, writer_results)
+    finalize_res = list(
+        sink.finalize_write(init_token, writer_results, pre_finalize_results))
+
+    shard1 = temp_path + '-00000-of-00002.output'
+    shard2 = temp_path + '-00001-of-00002.output'
+    self.assertEqual(finalize_res, [shard1, shard2])
+    self.assertEqual(pathlib.Path(shard1).read_text(), '[start][a][b][end]')
+    self.assertEqual(pathlib.Path(shard2).read_text(), '[start][x][y][z][end]')
+
+  def test_file_sink_invalid_path_type(self):
+    with self.assertRaisesRegex(TypeError, 'file_path_prefix must be'):
+      MyFileBasedSink(123, coder=coders.ToBytesCoder())
+    with self.assertRaisesRegex(TypeError, 'file_name_suffix must be'):
+      MyFileBasedSink(
+          'prefix', file_name_suffix=123, coder=coders.ToBytesCoder())
+
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'prefix'
+
+    with self.assertRaisesRegex(TypeError, 'file_path_prefix must be'):
+      MyFileBasedSink(BytesPath(), coder=coders.ToBytesCoder())
+    with self.assertRaisesRegex(TypeError, 'file_name_suffix must be'):
+      MyFileBasedSink(
+          'prefix', file_name_suffix=BytesPath(), coder=coders.ToBytesCoder())
+
   def test_final_name_of_window_outside_datetime_range(self):
     # FixedWindows(60) assigns this window to elements that have the timestamp
     # of the end of the global window. datetime does not support its year.
@@ -235,6 +273,40 @@ class TestFileBasedSink(_TestCaseWithTempDirCleanUp):
                 temp_path, '-%(shard_num)05d-of-%(num_shards)05d.output'))
     ]
     hc.assert_that(dd.items, hc.contains_inanyorder(*expected_items))
+
+  def test_file_sink_rejects_as_singleton_num_shards(self):
+    pipeline = beam.Pipeline()
+    count = (pipeline | beam.Create([1, 2]) | beam.combiners.Count.Globally())
+    num_shards = beam.pvalue.AsSingleton(count)
+
+    with self.assertRaisesRegex(TypeError, 'num_shards must be an int'):
+      MyFileBasedSink(
+          os.path.join(self._new_tempdir(), 'output'),
+          coder=coders.ToBytesCoder(),
+          num_shards=num_shards)
+
+  def test_file_sink_validates_num_shards(self):
+    def make_sink(count):
+      return MyFileBasedSink(
+          'output', coder=coders.ToBytesCoder(), num_shards=count)
+
+    for count in (True, False, '3', 1.5):
+      with self.subTest(count=count):
+        with self.assertRaisesRegex(TypeError, 'num_shards must be an int'):
+          make_sink(count)
+    with self.assertRaisesRegex(ValueError, 'num_shards must be non-negative'):
+      make_sink(-1)
+    self.assertEqual(make_sink(0).num_shards, 0)
+    self.assertEqual(make_sink(3).num_shards, 3)
+    self.assertEqual(make_sink(None).num_shards, 0)
+
+  def test_file_sink_num_shards_none_with_empty_template(self):
+    sink = MyFileBasedSink(
+        'output',
+        coder=coders.ToBytesCoder(),
+        num_shards=None,
+        shard_name_template='')
+    self.assertEqual(sink.num_shards, 1)
 
   def test_empty_write(self):
     temp_path = tempfile.NamedTemporaryFile().name

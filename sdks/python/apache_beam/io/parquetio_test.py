@@ -20,6 +20,7 @@ import glob
 import json
 import logging
 import os
+import pathlib
 import re
 import shutil
 import tempfile
@@ -475,6 +476,20 @@ class TestParquet(unittest.TestCase):
             | ReadFromParquet(path, as_rows=True, columns=['address.city'])
             | Map(lambda row: address_values(row.address)))
         assert_that(readback, equal_to([('SF', None), None]))
+
+  def test_schema_read_write_with_pathlike(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = pathlib.Path(tmp_dirname) / 'tmp_filename'
+      rows = [beam.Row(a=1, b='x'), beam.Row(a=2, b='y')]
+      stable_repr = lambda row: json.dumps(row._asdict())
+      with TestPipeline() as p:
+        _ = p | Create(rows) | WriteToParquet(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | ReadFromParquet(path.with_name(path.name + '*'), as_rows=True)
+            | Map(stable_repr))
+        assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
   def test_write_with_nullable_fields_missing_data(self):
     """Test WriteToParquet with nullable fields where some fields are missing.

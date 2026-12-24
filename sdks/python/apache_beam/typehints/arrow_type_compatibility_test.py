@@ -465,14 +465,18 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
     class Event(NamedTuple):
       tags: Iterator[str]
 
-    hint = Event if batch_type is pa.Table else (
-        row_type.RowTypeConstraint.from_fields([('tags', Iterator[str])]))
+    # Use the generated class so the array converter restores the row
+    # from its schema instead of pickling the original constraint.
+    hint = Event if batch_type is pa.Table else schemas.named_tuple_from_schema(
+        schemas.named_fields_to_schema([('tags', Iterator[str])]))
     converter = BatchConverter.from_typehints(
         element_type=hint, batch_type=batch_type)
     for serializer in (pickle, pickler):
       payload = serializer.dumps(converter)
       with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
         restored = serializer.loads(payload)
+        self.assertEqual(
+            restored.element_type.get_type_for('tags'), Sequence[str])
         batch = restored.produce_batch([Event(iter(['a', 'b']))])
         self.assertEqual(batch.to_pylist(), [{'tags': ['a', 'b']}])
 

@@ -36,6 +36,7 @@ from apache_beam.io.filebasedsource import ReadAllFiles
 from apache_beam.io.filesystem import CompressionTypes
 from apache_beam.io.iobase import Read
 from apache_beam.io.iobase import Write
+from apache_beam.options.value_provider import ValueProvider
 from apache_beam.transforms import PTransform
 from apache_beam.transforms.display import DisplayDataItem
 
@@ -455,12 +456,15 @@ class _TextSink(filebasedsink.FileBasedSink):
     """Initialize a _TextSink.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix. In most cases,
         only this argument is specified and num_shards, shard_name_template, and
         file_name_suffix use default values.
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       append_trailing_newlines: indicate whether this sink should write an
         additional newline char after writing each element.
       num_shards: The number of files (shards) used for output. If not set, the
@@ -770,9 +774,10 @@ class ReadFromText(PTransform):
     """Initialize the :class:`ReadFromText` transform.
 
     Args:
-      file_pattern (str): The file path to read from as a local file path or a
-        GCS ``gs://`` path. The path can contain glob characters
-        (``*``, ``?``, and ``[...]`` sets).
+      file_pattern: The file path to read from as a local file path or a
+        GCS ``gs://`` path, given as a string or as an :class:`os.PathLike`
+        object such as :class:`pathlib.Path` (local paths only). The path can
+        contain glob characters (``*``, ``?``, and ``[...]`` sets).
       min_bundle_size (int): Minimum size of bundles that should be generated
         when splitting this source into bundles. See
         :class:`~apache_beam.io.filebasedsource.FileBasedSource` for more
@@ -797,6 +802,8 @@ class ReadFromText(PTransform):
     """
 
     super().__init__(**kwargs)
+    if isinstance(file_pattern, os.PathLike):
+      file_pattern = os.fspath(file_pattern)
     if file_pattern:
       try:
         if not os.path.dirname(file_pattern):
@@ -840,7 +847,7 @@ class WriteToText(PTransform):
   """
   def __init__(
       self,
-      file_path_prefix: str,
+      file_path_prefix: Union[str, os.PathLike[str], ValueProvider],
       file_name_suffix='',
       append_trailing_newlines=True,
       num_shards=0,
@@ -857,13 +864,18 @@ class WriteToText(PTransform):
     r"""Initialize a :class:`WriteToText` transform.
 
     Args:
-      file_path_prefix (str): The file path to write to. The files written will
-        begin with this prefix, followed by a shard identifier (see
+      file_path_prefix: The file path to write to, as a string, an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only), or a
+        :class:`~apache_beam.options.value_provider.ValueProvider`. The files
+        written will begin with this prefix, followed by a shard identifier (see
         **num_shards**), and end in a common extension, if given by
         **file_name_suffix**. In most cases, only this argument is specified and
         **num_shards**, **shard_name_template**, and **file_name_suffix** use
         default values.
-      file_name_suffix (str): Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string, an
+        :class:`os.PathLike` object, or a
+        :class:`~apache_beam.options.value_provider.ValueProvider`.
       append_trailing_newlines (bool): indicate whether this sink should write
         an additional newline char after writing each element.
       num_shards (int): The number of files (shards) used for output.
