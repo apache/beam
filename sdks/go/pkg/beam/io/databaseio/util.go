@@ -73,3 +73,46 @@ func asMap(keys []string, values []any) map[string]any {
 	}
 	return result
 }
+
+// validateIdentifier checks that name is a dot-separated SQL identifier whose
+// segments start with an ASCII letter or underscore and contain only ASCII
+// letters, digits, underscores, or dollar signs.
+func validateIdentifier(name string) error {
+	if name == "" {
+		return errors.New("identifier must not be empty")
+	}
+	for _, part := range strings.Split(name, ".") {
+		if !isSimpleIdentifier(part) {
+			return errors.Errorf("invalid SQL identifier: %q", name)
+		}
+	}
+	return nil
+}
+
+// validateIdentifiers checks that every column name is a simple SQL identifier.
+func validateIdentifiers(names []string) error {
+	for _, name := range names {
+		if !isSimpleIdentifier(name) {
+			return errors.Errorf("invalid SQL column identifier: %q", name)
+		}
+	}
+	return nil
+}
+
+func isSimpleIdentifier(part string) bool {
+	if part == "" {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && c != '$' {
+			return false
+		}
+	}
+	return true
+}

@@ -131,6 +131,7 @@
 
 * (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#42226](https://github.com/apache/beam/pull/42226)).
 * (Java/Python) `ManagedSchemaTransformProvider` now restricts default transform discovery to registered ones, and introduced `denied` parameters to be filtered out when resolving the underlying SchemaTransform. In particular, for Managed Postgres, MySQL, and SQL Server transforms `driver_class_name` and `driver_jars` are now ignored ([#42264](https://github.com/apache/beam/pull/42264)).
+* (Go) `databaseio` `Read`, `Write`, and `WriteWithBatchSize` now validate table and column identifiers before formatting SQL queries, accepting only unquoted ASCII identifiers (dot-separated for table names, simple names for columns) and rejecting quoted or non-ASCII names. Use `databaseio.Query` for raw SQL reads ([#42433](https://github.com/apache/beam/pull/42433)).
 
 ### Upgrade compatibility
 
