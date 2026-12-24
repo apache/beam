@@ -180,53 +180,48 @@ jobs:
           $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
           $prefix = Join-Path $env:RUNNER_TEMP 'probe'
           & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix `
-            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' 'pandas=2.3.3' 'protobuf=7.35.1' 'crcmod=1.7' 'libpq' pip
+            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*'             'pandas=2.3.3' 'protobuf=7.35.1' 'crcmod=1.7' 'scikit-learn=1.9.1' 'psycopg2=2.9.12' pip
+          $env:PIP_ONLY_BINARY = 'grpcio,scikit-learn,psycopg2,psycopg2-binary'
           & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName tox
           & $mamba --no-rc run --prefix $prefix python -m pip check
+          # Keep the other tox extras. Install the test extra separately with two native substitutions.
+          $extras = @'
+          import configparser
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          from importlib.metadata import requires
+
+          from packaging.requirements import Requirement
+
+          env = os.environ['TOX_ENV_NAME']
+          config = configparser.ConfigParser(interpolation=None)
+          config.read_string(subprocess.check_output(
+              [sys.executable, '-m', 'tox', 'config', '-c', 'sdks/python/tox.ini',
+               '-e', env, '-k', 'extras'], text=True))
+          extras = config[f'testenv:{env}']['extras'].split()
+          extras.remove('test')
+          native = {'scikit-learn': 'scikit-learn==1.9.1',
+                    'psycopg2-binary': 'psycopg2==2.9.12'}
+          test_requirements = []
+          for spec in requires('apache-beam'):
+              req = Requirement(spec)
+              if (req.marker and req.marker.evaluate({'extra': 'test'})
+                  and not req.marker.evaluate({'extra': ''})):
+                  # Evaluate markers in the same Conda Python that tox will use.
+                  req.marker = None
+                  test_requirements.append(native.pop(req.name, str(req)))
+          assert not native, f'Missing expected test requirements: {native}'
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'beam-test-requirements.txt').write_text(
+              '\n'.join(test_requirements) + '\n', encoding='utf-8')
+          print(','.join(extras))
+          '@ | & $mamba --no-rc run --prefix $prefix python -
           (Join-Path $prefix 'Library\bin'), (Join-Path $prefix 'Scripts'), $prefix >> $env:GITHUB_PATH
           "BEAM_TEST_WHEEL=$($wheel.FullName)" >> $env:GITHUB_ENV
-          "TOX_OVERRIDE=testenv:$env:TOX_ENV_NAME.base_python=$prefix\python.exe;testenv:$env:TOX_ENV_NAME.system_site_packages=true;testenv:$env:TOX_ENV_NAME.pass_env+=PIP_ONLY_BINARY" >> $env:GITHUB_ENV
-          'PIP_ONLY_BINARY=grpcio' >> $env:GITHUB_ENV
-      - name: Build missing Windows ARM64 test dependencies
-        if: matrix.os == 'windows-11-arm'
-        timeout-minutes: 18
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -property installationPath
-          $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
-          $info = [System.Diagnostics.ProcessStartInfo]::new(
-            $env:ComSpec, "/d /s /c `"`"$dev`" -no_logo -arch=arm64 -host_arch=arm64 >nul && set`"")
-          $info.RedirectStandardOutput = $true
-          $info.UseShellExecute = $false
-          $setup = [System.Diagnostics.Process]::Start($info)
-          $variables = $setup.StandardOutput.ReadToEnd() -split '\r?\n'
-          $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw 'MSVC setup failed' }
-          foreach ($line in $variables) {
-            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
-          }
-          $compiler = Join-Path $env:VCToolsInstallDir 'bin\HostARM64\ARM64\cl.exe'
-          if ($env:VSCMD_ARG_TGT_ARCH -ne 'arm64' -or !(Test-Path -LiteralPath $compiler)) {
-            throw 'Native ARM64 MSVC environment is not active'
-          }
-          $env:Path = (Split-Path $compiler -Parent) + ';' + $env:Path
-          $env:CC = 'cl.exe'
-          $env:CXX = 'cl.exe'
-          $short = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP)) 'b')
-          $env:TEMP = $env:TMP = $short.FullName
-          $wheelDir = Join-Path $env:RUNNER_TEMP 'exact-wheels'
-          # These versions satisfy the SDK's test requirements, but lack native wheels.
-          foreach ($spec in 'psycopg2-binary==2.9.13', 'scikit-learn==1.7.2') {
-            python -m pip wheel --no-deps --wheel-dir $wheelDir $spec
-          }
-          $files = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -File)
-          if ($files.Count -ne 2 -or @($files | Where-Object Name -NotLike '*-win_arm64.whl').Count) {
-            throw 'Did not build both exact native dependencies'
-          }
-          $files.Name
-          "PIP_FIND_LINKS=$wheelDir" >> $env:GITHUB_ENV
+          $section = "testenv:$env:TOX_ENV_NAME"
+          "TOX_OVERRIDE=$section.base_python=$prefix\python.exe;$section.system_site_packages=true;$section.extras=$extras" >> $env:GITHUB_ENV
+          "PIP_ONLY_BINARY=$env:PIP_ONLY_BINARY" >> $env:GITHUB_ENV
       - name: Setup tox environment
         working-directory: ./sdks/python
         shell: bash
@@ -238,6 +233,37 @@ jobs:
           tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest "${package[@]}"
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Install and verify Windows ARM64 test extras
+        if: matrix.os == 'windows-11-arm'
+        working-directory: ./sdks/python
+        shell: bash
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+        run: |
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m pip install --pre -r "$(cygpath -u "$RUNNER_TEMP")/beam-test-requirements.txt"
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m pip check
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python - <<'PY'
+          import sys
+          import sysconfig
+          from importlib.metadata import PackageNotFoundError, version
+          from pathlib import Path
+
+          from psycopg2 import _psycopg
+          from sklearn.__check_build import _check_build
+
+          assert sysconfig.get_platform() == 'win-arm64'
+          for name, expected, module in [('scikit-learn', '1.9.1', _check_build),
+                                         ('psycopg2', '2.9.12', _psycopg)]:
+              assert version(name) == expected
+              assert Path(module.__file__).is_relative_to(sys.base_prefix)
+              print(f'{name} {expected}: {module.__file__}')
+          try:
+              version('psycopg2-binary')
+          except PackageNotFoundError:
+              pass
+          else:
+              raise AssertionError('Unexpected psycopg2-binary installation')
+          PY
       - name: Run WordCount Direct Runner
         working-directory: ./sdks/python
         shell: bash
