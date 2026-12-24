@@ -325,12 +325,15 @@ def _to_arrow_value_fn(
     def convert_list(value):
       if value is None:
         return None
-      # PyArrow coerces empty str/bytes to [] and iterates Row/Mapping
-      # values, so reject non-list iterables here with its error type.
+      # PyArrow coerces empty str/bytes to [] and iterates NamedTuples;
+      # iterating Row/Mapping below would yield values/keys instead of failing.
       if (isinstance(value, (str, bytes, bytearray, memoryview, Mapping)) or
           _is_row_like(value)):
         raise pa.ArrowTypeError(f'Could not convert {value!r} to a list value.')
-      if not isinstance(value, Iterable):
+      # Match PyArrow: frozenset and non-1-D arrays fail (sets are accepted).
+      ndim = getattr(value, 'ndim', None)
+      if (not isinstance(value, Iterable) or isinstance(value, frozenset) or
+          (isinstance(ndim, int) and not isinstance(ndim, bool) and ndim != 1)):
         return value
       return [convert_element(element) for element in value]
 
