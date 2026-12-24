@@ -593,6 +593,23 @@ class ArrowBatchConverterNestedRowWriteTest(unittest.TestCase):
     with self.assertRaises(pa.ArrowTypeError):
       converter.produce_batch(elements)
 
+  def test_produce_batch_with_dataclass_class_value_raises(self):
+    @dataclasses.dataclass
+    class AddressDataclass:
+      city: Optional[str] = 'NYC'
+      zip: Optional[str] = '10001'
+
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', Optional[int]),
+        ('address', Optional[self._address_type()]),
+    ])
+    converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Table)
+    elements = [Row(id=1, address=AddressDataclass)]
+
+    with self.assertRaises(pa.ArrowTypeError):
+      converter.produce_batch(elements)
+
   def test_produce_batch_with_plain_tuple_nested_rows(self):
     geo_type = row_type.RowTypeConstraint.from_fields([
         ('lat', Optional[float]),
