@@ -151,8 +151,14 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
       modified = false;
     }
 
-    // Place in cache to avoid a future read.
-    cache.put(namespace, stateKey, this, cachedSize);
+    // Place in cache to avoid a future read, unless the encoded payload exceeds this cell's budget.
+    long payloadSize = Math.max(0L, cachedSize - stateKey.byteString().size());
+    if (cache.isCacheHygieneEnabled()
+        && payloadSize > cache.getMaxCellCacheBytes(namespace, stateKey)) {
+      cache.remove(namespace, stateKey);
+    } else {
+      cache.put(namespace, stateKey, this, cachedSize);
+    }
 
     if (!emitUpdate) {
       // Nothing to update in Windmill (read-only or no-op delete of an already absent value).

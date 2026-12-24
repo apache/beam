@@ -35,6 +35,7 @@ import com.google.common.collect.Iterators;
 import com.google.common.collect.PeekingIterator;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Table;
+import com.google.common.math.LongMath;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -106,6 +107,7 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -964,6 +966,12 @@ public class StreamingModeExecutionContext
 
     StateInternals stateInternals();
 
+    /**
+     * Records the step's {@link WindowingStrategy} so empty expired non-merging window entries can
+     * be evicted once past {@code window.maxTimestamp() + allowedLateness}.
+     */
+    default void setWindowingStrategy(WindowingStrategy<?, ?> windowingStrategy) {}
+
     Iterable<Windmill.GlobalDataId> getSideInputNotifications();
 
     /** Writes the given {@code PCollectionView} data to a globally accessible location. */
@@ -1226,12 +1234,31 @@ public class StreamingModeExecutionContext
     private final Table<String, StateNamespace, TimerData> modifiedUserTimerKeys =
         HashBasedTable.create();
     private final WindmillBundleFinalizer bundleFinalizer = new WindmillBundleFinalizer();
+    private @Nullable WindowingStrategy<?, ?> windowingStrategy = null;
 
     public StepContext(DataflowOperationContext operationContext) {
       super(operationContext.nameContext());
       this.stateFamily = getStateFamily(operationContext.nameContext());
       this.scopedReadStateSupplier =
           new ScopedReadStateSupplier(operationContext, getExecutionStateTracker());
+    }
+
+    @Override
+    public void setWindowingStrategy(WindowingStrategy<?, ?> windowingStrategy) {
+      this.windowingStrategy = windowingStrategy;
+    }
+
+    private @Nullable Instant computeExpiredWindowCutoff(@Nullable Instant inputWatermark) {
+      WindowingStrategy<?, ?> strategy = this.windowingStrategy;
+      if (inputWatermark == null || strategy == null || strategy.needsMerge()) {
+        return null;
+      }
+      long allowedLatenessMillis = strategy.getAllowedLateness().getMillis();
+      if (allowedLatenessMillis <= 0L) {
+        return inputWatermark;
+      }
+      return new Instant(
+          LongMath.saturatedSubtract(inputWatermark.getMillis(), allowedLatenessMillis));
     }
 
     /** Update the {@code stateReader} used by this {@code StepContext}. */
@@ -1247,7 +1274,8 @@ public class StreamingModeExecutionContext
                 stateFamily,
                 stateReader,
                 getWorkItem().getIsNewKey(),
-                cacheForKey.forFamily(stateFamily),
+                cacheForKey.forFamily(
+                    stateFamily, computeExpiredWindowCutoff(watermarks.inputDataWatermark())),
                 windmillTagEncoding,
                 scopedReadStateSupplier);
 

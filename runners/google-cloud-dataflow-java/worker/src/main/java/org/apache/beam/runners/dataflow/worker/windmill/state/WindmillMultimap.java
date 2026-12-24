@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,8 +65,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   // the windmill backend.
   private boolean cleared = false;
   // We use the structural value of the keys as the key in keyStateMap, so that different java
-  // Objects with the same content will be treated as the same Multimap key.
-  private Map<Object, KeyState> keyStateMap = Maps.newHashMap();
+  // Objects with the same content will be treated as the same Multimap key. Access-order iteration
+  // allows LRU eviction of individual entries when the multimap exceeds its per-cell cache budget.
+  private Map<Object, KeyState> keyStateMap = new LinkedHashMap<>(16, 0.75f, true);
   // Sum of the weights of all KeyStates in keyStateMap, used to weigh this multimap in the state
   // cache. Must be updated whenever a KeyState is removed from keyStateMap.
   private long cachedWeight = 0;
@@ -171,7 +173,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     if (!cleared && !hasLocalAdditions && !hasLocalRemovals) {
-      cache.put(namespace, stateKey, this, cacheWeight());
+      updateCache(cache);
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
     Windmill.WorkItemCommitRequest.Builder commitBuilder =
@@ -234,8 +236,30 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     hasLocalRemovals = false;
     cleared = false;
 
-    cache.put(namespace, stateKey, this, cacheWeight());
+    updateCache(cache);
     return commitBuilder.buildPartial();
+  }
+
+  private void updateCache(WindmillStateCache.ForKeyAndFamily cache) {
+    if (cache.isCacheHygieneEnabled()) {
+      long budget = cache.getMaxCellCacheBytes(namespace, stateKey);
+      long keySize = stateKey.byteString().size();
+      if (cacheWeight() - keySize > budget) {
+        Iterator<Map.Entry<Object, KeyState>> it = keyStateMap.entrySet().iterator();
+        while (it.hasNext() && cacheWeight() - keySize > budget) {
+          KeyState evicted = it.next().getValue();
+          cachedWeight -= evicted.weight();
+          it.remove();
+          complete = false;
+          allKeysKnown = false;
+        }
+        if (cacheWeight() - keySize > budget) {
+          cache.remove(namespace, stateKey);
+          return;
+        }
+      }
+    }
+    cache.put(namespace, stateKey, this, cacheWeight());
   }
 
   private long cacheWeight() {
@@ -274,7 +298,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
 
   @Override
   public void clear() {
-    keyStateMap = Maps.newHashMap();
+    keyStateMap = new LinkedHashMap<>(16, 0.75f, true);
     cachedWeight = 0;
     cleared = true;
     complete = true;

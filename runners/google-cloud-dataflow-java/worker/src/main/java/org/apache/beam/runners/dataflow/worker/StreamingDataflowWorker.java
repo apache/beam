@@ -669,6 +669,9 @@ public final class StreamingDataflowWorker {
             .setEnableWriteElision(
                 !ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
+            .setEnableCacheHygiene(
+                !ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
             .setMaxCachedEntryBytes(options.getMaxWindmillStateCacheEntryBytes())
             .setEnableHistogram(
                 !ExperimentalOptions.hasExperiment(
@@ -927,6 +930,9 @@ public final class StreamingDataflowWorker {
             .setEnableWriteElision(
                 !ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
+            .setEnableCacheHygiene(
+                !ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
             .build();
     ComputationConfig.Fetcher configFetcher =
         options.isEnableStreamingEngine()

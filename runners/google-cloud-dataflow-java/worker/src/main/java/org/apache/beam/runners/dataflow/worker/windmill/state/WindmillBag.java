@@ -217,9 +217,18 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
         // Windmill are now in agreement.
         cachedValues.extendWith(localAdditions);
       }
-      // We now know the complete bag contents, and any read on it will yield a
-      // cached value, so cache it for future reads.
-      cache.put(namespace, stateKey, this, encodedSize + stateKey.byteString().size());
+      if (cache.isCacheHygieneEnabled()
+          && encodedSize > cache.getMaxCellCacheBytes(namespace, stateKey)) {
+        // Drop cached contents so an oversized bag falls back to blind appends instead of evicting
+        // sibling cells or the whole namespace entry.
+        cachedValues = null;
+        encodedSize = 0;
+        cache.remove(namespace, stateKey);
+      } else {
+        // We now know the complete bag contents, and any read on it will yield a
+        // cached value, so cache it for future reads.
+        cache.put(namespace, stateKey, this, encodedSize + stateKey.byteString().size());
+      }
     }
 
     // Don't reuse the localAdditions object; we don't want future changes to it to
