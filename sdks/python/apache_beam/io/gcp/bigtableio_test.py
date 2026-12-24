@@ -77,6 +77,16 @@ def _installed_bigtable_version():
     return Version(bigtable.__version__)
 
 
+def _real_inner_data_batcher(batcher):
+  """Return the 2.48+ delegated data-client batcher, or None."""
+  inner = getattr(batcher, '_batcher', None)
+  if inner is None:
+    return None
+  if not isinstance(getattr(inner, '_staged_entries', None), list):
+    return None
+  return inner
+
+
 @unittest.skipIf(client is None, 'Bigtable dependencies are not installed')
 class TestBeamRowToPartialRowData(unittest.TestCase):
   # Beam Row schema:
@@ -718,7 +728,11 @@ class TestWriteBigTable(unittest.TestCase):
         self.assertIsInstance(write_fn.batcher, MutationsBatcher)
         batcher = write_fn.batcher
         registered_close = batcher.close
+        inner = _real_inner_data_batcher(batcher)
+        inner_on_exit = getattr(inner, '_on_exit', None) if inner else None
         self.addCleanup(atexit.unregister, registered_close)
+        if inner_on_exit is not None:
+          self.addCleanup(atexit.unregister, inner_on_exit)
         # Spy the 2.44-2.47 flush path (close() -> flush()) and the 2.48+
         # path (close() -> _close_batcher()) without replacing batcher.close,
         # so atexit.unregister(batcher.close) still matches the registered hook.
@@ -745,12 +759,10 @@ class TestWriteBigTable(unittest.TestCase):
           mock_mutate.assert_not_called()
           self.assertEqual(flush_calls, [])
           mock_unreg.assert_any_call(registered_close)
-        # Close after assertions so 2.48+'s inner data-client batcher is not
-        # left unclosed (and so its atexit hook does not flush later).
-        try:
-          batcher.close()
-        except Exception:  # pylint: disable=broad-except
-          pass
+          if inner is not None:
+            mock_unreg.assert_any_call(inner_on_exit)
+            self.assertTrue(inner._closed.is_set())
+            self.assertEqual(inner._staged_entries, [])
       mock_client.close.assert_not_called()
     self.assertIsNone(write_fn.batcher)
     self.assertIsNone(write_fn.table)
@@ -763,24 +775,36 @@ class TestWriteBigTable(unittest.TestCase):
         self._TABLE_ID,
         flush_count=1000,
         max_row_bytes=5242880)
-    write_fn.table = self.table
-    write_fn.start_bundle()
-    batcher = write_fn.batcher
-    # Preserve the bound method atexit actually registered; patching
-    # batcher.close below changes the instance attribute finish_bundle
-    # unregisters, not this original hook.
-    registered_close = batcher.close
-    self.addCleanup(atexit.unregister, registered_close)
-    with patch.object(batcher,
-                      'close',
-                      side_effect=RuntimeError('close failed')):
-      with patch.object(atexit, 'unregister',
-                        wraps=atexit.unregister) as mock_unreg:
-        with self.assertRaises(RuntimeError):
-          write_fn.finish_bundle()
-        # Production always unregisters the current batcher.close, even when
-        # close() raises before MutationsBatcher's own atexit.unregister.
-        mock_unreg.assert_any_call(batcher.close)
+    ok = Status()
+    ok.code = OK
+    with self._start_bundle_with_mocked_mutate_rows(
+        write_fn, return_value=[ok]) as mock_mutate:
+      batcher = write_fn.batcher
+      # Preserve the bound method atexit actually registered; patching
+      # batcher.close below changes the instance attribute finish_bundle
+      # unregisters, not this original hook.
+      registered_close = batcher.close
+      inner = _real_inner_data_batcher(batcher)
+      inner_on_exit = getattr(inner, '_on_exit', None) if inner else None
+      self.addCleanup(atexit.unregister, registered_close)
+      if inner_on_exit is not None:
+        self.addCleanup(atexit.unregister, inner_on_exit)
+      write_fn.process(self.generate_row(0))
+      with patch.object(batcher,
+                        'close',
+                        side_effect=RuntimeError('close failed')):
+        with patch.object(atexit, 'unregister',
+                          wraps=atexit.unregister) as mock_unreg:
+          with self.assertRaises(RuntimeError):
+            write_fn.finish_bundle()
+          # Production always unregisters the current batcher.close, even when
+          # close() raises before MutationsBatcher's own atexit.unregister.
+          mock_unreg.assert_any_call(batcher.close)
+          mock_mutate.assert_not_called()
+          if inner is not None:
+            mock_unreg.assert_any_call(inner_on_exit)
+            self.assertTrue(inner._closed.is_set())
+            self.assertEqual(inner._staged_entries, [])
     self.assertIsNone(write_fn.batcher)
 
   def test_write_mutate_metrics_skips_when_service_call_metric_is_none(self):

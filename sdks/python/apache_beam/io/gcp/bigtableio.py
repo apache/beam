@@ -144,6 +144,81 @@ def _clear_client_cache():
     _CLIENT_CACHE.clear()
 
 
+def _abort_delegated_data_batcher(batcher):
+  """Abort the google-cloud-bigtable >=2.48 inner data-client batcher.
+
+  Classic ``MutationsBatcher`` delegates to
+  ``table._table_impl.mutations_batcher()``. That inner batcher registers
+  ``atexit._on_exit``, runs a flush timer, and holds pending mutations in
+  ``_staged_entries``. Its ``close()`` always flushes (``MutateRows``), so
+  aborted-bundle teardown cannot call it. Discard staged rows, stop the
+  timer, unregister ``atexit``, and shut down executor threads without
+  scheduling a flush. No-op on 2.44-2.47 (no inner batcher) and on mocks.
+  """
+  inner = getattr(batcher, '_batcher', None)
+  if inner is None:
+    return
+  # Real data-client batchers store pending mutations in a list. MagicMock
+  # tables used in unit tests produce a MagicMock here instead.
+  if not isinstance(getattr(inner, '_staged_entries', None), list):
+    return
+  closed = getattr(inner, '_closed', None)
+  if closed is not None:
+    try:
+      closed.set()
+    except Exception:  # pylint: disable=broad-except
+      pass
+  flush_timer = getattr(inner, '_flush_timer', None)
+  if flush_timer is not None:
+    try:
+      flush_timer.cancel()
+    except Exception:  # pylint: disable=broad-except
+      pass
+
+  def _discard_staged():
+    inner._staged_entries = []
+    if hasattr(inner, '_staged_count'):
+      inner._staged_count = 0
+    if hasattr(inner, '_staged_bytes'):
+      inner._staged_bytes = 0
+
+  stage_lock = getattr(inner, '_stage_lock', None)
+  try:
+    if stage_lock is not None:
+      with stage_lock:
+        _discard_staged()
+    else:
+      _discard_staged()
+  except Exception:  # pylint: disable=broad-except
+    _discard_staged()
+  on_exit = getattr(inner, '_on_exit', None)
+  if callable(on_exit):
+    atexit.unregister(on_exit)
+  flush_jobs = getattr(inner, '_flush_jobs', None)
+  if flush_jobs:
+    try:
+      for job in list(flush_jobs):
+        try:
+          job.cancel()
+        except Exception:  # pylint: disable=broad-except
+          pass
+    except Exception:  # pylint: disable=broad-except
+      pass
+  for executor_attr in ('_sync_flush_executor', '_sync_rpc_executor'):
+    executor = getattr(inner, executor_attr, None)
+    if executor is None:
+      continue
+    try:
+      executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+      try:
+        executor.shutdown(wait=False)
+      except Exception:  # pylint: disable=broad-except
+        pass
+    except Exception:  # pylint: disable=broad-except
+      pass
+
+
 class _BigTableWriteFn(beam.DoFn):
   """ Creates the connector can call and add_row to the batcher using each
   row in beam pipe line
@@ -259,19 +334,26 @@ class _BigTableWriteFn(beam.DoFn):
       finally:
         # MutationsBatcher.close() unregisters its atexit hook after flush();
         # if close() raises before that, keep the batcher from pinning the
-        # process via atexit.
+        # process via atexit. Also abort the >=2.48 inner data-client batcher
+        # if close() never reached its teardown (it always flushes, so abort
+        # discards leftover rows instead of calling inner close()).
         atexit.unregister(batcher.close)
+        _abort_delegated_data_batcher(batcher)
 
   def teardown(self):
     # Drop DoFn-local refs without flushing. finish_bundle() is the commit
     # path; teardown after an aborted bundle must not MutateRows. Do not
     # close the process-wide shared Client. Unregister the batcher's atexit
-    # hook so leftover rows are not flushed on interpreter exit.
+    # hook so leftover rows are not flushed on interpreter exit. On
+    # google-cloud-bigtable >=2.48, also abort the inner data-client batcher
+    # (discard staged rows, stop its flush timer, unregister atexit) without
+    # calling close(), which would MutateRows.
     batcher = self.batcher
     self.batcher = None
     self.table = None
     self.service_call_metric = None
     if batcher is not None:
+      _abort_delegated_data_batcher(batcher)
       atexit.unregister(batcher.close)
 
   def display_data(self):
