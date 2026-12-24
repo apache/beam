@@ -32,6 +32,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
 @SuppressWarnings({
@@ -136,23 +137,22 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
 
   @Override
   public Instant read() {
-    try (Closeable scope = scopedReadState()) {
-      boolean wasKnown = cachedValue != null;
-      Instant persistedHold = getFuture().get();
-      if (persistedHold == null) {
-        cachedValue = Optional.absent();
-      } else {
-        cachedValue = Optional.of(persistedHold);
-      }
-      if (!wasKnown) {
+    if (cachedValue == null) {
+      try (Closeable scope = scopedReadState()) {
+        Instant persistedHold = getFuture().get();
+        if (persistedHold == null) {
+          cachedValue = Optional.absent();
+        } else {
+          cachedValue = Optional.of(persistedHold);
+        }
         persistedValue = cachedValue;
         persistedUpperBound = persistedHold;
+      } catch (InterruptedException | ExecutionException | IOException e) {
+        if (e instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+        }
+        throw new RuntimeException("Unable to read state", e);
       }
-    } catch (InterruptedException | ExecutionException | IOException e) {
-      if (e instanceof InterruptedException) {
-        Thread.currentThread().interrupt();
-      }
-      throw new RuntimeException("Unable to read state", e);
     }
 
     if (localAdditions == null) {
@@ -192,6 +192,125 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
         && !timestampCombiner.dependsOnlyOnWindow()
         && !timestampCombiner.dependsOnlyOnEarliestTimestamp()) {
       prefetchedPersistFuture = reader.watermarkFuture(stateKey.byteString(), stateFamily);
+    }
+  }
+
+  @Override
+  @Nullable Future<Windmill.WorkItemCommitRequest> persistInto(
+      final WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder) {
+    final boolean writeElision = cache.isWriteElisionEnabled();
+    final int estimatedByteSize = ENCODED_SIZE + stateKey.byteString().size();
+
+    if (knownEmpty) {
+      if (localAdditions != null) {
+        commitBuilder
+            .addWatermarkHoldsBuilder()
+            .setTag(stateKey.byteString())
+            .setStateFamily(stateFamily)
+            .addTimestamps(WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions));
+        cachedValue = Optional.of(localAdditions);
+        persistedValue = cachedValue;
+        persistedUpperBound = localAdditions;
+      } else {
+        persistedValue = Optional.absent();
+        persistedUpperBound = null;
+      }
+      finishSyncPersist(cache, writeElision, estimatedByteSize);
+      return null;
+    } else if (cleared) {
+      if (localAdditions == null) {
+        if (!(writeElision && persistedValue != null && !persistedValue.isPresent())) {
+          commitBuilder
+              .addWatermarkHoldsBuilder()
+              .setTag(stateKey.byteString())
+              .setStateFamily(stateFamily)
+              .setReset(true);
+        }
+        persistedValue = Optional.absent();
+        persistedUpperBound = null;
+      } else {
+        long addMicros = WindmillTimeUtils.harnessToWindmillTimestamp(localAdditions);
+        boolean unchanged =
+            writeElision
+                && persistedValue != null
+                && persistedValue.isPresent()
+                && WindmillTimeUtils.harnessToWindmillTimestamp(persistedValue.get()) == addMicros;
+        if (!unchanged) {
+          commitBuilder
+              .addWatermarkHoldsBuilder()
+              .setTag(stateKey.byteString())
+              .setStateFamily(stateFamily)
+              .setReset(true)
+              .addTimestamps(addMicros);
+        }
+        cachedValue = Optional.of(localAdditions);
+        persistedValue = cachedValue;
+        persistedUpperBound = localAdditions;
+      }
+      finishSyncPersist(cache, writeElision, estimatedByteSize);
+      return null;
+    } else if (localAdditions != null) {
+      if (timestampCombiner.dependsOnlyOnWindow()
+          || timestampCombiner.dependsOnlyOnEarliestTimestamp()) {
+        persistMinBlindAdd(localAdditions, writeElision, commitBuilder);
+        finishSyncPersist(cache, writeElision, estimatedByteSize);
+        return null;
+      }
+      // Async read-modify-write path (e.g. LATEST).
+      return persist(cache);
+    } else {
+      if (cachedValue != null || (writeElision && persistedUpperBound != null)) {
+        cache.put(namespace, stateKey, this, estimatedByteSize);
+      }
+      return null;
+    }
+  }
+
+  private void finishSyncPersist(
+      WindmillStateCache.ForKeyAndFamily cache, boolean writeElision, int estimatedByteSize) {
+    cleared = false;
+    knownEmpty = false;
+    localAdditions = null;
+    if (cachedValue != null || (writeElision && persistedUpperBound != null)) {
+      cache.put(namespace, stateKey, this, estimatedByteSize);
+    }
+  }
+
+  private void persistMinBlindAdd(
+      Instant additions,
+      boolean writeElision,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder) {
+    long addMicros = WindmillTimeUtils.harnessToWindmillTimestamp(additions);
+    Instant knownBound =
+        (persistedValue != null && persistedValue.isPresent())
+            ? persistedValue.get()
+            : persistedUpperBound;
+    boolean unchanged =
+        writeElision
+            && knownBound != null
+            && addMicros >= WindmillTimeUtils.harnessToWindmillTimestamp(knownBound);
+
+    if (cachedValue != null) {
+      Instant next =
+          cachedValue.isPresent()
+                  && WindmillTimeUtils.harnessToWindmillTimestamp(cachedValue.get()) <= addMicros
+              ? cachedValue.get()
+              : additions;
+      cachedValue = Optional.of(next);
+      persistedValue = cachedValue;
+      persistedUpperBound = next;
+    } else if (knownBound == null
+        || addMicros < WindmillTimeUtils.harnessToWindmillTimestamp(knownBound)) {
+      persistedUpperBound = additions;
+    }
+
+    if (!unchanged) {
+      commitBuilder
+          .addWatermarkHoldsBuilder()
+          .setTag(stateKey.byteString())
+          .setStateFamily(stateFamily)
+          .addTimestamps(addMicros);
     }
   }
 

@@ -38,6 +38,7 @@ import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 @NotThreadSafe
 class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
@@ -155,9 +156,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     }
   }
 
-  @Override
-  public Future<Windmill.WorkItemCommitRequest> persist(WindmillStateCache.ForKeyAndFamily cache)
-      throws IOException {
+  private void flushToBag() {
     if (!writeElisionEnabled) {
       if (hasLocalAdditions) {
         if (shouldCompactNow() || bag.valuesAreCached()) {
@@ -170,7 +169,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
       }
       compactNowChecked = false;
       compactNow = false;
-      return bag.persist(cache);
+      return;
     }
 
     if (hasLocalAdditions) {
@@ -191,6 +190,21 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
     persistedAccumCount = 0;
     compactNowChecked = false;
     compactNow = false;
+  }
+
+  @Override
+  @Nullable Future<Windmill.WorkItemCommitRequest> persistInto(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
+    flushToBag();
+    return bag.persistInto(cache, commitBuilder);
+  }
+
+  @Override
+  public Future<Windmill.WorkItemCommitRequest> persist(WindmillStateCache.ForKeyAndFamily cache)
+      throws IOException {
+    flushToBag();
     return bag.persist(cache);
   }
 

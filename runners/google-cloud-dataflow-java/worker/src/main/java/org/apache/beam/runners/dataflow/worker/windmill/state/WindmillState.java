@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.concurrent.Future;
 import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Abstract base class for all Windmill state.
@@ -50,6 +51,17 @@ abstract class WindmillState {
    */
   abstract Future<Windmill.WorkItemCommitRequest> persist(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException;
+
+  /**
+   * Persists this state directly into {@code commitBuilder} when synchronous (returning {@code
+   * null}), or returns a {@link Future} whose result must be merged into {@code commitBuilder}.
+   */
+  @Nullable Future<Windmill.WorkItemCommitRequest> persistInto(
+      WindmillStateCache.ForKeyAndFamily cache,
+      Windmill.WorkItemCommitRequest.Builder commitBuilder)
+      throws IOException {
+    return persist(cache);
+  }
 
   /** Prepare this (possibly reused from cache) state for reading from {@code reader} if needed. */
   void initializeForWorkItem(

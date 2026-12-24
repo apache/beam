@@ -129,6 +129,8 @@ public class WindmillStateReader {
   private final Function<KeyedGetDataRequest, Optional<KeyedGetDataResponse>>
       fetchStateFromWindmillFn;
   private final ConcurrentHashMap<StateTag<?>, CoderAndFuture<?>> waiting;
+  private final ConcurrentHashMap<StateTag<Long>, Integer> valueEncodedSizes =
+      new ConcurrentHashMap<>();
   private long bytesRead = 0L;
   private final Supplier<Boolean> workItemIsFailed;
 
@@ -211,6 +213,15 @@ public class WindmillStateReader {
 
   public <T> Future<T> valueFuture(ByteString encodedTag, String stateFamily, Coder<T> coder) {
     return stateFuture(StateTag.of(StateTag.Kind.VALUE, encodedTag, stateFamily), coder);
+  }
+
+  /**
+   * Returns the encoded byte length of a previously decoded value fetched through this reader, or
+   * {@code null} if unknown (e.g. not fetched through this reader or under a mock reader).
+   */
+  @Nullable
+  Integer getDecodedValueSize(ByteString encodedTag, String stateFamily) {
+    return valueEncodedSizes.get(StateTag.of(StateTag.Kind.VALUE, encodedTag, stateFamily));
   }
 
   public <T> Future<Iterable<T>> bagFuture(
@@ -938,14 +949,17 @@ public class WindmillStateReader {
     if (tagValue.hasValue()
         && tagValue.getValue().hasData()
         && !tagValue.getValue().getData().isEmpty()) {
-      InputStream inputStream = tagValue.getValue().getData().newInput();
+      ByteString data = tagValue.getValue().getData();
+      InputStream inputStream = data.newInput();
       try {
         T value = coder.decode(inputStream, Coder.Context.OUTER);
+        valueEncodedSizes.put(stateTag, data.size());
         future.set(value);
       } catch (IOException e) {
         future.setException(new IllegalStateException("Unable to decode value using " + coder, e));
       }
     } else {
+      valueEncodedSizes.put(stateTag, 0);
       future.set(null);
     }
   }

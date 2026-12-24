@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -542,5 +543,96 @@ public class WindmillStateWriteElisionTest {
     assertEquals(0, backend.getRecordedRequests().size());
     assertNull(s4.state(wns, VAL).read());
     assertEquals(1, backend.getRecordedRequests().size());
+  }
+
+  @Test
+  public void testBagSnapshotIsolationOnConcurrentAddAndPromotion() {
+    // Start with 1 persisted element (inline single in ConcatIterables), then append while
+    // iterating across both localAdditions and ConcatIterables promotion.
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, BAG).add("p1");
+    commit(s1);
+
+    WindmillStateInternals<String> s2 = next(false);
+    BagState<String> b2 = s2.state(NS, BAG);
+    b2.add("l1");
+    Iterable<String> snap = b2.read();
+    b2.add("l2");
+    java.util.Iterator<String> it = snap.iterator();
+    assertTrue(it.hasNext());
+    assertEquals("p1", it.next());
+    b2.add("l3");
+    assertTrue(it.hasNext());
+    assertEquals("l1", it.next());
+    assertFalse(it.hasNext());
+    commit(s2);
+
+    // Promote ConcatIterables from 1 segment to 2 segments via persist while keeping snapshot.
+    ConcatIterables<String> ci = new ConcatIterables<>();
+    ci.extendWith(java.util.Collections.singletonList("a"));
+    Iterable<String> ciSnap1 = ci.snapshot();
+    ci.extendWith(java.util.Collections.singletonList("b"));
+    Iterable<String> ciSnap2 = ci.snapshot();
+    ci.extendWith(java.util.Collections.singletonList("c"));
+    assertThat(ciSnap1, contains("a"));
+    assertThat(ciSnap2, contains("a", "b"));
+    assertThat(ci, contains("a", "b", "c"));
+  }
+
+  @Test
+  public void testPagingIterableDefersPageTwoUntilExhausted() {
+    WindmillStateInternals<String> s1 = next(true);
+    BagState<String> b1 = s1.state(NS, BAG);
+    b1.add("e1");
+    b1.add("e2");
+    b1.add("e3");
+    commit(s1);
+
+    cacheToken++;
+    backend.setMaxBagElementsPerPage(1);
+    backend.clearRecorded();
+    WindmillStateInternals<String> s2 = next(false);
+    java.util.Iterator<String> it = s2.state(NS, BAG).read().iterator();
+    assertEquals(1, backend.getRecordedRequests().size());
+    assertEquals("e1", it.next());
+    // Still only 1 fetch round until page 1 is exhausted and next element is requested.
+    assertEquals(1, backend.getRecordedRequests().size());
+    assertEquals("e2", it.next());
+    assertEquals(2, backend.getRecordedRequests().size());
+    assertEquals("e3", it.next());
+    assertEquals(3, backend.getRecordedRequests().size());
+    assertFalse(it.hasNext());
+  }
+
+  @Test
+  public void testValueReadOnlySkipsReEncodingOnPersist() {
+    java.util.concurrent.atomic.AtomicInteger encodeCount =
+        new java.util.concurrent.atomic.AtomicInteger();
+    org.apache.beam.sdk.coders.Coder<String> countingCoder =
+        new org.apache.beam.sdk.coders.AtomicCoder<String>() {
+          @Override
+          public void encode(String value, java.io.OutputStream outStream)
+              throws java.io.IOException {
+            encodeCount.incrementAndGet();
+            StringUtf8Coder.of().encode(value, outStream);
+          }
+
+          @Override
+          public String decode(java.io.InputStream inStream) throws java.io.IOException {
+            return StringUtf8Coder.of().decode(inStream);
+          }
+        };
+    StateTag<ValueState<String>> tag = StateTags.value("cv", countingCoder);
+    WindmillStateInternals<String> s1 = next(true);
+    s1.state(NS, tag).write("hello");
+    commit(s1);
+    assertEquals(1, encodeCount.get());
+
+    // Cold read + persist must reuse decoded byte length without invoking coder.encode again.
+    cacheToken++;
+    WindmillStateInternals<String> s2 = next(false);
+    assertEquals("hello", s2.state(NS, tag).read());
+    commit(s2);
+    assertEquals(1, encodeCount.get());
   }
 }

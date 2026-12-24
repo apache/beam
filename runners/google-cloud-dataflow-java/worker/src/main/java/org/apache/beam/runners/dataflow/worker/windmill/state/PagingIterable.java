@@ -79,15 +79,19 @@ class PagingIterable<ContinuationT, ResultT> implements Iterable<ResultT> {
   private class PagingIterableIterator extends AbstractIterator<ResultT> {
     private Iterator<ResultT> currentPage = firstPage.iterator();
     private StateTag<ContinuationT> nextPagePos = secondPagePos;
-    private Future<ValuesAndContPosition<ResultT, ContinuationT>> pendingNextPage =
-        // NOTE: The results of continuation page reads are never cached.
-        reader.continuationFuture(nextPagePos, coder);
+    private Future<ValuesAndContPosition<ResultT, ContinuationT>> pendingNextPage = null;
+    private boolean requestedNextPage = false;
 
     @Override
     protected ResultT computeNext() {
       while (true) {
         if (currentPage.hasNext()) {
           return currentPage.next();
+        }
+        if (!requestedNextPage) {
+          requestedNextPage = true;
+          // NOTE: The results of continuation page reads are never cached.
+          pendingNextPage = reader.continuationFuture(nextPagePos, coder);
         }
         if (pendingNextPage == null) {
           return endOfData();
@@ -105,9 +109,8 @@ class PagingIterable<ContinuationT, ResultT> implements Iterable<ResultT> {
         currentPage = valuesAndContPosition.getValues().iterator();
         nextPagePos =
             nextPagePos.withRequestPosition(valuesAndContPosition.getContinuationPosition());
-        pendingNextPage =
-            // NOTE: The results of continuation page reads are never cached.
-            reader.continuationFuture(nextPagePos, coder);
+        pendingNextPage = null;
+        requestedNextPage = false;
       }
     }
   }
