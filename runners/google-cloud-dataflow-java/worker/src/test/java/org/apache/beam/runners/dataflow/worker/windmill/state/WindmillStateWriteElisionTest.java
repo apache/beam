@@ -36,10 +36,12 @@ import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
+import org.apache.beam.sdk.state.OrderedListState;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
+import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.joda.time.Instant;
 import org.junit.Before;
@@ -399,6 +401,38 @@ public class WindmillStateWriteElisionTest {
       WindmillStateInternals<String> s7 = next(false);
       assertEquals(Integer.valueOf(22), s7.state(NS, tag).read());
       assertEquals(0, commit(s7).getBagUpdatesCount());
+    } finally {
+      WindmillStateInternals.COMPACT_NOW.remove();
+    }
+  }
+
+  @Test
+  public void testTwoPhasePersistBatchesOrderedListAndHoldReads() {
+    StateTag<OrderedListState<String>> ol1 = StateTags.orderedList("ol1", StringUtf8Coder.of());
+    StateTag<OrderedListState<String>> ol2 = StateTags.orderedList("ol2", StringUtf8Coder.of());
+    StateTag<WatermarkHoldState> hl1 =
+        StateTags.watermarkStateInternal("hl1", TimestampCombiner.LATEST);
+    StateTag<WatermarkHoldState> hl2 =
+        StateTags.watermarkStateInternal("hl2", TimestampCombiner.LATEST);
+    StateTag<CombiningState<Integer, int[], Integer>> c1 =
+        StateTags.combiningValueFromInputInternal("c1", VarIntCoder.of(), Sum.ofIntegers());
+    StateTag<CombiningState<Integer, int[], Integer>> c2 =
+        StateTags.combiningValueFromInputInternal("c2", VarIntCoder.of(), Sum.ofIntegers());
+
+    WindmillStateInternals.COMPACT_NOW.set(() -> true);
+    try {
+      WindmillStateInternals<String> s = next(false);
+      s.state(NS, ol1).add(TimestampedValue.of("a", Instant.ofEpochMilli(100)));
+      s.state(NS, ol2).add(TimestampedValue.of("b", Instant.ofEpochMilli(200)));
+      s.state(NS, hl1).add(Instant.ofEpochMilli(300));
+      s.state(NS, hl2).add(Instant.ofEpochMilli(400));
+      s.state(NS, c1).add(1);
+      s.state(NS, c2).add(2);
+      backend.clearRecorded();
+      commit(s);
+      // All persist-time reads (both IdTrackers, both LATEST holds, and both combining bags)
+      // must share a single GetData RPC round.
+      assertEquals(1, backend.getRecordedRequests().size());
     } finally {
       WindmillStateInternals.COMPACT_NOW.remove();
     }

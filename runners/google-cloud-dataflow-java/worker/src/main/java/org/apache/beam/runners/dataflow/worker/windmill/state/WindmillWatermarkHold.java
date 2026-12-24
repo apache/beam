@@ -73,6 +73,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   private Optional<Instant> cachedValue = null;
 
   private Instant localAdditions = null;
+  private Future<Instant> prefetchedPersistFuture = null;
 
   WindmillWatermarkHold(
       StateNamespace namespace,
@@ -96,8 +97,15 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   }
 
   @Override
+  void cleanupAfterWorkItem() {
+    super.cleanupAfterWorkItem();
+    prefetchedPersistFuture = null;
+  }
+
+  @Override
   public void clear() {
     localAdditions = null;
+    prefetchedPersistFuture = null;
     if (cachedValue != null && !cachedValue.isPresent()) {
       // No need to clear the backend as it is known empty.
       return;
@@ -172,6 +180,19 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   @Override
   public TimestampCombiner getTimestampCombiner() {
     return timestampCombiner;
+  }
+
+  @Override
+  void prefetchBeforePersist() {
+    if (!knownEmpty
+        && !cleared
+        && localAdditions != null
+        && cachedValue == null
+        && prefetchedPersistFuture == null
+        && !timestampCombiner.dependsOnlyOnWindow()
+        && !timestampCombiner.dependsOnlyOnEarliestTimestamp()) {
+      prefetchedPersistFuture = reader.watermarkFuture(stateKey.byteString(), stateFamily);
+    }
   }
 
   @Override
@@ -344,10 +365,16 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
       return Futures.immediateFuture(commitBuilder.buildPartial());
     } else {
       // The non-fast path does a read-modify-write
+      Future<Instant> priorFuture = prefetchedPersistFuture;
+      prefetchedPersistFuture = null;
+      if (priorFuture == null) {
+        priorFuture =
+            (cachedValue != null)
+                ? Futures.immediateFuture(cachedValue.orNull())
+                : reader.watermarkFuture(stateKey.byteString(), stateFamily);
+      }
       return Futures.lazyTransform(
-          (cachedValue != null)
-              ? Futures.immediateFuture(cachedValue.orNull())
-              : reader.watermarkFuture(stateKey.byteString(), stateFamily),
+          priorFuture,
           priorHold -> {
             Instant combined =
                 (priorHold != null) ? timestampCombiner.combine(priorHold, additions) : additions;

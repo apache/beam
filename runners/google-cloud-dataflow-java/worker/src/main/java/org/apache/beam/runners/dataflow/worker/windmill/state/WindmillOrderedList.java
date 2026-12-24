@@ -470,6 +470,13 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
   }
 
   @Override
+  void prefetchBeforePersist() {
+    if (hasPendingDeletes() || hasPendingAdds()) {
+      getOrCreateIdTracker().readLater();
+    }
+  }
+
+  @Override
   public Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     effectiveMaxCachedBytes =

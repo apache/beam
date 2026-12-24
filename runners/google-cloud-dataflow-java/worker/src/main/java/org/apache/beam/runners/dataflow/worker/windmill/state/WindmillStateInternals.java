@@ -142,6 +142,14 @@ public class WindmillStateInternals<K> implements StateInternals {
     checkNotPoisoned();
     List<Future<WorkItemCommitRequest>> commitsToMerge = new ArrayList<>();
 
+    // Register persist-time reads across all touched states before any persist() call blocks.
+    for (WindmillState location : workItemState.values()) {
+      location.prefetchBeforePersist();
+    }
+    for (WindmillState location : workItemDerivedState.values()) {
+      location.prefetchBeforePersist();
+    }
+
     // Call persist on each first, which may schedule some futures for reading.
     persist(commitsToMerge, workItemState);
     persist(commitsToMerge, workItemDerivedState);

@@ -39,6 +39,12 @@ abstract class WindmillState {
   protected WindmillStateReader reader;
 
   /**
+   * Registers any backend reads that {@link #persist} will perform synchronously, so multiple state
+   * objects share a single fetch round before the first blocking persist call executes.
+   */
+  void prefetchBeforePersist() {}
+
+  /**
    * Return an asynchronously computed {@link Windmill.WorkItemCommitRequest}. The request should be
    * of a form that can be merged with others (only add to repeated fields).
    */
