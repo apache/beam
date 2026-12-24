@@ -39,6 +39,7 @@ import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.DefaultPartitionExpressionProxy;
 import org.apache.hadoop.hive.metastore.HiveMetaStore;
 import org.apache.hadoop.hive.metastore.IHMSHandler;
 import org.apache.hadoop.hive.metastore.RetryingHMSHandler;
@@ -232,6 +233,11 @@ public class TestHiveMetastore {
     serverConf.set(
         HiveConf.ConfVars.METASTORECONNECTURLKEY.varname,
         "jdbc:derby:" + DERBY_PATH + ";create=true");
+    // Use standalone DefaultPartitionExpressionProxy so the embedded test metastore does not
+    // require hive-exec (PartitionExpressionForMetastore) on the classpath.
+    serverConf.set(
+        HiveConf.ConfVars.METASTORE_EXPRESSION_PROXY_CLASS.varname,
+        DefaultPartitionExpressionProxy.class.getName());
     baseHandler = HMS_HANDLER_CTOR.newInstance("new db based metaserver", serverConf);
     IHMSHandler handler = GET_BASE_HMS_HANDLER.invoke(serverConf, baseHandler, false);
 

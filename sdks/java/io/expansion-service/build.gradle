@@ -66,6 +66,10 @@ configurations.runtimeClasspath {
   resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs:3.3.6'
   resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs-client:3.3.6'
   resolutionStrategy.force 'org.apache.hadoop:hadoop-aws:3.3.6'
+
+  // hadoop-aws:3.3.6 pulls the monolithic ~310 MB com.amazonaws:aws-java-sdk-bundle;
+  // replace it below with only the modular AWS SDK v1 artifacts S3A uses (s3, sts, core/kms).
+  exclude group: 'com.amazonaws', module: 'aws-java-sdk-bundle'
 }
 
 shadowJar {
@@ -99,6 +103,18 @@ dependencies {
   runtimeOnly project(":sdks:java:io:datadog")
   runtimeOnly project(":sdks:java:io:mongodb")
   runtimeOnly project(":sdks:java:io:delta")
+  // Modular AWS SDK v1 artifacts for hadoop-aws:3.3.6 S3AFileSystem (replacing
+  // the monolithic aws-java-sdk-bundle excluded above). Exclude ion-java (only used
+  // for AWS Ion protocol services like QLDB, not S3/STS, and carries old CVEs).
+  // TODO(https://github.com/apache/beam/issues/38515): Remove when hadoop-aws upgrades to 3.4.2+
+  // (and exclude software.amazon.awssdk:bundle instead).
+  runtimeOnly("com.amazonaws:aws-java-sdk-s3:1.12.367") {
+    exclude group: "software.amazon.ion", module: "ion-java"
+  }
+  runtimeOnly("com.amazonaws:aws-java-sdk-sts:1.12.367") {
+    exclude group: "software.amazon.ion", module: "ion-java"
+  }
+  runtimeOnly library.java.jackson_dataformat_cbor
   runtimeOnly project(":sdks:java:io:splunk")
   runtimeOnly library.java.kafka_clients
   runtimeOnly library.java.slf4j_jdk14
