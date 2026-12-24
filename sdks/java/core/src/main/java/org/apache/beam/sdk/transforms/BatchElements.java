@@ -222,8 +222,14 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
   }
 
   /**
-   * Sets the maximum duration to buffer an incomplete batch before emitting, enabling cross-bundle
-   * stateful batching.
+   * Sets the maximum processing-time duration to buffer an incomplete batch before emitting,
+   * enabling cross-bundle stateful batching.
+   *
+   * <p>A value of {@link Duration#ZERO} enables stateful batching with no processing-time limit
+   * (incomplete batches flush only when reaching the size/weight limit or at window end).
+   *
+   * @param maxBatchDuration non-negative maximum buffering duration (must not be null)
+   * @throws IllegalArgumentException if {@code maxBatchDuration} is null or negative
    */
   public BatchElements<T> withMaxBatchDuration(Duration maxBatchDuration) {
     if (maxBatchDuration == null) {

@@ -1056,23 +1056,27 @@ public class BatchElementsTest implements Serializable {
     UsesTestStreamWithProcessingTime.class
   })
   public void testStatefulBufferingTimerInFixedWindowStreaming() {
-    // Window [0s, 6s) receives 6 elements (batch size 5): 5 flush immediately on reaching
-    // target size, and 1 flushes when processing time advances past maxBatchDuration (100s)
-    // before the watermark advances. Window [6s, 12s) receives 4 elements and flushes on
-    // window end when the watermark advances.
+    // Window [0s, 6s) receives 3 elements before processing time advances past maxBatchDuration
+    // (100s) and 2 more elements after (batch size 5): the first 3 flush via bufferingTimer and
+    // the remaining 2 flush on window expiration (emitting [3, 2] rather than [5]). Window
+    // [6s, 12s) receives 4 elements and flushes on window expiration.
     Instant start = new Instant(0L);
+    IntervalWindow firstWindow = new IntervalWindow(start, start.plus(Duration.standardSeconds(6)));
+    IntervalWindow secondWindow =
+        new IntervalWindow(
+            start.plus(Duration.standardSeconds(6)), start.plus(Duration.standardSeconds(12)));
+
     TestStream<Integer> stream =
         TestStream.create(VarIntCoder.of())
             .advanceWatermarkTo(start)
             .addElements(
                 TimestampedValue.of(0, start),
                 TimestampedValue.of(1, start.plus(Duration.standardSeconds(1))),
-                TimestampedValue.of(2, start.plus(Duration.standardSeconds(2))),
-                TimestampedValue.of(3, start.plus(Duration.standardSeconds(3))),
-                TimestampedValue.of(4, start.plus(Duration.standardSeconds(4))),
-                TimestampedValue.of(5, start.plus(Duration.standardSeconds(5))))
+                TimestampedValue.of(2, start.plus(Duration.standardSeconds(2))))
             .advanceProcessingTime(Duration.standardSeconds(150))
             .addElements(
+                TimestampedValue.of(3, start.plus(Duration.standardSeconds(3))),
+                TimestampedValue.of(4, start.plus(Duration.standardSeconds(4))),
                 TimestampedValue.of(6, start.plus(Duration.standardSeconds(6))),
                 TimestampedValue.of(7, start.plus(Duration.standardSeconds(7))),
                 TimestampedValue.of(8, start.plus(Duration.standardSeconds(8))),
@@ -1097,10 +1101,10 @@ public class BatchElementsTest implements Serializable {
                       public Integer apply(List<Integer> batch) {
                         return batch.size();
                       }
-                    }))
-            .apply("GlobalWindow", Window.into(new GlobalWindows()));
+                    }));
 
-    PAssert.that(sizes).containsInAnyOrder(5, 1, 4);
+    PAssert.that(sizes).inWindow(firstWindow).containsInAnyOrder(3, 2);
+    PAssert.that(sizes).inWindow(secondWindow).containsInAnyOrder(4);
     runSingleThreaded();
   }
 
