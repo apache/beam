@@ -17,17 +17,22 @@
  */
 package org.apache.beam.sdk.schemas.transforms;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
@@ -36,9 +41,10 @@ import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.Schema.LogicalType;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.schemas.SchemaUtils;
-import org.apache.beam.sdk.schemas.transforms.CoGroup.ConvertCoGbkResult.ConvertType;
+import org.apache.beam.sdk.schemas.transforms.CoGroup.CoGbkConverter.ConvertType;
 import org.apache.beam.sdk.schemas.utils.RowSelector;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers.RowSelectorContainer;
@@ -46,11 +52,12 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
 import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
-import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple.TaggedKeyedPCollection;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
@@ -210,11 +217,29 @@ import org.checkerframework.checker.nullness.qual.Nullable;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class CoGroup {
-  private static final List<@Nullable Row> NULL_LIST;
+  private static final List<@Nullable Row> NULL_LIST = Collections.singletonList(null);
+  private static final boolean[] EMPTY_BOOLEANS = new boolean[0];
+  private static final int[] EMPTY_INTS = new int[0];
 
-  static {
-    NULL_LIST = Lists.newArrayList();
-    NULL_LIST.add(null);
+  private static boolean isNullOrEmpty(@Nullable Iterable<@Nullable Row> rows) {
+    if (rows == null) {
+      return true;
+    }
+    if (rows instanceof Collection) {
+      return ((Collection<?>) rows).isEmpty();
+    }
+    return !rows.iterator().hasNext();
+  }
+
+  @SuppressWarnings("ReferenceEquality")
+  private static boolean sameWindow(@Nullable BoundedWindow a, BoundedWindow b) {
+    return a == b || (a != null && a.equals(b));
+  }
+
+  private static <T> @Nullable SerializableFunction<T, Row> nonIdentityToRowFunction(
+      PCollection<T> pCollection) {
+    SerializableFunction<T, Row> fn = pCollection.getToRowFunction();
+    return SchemaUtils.isIdentityFunction(fn) ? null : fn;
   }
 
   /**
@@ -332,34 +357,103 @@ public class CoGroup {
     return new Impl(new JoinArguments(ImmutableMap.of(tag, clause)));
   }
 
-  // Contains summary information needed for implementing the join.
-  static class JoinInformation implements Serializable {
-    private final transient KeyedPCollectionTuple<Row> keyedPCollectionTuple;
-    private final Map<String, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs;
-    private final Schema keySchema;
-    private final Map<String, Schema> componentSchemas;
-    private final List<String> sortedTags;
-    private final Map<Integer, String> tagToKeyedTag;
+  /**
+   * Typed holder for the single main input in a map-side broadcast (or 1-way) expanded join,
+   * avoiding raw wildcard casts and correlated nullable sentinel fields.
+   */
+  private static final class FusedMainInput<T> {
+    final PCollection<T> input;
+    final FieldAccessDescriptor keyDescriptor;
+    final int slotIndex;
+    final boolean restampKey;
+
+    FusedMainInput(
+        PCollection<T> input,
+        FieldAccessDescriptor keyDescriptor,
+        int slotIndex,
+        boolean restampKey) {
+      this.input = input;
+      this.keyDescriptor = keyDescriptor;
+      this.slotIndex = slotIndex;
+      this.restampKey = restampKey;
+    }
+
+    PCollection<Row> applyExpanded(
+        JoinInformation joinInformation, JoinArguments joinArgs, Schema outputSchema) {
+      @Nullable SerializableFunction<T, Row> toRowFn = nonIdentityToRowFunction(input);
+      if (joinInformation.sortedTags.size() == 1) {
+        return input.apply(ParDo.of(new SingleInputExpandDoFn<>(toRowFn, outputSchema)));
+      }
+      return input.apply(
+          ParDo.of(
+                  new FusedExpandBroadcastJoin<>(
+                      joinInformation,
+                      joinArgs,
+                      input.getSchema(),
+                      keyDescriptor,
+                      slotIndex,
+                      restampKey,
+                      toRowFn,
+                      outputSchema))
+              .withSideInputs(joinInformation.sideInputs.values()));
+    }
+  }
+
+  private static <T> FusedMainInput<T> createFusedMainInput(
+      PCollection<T> input,
+      FieldAccessDescriptor keyDescriptor,
+      int slotIndex,
+      boolean restampKey) {
+    return new FusedMainInput<>(input, keyDescriptor, slotIndex, restampKey);
+  }
+
+  /**
+   * Pipeline-construction-only summary information needed for implementing the join. Not serialized
+   * to workers.
+   *
+   * <p>Slot invariant: {@code sortedTags} order matches {@code componentSchemas} ({@link TreeMap})
+   * iteration order and the output {@link Schema} field order (offset {@code +1} in unexpanded mode
+   * where field {@code 0} is the key). Every slot {@code i} is present in either {@code sideInputs}
+   * or {@code indexToTupleTag} (or equals {@code fusedMainInput.slotIndex}).
+   */
+  static class JoinInformation {
+    enum BuildMode {
+      CO_GROUP_BY_KEY,
+      ALLOW_FUSED_BROADCAST
+    }
+
+    final KeyedPCollectionTuple<Row> keyedPCollectionTuple;
+    final Map<Integer, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs;
+    final Schema keySchema;
+    final TreeMap<String, Schema> componentSchemas;
+    final List<String> sortedTags;
+    final Map<Integer, TupleTag<Row>> indexToTupleTag;
+    final @Nullable FusedMainInput<?> fusedMainInput;
 
     private JoinInformation(
         KeyedPCollectionTuple<Row> keyedPCollectionTuple,
-        Map<String, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs,
+        Map<Integer, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs,
         Schema keySchema,
-        Map<String, Schema> componentSchemas,
+        TreeMap<String, Schema> componentSchemas,
         List<String> sortedTags,
-        Map<Integer, String> tagToKeyedTag) {
+        Map<Integer, TupleTag<Row>> indexToTupleTag,
+        @Nullable FusedMainInput<?> fusedMainInput) {
       this.keyedPCollectionTuple = keyedPCollectionTuple;
       this.sideInputs = sideInputs;
       this.keySchema = keySchema;
       this.componentSchemas = componentSchemas;
       this.sortedTags = sortedTags;
-      this.tagToKeyedTag = tagToKeyedTag;
+      this.indexToTupleTag = indexToTupleTag;
+      this.fusedMainInput = fusedMainInput;
     }
 
-    private static JoinInformation from(
+    static JoinInformation from(
         PCollectionTuple input,
         Function<String, FieldAccessDescriptor> getFieldAccessDescriptor,
-        Function<String, Boolean> getIsSideInput) {
+        Function<String, Boolean> getIsSideInput,
+        BuildMode buildMode) {
+      Preconditions.checkArgument(
+          !input.getAll().isEmpty(), "CoGroup requires at least one input PCollection.");
       KeyedPCollectionTuple<Row> keyedPCollectionTuple =
           KeyedPCollectionTuple.empty(input.getPipeline());
 
@@ -368,16 +462,25 @@ public class CoGroup {
               .map(TupleTag::getId)
               .sorted()
               .collect(Collectors.toList());
+      int numInputs = sortedTags.size();
+      Map<String, Integer> tagToSlot = Maps.newHashMapWithExpectedSize(numInputs);
+      for (int i = 0; i < numInputs; i++) {
+        tagToSlot.put(sortedTags.get(i), i);
+      }
 
-      // Keep this in a TreeMap so that it's sorted. This way we get a deterministic output
-      // schema.
+      // Keep componentSchemas in a TreeMap so its iteration order matches sortedTags and yields a
+      // deterministic output schema.
       TreeMap<String, Schema> componentSchemas = Maps.newTreeMap();
+      PCollection<?>[] pcsBySlot = new PCollection<?>[numInputs];
+      FieldAccessDescriptor[] resolvedBySlot = new FieldAccessDescriptor[numInputs];
+      Schema[] keySchemaBySlot = new Schema[numInputs];
+      boolean[] isSideBySlot = new boolean[numInputs];
 
-      Map<String, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs = Maps.newHashMap();
-      Map<Integer, String> tagToKeyedTag = Maps.newHashMap();
       Schema keySchema = null;
+      int mainCount = 0;
       for (Map.Entry<TupleTag<?>, PCollection<?>> entry : input.getAll().entrySet()) {
         String tag = entry.getKey().getId();
+        int slot = checkNotNull(tagToSlot.get(tag));
         PCollection<?> pc = entry.getValue();
         Schema schema = pc.getSchema();
         componentSchemas.put(tag, schema);
@@ -385,38 +488,61 @@ public class CoGroup {
         if (fieldAccessDescriptor == null) {
           throw new IllegalStateException("No fields were set for input " + tag);
         }
+        boolean isSide = Boolean.TRUE.equals(getIsSideInput.apply(tag));
+        isSideBySlot[slot] = isSide;
+        if (!isSide) {
+          mainCount++;
+        }
         // Resolve the key schema, keeping the fields in the order specified by the user.
         // Otherwise, if different field names are specified for different PCollections, they
         // might not match up.
         // The key schema contains the field names from the first PCollection specified.
         FieldAccessDescriptor resolved = fieldAccessDescriptor.resolve(schema);
         Schema currentKeySchema = SelectHelpers.getOutputSchema(schema, resolved);
+        pcsBySlot[slot] = pc;
+        resolvedBySlot[slot] = resolved;
+        keySchemaBySlot[slot] = currentKeySchema;
         if (keySchema == null) {
           keySchema = currentKeySchema;
         } else {
           keySchema = SchemaUtils.mergeWideningNullable(keySchema, currentKeySchema);
         }
       }
-      // Second loop so we can widen the keySchema with every input before using it
-      for (Map.Entry<TupleTag<?>, PCollection<?>> entry : input.getAll().entrySet()) {
-        String tag = entry.getKey().getId();
-        int tagIndex = sortedTags.indexOf(tag);
-        PCollection<?> pc = entry.getValue();
-        Schema schema = pc.getSchema();
-        FieldAccessDescriptor fieldAccessDescriptor = getFieldAccessDescriptor.apply(tag);
-        FieldAccessDescriptor resolved = fieldAccessDescriptor.resolve(schema);
 
-        // Create a new tag for the output.
-        TupleTag<?> randomTag = new TupleTag<>();
-        String keyedTag = tag + "_" + randomTag;
-        tagToKeyedTag.put(tagIndex, keyedTag);
-        PCollection<KV<Row, Row>> keyedPCollection =
-            extractKey(pc, schema, keySchema, resolved, tag);
-        if (getIsSideInput.apply(tag)) {
+      // Instantiate one shared SchemaCoder so all main/side key rows carry the exact same key
+      // schema UUID (enabling O(1) Schema.equals short-circuiting on broadcast/side-input hits).
+      SchemaCoder<Row> keyCoder = SchemaCoder.of(checkNotNull(keySchema));
+      keySchema = keyCoder.getSchema();
+
+      // In expanded mode with a single main input, always keep execution map-side (never fall back
+      // to CoGroupByKey) to preserve unbounded streaming broadcast joins, element timestamps, and
+      // non-deterministic composite key support.
+      boolean fuseSingleMain = buildMode == BuildMode.ALLOW_FUSED_BROADCAST && mainCount == 1;
+
+      Map<Integer, PCollectionView<Map<Row, Iterable<Row>>>> sideInputs = Maps.newHashMap();
+      Map<Integer, TupleTag<Row>> indexToTupleTag = Maps.newHashMap();
+      FusedMainInput<?> fusedMainInput = null;
+
+      // Second loop now that keySchema is finalized and UUID-stamped.
+      for (int slot = 0; slot < numInputs; slot++) {
+        String tag = sortedTags.get(slot);
+        PCollection<?> pc = pcsBySlot[slot];
+        FieldAccessDescriptor resolved = resolvedBySlot[slot];
+        boolean restampKey = needsNestedKeyRestamp(keySchemaBySlot[slot], keySchema);
+
+        if (isSideBySlot[slot]) {
+          PCollection<KV<Row, Row>> keyedPCollection =
+              extractKey(pc, pc.getSchema(), keySchema, keyCoder, resolved, restampKey, tag);
           sideInputs.put(
-              keyedTag, keyedPCollection.apply("computeSideInputView" + tag, View.asMultimap()));
+              slot, keyedPCollection.apply("computeSideInputView" + tag, View.asMultimap()));
+        } else if (fuseSingleMain) {
+          fusedMainInput = createFusedMainInput(pc, resolved, slot, restampKey);
         } else {
-          keyedPCollectionTuple = keyedPCollectionTuple.and(keyedTag, keyedPCollection);
+          TupleTag<Row> rowTag = new TupleTag<>(tag);
+          indexToTupleTag.put(slot, rowTag);
+          PCollection<KV<Row, Row>> keyedPCollection =
+              extractKey(pc, pc.getSchema(), keySchema, keyCoder, resolved, restampKey, tag);
+          keyedPCollectionTuple = keyedPCollectionTuple.and(rowTag, keyedPCollection);
         }
       }
       return new JoinInformation(
@@ -425,29 +551,96 @@ public class CoGroup {
           keySchema,
           componentSchemas,
           sortedTags,
-          tagToKeyedTag);
+          indexToTupleTag,
+          fusedMainInput);
     }
 
     private static <T> PCollection<KV<Row, Row>> extractKey(
         PCollection<T> pCollection,
         Schema schema,
         Schema keySchema,
+        SchemaCoder<Row> keyCoder,
         FieldAccessDescriptor keyFields,
+        boolean restampKey,
         String tag) {
+      @Nullable SerializableFunction<T, Row> toRowFn = nonIdentityToRowFunction(pCollection);
+      RowSelectorContainer selectorContainer =
+          new RowSelectorContainer(schema, keyFields, keySchema, true);
       return pCollection
           .apply(
               "extractKey" + tag,
-              ParDo.of(
-                  new DoFn<T, KV<Row, Row>>() {
-                    private RowSelector rowSelector =
-                        new RowSelectorContainer(schema, keyFields, true);
+              ParDo.of(new ExtractKeyDoFn<>(selectorContainer, keySchema, restampKey, toRowFn)))
+          .setCoder(KvCoder.of(keyCoder, SchemaCoder.of(schema)));
+    }
+  }
 
-                    @ProcessElement
-                    public void process(@Element Row row, OutputReceiver<KV<Row, Row>> o) {
-                      o.output(KV.of(rowSelector.select(row), row));
-                    }
-                  }))
-          .setCoder(KvCoder.of(SchemaCoder.of(keySchema), SchemaCoder.of(schema)));
+  /**
+   * Extracts join keys using {@code @Element T} plus explicit {@code toRowFunction} (rather than
+   * {@code @Element Row}) to avoid {@code DoFnSchemaInformation.ConversionFunction} full-row
+   * materialization overhead. {@code toRowFunction == null} iff {@code T} is already {@link Row}.
+   */
+  private static final class ExtractKeyDoFn<T> extends DoFn<T, KV<Row, Row>> {
+    private final RowSelectorContainer selectorContainer;
+    private final Schema keySchema;
+    private final boolean restampKey;
+    private final @Nullable SerializableFunction<T, Row> toRowFunction;
+    private transient @Nullable RowSelector rowSelector;
+
+    ExtractKeyDoFn(
+        RowSelectorContainer selectorContainer,
+        Schema keySchema,
+        boolean restampKey,
+        @Nullable SerializableFunction<T, Row> toRowFunction) {
+      this.selectorContainer = selectorContainer;
+      this.keySchema = keySchema;
+      this.restampKey = restampKey;
+      this.toRowFunction = toRowFunction;
+    }
+
+    @Setup
+    public void setup() {
+      this.rowSelector = selectorContainer.getOrCreateSelector();
+    }
+
+    @ProcessElement
+    public void process(@Element T element, OutputReceiver<KV<Row, Row>> o) {
+      RowSelector selector = this.rowSelector;
+      // Defensive lazy fallback if process() is invoked directly outside a runner @Setup lifecycle.
+      if (selector == null) {
+        selector = selectorContainer.getOrCreateSelector();
+        this.rowSelector = selector;
+      }
+      Row row = toRowFunction != null ? toRowFunction.apply(element) : (Row) element;
+      Row key = selector.select(row);
+      if (restampKey) {
+        key = restampRow(key, keySchema);
+      }
+      o.output(KV.of(key, row));
+    }
+  }
+
+  /**
+   * Wraps each element of a single-input expanded join into a 1-field {@link Row} without compiling
+   * an unused key selector or observing {@link BoundedWindow}.
+   */
+  private static final class SingleInputExpandDoFn<T> extends DoFn<T, Row> {
+    private final @Nullable SerializableFunction<T, Row> toRowFunction;
+    private final Schema outputSchema;
+
+    SingleInputExpandDoFn(
+        @Nullable SerializableFunction<T, Row> toRowFunction, Schema outputSchema) {
+      Preconditions.checkState(
+          outputSchema.getFieldCount() == 1,
+          "SingleInputExpandDoFn requires 1 output field, got %s",
+          outputSchema.getFieldCount());
+      this.toRowFunction = toRowFunction;
+      this.outputSchema = outputSchema;
+    }
+
+    @ProcessElement
+    public void process(@Element T element, OutputReceiver<Row> o) {
+      Row row = toRowFunction != null ? toRowFunction.apply(element) : (Row) element;
+      o.output(Row.attachValues(outputSchema, row));
     }
   }
 
@@ -468,72 +661,127 @@ public class CoGroup {
     }
   }
 
-  @AutoValue
-  public abstract static class Result {
-    abstract Row getKey();
-
-    abstract List<Iterable<Row>> getIterables();
-
-    abstract List<String> getTags();
-
-    abstract JoinArguments getJoinArguments();
-
-    abstract Schema getOutputSchema();
-
-    static Result from(
-        JoinInformation joinInformation,
-        JoinArguments joinArgs,
-        Row key,
-        Schema outputSchema,
-        CoGbkResult coGbkResult,
-        DoFn<?, Row>.ProcessContext processContext) {
-      return from(
-          joinInformation, joinArgs, key, outputSchema, coGbkResult::getAll, processContext);
-    }
-
-    static Result from(
-        JoinInformation joinInformation,
-        JoinArguments joinArgs,
-        Row key,
-        Schema outputSchema,
-        Row leftRow,
-        DoFn<?, Row>.ProcessContext processContext) {
-      return from(
-          joinInformation,
-          joinArgs,
-          key,
-          outputSchema,
-          t -> Lists.newArrayList(leftRow),
-          processContext);
-    }
-
-    private static Result from(
-        JoinInformation joinInformation,
-        JoinArguments joinArgs,
-        Row key,
-        Schema outputSchema,
-        Function<String, Iterable<Row>> leftSideSupplier,
-        DoFn<?, Row>.ProcessContext processContext) {
-      List<Iterable<Row>> fields =
-          Lists.newArrayListWithCapacity(joinInformation.sortedTags.size());
-      List<String> tags = Lists.newArrayListWithCapacity(joinInformation.sortedTags.size());
-
-      for (int i = 0; i < joinInformation.sortedTags.size(); ++i) {
-        String tupleTag = joinInformation.tagToKeyedTag.get(i);
-        PCollectionView<Map<Row, Iterable<Row>>> sideView =
-            joinInformation.sideInputs.get(tupleTag);
-        Iterable<Row> rows =
-            (sideView != null)
-                ? processContext.sideInput(sideView).get(key)
-                : leftSideSupplier.apply(tupleTag);
-        if (rows == null) {
-          rows = Collections::emptyIterator;
-        }
-        fields.add(rows);
-        tags.add(joinInformation.sortedTags.get(i));
+  /**
+   * Returns {@code true} iff {@code sourceSchema} and {@code targetSchema} (known to have
+   * compatible widened types) contain any nested {@link Schema.TypeName#ROW} schema—directly or
+   * inside {@code ARRAY}/{@code ITERABLE}/{@code MAP}/{@code LOGICAL_TYPE}—whose {@link
+   * Schema#equals} differs, requiring recursive re-stamping of extracted key rows so {@link
+   * Row#equals} matches side-input multimap keys.
+   */
+  @VisibleForTesting
+  static boolean needsNestedKeyRestamp(Schema sourceSchema, Schema targetSchema) {
+    int count = Math.min(sourceSchema.getFieldCount(), targetSchema.getFieldCount());
+    for (int i = 0; i < count; i++) {
+      if (fieldTypeNeedsNestedRowRestamp(
+          sourceSchema.getField(i).getType(), targetSchema.getField(i).getType())) {
+        return true;
       }
-      return new AutoValue_CoGroup_Result(key, fields, tags, joinArgs, outputSchema);
     }
+    return false;
+  }
+
+  private static boolean fieldTypeNeedsNestedRowRestamp(FieldType source, FieldType target) {
+    switch (target.getTypeName()) {
+      case ROW:
+        Schema srcRow = source.getRowSchema();
+        Schema tgtRow = target.getRowSchema();
+        return srcRow == null || tgtRow == null || !srcRow.equals(tgtRow);
+      case ARRAY:
+      case ITERABLE:
+        FieldType srcElem = source.getCollectionElementType();
+        FieldType tgtElem = target.getCollectionElementType();
+        return srcElem != null
+            && tgtElem != null
+            && fieldTypeNeedsNestedRowRestamp(srcElem, tgtElem);
+      case MAP:
+        FieldType srcKey = source.getMapKeyType();
+        FieldType tgtKey = target.getMapKeyType();
+        FieldType srcVal = source.getMapValueType();
+        FieldType tgtVal = target.getMapValueType();
+        return (srcKey != null && tgtKey != null && fieldTypeNeedsNestedRowRestamp(srcKey, tgtKey))
+            || (srcVal != null && tgtVal != null && fieldTypeNeedsNestedRowRestamp(srcVal, tgtVal));
+      case LOGICAL_TYPE:
+        FieldType srcBase =
+            source.getLogicalType() != null ? source.getLogicalType().getBaseType() : null;
+        FieldType tgtBase =
+            target.getLogicalType() != null ? target.getLogicalType().getBaseType() : null;
+        return srcBase != null
+            && tgtBase != null
+            && fieldTypeNeedsNestedRowRestamp(srcBase, tgtBase);
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Recursively re-stamps nested {@link Row} schemas inside {@code row} to match {@code
+   * targetSchema} (including rows nested inside containers or {@link LogicalType} representations
+   * such as {@code OneOfType}).
+   */
+  @VisibleForTesting
+  static @Nullable Row restampRow(@Nullable Row row, Schema targetSchema) {
+    if (row == null) {
+      return null;
+    }
+    int n = targetSchema.getFieldCount();
+    @Nullable Object[] out = new Object[n];
+    for (int i = 0; i < n; i++) {
+      out[i] = restampValue(row.getValue(i), targetSchema.getField(i).getType());
+    }
+    return Row.attachValues(targetSchema, out);
+  }
+
+  private static @Nullable Object restampValue(@Nullable Object value, FieldType targetType) {
+    if (value == null) {
+      return null;
+    }
+    switch (targetType.getTypeName()) {
+      case ROW:
+        return restampRow((Row) value, checkNotNull(targetType.getRowSchema()));
+      case ARRAY:
+      case ITERABLE:
+        {
+          FieldType elemType = checkNotNull(targetType.getCollectionElementType());
+          Iterable<?> iter = (Iterable<?>) value;
+          List<@Nullable Object> result =
+              iter instanceof Collection
+                  ? new ArrayList<>(((Collection<?>) iter).size())
+                  : new ArrayList<>();
+          for (Object elem : iter) {
+            result.add(restampValue(elem, elemType));
+          }
+          return result;
+        }
+      case MAP:
+        {
+          FieldType keyType = checkNotNull(targetType.getMapKeyType());
+          FieldType valType = checkNotNull(targetType.getMapValueType());
+          Map<?, ?> map = (Map<?, ?>) value;
+          Map<@Nullable Object, @Nullable Object> result =
+              Maps.newHashMapWithExpectedSize(map.size());
+          for (Map.Entry<?, ?> entry : map.entrySet()) {
+            result.put(
+                restampValue(entry.getKey(), keyType), restampValue(entry.getValue(), valType));
+          }
+          return result;
+        }
+      case LOGICAL_TYPE:
+        {
+          @SuppressWarnings("unchecked")
+          LogicalType<Object, Object> logicalType =
+              (LogicalType<Object, Object>) checkNotNull(targetType.getLogicalType());
+          Object base = logicalType.toBaseType(value);
+          Object restampedBase = restampValue(base, logicalType.getBaseType());
+          return logicalType.toInputType(restampedBase);
+        }
+      default:
+        return value;
+    }
+  }
+
+  /** Schema helpers for CoGroup output construction. */
+  public abstract static class Result {
+    private Result() {}
 
     static Schema getUnexandedOutputSchema(String keyFieldName, JoinInformation joinInformation) {
       Schema.Builder schemaBuilder =
@@ -544,21 +792,12 @@ public class CoGroup {
       return schemaBuilder.build();
     }
 
-    void outputUnexpandedRow(Schema outputSchema, OutputReceiver<Row> o) {
-      List<Object> fields = Lists.newArrayListWithCapacity(getIterables().size() + 1);
-      fields.add(getKey());
-      fields.addAll(getIterables());
-      o.output(Row.withSchema(outputSchema).attachValues(fields));
-    }
-
     static void verifyExpandedArgs(JoinInformation joinInformation, JoinArguments joinArgs) {
-      boolean hasSideInput = false;
+      boolean hasSideInput = !joinInformation.sideInputs.isEmpty();
       boolean allMainInputsOptional = true;
       for (int i = 0; i < joinInformation.sortedTags.size(); ++i) {
-        String tupleTag = joinInformation.tagToKeyedTag.get(i);
-        if (joinInformation.sideInputs.get(tupleTag) != null) {
-          hasSideInput = true;
-        } else if (!joinArgs.getOptionalParticipation(joinInformation.sortedTags.get(i))) {
+        if (!joinInformation.sideInputs.containsKey(i)
+            && !joinArgs.getOptionalParticipation(joinInformation.sortedTags.get(i))) {
           allMainInputsOptional = false;
         }
       }
@@ -582,121 +821,712 @@ public class CoGroup {
       }
       return joinedSchemaBuilder.build();
     }
+  }
 
-    void outputExpandedRows(OutputReceiver<Row> o) {
-      List<Iterable<Row>> allIterables = extractIterables();
-      List<Row> accumulatedRows = Lists.newArrayListWithCapacity(getIterables().size());
-      crossProduct(0, accumulatedRows, allIterables, o);
-    }
-
-    private List<Iterable<Row>> extractIterables() {
-      List<Iterable<Row>> iterables = Lists.newArrayListWithCapacity(getIterables().size());
-      for (int i = 0; i < getIterables().size(); ++i) {
-        Iterable<Row> items = getIterables().get(i);
-        String tag = getTags().get(i);
-
-        if (!items.iterator().hasNext() && getJoinArguments().getOptionalParticipation(tag)) {
-          // If this tag has optional participation, then empty should participate as a
-          // single null.
-          items = () -> NULL_LIST.iterator();
+  /**
+   * Computes slot probe order prioritizing: required main -> required side -> optional main ->
+   * optional side (excluding {@code skipSlot} when {@code >= 0}), so selective misses short-circuit
+   * before probing optional inputs or side inputs.
+   */
+  private static int[] computeProbeOrder(
+      int numInputs,
+      boolean[] isOptional,
+      @Nullable PCollectionView<Map<Row, Iterable<Row>>>[] sideViews,
+      int skipSlot) {
+    int count = skipSlot >= 0 ? numInputs - 1 : numInputs;
+    int[] order = new int[count];
+    int pos = 0;
+    for (int tier = 0; tier < 4; tier++) {
+      boolean wantOptional = tier >= 2;
+      boolean wantSide = (tier & 1) == 1;
+      for (int i = 0; i < numInputs; i++) {
+        if (i == skipSlot) {
+          continue;
         }
-        iterables.add(items);
-      }
-      return iterables;
-    }
-
-    private void crossProduct(
-        int tagIndex,
-        List<Row> accumulatedRows,
-        List<Iterable<Row>> iterables,
-        OutputReceiver<Row> o) {
-      if (tagIndex >= iterables.size()) {
-        return;
-      }
-
-      for (Row row : iterables.get(tagIndex)) {
-        // For every item that joined for the current input, and recurse down to calculate the
-        // list of expanded records.
-        crossProductHelper(tagIndex, accumulatedRows, row, iterables, o);
+        if (isOptional[i] == wantOptional && (sideViews[i] != null) == wantSide) {
+          order[pos++] = i;
+        }
       }
     }
+    return order;
+  }
 
-    private void crossProductHelper(
-        int tagIndex,
-        List<Row> accumulatedRows,
-        Row newRow,
-        List<Iterable<Row>> iterables,
-        OutputReceiver<Row> o) {
-      boolean atBottom = tagIndex == iterables.size() - 1;
-      accumulatedRows.add(newRow);
-      if (atBottom) {
-        // Bottom of recursive call, so output the row we've accumulated.
-        Row row =
-            Row.withSchema(getOutputSchema()).attachValues(Lists.newArrayList(accumulatedRows));
-        o.output(row);
+  /**
+   * Returns an iteration order placing any non-{@link Collection} (lazy/spilled) iterables
+   * outermost so they are streamed once rather than re-iterated per parent tuple. Returns {@code
+   * baseOrder} directly with zero allocation when all iterables are {@link Collection}s.
+   */
+  @VisibleForTesting
+  static int[] buildIterOrder(int[] baseOrder, Iterable<@Nullable Row>[] iterables) {
+    boolean hasLazy = false;
+    for (int slot : baseOrder) {
+      if (!(iterables[slot] instanceof Collection)) {
+        hasLazy = true;
+        break;
+      }
+    }
+    if (!hasLazy) {
+      return baseOrder;
+    }
+    int[] reordered = new int[baseOrder.length];
+    int pos = 0;
+    for (int slot : baseOrder) {
+      if (!(iterables[slot] instanceof Collection)) {
+        reordered[pos++] = slot;
+      }
+    }
+    for (int slot : baseOrder) {
+      if (iterables[slot] instanceof Collection) {
+        reordered[pos++] = slot;
+      }
+    }
+    return reordered;
+  }
+
+  /**
+   * Emits the 2-way Cartesian product of non-empty {@code r0} and {@code r1} with indexed {@link
+   * RandomAccess} loops, singleton fast paths, and lazy-outer orientation when one side is a
+   * non-{@link Collection} iterable.
+   */
+  @VisibleForTesting
+  static void emit2Way(
+      Iterable<@Nullable Row> r0,
+      Iterable<@Nullable Row> r1,
+      Schema outputSchema,
+      OutputReceiver<Row> o) {
+    boolean ra0 = r0 instanceof List && r0 instanceof RandomAccess;
+    boolean ra1 = r1 instanceof List && r1 instanceof RandomAccess;
+    if (ra0 && ra1) {
+      List<@Nullable Row> l0 = (List<@Nullable Row>) r0;
+      List<@Nullable Row> l1 = (List<@Nullable Row>) r1;
+      int n0 = l0.size();
+      int n1 = l1.size();
+      if (n1 == 1) {
+        Row right = l1.get(0);
+        for (int i = 0; i < n0; i++) {
+          o.output(Row.attachValues(outputSchema, l0.get(i), right));
+        }
       } else {
-        crossProduct(tagIndex + 1, accumulatedRows, iterables, o);
+        for (int i = 0; i < n0; i++) {
+          Row left = l0.get(i);
+          for (int j = 0; j < n1; j++) {
+            o.output(Row.attachValues(outputSchema, left, l1.get(j)));
+          }
+        }
       }
-      accumulatedRows.remove(accumulatedRows.size() - 1);
+      return;
+    }
+    if (r0 instanceof Collection && !(r1 instanceof Collection)) {
+      // Stream lazy r1 once on the outside and iterate in-memory r0 on the inside.
+      if (ra0) {
+        List<@Nullable Row> l0 = (List<@Nullable Row>) r0;
+        int n0 = l0.size();
+        for (Row right : r1) {
+          for (int i = 0; i < n0; i++) {
+            o.output(Row.attachValues(outputSchema, l0.get(i), right));
+          }
+        }
+      } else {
+        for (Row right : r1) {
+          for (Row left : r0) {
+            o.output(Row.attachValues(outputSchema, left, right));
+          }
+        }
+      }
+      return;
+    }
+    if (r1 instanceof Collection) {
+      if (ra1) {
+        List<@Nullable Row> l1 = (List<@Nullable Row>) r1;
+        int n1 = l1.size();
+        for (Row left : r0) {
+          for (int j = 0; j < n1; j++) {
+            o.output(Row.attachValues(outputSchema, left, l1.get(j)));
+          }
+        }
+      } else {
+        for (Row left : r0) {
+          for (Row right : r1) {
+            o.output(Row.attachValues(outputSchema, left, right));
+          }
+        }
+      }
+      return;
+    }
+    // Both sides are non-Collection (e.g. spilled TagIterable or lazy side-input views). Peel a
+    // singleton on r1 or r0 so skewed (N x 1) / (1 x N) keys iterate each side only once.
+    Iterator<@Nullable Row> it1 = r1.iterator();
+    Row first1 = it1.next();
+    if (!it1.hasNext()) {
+      for (Row left : r0) {
+        o.output(Row.attachValues(outputSchema, left, first1));
+      }
+      return;
+    }
+    Iterator<@Nullable Row> it0 = r0.iterator();
+    Row first0 = it0.next();
+    o.output(Row.attachValues(outputSchema, first0, first1));
+    while (it1.hasNext()) {
+      o.output(Row.attachValues(outputSchema, first0, it1.next()));
+    }
+    while (it0.hasNext()) {
+      Row left = it0.next();
+      for (Row right : r1) {
+        o.output(Row.attachValues(outputSchema, left, right));
+      }
     }
   }
 
-  static class ConvertCoGbkResult extends DoFn<KV<Row, CoGbkResult>, Row> {
-    private final JoinInformation joinInformation;
-    private final JoinArguments joinArgs;
+  /**
+   * Recursively emits the Cartesian product over {@code iterOrder[depth..]} into {@code buffer}.
+   *
+   * <p>Preconditions: {@code iterOrder.length >= 1}; any fixed slot (such as {@code mainIndex} in
+   * {@link FusedExpandBroadcastJoin}) is already populated in {@code buffer} and omitted from
+   * {@code iterOrder}. {@code buffer.clone()} is required because {@link Row#attachValues} takes
+   * ownership of the backing array without copying.
+   */
+  @VisibleForTesting
+  static void emitCrossProduct(
+      int depth,
+      int[] iterOrder,
+      @Nullable Object[] buffer,
+      Iterable<@Nullable Row>[] iterables,
+      Schema outputSchema,
+      OutputReceiver<Row> o) {
+    int slot = iterOrder[depth];
+    Iterable<@Nullable Row> rows = iterables[slot];
+    boolean atBottom = depth == iterOrder.length - 1;
+    if (rows instanceof List && rows instanceof RandomAccess) {
+      List<@Nullable Row> list = (List<@Nullable Row>) rows;
+      for (int i = 0, n = list.size(); i < n; i++) {
+        buffer[slot] = list.get(i);
+        if (atBottom) {
+          o.output(Row.attachValues(outputSchema, buffer.clone()));
+        } else {
+          emitCrossProduct(depth + 1, iterOrder, buffer, iterables, outputSchema, o);
+        }
+      }
+    } else {
+      for (Row row : rows) {
+        buffer[slot] = row;
+        if (atBottom) {
+          o.output(Row.attachValues(outputSchema, buffer.clone()));
+        } else {
+          emitCrossProduct(depth + 1, iterOrder, buffer, iterables, outputSchema, o);
+        }
+      }
+    }
+  }
+
+  /**
+   * Per-bundle window-scoped cache of resolved side-input multimaps, shared by {@link
+   * ConvertCoGbkResultWithSideInputs} and {@link FusedExpandBroadcastJoin}. Must be {@link
+   * #reset()} in {@code @StartBundle} and {@code @FinishBundle}.
+   */
+  private static final class WindowSideMapCache {
+    private @Nullable BoundedWindow cachedWindow;
+    private @Nullable Map<Row, Iterable<Row>> cachedSingleMap;
+    private @Nullable Map<Row, Iterable<Row>> @Nullable [] cachedSlotMaps;
+
+    void reset() {
+      cachedWindow = null;
+      cachedSingleMap = null;
+      cachedSlotMaps = null;
+    }
+
+    Map<Row, Iterable<Row>> getSingle(
+        BoundedWindow window,
+        PCollectionView<Map<Row, Iterable<Row>>> view,
+        DoFn<?, ?>.ProcessContext c) {
+      Map<Row, Iterable<Row>> map = cachedSingleMap;
+      if (map == null || !sameWindow(cachedWindow, window)) {
+        map = c.sideInput(view);
+        cachedSingleMap = map;
+        cachedWindow = window;
+      }
+      return map;
+    }
+
+    Map<Row, Iterable<Row>> getSlot(
+        int slot,
+        int numInputs,
+        BoundedWindow window,
+        PCollectionView<Map<Row, Iterable<Row>>> view,
+        DoFn<?, ?>.ProcessContext c) {
+      @Nullable Map<Row, Iterable<Row>>[] maps = cachedSlotMaps;
+      if (maps == null) {
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        @Nullable Map<Row, Iterable<Row>>[] allocated = new Map[numInputs];
+        cachedSlotMaps = allocated;
+        cachedWindow = window;
+        maps = allocated;
+      } else if (!sameWindow(cachedWindow, window)) {
+        Arrays.fill(maps, null);
+        cachedWindow = window;
+      }
+      Map<Row, Iterable<Row>> map = maps[slot];
+      if (map == null) {
+        map = c.sideInput(view);
+        maps[slot] = map;
+      }
+      return map;
+    }
+  }
+
+  /**
+   * Shared serializable conversion logic for {@link ConvertCoGbkResult} and {@link
+   * ConvertCoGbkResultWithSideInputs}. Slot indices match {@link JoinInformation#sortedTags} and
+   * {@code outputSchema} field positions (offset {@code +1} for {@link ConvertType#UNEXPANDED}).
+   */
+  static final class CoGbkConverter implements Serializable {
+    final int numInputs;
+    private final @Nullable TupleTag<Row>[] mainTags;
+    private final @Nullable PCollectionView<Map<Row, Iterable<Row>>>[] sideViews;
+    private final boolean[] isOptional;
+    private final int[] probeOrder;
     private final Schema outputSchema;
+    private final boolean unexpanded;
 
     enum ConvertType {
       UNEXPANDED,
       EXPANDED
-    };
+    }
 
-    private ConvertType convertType;
-
-    public ConvertCoGbkResult(
+    CoGbkConverter(
         JoinInformation joinInformation,
         JoinArguments joinArgs,
         ConvertType convertType,
         Schema outputSchema) {
-      this.joinInformation = joinInformation;
-      this.joinArgs = joinArgs;
+      this.numInputs = joinInformation.sortedTags.size();
+      this.unexpanded = convertType == ConvertType.UNEXPANDED;
+      Preconditions.checkState(
+          outputSchema.getFieldCount() == (unexpanded ? numInputs + 1 : numInputs),
+          "Output schema field count %s does not match numInputs %s (unexpanded=%s)",
+          outputSchema.getFieldCount(),
+          numInputs,
+          unexpanded);
+      Preconditions.checkState(
+          unexpanded || numInputs >= 2,
+          "Expanded CoGbkConverter requires at least 2 inputs, got %s",
+          numInputs);
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      @Nullable TupleTag<Row>[] tags = new TupleTag[numInputs];
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      @Nullable PCollectionView<Map<Row, Iterable<Row>>>[] views = new PCollectionView[numInputs];
+      this.mainTags = tags;
+      this.sideViews = views;
+      this.isOptional = unexpanded ? EMPTY_BOOLEANS : new boolean[numInputs];
+      for (int i = 0; i < numInputs; i++) {
+        PCollectionView<Map<Row, Iterable<Row>>> sideView = joinInformation.sideInputs.get(i);
+        TupleTag<Row> mainTag = joinInformation.indexToTupleTag.get(i);
+        Preconditions.checkState(
+            (sideView != null) ^ (mainTag != null),
+            "Slot %s must be backed by exactly one of sideView or mainTag",
+            i);
+        this.sideViews[i] = sideView;
+        this.mainTags[i] = mainTag;
+        if (!unexpanded) {
+          this.isOptional[i] = joinArgs.getOptionalParticipation(joinInformation.sortedTags.get(i));
+        }
+      }
+      this.probeOrder =
+          unexpanded ? EMPTY_INTS : computeProbeOrder(numInputs, isOptional, sideViews, -1);
       this.outputSchema = outputSchema;
-      this.convertType = convertType;
+    }
+
+    private @Nullable Iterable<@Nullable Row> fetchSlot(
+        int slot,
+        Row key,
+        CoGbkResult coGbk,
+        @Nullable WindowSideMapCache sideMapCache,
+        @Nullable BoundedWindow window,
+        DoFn<KV<Row, CoGbkResult>, Row>.@Nullable ProcessContext c) {
+      PCollectionView<Map<Row, Iterable<Row>>> sideView = sideViews[slot];
+      if (sideView != null) {
+        return checkNotNull(sideMapCache)
+            .getSlot(slot, numInputs, checkNotNull(window), sideView, checkNotNull(c))
+            .get(key);
+      }
+      return coGbk.getAll(checkNotNull(mainTags[slot]));
+    }
+
+    void process(
+        Row key,
+        CoGbkResult coGbk,
+        @Nullable WindowSideMapCache sideMapCache,
+        @Nullable BoundedWindow window,
+        DoFn<KV<Row, CoGbkResult>, Row>.@Nullable ProcessContext c,
+        OutputReceiver<Row> o) {
+      if (unexpanded) {
+        processUnexpanded(key, coGbk, sideMapCache, window, c, o);
+      } else if (numInputs == 2) {
+        processExpanded2Way(key, coGbk, sideMapCache, window, c, o);
+      } else {
+        processExpandedNWay(key, coGbk, sideMapCache, window, c, o);
+      }
+    }
+
+    private void processUnexpanded(
+        Row key,
+        CoGbkResult coGbk,
+        @Nullable WindowSideMapCache sideMapCache,
+        @Nullable BoundedWindow window,
+        DoFn<KV<Row, CoGbkResult>, Row>.@Nullable ProcessContext c,
+        OutputReceiver<Row> o) {
+      Object[] fields = new Object[numInputs + 1];
+      fields[0] = key;
+      for (int i = 0; i < numInputs; i++) {
+        Iterable<@Nullable Row> rows = fetchSlot(i, key, coGbk, sideMapCache, window, c);
+        fields[i + 1] = rows != null ? rows : Collections.emptyList();
+      }
+      o.output(Row.attachValues(outputSchema, fields));
+    }
+
+    private void processExpanded2Way(
+        Row key,
+        CoGbkResult coGbk,
+        @Nullable WindowSideMapCache sideMapCache,
+        @Nullable BoundedWindow window,
+        DoFn<KV<Row, CoGbkResult>, Row>.@Nullable ProcessContext c,
+        OutputReceiver<Row> o) {
+      int firstSlot = probeOrder[0];
+      int secondSlot = probeOrder[1];
+      Iterable<@Nullable Row> rFirst = fetchSlot(firstSlot, key, coGbk, sideMapCache, window, c);
+      if (isNullOrEmpty(rFirst)) {
+        if (!isOptional[firstSlot]) {
+          return;
+        }
+        rFirst = NULL_LIST;
+      }
+      Iterable<@Nullable Row> rSecond = fetchSlot(secondSlot, key, coGbk, sideMapCache, window, c);
+      if (isNullOrEmpty(rSecond)) {
+        if (!isOptional[secondSlot]) {
+          return;
+        }
+        rSecond = NULL_LIST;
+      }
+      Iterable<@Nullable Row> r0 = firstSlot == 0 ? rFirst : rSecond;
+      Iterable<@Nullable Row> r1 = firstSlot == 0 ? rSecond : rFirst;
+      emit2Way(r0, r1, outputSchema, o);
+    }
+
+    private void processExpandedNWay(
+        Row key,
+        CoGbkResult coGbk,
+        @Nullable WindowSideMapCache sideMapCache,
+        @Nullable BoundedWindow window,
+        DoFn<KV<Row, CoGbkResult>, Row>.@Nullable ProcessContext c,
+        OutputReceiver<Row> o) {
+      // Probe the highest-priority (required main/side) slot before allocating iterables[].
+      int firstSlot = probeOrder[0];
+      Iterable<@Nullable Row> firstRows = fetchSlot(firstSlot, key, coGbk, sideMapCache, window, c);
+      if (isNullOrEmpty(firstRows)) {
+        if (!isOptional[firstSlot]) {
+          return;
+        }
+        firstRows = NULL_LIST;
+      }
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      Iterable<@Nullable Row>[] iterables = new Iterable[numInputs];
+      iterables[firstSlot] = firstRows;
+      for (int p = 1; p < probeOrder.length; p++) {
+        int slot = probeOrder[p];
+        Iterable<@Nullable Row> rows = fetchSlot(slot, key, coGbk, sideMapCache, window, c);
+        if (isNullOrEmpty(rows)) {
+          if (!isOptional[slot]) {
+            return;
+          }
+          rows = NULL_LIST;
+        }
+        iterables[slot] = rows;
+      }
+      int[] iterOrder = buildIterOrder(probeOrder, iterables);
+      @Nullable Object[] buffer = new Object[numInputs];
+      emitCrossProduct(0, iterOrder, buffer, iterables, outputSchema, o);
+    }
+  }
+
+  /**
+   * {@link CoGbkResult} conversion {@link DoFn} for joins without side inputs. Intentionally omits
+   * {@link BoundedWindow} and {@link DoFn.ProcessContext} parameters so runners do not force window
+   * explosion on sliding-window joins or wrap per-element contexts.
+   */
+  static final class ConvertCoGbkResult extends DoFn<KV<Row, CoGbkResult>, Row> {
+    private final CoGbkConverter converter;
+
+    ConvertCoGbkResult(CoGbkConverter converter) {
+      this.converter = converter;
+    }
+
+    @ProcessElement
+    public void process(@Element KV<Row, CoGbkResult> element, OutputReceiver<Row> o) {
+      converter.process(element.getKey(), element.getValue(), null, null, null, o);
+    }
+  }
+
+  /**
+   * {@link CoGbkResult} conversion {@link DoFn} for mixed main + side-input joins, caching resolved
+   * side-input maps per {@link BoundedWindow} for the duration of each bundle.
+   */
+  static final class ConvertCoGbkResultWithSideInputs extends DoFn<KV<Row, CoGbkResult>, Row> {
+    private final CoGbkConverter converter;
+    private transient @Nullable WindowSideMapCache sideMapCache;
+
+    ConvertCoGbkResultWithSideInputs(CoGbkConverter converter) {
+      this.converter = converter;
+    }
+
+    @StartBundle
+    public void startBundle() {
+      if (sideMapCache != null) {
+        sideMapCache.reset();
+      }
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      if (sideMapCache != null) {
+        sideMapCache.reset();
+      }
     }
 
     @ProcessElement
     public void process(
-        @Element KV<Row, CoGbkResult> element, ProcessContext c, OutputReceiver<Row> o) {
-      Result result =
-          Result.from(
-              joinInformation, joinArgs, element.getKey(), outputSchema, element.getValue(), c);
-      if (convertType == ConvertType.UNEXPANDED) {
-        result.outputUnexpandedRow(outputSchema, o);
-      } else {
-        result.outputExpandedRows(o);
+        @Element KV<Row, CoGbkResult> element,
+        BoundedWindow window,
+        ProcessContext c,
+        OutputReceiver<Row> o) {
+      WindowSideMapCache cache = sideMapCache;
+      if (cache == null) {
+        cache = new WindowSideMapCache();
+        sideMapCache = cache;
       }
+      converter.process(element.getKey(), element.getValue(), cache, window, c, o);
     }
   }
 
-  static class ExpandRowResult extends DoFn<KV<Row, Row>, Row> {
-    private final JoinInformation joinInformation;
-    private final JoinArguments joinArgs;
+  /**
+   * Fused single-main-input broadcast join {@link DoFn} that extracts the join key directly from
+   * each input element (using {@code @Element T} plus explicit {@code toRowFunction} to avoid
+   * {@code DoFnSchemaInformation} overhead) without an extra {@code extractKey} {@code ParDo},
+   * {@code KV} allocation, or {@code CoGroupByKey} shuffle.
+   *
+   * <p>Caches resolved side-input maps per {@link BoundedWindow} across elements in a bundle
+   * (cleared in {@code @StartBundle} and {@code @FinishBundle}).
+   */
+  static final class FusedExpandBroadcastJoin<T> extends DoFn<T, Row> {
+    private final int numInputs;
+    private final int mainIndex;
+    private final Schema keySchema;
+    private final boolean restampKey;
+    private final RowSelectorContainer keySelectorContainer;
+    private final @Nullable SerializableFunction<T, Row> toRowFunction;
+    private final @Nullable PCollectionView<Map<Row, Iterable<Row>>>[] sideViews;
+    private final boolean[] isOptional;
+    private final int[] probeOrder;
     private final Schema outputSchema;
+    private transient @Nullable RowSelector keySelector;
+    private transient @Nullable WindowSideMapCache sideMapCache;
 
-    public ExpandRowResult(
-        JoinInformation joinInformation, JoinArguments joinArgs, Schema outputSchema) {
-      this.joinInformation = joinInformation;
-      this.joinArgs = joinArgs;
+    FusedExpandBroadcastJoin(
+        JoinInformation joinInformation,
+        JoinArguments joinArgs,
+        Schema mainSchema,
+        FieldAccessDescriptor keyFields,
+        int mainIndex,
+        boolean restampKey,
+        @Nullable SerializableFunction<T, Row> toRowFunction,
+        Schema outputSchema) {
+      this.numInputs = joinInformation.sortedTags.size();
+      this.mainIndex = mainIndex;
+      Preconditions.checkState(
+          numInputs >= 2 && mainIndex >= 0 && mainIndex < numInputs,
+          "Invalid FusedExpandBroadcastJoin configuration: numInputs=%s, mainIndex=%s",
+          numInputs,
+          mainIndex);
+      Preconditions.checkState(
+          outputSchema.getFieldCount() == numInputs,
+          "Output schema field count %s does not match numInputs %s",
+          outputSchema.getFieldCount(),
+          numInputs);
+      this.keySchema = joinInformation.keySchema;
+      this.restampKey = restampKey;
+      this.keySelectorContainer =
+          new RowSelectorContainer(mainSchema, keyFields, this.keySchema, true);
+      this.toRowFunction = toRowFunction;
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      @Nullable PCollectionView<Map<Row, Iterable<Row>>>[] views = new PCollectionView[numInputs];
+      this.sideViews = views;
+      this.isOptional = new boolean[numInputs];
+      for (int i = 0; i < numInputs; i++) {
+        String tag = joinInformation.sortedTags.get(i);
+        this.isOptional[i] = joinArgs.getOptionalParticipation(tag);
+        if (i != mainIndex) {
+          PCollectionView<Map<Row, Iterable<Row>>> view = joinInformation.sideInputs.get(i);
+          Preconditions.checkState(view != null, "Missing side input view for slot %s", i);
+          this.sideViews[i] = view;
+        }
+      }
+      this.probeOrder = computeProbeOrder(numInputs, isOptional, sideViews, mainIndex);
       this.outputSchema = outputSchema;
     }
 
-    @ProcessElement
-    public void process(@Element KV<Row, Row> element, ProcessContext c, OutputReceiver<Row> o) {
-      Result result =
-          Result.from(
-              joinInformation, joinArgs, element.getKey(), outputSchema, element.getValue(), c);
-      result.outputExpandedRows(o);
+    @Setup
+    public void setup() {
+      this.keySelector = keySelectorContainer.getOrCreateSelector();
     }
+
+    @StartBundle
+    public void startBundle() {
+      if (sideMapCache != null) {
+        sideMapCache.reset();
+      }
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      if (sideMapCache != null) {
+        sideMapCache.reset();
+      }
+    }
+
+    private WindowSideMapCache getOrCreateCache() {
+      WindowSideMapCache cache = sideMapCache;
+      if (cache == null) {
+        cache = new WindowSideMapCache();
+        sideMapCache = cache;
+      }
+      return cache;
+    }
+
+    @ProcessElement
+    public void process(
+        @Element T element, BoundedWindow window, ProcessContext c, OutputReceiver<Row> o) {
+      Row mainRow = toRowFunction != null ? toRowFunction.apply(element) : (Row) element;
+      RowSelector selector = this.keySelector;
+      // Defensive lazy fallback if process() is invoked directly outside a runner @Setup lifecycle.
+      if (selector == null) {
+        selector = keySelectorContainer.getOrCreateSelector();
+        this.keySelector = selector;
+      }
+      Row key = selector.select(mainRow);
+      if (restampKey) {
+        key = restampRow(key, keySchema);
+      }
+
+      if (numInputs == 2) {
+        process2Way(mainRow, key, window, c, o);
+      } else {
+        processNWay(mainRow, key, window, c, o);
+      }
+    }
+
+    private void process2Way(
+        Row mainRow, Row key, BoundedWindow window, ProcessContext c, OutputReceiver<Row> o) {
+      int sideIdx = 1 - mainIndex;
+      Map<Row, Iterable<Row>> sideMap =
+          getOrCreateCache().getSingle(window, checkNotNull(sideViews[sideIdx]), c);
+      Iterable<Row> matches = sideMap.get(key);
+      if (matches == null) {
+        emitOptional2Way(mainRow, sideIdx, o);
+        return;
+      }
+      if (matches instanceof List && matches instanceof RandomAccess) {
+        List<Row> list = (List<Row>) matches;
+        int n = list.size();
+        if (n == 0) {
+          emitOptional2Way(mainRow, sideIdx, o);
+          return;
+        }
+        if (mainIndex == 0) {
+          for (int i = 0; i < n; i++) {
+            o.output(Row.attachValues(outputSchema, mainRow, list.get(i)));
+          }
+        } else {
+          for (int i = 0; i < n; i++) {
+            o.output(Row.attachValues(outputSchema, list.get(i), mainRow));
+          }
+        }
+        return;
+      }
+      // Single iterator pass: avoids redundant isEmpty() iterator creation on lazy side-input
+      // views (e.g. MultimapSideInput / IsmMultimapView).
+      Iterator<Row> it = matches.iterator();
+      if (!it.hasNext()) {
+        emitOptional2Way(mainRow, sideIdx, o);
+        return;
+      }
+      if (mainIndex == 0) {
+        do {
+          o.output(Row.attachValues(outputSchema, mainRow, it.next()));
+        } while (it.hasNext());
+      } else {
+        do {
+          o.output(Row.attachValues(outputSchema, it.next(), mainRow));
+        } while (it.hasNext());
+      }
+    }
+
+    private void emitOptional2Way(Row mainRow, int sideIdx, OutputReceiver<Row> o) {
+      if (!isOptional[sideIdx]) {
+        return;
+      }
+      if (mainIndex == 0) {
+        o.output(Row.attachValues(outputSchema, mainRow, null));
+      } else {
+        o.output(Row.attachValues(outputSchema, null, mainRow));
+      }
+    }
+
+    private void processNWay(
+        Row mainRow, Row key, BoundedWindow window, ProcessContext c, OutputReceiver<Row> o) {
+      WindowSideMapCache cache = getOrCreateCache();
+      int firstSlot = probeOrder[0];
+      Iterable<@Nullable Row> firstMatches =
+          cache
+              .getSlot(firstSlot, numInputs, window, checkNotNull(sideViews[firstSlot]), c)
+              .get(key);
+      if (isNullOrEmpty(firstMatches)) {
+        if (!isOptional[firstSlot]) {
+          return;
+        }
+        firstMatches = NULL_LIST;
+      }
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      Iterable<@Nullable Row>[] iterables = new Iterable[numInputs];
+      iterables[firstSlot] = firstMatches;
+      for (int p = 1; p < probeOrder.length; p++) {
+        int slot = probeOrder[p];
+        Iterable<@Nullable Row> matches =
+            cache.getSlot(slot, numInputs, window, checkNotNull(sideViews[slot]), c).get(key);
+        if (isNullOrEmpty(matches)) {
+          if (!isOptional[slot]) {
+            return;
+          }
+          matches = NULL_LIST;
+        }
+        iterables[slot] = matches;
+      }
+      int[] iterOrder = buildIterOrder(probeOrder, iterables);
+      @Nullable Object[] buffer = new Object[numInputs];
+      buffer[mainIndex] = mainRow;
+      emitCrossProduct(0, iterOrder, buffer, iterables, outputSchema, o);
+    }
+  }
+
+  private static ParDo.SingleOutput<KV<Row, CoGbkResult>, Row> createCoGbkParDo(
+      JoinInformation joinInformation,
+      JoinArguments joinArgs,
+      ConvertType convertType,
+      Schema outputSchema) {
+    CoGbkConverter converter =
+        new CoGbkConverter(joinInformation, joinArgs, convertType, outputSchema);
+    Collection<PCollectionView<Map<Row, Iterable<Row>>>> views =
+        joinInformation.sideInputs.values();
+    if (views.isEmpty()) {
+      return ParDo.of(new ConvertCoGbkResult(converter));
+    }
+    return ParDo.of(new ConvertCoGbkResultWithSideInputs(converter)).withSideInputs(views);
   }
 
   /** The implementing PTransform. */
@@ -744,19 +1574,16 @@ public class CoGroup {
 
       JoinInformation joinInformation =
           JoinInformation.from(
-              input, joinArgs::getFieldAccessDescriptor, joinArgs::getSideInputSource);
+              input,
+              joinArgs::getFieldAccessDescriptor,
+              joinArgs::getSideInputSource,
+              JoinInformation.BuildMode.CO_GROUP_BY_KEY);
 
-      Collection<PCollectionView<Map<Row, Iterable<Row>>>> views =
-          joinInformation.sideInputs.values();
       Schema outputSchema = Result.getUnexandedOutputSchema(keyFieldName, joinInformation);
       return joinInformation
           .keyedPCollectionTuple
           .apply("CoGroupByKey", CoGroupByKey.create())
-          .apply(
-              ParDo.of(
-                      new ConvertCoGbkResult(
-                          joinInformation, joinArgs, ConvertType.UNEXPANDED, outputSchema))
-                  .withSideInputs(views))
+          .apply(createCoGbkParDo(joinInformation, joinArgs, ConvertType.UNEXPANDED, outputSchema))
           .setRowSchema(outputSchema);
     }
   }
@@ -787,34 +1614,26 @@ public class CoGroup {
 
       JoinInformation joinInformation =
           JoinInformation.from(
-              input, joinArgs::getFieldAccessDescriptor, joinArgs::getSideInputSource);
+              input,
+              joinArgs::getFieldAccessDescriptor,
+              joinArgs::getSideInputSource,
+              JoinInformation.BuildMode.ALLOW_FUSED_BROADCAST);
 
       Result.verifyExpandedArgs(joinInformation, joinArgs);
       Schema outputSchema = Result.getExpandedOutputSchema(joinInformation, joinArgs);
-      Collection<PCollectionView<Map<Row, Iterable<Row>>>> views =
-          joinInformation.sideInputs.values();
 
       PCollection<Row> expanded;
-      if (joinInformation.keyedPCollectionTuple.getKeyedCollections().size() > 1) {
+      if (joinInformation.fusedMainInput != null) {
+        expanded =
+            joinInformation.fusedMainInput.applyExpanded(joinInformation, joinArgs, outputSchema);
+      } else {
         expanded =
             joinInformation
                 .keyedPCollectionTuple
                 .apply("CoGroupByKey", CoGroupByKey.create())
                 .apply(
-                    ParDo.of(
-                            new ConvertCoGbkResult(
-                                joinInformation, joinArgs, ConvertType.EXPANDED, outputSchema))
-                        .withSideInputs(views));
-      } else {
-        TaggedKeyedPCollection<Row, Row> tpc =
-            (TaggedKeyedPCollection<Row, Row>)
-                Iterables.getOnlyElement(
-                    joinInformation.keyedPCollectionTuple.getKeyedCollections());
-        expanded =
-            tpc.getCollection()
-                .apply(
-                    ParDo.of(new ExpandRowResult(joinInformation, joinArgs, outputSchema))
-                        .withSideInputs(views));
+                    createCoGbkParDo(
+                        joinInformation, joinArgs, ConvertType.EXPANDED, outputSchema));
       }
       return expanded.setRowSchema(outputSchema);
     }
