@@ -83,6 +83,15 @@ public class WindmillStateCache implements StatusDataProvider {
   /** Target megabytes per Guava segment when {@link #ENABLE_SIZED_SEGMENTS_EXPERIMENT} is set. */
   public static final String MB_PER_SEGMENT_EXPERIMENT = "windmill_state_cache_mb_per_segment";
 
+  /**
+   * Experiment carrying {@code is_new_key} emptiness forward across work items while a key remains
+   * cached on this worker with an unchanged cache token (default off). Honored only by cache
+   * backends that support tracked-key metadata (it is a no-op on the default Guava backend, where
+   * sentinel entries would share the LRU with live windows).
+   */
+  public static final String ENABLE_TRACKED_NEW_KEYS_EXPERIMENT =
+      "enable_windmill_tracked_new_keys";
+
   static final long DEFAULT_MB_PER_SEGMENT = 16L;
   private static final int DEFAULT_HEAP_SAMPLE_SIZE = 256;
 
@@ -115,6 +124,7 @@ public class WindmillStateCache implements StatusDataProvider {
   private final boolean supportMapViaMultimap;
   private final boolean enableWriteElision;
   private final boolean enableCacheHygiene;
+  private final boolean enableTrackedNewKeys;
   private final long defaultMaxCachedEntryBytes;
   private final boolean enableHistogram;
   private final LongAdder cellHits = new LongAdder();
@@ -128,6 +138,7 @@ public class WindmillStateCache implements StatusDataProvider {
       boolean enableCacheHygiene,
       boolean enableSizedSegments,
       long mbPerSegment,
+      boolean enableTrackedNewKeys,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     this.workerCacheBytes = sizeMb * MEGABYTES;
@@ -135,6 +146,7 @@ public class WindmillStateCache implements StatusDataProvider {
     this.enableHistogram = enableHistogram;
     this.enableWriteElision = enableWriteElision;
     this.enableCacheHygiene = enableCacheHygiene;
+    this.enableTrackedNewKeys = enableTrackedNewKeys;
     int processors = Runtime.getRuntime().availableProcessors();
     int keyIndexConcurrencyLevel = Math.max(STATE_CACHE_CONCURRENCY_LEVEL, processors);
     int stateCacheConcurrencyLevel;
@@ -178,6 +190,8 @@ public class WindmillStateCache implements StatusDataProvider {
 
     Builder setMbPerSegment(long mbPerSegment);
 
+    Builder setEnableTrackedNewKeys(boolean enableTrackedNewKeys);
+
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
     Builder setEnableHistogram(boolean enableHistogram);
@@ -192,8 +206,13 @@ public class WindmillStateCache implements StatusDataProvider {
         .setEnableCacheHygiene(true)
         .setEnableSizedSegments(false)
         .setMbPerSegment(DEFAULT_MB_PER_SEGMENT)
+        .setEnableTrackedNewKeys(false)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
+  }
+
+  boolean isTrackedNewKeysEnabled() {
+    return enableTrackedNewKeys;
   }
 
   public void setMaxCachedEntryBytesOverride(long limit) {
@@ -544,8 +563,13 @@ public class WindmillStateCache implements StatusDataProvider {
      * in use at a time and that access to it is synchronized or single-threaded.
      */
     public ForKey forKey(WindmillComputationKey computationKey, long cacheToken, long workToken) {
+      return forKey(computationKey, cacheToken, workToken, false);
+    }
+
+    public ForKey forKey(
+        WindmillComputationKey computationKey, long cacheToken, long workToken, boolean isNewKey) {
       ForKey forKey = keyIndex.get(computationKey);
-      if (forKey == null || !forKey.updateTokens(cacheToken, workToken)) {
+      if (isNewKey || forKey == null || !forKey.updateTokens(cacheToken, workToken)) {
         forKey = new ForKey(computationKey, cacheToken, workToken);
         // We prefer this implementation to using compute because that is implemented similarly for
         // ConcurrentHashMap with the downside of it performing inserts for unchanged existing
@@ -693,6 +717,20 @@ public class WindmillStateCache implements StatusDataProvider {
       dirtyEntries.add(id);
     }
 
+    boolean isTrackedKey() {
+      return false;
+    }
+
+    /**
+     * Returns {@code true} if an uncached cell in {@code namespace} is guaranteed empty in Windmill
+     * because this key arrived with {@code is_new_key} and has remained tracked without losing
+     * completeness for {@code namespace}. Always returns {@code false} on the default Guava
+     * backend.
+     */
+    boolean isMissingCellKnownEmpty(StateNamespace namespace) {
+      return false;
+    }
+
     private @Nullable StateCacheEntry lookupEntry(StateId id) {
       @Nullable StateCacheEntry entry = localCache.get(id);
       if (entry == null) {
@@ -747,9 +785,23 @@ public class WindmillStateCache implements StatusDataProvider {
 
     /**
      * Removes a previously cached state cell from this namespace's {@link StateCacheEntry} so its
-     * weight is immediately reclaimed on {@link #persist()}.
+     * weight is immediately reclaimed on {@link #persist()}. Conservatively assumes the cell may
+     * still be non-empty in Windmill.
      */
     void remove(StateNamespace namespace, InternedByteString encodedAddress) {
+      remove(namespace, encodedAddress, false);
+    }
+
+    /**
+     * Removes a previously cached state cell from this namespace's {@link StateCacheEntry}.
+     * Backends supporting tracked-key emptiness use {@code isKnownEmptyInBackend == false} to
+     * downgrade the namespace's completeness even when the cell was never cached; ignored by the
+     * default Guava backend.
+     */
+    void remove(
+        StateNamespace namespace,
+        InternedByteString encodedAddress,
+        boolean isKnownEmptyInBackend) {
       StateId id = new StateId(forKey, stateFamily, namespace);
       @Nullable StateCacheEntry entry = lookupEntry(id);
       if (entry == null) {

@@ -75,7 +75,8 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
 
     WindmillBag<AccumT> bag = (WindmillBag<AccumT>) cache.get(namespace, encodeKey);
     if (bag == null) {
-      bag = new WindmillBag<>(namespace, encodeKey, stateFamily, accumCoder, isNewKey);
+      boolean knownEmpty = isNewKey || cache.isMissingCellKnownEmpty(namespace);
+      bag = new WindmillBag<>(namespace, encodeKey, stateFamily, accumCoder, knownEmpty);
     }
     this.bag = bag;
     this.combineFn = combineFn;

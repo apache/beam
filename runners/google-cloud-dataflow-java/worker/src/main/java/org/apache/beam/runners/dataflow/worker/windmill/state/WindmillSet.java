@@ -35,6 +35,11 @@ public class WindmillSet<K> extends SimpleWindmillState implements SetState<K> {
   }
 
   @Override
+  boolean isKnownEmptyInBackend() {
+    return windmillMap.isKnownEmptyInBackend();
+  }
+
+  @Override
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     return windmillMap.persistDirectly(cache);

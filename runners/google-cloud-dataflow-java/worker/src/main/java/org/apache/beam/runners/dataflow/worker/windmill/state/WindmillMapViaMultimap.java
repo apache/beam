@@ -38,6 +38,11 @@ public class WindmillMapViaMultimap<KeyT, ValueT> extends AbstractWindmillMap<Ke
   }
 
   @Override
+  boolean isKnownEmptyInBackend() {
+    return multimap.isKnownEmptyInBackend();
+  }
+
+  @Override
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     return multimap.persistDirectly(cache);

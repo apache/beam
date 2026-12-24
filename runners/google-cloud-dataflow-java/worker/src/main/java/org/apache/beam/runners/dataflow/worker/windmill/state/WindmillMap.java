@@ -62,6 +62,8 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
   private final Set<K> localRemovals = Sets.newHashSet();
   private boolean complete;
   private boolean cleared = false;
+  // Reflects persisted backend emptiness only (updated at construction and in persistDirectly).
+  private boolean knownEmptyInBackend;
 
   WindmillMap(
       StateNamespace namespace,
@@ -76,6 +78,12 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     this.keyCoder = keyCoder;
     this.valueCoder = valueCoder;
     this.complete = isNewKey;
+    this.knownEmptyInBackend = isNewKey;
+  }
+
+  @Override
+  boolean isKnownEmptyInBackend() {
+    return knownEmptyInBackend;
   }
 
   private K userKeyFromProtoKey(ByteString tag) throws IOException {
@@ -95,6 +103,7 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
     if (!cleared && localAdditions.isEmpty() && localRemovals.isEmpty()) {
+      knownEmptyInBackend = complete && cachedValues.isEmpty();
       // No changes, so return directly.
       return Windmill.WorkItemCommitRequest.newBuilder().buildPartial();
     }
@@ -136,6 +145,7 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
     }
     negativeCache.addAll(localRemovals);
     localRemovals.clear();
+    knownEmptyInBackend = complete && cachedValues.isEmpty();
 
     // TODO(reuvenlax): We should store in the cache parameter, as that would enable caching the
     // map

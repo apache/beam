@@ -695,6 +695,9 @@ public final class StreamingDataflowWorker {
                 ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
             .setMbPerSegment(parseMbPerSegment(options))
+            .setEnableTrackedNewKeys(
+                ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT))
             .setMaxCachedEntryBytes(options.getMaxWindmillStateCacheEntryBytes())
             .setEnableHistogram(
                 !ExperimentalOptions.hasExperiment(
@@ -960,6 +963,9 @@ public final class StreamingDataflowWorker {
                 ExperimentalOptions.hasExperiment(
                     options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
             .setMbPerSegment(parseMbPerSegment(options))
+            .setEnableTrackedNewKeys(
+                ExperimentalOptions.hasExperiment(
+                    options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT))
             .build();
     ComputationConfig.Fetcher configFetcher =
         options.isEnableStreamingEngine()
