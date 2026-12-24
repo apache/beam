@@ -20,6 +20,7 @@ package org.apache.beam.fn.harness.stream;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import java.util.List;
 import org.apache.beam.sdk.fn.channel.ManagedChannelFactory;
@@ -27,11 +28,7 @@ import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
 import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.CallOptions;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Channel;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientCall;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientInterceptor;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.MethodDescriptor;
 
 /**
  * Configures paired {@link ManagedChannelFactory} and {@link OutboundObserverFactory} instances for
@@ -39,13 +36,10 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.MethodDescriptor;
  */
 @AutoValue
 public abstract class HarnessStreamFactories {
-  /**
-   * Maximum gRPC {@code onReadyThreshold} in bytes (1 GiB). Capped below {@link Integer#MAX_VALUE}
-   * because gRPC tracks queued outbound bytes in a signed 32-bit {@code int} ({@code
-   * AbstractStream.TransportState.numSentBytesQueued}), which would overflow if a large message
-   * pushed queued bytes past {@link Integer#MAX_VALUE}.
-   */
-  static final int MAX_ON_READY_THRESHOLD_BYTES = 1 << 30;
+  /** Default solely-reserved outbound buffer per stream (1 MiB). */
+  @VisibleForTesting
+  static final long PER_STREAM_RESERVED_BYTES =
+      OutboundMemoryPool.DEFAULT_PER_STREAM_RESERVED_BYTES;
 
   /**
    * A paired {@link ManagedChannelFactory} and {@link OutboundObserverFactory} for a single stream
@@ -158,33 +152,11 @@ public abstract class HarnessStreamFactories {
           baseChannelFactory, HarnessStreamObserverFactories.fromOptions(options));
     }
     if (outboundBufferSizeBytes > 0) {
-      int onReadyThresholdBytes = clampOnReadyThresholdBytes(outboundBufferSizeBytes);
+      OutboundMemoryPool memoryPool = new OutboundMemoryPool(outboundBufferSizeBytes);
       return StreamFactory.create(
-          baseChannelFactory.withInterceptors(
-              ImmutableList.of(new OnReadyThresholdInterceptor(onReadyThresholdBytes))),
+          baseChannelFactory.withInterceptors(ImmutableList.of(memoryPool.newInterceptor())),
           OutboundObserverFactory.clientDirectWithMaxMessagesBeforeCheck(0));
     }
     return StreamFactory.create(baseChannelFactory, OutboundObserverFactory.clientDirect());
-  }
-
-  static int clampOnReadyThresholdBytes(long outboundBufferSizeBytes) {
-    return (int) Math.min(outboundBufferSizeBytes, MAX_ON_READY_THRESHOLD_BYTES);
-  }
-
-  private static final class OnReadyThresholdInterceptor implements ClientInterceptor {
-    private final int onReadyThresholdBytes;
-
-    private OnReadyThresholdInterceptor(int onReadyThresholdBytes) {
-      this.onReadyThresholdBytes = onReadyThresholdBytes;
-    }
-
-    @Override
-    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
-        MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
-      if (!method.getType().clientSendsOneMessage() && callOptions.getOnReadyThreshold() == null) {
-        callOptions = callOptions.withOnReadyThreshold(onReadyThresholdBytes);
-      }
-      return next.newCall(method, callOptions);
-    }
   }
 }
