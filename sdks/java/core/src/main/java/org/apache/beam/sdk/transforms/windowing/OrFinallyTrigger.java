@@ -54,14 +54,14 @@ public class OrFinallyTrigger extends Trigger {
   @Override
   public Instant getWatermarkThatGuaranteesFiring(BoundedWindow window) {
     // This trigger fires once either the trigger or the until trigger fires.
-    Instant actualDeadline = subTriggers.get(ACTUAL).getWatermarkThatGuaranteesFiring(window);
-    Instant untilDeadline = subTriggers.get(UNTIL).getWatermarkThatGuaranteesFiring(window);
+    Instant actualDeadline = subTriggers().get(ACTUAL).getWatermarkThatGuaranteesFiring(window);
+    Instant untilDeadline = subTriggers().get(UNTIL).getWatermarkThatGuaranteesFiring(window);
     return actualDeadline.isBefore(untilDeadline) ? actualDeadline : untilDeadline;
   }
 
   @Override
   public boolean mayFinish() {
-    return subTriggers.get(ACTUAL).mayFinish() || subTriggers.get(UNTIL).mayFinish();
+    return subTriggers().get(ACTUAL).mayFinish() || subTriggers().get(UNTIL).mayFinish();
   }
 
   @Override
@@ -81,6 +81,6 @@ public class OrFinallyTrigger extends Trigger {
 
   @Override
   public String toString() {
-    return String.format("%s.orFinally(%s)", subTriggers.get(ACTUAL), subTriggers.get(UNTIL));
+    return String.format("%s.orFinally(%s)", subTriggers().get(ACTUAL), subTriggers().get(UNTIL));
   }
 }

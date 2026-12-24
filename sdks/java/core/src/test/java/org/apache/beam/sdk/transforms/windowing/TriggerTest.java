@@ -22,7 +22,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -51,6 +53,37 @@ public class TriggerTest {
     assertFalse(
         new Trigger1(Arrays.asList(new Trigger1(null)))
             .isCompatible(new Trigger1(Arrays.asList(new Trigger2(null)))));
+  }
+
+  @Test
+  public void testGetContinuationTriggerWithNullSubTriggers() {
+    AtomicReference<List<Trigger>> received = new AtomicReference<>();
+    Trigger trigger =
+        new Trigger(null) {
+          @Override
+          protected Trigger getContinuationTrigger(List<Trigger> continuationTriggers) {
+            received.set(continuationTriggers);
+            return this;
+          }
+
+          @Override
+          public Instant getWatermarkThatGuaranteesFiring(BoundedWindow window) {
+            return null;
+          }
+
+          @Override
+          public boolean mayFinish() {
+            return false;
+          }
+
+          @Override
+          public <OutputT> OutputT accept(TriggerVisitor<OutputT> visitor) {
+            return null;
+          }
+        };
+
+    assertEquals(trigger, trigger.getContinuationTrigger());
+    assertEquals(Collections.emptyList(), received.get());
   }
 
   private static class Trigger1 extends Trigger {
