@@ -33,6 +33,7 @@ import uuid
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from queue import Empty
 from typing import Any
 from typing import Optional
 from typing import Union
@@ -499,7 +500,27 @@ class RunInferenceBaseTest(unittest.TestCase):
     proc = ctx.Process(target=_run_shared_pid_in_sibling, args=(tag, queue))
     proc.start()
     try:
-      child_pid, child_load_pid, child_infer_pid = queue.get(timeout=120)
+      deadline = time.monotonic() + 120
+      while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          self.fail(
+              'Timed out waiting for sibling process result '
+              f'(alive={proc.is_alive()}, exitcode={proc.exitcode})')
+        try:
+          child_pid, child_load_pid, child_infer_pid = queue.get(
+              timeout=min(1.0, remaining))
+          break
+        except Empty:
+          if not proc.is_alive():
+            try:
+              child_pid, child_load_pid, child_infer_pid = queue.get(
+                  timeout=1.0)
+              break
+            except Empty:
+              self.fail(
+                  'Sibling process exited before reporting result '
+                  f'(exitcode={proc.exitcode})')
       proc.join(timeout=60)
     finally:
       if proc.is_alive():
