@@ -390,10 +390,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 &lt;h1 id="apache-spark-runner-roadmap">Apache Spark Runner Roadmap&lt;/h1>
-&lt;p>&lt;em>Last updated on Aug 2026.&lt;/em>&lt;/p>
+&lt;p>&lt;em>Last updated on Dec 2026.&lt;/em>&lt;/p>
 &lt;h2 id="spark-4">Spark 4&lt;/h2>
 &lt;p>Support for Spark 4 in Beam&amp;rsquo;s Spark runner is ongoing.&lt;/p>
 &lt;p>As of Beam 2.74.0, Spark 4 is supported by Classic Spark runner in batch mode.&lt;/p>
+&lt;p>As of Beam 2.79.0, the Structured Streaming runner on Spark 4 also runs streaming pipelines, verified by a streaming ValidatesRunner suite. Side inputs over unbounded PCollections, splittable DoFn, processing time timers, merging windows and triggers other than the default are not supported in streaming yet.&lt;/p>
 &lt;p>As of Spark 4, DStream API is deprecated and community interest is around Structured Streaming. We are working on improving the Structured Streaming support in Beam&amp;rsquo;s Spark runner, this includes&lt;/p>
 &lt;ul>
 &lt;li>Complete streaming support for Spark 4 based on Structured Streaming&lt;/li>
