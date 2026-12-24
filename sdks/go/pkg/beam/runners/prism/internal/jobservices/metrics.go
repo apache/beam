@@ -708,7 +708,8 @@ func histogramNumBuckets(opts *pipepb.HistogramValue_BucketOptions) (int, bool) 
 		}
 		return int(bt.Linear.GetNumberOfBuckets()), true
 	case *pipepb.HistogramValue_BucketOptions_Exponential:
-		if bt.Exponential == nil || bt.Exponential.GetNumberOfBuckets() <= 0 {
+		if bt.Exponential == nil || bt.Exponential.GetNumberOfBuckets() <= 0 ||
+			bt.Exponential.GetScale() < -3 || bt.Exponential.GetScale() > 3 {
 			return 0, false
 		}
 		return int(bt.Exponential.GetNumberOfBuckets()), true
@@ -761,6 +762,10 @@ func (m *histogramInt64) accumulate(pyld []byte) error {
 		slog.Warn("ignoring histogram update with bucket counts exceeding number of buckets")
 		return nil
 	}
+	if incoming.GetCount() < 0 || slices.ContainsFunc(inCounts, func(c int64) bool { return c < 0 }) {
+		slog.Warn("ignoring histogram update with negative counts")
+		return nil
+	}
 	if m.bucketOptions == nil {
 		m.bucketOptions = proto.Clone(opts).(*pipepb.HistogramValue_BucketOptions)
 	} else if !bucketOptionsEqual(m.bucketOptions, opts) {
@@ -780,13 +785,12 @@ func (m *histogramInt64) accumulate(pyld []byte) error {
 }
 
 func (m *histogramInt64) toProto(key metricKey) *pipepb.MonitoringInfo {
-	var opts *pipepb.HistogramValue_BucketOptions
-	if m.bucketOptions != nil {
-		opts = proto.Clone(m.bucketOptions).(*pipepb.HistogramValue_BucketOptions)
+	if m.bucketOptions == nil {
+		return nil
 	}
 	pb := &pipepb.HistogramValue{
 		Count:         proto.Int64(m.count),
-		BucketOptions: opts,
+		BucketOptions: proto.Clone(m.bucketOptions).(*pipepb.HistogramValue_BucketOptions),
 		BucketCounts:  slices.Clone(m.bucketCounts),
 	}
 	pyld, err := proto.MarshalOptions{Deterministic: true}.Marshal(pb)
@@ -964,6 +968,9 @@ func (m *metricsStore) accumulatePayload(d durability, key metricKey, payload []
 	if err := a.accumulate(payload); err != nil {
 		panic(fmt.Sprintf("error decoding metrics %v: %+v\n\t%+v :%v", key.Urn(), key, a, err))
 	}
+	if h, ok := a.(*histogramInt64); ok && h.bucketOptions == nil {
+		return nil, false
+	}
 	accums[key] = a
 	return a, true
 }
@@ -1021,9 +1028,11 @@ func (m *metricsStore) ContributeFinalMetrics(payloads *fnpb.ProcessBundleRespon
 func (m *metricsStore) Results(d durability) []*pipepb.MonitoringInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	infos := make([]*pipepb.MonitoringInfo, 0, len(m.accums))
+	infos := make([]*pipepb.MonitoringInfo, 0, len(m.accums[d]))
 	for key, accum := range m.accums[d] {
-		infos = append(infos, accum.toProto(key))
+		if info := accum.toProto(key); info != nil {
+			infos = append(infos, info)
+		}
 	}
 	return infos
 }

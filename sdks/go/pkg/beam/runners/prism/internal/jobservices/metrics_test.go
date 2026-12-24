@@ -621,7 +621,7 @@ func Test_metricsStore_HistogramTentativeVsCommitted(t *testing.T) {
 	second := mustMarshal(t, histVal(5, opts, 0, 2, 3, 0))
 	mismatched := mustMarshal(t, histVal(9, linearBuckets(0, 20, 4), 9, 0, 0, 0))
 
-	for _, p := range [][]byte{first, second} {
+	for _, p := range [][]byte{first, second, mustMarshal(t, &pipepb.HistogramValue{}), mustMarshal(t, histVal(9, nil, 9))} {
 		ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"h": p}})
 	}
 	assertSingleMetric(t, &ms, tentative, histVal(5, opts, 0, 2, 3, 0))
@@ -723,14 +723,22 @@ func Test_metricsStore_HistogramEdgeCases(t *testing.T) {
 				histVal(1, linearBuckets(0, math.NaN(), 4), 1),
 				histVal(1, linearBuckets(math.Inf(1), 10, 4), 1),
 				histVal(1, exponentialBuckets(1, 0), 1),
+				histVal(1, exponentialBuckets(-4, 3), 1),
+				histVal(1, exponentialBuckets(4, 3), 1),
+				histVal(-1, linZero, 0),
+				histVal(1, linZero, 2, -1),
 				histVal(5, linZero, 1, 1, 1, 1, 1),
 				validLin,
 				&pipepb.HistogramValue{},
 				histVal(7, nil, 1, 1, 1, 1, 3),
 				histVal(6, linZero, 1, 1, 1, 1, 2),
+				histVal(-1, linZero, 1),
+				histVal(1, linZero, 0, -1),
 			},
 			want: validLin,
 		},
+		{name: "expMinScaleAccepted", updates: []proto.Message{histVal(2, exponentialBuckets(-3, 3), 1, 1)}, want: histVal(2, exponentialBuckets(-3, 3), 1, 1)},
+		{name: "expMaxScaleAccepted", updates: []proto.Message{histVal(2, exponentialBuckets(3, 3), 1, 1)}, want: histVal(2, exponentialBuckets(3, 3), 1, 1)},
 		{name: "linearThenExponentialMismatch", updates: []proto.Message{validLin, validExp}, want: validLin},
 		{name: "exponentialThenLinearMismatch", updates: []proto.Message{validExp, validLin}, want: validExp},
 		{name: "linearExplicitZeroThenUnsetStart", updates: []proto.Message{histVal(2, linZero, 1, 1), histVal(3, linUnset, 0, 1, 2)}, want: histVal(5, linZero, 1, 2, 2)},
@@ -744,4 +752,31 @@ func Test_metricsStore_HistogramEdgeCases(t *testing.T) {
 			assertAccumulated(t, pipepb.MonitoringInfoSpecs_USER_HISTOGRAM, tc.want, tc.updates...)
 		})
 	}
+
+	t.Run("onlyEmptyOrInvalidEmitsNothing", func(t *testing.T) {
+		ms := metricsStore{}
+		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+			MonitoringInfo: map[string]*pipepb.MonitoringInfo{"h": makeInfo(pipepb.MonitoringInfoSpecs_USER_HISTOGRAM)},
+		})
+		for _, msg := range []proto.Message{
+			&pipepb.HistogramValue{},
+			&pipepb.HistogramValue{BucketOptions: &pipepb.HistogramValue_BucketOptions{}},
+			histVal(5, nil, 1),
+			histVal(1, exponentialBuckets(4, 3), 1),
+			histVal(-1, linZero, 1),
+		} {
+			b := mustMarshal(t, msg)
+			ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{MonitoringData: map[string][]byte{"h": b}})
+			ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{MonitoringData: map[string][]byte{"h": b}})
+		}
+		if got := ms.Results(tentative); len(got) != 0 {
+			t.Fatalf("Results(tentative) = %v, want empty", got)
+		}
+		if got := ms.Results(committed); len(got) != 0 {
+			t.Fatalf("Results(committed) = %v, want empty", got)
+		}
+		if got := (&histogramInt64{}).toProto(userMetricKey{}); got != nil {
+			t.Fatalf("uninitialized histogramInt64.toProto() = %v, want nil", got)
+		}
+	})
 }
