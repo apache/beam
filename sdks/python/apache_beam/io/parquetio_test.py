@@ -70,6 +70,15 @@ except ImportError:
   ARROW_MAJOR_VERSION = 0
 
 
+def _typed_identity_dofn(element_type):
+  @with_output_types(element_type)
+  class _Identity(beam.DoFn):
+    def process(self, element):
+      yield element
+
+  return _Identity()
+
+
 @unittest.skipIf(pa is None, "PyArrow is not installed.")
 @pytest.mark.uses_pyarrow
 class TestParquet(unittest.TestCase):
@@ -472,11 +481,6 @@ class TestParquet(unittest.TestCase):
         ('id', int), ('tags', Optional[list[address_type]])
     ])
 
-    @with_output_types(element_type)
-    class _Identity(beam.DoFn):
-      def process(self, element):
-        yield element
-
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'tmp_filename')
       rows = [
@@ -488,7 +492,7 @@ class TestParquet(unittest.TestCase):
         _ = (
             p
             | Create(rows)
-            | beam.ParDo(_Identity())
+            | beam.ParDo(_typed_identity_dofn(element_type))
             | WriteToParquet(path, num_shards=1, shard_name_template=''))
 
       table = pq.read_table(path)
@@ -517,11 +521,6 @@ class TestParquet(unittest.TestCase):
         ('id', int), ('addrs', dict[str, address_type])
     ])
 
-    @with_output_types(element_type)
-    class _Identity(beam.DoFn):
-      def process(self, element):
-        yield element
-
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'tmp_filename')
       rows = [
@@ -532,7 +531,7 @@ class TestParquet(unittest.TestCase):
         _ = (
             p
             | Create(rows)
-            | beam.ParDo(_Identity())
+            | beam.ParDo(_typed_identity_dofn(element_type))
             | WriteToParquet(path, num_shards=1, shard_name_template=''))
 
       table = pq.read_table(path)
