@@ -32,10 +32,13 @@ import org.apache.beam.runners.core.StateTags;
 import org.apache.beam.runners.dataflow.worker.WindmillComputationKey;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItemCommitRequest;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
+import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.joda.time.Instant;
@@ -334,5 +337,70 @@ public class WindmillStateWriteElisionTest {
     assertEquals(1, c.getValueUpdatesCount());
     assertEquals(1, c.getBagUpdatesCount());
     assertThat(backend.getValues().keySet(), containsInAnyOrder());
+  }
+
+  @Test
+  public void testCombiningReadOnlyDoesNotWrite() {
+    StateTag<CombiningState<Integer, int[], Integer>> tag =
+        StateTags.combiningValueFromInputInternal("sum", VarIntCoder.of(), Sum.ofIntegers());
+    // Reading an empty combining cell sends nothing and stays isEmpty() == true.
+    WindmillStateInternals<String> s1 = next(true);
+    CombiningState<Integer, int[], Integer> c1 = s1.state(NS, tag);
+    assertEquals(Integer.valueOf(0), c1.read());
+    assertEquals(Integer.valueOf(0), c1.read());
+    assertTrue(c1.isEmpty().read());
+    assertEquals(0, commit(s1).getBagUpdatesCount());
+    assertTrue(backend.getBags().isEmpty());
+
+    // Add once -> writes 1 accumulator.
+    WindmillStateInternals<String> s2 = next(false);
+    s2.state(NS, tag).add(10);
+    assertEquals(1, commit(s2).getBagUpdatesCount());
+
+    // Read-only (twice) on single-accumulator bag -> sends nothing, no double-merge.
+    WindmillStateInternals<String> s3 = next(false);
+    CombiningState<Integer, int[], Integer> c3 = s3.state(NS, tag);
+    assertEquals(Integer.valueOf(10), c3.read());
+    assertEquals(Integer.valueOf(10), c3.read());
+    assertFalse(c3.isEmpty().read());
+    assertEquals(0, commit(s3).getBagUpdatesCount());
+
+    // Read then add -> rewrites compacted sum.
+    WindmillStateInternals<String> s4 = next(false);
+    CombiningState<Integer, int[], Integer> c4 = s4.state(NS, tag);
+    assertEquals(Integer.valueOf(10), c4.read());
+    c4.add(5);
+    assertEquals(Integer.valueOf(15), c4.read());
+    WorkItemCommitRequest req4 = commit(s4);
+    assertEquals(1, req4.getBagUpdatesCount());
+    assertTrue(req4.getBagUpdates(0).getDeleteAll());
+    assertEquals(1, req4.getBagUpdates(0).getValuesCount());
+
+    // Blind-append a second accumulator from a cold cache -> reading compacts once, next read
+    // sends nothing.
+    WindmillStateInternals.COMPACT_NOW.set(() -> false);
+    try {
+      cacheToken++;
+      WindmillStateInternals<String> s5 = next(false);
+      s5.state(NS, tag).add(7);
+      WorkItemCommitRequest req5 = commit(s5);
+      assertEquals(1, req5.getBagUpdatesCount());
+      assertFalse(req5.getBagUpdates(0).getDeleteAll());
+
+      WindmillStateInternals<String> s6 = next(false);
+      CombiningState<Integer, int[], Integer> c6 = s6.state(NS, tag);
+      assertEquals(Integer.valueOf(22), c6.read());
+      assertEquals(Integer.valueOf(22), c6.read());
+      WorkItemCommitRequest req6 = commit(s6);
+      assertEquals(1, req6.getBagUpdatesCount());
+      assertTrue(req6.getBagUpdates(0).getDeleteAll());
+      assertEquals(1, req6.getBagUpdates(0).getValuesCount());
+
+      WindmillStateInternals<String> s7 = next(false);
+      assertEquals(Integer.valueOf(22), s7.state(NS, tag).read());
+      assertEquals(0, commit(s7).getBagUpdatesCount());
+    } finally {
+      WindmillStateInternals.COMPACT_NOW.remove();
+    }
   }
 }

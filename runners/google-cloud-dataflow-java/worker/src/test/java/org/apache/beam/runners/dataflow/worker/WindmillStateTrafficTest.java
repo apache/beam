@@ -401,9 +401,7 @@ public class WindmillStateTrafficTest {
     r2.persist();
     WorkItemCommitRequest c2 = persistAndApply(s2);
     assertEquals(0, backend.getRecordedRequests().size());
-    assertThat(
-        mutationSummaries(c2),
-        containsInAnyOrder("B_ADD:udelayed", "B_ADD:ubuf", "B_DEL:udelayed"));
+    assertThat(mutationSummaries(c2), containsInAnyOrder("B_ADD:ubuf"));
 
     // Early firing 1 (cold): baseline takes 2 rounds (trigger decision, then emit).
     evictCache();
@@ -641,8 +639,8 @@ public class WindmillStateTrafficTest {
     sb1.clear();
     WorkItemCommitRequest c = persistAndApply(s2);
     assertEquals(1, backend.getRecordedRequests().size());
-    // Deletes of known-empty v1/b1/c1 are elided (1.1, 1.2); c1 read-rewrite remains until 1.3.
-    assertThat(mutationSummaries(c), containsInAnyOrder("B_ADD:uc1"));
+    // Deletes of known-empty v1/b1/c1 and read-only c1 rewrite are all elided (1.1-1.3).
+    assertTrue(mutationSummaries(c).isEmpty());
   }
 
   @Test

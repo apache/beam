@@ -3235,7 +3235,8 @@ public class WindmillStateInternalsTest {
 
     assertThat(value.isEmpty().read(), Matchers.is(true));
     assertThat(value.read(), Matchers.is(Sum.ofIntegers().identity()));
-    assertThat(value.isEmpty().read(), Matchers.is(false));
+    // Reading an empty combining state no longer marks a local addition (matches InMemory).
+    assertThat(value.isEmpty().read(), Matchers.is(true));
 
     // Shouldn't need to read from windmill for this.
     Mockito.verifyNoInteractions(mockReader);
