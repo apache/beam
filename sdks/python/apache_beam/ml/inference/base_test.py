@@ -491,14 +491,17 @@ class RunInferenceBaseTest(unittest.TestCase):
         dofn._model.all_models()[0].get_auto_proxy_object(),
         multi_process_shared._SingletonProxy)
     # A sibling process still shares the owning worker's model over the proxy.
+    # Spawning the sibling imports base_test -> base -> model_manager (which
+    # imports torch and scipy when ML deps are installed), so both startup and
+    # interpreter teardown can exceed 30s / 10s under concurrent xdist load.
     ctx = multiprocessing.get_context('spawn')
     queue = ctx.Queue()
     proc = ctx.Process(target=_run_shared_pid_in_sibling, args=(tag, queue))
     proc.start()
     try:
-      child_pid, child_load_pid, child_infer_pid = queue.get(timeout=30)
+      child_pid, child_load_pid, child_infer_pid = queue.get(timeout=120)
+      proc.join(timeout=60)
     finally:
-      proc.join(timeout=10)
       if proc.is_alive():
         proc.terminate()
         proc.join(timeout=5)
