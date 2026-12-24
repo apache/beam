@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.apache.beam.fn.harness.control.ExecutionStateSampler.ExecutionState;
@@ -911,16 +912,34 @@ public class ExecutionStateSamplerTest {
 
   @Test
   public void testConcurrentStartResetAndSampling() throws Exception {
+    Thread testThread = Thread.currentThread();
+    AtomicLong clockMillis = new AtomicLong(1_000L);
+    AtomicInteger sampleTicks = new AtomicInteger();
+    CountDownLatch samplingStarted = new CountDownLatch(1);
+    MillisProvider clock =
+        () -> {
+          Thread current = Thread.currentThread();
+          if (!current.equals(testThread)
+              && !current.getName().startsWith("sampler-test-worker-")) {
+            sampleTicks.incrementAndGet();
+            samplingStarted.countDown();
+          }
+          return clockMillis.addAndGet(5L);
+        };
     ExecutionStateSampler sampler =
         new ExecutionStateSampler(
-            PipelineOptionsFactory.fromArgs("--experiments=state_sampling_period_millis=5")
+            PipelineOptionsFactory.fromArgs("--experiments=state_sampling_period_millis=1")
                 .create(),
-            System::currentTimeMillis,
+            clock,
             mockOnTimeoutExceededCallback);
-    int numThreads = 16;
-    int iterations = 500;
-    ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+    int numThreads = 8;
+    int iterations = 100;
+    AtomicInteger workerId = new AtomicInteger();
+    ExecutorService executor =
+        Executors.newFixedThreadPool(
+            numThreads, r -> new Thread(r, "sampler-test-worker-" + workerId.incrementAndGet()));
     try {
+      assertTrue(samplingStarted.await(10, TimeUnit.SECONDS));
       List<Future<?>> futures = new ArrayList<>(numThreads);
       for (int t = 0; t < numThreads; t++) {
         final int threadId = t;
@@ -935,15 +954,41 @@ public class ExecutionStateSamplerTest {
                           "unique-" + threadId,
                           "process");
                   Map<String, ByteString> monitoringData = new HashMap<>();
+                  int ticksAtStart = sampleTicks.get();
                   for (int i = 0; i < iterations; i++) {
                     tracker.start("bundle-" + threadId + "-" + i);
                     state.activate();
+                    if (i % 10 == 0) {
+                      try {
+                        Thread.sleep(2);
+                      } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                      }
+                    }
                     state.deactivate();
                     monitoringData.clear();
                     tracker.updateFinalMonitoringData(monitoringData);
+                    if (monitoringData.containsKey("short-" + threadId)) {
+                      long reported =
+                          MonitoringInfoEncodings.decodeInt64Counter(
+                              monitoringData.get("short-" + threadId));
+                      assertTrue("Reported msecs must be non-negative", reported >= 0L);
+                    }
                     tracker.reset();
                     assertNull(tracker.getStatus());
+
+                    // Immediately after reset, an idle bundle must not inherit prior sampled msecs.
+                    monitoringData.clear();
+                    tracker.updateFinalMonitoringData(monitoringData);
+                    if (monitoringData.containsKey("short-" + threadId)) {
+                      assertEquals(
+                          0L,
+                          MonitoringInfoEncodings.decodeInt64Counter(
+                              monitoringData.get("short-" + threadId)));
+                    }
                   }
+                  assertThat(sampleTicks.get(), greaterThan(ticksAtStart));
                 }));
       }
       for (Future<?> future : futures) {
@@ -952,6 +997,71 @@ public class ExecutionStateSamplerTest {
     } finally {
       sampler.stop();
       executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testResetClearsSampledMsecsWithoutPriorMonitoringUpdate() throws Exception {
+    Thread testThread = Thread.currentThread();
+    CountDownLatch waitTillActive = new CountDownLatch(1);
+    CountDownLatch waitForSample = new CountDownLatch(1);
+    CountDownLatch waitTillReset = new CountDownLatch(1);
+    ExecutionStateSampler sampler =
+        new ExecutionStateSampler(
+            PipelineOptionsFactory.fromArgs("--experiments=state_sampling_period_millis=5")
+                .create(),
+            new MillisProvider() {
+              private long currentTime = 1_000L;
+              private int sampleCall = 0;
+
+              @Override
+              public long getMillis() {
+                if (Thread.currentThread().equals(testThread)) {
+                  return currentTime;
+                }
+                try {
+                  if (sampleCall == 0) {
+                    sampleCall++;
+                    return currentTime;
+                  } else if (sampleCall == 1) {
+                    waitTillActive.await();
+                    sampleCall++;
+                    currentTime += 250L;
+                    return currentTime;
+                  } else {
+                    waitForSample.countDown();
+                    waitTillReset.await();
+                    return currentTime;
+                  }
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  return currentTime;
+                }
+              }
+            },
+            mockOnTimeoutExceededCallback);
+    try {
+      ExecutionStateTracker tracker = sampler.create();
+      ExecutionState state =
+          tracker.create("shortId", "ptransformId", "ptransformIdName", "process");
+
+      // Bundle 1: gets sampled, then reset WITHOUT calling updateFinalMonitoringData().
+      tracker.start("bundle1");
+      state.activate();
+      waitTillActive.countDown();
+      assertTrue(waitForSample.await(10, TimeUnit.SECONDS));
+      state.deactivate();
+      tracker.reset();
+
+      // Bundle 2: untouched state must report 0 msecs, not the 250ms sampled during bundle 1.
+      Map<String, ByteString> bundle2Data = new HashMap<>();
+      tracker.updateFinalMonitoringData(bundle2Data);
+      assertEquals(0L, MonitoringInfoEncodings.decodeInt64Counter(bundle2Data.get("shortId")));
+      waitTillReset.countDown();
+    } finally {
+      waitTillActive.countDown();
+      waitTillReset.countDown();
+      sampler.stop();
     }
   }
 

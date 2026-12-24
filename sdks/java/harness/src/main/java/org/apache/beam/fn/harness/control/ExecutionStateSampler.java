@@ -386,7 +386,7 @@ public class ExecutionStateSampler {
      */
     private synchronized Optional<String> takeSample(
         long currentTimeMillis, long millisSinceLastSample) {
-      if (!active) {
+      if (!active || currentTimeMillis < startTimeMillis.get()) {
         return Optional.empty();
       }
       ExecutionStateImpl currentExecutionState = currentStateLazy.get();
@@ -524,10 +524,10 @@ public class ExecutionStateSampler {
       // Read by the ExecutionStateSampler, written by the bundle processing thread frequently.
       private final AtomicLong lazyMsecs;
 
-      private volatile boolean hasReportedValue;
-
       @GuardedBy("this")
-      private long lastReportedValue;
+      private boolean hasReportedValue;
+
+      private volatile long lastReportedValue;
 
       // Read and written by the bundle processing thread frequently.
       private @Nullable ExecutionStateImpl previousState;
@@ -573,7 +573,7 @@ public class ExecutionStateSampler {
       }
 
       public void reset() {
-        if (hasReportedValue) {
+        if (lazyMsecs.get() != 0 || lastReportedValue != 0) {
           synchronized (this) {
             msecs = 0;
             lazyMsecs.set(0);

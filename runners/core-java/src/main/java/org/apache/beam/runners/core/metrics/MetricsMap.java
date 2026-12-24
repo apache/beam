@@ -37,6 +37,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 })
 public class MetricsMap<K, T> implements Serializable {
 
+  private static final long serialVersionUID = 4624967753995263458L;
+
   /** Interface for creating instances to populate the {@link MetricsMap}. */
   public interface Factory<K, T> extends Serializable {
     /**

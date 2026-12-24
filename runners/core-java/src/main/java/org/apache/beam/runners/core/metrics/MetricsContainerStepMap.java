@@ -51,6 +51,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class MetricsContainerStepMap implements Serializable {
 
+  private static final long serialVersionUID = -3624832627502683926L;
+
   private final Map<String, MetricsContainerImpl> metricsContainers;
   private MetricsContainerImpl unboundContainer = new MetricsContainerImpl(null);
 
@@ -82,8 +84,8 @@ public class MetricsContainerStepMap implements Serializable {
         container = metricsContainers.get(stepName);
         if (container == null) {
           container = new MetricsContainerImpl(stepName);
-          metricsContainers.put(stepName, container);
           cachedContainers = null;
+          metricsContainers.put(stepName, container);
         }
       }
     }
