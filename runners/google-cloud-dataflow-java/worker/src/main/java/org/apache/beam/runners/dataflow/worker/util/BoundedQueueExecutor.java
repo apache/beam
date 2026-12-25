@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.Monitor;
 import com.google.common.util.concurrent.Monitor.Guard;
 import java.util.ArrayList;
@@ -37,12 +38,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.concurrent.GuardedBy;
 import org.apache.beam.runners.dataflow.worker.streaming.BoundedQueueExecutorWorkHandle;
 import org.apache.beam.runners.dataflow.worker.streaming.ExecutableWork;
 import org.apache.beam.runners.dataflow.worker.streaming.FailedWorkHandler;
 import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * An executor for executing work on windmill items.
@@ -53,9 +57,19 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * the queue grows too large.
  */
 public class BoundedQueueExecutor {
+  private static final Logger LOG = LoggerFactory.getLogger(BoundedQueueExecutor.class);
+  private static final long REJECTED_RESERVATION_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
 
   private final ThreadPoolExecutor executor;
-  private final long maximumBytesOutstanding;
+  private volatile long targetBytesOutstanding;
+  private volatile long hardMaxBytesOutstanding;
+
+  @GuardedBy("this")
+  private double hardItemLimitFactor;
+
+  private final AtomicLong rejectedReservations = new AtomicLong();
+  private final AtomicLong nextRejectedReservationLogNanos = new AtomicLong(System.nanoTime());
+  private volatile Runnable onCountersDecremented = () -> {};
 
   // Used to guard writes to elementsOutstanding and bytesOutstanding.
   private final Monitor monitor;
@@ -75,9 +89,17 @@ public class BoundedQueueExecutor {
   private final Object decrementQueueDrainLock = new Object();
   private final AtomicBoolean isDecrementBatchPending = new AtomicBoolean(false);
   private final AtomicInteger elementsOutstanding = new AtomicInteger();
-  private long bytesOutstanding = 0;
+  private final AtomicLong bytesOutstanding = new AtomicLong();
 
-  private volatile int maximumElementsOutstanding;
+  private volatile int targetElementsOutstanding;
+  private volatile int hardMaxElementsOutstanding;
+
+  // The elements target is the larger of these two.
+  @GuardedBy("this")
+  private int requestedTargetElementsOutstanding;
+
+  @GuardedBy("this")
+  private int minTargetElementsOutstanding;
 
   @GuardedBy("this")
   private int activeCount;
@@ -100,11 +122,29 @@ public class BoundedQueueExecutor {
       int initialMaximumPoolSize,
       long keepAliveTime,
       TimeUnit unit,
-      int maximumElementsOutstanding,
-      long maximumBytesOutstanding,
+      int targetElementsOutstanding,
+      long targetBytesOutstanding,
+      double hardItemLimitFactor,
+      double hardByteLimitFactor,
       ThreadFactory threadFactory,
       boolean useFairMonitor,
       boolean multiKeyBundleEnabled) {
+    checkArgument(
+        targetElementsOutstanding > 0,
+        "targetElementsOutstanding (%s) must be > 0",
+        targetElementsOutstanding);
+    checkArgument(
+        targetBytesOutstanding > 0,
+        "targetBytesOutstanding (%s) must be > 0",
+        targetBytesOutstanding);
+    checkArgument(
+        Double.isFinite(hardItemLimitFactor) && hardItemLimitFactor >= 1,
+        "hardItemLimitFactor (%s) must be finite and >= 1",
+        hardItemLimitFactor);
+    checkArgument(
+        Double.isFinite(hardByteLimitFactor) && hardByteLimitFactor >= 1,
+        "hardByteLimitFactor (%s) must be finite and >= 1",
+        hardByteLimitFactor);
     this.keyGroupWorkIndex = multiKeyBundleEnabled ? new KeyGroupWorkIndex() : null;
     this.maximumPoolSize = initialMaximumPoolSize;
     monitor = new Monitor(useFairMonitor);
@@ -139,8 +179,123 @@ public class BoundedQueueExecutor {
           }
         };
     executor.allowCoreThreadTimeOut(true);
-    this.maximumElementsOutstanding = maximumElementsOutstanding;
-    this.maximumBytesOutstanding = maximumBytesOutstanding;
+    this.hardItemLimitFactor = hardItemLimitFactor;
+    this.requestedTargetElementsOutstanding = targetElementsOutstanding;
+    this.targetElementsOutstanding = targetElementsOutstanding;
+    this.targetBytesOutstanding = targetBytesOutstanding;
+    this.hardMaxElementsOutstanding =
+        Ints.saturatedCast((long) (targetElementsOutstanding * hardItemLimitFactor));
+    this.hardMaxBytesOutstanding = computeHardMaxBytes(targetBytesOutstanding, hardByteLimitFactor);
+  }
+
+  /**
+   * Attempts to reserve space for work without blocking the calling thread, marking the work as
+   * reserved if it was admitted.
+   *
+   * <p>Checks against the hard limits so that work arriving above target capacity is admitted to
+   * absorb transient in-flight skew and retries, while dropping work when the hard limit is
+   * reached.
+   *
+   * @return true if budget was reserved, false if rejected due to hard capacity limits.
+   */
+  public boolean tryReserve(ExecutableWork work) {
+    long workBytes = work.work().getSerializedWorkItemSize();
+    monitor.enter();
+    try {
+      if (elementsOutstanding.get() == 0
+          || (hardMaxBytesAvailable() >= workBytes
+              && elementsOutstanding.get() < hardMaxElementsOutstanding())) {
+        elementsOutstanding.incrementAndGet();
+        bytesOutstanding.addAndGet(workBytes);
+        work.markReserved();
+        return true;
+      }
+    } finally {
+      monitor.leave();
+    }
+    recordRejectedReservation();
+    return false;
+  }
+
+  private void recordRejectedReservation() {
+    long rejected = rejectedReservations.incrementAndGet();
+    long now = System.nanoTime();
+    long nextLog = nextRejectedReservationLogNanos.get();
+    if (now - nextLog >= 0
+        && nextRejectedReservationLogNanos.compareAndSet(
+            nextLog, now + REJECTED_RESERVATION_LOG_INTERVAL_NANOS)) {
+      LOG.warn(
+          "Dropped work because the work executor is at its hard limit ({} elements, {} bytes);"
+              + " {} reservations rejected so far.",
+          hardMaxElementsOutstanding(),
+          hardMaxBytesOutstanding,
+          rejected);
+    }
+  }
+
+  /** Number of {@link #tryReserve} calls rejected because the hard limits were reached. */
+  public long rejectedReservations() {
+    return rejectedReservations.get();
+  }
+
+  /**
+   * Runs {@code onCountersDecremented} each time outstanding elements and bytes drop, after the
+   * executor's locks are released. Set it before scheduling work.
+   */
+  public void setOnCountersDecremented(Runnable onCountersDecremented) {
+    this.onCountersDecremented = checkArgumentNotNull(onCountersDecremented);
+  }
+
+  /**
+   * Releases a reservation for work that will not be executed (e.g. stale, duplicate or purged),
+   * and marks the work as no longer reserved.
+   *
+   * <p>Executed work does not call this; its reservation is released when its work handle closes.
+   */
+  public void cancelReserve(ExecutableWork work) {
+    long workBytes = work.work().getSerializedWorkItemSize();
+    monitor.enter();
+    try {
+      Preconditions.checkState(
+          elementsOutstanding.get() > 0 && bytesOutstanding.get() >= workBytes,
+          "Cancelling %s bytes would under-count outstanding work (%s elements, %s bytes).",
+          workBytes,
+          elementsOutstanding.get(),
+          bytesOutstanding.get());
+      elementsOutstanding.decrementAndGet();
+      bytesOutstanding.addAndGet(-workBytes);
+      work.clearReserved();
+    } finally {
+      monitor.leave();
+    }
+    onCountersDecremented.run();
+  }
+
+  /**
+   * Submits work to the executor whose budget was already reserved via {@link #tryReserve}.
+   *
+   * <p>The executor queue counters will not be incremented; they will be decremented when the work
+   * handle closes upon task completion.
+   */
+  public void executeReserved(ExecutableWork work) {
+    executeCounted(work, work.work().getSerializedWorkItemSize());
+  }
+
+  /** Submits work whose {@code workBytes} are already counted as outstanding. */
+  private void executeCounted(ExecutableWork work, long workBytes) {
+    BoundedQueueExecutorWorkHandleImpl handle =
+        new BoundedQueueExecutorWorkHandleImpl(work.work(), workBytes);
+    QueuedWork queuedWork = new QueuedWork(work, handle, keyGroupWorkIndex);
+    try {
+      executor.execute(queuedWork);
+    } catch (Throwable t) {
+      handle.close();
+      throw ExceptionUtils.safeWrapThrowableAsException(t);
+    }
+    if (queuedWork.isStealable()) {
+      // Index after queuing so work rejected after shutdown cannot be stolen.
+      checkStateNotNull(keyGroupWorkIndex).add(queuedWork);
+    }
   }
 
   // Before adding a Work to the queue, check that there are enough bytes of space or no other
@@ -171,7 +326,12 @@ public class BoundedQueueExecutor {
   }
 
   // Set the maximum/core pool size of the executor.
-  public synchronized void setMaximumPoolSize(int maximumPoolSize, int maximumElementsOutstanding) {
+  public synchronized void setMaximumPoolSize(int maximumPoolSize, int targetElementsOutstanding) {
+    checkArgument(maximumPoolSize > 0, "maximumPoolSize (%s) must be > 0", maximumPoolSize);
+    checkArgument(
+        targetElementsOutstanding > 0,
+        "targetElementsOutstanding (%s) must be > 0",
+        targetElementsOutstanding);
     // For ThreadPoolExecutor, the maximum pool size should always greater than or equal to core
     // pool size.
     if (maximumPoolSize > executor.getCorePoolSize()) {
@@ -182,7 +342,68 @@ public class BoundedQueueExecutor {
       executor.setMaximumPoolSize(maximumPoolSize);
     }
     this.maximumPoolSize = maximumPoolSize;
-    this.maximumElementsOutstanding = maximumElementsOutstanding;
+    this.requestedTargetElementsOutstanding = targetElementsOutstanding;
+    updateElementLimits();
+  }
+
+  /**
+   * Updates the limits on outstanding work, e.g. when the worker switches GetWork paths.
+   *
+   * <p>The elements target is the larger of {@code minTargetElementsOutstanding} and the target
+   * last passed to the constructor or {@link #setMaximumPoolSize}, so a later pool resize keeps the
+   * minimum. The hard limits are the targets scaled by the given factors.
+   */
+  public void setLimits(
+      int minTargetElementsOutstanding,
+      long targetBytesOutstanding,
+      double hardItemLimitFactor,
+      double hardByteLimitFactor) {
+    checkArgument(
+        minTargetElementsOutstanding >= 0,
+        "minTargetElementsOutstanding (%s) must be >= 0",
+        minTargetElementsOutstanding);
+    checkArgument(
+        targetBytesOutstanding > 0,
+        "targetBytesOutstanding (%s) must be > 0",
+        targetBytesOutstanding);
+    checkArgument(
+        Double.isFinite(hardItemLimitFactor) && hardItemLimitFactor >= 1,
+        "hardItemLimitFactor (%s) must be finite and >= 1",
+        hardItemLimitFactor);
+    checkArgument(
+        Double.isFinite(hardByteLimitFactor) && hardByteLimitFactor >= 1,
+        "hardByteLimitFactor (%s) must be finite and >= 1",
+        hardByteLimitFactor);
+    synchronized (this) {
+      this.minTargetElementsOutstanding = minTargetElementsOutstanding;
+      this.hardItemLimitFactor = hardItemLimitFactor;
+      updateElementLimits();
+      this.targetBytesOutstanding = targetBytesOutstanding;
+      this.hardMaxBytesOutstanding =
+          computeHardMaxBytes(targetBytesOutstanding, hardByteLimitFactor);
+    }
+    monitor.enter();
+    try {
+      // Nothing to update under the monitor. Leaving it makes execute() calls that are blocked on
+      // the previous limits check the new ones. It is entered after the synchronized block because
+      // the executor lock and the monitor are never held together.
+    } finally {
+      monitor.leave();
+    }
+  }
+
+  @GuardedBy("this")
+  private void updateElementLimits() {
+    int target = Math.max(requestedTargetElementsOutstanding, minTargetElementsOutstanding);
+    this.targetElementsOutstanding = target;
+    this.hardMaxElementsOutstanding = Ints.saturatedCast((long) (target * hardItemLimitFactor));
+  }
+
+  private static long computeHardMaxBytes(long targetBytesOutstanding, double hardByteLimitFactor) {
+    if (hardByteLimitFactor == 1.0) {
+      return targetBytesOutstanding;
+    }
+    return Math.max(targetBytesOutstanding, (long) (targetBytesOutstanding * hardByteLimitFactor));
   }
 
   public void shutdown() throws InterruptedException {
@@ -218,24 +439,35 @@ public class BoundedQueueExecutor {
   }
 
   public long bytesOutstanding() {
-    monitor.enter();
-    try {
-      return bytesOutstanding;
-    } finally {
-      monitor.leave();
-    }
+    return bytesOutstanding.get();
   }
 
   public int elementsOutstanding() {
     return elementsOutstanding.get();
   }
 
+  public long targetBytesOutstanding() {
+    return targetBytesOutstanding;
+  }
+
   public long maximumBytesOutstanding() {
-    return maximumBytesOutstanding;
+    return targetBytesOutstanding();
+  }
+
+  public long hardMaxBytesOutstanding() {
+    return hardMaxBytesOutstanding;
+  }
+
+  public int targetElementsOutstanding() {
+    return targetElementsOutstanding;
   }
 
   public int maximumElementsOutstanding() {
-    return maximumElementsOutstanding;
+    return targetElementsOutstanding();
+  }
+
+  public int hardMaxElementsOutstanding() {
+    return hardMaxElementsOutstanding;
   }
 
   public synchronized int getMaximumPoolSize() {
@@ -260,12 +492,22 @@ public class BoundedQueueExecutor {
       builder.append(elementsOutstanding.get());
       builder.append("/");
       builder.append(maximumElementsOutstanding());
+      if (hardMaxElementsOutstanding() != maximumElementsOutstanding()) {
+        builder.append(" (hard max ").append(hardMaxElementsOutstanding()).append(")");
+      }
       builder.append("<br>/n");
 
       builder.append("Work Queue Bytes: ");
-      builder.append(bytesOutstanding);
+      builder.append(bytesOutstanding.get());
       builder.append("/");
-      builder.append(maximumBytesOutstanding);
+      builder.append(targetBytesOutstanding);
+      if (hardMaxBytesOutstanding != targetBytesOutstanding) {
+        builder.append(" (hard max ").append(hardMaxBytesOutstanding).append(")");
+      }
+      builder.append("<br>/n");
+
+      builder.append("Rejected Reservations: ");
+      builder.append(rejectedReservations.get());
       builder.append("<br>/n");
 
       return builder.toString();
@@ -454,21 +696,9 @@ public class BoundedQueueExecutor {
 
   private void executeMonitorHeld(ExecutableWork work, long workBytes) {
     elementsOutstanding.incrementAndGet();
-    bytesOutstanding += workBytes;
+    bytesOutstanding.addAndGet(workBytes);
     monitor.leave();
-    BoundedQueueExecutorWorkHandleImpl handle =
-        new BoundedQueueExecutorWorkHandleImpl(work.work(), workBytes);
-    QueuedWork queuedWork = new QueuedWork(work, handle, keyGroupWorkIndex);
-    try {
-      executor.execute(queuedWork);
-    } catch (Throwable t) {
-      handle.close();
-      throw ExceptionUtils.safeWrapThrowableAsException(t);
-    }
-    if (queuedWork.isStealable()) {
-      // Index after queuing so work rejected after shutdown cannot be stolen.
-      checkStateNotNull(keyGroupWorkIndex).add(queuedWork);
-    }
+    executeCounted(work, workBytes);
   }
 
   private void executeMonitorHeld(Runnable work) {
@@ -540,7 +770,7 @@ public class BoundedQueueExecutor {
    * stale shells before running an O(n) purge scan.
    */
   private void onWorkStolen() {
-    if (workQueue.size() <= (long) elementsOutstanding.get() + maximumElementsOutstanding
+    if (workQueue.size() <= (long) elementsOutstanding.get() + targetElementsOutstanding
         || !purgingStaleShells.compareAndSet(false, true)) {
       return;
     }
@@ -606,13 +836,21 @@ public class BoundedQueueExecutor {
       }
 
       monitor.enter();
-      elementsOutstanding.addAndGet(-elementsToDecrement);
-      bytesOutstanding -= bytesToDecrement;
-      monitor.leave();
+      try {
+        elementsOutstanding.addAndGet(-elementsToDecrement);
+        bytesOutstanding.addAndGet(-bytesToDecrement);
+      } finally {
+        monitor.leave();
+      }
     }
+    onCountersDecremented.run();
   }
 
   private long bytesAvailable() {
-    return maximumBytesOutstanding - bytesOutstanding;
+    return targetBytesOutstanding - bytesOutstanding.get();
+  }
+
+  private long hardMaxBytesAvailable() {
+    return hardMaxBytesOutstanding - bytesOutstanding.get();
   }
 }

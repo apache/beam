@@ -33,13 +33,20 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.net.HostAndPort;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.worker.util.MemoryMonitor;
@@ -185,10 +192,21 @@ public class FanOutStreamingEngineWorkerHarnessTest {
       GetWorkBudgetDistributor getWorkBudgetDistributor,
       WorkItemScheduler workItemScheduler)
       throws InterruptedException {
+    return newFanOutStreamingEngineWorkerHarness(
+        () -> getWorkBudget, getWorkBudgetDistributor, workItemScheduler);
+  }
+
+  private FanOutStreamingEngineWorkerHarness newFanOutStreamingEngineWorkerHarness(
+      Supplier<GetWorkBudget> getWorkBudgetSupplier,
+      GetWorkBudgetDistributor getWorkBudgetDistributor,
+      WorkItemScheduler workItemScheduler)
+      throws InterruptedException {
     FanOutStreamingEngineWorkerHarness harness =
         FanOutStreamingEngineWorkerHarness.forTesting(
             JOB_HEADER,
-            getWorkBudget,
+            getWorkBudgetSupplier,
+            getWorkBudgetSupplier,
+            ignored -> {},
             streamFactory,
             workItemScheduler,
             stubFactory,
@@ -484,6 +502,167 @@ public class FanOutStreamingEngineWorkerHarnessTest {
     assertThat(directPathTokens)
         .containsNoneIn(java.util.Arrays.asList(workerToken + "1", workerToken + "2"));
     assertThat(directPathTokens).contains(workerToken + "3");
+  }
+
+  @Test
+  public void testRefreshBudget_distributesBudgetToCurrentStreams() throws InterruptedException {
+    GetWorkBudget totalBudget = GetWorkBudget.builder().setItems(20L).setBytes(2000L).build();
+    ArrayList<Integer> observedStreamCounts = new ArrayList<>();
+    ArrayList<GetWorkBudget> observedBudgets = new ArrayList<>();
+    GetWorkBudgetDistributor capturingDistributor =
+        new GetWorkBudgetDistributor() {
+          @Override
+          public <T extends GetWorkBudgetSpender> void distributeBudget(
+              ImmutableCollection<T> streams, GetWorkBudget getWorkBudget) {
+            observedStreamCounts.add(streams.size());
+            observedBudgets.add(getWorkBudget);
+            streams.forEach(stream -> stream.setBudget(getWorkBudget));
+          }
+        };
+
+    fanOutStreamingEngineWorkProvider =
+        newFanOutStreamingEngineWorkerHarness(
+            totalBudget, capturingDistributor, noOpProcessWorkItemFn());
+
+    // Calling refreshBudget before any endpoints arrive should safely pass 0 streams.
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedStreamCounts).containsExactly(0);
+    assertThat(observedBudgets).containsExactly(totalBudget);
+
+    // Inject 2 endpoints -> triggers distribution #2 from consumeWindmillWorkerEndpoints.
+    fakeGetWorkerMetadataStub.injectWorkerMetadata(
+        WorkerMetadataResponse.newBuilder()
+            .setMetadataVersion(1)
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken2"))
+            .putAllGlobalDataEndpoints(DEFAULT)
+            .build());
+    assertThat(observedStreamCounts).containsExactly(0, 2).inOrder();
+
+    // Explicit refreshBudget() redistributes totalBudget across all active streams.
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedStreamCounts).containsExactly(0, 2, 2).inOrder();
+    assertThat(observedBudgets).containsExactly(totalBudget, totalBudget, totalBudget);
+  }
+
+  @Test
+  public void testRefreshBudget_usesUpdatedBudgetFromSupplier() throws InterruptedException {
+    GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(10).setBytes(1000).build();
+    GetWorkBudget resizedBudget = GetWorkBudget.builder().setItems(25).setBytes(2500).build();
+    AtomicReference<GetWorkBudget> liveBudget = new AtomicReference<>(initialBudget);
+    ArrayList<GetWorkBudget> observedBudgets = new ArrayList<>();
+    GetWorkBudgetDistributor capturingDistributor =
+        new GetWorkBudgetDistributor() {
+          @Override
+          public <T extends GetWorkBudgetSpender> void distributeBudget(
+              ImmutableCollection<T> streams, GetWorkBudget getWorkBudget) {
+            observedBudgets.add(getWorkBudget);
+            streams.forEach(stream -> stream.setBudget(getWorkBudget));
+          }
+        };
+
+    fanOutStreamingEngineWorkProvider =
+        newFanOutStreamingEngineWorkerHarness(
+            liveBudget::get, capturingDistributor, noOpProcessWorkItemFn());
+
+    fakeGetWorkerMetadataStub.injectWorkerMetadata(
+        WorkerMetadataResponse.newBuilder()
+            .setMetadataVersion(1)
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+            .putAllGlobalDataEndpoints(DEFAULT)
+            .build());
+    assertThat(observedBudgets).containsExactly(initialBudget);
+
+    liveBudget.set(resizedBudget);
+    fanOutStreamingEngineWorkProvider.refreshBudget();
+    assertThat(observedBudgets).containsExactly(initialBudget, resizedBudget).inOrder();
+  }
+
+  @Test
+  public void testRefreshBudget_doesNotDistributeStaleBackendsAfterEndpointUpdate()
+      throws InterruptedException {
+    AtomicReference<Thread> refreshThreadToBlock = new AtomicReference<>();
+    CountDownLatch refreshDistributing = new CountDownLatch(1);
+    CountDownLatch releaseRefresh = new CountDownLatch(1);
+    List<ImmutableSet<GetWorkBudgetSpender>> distributions =
+        Collections.synchronizedList(new ArrayList<>());
+    GetWorkBudgetDistributor recordingDistributor =
+        new GetWorkBudgetDistributor() {
+          @Override
+          public <T extends GetWorkBudgetSpender> void distributeBudget(
+              ImmutableCollection<T> streams, GetWorkBudget getWorkBudget) {
+            if (Thread.currentThread() == refreshThreadToBlock.get()) {
+              // The refresh already read the current backends; hold it before it distributes.
+              refreshDistributing.countDown();
+              try {
+                releaseRefresh.await(30, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            }
+            distributions.add(ImmutableSet.<GetWorkBudgetSpender>copyOf(streams));
+          }
+        };
+
+    fanOutStreamingEngineWorkProvider =
+        newFanOutStreamingEngineWorkerHarness(
+            GetWorkBudget.builder().setItems(10).setBytes(1000).build(),
+            recordingDistributor,
+            noOpProcessWorkItemFn());
+    fakeGetWorkerMetadataStub.injectWorkerMetadata(
+        WorkerMetadataResponse.newBuilder()
+            .setMetadataVersion(1)
+            .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+            .putAllGlobalDataEndpoints(DEFAULT)
+            .build());
+
+    Thread refreshThread = new Thread(fanOutStreamingEngineWorkProvider::refreshBudget);
+    Thread metadataThread =
+        new Thread(
+            () ->
+                fakeGetWorkerMetadataStub.injectWorkerMetadata(
+                    WorkerMetadataResponse.newBuilder()
+                        .setMetadataVersion(2)
+                        .addWorkEndpoints(metadataResponseEndpoint("workerToken1"))
+                        .addWorkEndpoints(metadataResponseEndpoint("workerToken2"))
+                        .putAllGlobalDataEndpoints(DEFAULT)
+                        .build()));
+    try {
+      // Block a refresh after it read the version 1 backends.
+      refreshThreadToBlock.set(refreshThread);
+      refreshThread.start();
+      assertTrue(refreshDistributing.await(30, TimeUnit.SECONDS));
+
+      // Deliver version 2 while the refresh is blocked. The update has to wait for the refresh to
+      // finish distributing; without that ordering it distributes right away and returns.
+      metadataThread.start();
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (metadataThread.isAlive() && !isBlockedOn(metadataThread, refreshThread)) {
+        assertTrue(
+            "Timed out waiting for the endpoint update", System.nanoTime() - deadlineNanos < 0);
+        Thread.sleep(5);
+      }
+    } finally {
+      releaseRefresh.countDown();
+    }
+    refreshThread.join(TimeUnit.SECONDS.toMillis(30));
+    metadataThread.join(TimeUnit.SECONDS.toMillis(30));
+    assertFalse(refreshThread.isAlive());
+    assertFalse(metadataThread.isAlive());
+
+    // The last distribution covers the version 2 backends, not the refresh's stale snapshot.
+    ImmutableCollection<WindmillStreamSender> currentStreams =
+        fanOutStreamingEngineWorkProvider.currentBackends().windmillStreams().values();
+    assertThat(currentStreams).hasSize(2);
+    assertThat(Iterables.getLast(distributions)).containsExactlyElementsIn(currentStreams);
+  }
+
+  /** Returns whether {@code waiter} is blocked entering a monitor that {@code owner} holds. */
+  private static boolean isBlockedOn(Thread waiter, Thread owner) {
+    ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(waiter.getId());
+    return info != null
+        && info.getThreadState() == Thread.State.BLOCKED
+        && info.getLockOwnerId() == owner.getId();
   }
 
   private static class WindmillServiceFakeStub

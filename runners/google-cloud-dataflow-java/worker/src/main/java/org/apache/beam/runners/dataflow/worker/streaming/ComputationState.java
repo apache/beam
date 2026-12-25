@@ -101,7 +101,9 @@ public class ComputationState {
    * whether the {@link Work} will be activated, either immediately or sometime in the future.
    */
   public boolean activateWork(ExecutableWork executableWork) {
-    switch (activeWorkState.activateWorkForKey(executableWork)) {
+    // A newer token arriving here can purge queued work that holds a reservation from
+    // tryActivateWork, so release it too. This is a no-op for unreserved work.
+    switch (activeWorkState.activateWorkForKey(executableWork, this::onPurgedQueuedWork)) {
       case DUPLICATE:
         // Fall through intentionally. Work was not and will not be activated in these cases.
       case STALE:
@@ -119,6 +121,40 @@ public class ComputationState {
     }
   }
 
+  /**
+   * Attempts to reserve capacity in {@link BoundedQueueExecutor} and activate the {@link Work}.
+   * Returns {@code false} immediately if the executor has reached its hard capacity limit, or if
+   * the work is duplicate/stale. Returns {@code true} if the work was immediately scheduled for
+   * execution or successfully queued for its key.
+   */
+  public boolean tryActivateWork(ExecutableWork executableWork) {
+    if (!executor.tryReserve(executableWork)) {
+      return false;
+    }
+    ActiveWorkState.ActivateWorkResult result =
+        activeWorkState.activateWorkForKey(executableWork, this::onPurgedQueuedWork);
+    if (result == ActiveWorkState.ActivateWorkResult.DUPLICATE
+        || result == ActiveWorkState.ActivateWorkResult.STALE) {
+      executor.cancelReserve(executableWork);
+      return false;
+    }
+    if (result == ActiveWorkState.ActivateWorkResult.QUEUED) {
+      return true;
+    }
+    if (result == ActiveWorkState.ActivateWorkResult.EXECUTE) {
+      executor.executeReserved(executableWork);
+      return true;
+    }
+    executor.cancelReserve(executableWork);
+    throw new IllegalStateException("Unrecognized ActivateWorkResult: " + result);
+  }
+
+  private void onPurgedQueuedWork(ExecutableWork purged) {
+    if (purged.isReserved()) {
+      executor.cancelReserve(purged);
+    }
+  }
+
   public void failWork(ImmutableList<WorkIdWithShardingKey> failedWork) {
     activeWorkState.failWorkForKey(failedWork);
   }
@@ -129,7 +165,14 @@ public class ComputationState {
   public void completeWorkAndScheduleNextWorkForKey(ShardedKey shardedKey, WorkId workId) {
     activeWorkState
         .completeWorkAndGetNextWorkForKey(shardedKey, workId)
-        .ifPresent(this::forceExecute);
+        .ifPresent(
+            work -> {
+              if (work.isReserved()) {
+                executor.executeReserved(work);
+              } else {
+                forceExecute(work);
+              }
+            });
   }
 
   public void reexecuteActiveWork(ShardedKey shardedKey, WorkId workId) {
