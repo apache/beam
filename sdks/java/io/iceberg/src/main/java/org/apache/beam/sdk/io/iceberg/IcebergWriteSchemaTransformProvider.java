@@ -100,6 +100,10 @@ public class IcebergWriteSchemaTransformProvider
             + " for example: `dataset.my_{col1}_{col2.nested}_table`.")
     public abstract String getTable();
 
+    @SchemaFieldDescription(
+        "Existing branch to write to on each destination table. Defaults to main.")
+    public abstract @Nullable String getBranch();
+
     @SchemaFieldDescription("Name of the catalog containing the table.")
     public abstract @Nullable String getCatalogName();
 
@@ -287,6 +291,8 @@ public class IcebergWriteSchemaTransformProvider
     @AutoValue.Builder
     public abstract static class Builder {
       public abstract Builder setTable(String table);
+
+      public abstract Builder setBranch(@Nullable String branch);
 
       public abstract Builder setCatalogName(String catalogName);
 
@@ -498,6 +504,7 @@ public class IcebergWriteSchemaTransformProvider
     private PCollectionRowTuple expandAppend(PCollection<Row> rows) {
       IcebergIO.WriteRows writeTransform =
           IcebergIO.writeRows(configuration.getIcebergCatalog())
+              .withBranch(configuration.getBranch())
               .to(
                   new PortableIcebergDestinations(
                       configuration.getTable(),
@@ -602,6 +609,7 @@ public class IcebergWriteSchemaTransformProvider
 
       WriteCdcRows write =
           IcebergIO.writeCdcRows(configuration.getIcebergCatalog())
+              .withBranch(configuration.getBranch())
               .to(
                   new PortableIcebergDestinations(
                       configuration.getTable(),

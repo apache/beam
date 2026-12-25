@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.io.iceberg.cdc.ChangelogScanner.LARGE_BIDIRECTIONAL_TASKS;
 import static org.apache.beam.sdk.io.iceberg.cdc.ChangelogScanner.SMALL_BIDIRECTIONAL_TASKS;
 import static org.apache.beam.sdk.io.iceberg.cdc.ChangelogScanner.UNIDIRECTIONAL_TASKS;
@@ -54,7 +55,9 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.util.SnapshotUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -210,15 +213,24 @@ public class IncrementalChangelogSource extends PTransform<PBegin, PCollection<R
     if (ReadUtils.isEmptyRange(table, scanConfig)) {
       return input.apply("Create Snapshot Range", Create.empty(VarLongCoder.of()));
     }
-    checkStateNotNull(
-        table.currentSnapshot(),
-        "Table %s does not have any snapshots to read from.",
-        scanConfig.getTableIdentifier());
+    Snapshot head =
+        checkStateNotNull(
+            IcebergUtils.branchHead(table, scanConfig.getBranch()),
+            "Table %s does not have any snapshots to read from.",
+            scanConfig.getTableIdentifier());
 
-    @Nullable Long from = ReadUtils.getFromSnapshotExclusive(table, scanConfig);
     long to =
-        MoreObjects.firstNonNull(
-            ReadUtils.getToSnapshot(table, scanConfig), table.currentSnapshot().snapshotId());
+        MoreObjects.firstNonNull(ReadUtils.getToSnapshot(table, scanConfig), head.snapshotId());
+    @Nullable Long start = scanConfig.getFromSnapshotInclusive();
+    if (start != null && scanConfig.getBranch() != null) {
+      checkArgument(
+          SnapshotUtil.isAncestorOf(table, to, start),
+          "Starting snapshot %s is not an ancestor of snapshot %s on branch '%s'",
+          start,
+          to,
+          scanConfig.getBranch());
+    }
+    @Nullable Long from = ReadUtils.getFromSnapshotExclusive(table, scanConfig);
     List<TimestampedValue<Long>> timestamped =
         ReadUtils.snapshotsBetween(table, scanConfig.getTableIdentifier(), from, to).stream()
             .map(

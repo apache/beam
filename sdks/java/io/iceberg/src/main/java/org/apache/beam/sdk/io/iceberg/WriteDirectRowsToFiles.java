@@ -38,33 +38,18 @@ class WriteDirectRowsToFiles
     extends PTransform<PCollection<KV<String, Row>>, PCollection<FileWriteResult>> {
 
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
-  private final String filePrefix;
+  private final RecordWriterManager.Config config;
   private final long maxBytesPerFile;
-  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
   WriteDirectRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.Config config,
       DynamicDestinations dynamicDestinations,
-      String filePrefix,
       long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
-  }
-
-  WriteDirectRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.config = config;
     this.dynamicDestinations = dynamicDestinations;
-    this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
-    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
   }
 
@@ -73,12 +58,7 @@ class WriteDirectRowsToFiles
     ParDo.SingleOutput<KV<String, Row>, FileWriteResult> parDo =
         ParDo.of(
             new WriteDirectRowsToFilesDoFn(
-                catalogConfig,
-                dynamicDestinations,
-                maxBytesPerFile,
-                filePrefix,
-                writeProperties,
-                metadataView));
+                config, dynamicDestinations, maxBytesPerFile, metadataView));
     if (metadataView != null) {
       parDo = parDo.withSideInputs(metadataView);
     }
@@ -88,43 +68,26 @@ class WriteDirectRowsToFiles
   private static class WriteDirectRowsToFilesDoFn extends DoFn<KV<String, Row>, FileWriteResult> {
 
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
-    private final String filePrefix;
+    private final RecordWriterManager.Config config;
     private final long maxFileSize;
-    private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
     private transient @Nullable RecordWriterManager recordWriterManager;
 
     WriteDirectRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.Config config,
         DynamicDestinations dynamicDestinations,
         long maxFileSize,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties) {
-      this(catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null);
-    }
-
-    WriteDirectRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
-        DynamicDestinations dynamicDestinations,
-        long maxFileSize,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.config = config;
       this.dynamicDestinations = dynamicDestinations;
-      this.filePrefix = filePrefix;
       this.maxFileSize = maxFileSize;
-      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
       this.recordWriterManager = null;
     }
 
     @StartBundle
     public void startBundle() {
-      recordWriterManager =
-          new RecordWriterManager(
-              catalogConfig, filePrefix, maxFileSize, Integer.MAX_VALUE, writeProperties);
+      recordWriterManager = new RecordWriterManager(config, maxFileSize, Integer.MAX_VALUE, null);
     }
 
     @ProcessElement

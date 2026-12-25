@@ -27,6 +27,7 @@ import com.google.common.cache.RemovalNotification;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -190,9 +191,9 @@ class RecordWriterManager implements AutoCloseable {
             new RecordWriter(
                 table,
                 icebergDestination.getFileFormat(),
-                filePrefix + "_" + stateToken + "_" + writerIndex,
+                config.filePrefix + "_" + stateToken + "_" + writerIndex,
                 partitionKey,
-                writeProperties);
+                config.writeProperties);
         openWriters++;
         return writer;
       } catch (IOException e) {
@@ -205,11 +206,35 @@ class RecordWriterManager implements AutoCloseable {
     }
   }
 
-  private final IcebergCatalogConfig catalogConfig;
-  private final String filePrefix;
+  /** The settings shared by the file writers and the append that commits their files. */
+  static final class Config implements Serializable {
+    final IcebergCatalogConfig catalogConfig;
+    final String filePrefix;
+    final @Nullable String branch;
+    final @Nullable Map<String, String> writeProperties;
+
+    Config(
+        IcebergCatalogConfig catalogConfig,
+        @Nullable String branch,
+        @Nullable Map<String, String> writeProperties) {
+      this(catalogConfig, UUID.randomUUID().toString(), branch, writeProperties);
+    }
+
+    private Config(
+        IcebergCatalogConfig catalogConfig,
+        String filePrefix,
+        @Nullable String branch,
+        @Nullable Map<String, String> writeProperties) {
+      this.catalogConfig = catalogConfig;
+      this.filePrefix = filePrefix;
+      this.branch = branch;
+      this.writeProperties = writeProperties;
+    }
+  }
+
+  private final Config config;
   private final long maxFileSize;
   private final int maxNumWriters;
-  private final @Nullable Map<String, String> writeProperties;
   private volatile @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs;
   @VisibleForTesting int openWriters = 0;
 
@@ -242,11 +267,21 @@ class RecordWriterManager implements AutoCloseable {
       int maxNumWriters,
       @Nullable Map<String, String> writeProperties,
       @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs) {
-    this.catalogConfig = catalogConfig;
-    this.filePrefix = filePrefix;
+    this(
+        new Config(catalogConfig, filePrefix, null, writeProperties),
+        maxFileSize,
+        maxNumWriters,
+        sideInputTableSpecs);
+  }
+
+  RecordWriterManager(
+      Config config,
+      long maxFileSize,
+      int maxNumWriters,
+      @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs) {
+    this.config = config;
     this.maxFileSize = maxFileSize;
     this.maxNumWriters = maxNumWriters;
-    this.writeProperties = writeProperties;
     this.sideInputTableSpecs = sideInputTableSpecs;
   }
 
@@ -276,11 +311,20 @@ class RecordWriterManager implements AutoCloseable {
     if (sideInputTableSpecs != null && sideInputTableSpecs.containsKey(tableIdString)) {
       SerializableTableSpec spec = sideInputTableSpecs.get(tableIdString);
       if (spec != null) {
-        return new SideInputTable(spec, catalogConfig);
+        return new SideInputTable(spec, config.catalogConfig);
       }
     }
+    @Nullable String branch = config.branch;
+    if (branch != null && !IcebergUtils.isMainBranch(branch)) {
+      Table table = TableCache.getAndRefreshIfStale(config.catalogConfig, identifier);
+      if (!table.refs().containsKey(branch)) {
+        table = TableCache.getRefreshed(config.catalogConfig, identifier);
+      }
+      IcebergUtils.branchHead(table, branch);
+      return table;
+    }
     return TableCache.getAndRefreshIfStale(
-        catalogConfig, identifier, () -> loadOrCreateTable(destination, dataSchema));
+        config.catalogConfig, identifier, () -> loadOrCreateTable(destination, dataSchema));
   }
 
   @VisibleForTesting
@@ -289,7 +333,7 @@ class RecordWriterManager implements AutoCloseable {
   }
 
   private Table loadOrCreateTable(IcebergDestination destination, Schema dataSchema) {
-    Catalog catalog = catalogConfig.catalog();
+    Catalog catalog = config.catalogConfig.catalog();
     TableIdentifier identifier = destination.getTableIdentifier();
     Namespace namespace = identifier.namespace();
     @Nullable IcebergTableCreateConfig createConfig = destination.getTableCreateConfig();

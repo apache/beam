@@ -159,6 +159,42 @@ public class IcebergIOWriteTest implements Serializable {
   }
 
   @Test
+  public void testAppendToBranch() throws Exception {
+    TableIdentifier tableId = TableIdentifier.of("default", "branch_test");
+    Table table = warehouse.createTable(tableId, TestFixtures.SCHEMA);
+    table.newFastAppend().commit();
+    long base = table.currentSnapshot().snapshotId();
+    table.manageSnapshots().createBranch("audit", base).commit();
+    table.newFastAppend().commit();
+    long main = table.currentSnapshot().snapshotId();
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogProperties(
+                ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
+            .build();
+
+    IcebergWriteResult result =
+        testPipeline
+            .apply(Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+            .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
+            .apply(writeTransform(catalog, tableId).withBranch("audit"));
+    PAssert.thatSingleton(result.getSnapshots().apply(Values.create()))
+        .satisfies(
+            snapshot -> {
+              assertEquals(Long.valueOf(base), snapshot.getParentId());
+              return null;
+            });
+    testPipeline.run().waitUntilFinish();
+
+    table.refresh();
+    assertEquals(main, table.currentSnapshot().snapshotId());
+    try (CloseableIterable<Record> rows =
+        IcebergGenerics.read(table).useSnapshot(table.snapshot("audit").snapshotId()).build()) {
+      assertThat(rows, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+    }
+  }
+
+  @Test
   public void testSimpleAppend() throws Exception {
     TableIdentifier tableId =
         TableIdentifier.of(

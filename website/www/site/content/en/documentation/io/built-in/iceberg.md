@@ -340,6 +340,38 @@ pipeline:
     - type: LogForTesting
 {{< /highlight >}}
 
+### Read or write a branch
+
+Beam uses `main` by default. To try a write without changing the data on `main`, create an Iceberg
+branch such as `audit` first. Set `branch` alongside `table` in the Managed I/O or YAML configuration:
+
+```yaml
+table: my_db.my_table
+branch: audit
+catalog_properties: *catalog_props
+```
+
+In Beam SQL, add `WITH ('branch' = 'audit')` after the table name or `CHANGES(...)`:
+
+```sql
+SELECT * FROM my_catalog.my_db.my_table WITH ('branch' = 'audit');
+```
+
+Use the same option for reads, writes, CDC and `IcebergAddFiles`. A batch read returns the rows at
+the branch head. A CDC read follows the branch's history, including snapshots shared with `main`
+before the branches diverged. Choose snapshot bounds from that history.
+
+If you write to multiple tables, the branch must exist on each one. A tag is not a branch.
+Iceberg shares the table schema and properties across branches, so schema changes made by
+`IcebergAddFiles` also apply to `main`.
+
+To switch branches in a streaming job, start a new pipeline. An in-place update can carry over
+pending writes or the read position from the previous branch. Restart the pipeline if you reset
+a branch to a different history.
+
+A CDC sink also checks shared snapshots for its `sink_id` when it resumes. Use a different
+`sink_id` for an independent backfill on the new branch.
+
 ## Further steps
 
 Check out the full [IcebergIO configuration](https://beam.apache.org/documentation/io/managed-io/#iceberg-write) to make

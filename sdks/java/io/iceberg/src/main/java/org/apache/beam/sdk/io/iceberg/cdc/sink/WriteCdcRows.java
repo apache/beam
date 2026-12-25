@@ -32,6 +32,7 @@ import java.util.stream.Stream;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.iceberg.DynamicDestinations;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.IcebergWriteResult;
 import org.apache.beam.sdk.io.iceberg.SnapshotInfo;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
@@ -113,6 +114,8 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
 
   abstract @Nullable DynamicDestinations getDynamicDestinations();
 
+  abstract @Nullable String getBranch();
+
   abstract @Nullable List<String> getEqualityColumns();
 
   abstract String getSequenceNumberColumn();
@@ -151,6 +154,8 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
     abstract Builder setTableIdentifier(TableIdentifier tableIdentifier);
 
     abstract Builder setDynamicDestinations(DynamicDestinations destinations);
+
+    abstract Builder setBranch(@Nullable String branch);
 
     abstract Builder setEqualityColumns(List<String> equalityColumns);
 
@@ -209,6 +214,19 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
    */
   public WriteCdcRows to(DynamicDestinations destinations) {
     return toBuilder().setDynamicDestinations(destinations).build();
+  }
+
+  /**
+   * Writes changes and heartbeats to the same branch on every destination table. Pass {@code null}
+   * to use {@code main}, the default. Any other branch must already exist on every table.
+   *
+   * <p>On restart, the sink looks for its last committed window in the branch's snapshot history,
+   * including snapshots it shares with other branches. Start a new pipeline to switch branches. An
+   * in-place update can retain pending windows from the previous branch.
+   */
+  public WriteCdcRows withBranch(@Nullable String branch) {
+    IcebergUtils.validateBranchName(branch);
+    return toBuilder().setBranch(branch).build();
   }
 
   /**
@@ -368,6 +386,7 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
   private CdcWriteConfig cdcWriteConfig() {
     @Nullable Integer shardsPerPartition = getShardsPerPartition();
     return CdcWriteConfig.builder()
+        .setBranch(getBranch())
         .setEqualityColumns(getEqualityColumns())
         .setSequenceNumberColumn(getSequenceNumberColumn())
         .setChangeTypeColumn(getChangeTypeColumn())
@@ -480,6 +499,7 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
   public void populateDisplayData(DisplayData.Builder builder) {
     super.populateDisplayData(builder);
     builder.add(DisplayData.item("sinkId", getSinkId()));
+    builder.addIfNotNull(DisplayData.item("branch", getBranch()));
     builder.add(DisplayData.item("upsert", getUpsert()));
     builder.add(DisplayData.item("numShards", getNumShards()));
     builder.addIfNotNull(DisplayData.item("shardsPerPartition", getShardsPerPartition()));
@@ -503,7 +523,6 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
               checkStateNotNull(getTableIdentifier()), input.getSchema(), config);
     }
 
-    boolean unbounded = input.isBounded() == PCollection.IsBounded.UNBOUNDED;
     @Nullable Duration allowedLateness = getAllowedLateness();
 
     String runId = UUID.randomUUID().toString();
@@ -536,14 +555,7 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
 
     // Commit stage: ordered, idempotent commit
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        written.apply(
-            "CommitDeltas",
-            new CommitDeltas(
-                getCatalogConfig(),
-                getSinkId(),
-                config.getSnapshotProperties(),
-                unbounded ? config.getTokenHeartbeatMillis() : null,
-                runId));
+        written.apply("CommitDeltas", new CommitDeltas(getCatalogConfig(), config, runId));
 
     return IcebergWriteResult.cdc(
         input.getPipeline(), snapshots, windowed.getDeadLetterRows(), failedRows);

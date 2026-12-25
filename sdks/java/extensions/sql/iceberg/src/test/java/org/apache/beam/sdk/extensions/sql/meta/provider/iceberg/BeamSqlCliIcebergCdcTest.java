@@ -134,6 +134,19 @@ public class BeamSqlCliIcebergCdcTest {
   }
 
   @Test
+  public void branchAppliesToInsertsReadsAndChanges() {
+    seedOrders();
+    icebergTable("orders").manageSnapshots().createBranch("audit", firstVersion).commit();
+    execute("INSERT INTO orders WITH ('branch' = 'audit') VALUES (5, 'e', 50)");
+    assertEquals(secondVersion, icebergTable("orders").currentSnapshot().snapshotId());
+    assertSamePlans(
+        "SELECT name FROM orders WITH ('branch' = 'audit') WHERE id >= 3", "c", "d", "e");
+    assertThat(
+        rows("SELECT id FROM CHANGES(orders) WITH ('branch' = 'audit')"),
+        containsInAnyOrder("1", "2", "3", "4", "5"));
+  }
+
+  @Test
   public void changesReadsTheRequestedRange() {
     seedOrders();
     String first = commitTime(firstVersion);
@@ -450,7 +463,7 @@ public class BeamSqlCliIcebergCdcTest {
 
     assertFailsWith(
         "SELECT * FROM CHANGES(orders) WITH ('bogus' = 1)",
-        "Unknown option 'bogus' for a CHANGES read. Accepted options: [include_metadata_columns,"
+        "Unknown option 'bogus' for a CHANGES read. Accepted options: [branch, include_metadata_columns,"
             + " poll_interval_seconds, starting_strategy, streaming, watermark_column,"
             + " watermark_column_time_unit]");
     assertFailsWith(

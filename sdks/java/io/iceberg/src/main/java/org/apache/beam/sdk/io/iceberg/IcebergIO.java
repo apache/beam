@@ -92,6 +92,13 @@ import org.joda.time.Duration;
  * Please check the <a href="https://beam.apache.org/documentation/io/managed-io/">Managed IO
  * configuration page</a>
  *
+ * <h3>Branches</h3>
+ *
+ * <p>Set {@code branch} alongside {@code table} to read from or write to an existing Iceberg
+ * branch. The default is {@code main}. For example, {@code config.put("branch", "audit")} sends
+ * writes to the {@code audit} branch on each destination table. CDC reads follow that branch's
+ * history, including snapshots it shares with {@code main}.
+ *
  * <h3>Beam Rows</h3>
  *
  * <p>Being a Managed transform, this IO exclusively writes and reads using Beam {@link Row}s.
@@ -338,8 +345,6 @@ import org.joda.time.Duration;
  *     .getSinglePCollection();
  * }</pre>
  *
- * <p><b>Note</b>: This reads <b>append-only</b> snapshots. Full CDC is not supported yet.
- *
  * <p>The CDC <b>streaming</b> source (enabled with {@code streaming=true}) continuously polls the
  * table for new snapshots, with a default interval of 60 seconds. This can be overridden with
  * <b>{@code poll_interval_seconds}</b>:
@@ -444,6 +449,8 @@ public class IcebergIO {
 
     abstract @Nullable TableIdentifier getTableIdentifier();
 
+    abstract @Nullable String getBranch();
+
     abstract @Nullable DynamicDestinations getDynamicDestinations();
 
     abstract @Nullable Duration getTriggeringFrequency();
@@ -476,6 +483,8 @@ public class IcebergIO {
 
       abstract Builder setTableIdentifier(TableIdentifier identifier);
 
+      abstract Builder setBranch(@Nullable String branch);
+
       abstract Builder setDynamicDestinations(DynamicDestinations destinations);
 
       abstract Builder setTriggeringFrequency(Duration triggeringFrequency);
@@ -501,6 +510,12 @@ public class IcebergIO {
       abstract Builder setTableCachePollingBuckets(@Nullable Integer pollingBuckets);
 
       abstract WriteRows build();
+    }
+
+    /** Writes to an existing branch on each destination table. Defaults to {@code main}. */
+    public WriteRows withBranch(@Nullable String branch) {
+      IcebergUtils.validateBranchName(branch);
+      return toBuilder().setBranch(branch).build();
     }
 
     public WriteRows to(TableIdentifier identifier) {
@@ -634,6 +649,7 @@ public class IcebergIO {
     @Override
     public void populateDisplayData(DisplayData.Builder builder) {
       super.populateDisplayData(builder);
+      builder.addIfNotNull(DisplayData.item("branch", getBranch()).withLabel("Iceberg branch"));
       builder.add(
           DisplayData.item("useSideInputTableCache", getUseSideInputTableCache())
               .withLabel("Using Side-Input Table Cache"));
@@ -687,6 +703,7 @@ public class IcebergIO {
         TableMetadataDriver.Builder driverBuilder =
             TableMetadataDriver.builder()
                 .setCatalogConfig(getCatalogConfig())
+                .setBranch(getBranch())
                 .setDynamicDestinations(destinations);
 
         if (getMaximumTableCacheSize() != null) {
@@ -702,6 +719,8 @@ public class IcebergIO {
         metadataView = input.apply("GenerateTableMetadataView", driverBuilder.build().asView());
       }
 
+      RecordWriterManager.Config config =
+          new RecordWriterManager.Config(getCatalogConfig(), getBranch(), getWriteProperties());
       switch (getDistributionMode()) {
         case NONE:
           Preconditions.checkArgument(
@@ -712,11 +731,10 @@ public class IcebergIO {
               .apply(
                   "Write Rows to Destinations",
                   new WriteToDestinations(
-                      getCatalogConfig(),
+                      config,
                       destinations,
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
-                      getWriteProperties(),
                       metadataView));
         case HASH:
           return input
@@ -727,11 +745,10 @@ public class IcebergIO {
               .apply(
                   "Write Rows to Partitions",
                   new WriteToPartitions(
-                      getCatalogConfig(),
+                      config,
                       destinations,
                       getTriggeringFrequency(),
                       getAutoSharding(),
-                      getWriteProperties(),
                       metadataView));
         default:
           throw new UnsupportedOperationException(
@@ -758,6 +775,8 @@ public class IcebergIO {
     abstract IcebergCatalogConfig getCatalogConfig();
 
     abstract @Nullable TableIdentifier getTableIdentifier();
+
+    abstract @Nullable String getBranch();
 
     abstract boolean getUseCdc();
 
@@ -794,6 +813,8 @@ public class IcebergIO {
       abstract Builder setCatalogConfig(IcebergCatalogConfig config);
 
       abstract Builder setTableIdentifier(TableIdentifier identifier);
+
+      abstract Builder setBranch(@Nullable String branch);
 
       abstract Builder setUseCdc(boolean useCdc);
 
@@ -832,6 +853,15 @@ public class IcebergIO {
 
     public ReadRows from(TableIdentifier tableIdentifier) {
       return toBuilder().setTableIdentifier(tableIdentifier).build();
+    }
+
+    /**
+     * Reads from an existing branch. Defaults to {@code main}. CDC reads follow the branch's
+     * history, including snapshots it shares with other branches.
+     */
+    public ReadRows withBranch(@Nullable String branch) {
+      IcebergUtils.validateBranchName(branch);
+      return toBuilder().setBranch(branch).build();
     }
 
     public ReadRows fromSnapshot(@Nullable Long fromSnapshot) {
@@ -904,7 +934,10 @@ public class IcebergIO {
       TableIdentifier tableId =
           checkStateNotNull(getTableIdentifier(), "Must set a table to read from.");
 
-      Table table = TableCache.get(getCatalogConfig(), tableId);
+      Table table =
+          getBranch() == null
+              ? TableCache.get(getCatalogConfig(), tableId)
+              : TableCache.getRefreshed(getCatalogConfig(), tableId);
 
       @Nullable String updateCompatibilityVersion =
           input
@@ -918,6 +951,7 @@ public class IcebergIO {
               .setCatalogConfig(getCatalogConfig())
               .setScanType(IcebergScanConfig.ScanType.TABLE)
               .setTableIdentifier(tableId)
+              .setBranch(getBranch())
               .setSchema(
                   IcebergUtils.icebergSchemaToBeamSchema(
                       table.schema(), updateCompatibilityVersion))

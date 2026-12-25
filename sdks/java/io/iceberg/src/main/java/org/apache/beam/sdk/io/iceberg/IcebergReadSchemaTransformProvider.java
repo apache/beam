@@ -93,6 +93,7 @@ public class IcebergReadSchemaTransformProvider
               .apply(
                   IcebergIO.readRows(configuration.getIcebergCatalog())
                       .from(IcebergUtils.parseTableIdentifier(configuration.getTable()))
+                      .withBranch(configuration.getBranch())
                       .keeping(configuration.getKeep())
                       .dropping(configuration.getDrop())
                       .withFilter(configuration.getFilter()));
@@ -110,6 +111,9 @@ public class IcebergReadSchemaTransformProvider
 
     @SchemaFieldDescription("Identifier of the Iceberg table.")
     abstract String getTable();
+
+    @SchemaFieldDescription("Existing branch to read from. Defaults to main.")
+    abstract @Nullable String getBranch();
 
     @SchemaFieldDescription("Name of the catalog containing the table.")
     @Nullable
@@ -142,6 +146,8 @@ public class IcebergReadSchemaTransformProvider
     @AutoValue.Builder
     abstract static class Builder {
       abstract Builder setTable(String table);
+
+      abstract Builder setBranch(@Nullable String branch);
 
       abstract Builder setCatalogName(String catalogName);
 

@@ -23,7 +23,6 @@ import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import com.google.common.base.Preconditions;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.RowCoder;
@@ -56,44 +55,23 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
   // Used for auto-sharding in streaming. Limits total byte size per batch/file
   public static final int FILE_TRIGGERING_BYTE_COUNT = 1 << 30; // 1GiB
   private static final long DEFAULT_MAX_BYTES_PER_FILE = (1L << 29); // 512mb
-  private final IcebergCatalogConfig catalogConfig;
+  private final RecordWriterManager.Config config;
   private final DynamicDestinations dynamicDestinations;
   private final @Nullable Duration triggeringFrequency;
-  private final String filePrefix;
   private final @Nullable Integer directWriteByteLimit;
-  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
   WriteToDestinations(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.Config config,
       DynamicDestinations dynamicDestinations,
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties) {
-    this(
-        catalogConfig,
-        dynamicDestinations,
-        triggeringFrequency,
-        directWriteByteLimit,
-        writeProperties,
-        null);
-  }
-
-  WriteToDestinations(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      @Nullable Duration triggeringFrequency,
-      @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
     this.dynamicDestinations = dynamicDestinations;
-    this.catalogConfig = catalogConfig;
+    this.config = config;
     this.triggeringFrequency = triggeringFrequency;
     this.directWriteByteLimit = directWriteByteLimit;
-    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
-    // single unique prefix per write transform
-    this.filePrefix = UUID.randomUUID().toString();
   }
 
   @Override
@@ -111,7 +89,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+        writtenFiles.apply(new AppendFilesToTables(config));
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }
@@ -135,12 +113,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
     return groupedRecords.apply(
         "WriteGroupedRows",
         new WriteGroupedRowsToFiles(
-            catalogConfig,
-            dynamicDestinations,
-            filePrefix,
-            DEFAULT_MAX_BYTES_PER_FILE,
-            writeProperties,
-            metadataView));
+            config, dynamicDestinations, DEFAULT_MAX_BYTES_PER_FILE, metadataView));
   }
 
   private PCollection<FileWriteResult> applyUserTriggering(PCollection<FileWriteResult> input) {
@@ -185,12 +158,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         largeBatches.apply(
             "WriteDirectRowsToFiles",
             new WriteDirectRowsToFiles(
-                catalogConfig,
-                dynamicDestinations,
-                filePrefix,
-                DEFAULT_MAX_BYTES_PER_FILE,
-                writeProperties,
-                metadataView));
+                config, dynamicDestinations, DEFAULT_MAX_BYTES_PER_FILE, metadataView));
 
     PCollection<FileWriteResult> groupedFileWrites = groupAndWriteRecords(smallBatches);
 
@@ -222,12 +190,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         input.apply(
             "Fast-path write rows",
             new WriteUngroupedRowsToFiles(
-                catalogConfig,
-                dynamicDestinations,
-                filePrefix,
-                DEFAULT_MAX_BYTES_PER_FILE,
-                writeProperties,
-                metadataView));
+                config, dynamicDestinations, DEFAULT_MAX_BYTES_PER_FILE, metadataView));
 
     // Then write the rest by shuffling on the destination
     PCollection<FileWriteResult> writeGroupedResult =
@@ -237,12 +200,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
             .apply(
                 "Write remaining rows to files",
                 new WriteGroupedRowsToFiles(
-                    catalogConfig,
-                    dynamicDestinations,
-                    filePrefix,
-                    DEFAULT_MAX_BYTES_PER_FILE,
-                    writeProperties,
-                    metadataView));
+                    config, dynamicDestinations, DEFAULT_MAX_BYTES_PER_FILE, metadataView));
 
     return PCollectionList.of(writeUngroupedResult.getWrittenFiles())
         .and(writeGroupedResult)

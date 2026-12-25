@@ -22,6 +22,7 @@ import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.TableCache;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.iceberg.Snapshot;
@@ -54,6 +55,7 @@ final class CommitToken implements Serializable {
   static final String RUN_SPEC_PREFIX = "beam.cdc.run-spec.";
 
   private final String sinkId;
+  private final @Nullable String branch;
   private final String runId;
   private final Counter tokenParseFailures;
   private final Counter suspectedTokenExpiry;
@@ -65,8 +67,12 @@ final class CommitToken implements Serializable {
    *     does (the token-bearing snapshots were likely expired away)
    */
   CommitToken(
-      String sinkId, String runId, Counter tokenParseFailures, Counter suspectedTokenExpiry) {
-    this.sinkId = sinkId;
+      CdcWriteConfig config,
+      String runId,
+      Counter tokenParseFailures,
+      Counter suspectedTokenExpiry) {
+    this.sinkId = config.getSinkId();
+    this.branch = config.getBranch();
     this.runId = runId;
     this.tokenParseFailures = tokenParseFailures;
     this.suspectedTokenExpiry = suspectedTokenExpiry;
@@ -107,16 +113,15 @@ final class CommitToken implements Serializable {
   }
 
   /**
-   * Returns the spec id stamped for {@code sinkId} under {@code runId}, read from the most recent
-   * stamp-bearing snapshot on {@code table}'s current branch. {@code null} when that stamp is
-   * absent, unparseable, or another run's (the caller falls back to the current spec).
+   * Returns this sink's most recent spec stamp on the configured branch, or {@code null} if the
+   * stamp is missing, unparseable, or belongs to a different run.
    */
-  static @Nullable Integer readRunSpec(Table table, String sinkId, String runId) {
-    Snapshot current = table.currentSnapshot();
+  static @Nullable Integer readRunSpec(Table table, CdcWriteConfig config, String runId) {
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, config.getBranch());
     if (current == null) {
       return null;
     }
-    String key = RUN_SPEC_PREFIX + sinkId;
+    String key = RUN_SPEC_PREFIX + config.getSinkId();
     String wantedPrefix = runId + ":";
     for (Snapshot s : SnapshotUtil.ancestorsOf(current.snapshotId(), table::snapshot)) {
       Map<String, String> summary = s.summary();
@@ -160,14 +165,14 @@ final class CommitToken implements Serializable {
 
   /**
    * Loads {@code dest} (forcing a refresh) and recovers this sink's token from its ancestry. The
-   * table may not exist yet, so a missing table is tolerated as a fresh start.
+   * sink can create missing tables only when writing to main.
    */
   Recovered recoverFromTable(IcebergCatalogConfig catalogConfig, String dest) {
     Table table;
     try {
       table = TableCache.getRefreshed(catalogConfig, dest);
     } catch (RuntimeException e) {
-      if (hasCause(e, NoSuchTableException.class)) {
+      if (IcebergUtils.isMainBranch(branch) && hasCause(e, NoSuchTableException.class)) {
         return Recovered.FRESH_START;
       }
       throw e;
@@ -181,7 +186,7 @@ final class CommitToken implements Serializable {
    * beam.cdc.committed-through-ms.<sinkId>} found, else {@link Long#MIN_VALUE}.
    */
   Recovered recoverFrom(Table table, String dest) {
-    Snapshot current = table.currentSnapshot();
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, branch);
     if (current == null) {
       return Recovered.FRESH_START;
     }
@@ -258,7 +263,7 @@ final class CommitToken implements Serializable {
    * {@code intervalMillis} relative to {@code nowMs}.
    */
   boolean shouldHeartbeat(Table table, long intervalMillis, long nowMs) {
-    @Nullable Snapshot current = table.currentSnapshot();
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, branch);
     if (current == null) {
       return false;
     }
@@ -281,7 +286,7 @@ final class CommitToken implements Serializable {
     table.refresh();
     Snapshot current =
         checkStateNotNull(
-            table.currentSnapshot(),
+            IcebergUtils.branchHead(table, branch),
             "table '%s' has no current snapshot right after a commit",
             dest);
     String tokenKey = COMMITTED_THROUGH_MS_PREFIX + sinkId;

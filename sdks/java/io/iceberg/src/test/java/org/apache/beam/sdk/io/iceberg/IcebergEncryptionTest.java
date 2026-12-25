@@ -231,7 +231,7 @@ public class IcebergEncryptionTest implements Serializable {
 
     writePipeline
         .apply(Create.of(first, second))
-        .apply(new AppendFilesToTables(catalogConfig, "test-manifest"));
+        .apply(new AppendFilesToTables(new RecordWriterManager.Config(catalogConfig, null, null)));
     writePipeline.run().waitUntilFinish();
 
     Table committed = loadTable();

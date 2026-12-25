@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -257,6 +258,29 @@ public class TableSetupTest {
   // -------------------------------------------------------------------------------------------
   // Auto-creation
   // -------------------------------------------------------------------------------------------
+
+  @Test
+  public void nonMainBranchRequiresAnExistingTableAndBranch() {
+    TableIdentifier id = uniqueId("audit");
+    TableSetup setup =
+        tableSetup(cfg().setBranch("audit").setEqualityColumns(ImmutableList.of("id")).build());
+    assertThrows(
+        TableSetup.TableConfigException.class, () -> setup.get(id.toString(), DATA_SCHEMA));
+    assertThat(catalog.tableExists(id), equalTo(false));
+
+    Table table =
+        CdcSinkTestUtils.createTable(
+            catalog, id, ICEBERG_SCHEMA, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
+    table.newAppend().commit();
+    long start = checkStateNotNull(table.currentSnapshot()).snapshotId();
+    assertThrows(
+        TableSetup.TableConfigException.class, () -> setup.get(id.toString(), DATA_SCHEMA));
+    table.manageSnapshots().createTag("audit", start).commit();
+    assertThrows(
+        TableSetup.TableConfigException.class, () -> setup.get(id.toString(), DATA_SCHEMA));
+    table.manageSnapshots().removeTag("audit").createBranch("audit", start).commit();
+    assertThat(setup.get(id.toString(), DATA_SCHEMA).pkSchema().getFieldNames(), contains("id"));
+  }
 
   @Test
   public void autoCreatesMissingTable() {

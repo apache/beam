@@ -22,6 +22,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -359,6 +360,94 @@ public class IcebergScanConfigTest {
     assertThat(
         thrown.getMessage(),
         containsString("'from_timestamp' must not be later than 'to_timestamp'"));
+  }
+
+  @Test
+  public void branchRejectsTagsMissingRefsAndUnrelatedSnapshots() {
+    TableIdentifier tableId = uniqueTableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA);
+    table.newFastAppend().commit();
+    long base = table.currentSnapshot().snapshotId();
+    table.manageSnapshots().createBranch("audit", base).createTag("release", base).commit();
+    table.newFastAppend().commit();
+    long main = table.currentSnapshot().snapshotId();
+
+    for (String invalid : ImmutableList.of(" ", "missing", "release")) {
+      IcebergScanConfig config = cdcConfigBuilder(tableId).setBranch(invalid).build();
+      assertThrows(IllegalArgumentException.class, () -> config.validate(table));
+    }
+    IcebergScanConfig.Builder read = cdcConfigBuilder(tableId).setBranch("audit");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> read.setFromSnapshotInclusive(main).build().validate(table));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> read.setFromSnapshotInclusive(base).setToSnapshot(main).build().validate(table));
+  }
+
+  @Test
+  public void rejectsSnapshotAndTimestampBoundsInReverseOrder() {
+    TableIdentifier tableId = uniqueTableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA);
+    table.manageSnapshots().createBranch("audit").commit();
+    Snapshot head = table.snapshot("audit");
+    IcebergScanConfig from =
+        cdcConfigBuilder(tableId)
+            .setBranch("audit")
+            .setFromSnapshotInclusive(head.snapshotId())
+            .setToTimestamp(head.timestampMillis() - 1)
+            .build();
+    IcebergScanConfig to =
+        cdcConfigBuilder(tableId)
+            .setBranch("audit")
+            .setFromTimestamp(head.timestampMillis() + 1)
+            .setToSnapshot(head.snapshotId())
+            .build();
+    assertThat(
+        assertThrows(IllegalArgumentException.class, () -> from.validate(table)).getMessage(),
+        containsString("'from_snapshot' was committed after 'to_timestamp'"));
+    assertThat(
+        assertThrows(IllegalArgumentException.class, () -> to.validate(table)).getMessage(),
+        containsString("'to_snapshot' was committed before 'from_timestamp'"));
+  }
+
+  @Test
+  public void cdcTimestampBoundsFollowTheBranch() throws Exception {
+    TableIdentifier tableId = uniqueTableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA);
+    Snapshot base = commitSnapshot(table);
+    table.manageSnapshots().createBranch("audit", base.snapshotId()).commit();
+    Snapshot main = commitSnapshot(table);
+    table.newFastAppend().toBranch("audit").commit();
+    Snapshot audit = table.snapshot("audit");
+    IcebergScanConfig range =
+        cdcConfigBuilder(tableId)
+            .setBranch("audit")
+            .setFromTimestamp(main.timestampMillis())
+            .setToTimestamp(audit.timestampMillis())
+            .build();
+    range.validate(table);
+    assertEquals(
+        Long.valueOf(audit.snapshotId()), ReadUtils.getFromSnapshotInclusive(table, range));
+    assertEquals(Long.valueOf(audit.snapshotId()), ReadUtils.getToSnapshot(table, range));
+    IcebergScanConfig gap = range.toBuilder().setToTimestamp(main.timestampMillis()).build();
+    assertTrue(ReadUtils.isEmptyRange(table, gap));
+  }
+
+  @Test
+  public void explicitMainTimestampExcludesRolledBackSnapshots() throws Exception {
+    TableIdentifier tableId = uniqueTableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA);
+    Snapshot first = commitSnapshot(table);
+    Snapshot abandoned = commitSnapshot(table);
+    table.manageSnapshots().rollbackTo(first.snapshotId()).commit();
+    commitSnapshot(table);
+    IcebergScanConfig config =
+        cdcConfigBuilder(tableId)
+            .setBranch("main")
+            .setToTimestamp(abandoned.timestampMillis())
+            .build();
+    assertEquals(Long.valueOf(first.snapshotId()), ReadUtils.getToSnapshot(table, config));
   }
 
   @Test

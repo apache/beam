@@ -38,6 +38,7 @@ import org.apache.beam.sdk.extensions.sql.meta.SchemaBaseBeamTable;
 import org.apache.beam.sdk.extensions.sql.meta.Table;
 import org.apache.beam.sdk.extensions.sql.meta.provider.ManagedOptions;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergReadSchemaTransformProvider;
 import org.apache.beam.sdk.io.iceberg.IcebergWriteSchemaTransformProvider;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
@@ -61,8 +62,8 @@ import org.slf4j.LoggerFactory;
 /**
  * An Iceberg table, read and written through {@link Managed}.
  *
- * <p>{@link #forChanges} returns an {@link IcebergChangesTable}, and {@link #forWrite} returns a
- * copy that writes with the INSERT's {@code WITH} options.
+ * <p>{@link #forRead} and {@link #forWrite} return a copy with the query's {@code WITH} options.
+ * {@link #forChanges} returns an {@link IcebergChangesTable}.
  */
 final class IcebergTable extends SchemaBaseBeamTable {
   private static final Logger LOG = LoggerFactory.getLogger(IcebergTable.class);
@@ -76,13 +77,22 @@ final class IcebergTable extends SchemaBaseBeamTable {
   static final String TRIGGERING_FREQUENCY_FIELD = "triggering_frequency_seconds";
 
   /** The options that the SQL table sets on every Managed read and write of it. */
-  static final Map<String, String> TABLE_OPTIONS =
+  private static final Map<String, String> TABLE_OPTIONS =
       ManagedOptions.owned(
           "the SQL table sets it",
           "table",
           "catalog_name",
           "catalog_properties",
           "config_properties");
+
+  private static final Schema READ_CONFIG_SCHEMA =
+      new IcebergReadSchemaTransformProvider().configurationSchema();
+  static final Map<String, String> READ_OWNED_OPTIONS =
+      ImmutableMap.<String, String>builder()
+          .putAll(TABLE_OPTIONS)
+          .putAll(ManagedOptions.owned("the query selects the columns", "keep", "drop"))
+          .putAll(ManagedOptions.owned("WHERE filters the rows", "filter"))
+          .build();
 
   private static final IcebergWriteSchemaTransformProvider WRITE_PROVIDER =
       new IcebergWriteSchemaTransformProvider();
@@ -108,8 +118,8 @@ final class IcebergTable extends SchemaBaseBeamTable {
   @VisibleForTesting final @Nullable List<String> partitionFields;
   final @Nullable List<String> primaryKey;
 
-  /** The options of an INSERT's {@code WITH} clause, or empty for the table itself. */
-  private final Map<String, Object> writeOptions;
+  /** The WITH options for this reference to the table. */
+  private final Map<String, Object> options;
 
   IcebergTable(String tableIdentifier, Table table, IcebergCatalogConfig catalogConfig) {
     super(table.getSchema());
@@ -134,25 +144,24 @@ final class IcebergTable extends SchemaBaseBeamTable {
 
     this.partitionFields = table.getPartitionFields();
     this.primaryKey = table.getPrimaryKey();
-    this.writeOptions = ImmutableMap.of();
+    this.options = ImmutableMap.of();
   }
 
-  private IcebergTable(IcebergTable table, Schema schema, Map<String, Object> writeOptions) {
+  private IcebergTable(IcebergTable table, Schema schema, Map<String, Object> options) {
     super(schema);
     this.tableIdentifier = table.tableIdentifier;
     this.catalogConfig = table.catalogConfig;
     this.triggeringFrequency = table.triggeringFrequency;
     this.partitionFields = table.partitionFields;
     this.primaryKey = table.primaryKey;
-    this.writeOptions = writeOptions;
+    this.options = options;
   }
 
-  /** A plain read takes no options: the SQL table and the query set every one of them. */
   @Override
   public BeamSqlTable forRead(Map<String, Object> options) {
-    throw new IllegalArgumentException(
-        "WITH options on an Iceberg read are only accepted with CHANGES(...), got "
-            + options.keySet());
+    Map<String, Object> checked =
+        ManagedOptions.check(options, READ_CONFIG_SCHEMA, READ_OWNED_OPTIONS, "an Iceberg read");
+    return new IcebergTable(this, getSchema(), checked);
   }
 
   /** Returns the table's changes for a {@code CHANGES(...)} call. */
@@ -228,17 +237,23 @@ final class IcebergTable extends SchemaBaseBeamTable {
     if (triggeringFrequency != null) {
       configBuilder.put(TRIGGERING_FREQUENCY_FIELD, triggeringFrequency);
     }
-    configBuilder.putAll(writeOptions);
+    configBuilder.putAll(options);
     if (partitionFields != null) {
       configBuilder.put("partition_fields", partitionFields);
     }
     return configBuilder.buildKeepingLast();
   }
 
+  private Map<String, Object> readConfig() {
+    Map<String, Object> config = new HashMap<>(getBaseConfig());
+    config.putAll(options);
+    return config;
+  }
+
   @Override
   public PCollection<Row> buildIOReader(PBegin begin) {
     return begin
-        .apply(Managed.read(Managed.ICEBERG).withConfig(getBaseConfig()))
+        .apply(Managed.read(Managed.ICEBERG).withConfig(readConfig()))
         .getSinglePCollection();
   }
 
@@ -246,7 +261,7 @@ final class IcebergTable extends SchemaBaseBeamTable {
   public PCollection<Row> buildIOReader(
       PBegin begin, BeamSqlTableFilter filter, List<String> fieldNames) {
 
-    Map<String, Object> readConfig = new HashMap<>(getBaseConfig());
+    Map<String, Object> readConfig = readConfig();
     putFilter(readConfig, getSchema(), filter);
     if (!fieldNames.isEmpty()) {
       readConfig.put("keep", fieldNames);
