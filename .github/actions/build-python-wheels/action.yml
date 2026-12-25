@@ -48,6 +48,16 @@ runs:
       run: |
         set -euo pipefail
 
+        if [[ "$RUNNER_OS" == 'Windows' && "$RUNNER_ARCH" == 'ARM64' ]]; then
+          # The Linux-built sdist already contains generated stubs.
+          export CIBW_ARCHS_WINDOWS=ARM64
+          export CIBW_BUILD_FRONTEND='pip; args: --no-build-isolation --no-index'
+          export CIBW_BEFORE_BUILD='python -m pip install --only-binary=:all: setuptools wheel packaging "cython>=3.2.6,<4" "numpy>=1.23.2,<2.6.0"'
+        elif [[ "$CIBW_BUILD" == *win_arm64* ]]; then
+          echo 'Native Windows ARM64 wheels require a Windows ARM64 runner' >&2
+          exit 1
+        fi
+
         # Note: sync cibuildwheel version with sdks/python/build.gradle bdistPy* tasks.
         python -m pip install cibuildwheel==3.4.0 setuptools
         python -m cibuildwheel --print-build-identifiers "${PACKAGE_DIR}"
@@ -80,13 +90,15 @@ runs:
           patterns=()
           IFS=$' \t\n' read -r -d '' -a patterns <<< "${CIBW_BUILD//$'\r'/}" || true
           missing=()
-          for pattern in ${patterns[@]+"${patterns[@]}"}; do
-            py_tag="${pattern%%-*}"
-            matched=(*-"${py_tag}"-*.whl)
-            if (( ${#matched[@]} == 0 )); then
-              missing+=("${pattern}")
-            fi
-          done
+          if [[ "$RUNNER_OS" != 'Windows' || "$RUNNER_ARCH" != 'ARM64' ]]; then
+            for pattern in ${patterns[@]+"${patterns[@]}"}; do
+              py_tag="${pattern%%-*}"
+              matched=(*-"${py_tag}"-*.whl)
+              if (( ${#matched[@]} == 0 )); then
+                missing+=("${pattern}")
+              fi
+            done
+          fi
           if (( ${#missing[@]} > 0 )); then
             echo "No wheel produced for CIBW_BUILD pattern(s): ${missing[*]}" >&2
             exit 1
@@ -100,3 +112,51 @@ runs:
             "${hash_cmd[@]}" "${file}" > "${file}.sha512"
           done
         )
+    - name: Smoke-test Windows ARM64 wheels
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      env:
+        WHEEL_DIR: ${{ inputs.output-dir }}
+        BUILD_IDENTIFIERS: ${{ inputs.build-identifiers }}
+        PYTHONNOUSERSITE: '1'
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $targets = $env:BUILD_IDENTIFIERS.Trim() -split '\s+'
+        $wheels = @(Get-ChildItem -LiteralPath $env:WHEEL_DIR -Filter '*.whl' -File)
+        if ($wheels.Count -ne $targets.Count) {
+          throw "Unexpected number of Windows ARM64 wheels: $($wheels.Count)"
+        }
+        $selected = [ordered]@{}
+        foreach ($target in $targets) {
+          if ($target -cnotmatch '^(cp31[234])-win_arm64$') { throw "Invalid native target: $target" }
+          $tag = $Matches[1]
+          $matchesForTag = @($wheels | Where-Object Name -CLike "*-$tag-$tag-win_arm64.whl")
+          if ($matchesForTag.Count -ne 1 -or $selected.Contains($tag)) { throw "Expected one wheel for $target" }
+          $selected.Add($tag, $matchesForTag[0])
+        }
+
+        $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+        $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
+        if (!(Test-Path -LiteralPath $mamba)) {
+          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+        }
+        if ((Get-FileHash -LiteralPath $mamba -Algorithm SHA256).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+          throw 'Micromamba SHA-256 mismatch.'
+        }
+
+        foreach ($tag in $selected.Keys) {
+          $wheel = $selected[$tag]
+          $prefix = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N').Substring(0, 8))
+          $scratch = New-Item -ItemType Directory -Path "$prefix-smoke"
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix `
+            "python=3.$($tag.Substring(3))" 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' pip
+          & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName
+          & $mamba --no-rc run --prefix $prefix python -m pip check
+          Push-Location -LiteralPath $scratch.FullName
+          & $mamba --no-rc run --prefix $prefix python -c "import sysconfig; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('.$tag-win_arm64.pyd')"
+          'beam arm beam' | Set-Content -LiteralPath input.txt
+          & $mamba --no-rc run --prefix $prefix python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner --input input.txt --output counts
+          $counts = (Get-Content -Path 'counts-*' | Sort-Object) -join ', '
+          if ($counts -cne 'arm: 1, beam: 2') { throw "Unexpected WordCount output: $counts" }
+          Pop-Location
+        }

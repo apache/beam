@@ -73,26 +73,33 @@ jobs:
 
   python_unit_tests:
     name: 'Python Unit Tests'
+    if: ${{ !cancelled() && needs.prepare_matrix.result == 'success' }}
     needs:
       - prepare_matrix
+      - prepare_windows_arm64_source
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, windows-11-arm]
         python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
+        exclude:
+          - os: windows-11-arm
+            python: '3.11'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Setup environment
+        if: matrix.os != 'windows-11-arm'
         uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python }}
           disable-cache: true
       - name: Install tox
+        if: matrix.os != 'windows-11-arm'
         run: pip install tox
       - name: Set tox environment
         id: tox_env
@@ -102,12 +109,161 @@ jobs:
         run: |
           suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
           echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
+          echo "wheel=cp${PY_VER//./}-win_arm64" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - uses: actions/setup-go@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          go-version-file: sdks/go.mod
+          cache-dependency-path: sdks/go.sum
+      - uses: actions/download-artifact@v8
+        if: matrix.os == 'windows-11-arm'
+        with:
+          name: windows-arm64-test-source
+          path: apache-beam-source
+      - uses: ./.github/actions/build-python-wheels
+        if: matrix.os == 'windows-11-arm'
+        with:
+          package-dir: apache-beam-source
+          output-dir: wheelhouse
+          build-identifiers: ${{ steps.tox_env.outputs.wheel }}
+          archs-linux: auto
+      - name: Prepare native Conda and generated checkout files
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $wheels = @(Get-ChildItem -LiteralPath wheelhouse -Filter '*.whl' -File)
+          if ($wheels.Count -ne 1) { throw 'Expected one native wheel' }
+          $wheel = $wheels[0]
+          $env:BEAM_TEST_WHEEL = $wheel.FullName
+          @'
+          import os
+          import pathlib
+          import shutil
+          import zipfile
+
+          target = pathlib.Path('sdks/python')
+          prefixes = ('apache_beam/portability/api/', 'apache_beam/transforms/xlang/',
+                      'apache_beam/yaml/docs/')
+          with zipfile.ZipFile(os.environ['BEAM_TEST_WHEEL']) as wheel:
+              for entry in wheel.infolist():
+                  name = entry.filename
+                  if entry.is_dir() or not (name.startswith(prefixes) or
+                                           name.startswith('apache_beam/') and name.endswith('.pyd')):
+                      continue
+                  path = target / name
+                  if path.exists():
+                      continue
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  with wheel.open(entry) as src, path.open('xb') as dest:
+                      shutil.copyfileobj(src, dest)
+          assert (target / 'apache_beam/portability/api/standard_coders.yaml').is_file()
+          '@ | python -
+          git diff --exit-code -- sdks
+          Set-TimeZone -Id UTC
+
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          if (!(Test-Path -LiteralPath $mamba)) {
+            Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+          }
+          if ((Get-FileHash -LiteralPath $mamba).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+            throw 'Micromamba SHA-256 mismatch'
+          }
+          $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
+          $prefix = Join-Path $env:RUNNER_TEMP 'probe'
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix `
+            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*'             'pandas=2.3.3' 'protobuf=7.35.1' 'crcmod=1.7' 'scikit-learn=1.9.1' 'psycopg2=2.9.12' pip
+          $env:PIP_ONLY_BINARY = 'grpcio,scikit-learn,psycopg2,psycopg2-binary'
+          & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName tox
+          & $mamba --no-rc run --prefix $prefix python -m pip check
+          # Keep the other tox extras. Install the test extra separately with two native substitutions.
+          $extras = @'
+          import configparser
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          from importlib.metadata import requires
+
+          from packaging.requirements import Requirement
+
+          env = os.environ['TOX_ENV_NAME']
+          config = configparser.ConfigParser(interpolation=None)
+          config.read_string(subprocess.check_output(
+              [sys.executable, '-m', 'tox', 'config', '-c', 'sdks/python/tox.ini',
+               '-e', env, '-k', 'extras'], text=True))
+          extras = config[f'testenv:{env}']['extras'].split()
+          extras.remove('test')
+          native = {'scikit-learn': 'scikit-learn==1.9.1',
+                    'psycopg2-binary': 'psycopg2==2.9.12'}
+          test_requirements = []
+          for spec in requires('apache-beam'):
+              req = Requirement(spec)
+              if (req.marker and req.marker.evaluate({'extra': 'test'})
+                  and not req.marker.evaluate({'extra': ''})):
+                  # Evaluate markers in the same Conda Python that tox will use.
+                  req.marker = None
+                  test_requirements.append(native.pop(req.name, str(req)))
+          assert not native, f'Missing expected test requirements: {native}'
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'beam-test-requirements.txt').write_text(
+              '\n'.join(test_requirements) + '\n', encoding='utf-8')
+          print(','.join(extras))
+          '@ | & $mamba --no-rc run --prefix $prefix python -
+          (Join-Path $prefix 'Library\bin'), (Join-Path $prefix 'Scripts'), $prefix >> $env:GITHUB_PATH
+          "BEAM_TEST_WHEEL=$($wheel.FullName)" >> $env:GITHUB_ENV
+          $section = "testenv:$env:TOX_ENV_NAME"
+          "TOX_OVERRIDE=$section.base_python=$prefix\python.exe;$section.system_site_packages=true;$section.extras=$extras" >> $env:GITHUB_ENV
+          "PIP_ONLY_BINARY=$env:PIP_ONLY_BINARY" >> $env:GITHUB_ENV
       - name: Setup tox environment
         working-directory: ./sdks/python
         shell: bash
-        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
+        run: |
+          package=()
+          if [[ -n "${BEAM_TEST_WHEEL:-}" ]]; then
+            package=(--installpkg "$BEAM_TEST_WHEEL")
+          fi
+          tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest "${package[@]}"
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Install and verify Windows ARM64 test extras
+        if: matrix.os == 'windows-11-arm'
+        working-directory: ./sdks/python
+        shell: bash
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+        run: |
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m pip install --pre -r "$(cygpath -u "$RUNNER_TEMP")/beam-test-requirements.txt"
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m pip check
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python - <<'PY'
+          import sys
+          import sysconfig
+          from importlib.metadata import PackageNotFoundError, version
+          from pathlib import Path
+
+          from psycopg2 import _psycopg
+          from sklearn.__check_build import _check_build
+
+          assert sysconfig.get_platform() == 'win-arm64'
+          for name, expected, module in [('scikit-learn', '1.9.1', _check_build),
+                                         ('psycopg2', '2.9.12', _psycopg)]:
+              assert version(name) == expected
+              assert Path(module.__file__).is_relative_to(sys.base_prefix)
+              print(f'{name} {expected}: {module.__file__}')
+          try:
+              version('psycopg2-binary')
+          except PackageNotFoundError:
+              pass
+          else:
+              raise AssertionError('Unexpected psycopg2-binary installation')
+          PY
       - name: Run WordCount Direct Runner
         working-directory: ./sdks/python
         shell: bash
@@ -128,6 +284,29 @@ jobs:
         with:
           name: pytest-${{ matrix.os }}-${{ matrix.python }}
           path: sdks/python/pytest**.xml
+
+  prepare_windows_arm64_source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Build source distribution
+        working-directory: ./sdks/python
+        run: |
+          python -m pip install build
+          python -m build --sdist
+          mkdir -p apache-beam-source
+          tar -xzf dist/*.tar.gz -C apache-beam-source --strip-components=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-test-source
+          path: sdks/python/apache-beam-source
+          if-no-files-found: error
+
 
   python_wordcount_direct_runner:
     name: 'Python Wordcount Direct Runner'
