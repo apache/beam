@@ -469,11 +469,19 @@ public class TieredHarnessCacheTest {
         TieredCachePolicy.SMALL_PROVEN_BASE + 1,
         backend.entryListIndexForTesting(rootKey("fetched")));
 
-    // 5. peek() miss on keyA followed by put() on keyB does NOT promote keyB.
-    assertNull(cache.peek("missA"));
-    cache.put("unrelatedB", WeightedValue.of("u", 100L));
+    // 5. Pipelined peek() misses on two keys followed by puts promote BOTH to SMALL_PROVEN, while
+    //    putting an unrelated un-missed key stays in SMALL_NEW.
+    assertNull(cache.peek("pipeA"));
+    assertNull(cache.peek("pipeB"));
+    cache.put("unrelated", WeightedValue.of("u", 100L));
+    cache.put("pipeA", WeightedValue.of("pa", 100L));
+    cache.put("pipeB", WeightedValue.of("pb", 100L));
     assertEquals(
-        TieredCachePolicy.SMALL_NEW, backend.entryListIndexForTesting(rootKey("unrelatedB")));
+        TieredCachePolicy.SMALL_NEW, backend.entryListIndexForTesting(rootKey("unrelated")));
+    assertEquals(
+        TieredCachePolicy.SMALL_PROVEN_BASE, backend.entryListIndexForTesting(rootKey("pipeA")));
+    assertEquals(
+        TieredCachePolicy.SMALL_PROVEN_BASE, backend.entryListIndexForTesting(rootKey("pipeB")));
 
     // 6. computeIfAbsent() miss promotes small entry immediately to SMALL_PROVEN.
     cache.computeIfAbsent("cia", unused -> WeightedValue.of("c", 1500L));

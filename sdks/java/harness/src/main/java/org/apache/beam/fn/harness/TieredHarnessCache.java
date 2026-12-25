@@ -24,7 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.math.LongMath;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -91,18 +91,11 @@ final class TieredHarnessCache implements BackingCache {
   // Upper bound on shrinks when inserting a single entry that already exceeds maxWeightInBytes.
   private static final int MAX_OVERSIZED_SHRINK_ATTEMPTS = 16;
 
-  private static final AtomicLong NEXT_CACHE_ID = new AtomicLong();
-
-  private static final class ThreadMiss {
-    long cacheId;
-    long keyHash;
-    boolean valid;
-  }
-
-  // Shared static ThreadLocal holding only primitive IDs/hashes (zero references to cache or keys)
-  // to identify the common FnHarness read-miss-then-put pattern (e.g., StateFetchingIterators and
-  // MultimapSideInput calling peek() -> miss -> gRPC fetch -> put()) as READ_FETCHED.
-  private static final ThreadLocal<@Nullable ThreadMiss> LAST_PEEK_MISS = new ThreadLocal<>();
+  // Fixed-size lock-free table (256 longs = 2 KB) recording recent peek() miss hashes so a
+  // subsequent put() for the same key (the StateFetchingIterators / MultimapSideInput read-miss
+  // pattern) is classified as READ_FETCHED without ThreadLocal overhead or ClassLoader retention.
+  private static final int RECENT_MISS_SLOTS = 256;
+  private static final int RECENT_MISS_MASK = RECENT_MISS_SLOTS - 1;
 
   private static final class Entry {
     final CompositeKey key;
@@ -251,13 +244,13 @@ final class TieredHarnessCache implements BackingCache {
     }
   }
 
-  private final long cacheId = NEXT_CACHE_ID.incrementAndGet();
   private final long maxWeightInBytes;
   private final long largeEntryThresholdBytes;
   private final int smallProtectPercent;
   private final long smallProtectBytes;
   private final long fixedBonusBytes;
   private final LongSupplier nanoClock;
+  private final @Nullable AtomicLongArray recentMissHashes;
   private final @Nullable TieredCacheBonusTuner tuner;
   private final ConcurrentHashMap<CompositeKey, Entry> map = new ConcurrentHashMap<>();
   private final ReentrantLock evictionLock = new ReentrantLock();
@@ -309,6 +302,8 @@ final class TieredHarnessCache implements BackingCache {
     this.smallProtectBytes = (maxWeightInBytes / 100L) * this.smallProtectPercent;
     this.fixedBonusBytes = fixedBonusBytes < 0L ? ADAPTIVE_BONUS : fixedBonusBytes;
     this.nanoClock = checkNotNull(nanoClock);
+    this.recentMissHashes =
+        maxWeightInBytes >= ENTRY_OVERHEAD_BYTES ? new AtomicLongArray(RECENT_MISS_SLOTS) : null;
     this.tuner =
         (this.fixedBonusBytes < 0L
                 && maxWeightInBytes >= ENTRY_OVERHEAD_BYTES
@@ -340,11 +335,11 @@ final class TieredHarnessCache implements BackingCache {
     Entry entry = map.get(key);
     if (entry == null) {
       misses.increment();
-      recordThreadMiss(key.sixtyFourBitHash());
+      recordRecentMiss(key.sixtyFourBitHash());
       return null;
     }
     hits.increment();
-    clearThreadMiss();
+    clearRecentMiss(entry.keyHash);
     touchReadHit(entry);
     return entry.value;
   }
@@ -355,19 +350,19 @@ final class TieredHarnessCache implements BackingCache {
     Entry existing = map.get(key);
     if (existing != null) {
       hits.increment();
-      clearThreadMiss();
+      clearRecentMiss(existing.keyHash);
       touchReadHit(existing);
       return existing.value;
     }
     misses.increment();
-    clearThreadMiss();
+    long keyHash = key.sixtyFourBitHash();
+    clearRecentMiss(keyHash);
     long startNanos = System.nanoTime();
     Object loaded = checkNotNull(loader.get());
     long loadNanos = Math.max(0L, System.nanoTime() - startNanos);
     loads.increment();
     totalLoadNanos.add(loadNanos);
 
-    long keyHash = key.sixtyFourBitHash();
     long epoch = tracker == null ? 0L : tracker.currentEpoch();
     Entry candidate = createEntry(key, keyHash, loaded, tracker, epoch);
     if (!canStoreEntries() || candidate.weight > maxWeightInBytes) {
@@ -390,11 +385,11 @@ final class TieredHarnessCache implements BackingCache {
   @Override
   public void put(CompositeKey key, Object value, @Nullable KeyTracker tracker) {
     Object nonNullValue = checkNotNull(value);
-    long keyHash = key.sixtyFourBitHash();
-    ReadIndication read = consumeThreadMissIfMatching(keyHash);
     if (!canStoreEntries()) {
       return;
     }
+    long keyHash = key.sixtyFourBitHash();
+    ReadIndication read = consumeRecentMiss(keyHash);
     long epoch = tracker == null ? 0L : tracker.currentEpoch();
     Entry entry = createEntry(key, keyHash, nonNullValue, tracker, epoch);
     if (entry.weight > maxWeightInBytes) {
@@ -434,7 +429,7 @@ final class TieredHarnessCache implements BackingCache {
 
   @Override
   public void remove(CompositeKey key) {
-    clearThreadMiss();
+    clearRecentMiss(key.sixtyFourBitHash());
     Entry removed = map.remove(key);
     if (removed == null) {
       return;
@@ -450,9 +445,9 @@ final class TieredHarnessCache implements BackingCache {
 
   @Override
   public void invalidateAll(Iterable<CompositeKey> keys) {
-    clearThreadMiss();
     ArrayList<Entry> batch = null;
     for (CompositeKey key : keys) {
+      clearRecentMiss(key.sixtyFourBitHash());
       Entry removed = map.remove(key);
       if (removed != null) {
         releaseOwnedAccounting(removed);
@@ -482,29 +477,29 @@ final class TieredHarnessCache implements BackingCache {
     }
   }
 
-  private void recordThreadMiss(long keyHash) {
-    @Nullable ThreadMiss tm = LAST_PEEK_MISS.get();
-    if (tm == null) {
-      tm = new ThreadMiss();
-      LAST_PEEK_MISS.set(tm);
-    }
-    tm.cacheId = cacheId;
-    tm.keyHash = keyHash;
-    tm.valid = true;
-  }
-
-  private void clearThreadMiss() {
-    @Nullable ThreadMiss tm = LAST_PEEK_MISS.get();
-    if (tm != null && tm.valid && tm.cacheId == cacheId) {
-      tm.valid = false;
+  private void recordRecentMiss(long keyHash) {
+    @Nullable AtomicLongArray table = recentMissHashes;
+    if (table != null) {
+      table.set((int) keyHash & RECENT_MISS_MASK, keyHash);
     }
   }
 
-  private ReadIndication consumeThreadMissIfMatching(long keyHash) {
-    @Nullable ThreadMiss tm = LAST_PEEK_MISS.get();
-    if (tm != null && tm.valid && tm.cacheId == cacheId) {
-      tm.valid = false;
-      if (tm.keyHash == keyHash) {
+  private void clearRecentMiss(long keyHash) {
+    @Nullable AtomicLongArray table = recentMissHashes;
+    if (table != null) {
+      int slot = (int) keyHash & RECENT_MISS_MASK;
+      // Read before CAS so shared hot read hits never dirty the cache line.
+      if (table.get(slot) == keyHash) {
+        table.compareAndSet(slot, keyHash, 0L);
+      }
+    }
+  }
+
+  private ReadIndication consumeRecentMiss(long keyHash) {
+    @Nullable AtomicLongArray table = recentMissHashes;
+    if (table != null) {
+      int slot = (int) keyHash & RECENT_MISS_MASK;
+      if (table.get(slot) == keyHash && table.compareAndSet(slot, keyHash, 0L)) {
         return ReadIndication.READ_FETCHED;
       }
     }
