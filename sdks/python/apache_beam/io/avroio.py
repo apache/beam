@@ -687,6 +687,14 @@ def avro_dict_to_beam_row(
 
 def avro_value_to_beam_value(
     beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
+  convert = _avro_value_to_beam_value(beam_type)
+  if beam_type.nullable and beam_type.WhichOneof("type_info") != "atomic_type":
+    return lambda value: None if value is None else convert(value)
+  return convert
+
+
+def _avro_value_to_beam_value(
+    beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
   type_info = beam_type.WhichOneof("type_info")
   if type_info == "atomic_type":
     if beam_type.atomic_type == schema_pb2.STRING:
@@ -722,11 +730,9 @@ def avro_value_to_beam_value(
     if beam_type.logical_type.urn in (schemas.MicrosInstant.urn(),
                                       schemas.MillisInstant.urn(),
                                       schemas.ParameterizedTimestamp.urn()):
-      return lambda value: (
-          value if value is None else Timestamp.from_utc_datetime(value))
+      return Timestamp.from_utc_datetime
     if beam_type.logical_type.urn == schemas.DateTimeLogicalType.urn():
-      return lambda value: (
-          value if value is None else DateTime.from_datetime(value))
+      return DateTime.from_datetime
     return lambda value: value
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")

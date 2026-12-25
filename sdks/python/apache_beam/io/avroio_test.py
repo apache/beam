@@ -498,6 +498,9 @@ class AvroBase(object):
         ({'type': 'string', 'logicalType': 'uuid'}, uid, str(uid)),
         ({'type': 'array', 'items': ts_type}, [ts], [beam_ts]),
         ({'type': 'map', 'values': ts_type}, {'k': ts}, {'k': beam_ts}),
+        (['null', {'type': 'array', 'items': ts_type}], None, None),
+        (['null', {'type': 'map', 'values': ts_type}], None, None),
+        (['null', {'type': 'record', 'name': 'R', 'fields': []}], None, None),
     ]:
       with self.subTest(avro_schema=avro_schema, value=value):
         with tempfile.TemporaryDirectory() as tmp_dirname:
@@ -513,11 +516,70 @@ class AvroBase(object):
                 | beam.Map(lambda r: r.record))
             assert_that(readback, equal_to([expected]))
 
+  def test_read_as_rows_with_null_containers(self):
+    # BigQuery exports a nullable STRUCT column as a union of null and record.
+    ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
+    beam_ts = Timestamp.from_utc_datetime(ts)
+    ts_type = {'type': 'long', 'logicalType': 'timestamp-millis'}
+    record_type = {
+        'type': 'record',
+        'name': 'R',
+        'fields': [{
+            'name': 'ts', 'type': ts_type
+        }]
+    }
+    avro_schema = {
+        'type': 'record',
+        'name': 'T',
+        'fields': [
+            {
+                'name': 'row', 'type': ['null', record_type]
+            },
+            {
+                'name': 'times',
+                'type': ['null', {
+                    'type': 'array', 'items': ts_type
+                }]
+            },
+            {
+                'name': 'by_name',
+                'type': ['null', {
+                    'type': 'map', 'values': ts_type
+                }]
+            },
+        ]
+    }
+    records = [{
+        'row': {
+            'ts': ts
+        }, 'times': [ts], 'by_name': {
+            'k': ts
+        }
+    }, {
+        'row': None, 'times': None, 'by_name': None
+    }]
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'nulls.avro')
+      with open(path, 'wb') as f:
+        writer(f, parse_schema(avro_schema), records)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(path, as_rows=True)
+            # Reshuffle so that the rows go through the RowCoder.
+            | beam.Reshuffle()
+            | beam.Map(lambda r: (r.row and r.row.ts, r.times, r.by_name)))
+        assert_that(
+            readback,
+            equal_to([(beam_ts, [beam_ts], {
+                'k': beam_ts
+            }), (None, None, None)]))
+
   def test_logical_type_not_decoded_by_fastavro(self):
     # fastavro < 1.4.8 has no local-timestamp-* readers and returns raw longs.
     avro_type = {'type': 'long', 'logicalType': 'local-timestamp-micros'}
     readers = dict(fastavro.read.LOGICAL_READERS)
-    del readers['long-local-timestamp-micros']
+    readers.pop('long-local-timestamp-micros', None)
     with mock.patch.object(fastavro.read, 'LOGICAL_READERS', readers):
       self._assert_field_types(
           avro_schema_to_beam_schema(avro_type).fields, {'record': np.int64})
@@ -530,6 +592,7 @@ class AvroBase(object):
       with self.subTest(urn=logical_type.urn()):
         convert = avro_value_to_beam_value(
             schema_pb2.FieldType(
+                nullable=True,
                 logical_type=schema_pb2.LogicalType(urn=logical_type.urn())))
         self.assertEqual(convert(ts), Timestamp.from_utc_datetime(ts))
         self.assertIsNone(convert(None))
