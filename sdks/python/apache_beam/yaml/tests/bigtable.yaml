@@ -194,4 +194,95 @@ pipelines:
                   }
                 }
 
+  # Pipeline 4: Write a second row key so we can test key_ranges filtering
+  # without affecting Pipelines 2 and 3.
+  - pipeline:
+      type: chain
+      transforms:
+        - type: Create
+          config:
+            elements:
+              - {key: 'row2',
+                 type: 'SetCell',
+                 family_name: "cf1",
+                 column_qualifier: "cq1",
+                 value: "value3",
+                 timestamp_micros: 2000}
+        - type: MapToFields
+          name: ConvertStringsToBytesRow2
+          config:
+            language: python
+            fields:
+              key:
+                callable: |
+                  def convert_to_bytes(row):
+                    return bytes(row.key, 'utf-8')
+              type:
+                type
+              family_name:
+                family_name
+              column_qualifier:
+                callable: |
+                  def convert_to_bytes(row):
+                    return bytes(row.column_qualifier, 'utf-8')
+              value:
+                callable: |
+                  def convert_to_bytes(row):
+                    return bytes(row.value, 'utf-8')
+              timestamp_micros:
+                timestamp_micros
+        - type: WriteToBigTable
+          config:
+            project: 'apache-beam-testing'
+            instance: "{BT_INSTANCE}"
+            table: 'test-table'
+
+  # Pipeline 5: Read from Bigtable with row_filter and key_ranges, verifying
+  # only row1/cq1 is returned (row1/cq2 filtered by row_filter; row2 excluded
+  # by key_ranges).
+  - pipeline:
+      type: chain
+      transforms:
+        - type: ReadFromBigTable
+          config:
+            project: 'apache-beam-testing'
+            instance: "{BT_INSTANCE}"
+            table: 'test-table'
+            flatten: True
+            row_filter: 'column_qualifier_regex_filter: "cq1"'
+            key_ranges:
+              - start_key: 'row1'
+                end_key: 'row2'
+            max_buffer_element_count: 1
+        - type: MapToFields
+          config:
+            language: python
+            fields:
+              key:
+                callable: |
+                  def convert_to_string(row):
+                    return row.key.decode("utf-8")
+              family_name:
+                family_name
+              column_qualifier:
+                callable: |
+                  def convert_to_string(row):
+                    return row.column_qualifier.decode("utf-8")
+              cells:
+                callable: |
+                  def convert_to_string(row):
+                    return [
+                      beam.Row(value=value.decode("utf-8"), timestamp_micros=timestamp)
+                      for (value, timestamp) in row.cells
+                    ]
+        - type: AssertEqual
+          config:
+            elements:
+              - { key: 'row1',
+                  family_name: "cf1",
+                  column_qualifier: "cq1",
+                  cells: [{
+                    value: "value1",
+                    timestamp_micros: 5000 }] }
+
 
