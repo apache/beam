@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.spanner;
 
+import static org.apache.beam.sdk.io.gcp.spanner.changestreams.ChangeStreamsConstants.DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -59,6 +60,7 @@ import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -660,6 +662,122 @@ public class SpannerIOReadChangeStreamTest {
         }
         return metadata;
       }
+    }
+  }
+
+  /** Tests start time validation during pipeline expansion. */
+  @RunWith(JUnit4.class)
+  public static class StartTimeValidationTests {
+    private SpannerIO.ReadChangeStream reader() {
+      return SpannerIO.readChangeStream()
+          .withSpannerConfig(
+              SpannerConfig.create()
+                  .withProjectId(TEST_PROJECT)
+                  .withInstanceId(TEST_INSTANCE)
+                  .withDatabaseId(TEST_DATABASE)
+                  .withCredentials(new TestCredential()));
+    }
+
+    @Test
+    public void testFutureStartTimeIsRejected() {
+      assertStartTimeRejected(reader(), Duration.standardMinutes(3));
+      assertStartTimeRejected(reader(), Duration.standardDays(365));
+      assertStartTimeRejected(reader().withLowLatency(), Duration.standardMinutes(3));
+    }
+
+    @Test
+    public void testBoundedFutureStartTimeIsRejected() {
+      Timestamp startAt = fromNow(Duration.standardMinutes(5));
+      Timestamp endAt = fromNow(Duration.standardMinutes(10));
+      assertStartTimeRejected(
+          reader().withInclusiveStartAt(startAt).withInclusiveEndAt(endAt), startAt);
+    }
+
+    @Test
+    public void testStartTimeAfterEndTimeStillThrowsBeforeFutureCheck() {
+      Timestamp startAt = fromNow(Duration.standardMinutes(10));
+      Timestamp endAt = fromNow(Duration.standardMinutes(5));
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class)) {
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenThrow(
+                new AssertionError("Start time validation must precede client construction"));
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    Pipeline.create()
+                        .apply(reader().withInclusiveStartAt(startAt).withInclusiveEndAt(endAt)));
+        assertEquals("Start time cannot be after end time.", error.getMessage());
+      }
+    }
+
+    @Test
+    public void testPastNowAndSlightlyAheadStartTimesAreAccepted() {
+      assertExpanded(reader().withInclusiveStartAt(fromNow(Duration.standardMinutes(-5))));
+      assertExpanded(reader().withInclusiveStartAt(Timestamp.now()));
+      assertExpanded(reader().withInclusiveStartAt(fromNow(Duration.standardSeconds(30))));
+      assertExpanded(reader().withLowLatency().withInclusiveStartAt(Timestamp.now()));
+      // Keep the default 2-minute clock-skew allowance even when low latency mode is enabled.
+      assertExpanded(
+          reader().withLowLatency().withInclusiveStartAt(fromNow(Duration.standardSeconds(30))));
+    }
+
+    private void assertStartTimeRejected(SpannerIO.ReadChangeStream reader, Duration ahead) {
+      Timestamp startAt = fromNow(ahead);
+      assertStartTimeRejected(reader.withInclusiveStartAt(startAt), startAt);
+    }
+
+    private void assertStartTimeRejected(SpannerIO.ReadChangeStream reader, Timestamp startAt) {
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class)) {
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenThrow(
+                new AssertionError("Start time validation must precede client construction"));
+        Timestamp minExpectedLatest =
+            fromNow(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL.minus(Duration.standardSeconds(5)));
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> Pipeline.create().apply(reader));
+        Timestamp maxExpectedLatest =
+            fromNow(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL.plus(Duration.standardSeconds(5)));
+        String expectedPrefix =
+            "SpannerIO.readChangeStream() requires the start time to not be in the future, but got: "
+                + startAt
+                + " (latest allowed: ";
+        String message = error.getMessage();
+        assertNotNull(message);
+        assertTrue(
+            "Unexpected error message: " + message,
+            message.startsWith(expectedPrefix) && message.endsWith(")."));
+        Timestamp reportedLatest =
+            Timestamp.parseTimestamp(
+                message.substring(expectedPrefix.length(), message.length() - 2));
+        assertTrue(reportedLatest.compareTo(minExpectedLatest) >= 0);
+        assertTrue(reportedLatest.compareTo(maxExpectedLatest) <= 0);
+      }
+    }
+
+    private void assertExpanded(SpannerIO.ReadChangeStream reader) {
+      SpannerAccessor accessor = mock(SpannerAccessor.class);
+      DatabaseClient client = mock(DatabaseClient.class);
+      ReadOnlyTransaction tx = mock(ReadOnlyTransaction.class);
+      ResultSet result = mock(ResultSet.class);
+      when(accessor.getDatabaseClient()).thenReturn(client);
+      when(client.getDialect()).thenReturn(Dialect.GOOGLE_STANDARD_SQL);
+      when(client.readOnlyTransaction()).thenReturn(tx);
+      when(tx.executeQuery(any(Statement.class))).thenReturn(result);
+      try (MockedStatic<SpannerAccessor> accessors = mockStatic(SpannerAccessor.class);
+          MockedConstruction<DaoFactory> factories = mockConstruction(DaoFactory.class)) {
+        accessors
+            .when(() -> SpannerAccessor.getOrCreate(any(SpannerConfig.class), any()))
+            .thenReturn(accessor);
+        Pipeline.create().apply(reader);
+        assertEquals(1, factories.constructed().size());
+      }
+    }
+
+    private Timestamp fromNow(Duration offset) {
+      return Timestamp.ofTimeMicroseconds(Instant.now().plus(offset).getMillis() * 1000L);
     }
   }
 }
