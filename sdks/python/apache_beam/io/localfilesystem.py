@@ -19,10 +19,12 @@
 
 # pytype: skip-file
 
+import errno
 import io
 import os
 import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
 
@@ -273,6 +275,7 @@ class LocalFileSystem(FileSystem):
   def rename(self, source_file_names, destination_file_names):
     """Rename the files at the source list to the destination list.
     Source and destination lists should be of the same size.
+    Existing destination files are overwritten.
 
     Args:
       source_file_names: List of file paths that need to be moved
@@ -286,10 +289,30 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
+    def _move_across_filesystems(source, destination):
+      """Move a file to a destination on a different filesystem."""
+      # Copy next to the destination first, so that a failed copy never leaves
+      # a partial file at the destination.
+      temp = '%s.%s.tmp' % (destination, uuid.uuid4().hex)
+      try:
+        shutil.copy2(source, temp)
+        os.replace(temp, destination)
+      except OSError:
+        if os.path.exists(temp):
+          os.remove(temp)
+        raise
+      os.remove(source)
+
     def _rename_file(source, destination):
       """Rename a single file object"""
       try:
-        os.rename(source, destination)
+        try:
+          # Unlike os.rename, this overwrites existing files on Windows too.
+          os.replace(source, destination)
+        except OSError as err:
+          if err.errno != errno.EXDEV or os.path.isdir(source):
+            raise
+          _move_across_filesystems(source, destination)
       except OSError as err:
         raise IOError(err)
 
