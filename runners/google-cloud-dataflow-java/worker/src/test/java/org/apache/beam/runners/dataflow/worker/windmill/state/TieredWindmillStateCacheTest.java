@@ -51,7 +51,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.beam.runners.core.StateNamespace;
@@ -114,16 +113,13 @@ public class TieredWindmillStateCacheTest {
 
   /**
    * A cached cell under test control. {@link #plain} cells are ordinary cells that do not track
-   * reads; {@link #reporting} cells report a chosen {@link ReadIndication}; {@link #deadWrite}
-   * cells report {@link WindmillState#isDeadWrite}, like a bag that is cleared without being read.
+   * reads; {@link #reporting} cells report a chosen {@link ReadIndication}.
    */
   private static final class FakeState extends WindmillState implements State {
     final @Nullable String label;
     // Reported by every consumeReadIndication() call until the test changes it.
     ReadIndication readIndication = ReadIndication.UNTRACKED;
     int readIndicationsConsumed;
-    boolean deadWrite;
-    boolean throwOnIsDeadWrite;
     long shrinkableBytes;
     long forcedShrinkReturn = -1L;
     boolean retainAfterShrink = true;
@@ -152,17 +148,6 @@ public class TieredWindmillStateCacheTest {
       return s;
     }
 
-    static FakeState deadWrite() {
-      return deadWrite(null);
-    }
-
-    static FakeState deadWrite(@Nullable String label) {
-      FakeState s = new FakeState(label);
-      s.deadWrite = true;
-      s.readIndication = ReadIndication.NOT_READ;
-      return s;
-    }
-
     @Override
     public void clear() {}
 
@@ -175,14 +160,6 @@ public class TieredWindmillStateCacheTest {
     ReadIndication consumeReadIndication() {
       readIndicationsConsumed++;
       return readIndication;
-    }
-
-    @Override
-    boolean isDeadWrite() {
-      if (throwOnIsDeadWrite) {
-        throw new IllegalStateException("isDeadWrite boom");
-      }
-      return deadWrite;
     }
 
     @Override
@@ -230,7 +207,7 @@ public class TieredWindmillStateCacheTest {
 
   // Summary row of a cache that holds no nodes in any list.
   private static final String EMPTY_ENTRIES_HTML =
-      "Entries</th><td>smallCells=0 (reReferenced=0), large=0, deadWrite=0</td>";
+      "Entries</th><td>smallCells=0 (reReferenced=0), large=0</td>";
 
   private static String renderHtml(TieredWindmillStateCache cache) {
     StringWriter sw = new StringWriter();
@@ -642,47 +619,21 @@ public class TieredWindmillStateCacheTest {
     assertEquals(Tier.LARGE, ln.linkedTier);
     assertEquals((WINDOW + 2L) + CELL + (threshold + 1L), cache.getWeight());
 
-    // Becoming a dead write moves the LargeNode to Tier.DEAD_WRITE on put+persist (unchanged
-    // LargeNode touch path).
-    s.deadWrite = true;
+    // Adding a small sibling coexists with the LargeNode.
     FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
-    s3.put(GLOBAL, t, s, threshold + 1L);
+    assertSame(s, s3.get(GLOBAL, t));
+    s3.put(GLOBAL, tag("sibling"), FakeState.plain(), 10L);
     s3.persist(Long.MAX_VALUE);
-    assertEquals(Tier.DEAD_WRITE, ln.linkedTier);
-
-    // No longer being a dead write migrates it back to LARGE on read-only persist.
-    s.deadWrite = false;
-    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 4L), FAM1);
-    assertSame(s, s4.get(GLOBAL, t));
-    s4.persist(Long.MAX_VALUE);
     assertEquals(Tier.LARGE, ln.linkedTier);
-
-    // Same migration works on the dirty persist path when an unrelated sibling cell is written.
-    s.deadWrite = true;
-    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 5L), FAM1);
-    s5.put(GLOBAL, t, s, threshold + 1L);
-    s5.persist(Long.MAX_VALUE);
-    assertEquals(Tier.DEAD_WRITE, ln.linkedTier);
-
-    s.deadWrite = false;
-    FamilySession s6 = cache.openFamily(cache.forKey(ck, 1L, 6L), FAM1);
-    assertSame(s, s6.get(GLOBAL, t));
-    s6.put(GLOBAL, tag("sibling"), FakeState.plain(), 10L);
-    s6.persist(Long.MAX_VALUE);
-    assertEquals(Tier.LARGE, ln.linkedTier);
-    // Moving between lists never changes what the node weighs.
     assertEquals((WINDOW + 2L) + CELL + (threshold + 1L) + CELL + 10L, cache.getWeight());
 
-    // A dead write is only ever a large cell: at the threshold it returns to the SmallCellGroup
-    // even while it reports being one.
-    s.deadWrite = true;
-    FamilySession s7 = cache.openFamily(cache.forKey(ck, 1L, 7L), FAM1);
-    s7.put(GLOBAL, t, s, threshold);
-    s7.persist(Long.MAX_VALUE);
+    // Shrinking back to the threshold returns the cell to SmallCellGroup alongside its sibling.
+    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 4L), FAM1);
+    s4.put(GLOBAL, t, s, threshold);
+    s4.persist(Long.MAX_VALUE);
     assertNotNull(we.smallCells);
     assertNull(we.largeCells);
     assertTrue(we.smallCells.linkedTier.isSmall());
-    // The group now holds the sibling cell as well: one more hash-map entry and its 10 bytes.
     assertEquals(expectedSmallWeight + CELL + 10L, cache.getWeight());
   }
 
@@ -837,15 +788,15 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testEvictionPriorityOrderAndLruPromotion() {
-    TieredWindmillStateCache cache = newCache(5_500L, 256L);
+    TieredWindmillStateCache cache = newCache(3_500L, 256L);
 
-    // 1. The oldest node of all is a small cell (169 + 32 + 100 = 301 B).
+    // 1. Oldest node is a small cell (169 + 32 + 100 = 301 B).
     KeyEntry smallKe = cache.forKey(key("small"), 1L, 1L);
     FamilySession fs = cache.openFamily(smallKe, FAM1);
     fs.put(GLOBAL, tag("s"), FakeState.plain(), 100L);
     fs.persist(Long.MAX_VALUE);
 
-    // 2. Two LARGE (r1 older, r2 newer) and then two DEAD_WRITE (w1 older, w2), 1,098 B each.
+    // 2. Two LARGE cells (r1 older, r2 newer), 1,098 B each -> total 2,497 B.
     KeyEntry r1Ke = cache.forKey(key("r1"), 1L, 1L);
     FamilySession fr1 = cache.openFamily(r1Ke, FAM1);
     fr1.put(GLOBAL, tag("x"), FakeState.plain(), 900L);
@@ -854,51 +805,22 @@ public class TieredWindmillStateCacheTest {
     FamilySession fr2 = cache.openFamily(r2Ke, FAM1);
     fr2.put(GLOBAL, tag("x"), FakeState.plain(), 900L);
     fr2.persist(Long.MAX_VALUE);
-    KeyEntry w1Ke = cache.forKey(key("w1"), 1L, 1L);
-    FamilySession fw1 = cache.openFamily(w1Ke, FAM1);
-    fw1.put(GLOBAL, tag("x"), FakeState.deadWrite(), 900L);
-    fw1.persist(Long.MAX_VALUE);
-    KeyEntry w2Ke = cache.forKey(key("w2"), 1L, 1L);
-    FamilySession fw2 = cache.openFamily(w2Ke, FAM1);
-    fw2.put(GLOBAL, tag("x"), FakeState.deadWrite(), 900L);
-    fw2.persist(Long.MAX_VALUE);
-    assertEquals(4_693L, cache.getWeight());
+    assertEquals(2_497L, cache.getWeight());
 
-    // Touch w1 so w2 becomes the LRU within DEAD_WRITE.
-    FamilySession touchW1 = cache.openFamily(cache.forKey(key("w1"), 1L, 2L), FAM1);
-    assertNotNull(touchW1.get(GLOBAL, tag("x")));
-    touchW1.persist(Long.MAX_VALUE);
+    // Touch r1 so r2 becomes the LRU within LARGE.
+    FamilySession touchR1 = cache.openFamily(cache.forKey(key("r1"), 1L, 2L), FAM1);
+    assertNotNull(touchR1.get(GLOBAL, tag("x")));
+    touchR1.persist(Long.MAX_VALUE);
 
-    // Push 1 (1,000 B cell -> 1,198 B): dead writes go first although the small cell, r1 and r2
-    // are all older, and within DEAD_WRITE the LRU (w2) goes.
+    // Push 1 (1,200 B cell -> 1,398 B; total 3,895 > 3,500): evicts oldest first across all lists:
+    // smallKe (301 B) frees only part of the 395 B excess, then LRU LARGE (r2) goes; r1 stays.
     FamilySession push1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
-    push1.put(GLOBAL, tag("x"), FakeState.plain(), 1_000L);
+    push1.put(GLOBAL, tag("x"), FakeState.plain(), 1_200L);
     push1.persist(Long.MAX_VALUE);
-    assertTrue(w2Ke.evicted);
-    assertFalse(w1Ke.evicted);
-    assertFalse(r1Ke.evicted);
-    assertFalse(smallKe.evicted);
-
-    // Push 2 (1,000 B cell -> 1,198 B): evicts the remaining DEAD_WRITE (w1) before anything else.
-    FamilySession push2 = cache.openFamily(cache.forKey(key("p2"), 1L, 1L), FAM1);
-    push2.put(GLOBAL, tag("x"), FakeState.plain(), 1_000L);
-    push2.persist(Long.MAX_VALUE);
-    assertTrue(w1Ke.evicted);
-    assertFalse(r1Ke.evicted);
-    assertFalse(r2Ke.evicted);
-    assertFalse(smallKe.evicted);
-    assertEquals(2L, cache.getStats().evictionCount());
-
-    // Push 3 (900 B cell -> 1,098 B): with no dead write left, victims are taken oldest first
-    // across all lists. That is the small cell, which frees only 301 of the 491 B needed, and
-    // then the LRU LARGE (r1); r2 stays.
-    FamilySession push3 = cache.openFamily(cache.forKey(key("p3"), 1L, 1L), FAM1);
-    push3.put(GLOBAL, tag("x"), FakeState.plain(), 900L);
-    push3.persist(Long.MAX_VALUE);
     assertTrue(smallKe.evicted);
-    assertTrue(r1Ke.evicted);
-    assertFalse(r2Ke.evicted);
-    assertEquals(4L, cache.getStats().evictionCount());
+    assertTrue(r2Ke.evicted);
+    assertFalse(r1Ke.evicted);
+    assertEquals(2L, cache.getStats().evictionCount());
     FamilySession checkSmall = cache.openFamily(cache.forKey(key("small"), 1L, 2L), FAM1);
     assertNull(checkSmall.get(GLOBAL, tag("s")));
     checkSmall.persist(Long.MAX_VALUE);
@@ -1044,7 +966,7 @@ public class TieredWindmillStateCacheTest {
     FamilySession f1 = cache.openFamily(ke, FAM1);
     FamilySession f2 = cache.openFamily(ke, FAM2);
     assertEquals(2, ke.inFlight);
-    f1.put(GLOBAL, tag("big"), FakeState.deadWrite(), 1_500L);
+    f1.put(GLOBAL, tag("big"), FakeState.plain(), 1_500L);
     f1.persist(Long.MAX_VALUE);
     assertEquals(1, ke.inFlight);
     // Repeated persist is idempotent.
@@ -1056,7 +978,7 @@ public class TieredWindmillStateCacheTest {
     fr.put(GLOBAL, tag("r"), FakeState.plain(), 1_000L);
     fr.persist(Long.MAX_VALUE);
 
-    // The only dead write is pinned, so eviction falls back to the least recently used LARGE node.
+    // The oldest entry is pinned, so eviction skips it and evicts the next oldest entry.
     FamilySession other = cache.openFamily(cache.forKey(key("other"), 1L, 1L), FAM1);
     other.put(GLOBAL, tag("big"), FakeState.plain(), 1_200L);
     other.persist(Long.MAX_VALUE);
@@ -1066,7 +988,7 @@ public class TieredWindmillStateCacheTest {
     f2.persist(Long.MAX_VALUE);
     assertEquals(0, ke.inFlight);
 
-    // Once unpinned, pushing another key evicts ke: its dead write goes first.
+    // Once unpinned, pushing another key evicts ke (oldest).
     FamilySession other2 = cache.openFamily(cache.forKey(key("other2"), 1L, 1L), FAM1);
     other2.put(GLOBAL, tag("big"), FakeState.plain(), 2_000L);
     other2.persist(Long.MAX_VALUE);
@@ -1079,43 +1001,42 @@ public class TieredWindmillStateCacheTest {
     long maxWeight = 230_000L;
     TieredWindmillStateCache cache = newCache(maxWeight, 256L);
 
-    KeyEntry unpinnedRead = cache.forKey(key("ur"), 1L, 1L);
-    FamilySession fr = cache.openFamily(unpinnedRead, FAM1);
-    fr.put(GLOBAL, tag("r"), FakeState.plain(), 2_000L);
-    fr.persist(Long.MAX_VALUE);
-
-    // Insert pinnedCount pinned DEAD_WRITE entries (sit at the LRU tail).
+    // Insert pinnedCount pinned LARGE entries first so LARGE holds the oldest tail.
     List<FamilySession> pinnedHolders = new ArrayList<>(pinnedCount);
     for (int i = 0; i < pinnedCount; i++) {
       KeyEntry pk = cache.forKey(key("w" + i), 1L, 1L);
       FamilySession writer = cache.openFamily(pk, FAM1);
       pinnedHolders.add(cache.openFamily(pk, FAM2));
-      writer.put(GLOBAL, tag("w"), FakeState.deadWrite(), 500L);
+      writer.put(GLOBAL, tag("w"), FakeState.plain(), 500L);
       writer.persist(Long.MAX_VALUE);
     }
 
-    // Insert an unpinned DEAD_WRITE entry at the MRU head, behind pinnedCount pinned nodes.
-    KeyEntry unpinnedWrite = cache.forKey(key("uw"), 1L, 1L);
-    FamilySession fw = cache.openFamily(unpinnedWrite, FAM1);
-    fw.put(GLOBAL, tag("w"), FakeState.deadWrite(), 2_000L);
-    fw.persist(Long.MAX_VALUE);
+    // Insert an unpinned LARGE entry behind the pinned tail, and an even younger unpinned small
+    // entry in SMALL_NEW.
+    KeyEntry unpinnedLarge = cache.forKey(key("ul"), 1L, 1L);
+    FamilySession fl = cache.openFamily(unpinnedLarge, FAM1);
+    fl.put(GLOBAL, tag("w"), FakeState.plain(), 2_000L);
+    fl.persist(Long.MAX_VALUE);
+
+    KeyEntry unpinnedSmall = cache.forKey(key("us"), 1L, 1L);
+    FamilySession fs = cache.openFamily(unpinnedSmall, FAM1);
+    fs.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
+    fs.persist(Long.MAX_VALUE);
     assertTrue(cache.getWeight() < maxWeight);
 
-    // Step 1: overshoot by ~200 B. Scanning DEAD_WRITE pauses at MAX_PINNED_SKIP and spills over
-    // to LARGE, evicting unpinnedRead while leaving unpinnedWrite intact.
+    // Step 1: overshoot by ~100 B. Scanning LARGE pauses at MAX_PINNED_SKIP and spills over to
+    // SMALL_NEW, evicting unpinnedSmall while leaving unpinnedLarge intact.
     long fixedNodeOverhead = (WINDOW + 2L) + CELL;
-    long cell1 = maxWeight - cache.getWeight() - fixedNodeOverhead + 200L;
+    long cell1 = maxWeight - cache.getWeight() - fixedNodeOverhead + 100L;
     FamilySession p1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
     p1.put(GLOBAL, tag("p"), FakeState.plain(), cell1);
     p1.persist(Long.MAX_VALUE);
-    assertTrue(unpinnedRead.evicted);
-    assertFalse(unpinnedWrite.evicted);
+    assertTrue(unpinnedSmall.evicted);
+    assertFalse(unpinnedLarge.evicted);
     assertTrue(cache.getWeight() <= maxWeight);
 
-    // Step 2: overshoot by ~200 B again with LARGE containing only pinned p1 and p2 (held pinned
-    // via a sibling FamilySession across p2.persist so bounded spillover does not evict p2). All
-    // pinned nodes at the tail of DEAD_WRITE are skipped across the unbounded continuation pass to
-    // evict unpinnedWrite.
+    // Step 2: overshoot by ~200 B again with SMALL_NEW empty and p1/p2 pinned. All pinned nodes at
+    // the tail of LARGE are skipped across the unbounded continuation pass to evict unpinnedLarge.
     FamilySession pinP1 = cache.openFamily(cache.forKey(key("p1"), 1L, 2L), FAM2);
     long cell2 = maxWeight - cache.getWeight() - fixedNodeOverhead + 200L;
     KeyEntry p2Ke = cache.forKey(key("p2"), 1L, 1L);
@@ -1123,7 +1044,7 @@ public class TieredWindmillStateCacheTest {
     FamilySession pinP2 = cache.openFamily(p2Ke, FAM2);
     p2.put(GLOBAL, tag("p"), FakeState.plain(), cell2);
     p2.persist(Long.MAX_VALUE);
-    assertTrue(unpinnedWrite.evicted);
+    assertTrue(unpinnedLarge.evicted);
     assertTrue(cache.getWeight() <= maxWeight);
 
     pinP2.persist(Long.MAX_VALUE);
@@ -1283,51 +1204,9 @@ public class TieredWindmillStateCacheTest {
   }
 
   @Test
-  public void testWindmillBagAndCombiningStateDeadWriteAndReReference() throws Exception {
-    InternedByteString bagKey =
-        WindmillTagEncodingV1.instance().stateTag(GLOBAL, StateTags.bag("b", StringUtf8Coder.of()));
-    WindmillBag<String> bag = new WindmillBag<>(GLOBAL, bagKey, FAM1, StringUtf8Coder.of(), true);
-    assertFalse(bag.isDeadWrite());
-    bag.initializeForWorkItem(mock(WindmillStateReader.class), () -> null);
-    // Clearing a bag that nothing was added to is not a dead write, nor is appending to it.
-    bag.clear();
-    assertFalse(bag.isDeadWrite());
-    bag.add("v1");
-    bag.readLater();
-    assertFalse(bag.isDeadWrite());
-    // Cleared after having been read: not a dead write either.
-    assertFalse(bag.isEmpty().read());
-    bag.clear();
-    assertFalse(bag.isDeadWrite());
-
-    // Appended to and then cleared with no read in between (a prefetch is not a read): a dead
-    // write, and it stays one for as long as it is only appended to and cleared.
-    bag.add("v2");
-    bag.readLater();
-    bag.clear();
-    assertTrue(bag.isDeadWrite());
-    bag.add("v3");
-    assertTrue(bag.isDeadWrite());
-    bag.clear();
-    assertTrue(bag.isDeadWrite());
-
-    // Reading it ends that at once, and clearing it after the read starts over.
-    bag.add("v4");
-    bag.read();
-    assertFalse(bag.isDeadWrite());
-    bag.clear();
-    assertFalse(bag.isDeadWrite());
-    bag.add("v5");
-    assertFalse(bag.isDeadWrite());
-    bag.clear();
-    assertTrue(bag.isDeadWrite());
-    // isEmpty() is a read as well.
-    assertTrue(bag.isEmpty().read());
-    assertFalse(bag.isDeadWrite());
-
-    // WindmillCombiningState keeps its accumulators in a WindmillBag and compacts them by reading
-    // the bag, clearing it and adding the merged accumulator back. That internal clear follows a
-    // read, so a combining state that is only added to never looks like a dead write.
+  public void testWindmillCombiningStateReReferenceTracking() throws Exception {
+    // WindmillCombiningState keeps its accumulators in a WindmillBag and compacts them at persist.
+    // Internal compaction must not mark the state as re-referenced; only a user read does.
     WindmillStateCache facade =
         WindmillStateCache.builder().setSizeMb(1).setEnableTieredCache(true).build();
     TieredWindmillStateCache store = facade.getTieredStoreForTesting();
@@ -1350,82 +1229,30 @@ public class TieredWindmillStateCacheTest {
     cs1.cleanupAfterWorkItem();
     wi1.persist();
 
-    // Blind add to the cached bag, compacted at persist.
+    // Blind add to the cached bag, compacted at persist: does not count as re-referenced.
     WindmillStateCache.ForKeyAndFamily wi2 =
         facade.forComputation(COMP).forKey(ck, 1L, 2L).forFamily(FAM1);
     WindmillBag<?> cachedBag = (WindmillBag<?>) wi2.get(GLOBAL, encodedBagTag);
     assertNotNull(cachedBag);
-    assertFalse(cachedBag.isDeadWrite());
     WindmillCombiningState<Integer, int[], Integer> cs2 =
         combiningState(combTag, accumCoder, wi2, false);
     cs2.add(7);
     cs2.persist(wi2).get();
     cs2.cleanupAfterWorkItem();
     wi2.persist();
-    assertFalse(cachedBag.isDeadWrite());
-    // Nor does that compaction count as the state having been read again.
     assertTrue(renderHtml(store).contains("smallCells=1 (reReferenced=0), "));
 
-    // Read-then-add.
+    // Read-then-add: a user read marks the small group as re-referenced.
     WindmillStateCache.ForKeyAndFamily wi3 =
         facade.forComputation(COMP).forKey(ck, 1L, 3L).forFamily(FAM1);
     WindmillCombiningState<Integer, int[], Integer> cs3 =
         combiningState(combTag, accumCoder, wi3, false);
     assertEquals(Integer.valueOf(12), cs3.read());
-    assertFalse(cachedBag.isDeadWrite());
     cs3.add(3);
     cs3.persist(wi3).get();
     cs3.cleanupAfterWorkItem();
     wi3.persist();
-    assertFalse(cachedBag.isDeadWrite());
-    // A read by the user does.
     assertTrue(renderHtml(store).contains("smallCells=1 (reReferenced=1), "));
-
-    // Read and then cleared: the value was read before it was dropped.
-    WindmillStateCache.ForKeyAndFamily wi4 =
-        facade.forComputation(COMP).forKey(ck, 1L, 4L).forFamily(FAM1);
-    WindmillCombiningState<Integer, int[], Integer> cs4 =
-        combiningState(combTag, accumCoder, wi4, false);
-    assertEquals(Integer.valueOf(15), cs4.read());
-    cs4.clear();
-    assertFalse(cachedBag.isDeadWrite());
-    cs4.persist(wi4).get();
-    cs4.cleanupAfterWorkItem();
-    wi4.persist();
-    assertFalse(cachedBag.isDeadWrite());
-
-    // Added to in one work item and cleared in the next without having been read: a dead write.
-    WindmillStateCache.ForKeyAndFamily wi5 =
-        facade.forComputation(COMP).forKey(ck, 1L, 5L).forFamily(FAM1);
-    WindmillCombiningState<Integer, int[], Integer> cs5 =
-        combiningState(combTag, accumCoder, wi5, false);
-    cs5.add(4);
-    cs5.persist(wi5).get();
-    cs5.cleanupAfterWorkItem();
-    wi5.persist();
-    assertFalse(cachedBag.isDeadWrite());
-    WindmillStateCache.ForKeyAndFamily wi6 =
-        facade.forComputation(COMP).forKey(ck, 1L, 6L).forFamily(FAM1);
-    WindmillCombiningState<Integer, int[], Integer> cs6 =
-        combiningState(combTag, accumCoder, wi6, false);
-    cs6.clear();
-    assertTrue(cachedBag.isDeadWrite());
-    cs6.persist(wi6).get();
-    cs6.cleanupAfterWorkItem();
-    wi6.persist();
-    assertTrue(cachedBag.isDeadWrite());
-
-    // The next add compacts, and therefore reads, the bag again.
-    WindmillStateCache.ForKeyAndFamily wi7 =
-        facade.forComputation(COMP).forKey(ck, 1L, 7L).forFamily(FAM1);
-    assertSame(cachedBag, wi7.get(GLOBAL, encodedBagTag));
-    WindmillCombiningState<Integer, int[], Integer> cs7 =
-        combiningState(combTag, accumCoder, wi7, false);
-    cs7.add(1);
-    cs7.persist(wi7).get();
-    cs7.cleanupAfterWorkItem();
-    wi7.persist();
-    assertFalse(cachedBag.isDeadWrite());
   }
 
   @Test
@@ -1682,7 +1509,7 @@ public class TieredWindmillStateCacheTest {
   @Test
   public void testSummaryHtmlWithNonZeroMetrics() {
     TieredWindmillStateCache cache = newCache(6_100L, 256L, 10);
-    FakeState shrinker = FakeState.deadWrite();
+    FakeState shrinker = FakeState.plain();
     shrinker.shrinkableBytes = 1_500L;
     FamilySession s1 = cache.openFamily(cache.forKey(key("big"), 1L, 1L), FAM1);
     s1.put(GLOBAL, tag("b"), shrinker, 3_000L);
@@ -1700,15 +1527,13 @@ public class TieredWindmillStateCacheTest {
     shrinker.shrinkableBytes = 0L;
     FamilySession s4 = cache.openFamily(cache.forKey(key("p2"), 1L, 1L), FAM1);
     s4.put(windowNs(0, 10), tag("s"), FakeState.plain(), 32L);
-    s4.put(windowNs(10, 20), tag("w"), FakeState.deadWrite(), 2_000L);
+    s4.put(windowNs(10, 20), tag("w"), FakeState.plain(), 2_000L);
     s4.persist(Long.MAX_VALUE);
 
     String html = renderHtml(cache);
     assertTrue(html.contains("<td>Tiered</td>"));
-    assertTrue(html, html.contains("Evictions</th><td>1 (small=0, large=0, deadWrite=1)</td>"));
-    assertTrue(
-        html,
-        html.contains("Entries</th><td>smallCells=1 (reReferenced=0), large=1, deadWrite=1</td>"));
+    assertTrue(html, html.contains("Evictions</th><td>1 (small=0, large=1)</td>"));
+    assertTrue(html, html.contains("Entries</th><td>smallCells=1 (reReferenced=0), large=2</td>"));
     assertTrue(html.contains("Shrinks</th><td>1 (750 bytes freed)"));
     assertTrue(html.contains("Eager Invalidations</th><td>1</td>"));
     assertTrue(html.contains("Read-Only tryLock Skips</th><td>0</td>"));
@@ -1801,13 +1626,11 @@ public class TieredWindmillStateCacheTest {
                     }
                     if (rng.nextInt(3) == 0) {
                       String lbl1 = kname + ":" + FAM1 + ":" + nsName + ":l";
-                      FakeState big1 =
-                          rng.nextBoolean() ? FakeState.deadWrite(lbl1) : FakeState.plain(lbl1);
+                      FakeState big1 = FakeState.plain(lbl1);
                       big1.shrinkableBytes = 1_000L;
                       s1.put(ns, tag("l"), big1, 2_000L);
                       String lbl2 = kname + ":" + FAM2 + ":" + nsName + ":l";
-                      FakeState big2 =
-                          rng.nextBoolean() ? FakeState.deadWrite(lbl2) : FakeState.plain(lbl2);
+                      FakeState big2 = FakeState.plain(lbl2);
                       big2.shrinkableBytes = 1_000L;
                       s2.put(ns, tag("l"), big2, 2_000L);
                     }
@@ -2033,8 +1856,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(1L, cache.getKeyCount());
     assertEquals(singleWindowWeight, cache.getWeight());
     assertTrue(
-        renderHtml(cache)
-            .contains("Entries</th><td>smallCells=1 (reReferenced=0), large=0, deadWrite=0</td>"));
+        renderHtml(cache).contains("Entries</th><td>smallCells=1 (reReferenced=0), large=0</td>"));
   }
 
   @Test
@@ -2090,56 +1912,6 @@ public class TieredWindmillStateCacheTest {
     assertTrue(em1.evicted);
     assertFalse(em2.evicted);
     assertEquals((WINDOW + 2L) + CELL + halfPlus, exactMax.getWeight());
-  }
-
-  @Test
-  public void testIsDeadWriteThrowUnpinsReadOnlyAndLeavesLargeNodeIntact() {
-    TieredWindmillStateCache cache = newCache(100_000L, 256L);
-    WindmillComputationKey ck = key("k");
-    FakeState initial = FakeState.plain("orig");
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
-    FamilySession seed = cache.openFamily(ke, FAM1);
-    seed.put(GLOBAL, tag("l"), initial, 500L);
-    seed.persist(Long.MAX_VALUE);
-    long initialWeight = cache.getWeight();
-    WindowEntry we = ke.getWindow(FAM1, GLOBAL.getCacheKey());
-    assertNotNull(we);
-    assertNotNull(we.largeCells);
-    LargeNode ln = we.largeCells.get(tag("l"));
-    assertNotNull(ln);
-
-    // Throwing in isDeadWrite() during read-only persist still decrements inFlight and clears
-    // session references.
-    initial.throwOnIsDeadWrite = true;
-    FamilySession ro = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
-    assertSame(initial, ro.get(GLOBAL, tag("l")));
-    assertThrows(IllegalStateException.class, () -> ro.persist(Long.MAX_VALUE));
-    assertEquals(0, ke.inFlight);
-    assertFalse(ro.hasRetainedReferencesForTesting());
-    assertEquals(Tier.LARGE, ln.linkedTier);
-    initial.throwOnIsDeadWrite = false;
-
-    // Throwing in isDeadWrite() during dirty overwrite leaves the existing LargeNode state,
-    // weight, and tier untouched (and a new-tag insert leaves no unlinked LargeNode).
-    FakeState bad = FakeState.plain("bad");
-    bad.throwOnIsDeadWrite = true;
-    FamilySession rw = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
-    rw.put(GLOBAL, tag("l"), bad, 900L);
-    assertThrows(IllegalStateException.class, () -> rw.persist(Long.MAX_VALUE));
-    assertEquals(0, ke.inFlight);
-    assertEquals(initialWeight, cache.getWeight());
-    assertSame(initial, ln.state);
-    assertEquals(500L, ln.cellWeight);
-    assertEquals(Tier.LARGE, ln.linkedTier);
-    FamilySession rw2 = cache.openFamily(cache.forKey(ck, 1L, 4L), FAM1);
-    rw2.put(GLOBAL, tag("l2"), bad, 900L);
-    assertThrows(IllegalStateException.class, () -> rw2.persist(Long.MAX_VALUE));
-    assertEquals(0, ke.inFlight);
-    assertEquals(initialWeight, cache.getWeight());
-    FamilySession verify = cache.openFamily(cache.forKey(ck, 1L, 5L), FAM1);
-    assertSame(initial, verify.get(GLOBAL, tag("l")));
-    assertNull(verify.get(GLOBAL, tag("l2")));
-    verify.persist(Long.MAX_VALUE);
   }
 
   @Test
@@ -2372,7 +2144,7 @@ public class TieredWindmillStateCacheTest {
     KeyEntry pWrite = pinnedCache.forKey(key("pw"), 1L, 1L);
     FamilySession pww = pinnedCache.openFamily(pWrite, FAM1);
     FamilySession pwh = pinnedCache.openFamily(pWrite, FAM2);
-    pww.put(GLOBAL, tag("w"), FakeState.deadWrite(), 1_200L);
+    pww.put(GLOBAL, tag("w"), FakeState.plain(), 1_200L);
     pww.persist(Long.MAX_VALUE);
     assertTrue(pinnedCache.getWeight() > 2_000L);
     psh.persist(Long.MAX_VALUE);
@@ -2425,8 +2197,6 @@ public class TieredWindmillStateCacheTest {
         facade.forComputation(COMP).forKey(key("cn"), 1L, 2L).forFamily(FAM1);
     WindmillBag<?> bag = (WindmillBag<?>) wi2.get(GLOBAL, encodedBagTag);
     assertNotNull(bag);
-    // Forced compaction read the accumulators before clearing them: not a dead write.
-    assertFalse(bag.isDeadWrite());
     WindmillCombiningState<Integer, int[], Integer> cs2 =
         new WindmillCombiningState<>(
             GLOBAL,
@@ -2439,7 +2209,6 @@ public class TieredWindmillStateCacheTest {
             WindmillTagEncodingV1.instance());
     cs2.initializeForWorkItem(reader, () -> null);
     assertFalse(cs2.isEmpty().read());
-    assertFalse(bag.isDeadWrite());
     // The compaction's fetch was consumed with the put and is not attributed to this read of the
     // now cached accumulators.
     assertEquals(ReadIndication.READ, bag.consumeReadIndication());
@@ -2570,7 +2339,6 @@ public class TieredWindmillStateCacheTest {
     // index, so the two must agree.
     Tier[] tiers = Tier.values();
     assertEquals(TieredCachePolicy.LIST_COUNT, tiers.length);
-    assertEquals(TieredCachePolicy.DEAD_WRITE, Tier.DEAD_WRITE.ordinal());
     assertEquals(TieredCachePolicy.LARGE, Tier.LARGE.ordinal());
     assertEquals(TieredCachePolicy.SMALL_NEW, Tier.SMALL_NEW.ordinal());
     assertEquals(TieredCachePolicy.SMALL_PROVEN_BASE, Tier.SMALL_PROVEN_0.ordinal());
@@ -2580,7 +2348,6 @@ public class TieredWindmillStateCacheTest {
     for (Tier tier : tiers) {
       assertEquals(tier.name(), tier.ordinal() >= TieredCachePolicy.SMALL_NEW, tier.isSmall());
     }
-    assertFalse(Tier.DEAD_WRITE.isSmall());
     assertFalse(Tier.LARGE.isSmall());
     // Every size class of TieredCachePolicy.smallList maps onto a small tier.
     for (long heldBytes : new long[] {0L, 512L, 1_024L, 2_048L, 4_096L}) {
@@ -2672,12 +2439,7 @@ public class TieredWindmillStateCacheTest {
       String html = renderHtml(cache);
       assertTrue(
           html,
-          html.contains(
-              "Evictions</th><td>"
-                  + evictions
-                  + " (small="
-                  + evictions
-                  + ", large=0, deadWrite=0)"));
+          html.contains("Evictions</th><td>" + evictions + " (small=" + evictions + ", large=0)"));
 
       // Once nothing uses the large cell any more it ages like everything else: it outlives the
       // small groups that are older than its last use, and goes before any younger one.
@@ -2760,152 +2522,6 @@ public class TieredWindmillStateCacheTest {
     assertEquals(5L, cache.getStats().evictionCount());
   }
 
-  /**
-   * Runs one work item on {@code ck} that looks {@code bag} up in the cache, applies {@code work}
-   * to it and persists it, the way {@code WindmillStateInternals} would.
-   */
-  private static void bagWorkItem(
-      WindmillStateCache cache,
-      WindmillComputationKey ck,
-      long workToken,
-      InternedByteString bagTag,
-      WindmillBag<String> bag,
-      Consumer<WindmillBag<String>> work)
-      throws Exception {
-    WindmillStateCache.ForKeyAndFamily workItem =
-        cache.forComputation(COMP).forKey(ck, 1L, workToken).forFamily(FAM1);
-    State cached = workItem.get(GLOBAL, bagTag);
-    if (workToken > 1L) {
-      assertSame(bag, cached);
-    } else {
-      assertNull(cached);
-    }
-    bag.initializeForWorkItem(mock(WindmillStateReader.class), () -> null);
-    work.accept(bag);
-    bag.persist(workItem).get();
-    bag.cleanupAfterWorkItem();
-    workItem.persist();
-  }
-
-  @Test
-  public void testWindmillBagClearedWithoutReadIsRoutedToDeadWriteAndEvictedFirst()
-      throws Exception {
-    WindmillStateCache facade =
-        WindmillStateCache.builder()
-            .setSizeMb(1)
-            .setEnableTieredCache(true)
-            .setLargeCellThresholdBytes(256L)
-            .setSmallProtectPercent(0)
-            .setFixedBonusBytes(0L)
-            .build();
-    TieredWindmillStateCache store = facade.getTieredStoreForTesting();
-    assertNotNull(store);
-    InternedByteString bagTag =
-        WindmillTagEncodingV1.instance().stateTag(GLOBAL, StateTags.bag("b", StringUtf8Coder.of()));
-    char[] chars = new char[200_000];
-    Arrays.fill(chars, 'x');
-    String chunk = new String(chars);
-    String entries = "Entries</th><td>smallCells=0 (reReferenced=0), ";
-
-    // Only ever appended to: an ordinary large cell. It is the least recently used node below.
-    WindmillBag<String> live = new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
-    bagWorkItem(facade, key("live"), 1L, bagTag, live, bag -> bag.add(chunk));
-    assertFalse(live.isDeadWrite());
-    assertTrue(renderHtml(store).contains(entries + "large=1, deadWrite=0</td>"));
-
-    // Appended to, then cleared without having been read and appended to again: a dead write.
-    WindmillBag<String> dead = new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
-    bagWorkItem(facade, key("dead"), 1L, bagTag, dead, bag -> bag.add(chunk));
-    assertTrue(renderHtml(store).contains(entries + "large=2, deadWrite=0</td>"));
-    bagWorkItem(
-        facade,
-        key("dead"),
-        2L,
-        bagTag,
-        dead,
-        bag -> {
-          bag.clear();
-          bag.add(chunk + "y");
-        });
-    assertTrue(dead.isDeadWrite());
-    assertTrue(renderHtml(store).contains(entries + "large=1, deadWrite=1</td>"));
-
-    // Read before it is cleared: stays an ordinary large cell.
-    WindmillBag<String> read = new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
-    bagWorkItem(facade, key("read"), 1L, bagTag, read, bag -> bag.add(chunk));
-    assertTrue(renderHtml(store).contains(entries + "large=2, deadWrite=1</td>"));
-    bagWorkItem(
-        facade,
-        key("read"),
-        2L,
-        bagTag,
-        read,
-        bag -> {
-          assertEquals(1, Iterables.size(bag.read()));
-          bag.clear();
-          bag.add(chunk + "y");
-        });
-    assertFalse(read.isDeadWrite());
-    assertTrue(renderHtml(store).contains(entries + "large=2, deadWrite=1</td>"));
-
-    // A dead write that is read after all goes back to being an ordinary large cell, here on a
-    // work item that leaves the bag unchanged.
-    WindmillBag<String> revived =
-        new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
-    bagWorkItem(facade, key("revived"), 1L, bagTag, revived, bag -> bag.add(chunk));
-    bagWorkItem(
-        facade,
-        key("revived"),
-        2L,
-        bagTag,
-        revived,
-        bag -> {
-          bag.clear();
-          bag.add(chunk);
-        });
-    assertTrue(revived.isDeadWrite());
-    assertTrue(renderHtml(store).contains(entries + "large=2, deadWrite=2</td>"));
-    bagWorkItem(
-        facade,
-        key("revived"),
-        3L,
-        bagTag,
-        revived,
-        bag -> assertEquals(1, Iterables.size(bag.read())));
-    assertFalse(revived.isDeadWrite());
-    assertTrue(renderHtml(store).contains(entries + "large=3, deadWrite=1</td>"));
-    assertEquals(0L, store.getStats().evictionCount());
-    assertTrue(facade.getWeight() > 800_000L);
-
-    // A fifth bag does not fit in the 1 MB budget. The dead write is evicted, although every other
-    // bag but one was used less recently than it.
-    WindmillBag<String> push = new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
-    bagWorkItem(
-        facade,
-        key("push"),
-        1L,
-        bagTag,
-        push,
-        bag -> {
-          bag.add(chunk);
-          bag.add(chunk.substring(0, 100_000));
-        });
-    assertTrue(facade.getWeight() <= facade.getMaxWeight());
-    String html = renderHtml(store);
-    assertTrue(html, html.contains("Evictions</th><td>1 (small=0, large=0, deadWrite=1)</td>"));
-    assertTrue(html, html.contains(entries + "large=4, deadWrite=0</td>"));
-    WindmillStateCache.ForKeyAndFamily check =
-        facade.forComputation(COMP).forKey(key("dead"), 1L, 3L).forFamily(FAM1);
-    assertNull(check.get(GLOBAL, bagTag));
-    check.persist();
-    for (String survivor : new String[] {"live", "read", "revived", "push"}) {
-      WindmillStateCache.ForKeyAndFamily hit =
-          facade.forComputation(COMP).forKey(key(survivor), 1L, 10L).forFamily(FAM1);
-      assertNotNull(survivor, hit.get(GLOBAL, bagTag));
-      hit.persist();
-    }
-  }
-
   @Test
   public void testPutAlwaysConsumesReadIndication() {
     // The indication is consumed on every put, so that a read can never be attributed to a later
@@ -2978,7 +2594,7 @@ public class TieredWindmillStateCacheTest {
       assertEquals(weights[i] + CELL, group.linkedWeight);
     }
     assertTrue(
-        renderHtml(cache).contains("Entries</th><td>smallCells=9 (reReferenced=9), large=0, "));
+        renderHtml(cache).contains("Entries</th><td>smallCells=9 (reReferenced=9), large=0</td>"));
 
     // The window's overhead includes the key, so a longer key can tip a group into the next class.
     FakeState cell = FakeState.reporting(ReadIndication.READ);
@@ -3630,7 +3246,6 @@ public class TieredWindmillStateCacheTest {
     WindmillBag<?> forcedBag = (WindmillBag<?>) forced.get(GLOBAL, encodedBagTag);
     assertNotNull(forcedBag);
     assertEquals(ReadIndication.NOT_READ, forcedBag.consumeReadIndication());
-    assertFalse(forcedBag.isDeadWrite());
 
     // ... whereas a read by the user that has to fetch them is reported as such.
     WindmillStateCache.ForKeyAndFamily fetching =

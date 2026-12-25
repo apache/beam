@@ -88,15 +88,6 @@ abstract class WindmillState {
   }
 
   /**
-   * Returns {@code true} if this cell was cleared at least once after being written without ever
-   * being read, and has not been read since. Dropping such a cell from the cache costs nothing
-   * unless that pattern changes, so {@link TieredWindmillStateCache} evicts it first.
-   */
-  boolean isDeadWrite() {
-    return false;
-  }
-
-  /**
    * Attempts to trim at least {@code bytesToFree} (or until empty) from this cached cell in place.
    * Only invoked by the cache evictor when the owning key is not in flight. Returns the actual
    * number of bytes freed (which may exceed {@code bytesToFree} or equal/exceed the caller's

@@ -17,7 +17,6 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.DEAD_WRITE;
 import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.LARGE;
 import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.LIST_COUNT;
 import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.MAX_MULTIPLIER;
@@ -78,9 +77,8 @@ public class TieredCachePolicyTest {
 
   @Test
   public void testListLayout() {
-    // pickVictim relies on this order: dead writes first, then large before any small list.
-    assertEquals(0, DEAD_WRITE);
-    assertTrue(DEAD_WRITE < LARGE);
+    // pickVictim relies on this order: large before any small list.
+    assertEquals(0, LARGE);
     assertTrue(LARGE < SMALL_NEW);
     assertTrue(SMALL_NEW < SMALL_PROVEN_BASE);
     assertEquals(SMALL_PROVEN_BASE + SMALL_PROVEN_CLASSES, LIST_COUNT);
@@ -92,27 +90,6 @@ public class TieredCachePolicyTest {
       assertEquals(-1, pickVictim(ages(), multipliers(bonus), false));
       assertEquals(-1, pickVictim(ages(), multipliers(bonus), true));
     }
-  }
-
-  @Test
-  public void testPickVictimEvictsDeadWriteFirst() {
-    // The dead-write tail is the youngest candidate of all, and still goes first, whatever the
-    // protection state or the bonus.
-    long[] ages = new long[LIST_COUNT];
-    Arrays.fill(ages, 1_000_000L);
-    ages[DEAD_WRITE] = 0L;
-    for (long bonus : new long[] {0L, 1024L, Long.MAX_VALUE}) {
-      assertEquals(DEAD_WRITE, pickVictim(ages, multipliers(bonus), false));
-      assertEquals(DEAD_WRITE, pickVictim(ages, multipliers(bonus), true));
-    }
-    assertEquals(DEAD_WRITE, pickVictim(ages(DEAD_WRITE, 0L), multipliers(0L), false));
-    // A dead write is evicted ahead of protected small state even when no other large exists.
-    assertEquals(
-        DEAD_WRITE, pickVictim(ages(DEAD_WRITE, 0L, SMALL_NEW, 50L), multipliers(0L), true));
-
-    // Without a dead-write candidate the list is simply not considered.
-    ages[DEAD_WRITE] = NONE;
-    assertNotEquals(DEAD_WRITE, pickVictim(ages, multipliers(0L), false));
   }
 
   @Test
@@ -180,7 +157,6 @@ public class TieredCachePolicyTest {
     }
     long[] allTied = new long[LIST_COUNT];
     Arrays.fill(allTied, 3L);
-    allTied[DEAD_WRITE] = NONE;
     assertEquals(LARGE, pickVictim(allTied, plain, false));
   }
 
@@ -315,7 +291,6 @@ public class TieredCachePolicyTest {
     for (long bonus : new long[] {1L, 362L, 1024L, 1448L, 4096L}) {
       double[] m = multipliers(bonus);
       // Only re-referenced small-cell groups ever get a bonus.
-      assertEquals(1.0, m[DEAD_WRITE], 0.0);
       assertEquals(1.0, m[LARGE], 0.0);
       assertEquals(1.0, m[SMALL_NEW], 0.0);
       for (int c = 0; c < SMALL_PROVEN_CLASSES; c++) {
@@ -368,7 +343,6 @@ public class TieredCachePolicyTest {
         assertEquals(
             "bonus=" + bonus + " class=" + c, MAX_MULTIPLIER, m[SMALL_PROVEN_BASE + c], 0.0);
       }
-      assertEquals(1.0, m[DEAD_WRITE], 0.0);
       assertEquals(1.0, m[LARGE], 0.0);
       assertEquals(1.0, m[SMALL_NEW], 0.0);
     }

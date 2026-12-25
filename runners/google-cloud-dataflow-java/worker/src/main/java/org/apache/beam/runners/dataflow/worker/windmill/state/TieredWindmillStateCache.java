@@ -65,14 +65,13 @@ import org.slf4j.LoggerFactory;
  *       {@link LargeNode}s.
  *   <li>A single global weight budget (no Guava per-segment cap) drives intrusive LRU lists that
  *       together behave as one global LRU: every node records when it was last touched and the
- *       victim is the oldest list tail (see {@link TieredCachePolicy}). Three bounded deviations
- *       apply: bags that were cleared without ever being read are evicted first; small-cell groups
- *       are not evicted while they total at most a few percent of the budget; and small-cell groups
- *       that have shown re-reference (a cell was read in a later work item than the one that cached
- *       the group, or a read had to fetch existing contents back from Windmill) may be retained
- *       longer by a bonus that {@link TieredCacheBonusTuner} chooses online against the plain-LRU
- *       baseline. Large shrinkable cells ({@link WindmillMultimap}) are trimmed in place before
- *       being dropped.
+ *       victim is the oldest list tail (see {@link TieredCachePolicy}). Two bounded deviations
+ *       apply: small-cell groups are not evicted while they total at most a few percent of the
+ *       budget; and small-cell groups that have shown re-reference (a cell was read in a later work
+ *       item than the one that cached the group, or a read had to fetch existing contents back from
+ *       Windmill) may be retained longer by a bonus that {@link TieredCacheBonusTuner} chooses
+ *       online against the plain-LRU baseline. Large shrinkable cells ({@link WindmillMultimap})
+ *       are trimmed in place before being dropped.
  *   <li>Weights mirror the Guava-backed cache (per-window {@code StateId} and {@code
  *       StateCacheEntry} overhead, per-cell hash-map entry overhead) so that a given cache size
  *       holds the same entries on either backend.
@@ -124,7 +123,6 @@ final class TieredWindmillStateCache {
   /** Eviction lists, in {@link TieredCachePolicy} list-index order. */
   @VisibleForTesting
   enum Tier {
-    DEAD_WRITE,
     LARGE,
     SMALL_NEW,
     SMALL_PROVEN_0,
@@ -728,32 +726,18 @@ final class TieredWindmillStateCache {
     long computedWeight() {
       return LongMath.saturatedAdd(CELL_OVERHEAD, cellWeight);
     }
-
-    Tier desiredTier() {
-      return desiredTier(state);
-    }
-
-    static Tier desiredTier(State state) {
-      if (state instanceof WindmillState && ((WindmillState) state).isDeadWrite()) {
-        return Tier.DEAD_WRITE;
-      }
-      return Tier.LARGE;
-    }
   }
 
   private static final class Snapshot {
     final long totalWeight;
     final long smallBytes;
     final long largeBytes;
-    final long deadWriteBytes;
     final long keyOverheadBytes;
     final long smallCount;
     final long smallProvenCount;
     final long largeCount;
-    final long deadWriteCount;
     final long evictionsSmall;
     final long evictionsLarge;
-    final long evictionsDeadWrite;
     final long shrinkCalls;
     final long shrinkBytes;
     final long eagerInvalidations;
@@ -776,12 +760,9 @@ final class TieredWindmillStateCache {
       this.smallProvenCount = provenNodes;
       this.largeBytes = cache.tierLists[TieredCachePolicy.LARGE].totalWeight();
       this.largeCount = cache.tierLists[TieredCachePolicy.LARGE].count;
-      this.deadWriteBytes = cache.tierLists[TieredCachePolicy.DEAD_WRITE].totalWeight();
-      this.deadWriteCount = cache.tierLists[TieredCachePolicy.DEAD_WRITE].count;
       this.keyOverheadBytes = cache.smallKeyOverheadWeight + cache.largeKeyOverheadWeight;
       this.evictionsSmall = cache.evictionsSmall;
       this.evictionsLarge = cache.evictionsLarge;
-      this.evictionsDeadWrite = cache.evictionsDeadWrite;
       this.shrinkCalls = cache.shrinkCalls;
       this.shrinkBytes = cache.shrinkBytes;
       this.eagerInvalidations = cache.eagerInvalidations;
@@ -791,7 +772,7 @@ final class TieredWindmillStateCache {
     }
 
     long totalEvictions() {
-      return evictionsSmall + evictionsLarge + evictionsDeadWrite;
+      return evictionsSmall + evictionsLarge;
     }
   }
 
@@ -821,7 +802,6 @@ final class TieredWindmillStateCache {
   private long largeKeyOverheadWeight;
   private long evictionsSmall;
   private long evictionsLarge;
-  private long evictionsDeadWrite;
   private long shrinkCalls;
   private long shrinkBytes;
   private long eagerInvalidations;
@@ -941,11 +921,8 @@ final class TieredWindmillStateCache {
     if (tier == null) {
       return;
     }
-    // Compute the destination before mutating anything so a throwing state leaves the node intact.
     Tier desired = tier;
-    if (node instanceof LargeNode) {
-      desired = ((LargeNode) node).desiredTier();
-    } else if (node instanceof SmallCellGroup) {
+    if (node instanceof SmallCellGroup) {
       desired = smallTierFor((SmallCellGroup) node, node.linkedWeight);
     }
     node.lastTouch = clock;
@@ -1367,8 +1344,6 @@ final class TieredWindmillStateCache {
       if (handled) {
         if (list.tier.isSmall()) {
           evictionsSmall++;
-        } else if (list.tier == Tier.DEAD_WRITE) {
-          evictionsDeadWrite++;
         } else {
           evictionsLarge++;
         }
@@ -1891,7 +1866,6 @@ final class TieredWindmillStateCache {
           ln.tag.hashCode(),
           held,
           read,
-          ln.linkedTier == Tier.DEAD_WRITE,
           read == ReadIndication.NOT_READ && ln.state instanceof WindmillBag);
     }
 
@@ -2070,7 +2044,6 @@ final class TieredWindmillStateCache {
               TieredCachePolicy.windowHash(keyEntry.keyHash, stateFamily, nsKey), tag, read);
           return;
         }
-        Tier desired = LargeNode.desiredTier(value);
         w = new WindowEntry(keyEntry, stateFamily, nsKey);
         LargeNode ln = new LargeNode(w, tag, value, weight);
         HashMap<InternedByteString, LargeNode> large = new HashMap<>(2);
@@ -2078,7 +2051,7 @@ final class TieredWindmillStateCache {
         w.largeCells = large;
         keyEntry.putWindow(w);
         cacheWindowSlot(nsKey, w);
-        upsertNodeLocked(ln, desired, largeWeight);
+        upsertNodeLocked(ln, Tier.LARGE, largeWeight);
         reportLargeAccessLocked(ln, read);
         return;
       }
@@ -2092,9 +2065,8 @@ final class TieredWindmillStateCache {
         }
         return;
       }
-      // Compute tier and perform all potentially throwing allocations before removing any replaced
-      // small cell or mutating an existing LargeNode so an exception never leaves w empty/unlinked.
-      Tier desired = LargeNode.desiredTier(value);
+      // Perform all potentially throwing allocations before removing any replaced small cell or
+      // mutating an existing LargeNode so an exception never leaves w empty/unlinked.
       HashMap<InternedByteString, LargeNode> large = w.largeCells;
       LargeNode ln = large == null ? null : large.get(tag);
       if (ln == null) {
@@ -2112,7 +2084,7 @@ final class TieredWindmillStateCache {
         ln.cellWeight = weight;
       }
       removeSmallCellLocked(w, tag, maxSingleNodeWeight);
-      upsertNodeLocked(ln, desired, largeWeight);
+      upsertNodeLocked(ln, Tier.LARGE, largeWeight);
       reportLargeAccessLocked(ln, read);
     }
 
@@ -2288,7 +2260,7 @@ final class TieredWindmillStateCache {
     long totalEvict;
     evictionLock.lock();
     try {
-      totalEvict = evictionsSmall + evictionsLarge + evictionsDeadWrite;
+      totalEvict = evictionsSmall + evictionsLarge;
     } finally {
       evictionLock.unlock();
     }
@@ -2346,8 +2318,6 @@ final class TieredWindmillStateCache {
             + snap.evictionsSmall
             + ", large="
             + snap.evictionsLarge
-            + ", deadWrite="
-            + snap.evictionsDeadWrite
             + ")</td></tr>");
     response.println(
         "<tr><th>Entries</th><td>smallCells="
@@ -2356,8 +2326,6 @@ final class TieredWindmillStateCache {
             + snap.smallProvenCount
             + "), large="
             + snap.largeCount
-            + ", deadWrite="
-            + snap.deadWriteCount
             + "</td></tr>");
     response.println("<tr><th>Weight</th><td>" + snap.totalWeight / megabytes + "MB</td></tr>");
     response.println(
@@ -2365,8 +2333,6 @@ final class TieredWindmillStateCache {
             + snap.smallBytes / megabytes
             + "MB, large="
             + snap.largeBytes / megabytes
-            + "MB, deadWrite="
-            + snap.deadWriteBytes / megabytes
             + "MB, keyOverhead="
             + snap.keyOverheadBytes / megabytes
             + "MB</td></tr>");

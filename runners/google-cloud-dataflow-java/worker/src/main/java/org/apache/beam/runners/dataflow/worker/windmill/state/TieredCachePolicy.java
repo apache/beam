@@ -24,10 +24,9 @@ package org.apache.beam.runners.dataflow.worker.windmill.state;
  * <p>Nodes live in a fixed set of LRU lists. Every node records the logical time it was last
  * touched, and the victim is the list tail with the greatest {@code age / multiplier}. With every
  * multiplier equal to 1 this is exactly one global LRU across all lists (large nodes first on
- * ties). Three bounded deviations from plain LRU apply:
+ * ties). Two bounded deviations from plain LRU apply:
  *
  * <ul>
- *   <li>{@link #DEAD_WRITE} nodes (bags cleared without ever being read) are always evicted first.
  *   <li>Small-cell groups are skipped while they total no more than a small share of the budget and
  *       a large node can be evicted instead, because evicting them frees almost nothing but costs a
  *       fetch later.
@@ -37,17 +36,14 @@ package org.apache.beam.runners.dataflow.worker.windmill.state;
  * </ul>
  */
 final class TieredCachePolicy {
-  /** Large bags that were cleared at least once without being read; evicted first. */
-  static final int DEAD_WRITE = 0;
-
-  /** All other large cells. */
-  static final int LARGE = 1;
+  /** Large cells. */
+  static final int LARGE = 0;
 
   /** Small-cell groups that have not shown re-reference, or hold only empty cells. */
-  static final int SMALL_NEW = 2;
+  static final int SMALL_NEW = 1;
 
   /** First of {@link #SMALL_PROVEN_CLASSES} lists of re-referenced small-cell groups, by size. */
-  static final int SMALL_PROVEN_BASE = 3;
+  static final int SMALL_PROVEN_BASE = 2;
 
   static final int SMALL_PROVEN_CLASSES = 5;
   static final int LIST_COUNT = SMALL_PROVEN_BASE + SMALL_PROVEN_CLASSES;
@@ -86,7 +82,6 @@ final class TieredCachePolicy {
 
   /** Fills {@code out} with the retention multiplier of every list for the given bonus. */
   static void fillMultipliers(long bonusBytes, double[] out) {
-    out[DEAD_WRITE] = 1.0;
     out[LARGE] = 1.0;
     out[SMALL_NEW] = 1.0;
     for (int i = 0; i < SMALL_PROVEN_CLASSES; i++) {
@@ -105,9 +100,6 @@ final class TieredCachePolicy {
    *     share of the budget
    */
   static int pickVictim(long[] ages, double[] multipliers, boolean smallProtected) {
-    if (ages[DEAD_WRITE] >= 0L) {
-      return DEAD_WRITE;
-    }
     int end = (smallProtected && ages[LARGE] >= 0L) ? LARGE + 1 : LIST_COUNT;
     int best = -1;
     double bestScore = -1.0;

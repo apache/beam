@@ -108,7 +108,7 @@ public class TieredCacheBonusTunerTest {
     }
 
     void large(long window, long units, ReadIndication read) {
-      tuner.accessLarge(window, 0, units * unit, read, false, false);
+      tuner.accessLarge(window, 0, units * unit, read, false);
     }
 
     /** Runs one work item that writes a new unit-sized large cell, without reading anything. */
@@ -282,13 +282,13 @@ public class TieredCacheBonusTunerTest {
     h.tuner.beginWorkItem();
     h.tuner.accessGroup(window, cut + 1L, cut + 1L, NOT_READ, false);
     assertEquals(1, h.tuner.shadowNodeCount(0));
-    h.tuner.accessLarge(window, 7, cut + 1L, NOT_READ, false, false);
+    h.tuner.accessLarge(window, 7, cut + 1L, NOT_READ, false);
     assertEquals(2, h.tuner.shadowNodeCount(0));
     // Shrinking back to the cut takes a node out of the sample again.
     h.tuner.beginWorkItem();
     h.tuner.accessGroup(window, cut, cut, NOT_READ, false);
     assertEquals(1, h.tuner.shadowNodeCount(0));
-    h.tuner.accessLarge(window, 7, cut, NOT_READ, false, false);
+    h.tuner.accessLarge(window, 7, cut, NOT_READ, false);
     assertEquals(0, h.tuner.shadowNodeCount(0));
     for (int k = 0; k < LEVELS.length; k++) {
       assertEquals(0, h.tuner.shadowLiveNodeCount(k));
@@ -345,10 +345,10 @@ public class TieredCacheBonusTunerTest {
           h.tuner.accessGroup(window, h.unit / 3L, h.unit / 3L, READ_FETCHED, false);
           break;
         case 2:
-          h.tuner.accessLarge(window, i, h.unit, UNTRACKED, false, false);
+          h.tuner.accessLarge(window, i, h.unit, UNTRACKED, false);
           break;
         default:
-          h.tuner.accessLarge(window, i, 3L * h.unit, NOT_READ, i % 8 == 3, true);
+          h.tuner.accessLarge(window, i, 3L * h.unit, NOT_READ, true);
           break;
       }
       heldByCache.add(new long[] {window, i});
@@ -506,20 +506,20 @@ public class TieredCacheBonusTunerTest {
     // back, and takes up no room for it.
     for (long units = 3L; units <= 6L; units++) {
       h.tuner.beginWorkItem();
-      h.tuner.accessLarge(bag, 0, units * h.unit, NOT_READ, false, true);
+      h.tuner.accessLarge(bag, 0, units * h.unit, NOT_READ, true);
     }
     h.assertFetched(0.0, 0.0);
     assertEquals(liveBefore, h.tuner.shadowLiveNodeCount(0));
 
     // The read that finally comes has to fetch everything appended meanwhile.
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(bag, 0, 6L * h.unit, READ, false, false);
+    h.tuner.accessLarge(bag, 0, 6L * h.unit, READ, false);
     h.assertFetched(1.0, 6.0);
     // Now it is cached, and an append leaves it there.
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(bag, 0, 7L * h.unit, NOT_READ, false, true);
+    h.tuner.accessLarge(bag, 0, 7L * h.unit, NOT_READ, true);
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(bag, 0, 7L * h.unit, READ, false, false);
+    h.tuner.accessLarge(bag, 0, 7L * h.unit, READ, false);
     h.assertFetched(1.0, 6.0);
   }
 
@@ -567,7 +567,7 @@ public class TieredCacheBonusTunerTest {
     long quarterHeld = h.unit / 4L;
     double quarterScale = h.unit / (double) quarterHeld;
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(quarter, 0, quarterHeld, NOT_READ, false, false);
+    h.tuner.accessLarge(quarter, 0, quarterHeld, NOT_READ, false);
     for (long i = 1; i < h.budgetUnits; i++) {
       h.writeNewLarge();
     }
@@ -576,7 +576,7 @@ public class TieredCacheBonusTunerTest {
     h.writeNewLarge();
     assertEquals(h.budgetUnits, h.tuner.shadowLiveNodeCount(0));
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(quarter, 0, quarterHeld, READ, false, false);
+    h.tuner.accessLarge(quarter, 0, quarterHeld, READ, false);
     for (int k = 0; k < LEVELS.length; k++) {
       assertEquals(quarterScale, h.tuner.shadowRounds(k), EXACT);
       assertEquals(quarterHeld * quarterScale, h.tuner.shadowBytes(k), EXACT * h.unit);
@@ -587,19 +587,19 @@ public class TieredCacheBonusTunerTest {
     long tenthHeld = h.unit / 10L;
     double tenthScale = h.unit / (double) tenthHeld;
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(tenth, 0, tenthHeld, NOT_READ, false, false);
-    h.tuner.accessLarge(otherTenth, 0, tenthHeld, NOT_READ, false, false);
-    h.tuner.accessLarge(whole, 0, h.unit, NOT_READ, false, false);
+    h.tuner.accessLarge(tenth, 0, tenthHeld, NOT_READ, false);
+    h.tuner.accessLarge(otherTenth, 0, tenthHeld, NOT_READ, false);
+    h.tuner.accessLarge(whole, 0, h.unit, NOT_READ, false);
     h.flush();
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(tenth, 0, tenthHeld, READ, false, false);
+    h.tuner.accessLarge(tenth, 0, tenthHeld, READ, false);
     assertEquals(quarterScale + tenthScale, h.tuner.shadowRounds(0), EXACT);
-    h.tuner.accessLarge(quarter, 0, quarterHeld, READ, false, false);
+    h.tuner.accessLarge(quarter, 0, quarterHeld, READ, false);
     assertEquals(2.0 * quarterScale, h.tuner.shadowRounds(0), EXACT);
-    h.tuner.accessLarge(whole, 0, h.unit, READ, false, false);
+    h.tuner.accessLarge(whole, 0, h.unit, READ, false);
     assertEquals(quarterScale + 1.0, h.tuner.shadowRounds(0), EXACT);
     // A further miss at a bigger scale does not raise it again.
-    h.tuner.accessLarge(otherTenth, 0, tenthHeld, READ, false, false);
+    h.tuner.accessLarge(otherTenth, 0, tenthHeld, READ, false);
     for (int k = 0; k < LEVELS.length; k++) {
       assertEquals(quarterScale + 1.0, h.tuner.shadowRounds(k), EXACT);
       assertEquals(
@@ -752,7 +752,7 @@ public class TieredCacheBonusTunerTest {
     assertEquals(0L, live.tuner.cutFor(otherWindow));
     double groupScale = live.unit / (double) groupHeld;
     live.tuner.beginWorkItem();
-    live.tuner.accessLarge(window, 0, 2L * live.unit, NOT_READ, false, true);
+    live.tuner.accessLarge(window, 0, 2L * live.unit, NOT_READ, true);
     live.tuner.beginWorkItem();
     live.tuner.removeLarge(window, 0, READ_FETCHED);
     live.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, true);
@@ -764,7 +764,7 @@ public class TieredCacheBonusTunerTest {
     // for the group that the emptied bag now belongs to.
     Harness evicted = new Harness(SMALL_BUDGET, 0L);
     evicted.tuner.beginWorkItem();
-    evicted.tuner.accessLarge(window, 0, 2L * evicted.unit, NOT_READ, false, true);
+    evicted.tuner.accessLarge(window, 0, 2L * evicted.unit, NOT_READ, true);
     evicted.flush();
     evicted.tuner.beginWorkItem();
     evicted.tuner.removeLarge(window, 0, READ_FETCHED);
@@ -789,13 +789,13 @@ public class TieredCacheBonusTunerTest {
     // fetch: not one for another window, and not one in a later work item.
     Harness otherGroup = new Harness(SMALL_BUDGET, 0L);
     otherGroup.tuner.beginWorkItem();
-    otherGroup.tuner.accessLarge(window, 0, 2L * otherGroup.unit, NOT_READ, false, true);
+    otherGroup.tuner.accessLarge(window, 0, 2L * otherGroup.unit, NOT_READ, true);
     otherGroup.tuner.beginWorkItem();
     otherGroup.tuner.removeLarge(window, 0, READ_FETCHED);
     otherGroup.tuner.accessGroup(otherWindow, groupHeld, groupReadBytes, READ_FETCHED, true);
     Harness laterWorkItem = new Harness(SMALL_BUDGET, 0L);
     laterWorkItem.tuner.beginWorkItem();
-    laterWorkItem.tuner.accessLarge(window, 0, 2L * laterWorkItem.unit, NOT_READ, false, true);
+    laterWorkItem.tuner.accessLarge(window, 0, 2L * laterWorkItem.unit, NOT_READ, true);
     laterWorkItem.tuner.beginWorkItem();
     laterWorkItem.tuner.removeLarge(window, 0, READ_FETCHED);
     laterWorkItem.tuner.beginWorkItem();
@@ -898,7 +898,7 @@ public class TieredCacheBonusTunerTest {
     for (long window : held) {
       h.large(window, 1L, NOT_READ);
     }
-    h.tuner.accessLarge(small, 0, smallHeld, NOT_READ, false, false);
+    h.tuner.accessLarge(small, 0, smallHeld, NOT_READ, false);
     // Every shadow evicts them, while the cache goes on holding them.
     h.flush();
 
@@ -928,7 +928,7 @@ public class TieredCacheBonusTunerTest {
     // ... which is counted, as the round itself is, at the smallest scale among its misses.
     double scale = h.unit / (double) smallHeld;
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(small, 0, smallHeld, READ, false, false);
+    h.tuner.accessLarge(small, 0, smallHeld, READ, false);
     assertEquals(3.0 + scale, h.tuner.shadowRounds(0), EXACT);
     assertEquals(1L + (long) scale, unconfirmedRounds(h.tuner));
     h.large(held[5], 1L, READ);
@@ -939,32 +939,6 @@ public class TieredCacheBonusTunerTest {
   // ---------------------------------------------------------------------------------------------
   // The shadows evict by TieredCachePolicy.
   // ---------------------------------------------------------------------------------------------
-
-  @Test
-  public void testShadowsEvictDeadWritesFirst() {
-    Harness h = new Harness(SMALL_BUDGET, 0L);
-    long oldest = h.newWindow();
-    long dead = h.newWindow();
-    h.tuner.beginWorkItem();
-    h.large(oldest, 1L, NOT_READ);
-    // Fill the shadow up, the dead write being among the most recently used nodes.
-    for (long i = 3; i < h.budgetUnits; i++) {
-      h.writeNewLarge();
-    }
-    h.tuner.beginWorkItem();
-    h.tuner.accessLarge(dead, 0, h.unit, NOT_READ, true, false);
-    h.writeNewLarge();
-    assertEquals(h.budgetUnits, h.tuner.shadowLiveNodeCount(0));
-
-    // One node too many: the dead write goes, not the least recently used node.
-    h.writeNewLarge();
-    h.tuner.beginWorkItem();
-    h.large(oldest, 1L, READ);
-    h.assertFetched(0.0, 0.0);
-    h.tuner.beginWorkItem();
-    h.tuner.accessLarge(dead, 0, h.unit, READ, true, false);
-    h.assertFetched(1.0, 1.0);
-  }
 
   @Test
   public void testShadowsProtectSmallStateWithinItsShare() {
@@ -1185,7 +1159,7 @@ public class TieredCacheBonusTunerTest {
       heldUnits += units;
       long bytes = units * h.unit;
       if (large) {
-        h.tuner.accessLarge(window, 0, bytes, indication, false, false);
+        h.tuner.accessLarge(window, 0, bytes, indication, false);
       } else {
         h.tuner.accessGroup(window, bytes, bytes, indication, false);
       }
@@ -1376,7 +1350,7 @@ public class TieredCacheBonusTunerTest {
     int nodesBefore = h.tuner.shadowNodeCount(0);
     h.tuner.accessGroup(unsampled, cut, cut, READ_FETCHED, false);
     h.tuner.beginWorkItem();
-    h.tuner.accessLarge(unsampled, 3, cut, READ_FETCHED, false, false);
+    h.tuner.accessLarge(unsampled, 3, cut, READ_FETCHED, false);
     h.tuner.beginWorkItem();
     assertEquals(nodesBefore, h.tuner.shadowNodeCount(0));
     assertEquals(3L, fetchedWorkItems(h.tuner));

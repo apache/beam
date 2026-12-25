@@ -59,12 +59,6 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   private List<T> localAdditions = new ArrayList<>();
   private long encodedSize = 0;
-  // Whether the bag was read since it was last cleared (or created).
-  private boolean readSinceClear = false;
-  // Whether anything was added since the bag was last cleared (or created).
-  private boolean addedSinceClear = false;
-  // Number of consecutive clears that followed additions with no read in between.
-  private int unreadClearCycles = 0;
   private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
 
   WindmillBag(
@@ -90,23 +84,11 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   }
 
   @Override
-  boolean isDeadWrite() {
-    return unreadClearCycles > 0 && !readSinceClear;
-  }
-
-  @Override
   public void clear() {
     cleared = true;
     cachedValues = new ConcatIterables<>();
     localAdditions = new ArrayList<>();
     encodedSize = 0;
-    if (readSinceClear) {
-      unreadClearCycles = 0;
-    } else if (addedSinceClear && unreadClearCycles < Integer.MAX_VALUE) {
-      unreadClearCycles++;
-    }
-    readSinceClear = false;
-    addedSinceClear = false;
   }
 
   /**
@@ -116,7 +98,6 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
    * @param userRead whether the read is on behalf of the user rather than internal compaction
    */
   private Iterable<T> fetchData(Future<Iterable<T>> persistedData, boolean userRead) {
-    readSinceClear = true;
     if (userRead) {
       readSinceLastPersist = readSinceLastPersist.strongest(ReadIndication.READ);
     }
@@ -191,7 +172,6 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   @Override
   public void add(T input) {
-    addedSinceClear = true;
     localAdditions.add(input);
   }
 

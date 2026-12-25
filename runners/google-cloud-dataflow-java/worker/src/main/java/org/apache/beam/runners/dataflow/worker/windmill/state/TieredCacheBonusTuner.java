@@ -219,14 +219,14 @@ final class TieredCacheBonusTuner {
       nodes.remove(n.hash);
     }
 
-    private void link(ShadowNode n, long heldBytes, long fetchBytes, boolean dead, boolean empty) {
+    private void link(ShadowNode n, long heldBytes, long fetchBytes, boolean empty) {
       unlink(n);
       n.heldBytes = heldBytes;
       n.fetchBytes = n.large ? fetchBytes : 0L;
       n.lastTouch = clock;
       n.list =
           n.large
-              ? (dead ? TieredCachePolicy.DEAD_WRITE : TieredCachePolicy.LARGE)
+              ? TieredCachePolicy.LARGE
               : TieredCachePolicy.smallList(heldBytes, n.proven, empty);
       long charged = chargedBytes(heldBytes);
       lists[n.list].addFirst(n, charged);
@@ -264,7 +264,6 @@ final class TieredCacheBonusTuner {
         long heldBytes,
         long fetchBytes,
         ReadIndication read,
-        boolean dead,
         boolean empty,
         boolean appendOnly,
         boolean sampled) {
@@ -340,7 +339,7 @@ final class TieredCacheBonusTuner {
         drop(n);
         return true;
       }
-      link(n, heldBytes, fetchBytes, dead, empty);
+      link(n, heldBytes, fetchBytes, empty);
       n.inCache = true;
       evictToBudget();
       return true;
@@ -600,7 +599,7 @@ final class TieredCacheBonusTuner {
     if (!sampled && !mayTrack(windowHash)) {
       return;
     }
-    access(windowHash, windowHash, false, heldBytes, readBytes, read, false, empty, false, sampled);
+    access(windowHash, windowHash, false, heldBytes, readBytes, read, empty, false, sampled);
   }
 
   /**
@@ -610,16 +609,10 @@ final class TieredCacheBonusTuner {
    * @param tagHash hash of the cell's tag within the window
    * @param heldBytes bytes the cell now holds in the cache
    * @param read the cell's read indication
-   * @param dead whether the cell is a dead-write bag
    * @param appendOnly whether the cell is a bag that was only appended to
    */
   void accessLarge(
-      long windowHash,
-      int tagHash,
-      long heldBytes,
-      ReadIndication read,
-      boolean dead,
-      boolean appendOnly) {
+      long windowHash, int tagHash, long heldBytes, ReadIndication read, boolean appendOnly) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
@@ -634,7 +627,6 @@ final class TieredCacheBonusTuner {
         heldBytes,
         heldBytes,
         read,
-        dead,
         false,
         appendOnly,
         sampled);
@@ -647,7 +639,6 @@ final class TieredCacheBonusTuner {
       long heldBytes,
       long fetchBytes,
       ReadIndication read,
-      boolean dead,
       boolean empty,
       boolean appendOnly,
       boolean sampled) {
@@ -655,16 +646,7 @@ final class TieredCacheBonusTuner {
     for (Shadow s : shadows) {
       tracked |=
           s.access(
-              windowHash,
-              hash,
-              large,
-              heldBytes,
-              fetchBytes,
-              read,
-              dead,
-              empty,
-              appendOnly,
-              sampled);
+              windowHash, hash, large, heldBytes, fetchBytes, read, empty, appendOnly, sampled);
     }
     if (tracked) {
       noteSampledWorkItem();
