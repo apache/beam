@@ -271,8 +271,8 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.57.2 h1:uc7f5ELDSbtnQfkionOCP+HiFoUH
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.2/go.mod h1:ka//rO0yb3zlbMV0nZrVBdfGjhUFIwOw+ItW3Wb7f6M=
 github.com/aws/smithy-go v1.11.2/go.mod h1:3xHYmszWVx2c0kIwQeEVf9uSm4fYZt67FBJnwub1bgM=
 github.com/aws/smithy-go v1.17.0/go.mod h1:NukqUGpCZIILqqiV0NIjeFh24kd/FAa4beRb6nbIUPE=
-github.com/aws/smithy-go v1.31.2 h1:jJrhCt04FIToGIgaGlXMXSyT1i0UZ5jYTrQ561hCm9Y=
-github.com/aws/smithy-go v1.31.2/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
+github.com/aws/smithy-go v1.32.0 h1:5NA31XJg0zfhyeKUWhP+oaLjXOI+B1VbDdej8dVGiFw=
+github.com/aws/smithy-go v1.32.0/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
 github.com/benbjohnson/clock v1.1.0/go.mod h1:J11/hYXuz8f4ySSvYwY0FKfm+ezbsZBKZxNJlLklBHA=
 github.com/bobg/gcsobj v0.1.2/go.mod h1:vS49EQ1A1Ib8FgrL58C8xXYZyOCR2TgzAdopy6/ipa8=
 github.com/boombuler/barcode v1.0.0/go.mod h1:paBWMcWSl3LHKBqUq+rly7CNSldXjb2rDl3JlRe0mD8=
