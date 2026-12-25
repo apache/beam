@@ -231,7 +231,7 @@ configurations.implementation.canBeResolved = true
     result = subp.stdout.decode('utf-8')
     # example line: |    +--- com.google.guava:guava:32.1.3-android -> 32.1.3-jre (*)
     logging.debug(result)
-    get_dep_line = re.compile('\s+([\w\-.]+:[\w\-.]+):(.+)')
+    get_dep_line = re.compile(r'\s+([\w\-.]+:[\w\-.]+):(.+)')
 
     for line in result.splitlines():
       # search self.set_deps version
