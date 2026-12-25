@@ -26,10 +26,15 @@ import static org.apache.beam.sdk.schemas.variant.VariantEncoding.checkBounds;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readSigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readUnsigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.valueHeader;
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
+import com.fasterxml.jackson.core.JsonGenerator;
+import java.io.IOException;
 import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -40,11 +45,19 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -65,6 +78,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *   Variant os = v.getField("device").getField("os");
  *   String value = os.getString();
  * }
+ * }</pre>
+ *
+ * <h3>JSON</h3>
+ *
+ * <pre>{@code
+ * Variant v = Variant.parseJson("{\"event\": \"login\", \"device\": {\"os\": \"ios\"}}");
+ * v.get("$.device.os").getString();                    // "ios"
+ * String os = v.get("$.device.os", FieldType.STRING);  // "ios"
+ * Long n = v.tryGet("$.device.os", FieldType.INT64);   // null: not a number
+ * v.toJson();                                          // {"device":{"os":"ios"},"event":"login"}
  * }</pre>
  *
  * <h3>Equality</h3>
@@ -160,6 +183,43 @@ public final class Variant implements Serializable {
     // Validates the header and ensures the encoded value fits within the buffer.
     variant.valueSize();
     return variant;
+  }
+
+  /**
+   * Parses JSON text into a Variant.
+   *
+   * <ul>
+   *   <li>Integers use the smallest of INT8, INT16, INT32 and INT64 that fits.
+   *   <li>Other numbers written without an exponent are exact decimals when they need at most 38
+   *       digits; all remaining numbers (with an exponent, or too many digits) are DOUBLE.
+   *   <li>Strings stay strings; dates and timestamps are not detected.
+   *   <li>Duplicate object keys are an error.
+   * </ul>
+   *
+   * <p>The result is canonical: object fields are sorted by key and the metadata dictionary holds
+   * exactly the keys used, so the same JSON value always produces the same bytes.
+   *
+   * @throws IllegalArgumentException if {@code json} is not valid JSON, contains duplicate object
+   *     keys, unpaired UTF-16 surrogates, or a number that overflows {@code double} range.
+   */
+  public static Variant parseJson(String json) {
+    Objects.requireNonNull(json, "json");
+    return VariantBuilder.parseJson(json);
+  }
+
+  /**
+   * Like {@link #parseJson}, but returns {@code null} instead of throwing when {@code json} is
+   * {@code null} or not valid JSON.
+   */
+  public static @Nullable Variant tryParseJson(@Nullable String json) {
+    if (json == null) {
+      return null;
+    }
+    try {
+      return VariantBuilder.parseJson(json);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -673,6 +733,345 @@ public final class Variant implements Serializable {
     }
     checkBounds(metadata, stringStart + start, end - start);
     return new String(metadata, stringStart + start, end - start, StandardCharsets.UTF_8);
+  }
+
+  /**
+   * Returns the value at a JSON path.
+   *
+   * <p>The path starts with {@code $} (this value), followed by any number of {@code .name}, {@code
+   * ['name']}, {@code ["name"]} or {@code [index]} segments, for example {@code $.device.os} or
+   * {@code $.items[0]['sku.id']}. Inside quoted keys, {@code \\} and the matching quote ({@code \'}
+   * or {@code \"}) may be escaped; other escape sequences are rejected.
+   *
+   * @return the value, or {@code null} if the path does not exist: a missing key, an index out of
+   *     range, or a segment applied to a value of the wrong type. A JSON {@code null} at the path
+   *     is returned as a Variant null (see {@link #isVariantNull()}).
+   * @throws IllegalArgumentException if the path is malformed.
+   */
+  public @Nullable Variant get(String path) {
+    Objects.requireNonNull(path, "path");
+    Variant current = this;
+    for (Object segment : VariantPath.parse(path)) {
+      @Nullable Variant next = null;
+      if (segment instanceof String) {
+        if (basicType(current.header()) == BASIC_TYPE_OBJECT) {
+          next = current.getField((String) segment);
+        }
+      } else {
+        int index = (Integer) segment;
+        if (basicType(current.header()) == BASIC_TYPE_ARRAY && index < current.arraySize()) {
+          next = current.getElement(index);
+        }
+      }
+      if (next == null) {
+        return null;
+      }
+      current = next;
+    }
+    return current;
+  }
+
+  /**
+   * Extracts the value at {@code path} and converts it to a Beam schema type.
+   *
+   * <p>Supported target types: {@code BOOLEAN}, {@code BYTE}, {@code INT16}, {@code INT32}, {@code
+   * INT64}, {@code FLOAT}, {@code DOUBLE}, {@code DECIMAL}, {@code STRING}, {@code BYTES}, {@code
+   * DATETIME} (millisecond precision), and the logical types {@link SqlTypes#DATE}, {@link
+   * SqlTypes#TIME}, {@link SqlTypes#DATETIME}, {@link Timestamp}, {@link MicrosInstant}, {@link
+   * NanosInstant}, {@link SqlTypes#UUID}, {@link FixedPrecisionNumeric}, and {@link
+   * SqlTypes#VARIANT}.
+   *
+   * <p>Integer targets accept any exact numeric (integer or decimal) that has no fractional part
+   * and fits in the target range. {@code STRING} accepts any value; non-strings are returned as
+   * JSON text.
+   *
+   * @return the converted value (the logical type's input type for logical types), or {@code null}
+   *     if the path does not exist or holds Variant null.
+   * @throws IllegalArgumentException if the path is malformed or the value cannot be converted to
+   *     {@code type}.
+   * @throws UnsupportedOperationException if {@code type} is not a supported target type.
+   */
+  @SuppressWarnings("TypeParameterUnusedInFormals")
+  public <T> @Nullable T get(String path, Schema.FieldType type) {
+    Objects.requireNonNull(type, "type");
+    validateTargetType(type);
+    Variant value = get(path);
+    if (value == null || value.isVariantNull()) {
+      return null;
+    }
+    try {
+      @SuppressWarnings("unchecked")
+      T result = (T) value.convertTo(type);
+      return result;
+    } catch (IllegalStateException | ArithmeticException | IllegalArgumentException e) {
+      throw new IllegalArgumentException(
+          String.format("Cannot convert Variant %s at %s to %s", value.getType(), path, type), e);
+    }
+  }
+
+  /**
+   * Like {@link #get(String, Schema.FieldType)}, but returns {@code null} instead of throwing when
+   * the value cannot be converted. A malformed path still throws {@link IllegalArgumentException},
+   * and an unsupported target type still throws {@link UnsupportedOperationException}.
+   */
+  @SuppressWarnings("TypeParameterUnusedInFormals")
+  public <T> @Nullable T tryGet(String path, Schema.FieldType type) {
+    Objects.requireNonNull(type, "type");
+    validateTargetType(type);
+    Variant value = get(path);
+    if (value == null || value.isVariantNull()) {
+      return null;
+    }
+    try {
+      @SuppressWarnings("unchecked")
+      T result = (T) value.convertTo(type);
+      return result;
+    } catch (IllegalStateException | ArithmeticException | IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  private static void validateTargetType(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BOOLEAN:
+      case BYTE:
+      case INT16:
+      case INT32:
+      case INT64:
+      case FLOAT:
+      case DOUBLE:
+      case DECIMAL:
+      case STRING:
+      case BYTES:
+      case DATETIME:
+        return;
+      case LOGICAL_TYPE:
+        String identifier = checkArgumentNotNull(type.getLogicalType()).getIdentifier();
+        if (VariantLogicalType.IDENTIFIER.equals(identifier)
+            || SqlTypes.DATE.getIdentifier().equals(identifier)
+            || SqlTypes.TIME.getIdentifier().equals(identifier)
+            || SqlTypes.DATETIME.getIdentifier().equals(identifier)
+            || Timestamp.IDENTIFIER.equals(identifier)
+            || MicrosInstant.IDENTIFIER.equals(identifier)
+            || NanosInstant.IDENTIFIER.equals(identifier)
+            || SqlTypes.UUID.getIdentifier().equals(identifier)
+            || FixedPrecisionNumeric.IDENTIFIER.equals(identifier)) {
+          return;
+        }
+        throw new UnsupportedOperationException(
+            "Converting a Variant to " + type + " is not supported");
+      default:
+        throw new UnsupportedOperationException(
+            "Converting a Variant to "
+                + type
+                + " is not supported; extract it as SqlTypes.VARIANT instead");
+    }
+  }
+
+  private Object convertTo(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BOOLEAN:
+        return getBoolean();
+      case BYTE:
+        return exactInteger().byteValueExact();
+      case INT16:
+        return exactInteger().shortValueExact();
+      case INT32:
+        return exactInteger().intValueExact();
+      case INT64:
+        return exactInteger().longValueExact();
+      case FLOAT:
+        return getType() == VariantType.FLOAT ? getFloat() : (float) numericAsDouble();
+      case DOUBLE:
+        return numericAsDouble();
+      case DECIMAL:
+        return numericAsDecimal();
+      case STRING:
+        return getType() == VariantType.STRING ? getString() : toJson();
+      case BYTES:
+        return getBinary();
+      case DATETIME:
+        return new org.joda.time.Instant(getTimestamp().toEpochMilli());
+      case LOGICAL_TYPE:
+        return convertToLogicalType(
+            checkArgumentNotNull(type.getLogicalType()).getIdentifier(), type);
+      default:
+        throw new UnsupportedOperationException(
+            "Converting a Variant to "
+                + type
+                + " is not supported; extract it as SqlTypes.VARIANT instead");
+    }
+  }
+
+  private Object convertToLogicalType(String identifier, Schema.FieldType type) {
+    if (VariantLogicalType.IDENTIFIER.equals(identifier)) {
+      return this;
+    } else if (SqlTypes.DATE.getIdentifier().equals(identifier)) {
+      return getDate();
+    } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+      return getTime();
+    } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
+      return getTimestampNtz();
+    } else if (Timestamp.IDENTIFIER.equals(identifier)
+        || MicrosInstant.IDENTIFIER.equals(identifier)
+        || NanosInstant.IDENTIFIER.equals(identifier)) {
+      return getTimestamp();
+    } else if (SqlTypes.UUID.getIdentifier().equals(identifier)) {
+      return getUuid();
+    } else if (FixedPrecisionNumeric.IDENTIFIER.equals(identifier)) {
+      BigDecimal decimal = numericAsDecimal();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof FixedPrecisionNumeric) {
+        return ((FixedPrecisionNumeric) logicalType).toInputType(decimal);
+      }
+      return decimal;
+    }
+    throw new UnsupportedOperationException(
+        "Converting a Variant to " + type + " is not supported");
+  }
+
+  /** Any exact numeric (integer or decimal) with no fractional part. */
+  private BigInteger exactInteger() {
+    return getDecimal().toBigIntegerExact();
+  }
+
+  private BigDecimal numericAsDecimal() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT || type == VariantType.DOUBLE) {
+      double d = getDouble();
+      if (!Double.isFinite(d)) {
+        throw new ArithmeticException("Cannot convert non-finite floating-point value to DECIMAL");
+      }
+      return BigDecimal.valueOf(d);
+    }
+    return getDecimal();
+  }
+
+  private double numericAsDouble() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT || type == VariantType.DOUBLE) {
+      return getDouble();
+    }
+    return getDecimal().doubleValue();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // JSON
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Returns this value as JSON text.
+   *
+   * <p>Object fields are written in key order. Types JSON does not have are written as strings:
+   * DATE, TIME, TIMESTAMP and UUID in ISO-8601 / canonical form (UTC-adjusted timestamps end in
+   * {@code Z}), BINARY as base64, and non-finite FLOAT / DOUBLE values as {@code "NaN"}, {@code
+   * "Infinity"} or {@code "-Infinity"}. Decimals keep their scale, for example {@code 7.50}.
+   */
+  public String toJson() {
+    StringWriter writer = new StringWriter();
+    try (JsonGenerator gen = VariantBuilder.JSON_FACTORY.createGenerator(writer)) {
+      writeJson(gen);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return writer.toString();
+  }
+
+  private void writeJson(JsonGenerator gen) throws IOException {
+    VariantType type = getType();
+    switch (type) {
+      case NULL:
+        gen.writeNull();
+        break;
+      case BOOLEAN:
+        gen.writeBoolean(getBoolean());
+        break;
+      case INT8:
+      case INT16:
+      case INT32:
+      case INT64:
+        gen.writeNumber(getLong());
+        break;
+      case FLOAT:
+        {
+          float f = getFloat();
+          if (Float.isFinite(f)) {
+            gen.writeNumber(f);
+          } else {
+            gen.writeString(Float.toString(f));
+          }
+          break;
+        }
+      case DOUBLE:
+        {
+          double d = getDouble();
+          if (Double.isFinite(d)) {
+            gen.writeNumber(d);
+          } else {
+            gen.writeString(Double.toString(d));
+          }
+          break;
+        }
+      case DECIMAL4:
+      case DECIMAL8:
+      case DECIMAL16:
+        gen.writeNumber(getDecimal().toPlainString());
+        break;
+      case STRING:
+        gen.writeString(getString());
+        break;
+      case BINARY:
+        gen.writeString(Base64.getEncoder().encodeToString(getBinary()));
+        break;
+      case DATE:
+        gen.writeString(getDate().toString());
+        break;
+      case TIMESTAMP:
+      case TIMESTAMP_NANOS:
+        gen.writeString(getTimestamp().toString());
+        break;
+      case TIMESTAMP_NTZ:
+      case TIMESTAMP_NTZ_NANOS:
+        {
+          LocalDateTime dt = getTimestampNtz();
+          gen.writeString(
+              dt.getSecond() == 0 && dt.getNano() == 0 ? dt.toString() + ":00" : dt.toString());
+          break;
+        }
+      case TIME:
+        {
+          LocalTime t = getTime();
+          gen.writeString(
+              t.getSecond() == 0 && t.getNano() == 0 ? t.toString() + ":00" : t.toString());
+          break;
+        }
+      case UUID:
+        gen.writeString(getUuid().toString());
+        break;
+      case OBJECT:
+        {
+          ContainerLayout layout = objectLayout();
+          gen.writeStartObject();
+          for (int i = 0; i < layout.numElements; i++) {
+            gen.writeFieldName(metadataKey(layout.fieldId(i)));
+            layout.child(i).writeJson(gen);
+          }
+          gen.writeEndObject();
+          break;
+        }
+      case ARRAY:
+        {
+          ContainerLayout layout = arrayLayout();
+          gen.writeStartArray();
+          for (int i = 0; i < layout.numElements; i++) {
+            layout.child(i).writeJson(gen);
+          }
+          gen.writeEndArray();
+          break;
+        }
+      default:
+        throw new IllegalStateException("Unhandled Variant type " + type);
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
