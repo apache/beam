@@ -17,20 +17,21 @@ package spannerio
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
-
-	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/sdf"
-	"github.com/apache/beam/sdks/v2/go/pkg/beam/io/rtrackers/offsetrange"
 
 	"cloud.google.com/go/spanner"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/register"
-	"google.golang.org/api/iterator"
 )
 
 func init() {
-	register.DoFn4x1[context.Context, *sdf.LockRTracker, partitionedRead, func(beam.X), error]((*readBatchFn)(nil))
+	register.DoFn3x1[context.Context, partitionedRead, func(beam.X), error]((*readBatchFn)(nil))
 	register.Emitter1[beam.X]()
+	// The Spanner types held by partitionedRead have no exported fields, so the
+	// default coder would silently drop their contents.
+	beam.RegisterCoder(reflect.TypeOf(partitionedRead{}), encodePartitionedRead, decodePartitionedRead)
 }
 
 type readBatchFn struct {
@@ -52,10 +53,11 @@ func readBatch(s beam.Scope, db string, query string, t reflect.Type, options qu
 
 	s = s.Scope("spannerio.ReadBatch")
 
+	// Redistribute so that partitions can be read in parallel.
 	return beam.ParDo(
 		s,
 		newReadBatchFn(db, t, options),
-		partitions,
+		beam.Reshuffle(s, partitions),
 		beam.TypeDefinition{Var: beam.XType, T: t},
 	)
 }
@@ -64,84 +66,14 @@ func (f *readBatchFn) Setup(ctx context.Context) error {
 	return f.spannerFn.Setup(ctx)
 }
 
-// CreateInitialRestriction creates an offset range restriction representing
-// the number of rows in the partition..
-func (f *readBatchFn) CreateInitialRestriction(read partitionedRead) offsetrange.Restriction {
-	txn := f.client.BatchReadOnlyTransactionFromID(read.BatchTransactionId)
-	iter := txn.Execute(context.Background(), read.Partition)
-	defer iter.Stop()
-
-	return offsetrange.Restriction{
-		Start: 0,
-		End:   iter.RowCount,
-	}
-}
-
-const (
-	blockSize = 10000
-	tooSmall  = 100
-)
-
-// SplitRestriction splits each file restriction into blocks of a predetermined
-// size, with some checks to avoid having small remainders.
-func (f *readBatchFn) SplitRestriction(_ partitionedRead, rest offsetrange.Restriction) []offsetrange.Restriction {
-	splits := rest.SizedSplits(blockSize)
-	numSplits := len(splits)
-	if numSplits > 1 {
-		last := splits[numSplits-1]
-		if last.End-last.Start <= tooSmall {
-			// Last restriction is too small, so merge it with previous one.
-			splits[numSplits-2].End = last.End
-			splits = splits[:numSplits-1]
-		}
-	}
-	return splits
-}
-
-// RestrictionSize returns the size of each restriction as its range.
-func (f *readBatchFn) RestrictionSize(_ partitionedRead, rest offsetrange.Restriction) float64 {
-	return rest.Size()
-}
-
-// CreateTracker creates sdf.LockRTrackers wrapping offsetRange.Trackers for
-// each restriction.
-func (f *readBatchFn) CreateTracker(rest offsetrange.Restriction) *sdf.LockRTracker {
-	return sdf.NewLockRTracker(offsetrange.NewTracker(rest))
-}
-
 func (f *readBatchFn) Teardown() {
 	f.spannerFn.Teardown()
 }
 
-func (f *readBatchFn) ProcessElement(ctx context.Context, rt *sdf.LockRTracker, read partitionedRead, emit func(beam.X)) error {
-	rest := rt.GetRestriction().(offsetrange.Restriction)
-
+func (f *readBatchFn) ProcessElement(ctx context.Context, read partitionedRead, emit func(beam.X)) error {
 	txn := f.client.BatchReadOnlyTransactionFromID(read.BatchTransactionId)
-	iter := txn.Execute(ctx, read.Partition)
-	defer iter.Stop()
 
-	index := int64(0)
-	for {
-		if index == rest.Start {
-			break
-		}
-
-		_, err := iter.Next()
-		if err == iterator.Done {
-			break
-		} else if err != nil {
-			return err
-		}
-	}
-
-	for rt.TryClaim(index) {
-		row, err := iter.Next()
-		if err == iterator.Done {
-			break
-		} else if err != nil {
-			return err
-		}
-
+	return txn.Execute(ctx, read.Partition).Do(func(row *spanner.Row) error {
 		val := reflect.New(f.Type.T).Interface() // val : *T
 
 		if err := row.ToStruct(val); err != nil {
@@ -149,15 +81,14 @@ func (f *readBatchFn) ProcessElement(ctx context.Context, rt *sdf.LockRTracker, 
 		}
 
 		emit(reflect.ValueOf(val).Elem().Interface()) // emit(*val)
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // partitionedRead holds relevant partition information to support partitioned reading from Spanner.
 type partitionedRead struct {
-	BatchTransactionId spanner.BatchReadOnlyTransactionID `json:"batchTransactionId"` // The Spanner Batch Transaction Id
-	Partition          *spanner.Partition                 `json:"partition"`          // The Spanner Partition to read from
+	BatchTransactionId spanner.BatchReadOnlyTransactionID // The Spanner Batch Transaction Id
+	Partition          *spanner.Partition                 // The Spanner Partition to read from
 }
 
 // newPartitionedRead constructs a new PartitionedRead.
@@ -166,4 +97,41 @@ func newPartitionedRead(batchTransactionId spanner.BatchReadOnlyTransactionID, p
 		BatchTransactionId: batchTransactionId,
 		Partition:          partition,
 	}
+}
+
+// encodedPartitionedRead is the wire form of partitionedRead.
+type encodedPartitionedRead struct {
+	BatchTransactionId []byte `json:"batchTransactionId"`
+	Partition          []byte `json:"partition"`
+}
+
+func encodePartitionedRead(read partitionedRead) ([]byte, error) {
+	tid, err := read.BatchTransactionId.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode Spanner batch transaction id: %w", err)
+	}
+
+	partition, err := read.Partition.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode Spanner partition: %w", err)
+	}
+
+	return json.Marshal(encodedPartitionedRead{BatchTransactionId: tid, Partition: partition})
+}
+
+func decodePartitionedRead(data []byte) (partitionedRead, error) {
+	var encoded encodedPartitionedRead
+	if err := json.Unmarshal(data, &encoded); err != nil {
+		return partitionedRead{}, fmt.Errorf("failed to decode partitioned read: %w", err)
+	}
+
+	read := partitionedRead{Partition: &spanner.Partition{}}
+	if err := read.BatchTransactionId.UnmarshalBinary(encoded.BatchTransactionId); err != nil {
+		return partitionedRead{}, fmt.Errorf("failed to decode Spanner batch transaction id: %w", err)
+	}
+	if err := read.Partition.UnmarshalBinary(encoded.Partition); err != nil {
+		return partitionedRead{}, fmt.Errorf("failed to decode Spanner partition: %w", err)
+	}
+
+	return read, nil
 }
