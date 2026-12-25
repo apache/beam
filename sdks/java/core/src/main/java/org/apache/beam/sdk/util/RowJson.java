@@ -66,6 +66,8 @@ import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.Schema.TypeName;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.variant.Variant;
+import org.apache.beam.sdk.schemas.variant.VariantJson;
 import org.apache.beam.sdk.util.RowJsonValueExtractors.ValueExtractor;
 import org.apache.beam.sdk.values.Row;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -87,6 +89,8 @@ import org.joda.time.ReadableInstant;
  *   <li>{@link Schema.TypeName#STRING}
  *   <li>{@link Schema.TypeName#DECIMAL}
  *   <li>{@link Schema.TypeName#DATETIME}
+ *   <li>{@link org.apache.beam.sdk.schemas.logicaltypes.SqlTypes#VARIANT}, which maps to an
+ *       arbitrary JSON value (object, array or primitive)
  * </ul>
  */
 @SuppressWarnings({
@@ -100,7 +104,8 @@ public class RowJson {
       ImmutableSet.of(
           SqlTypes.DATE.getIdentifier(),
           SqlTypes.TIME.getIdentifier(),
-          SqlTypes.DATETIME.getIdentifier());
+          SqlTypes.DATETIME.getIdentifier(),
+          SqlTypes.VARIANT.getIdentifier());
 
   /**
    * Throws {@link UnsupportedRowJsonException} if {@code schema} contains an unsupported field
@@ -323,6 +328,13 @@ public class RowJson {
             value =
                 extractWithExtractor(
                     fieldName, typeName, jsonParser, context, LOCAL_DATETIME_EXTRACTOR);
+          } else if (SqlTypes.VARIANT.getIdentifier().equals(identifier)) {
+            try {
+              return VariantJson.fromJsonParser(jsonParser);
+            } catch (IllegalArgumentException e) {
+              throw new UnsupportedRowJsonException(
+                  "Error parsing Variant field '" + fieldName + "': " + e.getMessage(), e);
+            }
           } else {
             value =
                 logicalType.toInputType(
@@ -630,6 +642,9 @@ public class RowJson {
             gen.writeString(((LocalTime) value).toString()); // ISO 8601 format
           } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
             gen.writeString(((LocalDateTime) value).toString()); // ISO 8601 format
+          } else if (SqlTypes.VARIANT.getIdentifier().equals(identifier)) {
+            // Written as nested JSON, not as a string.
+            gen.writeRawValue(((Variant) value).toJson());
           } else {
             writeValue(gen, logicalType.getBaseType(), logicalType.toBaseType(value));
           }
