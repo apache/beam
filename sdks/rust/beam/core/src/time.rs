@@ -159,12 +159,12 @@ impl Coder<Instant> for VarIntCoder {
         Coder::<i64>::urn(self)
     }
 
-    fn encode(&self, value: &Instant, writer: &mut Vec<u8>, cx: Context) -> Result<(), CoderError> {
-        Coder::<i64>::encode(self, &value.0, writer, cx)
+    fn encode(&self, value: &Instant, output: &mut Vec<u8>, cx: Context) -> Result<(), CoderError> {
+        Coder::<i64>::encode(self, &value.0, output, cx)
     }
 
-    fn decode(&self, reader: &mut &[u8], cx: Context) -> Result<Instant, CoderError> {
-        Coder::<i64>::decode(self, reader, cx).map(Instant)
+    fn decode(&self, input: &mut &[u8], cx: Context) -> Result<Instant, CoderError> {
+        Coder::<i64>::decode(self, input, cx).map(Instant)
     }
 }
 
@@ -176,16 +176,16 @@ impl DefaultCoder for Instant {
         VarIntCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        self.0.encode_element(writer)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        self.0.encode_element(output)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        i64::decode_element(reader).map(Self)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        i64::decode_element(input).map(Self)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        i64::skip_nested(reader)
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        i64::skip_nested(input)
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {

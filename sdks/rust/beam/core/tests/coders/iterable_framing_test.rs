@@ -551,8 +551,8 @@ fn slice_growing_decoder_is_rejected() {
     assert!(
         format_message(decode_iterable_with_state(
             &mut &1i32.to_be_bytes()[..],
-            |r| {
-                *r = &[0u8; 8];
+            |i| {
+                *i = &[0u8; 8];
                 Ok(())
             },
             None
@@ -566,22 +566,22 @@ fn chunked_bytes_elements_stay_nested_in_whole_stream_context() {
     let mut chunked_bytes = chunked_prefix(&[1]);
     chunked_bytes.extend_from_slice(b"\x02ab\x01\x03cde\x00");
     let bytes_coder = IterableCoder::new(BytesCoder);
-    let mut r = chunked_bytes.as_slice();
+    let mut input = chunked_bytes.as_slice();
     assert_eq!(
-        Coder::<Vec<Vec<u8>>>::decode(&bytes_coder, &mut r, Context::WholeStream).unwrap(),
+        Coder::<Vec<Vec<u8>>>::decode(&bytes_coder, &mut input, Context::WholeStream).unwrap(),
         vec![b"ab".to_vec(), b"cde".to_vec()]
     );
-    assert!(r.is_empty());
+    assert!(input.is_empty());
 
-    let mut r = chunked_bytes.as_slice();
+    let mut input = chunked_bytes.as_slice();
     assert_eq!(
-        Coder::<BeamIterable<Vec<u8>>>::decode(&bytes_coder, &mut r, Context::WholeStream)
+        Coder::<BeamIterable<Vec<u8>>>::decode(&bytes_coder, &mut input, Context::WholeStream)
             .unwrap()
             .into_vec()
             .unwrap(),
         vec![b"ab".to_vec(), b"cde".to_vec()]
     );
-    assert!(r.is_empty());
+    assert!(input.is_empty());
 }
 
 #[test]
