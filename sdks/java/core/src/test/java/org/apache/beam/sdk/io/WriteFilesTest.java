@@ -896,6 +896,40 @@ public class WriteFilesTest {
     return total;
   }
 
+  @Test
+  @Category({NeedsRunner.class, UsesUnboundedPCollections.class, UsesTestStream.class})
+  public void testAutoShardedWritesPreserveSeparatePanes() throws IOException {
+    WriteOptions options = TestPipeline.testingPipelineOptions().as(WriteOptions.class);
+    options.setTestFlag("test_value");
+    Pipeline pipeline = TestPipeline.create(options);
+    Instant start = new Instant(0);
+    TestStream<String> input =
+        TestStream.create(StringUtf8Coder.of())
+            .advanceWatermarkTo(start)
+            .addElements("first")
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(1)))
+            .addElements("second")
+            .advanceWatermarkToInfinity();
+    SimpleSink<Void> sink =
+        SimpleSink.makeSimpleSink(
+            getBaseOutputDirectory(), "file", "-P-SS-of-NN", ".test", Compression.UNCOMPRESSED);
+
+    pipeline
+        .apply(input)
+        .apply(
+            Window.<String>into(FixedWindows.of(Duration.standardMinutes(1)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply(WriteFiles.to(sink).withWindowedWrites().withAutoSharding().withBatchSize(1))
+        .getPerDestinationOutputFilenames()
+        .apply(new VerifyFilesExist<>());
+    pipeline.run().waitUntilFinish();
+
+    checkFileContents(
+        getBaseOutputFilename(), Arrays.asList("first", "second"), Optional.absent(), false);
+  }
+
   /** Test a WriteFiles transform with an empty PCollection. */
   @Test
   @Category(NeedsRunner.class)

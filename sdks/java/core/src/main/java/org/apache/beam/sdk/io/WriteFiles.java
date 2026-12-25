@@ -1547,7 +1547,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
       // on the indexing within a bundle.
       // "GroupByKey" matches the default name this step has always had (update compatibility).
       return groupTempFilesByDestination(
-          tempFiles, destinationCoder, fileResultCoder, "GroupByKey", /* stampFiringPane= */ false);
+          tempFiles, destinationCoder, fileResultCoder, "GroupByKey", /* stampFiringPane= */ true);
     }
   }
 
