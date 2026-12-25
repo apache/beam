@@ -150,7 +150,7 @@ def _abort_delegated_data_batcher(batcher):
 
   Classic ``MutationsBatcher`` delegates to
   ``table._table_impl.mutations_batcher()``. That inner batcher registers
-  ``atexit._on_exit``, runs a flush timer, and holds pending mutations in
+  ``_on_exit`` with ``atexit``, runs a flush timer, and holds pending mutations in
   ``_staged_entries``. Its ``close()`` always flushes (``MutateRows``), so
   aborted-bundle teardown cannot call it. Discard staged rows, stop the
   timer, unregister ``atexit``, and shut down executor threads without
