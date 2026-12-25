@@ -1,5 +1,7 @@
 ---
 title: "Beam Security"
+aliases:
+  - /security/CVE-2026-146782/
 ---
 <!--
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -98,5 +100,16 @@ Before reporting a possible security vulnerability, please review this page to c
 `security@apache.org`. This is a non-public list that will reach the Beam PMC.
 
 ## Known Security Issues
+
+### CVE-2026-146782
+
+**Apache Beam ElasticsearchIO: Java SDK ElasticsearchIO bulk request injection**
+
+* **Severity**: Moderate
+* **Affected versions**: Apache Beam Java SDK ElasticsearchIO (`org.apache.beam:beam-sdks-java-io-elasticsearch`) 0.5.0 before 2.79.0
+* **Description**: `ElasticsearchIO.write()` and `ElasticsearchIO.docToBulk()` interpolated input elements directly into Elasticsearch newline-delimited `_bulk` API requests and JSON action wrappers without validating that each element is a single JSON object or neutralizing raw line breaks (CRLF injection). In pipelines that forward untrusted, unvalidated strings without compact JSON re-serialization or line splitting, an attacker controlling input elements can inject arbitrary `_bulk` actions or break out of JSON wrappers within the permissions of the pipeline's Elasticsearch credentials. Only Java SDK `ElasticsearchIO` write transforms (`ElasticsearchIO.write()` and `ElasticsearchIO.docToBulk()`) are affected; `ElasticsearchIO.read()`, other Beam Java modules and connectors, and other Beam SDKs are not affected.
+* **Mitigation**: Upgrade `org.apache.beam:beam-sdks-java-io-elasticsearch` to Apache Beam 2.79.0 or later. If an immediate upgrade is not possible, validate and serialize each input element as a compact (single-line) RFC 8259 JSON object with no trailing tokens before passing it to `ElasticsearchIO.write()` or `ElasticsearchIO.docToBulk()`, and restrict the pipeline's Elasticsearch credentials to least-privilege index permissions.
+* **Credit**: Mohammad Sheeban (GitHub: dark-argus)
+* **References**: [CVE-2026-146782](https://www.cve.org/CVERecord?id=CVE-2026-146782)
 
 For security issues in old Beam versions, see [archive](/security/archive/).

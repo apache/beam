@@ -20,6 +20,7 @@ import glob
 import json
 import logging
 import os
+import pathlib
 import re
 import shutil
 import tempfile
@@ -423,6 +424,20 @@ class TestParquet(unittest.TestCase):
             | Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
+  def test_schema_read_write_with_pathlike(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = pathlib.Path(tmp_dirname) / 'tmp_filename'
+      rows = [beam.Row(a=1, b='x'), beam.Row(a=2, b='y')]
+      stable_repr = lambda row: json.dumps(row._asdict())
+      with TestPipeline() as p:
+        _ = p | Create(rows) | WriteToParquet(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | ReadFromParquet(path.with_name(path.name + '*'), as_rows=True)
+            | Map(stable_repr))
+        assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
   def test_schema_read_timestamp_and_date_columns(self):
     with TemporaryDirectory() as tmp_dirname:
       path = os.path.join(tmp_dirname, 'tmp_filename')
@@ -498,8 +513,10 @@ class TestParquet(unittest.TestCase):
       dst = os.path.join(tmp_dirname, 'dst')
       pq.write_table(table, src)
       with TestPipeline() as p:
-        _ = p | ReadFromParquet(src, as_rows=True) | WriteToParquet(dst)
-      written = pq.read_table(glob.glob(dst + '*')[0])
+        _ = (
+            p | ReadFromParquet(src, as_rows=True)
+            | WriteToParquet(dst, num_shards=1, shard_name_template=''))
+      written = pq.read_table(dst)
       self.assertEqual(
           written.schema.types,
           [
@@ -531,8 +548,10 @@ class TestParquet(unittest.TestCase):
       dst = os.path.join(tmp_dirname, 'dst')
       pq.write_table(table, src)
       with TestPipeline() as p:
-        _ = p | ReadFromParquet(src, as_rows=True) | WriteToParquet(dst)
-      written = pq.read_table(glob.glob(dst + '*')[0])
+        _ = (
+            p | ReadFromParquet(src, as_rows=True)
+            | WriteToParquet(dst, num_shards=1, shard_name_template=''))
+      written = pq.read_table(dst)
       self.assertEqual(written.to_pydict(), table.to_pydict())
 
   def test_schema_read_rejects_sub_microsecond_timestamps(self):
