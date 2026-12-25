@@ -39,8 +39,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.beam.fn.harness.Cache.Shrinkable;
+import org.apache.beam.runners.core.cache.TieredCachePolicy;
+import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.SdkHarnessOptions;
 import org.apache.beam.sdk.util.Weighted;
@@ -57,6 +61,19 @@ import org.slf4j.LoggerFactory;
 /** Utility methods used to instantiate and operate over cache instances. */
 public final class Caches {
   private static final Logger LOG = LoggerFactory.getLogger(Caches.class);
+
+  /**
+   * Opt-in experiment enabling the non-segmented {@link TieredHarnessCache} backend in {@link
+   * #fromOptions(PipelineOptions)} (default off; Guava remains the default).
+   */
+  public static final String ENABLE_TIERED_CACHE_EXPERIMENT = "enable_fn_harness_tiered_cache";
+
+  static final String TIERED_CACHE_LARGE_ENTRY_BYTES_EXPERIMENT =
+      "fn_harness_tiered_cache_large_entry_bytes";
+  static final String TIERED_CACHE_SMALL_PROTECT_PERCENT_EXPERIMENT =
+      "fn_harness_tiered_cache_small_protect_pct";
+  static final String TIERED_CACHE_FIXED_BONUS_BYTES_EXPERIMENT =
+      "fn_harness_tiered_cache_fixed_bonus_bytes";
 
   /**
    * Object sizes will always be rounded up to the next multiple of {@code 2^WEIGHT_RATIO} when
@@ -313,8 +330,31 @@ public final class Caches {
             || Long.highestOneBit(oldSize) != Long.highestOneBit(newSize));
   }
 
+  /** Internal storage backend shared by {@link SubCache} and {@link ClearableCache}. */
+  interface BackingCache {
+    @Nullable
+    Object peek(CompositeKey key);
+
+    @Nullable
+    Object computeIfAbsent(CompositeKey key, Supplier<Object> loader, @Nullable KeyTracker tracker);
+
+    void put(CompositeKey key, Object value, @Nullable KeyTracker tracker);
+
+    void remove(CompositeKey key);
+
+    void invalidateAll(Iterable<CompositeKey> keys);
+
+    boolean canStoreEntries();
+
+    long maxWeightInBytes();
+
+    long estimatedWeightInBytes();
+
+    String describeStats();
+  }
+
   /** Reference-counted set of live keys owned by a {@link ClearableCache}. */
-  private static final class KeyTracker {
+  static final class KeyTracker {
     private static final Integer ONE = 1;
 
     private final ConcurrentHashMap<CompositeKey, Integer> counts = new ConcurrentHashMap<>();
@@ -364,14 +404,14 @@ public final class Caches {
       tracker.counts.computeIfPresent(key, (unused, count) -> count > 1 ? count - 1 : null);
     }
 
-    void clear(com.google.common.cache.Cache<CompositeKey, CacheEntry> cache) {
-      // Advance the epoch before reading counts.keySet() so ShrinkOnEviction.onRemoval can detect
+    void clear(BackingCache cache) {
+      // Advance the epoch before reading counts.keySet() so shrink-on-eviction paths can detect
       // concurrent clear() and refuse to resurrect a shrunk entry from an earlier epoch.
       clearEpoch.incrementAndGet();
       if (!counts.isEmpty()) {
-        // Invalidating iterates the weakly consistent KeySetView; ShrinkOnEviction.onRemoval
-        // decrements each explicitly removed key from counts, preserving any concurrent inserts
-        // not yet reached by invalidateAll.
+        // Invalidating iterates the weakly consistent KeySetView; entry removal decrements each
+        // explicitly removed key from counts, preserving any concurrent inserts not yet reached by
+        // invalidateAll.
         cache.invalidateAll(counts.keySet());
       }
     }
@@ -483,8 +523,57 @@ public final class Caches {
    * parameters within {@link SdkHarnessOptions}.
    */
   public static <K, V> Cache<K, V> fromOptions(PipelineOptions options) {
-    return forMaximumBytes(
-        ((long) options.as(SdkHarnessOptions.class).getMaxCacheMemoryUsageMb()) << 20);
+    long maxBytes = ((long) options.as(SdkHarnessOptions.class).getMaxCacheMemoryUsageMb()) << 20;
+    if (ExperimentalOptions.hasExperiment(options, ENABLE_TIERED_CACHE_EXPERIMENT)) {
+      long largeEntryThresholdBytes =
+          parseLongExperiment(
+              options,
+              TIERED_CACHE_LARGE_ENTRY_BYTES_EXPERIMENT,
+              TieredHarnessCache.DEFAULT_LARGE_ENTRY_THRESHOLD_BYTES);
+      int smallProtectPercent =
+          (int)
+              Math.max(
+                  0L,
+                  Math.min(
+                      Integer.MAX_VALUE,
+                      parseLongExperiment(
+                          options,
+                          TIERED_CACHE_SMALL_PROTECT_PERCENT_EXPERIMENT,
+                          TieredHarnessCache.DEFAULT_SMALL_PROTECT_PERCENT)));
+      long fixedBonusBytes =
+          parseLongExperiment(
+              options,
+              TIERED_CACHE_FIXED_BONUS_BYTES_EXPERIMENT,
+              TieredHarnessCache.ADAPTIVE_BONUS);
+      return forMaximumBytesTiered(
+          maxBytes, largeEntryThresholdBytes, smallProtectPercent, fixedBonusBytes);
+    }
+    return forMaximumBytes(maxBytes);
+  }
+
+  private static long parseLongExperiment(
+      PipelineOptions options, String experiment, long defaultValue) {
+    List<String> experiments = options.as(ExperimentalOptions.class).getExperiments();
+    if (experiments == null) {
+      return defaultValue;
+    }
+    String prefix = experiment + "=";
+    for (String entry : experiments) {
+      if (entry != null && entry.startsWith(prefix)) {
+        String raw = entry.substring(prefix.length());
+        try {
+          return Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+          LOG.warn(
+              "Ignoring invalid value '{}' for experiment {}; using default {}.",
+              raw,
+              experiment,
+              defaultValue);
+          return defaultValue;
+        }
+      }
+    }
+    return defaultValue;
   }
 
   /**
@@ -500,12 +589,7 @@ public final class Caches {
    */
   public static <K, V> Cache<K, V> subCache(Cache<?, ?> cache, Object keyPrefix) {
     SubCache<?, ?> subCache = requireSubCache(cache);
-    return new SubCache<>(
-        subCache.cache,
-        subCache.keyPrefix.subKey(keyPrefix),
-        subCache.maxWeightInBytes,
-        subCache.weightInBytes,
-        subCache.tracker);
+    return new SubCache<>(subCache.backing, subCache.keyPrefix.subKey(keyPrefix), subCache.tracker);
   }
 
   /**
@@ -523,10 +607,8 @@ public final class Caches {
       Cache<?, ?> cache, Object keyPrefix, Object... additionalKeyPrefix) {
     SubCache<?, ?> subCache = requireSubCache(cache);
     return new SubCache<>(
-        subCache.cache,
+        subCache.backing,
         subCache.keyPrefix.subKey(keyPrefix, additionalKeyPrefix),
-        subCache.maxWeightInBytes,
-        subCache.weightInBytes,
         subCache.tracker);
   }
 
@@ -542,7 +624,54 @@ public final class Caches {
 
   @VisibleForTesting
   static long estimatedWeightInBytes(Cache<?, ?> cache) {
-    return requireSubCache(cache).weightInBytes.sum();
+    return requireSubCache(cache).backing.estimatedWeightInBytes();
+  }
+
+  @VisibleForTesting
+  static @Nullable TieredHarnessCache getTieredBackendForTesting(Cache<?, ?> cache) {
+    BackingCache backing = requireSubCache(cache).backing;
+    return backing instanceof TieredHarnessCache ? (TieredHarnessCache) backing : null;
+  }
+
+  @VisibleForTesting
+  static <K, V> Cache<K, V> forMaximumBytesTiered(long maximumBytes) {
+    return forMaximumBytesTiered(
+        maximumBytes,
+        TieredHarnessCache.DEFAULT_LARGE_ENTRY_THRESHOLD_BYTES,
+        TieredHarnessCache.DEFAULT_SMALL_PROTECT_PERCENT,
+        TieredHarnessCache.ADAPTIVE_BONUS);
+  }
+
+  @VisibleForTesting
+  static <K, V> Cache<K, V> forMaximumBytesTiered(
+      long maximumBytes,
+      long largeEntryThresholdBytes,
+      int smallProtectPercent,
+      long fixedBonusBytes) {
+    return forMaximumBytesTiered(
+        maximumBytes,
+        largeEntryThresholdBytes,
+        smallProtectPercent,
+        fixedBonusBytes,
+        System::nanoTime);
+  }
+
+  @VisibleForTesting
+  static <K, V> Cache<K, V> forMaximumBytesTiered(
+      long maximumBytes,
+      long largeEntryThresholdBytes,
+      int smallProtectPercent,
+      long fixedBonusBytes,
+      LongSupplier nanoClock) {
+    return new SubCache<>(
+        new TieredHarnessCache(
+            maximumBytes,
+            largeEntryThresholdBytes,
+            smallProtectPercent,
+            fixedBonusBytes,
+            nanoClock),
+        CompositeKeyPrefix.ROOT,
+        null);
   }
 
   @VisibleForTesting
@@ -551,7 +680,7 @@ public final class Caches {
     // We specifically use Guava cache since it allows for recursive computeIfAbsent calls
     // preventing deadlock from occurring when a loading function mutates the underlying cache
     LongAdder weightInBytes = new LongAdder();
-    return new SubCache<>(
+    com.google.common.cache.Cache<CompositeKey, CacheEntry> guavaCache =
         new ShrinkOnEviction(
                 CacheBuilder.newBuilder()
                     .maximumWeight(maximumBytes >> WEIGHT_RATIO)
@@ -599,11 +728,103 @@ public final class Caches {
                     .concurrencyLevel(1)
                     .recordStats(),
                 weightInBytes)
-            .getCache(),
+            .getCache();
+    return new SubCache<>(
+        new GuavaBackingCache(guavaCache, maximumBytes, weightInBytes),
         CompositeKeyPrefix.ROOT,
-        maximumBytes,
-        weightInBytes,
         null);
+  }
+
+  private static final class GuavaBackingCache implements BackingCache {
+    private final com.google.common.cache.Cache<CompositeKey, CacheEntry> cache;
+    private final long maxWeightInBytes;
+    private final LongAdder weightInBytes;
+
+    GuavaBackingCache(
+        com.google.common.cache.Cache<CompositeKey, CacheEntry> cache,
+        long maxWeightInBytes,
+        LongAdder weightInBytes) {
+      this.cache = cache;
+      this.maxWeightInBytes = maxWeightInBytes;
+      this.weightInBytes = weightInBytes;
+    }
+
+    @Override
+    public @Nullable Object peek(CompositeKey key) {
+      @Nullable CacheEntry entry = cache.getIfPresent(key);
+      return entry == null ? null : entry.value;
+    }
+
+    @Override
+    public @Nullable Object computeIfAbsent(
+        CompositeKey key, Supplier<Object> loader, @Nullable KeyTracker tracker) {
+      try {
+        return cache.get(
+                key,
+                () -> {
+                  Object loaded = checkNotNull(loader.get());
+                  long epoch = tracker == null ? 0L : tracker.currentEpoch();
+                  CacheEntry entry = addWeightedValue(key, loaded, weightInBytes, tracker, epoch);
+                  if (tracker != null) {
+                    try {
+                      tracker.increment(key);
+                    } catch (Throwable t) {
+                      weightInBytes.add(-entry.trackedBytes);
+                      throw t;
+                    }
+                  }
+                  return entry;
+                })
+            .value;
+      } catch (ExecutionException e) {
+        throw new RuntimeException(e);
+      }
+    }
+
+    @Override
+    public void put(CompositeKey key, Object value, @Nullable KeyTracker tracker) {
+      long epoch = tracker == null ? 0L : tracker.currentEpoch();
+      putEntry(cache, key, value, weightInBytes, tracker, epoch, false);
+    }
+
+    @Override
+    public void remove(CompositeKey key) {
+      cache.invalidate(key);
+    }
+
+    @Override
+    public void invalidateAll(Iterable<CompositeKey> keys) {
+      cache.invalidateAll(keys);
+    }
+
+    @Override
+    public boolean canStoreEntries() {
+      return (maxWeightInBytes >> WEIGHT_RATIO) > 0;
+    }
+
+    @Override
+    public long maxWeightInBytes() {
+      return maxWeightInBytes;
+    }
+
+    @Override
+    public long estimatedWeightInBytes() {
+      return weightInBytes.sum();
+    }
+
+    @Override
+    public String describeStats() {
+      CacheStats stats = cache.stats();
+      return String.format(
+          "used/max %d/%d MB, hit %.2f%%, lookups %d, avg load time %.0f ns, loads %d, evictions %d",
+          weightInBytes.longValue() >> 20,
+          maxWeightInBytes >> 20,
+          stats.hitRate() * 100.,
+          stats.requestCount(),
+          stats.averageLoadPenalty(),
+          stats.loadCount(),
+          stats.evictionCount());
+    }
   }
 
   private static CacheEntry addWeightedValue(
@@ -692,89 +913,43 @@ public final class Caches {
    * specified prefixes.
    */
   private static class SubCache<K, V> implements Cache<K, V> {
-    private final com.google.common.cache.Cache<CompositeKey, CacheEntry> cache;
+    private final BackingCache backing;
     private final CompositeKeyPrefix keyPrefix;
-    private final long maxWeightInBytes;
-    private final LongAdder weightInBytes;
     private final @Nullable KeyTracker tracker;
 
-    SubCache(
-        com.google.common.cache.Cache<CompositeKey, CacheEntry> cache,
-        CompositeKeyPrefix keyPrefix,
-        long maxWeightInBytes,
-        LongAdder weightInBytes,
-        @Nullable KeyTracker tracker) {
-      this.cache = cache;
+    SubCache(BackingCache backing, CompositeKeyPrefix keyPrefix, @Nullable KeyTracker tracker) {
+      this.backing = backing;
       this.keyPrefix = keyPrefix;
-      this.maxWeightInBytes = maxWeightInBytes;
-      this.weightInBytes = weightInBytes;
       this.tracker = tracker;
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public @Nullable V peek(K key) {
-      @Nullable CacheEntry entry = cache.getIfPresent(keyPrefix.valueKey(key));
-      if (entry == null) {
-        return null;
-      }
-      return (V) entry.value;
+      return (V) backing.peek(keyPrefix.valueKey(key));
     }
 
     @Override
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings({"unchecked", "nullness"})
     public V computeIfAbsent(K key, Function<K, V> loadingFunction) {
       CompositeKey compositeKey = keyPrefix.valueKey(key);
-      try {
-        return (V)
-            cache.get(
-                    compositeKey,
-                    () -> {
-                      Object loaded = checkNotNull(loadingFunction.apply(key));
-                      long epoch = tracker == null ? 0L : tracker.currentEpoch();
-                      CacheEntry entry =
-                          addWeightedValue(compositeKey, loaded, weightInBytes, tracker, epoch);
-                      if (tracker != null) {
-                        try {
-                          tracker.increment(compositeKey);
-                        } catch (Throwable t) {
-                          weightInBytes.add(-entry.trackedBytes);
-                          throw t;
-                        }
-                      }
-                      return entry;
-                    })
-                .value;
-      } catch (ExecutionException e) {
-        throw new RuntimeException(e);
-      }
+      return (V) backing.computeIfAbsent(compositeKey, () -> loadingFunction.apply(key), tracker);
     }
 
     @Override
     public void put(K key, V value) {
       Object nonNullValue = checkNotNull(value);
-      CompositeKey compositeKey = keyPrefix.valueKey(key);
-      long epoch = tracker == null ? 0L : tracker.currentEpoch();
-      putEntry(cache, compositeKey, nonNullValue, weightInBytes, tracker, epoch, false);
+      backing.put(keyPrefix.valueKey(key), nonNullValue, tracker);
     }
 
     @Override
     public void remove(K key) {
-      cache.invalidate(keyPrefix.valueKey(key));
+      backing.remove(keyPrefix.valueKey(key));
     }
 
     @Override
     public String describeStats() {
-      CacheStats stats = cache.stats();
-      return String.format(
-          "used/max %d/%d MB, hit %.2f%%, lookups %d, avg load time %.0f ns, loads %d, evictions %d",
-          weightInBytes.longValue() >> 20,
-          maxWeightInBytes >> 20,
-          stats.hitRate() * 100.,
-          stats.requestCount(),
-          stats.averageLoadPenalty(),
-          stats.loadCount(),
-          stats.evictionCount());
+      return backing.describeStats();
     }
   }
 
@@ -961,6 +1136,12 @@ public final class Caches {
       return hashCode;
     }
 
+    long sixtyFourBitHash() {
+      long combined = (((long) prefix.namespaceHashCode) << 32) | (hashCode & 0xffffffffL);
+      long mixed = TieredCachePolicy.mix64(combined);
+      return mixed == 0L ? 1L : mixed;
+    }
+
     @Override
     public long getWeight() {
       long w = this.weight;
@@ -994,20 +1175,16 @@ public final class Caches {
 
     private ClearableCache(SubCache<?, ?> delegate) {
       super(
-          delegate.cache,
+          delegate.backing,
           delegate.keyPrefix,
-          delegate.maxWeightInBytes,
-          delegate.weightInBytes,
-          (delegate.maxWeightInBytes >> WEIGHT_RATIO) > 0
-              ? new KeyTracker(delegate.tracker)
-              : null);
+          delegate.backing.canStoreEntries() ? new KeyTracker(delegate.tracker) : null);
     }
 
     /** Removes all live tracked keys from the cache. */
     public void clear() {
       KeyTracker tracker = super.tracker;
       if (tracker != null) {
-        tracker.clear(super.cache);
+        tracker.clear(super.backing);
       }
     }
 

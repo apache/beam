@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.runners.dataflow.worker.windmill.state;
+package org.apache.beam.runners.core.cache;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillState.ReadIndication;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;

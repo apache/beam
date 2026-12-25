@@ -15,10 +15,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.runners.dataflow.worker.windmill.state;
+package org.apache.beam.runners.core.cache;
+
+import org.apache.beam.sdk.annotations.Internal;
 
 /**
- * Victim-selection rule shared by {@link TieredWindmillStateCache} and the shadow caches of {@link
+ * Victim-selection rule shared by size-tiered state caches and the shadow caches of {@link
  * TieredCacheBonusTuner}.
  *
  * <p>Nodes live in a fixed set of LRU lists. Every node records the logical time it was last
@@ -27,29 +29,30 @@ package org.apache.beam.runners.dataflow.worker.windmill.state;
  * ties). Two bounded deviations from plain LRU apply:
  *
  * <ul>
- *   <li>Small-cell groups are skipped while they total no more than a small share of the budget and
- *       a large node can be evicted instead, because evicting them frees almost nothing but costs a
+ *   <li>Small entries are skipped while they total no more than a small share of the budget and a
+ *       large node can be evicted instead, because evicting them frees almost nothing but costs a
  *       fetch later.
- *   <li>Small-cell groups that have shown re-reference are retained {@code 1 + bonus / weight}
- *       times longer, where the bonus is zero unless {@link TieredCacheBonusTuner} finds that it
- *       pays on the live workload.
+ *   <li>Small entries that have shown re-reference are retained {@code 1 + bonus / weight} times
+ *       longer, where the bonus is zero unless {@link TieredCacheBonusTuner} finds that it pays on
+ *       the live workload.
  * </ul>
  */
-final class TieredCachePolicy {
-  /** Large cells. */
-  static final int LARGE = 0;
+@Internal
+public final class TieredCachePolicy {
+  /** Large entries. */
+  public static final int LARGE = 0;
 
-  /** Small-cell groups that have not shown re-reference, or hold only empty cells. */
-  static final int SMALL_NEW = 1;
+  /** Small entries that have not shown re-reference, or hold only empty cells. */
+  public static final int SMALL_NEW = 1;
 
-  /** First of {@link #SMALL_PROVEN_CLASSES} lists of re-referenced small-cell groups, by size. */
-  static final int SMALL_PROVEN_BASE = 2;
+  /** First of {@link #SMALL_PROVEN_CLASSES} lists of re-referenced small entries, by size. */
+  public static final int SMALL_PROVEN_BASE = 2;
 
-  static final int SMALL_PROVEN_CLASSES = 5;
-  static final int LIST_COUNT = SMALL_PROVEN_BASE + SMALL_PROVEN_CLASSES;
+  public static final int SMALL_PROVEN_CLASSES = 5;
+  public static final int LIST_COUNT = SMALL_PROVEN_BASE + SMALL_PROVEN_CLASSES;
 
-  /** Upper bound on how much longer than plain LRU a re-referenced small-cell group is kept. */
-  static final double MAX_MULTIPLIER = 32.0;
+  /** Upper bound on how much longer than plain LRU a re-referenced small entry is kept. */
+  public static final double MAX_MULTIPLIER = 32.0;
 
   // Representative held bytes of each re-referenced size class: [0, 512), [512, 1K), [1K, 2K),
   // [2K, 4K) and 4K or more.
@@ -58,10 +61,10 @@ final class TieredCachePolicy {
   private TieredCachePolicy() {}
 
   /**
-   * Returns the list for a small-cell group holding {@code heldBytes} (its weight plus the
+   * Returns the list for a small entry holding {@code heldBytes} (its weight plus any per-entry or
    * per-window overhead it keeps alive).
    */
-  static int smallList(long heldBytes, boolean proven, boolean empty) {
+  public static int smallList(long heldBytes, boolean proven, boolean empty) {
     if (!proven || empty) {
       return SMALL_NEW;
     }
@@ -81,7 +84,7 @@ final class TieredCachePolicy {
   }
 
   /** Fills {@code out} with the retention multiplier of every list for the given bonus. */
-  static void fillMultipliers(long bonusBytes, double[] out) {
+  public static void fillMultipliers(long bonusBytes, double[] out) {
     out[LARGE] = 1.0;
     out[SMALL_NEW] = 1.0;
     for (int i = 0; i < SMALL_PROVEN_CLASSES; i++) {
@@ -96,10 +99,10 @@ final class TieredCachePolicy {
    * @param ages age of each list's eviction candidate in logical time units, or a negative value if
    *     the list has none
    * @param multipliers retention multiplier of each list, from {@link #fillMultipliers}
-   * @param smallProtected whether small-cell groups currently total no more than their protected
-   *     share of the budget
+   * @param smallProtected whether small entries currently total no more than their protected share
+   *     of the budget
    */
-  static int pickVictim(long[] ages, double[] multipliers, boolean smallProtected) {
+  public static int pickVictim(long[] ages, double[] multipliers, boolean smallProtected) {
     int end = (smallProtected && ages[LARGE] >= 0L) ? LARGE + 1 : LIST_COUNT;
     int best = -1;
     double bestScore = -1.0;
@@ -109,7 +112,7 @@ final class TieredCachePolicy {
         continue;
       }
       double score = (age + 1.0) / multipliers[i];
-      // Strictly greater so that the large list wins ties against small-cell groups.
+      // Strictly greater so that the large list wins ties against small entries.
       if (score > bestScore) {
         bestScore = score;
         best = i;
@@ -119,21 +122,21 @@ final class TieredCachePolicy {
   }
 
   /** SplitMix64 finalizer, used to derive well-distributed identities for sampling and ghosts. */
-  static long mix64(long z) {
+  public static long mix64(long z) {
     z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
     z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
     return z ^ (z >>> 31);
   }
 
   /** Identity of a (key, stateFamily, window) for sampling and ghost tracking. */
-  static long windowHash(long keyHash, String stateFamily, Object namespaceKey) {
+  public static long windowHash(long keyHash, String stateFamily, Object namespaceKey) {
     long h = 31L * stateFamily.hashCode() + namespaceKey.hashCode();
     long mixed = mix64(keyHash ^ (h * 0x9E3779B97F4A7C15L));
     return mixed == 0L ? 1L : mixed;
   }
 
   /** Identity of one large cell within a window. */
-  static long cellHash(long windowHash, int tagHash) {
+  public static long cellHash(long windowHash, int tagHash) {
     long mixed = mix64(windowHash + tagHash * 0xC2B2AE3D27D4EB4FL);
     return mixed == 0L ? 1L : mixed;
   }
