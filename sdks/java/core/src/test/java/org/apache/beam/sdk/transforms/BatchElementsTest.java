@@ -1185,36 +1185,30 @@ public class BatchElementsTest implements Serializable {
             .withVariance(0.0)
             .build();
 
-    PCollection<Integer> sizes =
+    PCollection<List<Integer>> batches =
         pipeline
             .apply("Create", Create.of(range(1000)))
             .apply(
                 "Batch",
                 BatchElements.<Integer>withConfig(config)
-                    .withMaxBatchDuration(Duration.standardSeconds(100)))
-            .apply(
-                "Sizes",
-                MapElements.via(
-                    new SimpleFunction<List<Integer>, Integer>() {
-                      @Override
-                      public Integer apply(List<Integer> batch) {
-                        return batch.size();
-                      }
-                    }));
+                    .withMaxBatchDuration(Duration.standardSeconds(100)));
 
-    PAssert.that(sizes)
+    PAssert.that(batches)
         .satisfies(
-            s -> {
-              int total = 0;
+            allBatches -> {
+              List<Integer> seen = new ArrayList<>();
               int maxSeen = 0;
-              for (int size : s) {
+              for (List<Integer> batch : allBatches) {
+                int size = batch.size();
                 assertTrue("Batch size must be > 0", size > 0);
                 assertTrue("Batch size " + size + " exceeded maxBatchSize 15", size <= 15);
                 maxSeen = Math.max(maxSeen, size);
-                total += size;
+                seen.addAll(batch);
               }
               assertTrue("Adaptive estimator should grow beyond minBatchSize 1", maxSeen > 1);
-              assertEquals("All 1000 elements must be present", 1000, total);
+              Collections.sort(seen);
+              assertEquals(
+                  "All 1000 elements must be preserved without duplicates", range(1000), seen);
               return null;
             });
 
@@ -1320,11 +1314,13 @@ public class BatchElementsTest implements Serializable {
     UsesTestStream.class
   })
   public void testStatefulMaxBatchWeightOversizedElement() {
-    // Mirrors Python: test_stateful_max_batch_weight_oversized_element.
     String oversized = "aaaaaaaaaaaaaaaaaaaa"; // length 20 > maxBatchWeight 10
     TestStream<String> stream =
         TestStream.create(StringUtf8Coder.of())
-            .addElements(oversized, "a", "a")
+            .addElements("a")
+            .addElements(oversized)
+            .addElements("aaaa", "aaaa")
+            .addElements("aaaa")
             .advanceWatermarkToInfinity();
 
     PCollection<List<String>> batches =
@@ -1357,7 +1353,7 @@ public class BatchElementsTest implements Serializable {
               }
               assertTrue("Expected oversized singleton batch", sawOversizedSingleton);
               Collections.sort(seen);
-              List<String> expected = Arrays.asList("a", "a", oversized);
+              List<String> expected = Arrays.asList("a", oversized, "aaaa", "aaaa", "aaaa");
               Collections.sort(expected);
               assertEquals(expected, seen);
               return null;
