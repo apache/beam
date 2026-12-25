@@ -648,22 +648,72 @@ public final class StreamingDataflowWorker {
   }
 
   private static long parseMbPerSegment(DataflowWorkerHarnessOptions options) {
-    String raw =
-        ExperimentalOptions.getExperimentValue(
-            options, WindmillStateCache.MB_PER_SEGMENT_EXPERIMENT);
+    return parsePositiveLongExperiment(options, WindmillStateCache.MB_PER_SEGMENT_EXPERIMENT, 16L);
+  }
+
+  private static long parsePositiveLongExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
+    String raw = ExperimentalOptions.getExperimentValue(options, experiment);
     if (raw == null) {
-      return 16L;
+      return defaultValue;
     }
     try {
       long parsed = Long.parseLong(raw);
-      return parsed > 0L ? parsed : 16L;
+      if (parsed <= 0L) {
+        LOG.warn("Non-positive {}='{}'; using default {}.", experiment, raw, defaultValue);
+        return defaultValue;
+      }
+      return parsed;
     } catch (NumberFormatException e) {
-      LOG.warn(
-          "Invalid {}='{}'; using default 16 MB.",
-          WindmillStateCache.MB_PER_SEGMENT_EXPERIMENT,
-          raw);
-      return 16L;
+      LOG.warn("Invalid {}='{}'; using default {}.", experiment, raw, defaultValue);
+      return defaultValue;
     }
+  }
+
+  private static long parseNonNegativeLongExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
+    String raw = ExperimentalOptions.getExperimentValue(options, experiment);
+    if (raw == null) {
+      return defaultValue;
+    }
+    try {
+      long parsed = Long.parseLong(raw);
+      if (parsed < 0L) {
+        LOG.warn("Negative {}='{}'; ignoring it.", experiment, raw);
+        return defaultValue;
+      }
+      return parsed;
+    } catch (NumberFormatException e) {
+      LOG.warn("Invalid {}='{}'; ignoring it.", experiment, raw);
+      return defaultValue;
+    }
+  }
+
+  @VisibleForTesting
+  static WindmillStateCache.Builder applyTieredCacheOptions(
+      WindmillStateCache.Builder builder, DataflowWorkerHarnessOptions options) {
+    return builder
+        .setEnableTieredCache(
+            ExperimentalOptions.hasExperiment(
+                options, WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT))
+        .setLargeCellThresholdBytes(
+            parsePositiveLongExperiment(
+                options,
+                WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT,
+                WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES))
+        .setSmallProtectPercent(
+            (int)
+                Math.min(
+                    100L,
+                    parseNonNegativeLongExperiment(
+                        options,
+                        WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT,
+                        WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT)))
+        .setFixedBonusBytes(
+            parseNonNegativeLongExperiment(
+                options,
+                WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT,
+                WindmillStateCache.ADAPTIVE_BONUS));
   }
 
   public static StreamingDataflowWorker fromOptions(DataflowWorkerHarnessOptions options) {
@@ -682,22 +732,24 @@ public final class StreamingDataflowWorker {
                 .setDaemon(true)
                 .build());
     WindmillStateCache windmillStateCache =
-        WindmillStateCache.builder()
-            .setSizeMb(options.getWorkerCacheMb())
-            .setSupportMapViaMultimap(options.isEnableStreamingEngine())
-            .setEnableWriteElision(
-                !ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
-            .setEnableCacheHygiene(
-                !ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
-            .setEnableSizedSegments(
-                ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
-            .setMbPerSegment(parseMbPerSegment(options))
-            .setEnableTrackedNewKeys(
-                ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT))
+        applyTieredCacheOptions(
+                WindmillStateCache.builder()
+                    .setSizeMb(options.getWorkerCacheMb())
+                    .setSupportMapViaMultimap(options.isEnableStreamingEngine())
+                    .setEnableWriteElision(
+                        !ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
+                    .setEnableCacheHygiene(
+                        !ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
+                    .setEnableSizedSegments(
+                        ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
+                    .setMbPerSegment(parseMbPerSegment(options))
+                    .setEnableTrackedNewKeys(
+                        ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT)),
+                options)
             .setMaxCachedEntryBytes(options.getMaxWindmillStateCacheEntryBytes())
             .setEnableHistogram(
                 !ExperimentalOptions.hasExperiment(
@@ -950,22 +1002,24 @@ public final class StreamingDataflowWorker {
                 .setDaemon(true)
                 .build());
     WindmillStateCache stateCache =
-        WindmillStateCache.builder()
-            .setSizeMb(options.getWorkerCacheMb())
-            .setSupportMapViaMultimap(options.isEnableStreamingEngine())
-            .setEnableWriteElision(
-                !ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
-            .setEnableCacheHygiene(
-                !ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
-            .setEnableSizedSegments(
-                ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
-            .setMbPerSegment(parseMbPerSegment(options))
-            .setEnableTrackedNewKeys(
-                ExperimentalOptions.hasExperiment(
-                    options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT))
+        applyTieredCacheOptions(
+                WindmillStateCache.builder()
+                    .setSizeMb(options.getWorkerCacheMb())
+                    .setSupportMapViaMultimap(options.isEnableStreamingEngine())
+                    .setEnableWriteElision(
+                        !ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.DISABLE_WRITE_ELISION_EXPERIMENT))
+                    .setEnableCacheHygiene(
+                        !ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.DISABLE_CACHE_HYGIENE_EXPERIMENT))
+                    .setEnableSizedSegments(
+                        ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.ENABLE_SIZED_SEGMENTS_EXPERIMENT))
+                    .setMbPerSegment(parseMbPerSegment(options))
+                    .setEnableTrackedNewKeys(
+                        ExperimentalOptions.hasExperiment(
+                            options, WindmillStateCache.ENABLE_TRACKED_NEW_KEYS_EXPERIMENT)),
+                options)
             .build();
     ComputationConfig.Fetcher configFetcher =
         options.isEnableStreamingEngine()

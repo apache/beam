@@ -69,6 +69,8 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -147,6 +149,7 @@ import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkItemCommitR
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill.WorkerMetadataResponse;
 import org.apache.beam.runners.dataflow.worker.windmill.client.getdata.FakeGetDataClient;
 import org.apache.beam.runners.dataflow.worker.windmill.client.grpc.stubs.WindmillChannels;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.testing.FakeWindmillStubFactoryFactory;
 import org.apache.beam.runners.dataflow.worker.windmill.work.refresh.HeartbeatSender;
@@ -6657,6 +6660,128 @@ public class StreamingDataflowWorkerTest {
       Arrays.fill(chars, ' ');
       c.output(new String(chars));
     }
+  }
+
+  /**
+   * Returns the cache summary of a {@link WindmillStateCache} configured by {@link
+   * StreamingDataflowWorker#applyTieredCacheOptions} from the given experiments.
+   */
+  private static String tieredCacheSummary(String... experiments) {
+    DataflowWorkerHarnessOptions options =
+        experiments.length == 0
+            ? PipelineOptionsFactory.as(DataflowWorkerHarnessOptions.class)
+            : PipelineOptionsFactory.fromArgs("--experiments=" + String.join(",", experiments))
+                .as(DataflowWorkerHarnessOptions.class);
+    StringWriter html = new StringWriter();
+    StreamingDataflowWorker.applyTieredCacheOptions(
+            WindmillStateCache.builder().setSizeMb(1), options)
+        .build()
+        .appendSummaryHtml(new PrintWriter(html));
+    return html.toString();
+  }
+
+  @Test
+  public void testApplyTieredCacheOptions() {
+    String tiered = WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT;
+    String largeCell = WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT + "=";
+    String smallProtect = WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT + "=";
+    assertEquals(
+        "windmill_state_cache_small_protect_pct",
+        WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT);
+    String defaultThreshold =
+        "largeCellThreshold=" + WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES + "B";
+    String defaultProtect =
+        "smallProtect=" + WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT + "%</td>";
+
+    // Off by default, and the tuning experiments alone do not switch it on.
+    assertTrue(tieredCacheSummary().contains("<td>Guava</td>"));
+    assertTrue(
+        tieredCacheSummary(largeCell + "8192", smallProtect + "35").contains("<td>Guava</td>"));
+
+    String enabledHtml = tieredCacheSummary(tiered);
+    assertTrue(enabledHtml.contains("<td>Tiered</td>"));
+    assertTrue(enabledHtml, enabledHtml.contains(defaultThreshold));
+    assertTrue(enabledHtml, enabledHtml.contains(defaultProtect));
+    assertEquals(5, WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT);
+
+    String customHtml = tieredCacheSummary(tiered, largeCell + "8192", smallProtect + "35");
+    assertTrue(customHtml, customHtml.contains("largeCellThreshold=8192B"));
+    assertTrue(customHtml, customHtml.contains("smallProtect=35%</td>"));
+
+    // Zero is a valid share: it switches small-state protection off. It is not a valid threshold.
+    String zeroHtml = tieredCacheSummary(tiered, largeCell + "0", smallProtect + "0");
+    assertTrue(zeroHtml, zeroHtml.contains(defaultThreshold));
+    assertTrue(zeroHtml, zeroHtml.contains("smallProtect=0%</td>"));
+
+    // Negative and unparseable values fall back to the defaults.
+    String[] invalidValues = {"-1", "abc", "", "1.5", "9223372036854775808"};
+    for (String bad : invalidValues) {
+      String rendered = tieredCacheSummary(tiered, largeCell + bad, smallProtect + bad);
+      assertTrue("bad=" + bad + " html=" + rendered, rendered.contains(defaultThreshold));
+      assertTrue("bad=" + bad + " html=" + rendered, rendered.contains(defaultProtect));
+    }
+
+    // Positive out-of-range values are clamped (in contrast to invalid ones falling back to the
+    // default): the threshold to at least 64 bytes, the protected share to at most 50%.
+    String lowHtml = tieredCacheSummary(tiered, largeCell + "1", smallProtect + "1");
+    assertTrue(lowHtml, lowHtml.contains("largeCellThreshold=64B"));
+    assertTrue(lowHtml, lowHtml.contains("smallProtect=1%</td>"));
+    assertTrue(
+        tieredCacheSummary(tiered, largeCell + "2147483648")
+            .contains("largeCellThreshold=2147483648B"));
+    for (String high :
+        new String[] {"50", "51", "99", "100", "101", "2147483648", "9223372036854775807"}) {
+      String highHtml = tieredCacheSummary(tiered, smallProtect + high);
+      assertTrue("high=" + high + " html=" + highHtml, highHtml.contains("smallProtect=50%</td>"));
+    }
+  }
+
+  @Test
+  public void testApplyTieredCacheOptionsFixedBonusBytes() {
+    String tiered = WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT;
+    String fixedBonus = WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT + "=";
+    assertEquals(
+        "windmill_state_cache_fixed_bonus_bytes", WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT);
+    // The summary of a cache that chooses the bonus online, starting without one.
+    String adaptive = "Small-State Bonus</th><td>adaptive bonusBytes=0 ";
+
+    // By default the cache chooses the bonus itself.
+    assertTrue(WindmillStateCache.ADAPTIVE_BONUS < 0L);
+    String defaultHtml = tieredCacheSummary(tiered);
+    assertTrue(defaultHtml, defaultHtml.contains(adaptive));
+
+    // The experiment pins it instead.
+    for (String valid : new String[] {"1", "4096", "2147483648", "9223372036854775807"}) {
+      String html = tieredCacheSummary(tiered, fixedBonus + valid);
+      assertTrue(
+          "valid=" + valid + " html=" + html,
+          html.contains("Small-State Bonus</th><td>fixed bonusBytes=" + valid + "</td>"));
+    }
+    // Zero is a valid value too: it pins the cache to no bonus at all rather than selecting the
+    // default.
+    String zeroHtml = tieredCacheSummary(tiered, fixedBonus + "0");
+    assertTrue(zeroHtml, zeroHtml.contains("Small-State Bonus</th><td>fixed bonusBytes=0</td>"));
+
+    // Negative and unparseable values are ignored: the cache keeps choosing the bonus itself.
+    String[] invalidValues = {"-1", "-4096", "abc", "", "1.5", "4k", "9223372036854775808"};
+    for (String bad : invalidValues) {
+      String html = tieredCacheSummary(tiered, fixedBonus + bad);
+      assertTrue("bad=" + bad + " html=" + html, html.contains(adaptive));
+    }
+
+    // It is independent of the other tiered-cache experiments, and nothing without the backend.
+    String combinedHtml =
+        tieredCacheSummary(
+            tiered,
+            WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT + "=0",
+            fixedBonus + "2048",
+            WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT + "=512");
+    assertTrue(
+        combinedHtml, combinedHtml.contains("largeCellThreshold=512B, smallProtect=0%</td>"));
+    assertTrue(
+        combinedHtml,
+        combinedHtml.contains("Small-State Bonus</th><td>fixed bonusBytes=2048</td>"));
+    assertTrue(tieredCacheSummary(fixedBonus + "2048").contains("<td>Guava</td>"));
   }
 
   static class ConfigurableMultiKeyDoFn extends DoFn<KV<String, String>, KV<String, String>> {

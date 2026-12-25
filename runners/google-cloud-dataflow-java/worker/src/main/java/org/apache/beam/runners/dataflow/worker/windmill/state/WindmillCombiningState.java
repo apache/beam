@@ -161,7 +161,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
       if (hasLocalAdditions) {
         if (shouldCompactNow() || bag.valuesAreCached()) {
           // Implicitly clears the bag and combines local and persisted accumulators.
-          localAdditionsAccumulator = getAccum();
+          localAdditionsAccumulator = mergeIntoLocalAccumulator(bag.readForCompaction());
         }
         bag.add(combineFn.compact(localAdditionsAccumulator));
         localAdditionsAccumulator = combineFn.createAccumulator();
@@ -174,7 +174,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
 
     if (hasLocalAdditions) {
       if (folded || shouldCompactNow() || bag.valuesAreCached()) {
-        localAdditionsAccumulator = getAccum();
+        localAdditionsAccumulator = getAccum(false);
         bag.clear();
       }
       bag.add(combineFn.compact(localAdditionsAccumulator));
@@ -210,23 +210,31 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
 
   @Override
   public AccumT getAccum() {
-    if (!writeElisionEnabled) {
-      Iterable<AccumT> accumulators =
-          Iterables.concat(bag.read(), Collections.singleton(localAdditionsAccumulator));
+    return getAccum(true);
+  }
 
-      // Compact things
-      AccumT merged = combineFn.mergeAccumulators(accumulators);
-      bag.clear();
-      localAdditionsAccumulator = merged;
-      hasLocalAdditions = true;
-      return merged;
+  private AccumT mergeIntoLocalAccumulator(Iterable<AccumT> persisted) {
+    Iterable<AccumT> accumulators =
+        Iterables.concat(persisted, Collections.singleton(localAdditionsAccumulator));
+
+    // Compact things
+    AccumT merged = combineFn.mergeAccumulators(accumulators);
+    bag.clear();
+    localAdditionsAccumulator = merged;
+    hasLocalAdditions = true;
+    return merged;
+  }
+
+  private AccumT getAccum(boolean userRead) {
+    if (!writeElisionEnabled) {
+      return mergeIntoLocalAccumulator(userRead ? bag.read() : bag.readForCompaction());
     }
 
     if (folded) {
       return localAdditionsAccumulator;
     }
 
-    Iterable<AccumT> persisted = bag.read();
+    Iterable<AccumT> persisted = userRead ? bag.read() : bag.readForCompaction();
     if (!hasLocalAdditions) {
       Iterator<AccumT> it = persisted.iterator();
       if (!it.hasNext()) {
