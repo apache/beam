@@ -21,6 +21,7 @@ For internal use only, no backward compatibility guarantees.
 """
 
 # ruff: noqa: UP006
+import datetime
 from functools import partial
 from typing import Dict
 from typing import List
@@ -326,6 +327,7 @@ def _arrow_type_from_beam_fieldtype(
 _ARROW_TIMESTAMP = pa.timestamp('us', tz='UTC')
 _ARROW_DATETIME = pa.timestamp('us')
 _MICROS_PER_DAY = 86_400_000_000
+_EXPLODE_CHUNK_ROWS = 4096
 
 
 def _contains_timestamp(arrow_type: pa.DataType) -> bool:
@@ -366,13 +368,28 @@ def normalize_arrow_table(table: pa.Table) -> pa.Table:
   return table
 
 
-def _to_arrow_micros(value):
+def _to_arrow_micros(value, expected_type):
   if value is None:
     return None
-  if isinstance(value, DateTime):
-    value = value.to_precision(DateTime.MICROS_PRECISION)
+  if not isinstance(value, expected_type):
+    raise TypeError(f'Expected a {expected_type.__name__}, but got {value!r}.')
+  value = value.to_precision(expected_type.MICROS_PRECISION)
+  if expected_type is DateTime:
     return value.epoch_day() * _MICROS_PER_DAY + value.time_of_day()
-  return value.to_precision(Timestamp.MICROS_PRECISION).micros
+  return value.micros
+
+
+def _to_arrow_array(values, arrow_type: pa.DataType) -> pa.Array:
+  # pyarrow would take a wrong date or time type without an error and drop its
+  # time of day or its time zone.
+  if pa.types.is_timestamp(arrow_type):
+    expected_type = Timestamp if arrow_type.tz else DateTime
+    values = [_to_arrow_micros(v, expected_type) for v in values]
+  elif pa.types.is_date(arrow_type):
+    for value in values:
+      if isinstance(value, datetime.datetime):
+        raise TypeError(f'Expected a datetime.date, but got {value!r}.')
+  return pa.array(values, type=arrow_type)
 
 
 def _from_arrow_timestamps(array) -> List:
@@ -411,21 +428,21 @@ class PyarrowBatchConverter(BatchConverter):
     for name, _ in self._element_type._fields:
       field = self._arrow_schema.field(name)
       values = [getattr(el, name) for el in elements]
-      if pa.types.is_timestamp(field.type):
-        values = [_to_arrow_micros(v) for v in values]
-      arrays.append(pa.array(values, type=field.type))
+      arrays.append(_to_arrow_array(values, field.type))
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
     """Convert an instance of B to Generator[E]."""
-    columns = [
-        _from_arrow_timestamps(column)
-        if pa.types.is_timestamp(column.type) else column.to_pylist()
-        for column in batch.columns
-    ]
-    for row_values in zip(*columns):
-      yield self._element_type.user_type(
-          **dict(zip(self._arrow_schema.names, row_values)))
+    # In chunks, to not hold a Python copy of the whole table at once.
+    for chunk in batch.to_batches(max_chunksize=_EXPLODE_CHUNK_ROWS):
+      columns = [
+          _from_arrow_timestamps(column)
+          if pa.types.is_timestamp(column.type) else column.to_pylist()
+          for column in chunk.columns
+      ]
+      for row_values in zip(*columns):
+        yield self._element_type.user_type(
+            **dict(zip(self._arrow_schema.names, row_values)))
 
   def combine_batches(self, batches: List[pa.Table]):
     return pa.concat_tables(batches)
@@ -463,9 +480,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    if pa.types.is_timestamp(self._arrow_type):
-      elements = [_to_arrow_micros(el) for el in elements]
-    return pa.array(list(elements), type=self._arrow_type)
+    return _to_arrow_array(list(elements), self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""

@@ -161,6 +161,33 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       converter.produce_batch([from_nanos(123_456_001)])
 
+  @parameterized.expand([
+      (Timestamp, DateTime(0, 0)),
+      (Timestamp, datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)),
+      (DateTime, Timestamp(0)),
+      (DateTime, datetime.datetime(2024, 1, 2)),
+      (datetime.date, datetime.datetime(2024, 1, 2, 3)),
+  ])
+  def test_produce_batch_rejects_other_time_types(self, element_type, value):
+    array_converter = BatchConverter.from_typehints(
+        element_type=element_type, batch_type=pa.Array)
+    with self.assertRaisesRegex(TypeError, 'Expected a '):
+      array_converter.produce_batch([value])
+    row_type_ = row_type.RowTypeConstraint.from_fields([('t', element_type)])
+    table_converter = BatchConverter.from_typehints(
+        element_type=row_type_, batch_type=pa.Table)
+    with self.assertRaisesRegex(TypeError, 'Expected a '):
+      table_converter.produce_batch([row_type_.user_type(t=value)])
+
+  def test_explode_batch_in_chunks(self):
+    converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields([('a', int)]),
+        batch_type=pa.Table)
+    table = pa.concat_tables(
+        [pa.table({'a': range(5000)}), pa.table({'a': range(5000, 9000)})])
+    self.assertEqual([row.a for row in converter.explode_batch(table)],
+                     list(range(9000)))
+
 
 @parameterized_class([
     {
@@ -246,6 +273,15 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
         'batch': pa.array(
             [None if i % 9 == 0 else (i - 50) * 1_000_001 for i in range(100)],
             type=pa.timestamp('us')),
+    },
+    {
+        'batch_typehint': pa.Array,
+        'element_typehint': Optional[datetime.date],
+        'batch': pa.array([
+            None if i % 7 == 0 else datetime.date(1970, 1, 1) +
+            datetime.timedelta(days=i - 50) for i in range(100)
+        ],
+                          type=pa.date32()),
     },
     {
         'batch_typehint': pa.Array,
