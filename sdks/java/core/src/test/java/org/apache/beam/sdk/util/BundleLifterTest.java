@@ -24,16 +24,27 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.Assert.assertEquals;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnTester;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.BundleLifter.BundleLiftDoFn;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.Test;
@@ -425,6 +436,44 @@ public class BundleLifterTest {
       described.add(output.getValue() + "@" + output.getTimestamp() + " in " + output.getWindow());
     }
     return described;
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testPreservesPaneInfoInProcessElementAndFinishBundle() {
+    IntervalWindow w1 = new IntervalWindow(new Instant(0), new Instant(10));
+    IntervalWindow w2 = new IntervalWindow(new Instant(10), new Instant(20));
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+    PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+
+    BundleLiftDoFn<Integer> fn = doFn(INTEGER_SMALL, INTEGER_LARGE, 2, x -> 1);
+    MultiOutputReceiver processReceiver = mock(MultiOutputReceiver.class);
+    OutputReceiver<Integer> large = mock(OutputReceiver.class);
+    when(processReceiver.get(INTEGER_LARGE)).thenReturn(large);
+
+    fn.setup();
+    fn.startBundle();
+    fn.processElement(1, new Instant(3), w1, earlyPane, processReceiver);
+    fn.processElement(2, new Instant(15), w2, onTimePane, processReceiver);
+    fn.processElement(3, new Instant(5), w1, earlyPane, processReceiver);
+
+    // Reaching the threshold must use the direct output path, not allocate a builder.
+    verify(large).outputWindowedValue(1, new Instant(3), Collections.singletonList(w1), earlyPane);
+    verify(large).outputWindowedValue(3, new Instant(5), Collections.singletonList(w1), earlyPane);
+
+    List<WindowedValue<Integer>> outputs = new ArrayList<>();
+    WindowedMultiOutputReceiver finishReceiver = mock(WindowedMultiOutputReceiver.class);
+    WindowedOutputReceiver<Integer> small =
+        (value, timestamp, windows, pane) ->
+            WindowedValues.<Integer>builder()
+                .setValue(value)
+                .setTimestamp(timestamp)
+                .setWindows(windows)
+                .setPaneInfo(pane)
+                .setReceiver(outputs::add);
+    when(finishReceiver.get(INTEGER_SMALL)).thenReturn(small);
+    fn.finishBundle(finishReceiver);
+    assertThat(outputs, contains(WindowedValues.of(2, new Instant(15), w2, onTimePane)));
   }
 
   @Test

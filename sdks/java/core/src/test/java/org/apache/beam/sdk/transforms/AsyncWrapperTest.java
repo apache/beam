@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.base.Throwables;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -36,6 +37,7 @@ import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.state.Timer;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.KV;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -530,25 +532,71 @@ public class AsyncWrapperTest implements Serializable {
   // outputs produced during the finishBundle stage of the sync DoFn's lifecycle.
   @Test
   public void testMultiElementDofn() {
-    MultiElementDoFn dofn = new MultiElementDoFn();
-    AsyncWrapper<String, String, String> asyncWrapper =
+    checkOutput(runSingleElement(new MultiElementDoFn()), Arrays.asList("1", "1", "bundle end"));
+  }
+
+  @Test
+  public void testSharedWindowedOutputReceiver() {
+    class WindowedDoFn extends DoFn<String, String> {
+      @ProcessElement
+      public void processElement(@Element String element, OutputReceiver<String> receiver) {
+        emit(element, receiver);
+      }
+
+      @FinishBundle
+      public void finishBundle(WindowedOutputReceiver<String> receiver) {
+        emit("bundle end", receiver);
+      }
+
+      @SuppressWarnings("nullness")
+      private void emit(String value, WindowedOutputReceiver<String> receiver) {
+        List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        assertThrows(
+            NullPointerException.class,
+            () -> receiver.builder(value, null, windows, PaneInfo.NO_FIRING));
+        assertThrows(
+            NullPointerException.class,
+            () -> receiver.builder(value, Instant.EPOCH, null, PaneInfo.NO_FIRING));
+        assertThrows(
+            NullPointerException.class,
+            () -> receiver.builder(value, Instant.EPOCH, windows, null));
+        receiver.builder(value, Instant.EPOCH, windows, PaneInfo.NO_FIRING).output();
+      }
+    }
+    assertEquals(Arrays.asList("1", "bundle end"), runSingleElement(new WindowedDoFn()));
+  }
+
+  @Test
+  public void testFinishBundleRejectsTaggedReceiver() {
+    class TaggedDoFn extends DoFn<String, String> {
+      @ProcessElement
+      public void processElement() {}
+
+      @FinishBundle
+      public void finishBundle(WindowedMultiOutputReceiver receiver) {}
+    }
+    RuntimeException error =
+        assertThrows(RuntimeException.class, () -> runSingleElement(new TaggedDoFn()));
+    assertEquals(UnsupportedOperationException.class, Throwables.getRootCause(error).getClass());
+  }
+
+  private List<String> runSingleElement(DoFn<String, String> dofn) {
+    AsyncWrapper<String, String, String> wrapper =
         new AsyncWrapper<>(
             dofn, 1, Duration.standardSeconds(5), null, null, null, null, useThreadPool);
-    asyncWrapper.setup(null);
-
-    FakeBagState<KV<String, String>> fakeBagState = new FakeBagState<>();
-    FakeTimer fakeTimer = new FakeTimer();
-    KV<String, String> msg = KV.of("key1", "1");
-
-    asyncWrapper.processDirect(msg, GlobalWindow.INSTANCE, Instant.now(), fakeBagState, fakeTimer);
-
-    waitForEmpty(asyncWrapper);
-
-    List<String> result =
-        asyncWrapper.commitFinishedItemsDirect(
-            fakeTimer.getCurrentRelativeTime(), fakeBagState, fakeTimer);
-    checkOutput(result, Arrays.asList("1", "1", "bundle end"));
-    assertEquals(0, fakeBagState.items.size());
+    wrapper.setup(null);
+    try {
+      FakeBagState<KV<String, String>> state = new FakeBagState<>();
+      FakeTimer timer = new FakeTimer();
+      wrapper.processDirect(KV.of("key1", "1"), GlobalWindow.INSTANCE, Instant.EPOCH, state, timer);
+      waitForEmpty(wrapper);
+      List<String> result =
+          wrapper.commitFinishedItemsDirect(timer.getCurrentRelativeTime(), state, timer);
+      assertEquals(0, state.items.size());
+      return result;
+    } finally {
+      wrapper.teardown();
+    }
   }
 
   // Test 8: testDuplicates

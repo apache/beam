@@ -402,42 +402,10 @@ public class SplittableParDoNaiveBounded {
     @FinishBundle
     public void finishBundle(FinishBundleContext c) {
       invoker.invokeFinishBundle(
-          new BaseArgumentProvider<InputT, OutputT>() {
-            @Override
-            public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
-                DoFn<InputT, OutputT> doFn) {
-              return new DoFn<InputT, OutputT>.FinishBundleContext() {
-                @Override
-                public PipelineOptions getPipelineOptions() {
-                  return c.getPipelineOptions();
-                }
-
-                @Override
-                public void output(
-                    @Nullable OutputT output, Instant timestamp, BoundedWindow window) {
-                  throw new UnsupportedOperationException(
-                      "Output from FinishBundle for SDF is not supported in naive implementation");
-                }
-
-                @Override
-                public <T> void output(
-                    TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
-                  throw new UnsupportedOperationException(
-                      "Output from FinishBundle for SDF is not supported in naive implementation");
-                }
-              };
-            }
-
-            @Override
-            public PipelineOptions pipelineOptions() {
-              return c.getPipelineOptions();
-            }
-
-            @Override
-            public String getErrorContext() {
-              return "SplittableParDoNaiveBounded/StartBundle";
-            }
-          });
+          SplittableParDo.finishBundleArguments(
+              c,
+              "SplittableParDoNaiveBounded/FinishBundle",
+              "Output from FinishBundle for SDF is not supported in naive implementation"));
     }
 
     @Teardown
