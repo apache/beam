@@ -106,6 +106,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* FirestoreIO batch writes now ramp up from a single pipeline-wide start time instead of each worker's first write, as DatastoreIO does. This adds a side input to the write transforms; set `--updateCompatibilityVersion` to 2.79.0 or earlier to keep the previous pipeline shape (Java) ([#27170](https://github.com/apache/beam/issues/27170)).
 
 ### Performance
 
