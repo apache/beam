@@ -28,6 +28,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -928,6 +929,12 @@ public class WriteFilesTest {
 
     checkFileContents(
         getBaseOutputFilename(), Arrays.asList("first", "second"), Optional.absent(), false);
+    List<String> filenames =
+        Lists.transform(
+            FileSystems.match(getBaseOutputFilename() + "*").metadata(),
+            metadata -> metadata.resourceId().getFilename());
+    assertThat(
+        filenames, containsInAnyOrder(startsWith("file-pane-0-"), startsWith("file-pane-1-")));
   }
 
   /** Test a WriteFiles transform with an empty PCollection. */
