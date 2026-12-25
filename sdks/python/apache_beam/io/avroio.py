@@ -659,10 +659,18 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     raise ValueError(f'Unable to convert {avro_type} to a Beam schema.')
 
 
+def _is_record_schema(avro_schema: _AvroSchemaType) -> bool:
+  # A record with its own logical type reader is decoded to any Python object.
+  return (
+      isinstance(avro_schema, dict) and avro_schema['type'] == 'record' and
+      f"record-{avro_schema.get('logicalType')}"
+      not in fastavro.read.LOGICAL_READERS)
+
+
 def avro_schema_to_beam_schema(
     avro_schema: _AvroSchemaType) -> schema_pb2.Schema:
   beam_type = avro_type_to_beam_type(avro_schema)
-  if isinstance(avro_schema, dict) and avro_schema['type'] == 'record':
+  if _is_record_schema(avro_schema):
     return beam_type.row_type.schema
   else:
     return schema_pb2.Schema(fields=[schemas.schema_field('record', beam_type)])
@@ -671,7 +679,7 @@ def avro_schema_to_beam_schema(
 def avro_dict_to_beam_row(
     avro_schema: _AvroSchemaType,
     beam_schema: schema_pb2.Schema) -> Callable[[Any], Any]:
-  if isinstance(avro_schema, dict) and avro_schema['type'] == 'record':
+  if _is_record_schema(avro_schema):
     to_row = avro_value_to_beam_value(
         schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=beam_schema)))
   else:

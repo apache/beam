@@ -18,6 +18,7 @@
 
 import decimal
 import glob
+import io
 import json
 import logging
 import math
@@ -496,7 +497,11 @@ class AvroBase(object):
          local_ts,
          DateTime.from_datetime(local_ts)),
         ({'type': 'string', 'logicalType': 'uuid'}, uid, str(uid)),
+        (['null', {'type': 'string', 'logicalType': 'uuid'}], None, None),
         ({'type': 'array', 'items': ts_type}, [ts], [beam_ts]),
+        ({'type': 'array', 'items': ['null', ts_type]},
+         [ts, None],
+         [beam_ts, None]),
         ({'type': 'map', 'values': ts_type}, {'k': ts}, {'k': beam_ts}),
         (['null', {'type': 'array', 'items': ts_type}], None, None),
         (['null', {'type': 'map', 'values': ts_type}], None, None),
@@ -584,6 +589,26 @@ class AvroBase(object):
       self._assert_field_types(
           avro_schema_to_beam_schema(avro_type).fields, {'record': np.int64})
 
+  def test_top_level_record_with_custom_logical_type(self):
+    avro_schema = parse_schema({
+        'type': 'record',
+        'name': 'Point',
+        'logicalType': 'point',
+        'fields': [{
+            'name': 'x', 'type': 'int'
+        }]
+    })
+    f = io.BytesIO()
+    writer(f, avro_schema, [{'x': 1}])
+    f.seek(0)
+    with mock.patch.dict(fastavro.read.LOGICAL_READERS,
+                         {'record-point': lambda value, *_: (value['x'], )}):
+      beam_schema = avro_schema_to_beam_schema(avro_schema)
+      self._assert_field_types(beam_schema.fields, {'record': Any})
+      to_row = avro_dict_to_beam_row(avro_schema, beam_schema)
+      self.assertEqual([to_row(value).record for value in fastavro.reader(f)],
+                       [(1, )])
+
   def test_avro_value_to_beam_value_timestamp_types(self):
     ts = datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc)
     for logical_type in (schemas.MicrosInstant,
@@ -628,6 +653,8 @@ class AvroBase(object):
             | beam.Reshuffle()
             | beam.Map(lambda r: r.duration))
         assert_that(readback, equal_to([timedelta(days=1, milliseconds=5)]))
+    self._assert_field_types(
+        avro_schema_to_beam_schema(avro_schema).fields, {'duration': Any})
 
   @pytest.mark.xlang_sql_expansion_service
   @unittest.skipIf(
