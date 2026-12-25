@@ -20,6 +20,7 @@
 For internal use, no backward compatibility guarantees.
 """
 
+import collections
 import dataclasses
 import datetime
 import decimal
@@ -299,7 +300,11 @@ def _logical_value_to_json(value: Any) -> Any:
       return value.to_rfc3339()
     except OverflowError:
       # Outside the datetime range, e.g. the bounds of the global window.
-      return value.to_utc_isoformat() + 'Z'
+      # Add the fraction separately, as it can be finer than microseconds.
+      result = Timestamp(seconds=value.seconds()).to_utc_isoformat()
+      if value.subseconds():
+        result += '.%0*d' % (value.precision(), value.subseconds())
+      return result + 'Z'
   elif isinstance(value, (DateTime, datetime.date, datetime.time)):
     return value.isoformat()
   elif isinstance(value, decimal.Decimal):
@@ -320,8 +325,8 @@ def _logical_value_to_json(value: Any) -> Any:
     }
   elif isinstance(value, Mapping):
     return {k: _logical_value_to_json(v) for (k, v) in value.items()}
-  elif isinstance(value, Sequence) and not isinstance(value,
-                                                      (str, bytes, bytearray)):
+  elif isinstance(value, Sequence) and not isinstance(
+      value, (str, bytes, bytearray, memoryview, collections.UserString)):
     return [_logical_value_to_json(v) for v in value]
   else:
     return value

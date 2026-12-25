@@ -405,24 +405,62 @@ class JsonUtilsTest(unittest.TestCase):
             'time': '-290308-12-21T19:59:05.225000Z',
             'history': ['294247-01-10T04:00:54.775000Z'],
         })
+    # The fraction can be finer than microseconds, or zero.
+    self.assertEqual(
+        self._event_to_json(
+            Event(
+                id=1,
+                time=MIN_TIMESTAMP.to_precision(9),
+                history=[
+                    MAX_TIMESTAMP.to_precision(9),
+                    Timestamp(seconds=MAX_TIMESTAMP.seconds()).to_precision(9),
+                ])),
+        {
+            'id': 1,
+            'time': '-290308-12-21T19:59:05.225000000Z',
+            'history': [
+                '294247-01-10T04:00:54.775000000Z', '294247-01-10T04:00:54Z'
+            ],
+        })
 
   def test_json_formater_dataclasses_and_sequences(self):
-    visit = Visit(day=datetime.date(2024, 1, 2))
+    visit = Visit(day=datetime.date(2024, 1, 2), note='ok')
     self.assertEqual(
         self._event_to_json(
             Event(
                 id=1,
                 visits=(visit, ),
-                anything=[visit, range(2), collections.deque([visit.day])])),
+                anything=[
+                    visit,
+                    range(2),
+                    collections.deque([visit.day]),
+                    Nested(time=Timestamp(0)),
+                ])),
         {
             'id': 1,
             'visits': [{
-                'day': '2024-01-02'
+                'day': '2024-01-02', 'note': 'ok'
             }],
-            'anything': [{
-                'day': '2024-01-02'
-            }, [0, 1], ['2024-01-02']],
+            'anything': [
+                {
+                    'day': '2024-01-02', 'note': 'ok'
+                },
+                [0, 1],
+                ['2024-01-02'],
+                {
+                    'time': '1970-01-01T00:00:00Z'
+                },
+            ],
         })
+
+  def test_json_formater_rejects_unsupported_sequences(self):
+    for value in (b'abc',
+                  bytearray(b'abc'),
+                  memoryview(b'abc'),
+                  collections.UserString('abc')):
+      with self.subTest(type=type(value)):
+        with self.assertRaisesRegex(TypeError, 'not JSON serializable'):
+          self._event_to_json(Event(id=1, anything=[value]))
 
   def test_json_formater_null_fields(self):
     self.assertEqual(self._event_to_json(Event(id=1)), {'id': 1})
