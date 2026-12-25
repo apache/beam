@@ -106,6 +106,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* (Java/Python) Added optional static metadata override fields (`ddsource`, `ddtags`, `hostname`, `service`) and `allowRowMetadata` (`allow_row_metadata` in YAML) to `DatadogWriteSchemaTransformConfiguration` / `WriteToDatadog`. When `allowRowMetadata` is left at its default (`true`), a warning is logged at pipeline construction time if the input schema contains unpinned metadata fields ([#42384](https://github.com/apache/beam/pull/42384)).
 
 ### Performance
 
