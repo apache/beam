@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.runners.dataflow.worker.windmill.state;
+package org.apache.beam.runners.core.cache;
 
 import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
@@ -23,11 +23,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.concurrent.NotThreadSafe;
-import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillState.ReadIndication;
+import org.apache.beam.sdk.annotations.Internal;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
- * Chooses the small-state retention bonus of {@link TieredWindmillStateCache} online.
+ * Chooses the small-state retention bonus of a size-tiered state cache online.
  *
  * <p>No fixed bonus is right for every pipeline: retaining small state longer saves fetch round
  * trips where large cells are churning anyway, but costs fetched bytes where warm large values are
@@ -66,13 +66,14 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>Not thread safe: every method must be called with the owning cache's eviction lock held,
  * except {@link #bonusBytes()}.
  */
+@Internal
 @NotThreadSafe
-final class TieredCacheBonusTuner {
+public final class TieredCacheBonusTuner {
   /** Candidate bonus levels in bytes; index 0 must be the plain-LRU baseline. */
   @VisibleForTesting static final long[] BONUS_LEVELS = {0L, 1024L, 4096L, 16384L};
 
-  @VisibleForTesting static final long STEP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
-  @VisibleForTesting static final int MIN_SAMPLED_WORK_ITEMS = 200;
+  @VisibleForTesting public static final long STEP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+  @VisibleForTesting public static final int MIN_SAMPLED_WORK_ITEMS = 200;
   static final int BYTES_GUARD_PERCENT = 105;
   private static final long BYTES_SLACK_PER_SECOND = 100_000L;
   private static final double MIN_ROUNDS_IMPROVEMENT = 0.97;
@@ -717,7 +718,7 @@ final class TieredCacheBonusTuner {
   private long stepsUp;
   private long stepsDown;
 
-  TieredCacheBonusTuner(long maxWeight, long smallProtectBytes) {
+  public TieredCacheBonusTuner(long maxWeight, long smallProtectBytes) {
     this.maxWeight = maxWeight;
     this.smallProtectBytes = smallProtectBytes;
     this.trackedNodeTarget =
@@ -736,19 +737,19 @@ final class TieredCacheBonusTuner {
   }
 
   /** Returns the bonus the cache should currently apply. Safe to call without the lock. */
-  long bonusBytes() {
+  public long bonusBytes() {
     return bonusBytes;
   }
 
   /** Size above which a node is always tracked, and the least a tracked node is charged. */
   @VisibleForTesting
-  long sampleUnit() {
+  public long sampleUnit() {
     return sampleUnit;
   }
 
   /** Returns the size a node of this window must exceed to be tracked. */
   @VisibleForTesting
-  long cutFor(long windowHash) {
+  public long cutFor(long windowHash) {
     return (long) ((windowHash >>> 11) * 0x1.0p-53 * sampleUnit);
   }
 
@@ -800,7 +801,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Starts a work item; at most one fetch round per shadow is counted until the next. */
-  void beginWorkItem() {
+  public void beginWorkItem() {
     endWorkItem();
     clock++;
   }
@@ -869,7 +870,7 @@ final class TieredCacheBonusTuner {
    * @param read strongest read indication among the cells the work item touched
    * @param empty whether the group holds only empty cells
    */
-  void accessGroup(
+  public void accessGroup(
       long windowHash, long heldBytes, long readBytes, ReadIndication read, boolean empty) {
     accessGroup(windowHash, heldBytes, readBytes, read, empty, false);
   }
@@ -886,7 +887,7 @@ final class TieredCacheBonusTuner {
    * @param appendOnly whether every touched cell in the group was a blind bag append (not read and
    *     not cleared by the user)
    */
-  void accessGroup(
+  public void accessGroup(
       long windowHash,
       long heldBytes,
       long readBytes,
@@ -912,7 +913,7 @@ final class TieredCacheBonusTuner {
    * @param read the cell's read indication
    * @param appendOnly whether the cell is a bag that was only appended to
    */
-  void accessLarge(
+  public void accessLarge(
       long windowHash, int tagHash, long heldBytes, ReadIndication read, boolean appendOnly) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
@@ -961,7 +962,7 @@ final class TieredCacheBonusTuner {
    * Reports a get-only touch of a small-cell group (no {@code put} in this work item): promotes
    * live shadow nodes without resurrecting evicted ghosts.
    */
-  void touchLiveGroup(long windowHash, long heldBytes, boolean empty) {
+  public void touchLiveGroup(long windowHash, long heldBytes, boolean empty) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -976,7 +977,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Reports an in-place weight/empty change on a small-cell group without promoting it. */
-  void updateGroupWeight(long windowHash, long newHeldBytes, boolean empty) {
+  public void updateGroupWeight(long windowHash, long newHeldBytes, boolean empty) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -987,7 +988,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Reports an in-place weight reduction on a large cell (e.g. shrink) without promoting it. */
-  void updateLargeWeight(long windowHash, int tagHash, long newHeldBytes) {
+  public void updateLargeWeight(long windowHash, int tagHash, long newHeldBytes) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -999,7 +1000,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Reports that a small-cell group went away for a reason other than eviction. */
-  void removeGroup(long windowHash) {
+  public void removeGroup(long windowHash) {
     removeGroup(windowHash, ReadIndication.NOT_READ, 0L);
   }
 
@@ -1008,7 +1009,7 @@ final class TieredCacheBonusTuner {
    * grew into a large cell or the group exceeded {@code maxEntryBytesLimit}), accounting for any
    * read of its cells in the current work item.
    */
-  void removeGroup(long windowHash, ReadIndication read, long readBytes) {
+  public void removeGroup(long windowHash, ReadIndication read, long readBytes) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
@@ -1029,7 +1030,7 @@ final class TieredCacheBonusTuner {
    * evicted the group to a ghost still count its miss without promoting or resurrecting untouched
    * siblings.
    */
-  void noteGhostGroupRead(long windowHash, ReadIndication read, long readBytes) {
+  public void noteGhostGroupRead(long windowHash, ReadIndication read, long readBytes) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
@@ -1054,7 +1055,7 @@ final class TieredCacheBonusTuner {
    * @param read the cell's read indication for the current work item
    * @return {@code true} if at least one shadow tracked this tag as a large cell
    */
-  boolean removeLarge(long windowHash, int tagHash, ReadIndication read) {
+  public boolean removeLarge(long windowHash, int tagHash, ReadIndication read) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
@@ -1097,7 +1098,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Silently drops a small-cell group invalidated or rolled back by the cache. */
-  void dropGroup(long windowHash) {
+  public void dropGroup(long windowHash) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -1107,7 +1108,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Silently drops a large cell invalidated or rolled back by the cache. */
-  void dropLarge(long windowHash, int tagHash) {
+  public void dropLarge(long windowHash, int tagHash) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -1118,7 +1119,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Reports that the cache evicted a small-cell group. */
-  void evictedGroup(long windowHash) {
+  public void evictedGroup(long windowHash) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -1128,7 +1129,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Reports that the cache evicted a large cell. */
-  void evictedLarge(long windowHash, int tagHash) {
+  public void evictedLarge(long windowHash, int tagHash) {
     if (!mayTrack(windowHash)) {
       return;
     }
@@ -1142,7 +1143,7 @@ final class TieredCacheBonusTuner {
    * Called on every persist (dirty or read-only); returns {@code true} occasionally, when the
    * caller should read the clock and call {@link #maybeStep}.
    */
-  boolean dueForClockCheck() {
+  public boolean dueForClockCheck() {
     if (++persistsSinceClockCheck < PERSISTS_PER_CLOCK_CHECK) {
       return false;
     }
@@ -1151,7 +1152,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Re-evaluates the bonus if an interval has elapsed and enough evidence has accumulated. */
-  void maybeStep(long nowNanos) {
+  public void maybeStep(long nowNanos) {
     if (!started) {
       started = true;
       lastStepNanos = nowNanos;
@@ -1243,7 +1244,7 @@ final class TieredCacheBonusTuner {
   }
 
   /** Describes the tuner's state for status pages and logs. Call with the eviction lock held. */
-  String describe() {
+  public String describe() {
     StringBuilder sb = new StringBuilder();
     sb.append("bonusBytes=").append(bonusBytes);
     sb.append(" stepsUp=").append(stepsUp);
