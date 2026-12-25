@@ -640,6 +640,8 @@ final class TieredHarnessCache implements BackingCache {
 
   private void linkAndEvict(
       Entry entry, @Nullable Entry replaced, ReadIndication read, boolean carryProvenFromReplaced) {
+    @Nullable Entry shrinkCandidate = null;
+    int remainingShrinks = MAX_SHRINK_ATTEMPTS_PER_EVICT;
     evictionLock.lock();
     try {
       if (replaced != null) {
@@ -658,53 +660,58 @@ final class TieredHarnessCache implements BackingCache {
         reportAccessLocked(entry, replaced, read);
         maybeStepTunerLocked();
       }
+      shrinkCandidate = evictUntilBudgetOrShrinkLocked(remainingShrinks);
     } finally {
       evictionLock.unlock();
     }
-    evictIfOverBudget();
+    if (shrinkCandidate != null) {
+      finishShrinkEvictionLoop(shrinkCandidate, remainingShrinks - 1);
+    }
   }
 
-  private void evictIfOverBudget() {
-    int remainingShrinks = MAX_SHRINK_ATTEMPTS_PER_EVICT;
-    while (true) {
-      @Nullable Entry shrinkCandidate = null;
-      evictionLock.lock();
-      try {
-        if (!isOverBudgetLocked()) {
-          return;
-        }
-        TieredCachePolicy.fillMultipliers(currentBonusBytes(), victimMultipliers);
-        Entry victim = pickVictimLocked();
-        if (victim == null) {
-          return;
-        }
-        unlinkEntryLocked(victim);
-        victim.retired = true;
-        boolean owned = map.remove(victim.key, victim);
-        if (!owned) {
-          // Replaced or explicitly removed concurrently; that caller owns weight/tracker cleanup.
-          continue;
-        }
-        releaseOwnedAccounting(victim);
-        evictions.increment();
-        if (victim.value instanceof Shrinkable
-            && remainingShrinks > 0
-            && (victim.tracker == null || victim.tracker.currentEpoch() == victim.trackerEpoch)) {
-          shrinkCandidate = victim;
-          remainingShrinks--;
-        } else {
-          reportEvictionLocked(victim);
-          continue;
-        }
-      } finally {
-        evictionLock.unlock();
+  /**
+   * Evicts non-{@link Shrinkable} victims while holding {@code evictionLock} until the cache is
+   * within budget, returning a {@link Shrinkable} victim if one must be shrunk outside the lock.
+   */
+  private @Nullable Entry evictUntilBudgetOrShrinkLocked(int remainingShrinks) {
+    if (!isOverBudgetLocked()) {
+      return null;
+    }
+    TieredCachePolicy.fillMultipliers(currentBonusBytes(), victimMultipliers);
+    while (isOverBudgetLocked()) {
+      Entry victim = pickVictimLocked();
+      if (victim == null) {
+        return null;
       }
+      unlinkEntryLocked(victim);
+      victim.retired = true;
+      boolean owned = map.remove(victim.key, victim);
+      if (!owned) {
+        // Replaced or explicitly removed concurrently; that caller owns weight/tracker cleanup.
+        continue;
+      }
+      releaseOwnedAccounting(victim);
+      evictions.increment();
+      if (victim.value instanceof Shrinkable
+          && remainingShrinks > 0
+          && (victim.tracker == null || victim.tracker.currentEpoch() == victim.trackerEpoch)) {
+        return victim;
+      }
+      reportEvictionLocked(victim);
+    }
+    return null;
+  }
 
-      boolean reinserted = false;
+  private void finishShrinkEvictionLoop(Entry initialShrinkCandidate, int remainingShrinks) {
+    @Nullable Entry shrinkCandidate = initialShrinkCandidate;
+    while (shrinkCandidate != null) {
+      @Nullable Entry shrunk = null;
+      boolean completedNormally = false;
       try {
-        reinserted = tryReinsertShrunk(shrinkCandidate);
+        shrunk = prepareAndPublishShrunk(shrinkCandidate);
+        completedNormally = true;
       } finally {
-        if (!reinserted) {
+        if (!completedNormally) {
           evictionLock.lock();
           try {
             reportEvictionLocked(shrinkCandidate);
@@ -713,61 +720,66 @@ final class TieredHarnessCache implements BackingCache {
           }
         }
       }
+
+      @Nullable Entry nextShrink;
+      evictionLock.lock();
+      try {
+        if (shrunk != null) {
+          if (!shrunk.retired) {
+            advanceClockLocked();
+            shrunk.birthClock = shrinkCandidate.birthClock;
+            shrunk.proven = !shrunk.large && shrinkCandidate.proven;
+            linkEntryLocked(shrunk);
+            reportAccessLocked(shrunk, shrinkCandidate, ReadIndication.NOT_READ);
+          }
+        } else {
+          reportEvictionLocked(shrinkCandidate);
+        }
+        nextShrink = evictUntilBudgetOrShrinkLocked(remainingShrinks);
+      } finally {
+        evictionLock.unlock();
+      }
+      shrinkCandidate = nextShrink;
+      if (shrinkCandidate != null) {
+        remainingShrinks--;
+      }
     }
   }
 
-  private boolean tryReinsertShrunk(Entry victim) {
+  private @Nullable Entry prepareAndPublishShrunk(Entry victim) {
     if (victim.tracker != null && victim.tracker.currentEpoch() != victim.trackerEpoch) {
-      return false;
+      return null;
     }
     @Nullable Object updated = ((Shrinkable<?>) checkNotNull(victim.value)).shrink();
     if (updated == null) {
-      return false;
+      return null;
     }
     if (victim.tracker != null && victim.tracker.currentEpoch() != victim.trackerEpoch) {
-      return false;
+      return null;
     }
     Entry shrunk =
         createEntry(victim.key, victim.keyHash, updated, victim.tracker, victim.trackerEpoch);
     if (shrunk.weight >= victim.weight || shrunk.weight > maxWeightInBytes) {
-      return false;
+      return null;
     }
     if (victim.tracker != null && victim.tracker.currentEpoch() != victim.trackerEpoch) {
-      return false;
+      return null;
     }
     Entry winner = publishIfAbsentAndGetWinner(shrunk);
     if (winner != null) {
       // A fresh entry was concurrently inserted for this key; do not clobber it.
-      return false;
+      return null;
     }
     // Dekker post-check with KeyTracker.clear(): clear() increments clearEpoch before reading
     // counts.keySet(); publishIfAbsentAndGetWinner() incremented counts before map.putIfAbsent().
     if (shrunk.tracker != null && shrunk.tracker.currentEpoch() != shrunk.trackerEpoch) {
       if (map.remove(shrunk.key, shrunk)) {
         releaseOwnedAccounting(shrunk);
-        evictionLock.lock();
-        try {
-          retireLocked(shrunk, false);
-        } finally {
-          evictionLock.unlock();
-        }
       }
-      return false;
+      return null;
     }
     shrinks.increment();
-    evictionLock.lock();
-    try {
-      if (!shrunk.retired) {
-        advanceClockLocked();
-        shrunk.birthClock = victim.birthClock;
-        shrunk.proven = !shrunk.large && victim.proven;
-        linkEntryLocked(shrunk);
-        reportAccessLocked(shrunk, victim, ReadIndication.NOT_READ);
-      }
-    } finally {
-      evictionLock.unlock();
-    }
-    return true;
+    return shrunk;
   }
 
   private @Nullable Entry shrinkOversizedEntry(Entry entry) {
