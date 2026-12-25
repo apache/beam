@@ -220,7 +220,8 @@ public class BigQueryStorageTableSource<T> extends BigQueryStorageSourceBase<T> 
       try (DatasetService datasetService = bqServices.getDatasetService(options)) {
         Table table = datasetService.getTable(tableReference);
         if (table == null) {
-          throw new IllegalArgumentException("Table not found" + table);
+          throw new IllegalArgumentException(
+              "Table not found: " + BigQueryHelpers.toTableSpec(tableReference));
         }
         cachedTable.compareAndSet(null, table);
         return table;

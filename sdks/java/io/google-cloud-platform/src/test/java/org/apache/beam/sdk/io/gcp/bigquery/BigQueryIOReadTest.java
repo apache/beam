@@ -1103,6 +1103,23 @@ public class BigQueryIOReadTest implements Serializable {
   }
 
   @Test
+  public void testEstimatedSizeWhenTableNotFound() throws Exception {
+    TableReference table = BigQueryHelpers.parseTableSpec("project:data_set.table_name");
+    fakeDatasetService.createDataset("project", "data_set", "", "", null);
+
+    String stepUuid = "testStepUuid";
+    BoundedSource<TableRow> bqSource =
+        BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table))
+            .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+
+    thrown.expect(IllegalStateException.class);
+    thrown.expectMessage("Table not found: project:data_set.table_name");
+    bqSource.getEstimatedSizeBytes(options);
+  }
+
+  @Test
   public void testBigQueryQuerySourceEstimatedSize() throws Exception {
 
     String queryString = "fake query string";
