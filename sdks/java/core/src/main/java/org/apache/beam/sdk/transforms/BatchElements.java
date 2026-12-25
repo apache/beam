@@ -31,7 +31,6 @@ import javax.annotation.Nullable;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.ListCoder;
-import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
@@ -225,19 +224,16 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
    * Sets the maximum processing-time duration to buffer an incomplete batch before emitting,
    * enabling cross-bundle stateful batching.
    *
-   * <p>A value of {@link Duration#ZERO} enables stateful batching with no processing-time limit
-   * (incomplete batches flush only when reaching the size/weight limit or at window end).
-   *
-   * @param maxBatchDuration non-negative maximum buffering duration (must not be null)
-   * @throws IllegalArgumentException if {@code maxBatchDuration} is null or negative
+   * @param maxBatchDuration positive maximum buffering duration (must not be null)
+   * @throws IllegalArgumentException if {@code maxBatchDuration} is null, zero, or negative
    */
   public BatchElements<T> withMaxBatchDuration(Duration maxBatchDuration) {
     if (maxBatchDuration == null) {
       throw new IllegalArgumentException("maxBatchDuration must not be null");
     }
-    if (maxBatchDuration.isShorterThan(Duration.ZERO)) {
+    if (!maxBatchDuration.isLongerThan(Duration.ZERO)) {
       throw new IllegalArgumentException(
-          "maxBatchDuration must be non-negative, got " + maxBatchDuration);
+          "maxBatchDuration must be positive (> 0), got " + maxBatchDuration);
     }
     return new BatchElements<>(config, elementSizeFn, maxBatchWeight, maxBatchDuration);
   }
@@ -835,13 +831,12 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
    * buffered elements when a batch reaches its size/weight limit, when the processing-time
    * buffering timer fires, or when the window ends.
    */
+  @SuppressWarnings("initialization")
   static class StatefulBatchingDoFn<T> extends DoFn<KV<String, T>, List<T>> {
     // State IDs (all state is automatically scoped per (key, window) by Beam).
     private static final String BUFFERED_ELEMENTS_STATE = "buffered_elements";
     private static final String BUFFERED_COUNT_STATE = "buffered_count";
     private static final String BUFFERED_WEIGHT_STATE = "buffered_weight";
-    private static final String TARGET_BATCH_SIZE_STATE = "target_batch_size";
-    private static final String BATCH_ESTIMATOR_STATE = "batch_estimator";
 
     // Timer ID (scoped per (key, window)).
     private static final String BUFFERING_TIMER_ID = "buffering_end";
@@ -850,6 +845,9 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     private final @Nullable SerializableFunction<T, Integer> elementSizeFn;
     private final @Nullable Long maxBatchWeight;
     private final Duration maxBatchDuration;
+
+    private transient BatchSizeEstimator estimator;
+    private transient int targetBatchSize;
 
     // Elements currently buffered in the in-progress batch, cleared on flush.
     @StateId(BUFFERED_ELEMENTS_STATE)
@@ -864,17 +862,6 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     @StateId(BUFFERED_WEIGHT_STATE)
     private final StateSpec<ValueState<Long>> bufferedWeightSpec =
         StateSpecs.value(VarLongCoder.of());
-
-    // Target batch size chosen by the estimator, persists across flushes within a (key, window).
-    @StateId(TARGET_BATCH_SIZE_STATE)
-    private final StateSpec<ValueState<Integer>> targetBatchSizeSpec =
-        StateSpecs.value(VarIntCoder.of());
-
-    // Adaptive batch size estimator, initialized once per (key, window) and persists across
-    // flushes.
-    @StateId(BATCH_ESTIMATOR_STATE)
-    private final StateSpec<ValueState<BatchSizeEstimator>> batchEstimatorSpec =
-        StateSpecs.value(SerializableCoder.of(BatchSizeEstimator.class));
 
     // Fires after maxBatchDuration from the first buffered element to bound buffering latency.
     @TimerId(BUFFERING_TIMER_ID)
@@ -891,6 +878,12 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       this.maxBatchWeight = maxBatchWeight;
       this.maxBatchDuration = maxBatchDuration;
       this.bufferedElementsSpec = StateSpecs.bag(inputCoder);
+    }
+
+    @Setup
+    public void setup() {
+      estimator = new BatchSizeEstimator(config);
+      targetBatchSize = estimator.nextBatchSize();
     }
 
     private long batchSize(long count, long weight) {
@@ -915,28 +908,13 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
         @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
         @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
-      targetBatchSizeState.readLater();
       bufferedCountState.readLater();
       bufferedWeightState.readLater();
 
       T value = element.getValue();
       int elementWeight = measureElementSize(elementSizeFn, value);
-
-      @Nullable Integer targetBatchSize = targetBatchSizeState.read();
-      int targetSize;
-      // Initialize the estimator and target batch size once per (key, window).
-      if (targetBatchSize == null) {
-        BatchSizeEstimator estimator = new BatchSizeEstimator(config);
-        targetSize = estimator.nextBatchSize();
-        targetBatchSizeState.write(targetSize);
-        batchEstimatorState.write(estimator);
-      } else {
-        targetSize = targetBatchSize;
-      }
 
       @Nullable Integer bufferedCount = bufferedCountState.read();
       int count = bufferedCount == null ? 0 : bufferedCount;
@@ -945,16 +923,13 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
 
       // Emit buffered elements first if adding this element would exceed the limits.
       // An element that exceeds the limits on its own is emitted in a singleton batch below.
-      if (count > 0 && exceedsLimits(count + 1L, weight + elementWeight, targetSize)) {
-        targetSize =
-            flushBatch(
-                bufferedElementsState,
-                bufferedCountState,
-                bufferedWeightState,
-                targetBatchSizeState,
-                batchEstimatorState,
-                bufferingTimer,
-                receiver);
+      if (count > 0 && exceedsLimits(count + 1L, weight + elementWeight, targetBatchSize)) {
+        flushBatch(
+            bufferedElementsState,
+            bufferedCountState,
+            bufferedWeightState,
+            bufferingTimer,
+            receiver);
         count = 0;
         weight = 0L;
       }
@@ -965,16 +940,14 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       bufferedCountState.write(count);
       bufferedWeightState.write(weight);
 
-      if (reachesLimits(count, weight, targetSize)) {
+      if (reachesLimits(count, weight, targetBatchSize)) {
         flushBatch(
             bufferedElementsState,
             bufferedCountState,
             bufferedWeightState,
-            targetBatchSizeState,
-            batchEstimatorState,
             bufferingTimer,
             receiver);
-      } else if (count == 1 && maxBatchDuration.isLongerThan(Duration.ZERO)) {
+      } else if (count == 1) {
         bufferingTimer.offset(maxBatchDuration).setRelative();
       }
     }
@@ -984,18 +957,10 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
         @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
         @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
       flushBatch(
-          bufferedElementsState,
-          bufferedCountState,
-          bufferedWeightState,
-          targetBatchSizeState,
-          batchEstimatorState,
-          bufferingTimer,
-          receiver);
+          bufferedElementsState, bufferedCountState, bufferedWeightState, bufferingTimer, receiver);
     }
 
     @OnWindowExpiration
@@ -1003,25 +968,14 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
         @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
         @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
-        @StateId(TARGET_BATCH_SIZE_STATE) ValueState<Integer> targetBatchSizeState,
-        @StateId(BATCH_ESTIMATOR_STATE) ValueState<BatchSizeEstimator> batchEstimatorState,
         OutputReceiver<List<T>> receiver) {
-      flushBatch(
-          bufferedElementsState,
-          bufferedCountState,
-          bufferedWeightState,
-          targetBatchSizeState,
-          batchEstimatorState,
-          null,
-          receiver);
+      flushBatch(bufferedElementsState, bufferedCountState, bufferedWeightState, null, receiver);
     }
 
-    private int flushBatch(
+    private void flushBatch(
         BagState<T> bufferedElementsState,
         ValueState<Integer> bufferedCountState,
         ValueState<Long> bufferedWeightState,
-        ValueState<Integer> targetBatchSizeState,
-        ValueState<BatchSizeEstimator> batchEstimatorState,
         @Nullable Timer bufferingTimer,
         OutputReceiver<List<T>> receiver) {
       List<T> batch = new ArrayList<>();
@@ -1029,8 +983,7 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
         batch.add(elem);
       }
       if (batch.isEmpty()) {
-        @Nullable Integer existingTarget = targetBatchSizeState.read();
-        return existingTarget == null ? config.minBatchSize : existingTarget;
+        return;
       }
       @Nullable Long bufferedWeight = bufferedWeightState.read();
       long currentWeight = bufferedWeight == null ? 0L : bufferedWeight;
@@ -1038,20 +991,13 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
       bufferedElementsState.clear();
       bufferedCountState.clear();
       bufferedWeightState.clear();
-      @Nullable BatchSizeEstimator estimator = batchEstimatorState.read();
-      if (estimator == null) {
-        estimator = new BatchSizeEstimator(config);
+      if (bufferingTimer != null) {
+        bufferingTimer.clear();
       }
       try (BatchSizeEstimator.Stopwatch sw = estimator.recordTime(recordedSize)) {
         receiver.output(batch);
       }
-      int nextTargetSize = estimator.nextBatchSize();
-      targetBatchSizeState.write(nextTargetSize);
-      batchEstimatorState.write(estimator);
-      if (bufferingTimer != null) {
-        bufferingTimer.clear();
-      }
-      return nextTargetSize;
+      targetBatchSize = estimator.nextBatchSize();
     }
   }
 

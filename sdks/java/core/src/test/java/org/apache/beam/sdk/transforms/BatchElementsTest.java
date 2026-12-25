@@ -161,6 +161,11 @@ public class BatchElementsTest implements Serializable {
   }
 
   @Test(expected = IllegalArgumentException.class)
+  public void testZeroMaxBatchDurationThrows() {
+    BatchElements.<String>withDefaults().withMaxBatchDuration(Duration.ZERO);
+  }
+
+  @Test(expected = IllegalArgumentException.class)
   public void testStatefulMaxBatchWeightRequiresElementSizeFn() {
     pipeline.enableAbandonedNodeEnforcement(false);
     pipeline
