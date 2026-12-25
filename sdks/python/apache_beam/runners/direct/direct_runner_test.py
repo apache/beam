@@ -39,6 +39,7 @@ from apache_beam.runners import TestDirectRunner
 from apache_beam.runners import create_runner
 from apache_beam.runners.direct.evaluation_context import _ExecutionContext
 from apache_beam.runners.direct.transform_evaluator import _GroupByKeyOnlyEvaluator
+from apache_beam.runners.direct.transform_evaluator import _ParDoEvaluator
 from apache_beam.runners.direct.transform_evaluator import _TransformEvaluator
 from apache_beam.testing import test_pipeline
 from apache_beam.testing.test_stream import TestStream
@@ -206,6 +207,39 @@ class BundleBasedRunnerTest(unittest.TestCase):
       assert_that(
           p | beam.Create([3, 1, 2]) | beam.ParDo(BatchDoFn()),
           equal_to([1, 2, 3]))
+
+  def test_process_batch_only_dofn_empty_input(self):
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(self, batch: list[int]):
+        raise AssertionError('process_batch called without elements')
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      assert_that(
+          p | beam.Create([]).with_output_types(int)
+          | beam.ParDo(BatchDoFn()),
+          equal_to([]))
+
+  def test_process_batch_only_dofn_caps_batch_size(self):
+    max_size = _ParDoEvaluator.MAX_BATCH_SIZE
+    count = 2 * max_size + 1
+
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(self, batch: list[int]) -> Iterator[tuple[int, int]]:
+        yield (len(batch), sum(batch))
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      result = (
+          p
+          | beam.Create([None])
+          | beam.FlatMap(lambda _: range(count)).with_output_types(int)
+          | beam.ParDo(BatchDoFn()))
+      assert_that(
+          result,
+          equal_to([(max_size, sum(range(max_size))),
+                    (max_size, sum(range(max_size,
+                                         2 * max_size))), (1, 2 * max_size)]))
 
   def test_process_batch_yields_batches_dofn(self):
     class BatchDoFn(beam.DoFn):

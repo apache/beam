@@ -854,6 +854,10 @@ class _TaggedReceivers(dict):
 
 class _ParDoEvaluator(_TransformEvaluator):
   """TransformEvaluator for ParDo transform."""
+
+  # Matches GeneralPurposeConsumerSet.MAX_BATCH_SIZE.
+  MAX_BATCH_SIZE = 4096
+
   def __init__(
       self,
       evaluation_context: 'EvaluationContext',
@@ -898,7 +902,11 @@ class _ParDoEvaluator(_TransformEvaluator):
         not getattr(dofn, '_process_defined', False) and
         getattr(dofn, '_process_batch_defined', False) and
         not is_stateful_dofn(dofn))
-    self._batch_fn = dofn
+    self._input_batch_converter = getattr(dofn, 'input_batch_converter', None)
+    if self._batch_only and self._input_batch_converter is None:
+      raise NotImplementedError(
+          'DoFn %s only defines process_batch() and no input batch '
+          'converter could be constructed' % dofn)
     self._batched_elements = []
 
     args = transform.args if hasattr(transform, 'args') else []
@@ -949,20 +957,21 @@ class _ParDoEvaluator(_TransformEvaluator):
   def process_element(self, element):
     if self._batch_only:
       self._batched_elements.append(element)
+      if len(self._batched_elements) >= self.MAX_BATCH_SIZE:
+        self._flush_batch()
       return
     self.runner.process(element)
 
+  def _flush_batch(self):
+    for windowed_batch in WindowedBatch.from_windowed_values(
+        self._batched_elements,
+        produce_fn=self._input_batch_converter.produce_batch):
+      self.runner.process_batch(windowed_batch)
+    self._batched_elements = []
+
   def finish_bundle(self):
-    if self._batch_only:
-      converter = getattr(self._batch_fn, 'input_batch_converter', None)
-      if converter is None:
-        raise NotImplementedError(
-            'DoFn %s only defines process_batch() and no input batch '
-            'converter could be constructed' % self._batch_fn)
-      for windowed_batch in WindowedBatch.from_windowed_values(
-          self._batched_elements, produce_fn=converter.produce_batch):
-        self.runner.process_batch(windowed_batch)
-      self._batched_elements = []
+    if self._batched_elements:
+      self._flush_batch()
     self.runner.finish()
     self.runner.teardown()
     bundles = list(self._tagged_receivers.values())

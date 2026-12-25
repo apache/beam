@@ -216,6 +216,7 @@ class _Bundle(common.Receiver):
     self.add(element)
 
   def receive_batch(self, windowed_batch: WindowedBatch) -> None:
+    assert not self._committed
     if self._output_batch_converter is None:
       raise NotImplementedError(
           'Cannot receive a batch without an output batch converter.')
