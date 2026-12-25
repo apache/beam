@@ -45,6 +45,11 @@ from apache_beam.typehints.schemas_test import get_test_beam_schemas_protos
 from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 
+_DAY_ROW = row_type.RowTypeConstraint.from_fields([
+    ('n', int),
+    ('day', Optional[datetime.date]),
+])
+
 
 @pytest.mark.uses_pyarrow
 class ArrowTypeCompatibilityTest(unittest.TestCase):
@@ -167,6 +172,21 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
       (DateTime, Timestamp(0)),
       (DateTime, datetime.datetime(2024, 1, 2)),
       (datetime.date, datetime.datetime(2024, 1, 2, 3)),
+      (datetime.date, 0),
+      (list[datetime.date], [None, datetime.datetime(2024, 1, 2, 3)]),
+      (dict[str, datetime.date], {
+          'k': datetime.datetime(2024, 1, 2, 3)
+      }),
+      (dict[datetime.date, str], {
+          datetime.datetime(2024, 1, 2, 3): 'v'
+      }),
+      (_DAY_ROW, _DAY_ROW.user_type(n=1, day=datetime.datetime(2024, 1, 2, 3))),
+      (_DAY_ROW, {
+          'n': 1, 'day': datetime.datetime(2024, 1, 2, 3)
+      }),
+      (list[_DAY_ROW], [{
+          'n': 1, 'day': 0
+      }]),
   ])
   def test_produce_batch_rejects_other_time_types(self, element_type, value):
     array_converter = BatchConverter.from_typehints(
@@ -179,14 +199,53 @@ class ArrowTypeCompatibilityTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, 'Expected a '):
       table_converter.produce_batch([row_type_.user_type(t=value)])
 
-  def test_explode_batch_in_chunks(self):
+  @parameterized.expand([
+      (list[Optional[datetime.date]], [None, datetime.date(2024, 1, 2)]),
+      (_DAY_ROW, {
+          'n': 1, 'day': datetime.date(2024, 1, 2)
+      }),
+      (_DAY_ROW, {
+          'n': 1, 'day': None
+      }),
+  ])
+  def test_nested_dates(self, element_type, value):
     converter = BatchConverter.from_typehints(
-        element_type=row_type.RowTypeConstraint.from_fields([('a', int)]),
+        element_type=Optional[element_type], batch_type=pa.Array)
+    batch = converter.produce_batch([value, None])
+    self.assertEqual(list(converter.explode_batch(batch)), [value, None])
+
+  def test_map_of_dates(self):
+    converter = BatchConverter.from_typehints(
+        element_type=dict[str, Optional[datetime.date]], batch_type=pa.Array)
+    day = datetime.date(2024, 1, 2)
+    batch = converter.produce_batch([{'k': day, 'none': None}])
+    self.assertEqual(batch.items.to_pylist(), [day, None])
+
+  @parameterized.expand([
+      (int, range(9000), pa.int64()),
+      (
+          Timestamp, [None] + [Timestamp(micros=i) for i in range(8999)],
+          pa.timestamp('us', tz='UTC')),
+      (
+          DateTime, [None] + [DateTime(0, i) for i in range(8999)],
+          pa.timestamp('us')),
+  ])
+  def test_explode_batch_in_chunks(self, element_type, values, arrow_type):
+    values = list(values)
+    array_converter = BatchConverter.from_typehints(
+        element_type=Optional[element_type], batch_type=pa.Array)
+    array = array_converter.produce_batch(values)
+    self.assertEqual(array.type, arrow_type)
+    self.assertEqual(list(array_converter.explode_batch(array)), values)
+    table_converter = BatchConverter.from_typehints(
+        element_type=row_type.RowTypeConstraint.from_fields([
+            ('a', Optional[element_type])
+        ]),
         batch_type=pa.Table)
     table = pa.concat_tables(
-        [pa.table({'a': range(5000)}), pa.table({'a': range(5000, 9000)})])
-    self.assertEqual([row.a for row in converter.explode_batch(table)],
-                     list(range(9000)))
+        [pa.table({'a': array[:5000]}), pa.table({'a': array[5000:]})])
+    self.assertEqual([row.a for row in table_converter.explode_batch(table)],
+                     values)
 
 
 @parameterized_class([

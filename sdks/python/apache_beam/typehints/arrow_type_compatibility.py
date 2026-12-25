@@ -330,16 +330,17 @@ _MICROS_PER_DAY = 86_400_000_000
 _EXPLODE_CHUNK_ROWS = 4096
 
 
-def _contains_timestamp(arrow_type: pa.DataType) -> bool:
-  return pa.types.is_timestamp(arrow_type) or any(
-      _contains_timestamp(arrow_type.field(i).type)
+def _contains(arrow_type: pa.DataType, is_type) -> bool:
+  return is_type(arrow_type) or any(
+      _contains(arrow_type.field(i).type, is_type)
       for i in range(arrow_type.num_fields))
 
 
 def _check_no_nested_timestamps(arrow_type: pa.DataType):
   # TODO(https://github.com/apache/beam/issues/23817): Convert timestamps inside
   # arrays, maps and rows too. The batch converters only convert top-level ones.
-  if pa.types.is_nested(arrow_type) and _contains_timestamp(arrow_type):
+  if pa.types.is_nested(arrow_type) and _contains(arrow_type,
+                                                  pa.types.is_timestamp):
     raise NotImplementedError(
         "Timestamp and DateTime fields inside an array, map or row are not "
         f"supported yet, only top-level ones: {arrow_type}")
@@ -379,16 +380,40 @@ def _to_arrow_micros(value, expected_type):
   return value.micros
 
 
+def _check_dates(values, arrow_type: pa.DataType):
+  """Raises a TypeError if a date field, also a nested one, has a value that is
+  not a plain ``datetime.date``."""
+  if not _contains(arrow_type, pa.types.is_date):
+    return
+  values = [v for v in values if v is not None]
+  if pa.types.is_date(arrow_type):
+    for v in values:
+      if not isinstance(v, datetime.date) or isinstance(v, datetime.datetime):
+        raise TypeError(f'Expected a datetime.date, but got {v!r}.')
+  elif pa.types.is_map(arrow_type):
+    items = [
+        kv for v in values for kv in (v.items() if hasattr(v, 'items') else v)
+    ]
+    _check_dates([k for k, _ in items], arrow_type.key_type)
+    _check_dates([v for _, v in items], arrow_type.item_type)
+  elif pa.types.is_struct(arrow_type):
+    for i in range(arrow_type.num_fields):
+      field = arrow_type.field(i)
+      _check_dates(
+          [v.get(field.name) if isinstance(v, dict) else v[i] for v in values],
+          field.type)
+  else:
+    _check_dates([item for v in values for item in v], arrow_type.value_type)
+
+
 def _to_arrow_array(values, arrow_type: pa.DataType) -> pa.Array:
   # pyarrow would take a wrong date or time type without an error and drop its
-  # time of day or its time zone.
+  # time of day or its time zone, or read an int as days since 1970.
   if pa.types.is_timestamp(arrow_type):
     expected_type = Timestamp if arrow_type.tz else DateTime
     values = [_to_arrow_micros(v, expected_type) for v in values]
-  elif pa.types.is_date(arrow_type):
-    for value in values:
-      if isinstance(value, datetime.datetime):
-        raise TypeError(f'Expected a datetime.date, but got {value!r}.')
+  else:
+    _check_dates(values, arrow_type)
   return pa.array(values, type=arrow_type)
 
 
@@ -485,7 +510,9 @@ class PyarrowArrayBatchConverter(BatchConverter):
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
     if pa.types.is_timestamp(batch.type):
-      yield from _from_arrow_timestamps(batch)
+      for offset in range(0, len(batch), _EXPLODE_CHUNK_ROWS):
+        yield from _from_arrow_timestamps(
+            batch.slice(offset, _EXPLODE_CHUNK_ROWS))
       return
     for val in batch:
       yield val.as_py()
