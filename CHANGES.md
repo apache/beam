@@ -168,6 +168,7 @@
 * (Python) Model Handlers for Remote Inference such as `OpenAIModelHandler`, `AnthropicModelHandler`, `GeminiModelHandler` and `VertexAIModelHandlerJSON`, now accept `env_vars` ([#41712](https://github.com/apache/beam/issues/41712)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Go) Fixed `spannerio.Query` panicking with its default batched reads ([#42529](https://github.com/apache/beam/issues/42529)).
+* (Go) Fixed `spannerio.Query` silently ignoring `WithTimestampBound` and performing strong reads ([#42529](https://github.com/apache/beam/issues/42529)).
 
 ## Security Fixes
 
