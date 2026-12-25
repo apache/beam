@@ -20,12 +20,14 @@
 For internal use, no backward compatibility guarantees.
 """
 
+import dataclasses
 import datetime
 import decimal
 import json
 import math
 from collections.abc import Callable
 from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
 from typing import Optional
 
@@ -293,7 +295,11 @@ def _logical_value_to_json(value: Any) -> Any:
   containers. Decimals become floats, which keep about 15 significant digits.
   """
   if isinstance(value, Timestamp):
-    return value.to_rfc3339()
+    try:
+      return value.to_rfc3339()
+    except OverflowError:
+      # Outside the datetime range, e.g. the bounds of the global window.
+      return value.to_utc_isoformat() + 'Z'
   elif isinstance(value, (DateTime, datetime.date, datetime.time)):
     return value.isoformat()
   elif isinstance(value, decimal.Decimal):
@@ -306,9 +312,16 @@ def _logical_value_to_json(value: Any) -> Any:
         k: _logical_value_to_json(v)
         for (k, v) in value._asdict().items() if v is not None
     }
+  elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+    return {
+        field.name: _logical_value_to_json(v)
+        for field in dataclasses.fields(value)
+        if (v := getattr(value, field.name)) is not None
+    }
   elif isinstance(value, Mapping):
     return {k: _logical_value_to_json(v) for (k, v) in value.items()}
-  elif isinstance(value, (list, tuple)):
+  elif isinstance(value, Sequence) and not isinstance(value,
+                                                      (str, bytes, bytearray)):
     return [_logical_value_to_json(v) for v in value]
   else:
     return value
@@ -375,12 +388,14 @@ def _validate_compatible(weak_schema, strong_schema):
   elif weak_schema['type'] == 'object':
     # If the weak schema allows for arbitrary keys (is a map),
     # the strong schema must also allow for arbitrary keys.
-    if weak_schema.get('additionalProperties'):
-      if not strong_schema.get('additionalProperties', True):
+    # An empty schema ({}) allows any value, just like True.
+    strong_additional = strong_schema.get('additionalProperties', True)
+    if weak_schema.get('additionalProperties', False) is not False:
+      if strong_additional is False:
         raise ValueError('Incompatible types: map vs object')
-      _validate_compatible(
-          weak_schema['additionalProperties'],
-          strong_schema['additionalProperties'])
+      if isinstance(strong_additional, dict) and strong_additional:
+        _validate_compatible(
+            weak_schema['additionalProperties'], strong_additional)
     for required in strong_schema.get('required', []):
       if required not in weak_schema['properties']:
         raise ValueError(f"Missing or unknown property '{required}'")
@@ -391,7 +406,7 @@ def _validate_compatible(weak_schema, strong_schema):
           _validate_compatible(spec, strong_schema['properties'][name])
         except Exception as exn:
           raise ValueError(f"Incompatible schema for '{name}'") from exn
-      elif not strong_schema.get('additionalProperties', True):
+      elif strong_additional is False:
         # The property is not explicitly in the strong schema, and the strong
         # schema does not allow for extra properties.
         raise ValueError(

@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import collections
+import dataclasses
 import datetime
 import decimal
 import json
@@ -28,6 +30,8 @@ from typing import Optional
 import apache_beam as beam
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
+from apache_beam.utils.timestamp import MIN_TIMESTAMP
 from apache_beam.utils.timestamp import DateTime
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.yaml import json_utils
@@ -42,6 +46,12 @@ class Nested(NamedTuple):
   time: Optional[Timestamp]
 
 
+@dataclasses.dataclass
+class Visit:
+  day: datetime.date
+  note: Optional[str] = None
+
+
 class Event(NamedTuple):
   id: int
   time: Optional[Timestamp] = None
@@ -54,6 +64,7 @@ class Event(NamedTuple):
   nested: Optional[Nested] = None
   days: Optional[tuple[datetime.date, ...]] = None
   pair: Optional[tuple[int, datetime.date]] = None
+  visits: Optional[tuple[Visit, ...]] = None
   anything: Any = None
 
 
@@ -384,6 +395,35 @@ class JsonUtilsTest(unittest.TestCase):
             },
         })
 
+  def test_json_formater_timestamps_outside_datetime_range(self):
+    # ExtractWindowingInfo emits these for the global window.
+    self.assertEqual(
+        self._event_to_json(
+            Event(id=1, time=MIN_TIMESTAMP, history=[MAX_TIMESTAMP])),
+        {
+            'id': 1,
+            'time': '-290308-12-21T19:59:05.225000Z',
+            'history': ['294247-01-10T04:00:54.775000Z'],
+        })
+
+  def test_json_formater_dataclasses_and_sequences(self):
+    visit = Visit(day=datetime.date(2024, 1, 2))
+    self.assertEqual(
+        self._event_to_json(
+            Event(
+                id=1,
+                visits=(visit, ),
+                anything=[visit, range(2), collections.deque([visit.day])])),
+        {
+            'id': 1,
+            'visits': [{
+                'day': '2024-01-02'
+            }],
+            'anything': [{
+                'day': '2024-01-02'
+            }, [0, 1], ['2024-01-02']],
+        })
+
   def test_json_formater_null_fields(self):
     self.assertEqual(self._event_to_json(Event(id=1)), {'id': 1})
     # Empty values are not null, so they are kept.
@@ -450,6 +490,35 @@ class JsonUtilsTest(unittest.TestCase):
             days=(datetime.date(2024, 1, 2), )))
     with self.assertRaisesRegex(jsonschema.ValidationError, 'time'):
       validate(Event(id=1, nested=Nested(time=None)))
+
+  @unittest.skipIf(jsonschema is None, "Yaml dependencies not installed")
+  def test_row_validator_map_fields(self):
+    def validate(value_type, value, **field_schema):
+      row_type = NamedTuple('MapRow', [('field', Mapping[str, value_type])])
+      json_utils.row_validator(
+          schemas.schema_from_element_type(row_type),
+          {
+              'type': 'object',
+              'properties': {
+                  'field': {
+                      'type': 'object', **field_schema
+                  }
+              }
+          })(
+              row_type(field={'a': value}))
+
+    for value_type, value in [(str, 'x'),
+                              (datetime.date, datetime.date(2024, 1, 2))]:
+      with self.subTest(value_type=value_type):
+        validate(value_type, value)
+        validate(value_type, value, additionalProperties=True)
+        validate(value_type, value, additionalProperties={})
+        validate(value_type, value, additionalProperties={'type': 'string'})
+        with self.assertRaisesRegex(ValueError, "'field'") as cm:
+          validate(value_type, value, additionalProperties=False)
+        self.assertIn('map vs object', str(cm.exception.__cause__))
+    with self.assertRaisesRegex(ValueError, "'field'"):
+      validate(str, 'x', additionalProperties={'type': 'integer'})
 
 
 if __name__ == '__main__':
