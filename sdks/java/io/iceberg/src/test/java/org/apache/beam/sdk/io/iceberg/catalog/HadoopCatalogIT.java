@@ -52,7 +52,7 @@ public class HadoopCatalogIT extends IcebergCatalogBaseIT {
             ImmutableMap.<String, String>builder()
                 .put("type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP)
                 .put("warehouse", warehouse)
-                .put("io-impl", "org.apache.iceberg.gcp.gcs.GCSFileIO")
+                .put("io-impl", IcebergCdcWriteBaseIT.ioImplFor(warehouse))
                 .build())
         .build();
   }

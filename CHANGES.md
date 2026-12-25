@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Java and Managed I/O) IcebergIO can now overwrite entire tables or just the partitions in a bounded input. <!-- no-issue-link: No tracking issue for IcebergIO overwrite -->
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).
 * pgvector enrichment handler added (Python) ([#41713](https://github.com/apache/beam/issues/41713)). `PostgresVectorSearchEnrichmentHandler` runs vector similarity search (cosine, L2 or inner product) with optional filters on PostgreSQL, AlloyDB and Cloud SQL for PostgreSQL, and reads tables written by `PostgresVectorWriterConfig`.

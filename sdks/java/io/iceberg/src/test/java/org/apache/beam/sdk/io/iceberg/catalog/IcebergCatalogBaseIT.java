@@ -245,13 +245,18 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     namespacesToCleanup.add(namespace());
     catalog = createCatalog();
     catalogSetup();
-    Thread.sleep(SETUP_TEARDOWN_SLEEP_MS);
+    if (IcebergCdcWriteBaseIT.isGcs(warehouse)) {
+      Thread.sleep(SETUP_TEARDOWN_SLEEP_MS);
+    }
   }
 
   @After
   public void cleanUp() throws Exception {
     catalogCleanup(namespacesToCleanup.stream().map(Namespace::of).collect(Collectors.toList()));
     LOG.info("Successfully cleaned up namespaces: {}", namespacesToCleanup);
+    if (!IcebergCdcWriteBaseIT.isGcs(warehouse)) {
+      return;
+    }
     Thread.sleep(SETUP_TEARDOWN_SLEEP_MS);
 
     try {
@@ -1205,6 +1210,45 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
     List<Record> returnedRecords = readRecords(table);
     assertThat(
         returnedRecords, containsInAnyOrder(inputRows.stream().map(RECORD_FUNC::apply).toArray()));
+  }
+
+  @Test
+  public void testOverwriteTable() throws IOException {
+    Row replacement = Row.fromRow(inputRows.get(0)).withFieldValue("char", "new").build();
+    assertThat(
+        overwritePartitionedTable("overwrite", replacement),
+        containsInAnyOrder(RECORD_FUNC.apply(replacement)));
+  }
+
+  @Test
+  public void testOverwritePartitions() throws IOException {
+    Row replacement = Row.fromRow(inputRows.get(0)).withFieldValue("char", "new").build();
+    assertThat(
+        overwritePartitionedTable("overwrite-partitions", replacement),
+        containsInAnyOrder(RECORD_FUNC.apply(replacement), RECORD_FUNC.apply(inputRows.get(1))));
+  }
+
+  private List<Record> overwritePartitionedTable(String mode, Row replacement) throws IOException {
+    Map<String, Object> seedConfig = new HashMap<>(managedIcebergConfig(tableId()));
+    seedConfig.put("partition_fields", Collections.singletonList("str"));
+    TestPipeline seed = TestPipeline.create();
+    seed.enableAbandonedNodeEnforcement(false);
+    seed.apply(Create.of(inputRows.get(0), inputRows.get(1)).withRowSchema(BEAM_SCHEMA))
+        .apply(Managed.write(ICEBERG).withConfig(seedConfig));
+    seed.run().waitUntilFinish();
+
+    Table table = catalog.loadTable(TableIdentifier.parse(tableId()));
+    long originalSnapshot = table.currentSnapshot().snapshotId();
+    Map<String, Object> config = new HashMap<>(managedIcebergConfig(tableId()));
+    config.put("mode", mode);
+    pipeline
+        .apply(Create.of(replacement).withRowSchema(BEAM_SCHEMA))
+        .apply(Managed.write(ICEBERG).withConfig(config));
+    pipeline.run().waitUntilFinish();
+
+    table.refresh();
+    assertEquals(Long.valueOf(originalSnapshot), table.currentSnapshot().parentId());
+    return readRecords(table);
   }
 
   @Test

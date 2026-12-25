@@ -1195,7 +1195,7 @@ and Beam SQL is invoked via the Managed API under the hood.
         <code style="color: green">str</code>
       </td>
       <td>
-        Controls how rows are written. 'append' (default) appends every row as new data. 'merge-on-read' treats each row as a change (INSERT, UPDATE_BEFORE, UPDATE_AFTER, or DELETE) applied to the table by primary key.
+        'append' (default) adds rows. For bounded input, 'overwrite' replaces all rows in each destination table. Empty input clears a named table. A table template only affects tables that receive rows. 'overwrite-partitions' replaces only the partitions in the bounded input. It requires a partitioned table whose live data files all use the current partition spec. Avoid concurrent writes during either kind of overwrite. 'merge-on-read' treats each row as a change (INSERT, UPDATE_BEFORE, UPDATE_AFTER, or DELETE) applied to the table by primary key.
       </td>
     </tr>
     <tr>

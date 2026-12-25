@@ -30,6 +30,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 class PortableIcebergDestinations implements DynamicDestinations {
   private final RowFilter rowFilter;
   private final RowStringInterpolator interpolator;
+  private final @Nullable String staticTableIdentifier;
   private final String fileFormat;
 
   private final @Nullable List<String> partitionFields;
@@ -47,6 +48,7 @@ class PortableIcebergDestinations implements DynamicDestinations {
       @Nullable List<String> fieldsToKeep,
       @Nullable String onlyField) {
     this.interpolator = new RowStringInterpolator(destinationTemplate, inputSchema);
+    this.staticTableIdentifier = destinationTemplate.contains("{") ? null : destinationTemplate;
     this.partitionFields = partitionFields;
     this.sortFields = sortFields;
     this.tableProperties = tableProperties;
@@ -78,6 +80,11 @@ class PortableIcebergDestinations implements DynamicDestinations {
   @Override
   public String getTableStringIdentifier(ValueInSingleWindow<Row> element) {
     return interpolator.interpolate(element);
+  }
+
+  @Override
+  public @Nullable String getStaticTableIdentifier() {
+    return staticTableIdentifier;
   }
 
   @Override

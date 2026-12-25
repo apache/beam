@@ -1210,6 +1210,20 @@ public class RecordWriterManagerTest {
   }
 
   @Test
+  public void partitionOverwriteSharesTheFirstRefreshAcrossWriters() {
+    Table table = mock(Table.class);
+    IcebergDestination destination = windowedDestination.getValue();
+    TableCache.put(
+        catalogConfig, destination.getTableIdentifier(), table, Instant.now().minusSeconds(1));
+    RecordWriterManager.TableLoader loader =
+        new RecordWriterManager.TableLoader(catalogConfig, true);
+
+    loader.load(destination, BEAM_SCHEMA);
+    loader.load(destination, BEAM_SCHEMA);
+    verify(table, times(1)).refresh();
+  }
+
+  @Test
   public void testGetOrCreateTable_refreshLogic() {
     Table mockTable = mock(Table.class);
     TableIdentifier identifier = TableIdentifier.of("db", "table");

@@ -78,7 +78,9 @@ public class IcebergWriteSchemaTransformProvider
 
   @Override
   public String description() {
-    return "Writes Beam Rows to Iceberg, appending them by default. Set mode to 'merge-on-read' to "
+    return "Writes Beam Rows to Iceberg, appending them by default. For bounded input, set mode to "
+        + "'overwrite' to replace tables or 'overwrite-partitions' to replace just the partitions "
+        + "in the input. Set mode to 'merge-on-read' to "
         + "apply them as a stream of row-level changes (INSERT/UPDATE_BEFORE/UPDATE_AFTER/DELETE) "
         + "by primary key instead.\n"
         + "Returns a 'snapshots' PCollection representing the snapshots produced in the process, "
@@ -118,7 +120,11 @@ public class IcebergWriteSchemaTransformProvider
     public abstract @Nullable Integer getDirectWriteByteLimit();
 
     @SchemaFieldDescription(
-        "Controls how rows are written. 'append' (default) appends every row as new data. "
+        "'append' (default) adds rows. For bounded input, 'overwrite' replaces all rows in each "
+            + "destination table. An empty input simply clears the table. A table template only affects "
+            + "tables that receive rows. 'overwrite-partitions' replaces only the partitions in the "
+            + "bounded input. It requires a partitioned table whose live data files all use the "
+            + "current partition spec. "
             + "'merge-on-read' treats each row as a change (INSERT, UPDATE_BEFORE, UPDATE_AFTER, "
             + "or DELETE) applied to the table by primary key.")
     public abstract @Nullable String getMode();
@@ -366,6 +372,8 @@ public class IcebergWriteSchemaTransformProvider
 
     enum Mode {
       APPEND("append"),
+      OVERWRITE("overwrite"),
+      OVERWRITE_PARTITIONS("overwrite-partitions"),
       MERGE_ON_READ("merge-on-read");
 
       /** The value users set {@code mode} to. */
@@ -379,55 +387,54 @@ public class IcebergWriteSchemaTransformProvider
     /** The write mode this configuration selects; unset means append. */
     Mode mode() {
       @Nullable String mode = getMode();
-      if (mode == null || mode.equalsIgnoreCase(Mode.APPEND.optionValue)) {
+      if (mode == null) {
         return Mode.APPEND;
       }
-      if (mode.equalsIgnoreCase(Mode.MERGE_ON_READ.optionValue)) {
-        return Mode.MERGE_ON_READ;
+      for (Mode candidate : Mode.values()) {
+        if (mode.equalsIgnoreCase(candidate.optionValue)) {
+          return candidate;
+        }
       }
       throw new IllegalArgumentException(
           String.format(
-              "Unknown mode '%s'; expected '%s' or '%s'.",
-              mode, Mode.APPEND.optionValue, Mode.MERGE_ON_READ.optionValue));
+              "Unknown mode '%s'; expected 'append', 'overwrite', 'overwrite-partitions' or 'merge-on-read'.",
+              mode));
     }
 
     /** Rejects every set option that the selected mode does not support. */
     void validateModeOptions() {
-      // Resolve the mode first so an unknown value fails here, not only once an option trips it.
       Mode mode = mode();
       List<String> unsupported = new ArrayList<>();
-      // Merge-on-read only: the change-stream contract.
-      requireMode(
-          Mode.MERGE_ON_READ, "sequence_number_column", getSequenceNumberColumn(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "change_type_column", getChangeTypeColumn(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "change_type_map", getChangeTypeMap(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "upsert", getUpsert(), unsupported);
-      // Merge-on-read only, until the append write grows these features.
-      requireMode(Mode.MERGE_ON_READ, "equality_columns", getEqualityColumns(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "num_shards", getNumShards(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "shards_per_partition", getShardsPerPartition(), unsupported);
-      requireMode(
-          Mode.MERGE_ON_READ, "allowed_lateness_seconds", getAllowedLatenessSeconds(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "sink_id", getSinkId(), unsupported);
-      requireMode(
-          Mode.MERGE_ON_READ, "token_heartbeat_seconds", getTokenHeartbeatSeconds(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "snapshot_properties", getSnapshotProperties(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "error_handling", getErrorHandling(), unsupported);
-      requireMode(Mode.MERGE_ON_READ, "sorter_memory_mb", getSorterMemoryMb(), unsupported);
-      // Append only: merge-on-read has neither a direct-write path nor a side-input table cache.
-      requireMode(Mode.APPEND, "direct_write_byte_limit", getDirectWriteByteLimit(), unsupported);
-      requireMode(Mode.APPEND, "distribution_mode", getDistributionMode(), unsupported);
-      requireMode(Mode.APPEND, "autosharding", getAutosharding(), unsupported);
-      requireMode(Mode.APPEND, "write_properties", getWriteProperties(), unsupported);
-      requireMode(
-          Mode.APPEND, "using_side_input_table_cache", getUseSideInputTableCache(), unsupported);
-      requireMode(
-          Mode.APPEND,
-          "table_refresh_interval_seconds",
-          getTableCacheRefreshIntervalSeconds(),
-          unsupported);
-      requireMode(Mode.APPEND, "maximum_cache_size", getMaximumTableCacheSize(), unsupported);
-      requireMode(Mode.APPEND, "polling_buckets", getTableCachePollingBuckets(), unsupported);
+      if (mode != Mode.MERGE_ON_READ) {
+        rejectIfSet(unsupported, "sequence_number_column", getSequenceNumberColumn());
+        rejectIfSet(unsupported, "change_type_column", getChangeTypeColumn());
+        rejectIfSet(unsupported, "change_type_map", getChangeTypeMap());
+        rejectIfSet(unsupported, "upsert", getUpsert());
+        rejectIfSet(unsupported, "equality_columns", getEqualityColumns());
+        rejectIfSet(unsupported, "num_shards", getNumShards());
+        rejectIfSet(unsupported, "shards_per_partition", getShardsPerPartition());
+        rejectIfSet(unsupported, "allowed_lateness_seconds", getAllowedLatenessSeconds());
+        rejectIfSet(unsupported, "sink_id", getSinkId());
+        rejectIfSet(unsupported, "token_heartbeat_seconds", getTokenHeartbeatSeconds());
+        rejectIfSet(unsupported, "snapshot_properties", getSnapshotProperties());
+        rejectIfSet(unsupported, "error_handling", getErrorHandling());
+        rejectIfSet(unsupported, "sorter_memory_mb", getSorterMemoryMb());
+      }
+      if (mode != Mode.APPEND) {
+        rejectIfSet(unsupported, "direct_write_byte_limit", getDirectWriteByteLimit());
+      }
+      if (mode == Mode.MERGE_ON_READ) {
+        rejectIfSet(unsupported, "distribution_mode", getDistributionMode());
+        rejectIfSet(unsupported, "autosharding", getAutosharding());
+        rejectIfSet(unsupported, "write_properties", getWriteProperties());
+        rejectIfSet(unsupported, "using_side_input_table_cache", getUseSideInputTableCache());
+        rejectIfSet(
+            unsupported, "table_refresh_interval_seconds", getTableCacheRefreshIntervalSeconds());
+        rejectIfSet(unsupported, "maximum_cache_size", getMaximumTableCacheSize());
+        rejectIfSet(unsupported, "polling_buckets", getTableCachePollingBuckets());
+      } else if (mode != Mode.APPEND) {
+        rejectIfSet(unsupported, "triggering_frequency_seconds", getTriggeringFrequencySeconds());
+      }
       if (!unsupported.isEmpty()) {
         throw new IllegalArgumentException(
             String.format(
@@ -436,10 +443,9 @@ public class IcebergWriteSchemaTransformProvider
       }
     }
 
-    /** Records {@code option} as unsupported when it is set under a mode other than its own. */
-    private void requireMode(
-        Mode supported, String option, @Nullable Object value, List<String> unsupported) {
-      if (value != null && mode() != supported) {
+    private static void rejectIfSet(
+        List<String> unsupported, String option, @Nullable Object value) {
+      if (value != null) {
         unsupported.add(option);
       }
     }
@@ -492,10 +498,10 @@ public class IcebergWriteSchemaTransformProvider
       PCollection<Row> rows = input.get(INPUT_TAG);
       return configuration.mode() == Configuration.Mode.MERGE_ON_READ
           ? expandCdc(rows)
-          : expandAppend(rows);
+          : expandWriteRows(rows);
     }
 
-    private PCollectionRowTuple expandAppend(PCollection<Row> rows) {
+    private PCollectionRowTuple expandWriteRows(PCollection<Row> rows) {
       IcebergIO.WriteRows writeTransform =
           IcebergIO.writeRows(configuration.getIcebergCatalog())
               .to(
@@ -509,6 +515,12 @@ public class IcebergWriteSchemaTransformProvider
                       configuration.getDrop(),
                       configuration.getKeep(),
                       configuration.getOnly()));
+
+      if (configuration.mode() == Configuration.Mode.OVERWRITE) {
+        writeTransform = writeTransform.overwrite();
+      } else if (configuration.mode() == Configuration.Mode.OVERWRITE_PARTITIONS) {
+        writeTransform = writeTransform.overwritePartitions();
+      }
 
       Integer trigFreq = configuration.getTriggeringFrequencySeconds();
       if (trigFreq != null) {
@@ -565,7 +577,6 @@ public class IcebergWriteSchemaTransformProvider
         }
       }
 
-      // TODO: support dynamic destinations
       IcebergWriteResult result = rows.apply(writeTransform);
 
       PCollection<Row> snapshots =

@@ -73,6 +73,11 @@ class OneTableDynamicDestinations implements DynamicDestinations, Externalizable
 
   @Override
   public String getTableStringIdentifier(ValueInSingleWindow<Row> element) {
+    return getStaticTableIdentifier();
+  }
+
+  @Override
+  public String getStaticTableIdentifier() {
     return checkStateNotNull(tableIdString);
   }
 

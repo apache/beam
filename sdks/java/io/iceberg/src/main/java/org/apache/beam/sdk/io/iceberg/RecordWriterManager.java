@@ -27,6 +27,8 @@ import com.google.common.cache.RemovalNotification;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import java.io.IOException;
+import java.io.Serializable;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +107,9 @@ class RecordWriterManager implements AutoCloseable {
       this.icebergDestination = icebergDestination;
       this.schema = table.schema();
       this.spec = table.spec();
+      if (tableLoader.requirePartitionedTable) {
+        OverwriteFilesToTables.validatePartitionedTable(spec, table.name());
+      }
       this.routingPartitionKey = new PartitionKey(spec, schema);
       this.wrapper = new InternalRecordWrapper(schema.asStruct());
       this.table = table;
@@ -205,7 +210,7 @@ class RecordWriterManager implements AutoCloseable {
     }
   }
 
-  private final IcebergCatalogConfig catalogConfig;
+  private final TableLoader tableLoader;
   private final String filePrefix;
   private final long maxFileSize;
   private final int maxNumWriters;
@@ -242,7 +247,23 @@ class RecordWriterManager implements AutoCloseable {
       int maxNumWriters,
       @Nullable Map<String, String> writeProperties,
       @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs) {
-    this.catalogConfig = catalogConfig;
+    this(
+        new TableLoader(catalogConfig, false),
+        filePrefix,
+        maxFileSize,
+        maxNumWriters,
+        writeProperties,
+        sideInputTableSpecs);
+  }
+
+  RecordWriterManager(
+      TableLoader tableLoader,
+      String filePrefix,
+      long maxFileSize,
+      int maxNumWriters,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs) {
+    this.tableLoader = tableLoader;
     this.filePrefix = filePrefix;
     this.maxFileSize = maxFileSize;
     this.maxNumWriters = maxNumWriters;
@@ -276,11 +297,36 @@ class RecordWriterManager implements AutoCloseable {
     if (sideInputTableSpecs != null && sideInputTableSpecs.containsKey(tableIdString)) {
       SerializableTableSpec spec = sideInputTableSpecs.get(tableIdString);
       if (spec != null) {
-        return new SideInputTable(spec, catalogConfig);
+        return new SideInputTable(spec, tableLoader.catalogConfig);
       }
     }
-    return TableCache.getAndRefreshIfStale(
-        catalogConfig, identifier, () -> loadOrCreateTable(destination, dataSchema));
+    return tableLoader.load(destination, dataSchema);
+  }
+
+  static final class TableLoader implements Serializable {
+    private final IcebergCatalogConfig catalogConfig;
+    private final boolean requirePartitionedTable;
+    private transient @Nullable Instant firstLookup;
+
+    TableLoader(IcebergCatalogConfig catalogConfig, boolean requirePartitionedTable) {
+      this.catalogConfig = catalogConfig;
+      this.requirePartitionedTable = requirePartitionedTable;
+    }
+
+    Table load(IcebergDestination destination, Schema dataSchema) {
+      // A previous job may have cached a partition spec that no longer applies. Refresh once
+      // per table when this worker starts, then share the result across partition writers.
+      if (requirePartitionedTable && firstLookup == null) {
+        firstLookup = Instant.now();
+      }
+      return TableCache.getAndRefreshIfStale(
+          catalogConfig,
+          destination.getTableIdentifier(),
+          () ->
+              loadOrCreateTable(
+                  catalogConfig.catalog(), destination, dataSchema, requirePartitionedTable),
+          firstLookup);
+    }
   }
 
   @VisibleForTesting
@@ -288,13 +334,25 @@ class RecordWriterManager implements AutoCloseable {
     return getOrCreateTable(destination, dataSchema, this.sideInputTableSpecs);
   }
 
-  private Table loadOrCreateTable(IcebergDestination destination, Schema dataSchema) {
-    Catalog catalog = catalogConfig.catalog();
+  static Table loadOrCreateTable(
+      Catalog catalog,
+      IcebergDestination destination,
+      Schema dataSchema,
+      boolean requirePartitionedTable) {
     TableIdentifier identifier = destination.getTableIdentifier();
     Namespace namespace = identifier.namespace();
     @Nullable IcebergTableCreateConfig createConfig = destination.getTableCreateConfig();
     PartitionSpec partitionSpec =
         createConfig != null ? createConfig.getPartitionSpec() : PartitionSpec.unpartitioned();
+    if (requirePartitionedTable && partitionSpec.isUnpartitioned()) {
+      try {
+        return catalog.loadTable(identifier);
+      } catch (NoSuchTableException e) {
+        throw new IllegalArgumentException(
+            "Cannot create " + identifier + " for partition overwrite without partition fields.",
+            e);
+      }
+    }
     SortOrder sortOrder = createConfig != null ? createConfig.getSortOrder() : SortOrder.unsorted();
     Map<String, String> tableProperties =
         createConfig != null && createConfig.getTableProperties() != null
