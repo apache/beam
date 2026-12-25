@@ -31,6 +31,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
@@ -209,6 +210,11 @@ public class JavaClassLookupTransformProviderTest {
     public DummyTransformWithConstructorAndBuilderMethods withIntField1(int intField1) {
       this.intField1 = intField1;
       return this;
+    }
+
+    @Override
+    public String toString() {
+      return "DummyTransform{" + strField1 + ", " + strField2 + "}";
     }
   }
 
@@ -1136,6 +1142,9 @@ public class JavaClassLookupTransformProviderTest {
                 testClassLookupExpansionRequestConstruction(
                     payloadBuilder.build(), ImmutableMap.of()));
     assertTrue(thrown.getMessage().contains("Could not find a matching method"));
+    String stackTrace = Throwables.getStackTraceAsString(thrown);
+    assertFalse(stackTrace, stackTrace.contains("test_str_1"));
+    assertFalse(stackTrace, stackTrace.contains("test_str_2"));
   }
 
   private SchemaApi.Schema getProtoSchemaFromRow(Row row) {
