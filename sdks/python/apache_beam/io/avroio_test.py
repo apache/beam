@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import pathlib
 import pytz
 import pytest
 import re
@@ -202,6 +203,21 @@ class AvroBase(object):
         readback = (
             p
             | avroio.ReadFromAvro(path + '*', as_rows=True)
+            | beam.Map(stable_repr))
+        assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
+  def test_schema_read_write_with_pathlike(self):
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = pathlib.Path(tmp_dirname) / 'tmp_filename'
+      rows = [beam.Row(a=1, b=['x', 'y']), beam.Row(a=2, b=['t', 'u'])]
+      stable_repr = lambda row: json.dumps(row._asdict())
+      with TestPipeline() as p:
+        _ = p | Create(rows) | avroio.WriteToAvro(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(
+                path.with_name(path.name + '*'), as_rows=True)
             | beam.Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
@@ -794,6 +810,32 @@ class AvroBase(object):
     # When reading records of last block, range_tracker.split_points() should
     # return (num_blocks - 1, 1)
     self.assertEqual(split_points_report[-10:], [(num_blocks - 1, 1)] * 10)
+
+  def test_sdf_read_progress_matches_range_tracker(self):
+    # Regression test for https://github.com/apache/beam/issues/42267.
+    # Several blocks, so that the read claims several split points.
+    file_name = self._write_data(count=12000, sync_interval=16000)
+    source = _FastAvroSource(file_name)
+    provider = iobase._SDFBoundedSourceRestrictionProvider()
+    [restriction] = provider.split(source, provider.initial_restriction(source))
+    tracker = provider.create_tracker(restriction)
+
+    fractions = set()
+    records = restriction.source().read(restriction.range_tracker())
+    for count, _ in enumerate(records, start=1):
+      # The SDK harness sets the work completed so far (output bytes; the
+      # record count stands in here) on the tracker's progress, and reports
+      # the resulting completed and remaining work to the runner. The fraction
+      # done that they imply should match the range tracker's.
+      expected_fraction = restriction.range_tracker().fraction_consumed()
+      self.assertGreater(expected_fraction, 0)
+      progress = tracker.current_progress().with_completed(count)
+      self.assertEqual(progress.completed_work, count)
+      self.assertAlmostEqual(
+          progress.completed_work / progress.total_work, expected_fraction)
+      fractions.add(expected_fraction)
+    # The read went through more than one block.
+    self.assertGreater(len(fractions), 1)
 
   def test_read_without_splitting_compressed_deflate(self):
     file_name = self._write_data(codec='deflate')
