@@ -55,6 +55,11 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   // Rough estimate of the heap used by a KeyState and its keyStateMap entry, excluding the key and
   // values themselves.
   private static final long KEY_STATE_OVERHEAD_BYTES = 128;
+  // Cap per-call shrink work so a single eviction does not scan an unbounded map while holding the
+  // cache lock, and drop the cached map once it shrinks far below peak size so a bloated HashMap
+  // backing array is not retained indefinitely.
+  private static final int MAX_SHRINK_REMOVALS = 4096;
+  private static final int MIN_SHRINK_RETAIN_PEAK_SIZE = 1024;
 
   private final StateNamespace namespace;
   private final InternedByteString stateKey;
@@ -68,6 +73,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   // Objects with the same content will be treated as the same Multimap key. Access-order iteration
   // allows LRU eviction of individual entries when the multimap exceeds its per-cell cache budget.
   private Map<Object, KeyState> keyStateMap = new LinkedHashMap<>(16, 0.75f, true);
+  private int peakKeyStateMapSize = 0;
   // Sum of the weights of all KeyStates in keyStateMap, used to weigh this multimap in the state
   // cache. Must be updated whenever a KeyState is removed from keyStateMap.
   private long cachedWeight = 0;
@@ -194,6 +200,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   @Override
   protected Windmill.WorkItemCommitRequest persistDirectly(WindmillStateCache.ForKeyAndFamily cache)
       throws IOException {
+    // Capture peak before the read-only fast path and before pruning KNOWN_NONEXISTENT entries so
+    // shouldRetainInCache() accounts for a HashMap table grown during reads or prior removals.
+    peakKeyStateMapSize = Math.max(peakKeyStateMapSize, keyStateMap.size());
     if (!cleared && !hasLocalAdditions && !hasLocalRemovals) {
       recomputeKnownEmptyInBackend();
       updateCache(cache);
@@ -268,16 +277,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     if (cache.isCacheHygieneEnabled()) {
       long budget = cache.getMaxCellCacheBytes(namespace, stateKey);
       long keySize = stateKey.byteString().size();
-      if (cacheWeight() - keySize > budget) {
-        Iterator<Map.Entry<Object, KeyState>> it = keyStateMap.entrySet().iterator();
-        while (it.hasNext() && cacheWeight() - keySize > budget) {
-          KeyState evicted = it.next().getValue();
-          cachedWeight -= evicted.weight();
-          it.remove();
-          complete = false;
-          allKeysKnown = false;
-          knownEmptyInBackend = false;
-        }
+      long excess = cacheWeight() - keySize - budget;
+      if (excess > 0L) {
+        shrinkBy(excess);
         if (cacheWeight() - keySize > budget) {
           cache.remove(namespace, stateKey, knownEmptyInBackend);
           return;
@@ -285,6 +287,45 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
       }
     }
     cache.put(namespace, stateKey, this, cacheWeight());
+  }
+
+  @Override
+  long shrinkBy(long bytesToFree) {
+    if (bytesToFree <= 0L
+        || keyStateMap.isEmpty()
+        || cleared
+        || hasLocalAdditions
+        || hasLocalRemovals) {
+      return 0L;
+    }
+    peakKeyStateMapSize = Math.max(peakKeyStateMapSize, keyStateMap.size());
+    long before = cacheWeight();
+    long freed = 0L;
+    int removed = 0;
+    Iterator<KeyState> it = keyStateMap.values().iterator();
+    while (it.hasNext() && freed < bytesToFree && removed < MAX_SHRINK_REMOVALS) {
+      KeyState evicted = it.next();
+      long entryWeight = evicted.weight();
+      cachedWeight -= entryWeight;
+      it.remove();
+      freed += entryWeight + KEY_STATE_OVERHEAD_BYTES;
+      removed++;
+    }
+    if (removed > 0) {
+      complete = false;
+      allKeysKnown = false;
+      knownEmptyInBackend = false;
+    }
+    return Math.max(0L, before - cacheWeight());
+  }
+
+  @Override
+  boolean shouldRetainInCache() {
+    if (keyStateMap.isEmpty()) {
+      return false;
+    }
+    return peakKeyStateMapSize < MIN_SHRINK_RETAIN_PEAK_SIZE
+        || keyStateMap.size() > peakKeyStateMapSize / 8;
   }
 
   private long cacheWeight() {
@@ -324,6 +365,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   @Override
   public void clear() {
     keyStateMap = new LinkedHashMap<>(16, 0.75f, true);
+    peakKeyStateMapSize = 0;
     cachedWeight = 0;
     cleared = true;
     complete = true;

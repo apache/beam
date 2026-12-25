@@ -57,6 +57,8 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
 
   private T value;
 
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
+
   WindmillValue(
       StateNamespace namespace,
       InternedByteString encodeKey,
@@ -77,6 +79,13 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   @Override
   boolean isKnownEmptyInBackend() {
     return knownEmptyInBackend;
+  }
+
+  @Override
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
   }
 
   @Nullable Object getCachedValueForSizing() {
@@ -101,12 +110,16 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   @Override
   public T read() {
     if (valueIsKnown) {
+      readSinceLastPersist = readSinceLastPersist.strongest(ReadIndication.READ);
       return value;
     }
     try (Closeable scope = scopedReadState()) {
       value = getFuture().get();
       valueIsKnown = true;
       knownEmptyInBackend = (value == null);
+      readSinceLastPersist =
+          readSinceLastPersist.strongest(
+              value != null ? ReadIndication.READ_FETCHED : ReadIndication.READ);
       Integer decodedBytes = reader.getDecodedValueSize(stateKey.byteString(), stateFamily);
       if (decodedBytes != null) {
         cachedSize = (long) decodedBytes + stateKey.byteString().size();
