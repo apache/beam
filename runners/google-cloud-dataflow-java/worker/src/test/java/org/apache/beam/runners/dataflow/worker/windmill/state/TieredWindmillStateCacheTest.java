@@ -77,6 +77,7 @@ import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.util.Weighted;
+import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -94,6 +95,7 @@ public class TieredWindmillStateCacheTest {
   private static final String FAM1 = "f1";
   private static final String FAM2 = "f2";
   private static final StateNamespace GLOBAL = StateNamespaces.global();
+  private static final long MB = WindmillStateCache.MEGABYTES;
 
   @Rule public transient Timeout globalTimeout = Timeout.seconds(120);
 
@@ -120,6 +122,7 @@ public class TieredWindmillStateCacheTest {
     // Reported by every consumeReadIndication() call until the test changes it.
     ReadIndication readIndication = ReadIndication.UNTRACKED;
     int readIndicationsConsumed;
+    boolean knownEmpty;
     long shrinkableBytes;
     long forcedShrinkReturn = -1L;
     boolean retainAfterShrink = true;
@@ -146,6 +149,17 @@ public class TieredWindmillStateCacheTest {
       FakeState s = new FakeState();
       s.readIndication = readIndication;
       return s;
+    }
+
+    static FakeState empty() {
+      FakeState s = new FakeState();
+      s.knownEmpty = true;
+      return s;
+    }
+
+    @Override
+    boolean isKnownEmptyInBackend() {
+      return knownEmpty;
     }
 
     @Override
@@ -191,8 +205,7 @@ public class TieredWindmillStateCacheTest {
 
   /**
    * Returns a cache running the plain core rule: no small-state protection and no retention bonus,
-   * so the victim is always a dead write if there is one and otherwise the least recently used node
-   * across all lists.
+   * so the victim is always the least recently used node across all lists.
    */
   private static TieredWindmillStateCache newCache(long maxWeightBytes, long largeThresholdBytes) {
     return newCache(maxWeightBytes, largeThresholdBytes, 0);
@@ -202,16 +215,24 @@ public class TieredWindmillStateCacheTest {
   private static TieredWindmillStateCache newCache(
       long maxWeightBytes, long largeThresholdBytes, int smallProtectPercent) {
     return new TieredWindmillStateCache(
-        maxWeightBytes, largeThresholdBytes, smallProtectPercent, 0L, 4);
+        maxWeightBytes, largeThresholdBytes, smallProtectPercent, 0L, 10, true, false, 4);
+  }
+
+  /** Returns a cache with optional tracked-new-key support and no retention bonus. */
+  private static TieredWindmillStateCache newCache(
+      long maxWeightBytes, long largeThresholdBytes, boolean enableTrackedNewKeys) {
+    return new TieredWindmillStateCache(
+        maxWeightBytes, largeThresholdBytes, 5, 0L, 10, true, enableTrackedNewKeys, 4);
   }
 
   // Summary row of a cache that holds no nodes in any list.
   private static final String EMPTY_ENTRIES_HTML =
-      "Entries</th><td>smallCells=0 (reReferenced=0), large=0</td>";
+      "Entries</th><td>smallCells=0 (reReferenced=0), large=0, trackedOnly=0</td>";
 
   private static String renderHtml(TieredWindmillStateCache cache) {
     StringWriter sw = new StringWriter();
-    cache.appendSummaryHtml(new PrintWriter(sw), Long.MAX_VALUE);
+    cache.appendSummaryHtml(
+        new PrintWriter(sw), 0L, 0L, Long.MAX_VALUE, cache.sampleHeapToWeight(16));
     return sw.toString();
   }
 
@@ -234,7 +255,8 @@ public class TieredWindmillStateCacheTest {
       String tagName,
       State state,
       long weight) {
-    FamilySession session = cache.openFamily(cache.forKey(key(keyName), 1L, workToken), FAM1);
+    FamilySession session =
+        cache.openFamily(cache.forKey(key(keyName), 1L, workToken, false), FAM1, null);
     session.put(GLOBAL, tag(tagName), state, weight);
     session.persist(Long.MAX_VALUE);
     return session.keyEntry;
@@ -248,8 +270,8 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testSmallCellGroupPutOverwriteRemoveAndShrinkWithHysteresis() {
-    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L);
-    WindowEntry we = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey());
+    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L, false);
+    WindowEntry we = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false);
     SmallCellGroup group = new SmallCellGroup(we);
     we.smallCells = group;
 
@@ -340,8 +362,8 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testSmallCellGroupTagIndexPromotionDemotionAndSwapIntegrity() {
-    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L);
-    WindowEntry we = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey());
+    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L, false);
+    WindowEntry we = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false);
     SmallCellGroup group = new SmallCellGroup(we);
 
     FakeState[] states = new FakeState[40];
@@ -391,7 +413,7 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testKeyEntryInlineSingleWindowPromotionDemotionAndTokenUpdates() {
-    KeyEntry ke = new KeyEntry(key("k"), 10L, 5L, 0L);
+    KeyEntry ke = new KeyEntry(key("k"), 10L, 5L, 0L, false);
     // Every window of a key is charged the per-window overhead plus the key's bytes.
     long perWindow = WINDOW + 1L;
     assertEquals(perWindow, ke.keyOverhead());
@@ -399,7 +421,7 @@ public class TieredWindmillStateCacheTest {
     assertFalse(ke.hasWindows());
     assertEquals(0, ke.windowCount());
 
-    WindowEntry w1 = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey());
+    WindowEntry w1 = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false);
     ke.putWindow(w1);
     assertSame(w1, ke.singleWindow);
     assertNull(ke.windows);
@@ -409,13 +431,13 @@ public class TieredWindmillStateCacheTest {
     assertNull(ke.getWindow(FAM2, GLOBAL.getCacheKey()));
 
     // Replacing the same (family, namespace) stays inline.
-    WindowEntry w1b = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey());
+    WindowEntry w1b = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false);
     ke.putWindow(w1b);
     assertSame(w1b, ke.singleWindow);
     assertNull(ke.windows);
 
     // Adding a second entry (even same namespace in a different stateFamily) promotes to HashMap.
-    WindowEntry w2 = new WindowEntry(ke, FAM2, GLOBAL.getCacheKey());
+    WindowEntry w2 = new WindowEntry(ke, FAM2, GLOBAL.getCacheKey(), false);
     ke.putWindow(w2);
     assertNull(ke.singleWindow);
     assertNotNull(ke.windows);
@@ -455,14 +477,14 @@ public class TieredWindmillStateCacheTest {
     assertThrows(IllegalArgumentException.class, () -> newCache(-1L, 1024L));
 
     TieredWindmillStateCache zero = newCache(0L, 1024L);
-    KeyEntry ke = zero.forKey(key("k"), 1L, 1L);
-    FamilySession s1 = zero.openFamily(ke, FAM1);
+    KeyEntry ke = zero.forKey(key("k"), 1L, 1L, false);
+    FamilySession s1 = zero.openFamily(ke, FAM1, null);
     assertFalse(s1.attached);
     assertNull(s1.get(GLOBAL, tag("t")));
     s1.put(GLOBAL, tag("t"), FakeState.plain(), 100L);
     s1.persist(Long.MAX_VALUE);
     // Second openFamily on zero-capacity cache also remains detached and leaves keyIndex empty.
-    FamilySession s2 = zero.openFamily(ke, FAM2);
+    FamilySession s2 = zero.openFamily(ke, FAM2, null);
     assertFalse(s2.attached);
     s2.put(GLOBAL, tag("t"), FakeState.plain(), 100L);
     s2.persist(Long.MAX_VALUE);
@@ -472,15 +494,15 @@ public class TieredWindmillStateCacheTest {
     // Stateless stages call forKey() without ever calling openFamily() or persist().
     TieredWindmillStateCache normal = newCache(10_000L, 1024L);
     for (int i = 0; i < 50; i++) {
-      normal.forKey(key("stateless" + i), 1L, 1L);
+      normal.forKey(key("stateless" + i), 1L, 1L, false);
     }
     assertEquals(0L, normal.getKeyCount());
     assertEquals(0L, normal.getWeight());
 
     // Read-only misses across sibling FamilySessions also never populate keyIndex.
-    KeyEntry kMiss = normal.forKey(key("miss"), 1L, 1L);
-    FamilySession m1 = normal.openFamily(kMiss, FAM1);
-    FamilySession m2 = normal.openFamily(kMiss, FAM2);
+    KeyEntry kMiss = normal.forKey(key("miss"), 1L, 1L, false);
+    FamilySession m1 = normal.openFamily(kMiss, FAM1, null);
+    FamilySession m2 = normal.openFamily(kMiss, FAM2, null);
     assertNull(m1.get(GLOBAL, tag("absent")));
     assertNull(m2.get(GLOBAL, tag("absent")));
     m1.persist(Long.MAX_VALUE);
@@ -495,9 +517,9 @@ public class TieredWindmillStateCacheTest {
     WindmillComputationKey ck = key("k");
 
     // Seed with a small cell.
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
     FakeState initial = FakeState.plain("v0");
-    FamilySession seed = cache.openFamily(ke, FAM1);
+    FamilySession seed = cache.openFamily(ke, FAM1, null);
     seed.put(GLOBAL, tag("t"), initial, 50L);
     seed.persist(Long.MAX_VALUE);
     long initialWeight = cache.getWeight();
@@ -506,7 +528,7 @@ public class TieredWindmillStateCacheTest {
     // persist().
     FakeState stagedLarge = FakeState.plain("v1");
     FakeState stagedExtra = FakeState.plain("v2");
-    FamilySession s = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession s = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     s.put(GLOBAL, tag("t"), stagedLarge, 500L);
     s.put(GLOBAL, tag("extra"), stagedExtra, 40L);
     assertSame(stagedLarge, s.get(GLOBAL, tag("t")));
@@ -520,7 +542,7 @@ public class TieredWindmillStateCacheTest {
     assertNull(we.largeCells);
 
     // Sibling session that did not write these tags still sees the committed state (not staged).
-    FamilySession sibling = cache.openFamily(ke, FAM1);
+    FamilySession sibling = cache.openFamily(ke, FAM1, null);
     assertSame(initial, sibling.get(GLOBAL, tag("t")));
     assertNull(sibling.get(GLOBAL, tag("extra")));
     sibling.persist(Long.MAX_VALUE);
@@ -549,16 +571,16 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     WindmillComputationKey ck = key("k");
 
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
-    FamilySession seed = cache.openFamily(ke, FAM1);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
+    FamilySession seed = cache.openFamily(ke, FAM1, null);
     seed.put(GLOBAL, tag("t"), FakeState.plain(), 100L);
     seed.persist(Long.MAX_VALUE);
     assertEquals(1L, cache.getKeyCount());
 
     // f1 drops the only cell (oversized) while f2 is open and writes a valid cell.
-    KeyEntry k2 = cache.forKey(ck, 1L, 2L);
-    FamilySession f1 = cache.openFamily(k2, FAM1);
-    FamilySession f2 = cache.openFamily(k2, FAM2);
+    KeyEntry k2 = cache.forKey(ck, 1L, 2L, false);
+    FamilySession f1 = cache.openFamily(k2, FAM1, null);
+    FamilySession f2 = cache.openFamily(k2, FAM2, null);
     f1.put(GLOBAL, tag("t"), FakeState.plain(), 1_000L);
     f1.persist(500L);
     assertFalse(k2.evicted);
@@ -570,14 +592,14 @@ public class TieredWindmillStateCacheTest {
     assertFalse(k2.evicted);
     assertEquals(1L, cache.getKeyCount());
 
-    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM2);
+    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM2, null);
     assertSame(saved, check.get(GLOBAL, tag("u")));
     check.persist(Long.MAX_VALUE);
 
     // If f2 finishes read-only after f1 drops the last cell, the now-empty key is pruned.
-    KeyEntry k3 = cache.forKey(ck, 1L, 4L);
-    FamilySession d1 = cache.openFamily(k3, FAM2);
-    FamilySession d2 = cache.openFamily(k3, FAM1);
+    KeyEntry k3 = cache.forKey(ck, 1L, 4L, false);
+    FamilySession d1 = cache.openFamily(k3, FAM2, null);
+    FamilySession d2 = cache.openFamily(k3, FAM1, null);
     d1.put(GLOBAL, tag("u"), FakeState.plain(), 1_000L);
     d1.persist(500L);
     assertFalse(k3.evicted);
@@ -596,8 +618,8 @@ public class TieredWindmillStateCacheTest {
     FakeState s = FakeState.plain();
 
     // Exactly at threshold stays in SmallCellGroup, which starts out in Tier.SMALL_NEW.
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
-    FamilySession s1 = cache.openFamily(ke, FAM1);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
     s1.put(GLOBAL, t, s, threshold);
     s1.persist(Long.MAX_VALUE);
     WindowEntry we = ke.getWindow(FAM1, GLOBAL.getCacheKey());
@@ -609,7 +631,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(expectedSmallWeight, cache.getWeight());
 
     // Threshold + 1 promotes from SmallCellGroup to LargeNode (Tier.LARGE).
-    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     s2.put(GLOBAL, t, s, threshold + 1L);
     s2.persist(Long.MAX_VALUE);
     assertNull(we.smallCells);
@@ -619,21 +641,22 @@ public class TieredWindmillStateCacheTest {
     assertEquals(Tier.LARGE, ln.linkedTier);
     assertEquals((WINDOW + 2L) + CELL + (threshold + 1L), cache.getWeight());
 
-    // Adding a small sibling coexists with the LargeNode.
-    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    // Writing an unrelated small sibling cell creates a SmallCellGroup alongside the LargeNode.
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     assertSame(s, s3.get(GLOBAL, t));
     s3.put(GLOBAL, tag("sibling"), FakeState.plain(), 10L);
     s3.persist(Long.MAX_VALUE);
     assertEquals(Tier.LARGE, ln.linkedTier);
     assertEquals((WINDOW + 2L) + CELL + (threshold + 1L) + CELL + 10L, cache.getWeight());
 
-    // Shrinking back to the threshold returns the cell to SmallCellGroup alongside its sibling.
-    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 4L), FAM1);
+    // Shrinking the large cell back to the threshold returns it to the SmallCellGroup.
+    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 4L, false), FAM1, null);
     s4.put(GLOBAL, t, s, threshold);
     s4.persist(Long.MAX_VALUE);
     assertNotNull(we.smallCells);
     assertNull(we.largeCells);
     assertTrue(we.smallCells.linkedTier.isSmall());
+    // The group now holds the sibling cell as well: one more hash-map entry and its 10 bytes.
     assertEquals(expectedSmallWeight + CELL + 10L, cache.getWeight());
   }
 
@@ -641,14 +664,14 @@ public class TieredWindmillStateCacheTest {
   public void testOversizedEntriesAndDynamicLimitLoweringAndOverflow() {
     TieredWindmillStateCache cache = newCache(2_000L, 256L);
     WindmillComputationKey existingKey = key("keep");
-    FamilySession keep = cache.openFamily(cache.forKey(existingKey, 1L, 1L), FAM1);
+    FamilySession keep = cache.openFamily(cache.forKey(existingKey, 1L, 1L, false), FAM1, null);
     keep.put(GLOBAL, tag("k"), FakeState.plain(), 50L);
     keep.persist(Long.MAX_VALUE);
     long keptWeight = cache.getWeight();
 
     // Single LargeNode or SmallCellGroup exceeding maxWeight (and Long.MAX_VALUE) is dropped
     // without wiping existing cached keys.
-    FamilySession huge = cache.openFamily(cache.forKey(key("huge"), 1L, 1L), FAM1);
+    FamilySession huge = cache.openFamily(cache.forKey(key("huge"), 1L, 1L, false), FAM1, null);
     huge.put(GLOBAL, tag("lg"), FakeState.plain(), 5_000L);
     huge.put(GLOBAL, tag("max"), FakeState.plain(), Long.MAX_VALUE);
     huge.persist(Long.MAX_VALUE);
@@ -659,11 +682,13 @@ public class TieredWindmillStateCacheTest {
     // SmallCellGroup whose computedWeight exceeds maxWeight - keyOverhead is also dropped without
     // wiping existing cached keys.
     TieredWindmillStateCache tightSmall = newCache(2_000L, 4_000L);
-    FamilySession sk = tightSmall.openFamily(tightSmall.forKey(existingKey, 1L, 1L), FAM1);
+    FamilySession sk =
+        tightSmall.openFamily(tightSmall.forKey(existingKey, 1L, 1L, false), FAM1, null);
     sk.put(GLOBAL, tag("k"), FakeState.plain(), 50L);
     sk.persist(Long.MAX_VALUE);
     long skWeight = tightSmall.getWeight();
-    FamilySession bigSmall = tightSmall.openFamily(tightSmall.forKey(key("bs"), 1L, 1L), FAM1);
+    FamilySession bigSmall =
+        tightSmall.openFamily(tightSmall.forKey(key("bs"), 1L, 1L, false), FAM1, null);
     bigSmall.put(GLOBAL, tag("s"), FakeState.plain(), 1_900L);
     bigSmall.persist(Long.MAX_VALUE);
     assertEquals(skWeight, tightSmall.getWeight());
@@ -673,7 +698,7 @@ public class TieredWindmillStateCacheTest {
     // (including dynamic lowering on read-only/unchanged persist).
     TieredWindmillStateCache limitCache = newCache(100_000L, 256L);
     WindmillComputationKey lk = key("lk");
-    FamilySession w1 = limitCache.openFamily(limitCache.forKey(lk, 1L, 1L), FAM1);
+    FamilySession w1 = limitCache.openFamily(limitCache.forKey(lk, 1L, 1L, false), FAM1, null);
     // LargeNode computedWeight = 32 + 300 = 332; SmallCellGroup = 32 + 100 = 132.
     w1.put(GLOBAL, tag("lg"), FakeState.plain(), 300L);
     w1.put(GLOBAL, tag("sm"), FakeState.plain(), 100L);
@@ -681,12 +706,12 @@ public class TieredWindmillStateCacheTest {
 
     // Lowering limit to 320 drops only the LargeNode (332 > 320) on read-only persist even though
     // its raw cellWeight (300) is below 320.
-    FamilySession r1 = limitCache.openFamily(limitCache.forKey(lk, 1L, 2L), FAM1);
+    FamilySession r1 = limitCache.openFamily(limitCache.forKey(lk, 1L, 2L, false), FAM1, null);
     assertNotNull(r1.get(GLOBAL, tag("lg")));
     assertNotNull(r1.get(GLOBAL, tag("sm")));
     r1.persist(320L);
 
-    FamilySession r2 = limitCache.openFamily(limitCache.forKey(lk, 1L, 3L), FAM1);
+    FamilySession r2 = limitCache.openFamily(limitCache.forKey(lk, 1L, 3L, false), FAM1, null);
     assertNull(r2.get(GLOBAL, tag("lg")));
     assertNotNull(r2.get(GLOBAL, tag("sm")));
     // Lowering limit to 120 drops the untouched-weight SmallCellGroup (132 > 120, although its
@@ -696,11 +721,11 @@ public class TieredWindmillStateCacheTest {
     assertEquals(0L, limitCache.getWeight());
 
     // Overwriting an already-cached LargeNode with an oversized value (32 + 980 > 1,000) drops it.
-    FamilySession w2 = limitCache.openFamily(limitCache.forKey(lk, 1L, 4L), FAM1);
+    FamilySession w2 = limitCache.openFamily(limitCache.forKey(lk, 1L, 4L, false), FAM1, null);
     w2.put(GLOBAL, tag("lg"), FakeState.plain(), 300L);
     w2.persist(1_000L);
     assertEquals(1L, limitCache.getKeyCount());
-    FamilySession w3 = limitCache.openFamily(limitCache.forKey(lk, 1L, 5L), FAM1);
+    FamilySession w3 = limitCache.openFamily(limitCache.forKey(lk, 1L, 5L, false), FAM1, null);
     w3.put(GLOBAL, tag("lg"), FakeState.plain(), 980L);
     w3.persist(1_000L);
     assertEquals(0L, limitCache.getKeyCount());
@@ -713,7 +738,7 @@ public class TieredWindmillStateCacheTest {
     WindmillComputationKey ck = key("k");
 
     FakeState v0 = FakeState.plain("v0");
-    FamilySession seed = cache.openFamily(cache.forKey(ck, 1L, 1L), FAM1);
+    FamilySession seed = cache.openFamily(cache.forKey(ck, 1L, 1L, false), FAM1, null);
     assertThrows(IllegalArgumentException.class, () -> seed.put(GLOBAL, tag("neg"), v0, -1L));
     seed.put(GLOBAL, tag("t0"), v0, 10L);
     seed.persist(Long.MAX_VALUE);
@@ -722,7 +747,7 @@ public class TieredWindmillStateCacheTest {
     assertThrows(IllegalStateException.class, () -> seed.put(GLOBAL, tag("t0"), v0, 10L));
 
     // Put -> overwrite -> revert on slot 0, plus > 16 distinct pending puts to promote pendingMap.
-    FamilySession s = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession s = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     FakeState v1 = FakeState.plain("v1");
     s.put(GLOBAL, tag("t0"), v1, 20L);
     assertSame(v1, s.get(GLOBAL, tag("t0")));
@@ -741,7 +766,7 @@ public class TieredWindmillStateCacheTest {
     assertSame(many[5], s.get(GLOBAL, tag("t5")));
     s.persist(Long.MAX_VALUE);
 
-    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     assertSame(v0, check.get(GLOBAL, tag("t0")));
     assertSame(updated20, check.get(GLOBAL, tag("t20")));
     for (int i = 1; i < many.length; i++) {
@@ -756,30 +781,30 @@ public class TieredWindmillStateCacheTest {
   public void testUpdatingOneSmallCellDoesNotPromoteUntouchedSiblingLargeNode() {
     // k1 = 166 B (window) + 82 B (small group) + 1,032 B (l1); k2 = 166 B + 1,032 B.
     TieredWindmillStateCache cache = newCache(5_000L, 256L);
-    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L);
-    FamilySession s1 = cache.openFamily(k1, FAM1);
+    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(k1, FAM1, null);
     s1.put(GLOBAL, tag("s"), FakeState.plain(), 50L);
     s1.put(GLOBAL, tag("l1"), FakeState.plain(), 1_000L);
     s1.persist(Long.MAX_VALUE);
 
-    KeyEntry k2 = cache.forKey(key("k2"), 1L, 1L);
-    FamilySession s2 = cache.openFamily(k2, FAM1);
+    KeyEntry k2 = cache.forKey(key("k2"), 1L, 1L, false);
+    FamilySession s2 = cache.openFamily(k2, FAM1, null);
     s2.put(GLOBAL, tag("l2"), FakeState.plain(), 1_000L);
     s2.persist(Long.MAX_VALUE);
 
     // Update only the small cell on k1 without touching l1; l1 must remain LRU behind l2.
-    FamilySession update = cache.openFamily(cache.forKey(key("k1"), 1L, 2L), FAM1);
+    FamilySession update = cache.openFamily(cache.forKey(key("k1"), 1L, 2L, false), FAM1, null);
     update.put(GLOBAL, tag("s"), FakeState.plain(), 60L);
     update.persist(Long.MAX_VALUE);
 
     // k3 (166 B + 2,432 B) brings the total to 5,086 B, so exactly one large node has to go: the
     // least recently used one. Had the small update promoted l1, that would be l2.
-    FamilySession push = cache.openFamily(cache.forKey(key("k3"), 1L, 1L), FAM1);
+    FamilySession push = cache.openFamily(cache.forKey(key("k3"), 1L, 1L, false), FAM1, null);
     push.put(GLOBAL, tag("l3"), FakeState.plain(), 2_400L);
     push.persist(Long.MAX_VALUE);
     assertEquals(1L, cache.getStats().evictionCount());
 
-    FamilySession c1 = cache.openFamily(cache.forKey(key("k1"), 1L, 3L), FAM1);
+    FamilySession c1 = cache.openFamily(cache.forKey(key("k1"), 1L, 3L, false), FAM1, null);
     assertNull(c1.get(GLOBAL, tag("l1")));
     assertNotNull(c1.get(GLOBAL, tag("s")));
     c1.persist(Long.MAX_VALUE);
@@ -788,40 +813,42 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testEvictionPriorityOrderAndLruPromotion() {
-    TieredWindmillStateCache cache = newCache(3_500L, 256L);
+    TieredWindmillStateCache cache = newCache(3_200L, 256L);
 
-    // 1. Oldest node is a small cell (169 + 32 + 100 = 301 B).
-    KeyEntry smallKe = cache.forKey(key("small"), 1L, 1L);
-    FamilySession fs = cache.openFamily(smallKe, FAM1);
+    // 1. The oldest node of all is a small cell (169 + 32 + 100 = 301 B).
+    KeyEntry smallKe = cache.forKey(key("small"), 1L, 1L, false);
+    FamilySession fs = cache.openFamily(smallKe, FAM1, null);
     fs.put(GLOBAL, tag("s"), FakeState.plain(), 100L);
     fs.persist(Long.MAX_VALUE);
 
-    // 2. Two LARGE cells (r1 older, r2 newer), 1,098 B each -> total 2,497 B.
-    KeyEntry r1Ke = cache.forKey(key("r1"), 1L, 1L);
-    FamilySession fr1 = cache.openFamily(r1Ke, FAM1);
+    // 2. Two LARGE cells (r1 older, r2 newer), 1,098 B each.
+    KeyEntry r1Ke = cache.forKey(key("r1"), 1L, 1L, false);
+    FamilySession fr1 = cache.openFamily(r1Ke, FAM1, null);
     fr1.put(GLOBAL, tag("x"), FakeState.plain(), 900L);
     fr1.persist(Long.MAX_VALUE);
-    KeyEntry r2Ke = cache.forKey(key("r2"), 1L, 1L);
-    FamilySession fr2 = cache.openFamily(r2Ke, FAM1);
+    KeyEntry r2Ke = cache.forKey(key("r2"), 1L, 1L, false);
+    FamilySession fr2 = cache.openFamily(r2Ke, FAM1, null);
     fr2.put(GLOBAL, tag("x"), FakeState.plain(), 900L);
     fr2.persist(Long.MAX_VALUE);
     assertEquals(2_497L, cache.getWeight());
 
     // Touch r1 so r2 becomes the LRU within LARGE.
-    FamilySession touchR1 = cache.openFamily(cache.forKey(key("r1"), 1L, 2L), FAM1);
+    FamilySession touchR1 = cache.openFamily(cache.forKey(key("r1"), 1L, 2L, false), FAM1, null);
     assertNotNull(touchR1.get(GLOBAL, tag("x")));
     touchR1.persist(Long.MAX_VALUE);
 
-    // Push 1 (1,200 B cell -> 1,398 B; total 3,895 > 3,500): evicts oldest first across all lists:
-    // smallKe (301 B) frees only part of the 395 B excess, then LRU LARGE (r2) goes; r1 stays.
-    FamilySession push1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
-    push1.put(GLOBAL, tag("x"), FakeState.plain(), 1_200L);
-    push1.persist(Long.MAX_VALUE);
+    // Push (1,000 B cell -> 1,198 B, total 3,695 B > 3,200 B): victims are taken oldest first
+    // across all lists. That is the small cell (301 B, still 194 B over), and then the LRU LARGE
+    // (r2); the touched r1 stays.
+    FamilySession push = cache.openFamily(cache.forKey(key("p1"), 1L, 1L, false), FAM1, null);
+    push.put(GLOBAL, tag("x"), FakeState.plain(), 1_000L);
+    push.persist(Long.MAX_VALUE);
     assertTrue(smallKe.evicted);
     assertTrue(r2Ke.evicted);
     assertFalse(r1Ke.evicted);
     assertEquals(2L, cache.getStats().evictionCount());
-    FamilySession checkSmall = cache.openFamily(cache.forKey(key("small"), 1L, 2L), FAM1);
+    FamilySession checkSmall =
+        cache.openFamily(cache.forKey(key("small"), 1L, 2L, false), FAM1, null);
     assertNull(checkSmall.get(GLOBAL, tag("s")));
     checkSmall.persist(Long.MAX_VALUE);
   }
@@ -831,8 +858,8 @@ public class TieredWindmillStateCacheTest {
     // 20% of 5,000 B (1,000 B) of small state is protected. Small state beyond that share is
     // neither shielded nor singled out: victims are simply taken oldest first.
     TieredWindmillStateCache cache = newCache(5_000L, 256L, 20);
-    KeyEntry lgKe = cache.forKey(key("lg"), 1L, 1L);
-    FamilySession fl = cache.openFamily(lgKe, FAM1);
+    KeyEntry lgKe = cache.forKey(key("lg"), 1L, 1L, false);
+    FamilySession fl = cache.openFamily(lgKe, FAM1, null);
     fl.put(GLOBAL, tag("x"), FakeState.plain(), 500L);
     fl.persist(Long.MAX_VALUE);
 
@@ -841,8 +868,8 @@ public class TieredWindmillStateCacheTest {
     KeyEntry[] smallKeys = new KeyEntry[11];
     for (int i = 0; i < smallKeys.length; i++) {
       assertEquals(0L, cache.getStats().evictionCount());
-      smallKeys[i] = cache.forKey(key("s" + i), 1L, 1L);
-      FamilySession fs = cache.openFamily(smallKeys[i], FAM1);
+      smallKeys[i] = cache.forKey(key("s" + i), 1L, 1L, false);
+      FamilySession fs = cache.openFamily(smallKeys[i], FAM1, null);
       fs.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
       fs.persist(Long.MAX_VALUE);
     }
@@ -855,8 +882,8 @@ public class TieredWindmillStateCacheTest {
 
     // A younger large node (699 B) brings the total to 5,078 B. Now the oldest node is a small
     // group, and it is evicted even though a large node could have been evicted instead.
-    KeyEntry lg2Ke = cache.forKey(key("lg2"), 1L, 1L);
-    FamilySession fl2 = cache.openFamily(lg2Ke, FAM1);
+    KeyEntry lg2Ke = cache.forKey(key("lg2"), 1L, 1L, false);
+    FamilySession fl2 = cache.openFamily(lg2Ke, FAM1, null);
     fl2.put(GLOBAL, tag("x"), FakeState.plain(), 500L);
     fl2.persist(Long.MAX_VALUE);
     assertFalse(lg2Ke.evicted);
@@ -870,8 +897,8 @@ public class TieredWindmillStateCacheTest {
   public void testSiblingSmallCellsEvictedTogetherAndLargeEvictedIndependently() {
     TieredWindmillStateCache cache = newCache(5_000L, 256L);
     WindmillComputationKey ck = key("k");
-    KeyEntry kEntry = cache.forKey(ck, 1L, 1L);
-    FamilySession s1 = cache.openFamily(kEntry, FAM1);
+    KeyEntry kEntry = cache.forKey(ck, 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(kEntry, FAM1, null);
     s1.put(GLOBAL, tag("a"), FakeState.plain(), 50L);
     s1.put(GLOBAL, tag("b"), FakeState.plain(), 50L);
     s1.put(GLOBAL, tag("big"), FakeState.plain(), 1_800L);
@@ -881,12 +908,12 @@ public class TieredWindmillStateCacheTest {
     // cell were last touched by the same work item, and on that tie the large cell goes first: on
     // its own, leaving the small group of the same window cached.
     for (int i = 0; i < 3; i++) {
-      FamilySession sp = cache.openFamily(cache.forKey(key("lg" + i), 1L, 1L), FAM1);
+      FamilySession sp = cache.openFamily(cache.forKey(key("lg" + i), 1L, 1L, false), FAM1, null);
       sp.put(GLOBAL, tag("big"), FakeState.plain(), 1_000L);
       sp.persist(Long.MAX_VALUE);
     }
     assertEquals(1L, cache.getStats().evictionCount());
-    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession check = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     assertNull(check.get(GLOBAL, tag("big")));
     assertNotNull(check.get(GLOBAL, tag("a")));
     assertNotNull(check.get(GLOBAL, tag("b")));
@@ -897,7 +924,7 @@ public class TieredWindmillStateCacheTest {
     // SmallCellGroup node.
     boolean evicted = false;
     for (int i = 0; i < 30; i++) {
-      FamilySession ss = cache.openFamily(cache.forKey(key("sm" + i), 1L, 1L), FAM1);
+      FamilySession ss = cache.openFamily(cache.forKey(key("sm" + i), 1L, 1L, false), FAM1, null);
       ss.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
       ss.persist(Long.MAX_VALUE);
       WindowEntry we = kEntry.getWindow(FAM1, GLOBAL.getCacheKey());
@@ -921,8 +948,8 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(5_000L, 256L, 10);
     KeyEntry[] keys = new KeyEntry[13];
     for (int i = 0; i < 12; i++) {
-      keys[i] = cache.forKey(key("k" + i), 1L, 1L);
-      FamilySession s = cache.openFamily(keys[i], FAM1);
+      keys[i] = cache.forKey(key("k" + i), 1L, 1L, false);
+      FamilySession s = cache.openFamily(keys[i], FAM1, null);
       s.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
       s.persist(Long.MAX_VALUE);
     }
@@ -931,8 +958,8 @@ public class TieredWindmillStateCacheTest {
     assertEquals(0L, cache.getStats().evictionCount());
 
     // One more does not fit, and then only the least recently used small group goes.
-    keys[12] = cache.forKey(key("k12"), 1L, 1L);
-    FamilySession s = cache.openFamily(keys[12], FAM1);
+    keys[12] = cache.forKey(key("k12"), 1L, 1L, false);
+    FamilySession s = cache.openFamily(keys[12], FAM1, null);
     s.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
     s.persist(Long.MAX_VALUE);
     assertEquals(1L, cache.getStats().evictionCount());
@@ -944,27 +971,30 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testConfigClamping() {
-    String htmlHigh = renderHtml(new TieredWindmillStateCache(10_000L, 10L, 99, 0L, 4));
+    String htmlHigh =
+        renderHtml(new TieredWindmillStateCache(10_000L, 10L, 99, 0L, 10, true, false, 4));
     assertTrue(htmlHigh.contains("largeCellThreshold=64B"));
     assertTrue(htmlHigh.contains("smallProtect=50%"));
 
-    String htmlLow = renderHtml(new TieredWindmillStateCache(10_000L, 512L, -1, 0L, 4));
+    String htmlLow =
+        renderHtml(new TieredWindmillStateCache(10_000L, 512L, -1, 0L, 10, true, false, 4));
     assertTrue(htmlLow.contains("largeCellThreshold=512B"));
     assertTrue(htmlLow.contains("smallProtect=0%"));
 
     // Values within [0, 50] are used as given, at both ends too.
     for (int percent : new int[] {0, 1, 5, 50}) {
-      String html = renderHtml(new TieredWindmillStateCache(10_000L, 512L, percent, 0L, 4));
-      assertTrue(html, html.contains("smallProtect=" + percent + "%</td>"));
+      String html =
+          renderHtml(new TieredWindmillStateCache(10_000L, 512L, percent, 0L, 10, true, false, 4));
+      assertTrue(html, html.contains("smallProtect=" + percent + "%, trackedOnlyCap=10%</td>"));
     }
   }
 
   @Test
   public void testPinnedKeysAreSkippedAndFallbackToNextTier() {
     TieredWindmillStateCache cache = newCache(3_500L, 256L);
-    KeyEntry ke = cache.forKey(key("pinned"), 1L, 1L);
-    FamilySession f1 = cache.openFamily(ke, FAM1);
-    FamilySession f2 = cache.openFamily(ke, FAM2);
+    KeyEntry ke = cache.forKey(key("pinned"), 1L, 1L, false);
+    FamilySession f1 = cache.openFamily(ke, FAM1, null);
+    FamilySession f2 = cache.openFamily(ke, FAM2, null);
     assertEquals(2, ke.inFlight);
     f1.put(GLOBAL, tag("big"), FakeState.plain(), 1_500L);
     f1.persist(Long.MAX_VALUE);
@@ -973,13 +1003,13 @@ public class TieredWindmillStateCacheTest {
     f1.persist(Long.MAX_VALUE);
     assertEquals(1, ke.inFlight);
 
-    KeyEntry unpinnedRead = cache.forKey(key("ur"), 1L, 1L);
-    FamilySession fr = cache.openFamily(unpinnedRead, FAM1);
+    KeyEntry unpinnedRead = cache.forKey(key("ur"), 1L, 1L, false);
+    FamilySession fr = cache.openFamily(unpinnedRead, FAM1, null);
     fr.put(GLOBAL, tag("r"), FakeState.plain(), 1_000L);
     fr.persist(Long.MAX_VALUE);
 
-    // The oldest entry is pinned, so eviction skips it and evicts the next oldest entry.
-    FamilySession other = cache.openFamily(cache.forKey(key("other"), 1L, 1L), FAM1);
+    // The oldest LARGE node is pinned, so eviction skips it and evicts the next unpinned node.
+    FamilySession other = cache.openFamily(cache.forKey(key("other"), 1L, 1L, false), FAM1, null);
     other.put(GLOBAL, tag("big"), FakeState.plain(), 1_200L);
     other.persist(Long.MAX_VALUE);
     assertFalse(ke.evicted);
@@ -988,8 +1018,8 @@ public class TieredWindmillStateCacheTest {
     f2.persist(Long.MAX_VALUE);
     assertEquals(0, ke.inFlight);
 
-    // Once unpinned, pushing another key evicts ke (oldest).
-    FamilySession other2 = cache.openFamily(cache.forKey(key("other2"), 1L, 1L), FAM1);
+    // Once unpinned, pushing another key evicts ke (now the oldest node).
+    FamilySession other2 = cache.openFamily(cache.forKey(key("other2"), 1L, 1L, false), FAM1, null);
     other2.put(GLOBAL, tag("big"), FakeState.plain(), 2_000L);
     other2.persist(Long.MAX_VALUE);
     assertTrue(ke.evicted);
@@ -1001,25 +1031,25 @@ public class TieredWindmillStateCacheTest {
     long maxWeight = 230_000L;
     TieredWindmillStateCache cache = newCache(maxWeight, 256L);
 
-    // Insert pinnedCount pinned LARGE entries first so LARGE holds the oldest tail.
+    // Insert pinnedCount pinned LARGE entries (sit at the LRU tail, oldest overall).
     List<FamilySession> pinnedHolders = new ArrayList<>(pinnedCount);
     for (int i = 0; i < pinnedCount; i++) {
-      KeyEntry pk = cache.forKey(key("w" + i), 1L, 1L);
-      FamilySession writer = cache.openFamily(pk, FAM1);
-      pinnedHolders.add(cache.openFamily(pk, FAM2));
+      KeyEntry pk = cache.forKey(key("w" + i), 1L, 1L, false);
+      FamilySession writer = cache.openFamily(pk, FAM1, null);
+      pinnedHolders.add(cache.openFamily(pk, FAM2, null));
       writer.put(GLOBAL, tag("w"), FakeState.plain(), 500L);
       writer.persist(Long.MAX_VALUE);
     }
 
-    // Insert an unpinned LARGE entry behind the pinned tail, and an even younger unpinned small
-    // entry in SMALL_NEW.
-    KeyEntry unpinnedLarge = cache.forKey(key("ul"), 1L, 1L);
-    FamilySession fl = cache.openFamily(unpinnedLarge, FAM1);
+    // Insert an unpinned LARGE entry at the MRU head, behind pinnedCount pinned nodes, and a
+    // younger unpinned SMALL_NEW entry.
+    KeyEntry unpinnedLarge = cache.forKey(key("ul"), 1L, 1L, false);
+    FamilySession fl = cache.openFamily(unpinnedLarge, FAM1, null);
     fl.put(GLOBAL, tag("w"), FakeState.plain(), 2_000L);
     fl.persist(Long.MAX_VALUE);
 
-    KeyEntry unpinnedSmall = cache.forKey(key("us"), 1L, 1L);
-    FamilySession fs = cache.openFamily(unpinnedSmall, FAM1);
+    KeyEntry unpinnedSmall = cache.forKey(key("us"), 1L, 1L, false);
+    FamilySession fs = cache.openFamily(unpinnedSmall, FAM1, null);
     fs.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
     fs.persist(Long.MAX_VALUE);
     assertTrue(cache.getWeight() < maxWeight);
@@ -1028,7 +1058,7 @@ public class TieredWindmillStateCacheTest {
     // SMALL_NEW, evicting unpinnedSmall while leaving unpinnedLarge intact.
     long fixedNodeOverhead = (WINDOW + 2L) + CELL;
     long cell1 = maxWeight - cache.getWeight() - fixedNodeOverhead + 100L;
-    FamilySession p1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
+    FamilySession p1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L, false), FAM1, null);
     p1.put(GLOBAL, tag("p"), FakeState.plain(), cell1);
     p1.persist(Long.MAX_VALUE);
     assertTrue(unpinnedSmall.evicted);
@@ -1037,11 +1067,11 @@ public class TieredWindmillStateCacheTest {
 
     // Step 2: overshoot by ~200 B again with SMALL_NEW empty and p1/p2 pinned. All pinned nodes at
     // the tail of LARGE are skipped across the unbounded continuation pass to evict unpinnedLarge.
-    FamilySession pinP1 = cache.openFamily(cache.forKey(key("p1"), 1L, 2L), FAM2);
+    FamilySession pinP1 = cache.openFamily(cache.forKey(key("p1"), 1L, 2L, false), FAM2, null);
     long cell2 = maxWeight - cache.getWeight() - fixedNodeOverhead + 200L;
-    KeyEntry p2Ke = cache.forKey(key("p2"), 1L, 1L);
-    FamilySession p2 = cache.openFamily(p2Ke, FAM1);
-    FamilySession pinP2 = cache.openFamily(p2Ke, FAM2);
+    KeyEntry p2Ke = cache.forKey(key("p2"), 1L, 1L, false);
+    FamilySession p2 = cache.openFamily(p2Ke, FAM1, null);
+    FamilySession pinP2 = cache.openFamily(p2Ke, FAM2, null);
     p2.put(GLOBAL, tag("p"), FakeState.plain(), cell2);
     p2.persist(Long.MAX_VALUE);
     assertTrue(unpinnedLarge.evicted);
@@ -1063,35 +1093,36 @@ public class TieredWindmillStateCacheTest {
     shrinkable.shrinkableBytes = 2_000L;
     shrinkable.retainAfterShrink = true;
 
-    FamilySession s1 = cache.openFamily(cache.forKey(ck, 1L, 1L), FAM1);
+    FamilySession s1 = cache.openFamily(cache.forKey(ck, 1L, 1L, false), FAM1, null);
     s1.put(GLOBAL, tag("mm"), shrinkable, 3_000L);
     s1.persist(Long.MAX_VALUE);
 
     // 3,199 B + 2,202 B is 401 B over; the LRU cell is trimmed by max(401, 3,000 / 4) = 750 B.
-    FamilySession s2 = cache.openFamily(cache.forKey(key("pusher"), 1L, 1L), FAM1);
+    FamilySession s2 = cache.openFamily(cache.forKey(key("pusher"), 1L, 1L, false), FAM1, null);
     s2.put(GLOBAL, tag("p"), FakeState.plain(), 2_000L);
     s2.persist(Long.MAX_VALUE);
 
     assertEquals(1L, cache.getShrinkCalls());
     assertEquals(750L, cache.getShrinkBytes());
     assertEquals(0L, cache.getStats().evictionCount());
-    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     assertSame(shrinkable, s3.get(GLOBAL, tag("mm")));
     s3.persist(Long.MAX_VALUE);
     // Reading the shrunk cell made it the most recently used; touch the pusher so that the shrunk
     // cell is the eviction candidate again.
-    FamilySession touchPusher = cache.openFamily(cache.forKey(key("pusher"), 1L, 2L), FAM1);
+    FamilySession touchPusher =
+        cache.openFamily(cache.forKey(key("pusher"), 1L, 2L, false), FAM1, null);
     assertNotNull(touchPusher.get(GLOBAL, tag("p")));
     touchPusher.persist(Long.MAX_VALUE);
 
     // When shouldRetainInCache() returns false after shrinking, the node is evicted instead.
     shrinkable.shrinkableBytes = 5_000L;
     shrinkable.retainAfterShrink = false;
-    FamilySession s4 = cache.openFamily(cache.forKey(key("pusher2"), 1L, 1L), FAM1);
+    FamilySession s4 = cache.openFamily(cache.forKey(key("pusher2"), 1L, 1L, false), FAM1, null);
     s4.put(GLOBAL, tag("p"), FakeState.plain(), 1_000L);
     s4.persist(Long.MAX_VALUE);
 
-    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     assertNull(s5.get(GLOBAL, tag("mm")));
     s5.persist(Long.MAX_VALUE);
     assertEquals(2, shrinkable.shrinkCalls.get());
@@ -1105,11 +1136,11 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache c1 = newCache(5_000L, 256L);
     FakeState returnsZero = FakeState.plain();
     returnsZero.forcedShrinkReturn = 0L;
-    KeyEntry k1 = c1.forKey(key("k1"), 1L, 1L);
-    FamilySession s1 = c1.openFamily(k1, FAM1);
+    KeyEntry k1 = c1.forKey(key("k1"), 1L, 1L, false);
+    FamilySession s1 = c1.openFamily(k1, FAM1, null);
     s1.put(GLOBAL, tag("x"), returnsZero, 3_000L);
     s1.persist(Long.MAX_VALUE);
-    FamilySession p1 = c1.openFamily(c1.forKey(key("p1"), 1L, 1L), FAM1);
+    FamilySession p1 = c1.openFamily(c1.forKey(key("p1"), 1L, 1L, false), FAM1, null);
     p1.put(GLOBAL, tag("x"), FakeState.plain(), 2_000L);
     p1.persist(Long.MAX_VALUE);
     assertEquals(1, returnsZero.shrinkCalls.get());
@@ -1120,11 +1151,11 @@ public class TieredWindmillStateCacheTest {
     FakeState freesAll = FakeState.plain();
     freesAll.forcedShrinkReturn = 3_000L;
     freesAll.retainAfterShrink = true;
-    KeyEntry k2 = c2.forKey(key("k2"), 1L, 1L);
-    FamilySession s2 = c2.openFamily(k2, FAM1);
+    KeyEntry k2 = c2.forKey(key("k2"), 1L, 1L, false);
+    FamilySession s2 = c2.openFamily(k2, FAM1, null);
     s2.put(GLOBAL, tag("x"), freesAll, 3_000L);
     s2.persist(Long.MAX_VALUE);
-    FamilySession p2 = c2.openFamily(c2.forKey(key("p2"), 1L, 1L), FAM1);
+    FamilySession p2 = c2.openFamily(c2.forKey(key("p2"), 1L, 1L, false), FAM1, null);
     p2.put(GLOBAL, tag("x"), FakeState.plain(), 2_000L);
     p2.persist(Long.MAX_VALUE);
     assertEquals(1, freesAll.shrinkCalls.get());
@@ -1135,11 +1166,11 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache c3 = newCache(5_000L, 256L);
     FakeState skipNeeded = FakeState.plain();
     skipNeeded.shrinkableBytes = 1_000L;
-    KeyEntry k3 = c3.forKey(key("k3"), 1L, 1L);
-    FamilySession s3 = c3.openFamily(k3, FAM1);
+    KeyEntry k3 = c3.forKey(key("k3"), 1L, 1L, false);
+    FamilySession s3 = c3.openFamily(k3, FAM1, null);
     s3.put(GLOBAL, tag("x"), skipNeeded, 1_000L);
     s3.persist(Long.MAX_VALUE);
-    FamilySession p3 = c3.openFamily(c3.forKey(key("p3"), 1L, 1L), FAM1);
+    FamilySession p3 = c3.openFamily(c3.forKey(key("p3"), 1L, 1L, false), FAM1, null);
     p3.put(GLOBAL, tag("x"), FakeState.plain(), 4_700L);
     p3.persist(Long.MAX_VALUE);
     assertEquals(0, skipNeeded.shrinkCalls.get());
@@ -1150,11 +1181,11 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache c4 = newCache(2_000L, 256L);
     FakeState skipThreshold = FakeState.plain();
     skipThreshold.shrinkableBytes = 200L;
-    KeyEntry k4 = c4.forKey(key("k4"), 1L, 1L);
-    FamilySession s4 = c4.openFamily(k4, FAM1);
+    KeyEntry k4 = c4.forKey(key("k4"), 1L, 1L, false);
+    FamilySession s4 = c4.openFamily(k4, FAM1, null);
     s4.put(GLOBAL, tag("x"), skipThreshold, 300L);
     s4.persist(Long.MAX_VALUE);
-    FamilySession p4 = c4.openFamily(c4.forKey(key("p4"), 1L, 1L), FAM1);
+    FamilySession p4 = c4.openFamily(c4.forKey(key("p4"), 1L, 1L, false), FAM1, null);
     p4.put(GLOBAL, tag("x"), FakeState.plain(), 1_400L);
     p4.persist(Long.MAX_VALUE);
     assertEquals(0, skipThreshold.shrinkCalls.get());
@@ -1165,11 +1196,11 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache c5 = newCache(3_000L, 256L);
     FakeState overShrink = FakeState.plain();
     overShrink.forcedShrinkReturn = 800L;
-    KeyEntry k5 = c5.forKey(key("k5"), 1L, 1L);
-    FamilySession s5 = c5.openFamily(k5, FAM1);
+    KeyEntry k5 = c5.forKey(key("k5"), 1L, 1L, false);
+    FamilySession s5 = c5.openFamily(k5, FAM1, null);
     s5.put(GLOBAL, tag("x"), overShrink, 1_000L);
     s5.persist(Long.MAX_VALUE);
-    FamilySession p5 = c5.openFamily(c5.forKey(key("p5"), 1L, 1L), FAM1);
+    FamilySession p5 = c5.openFamily(c5.forKey(key("p5"), 1L, 1L, false), FAM1, null);
     p5.put(GLOBAL, tag("x"), FakeState.plain(), 1_700L);
     p5.persist(Long.MAX_VALUE);
     assertEquals(1, overShrink.shrinkCalls.get());
@@ -1177,7 +1208,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(800L, c5.getShrinkBytes());
     // Use a small overshoot (needed = 95 < 200) so shrinkBy is skipped strictly because
     // cellWeight (200) - targetFree (95) <= largeCellThresholdBytes (256), not needed >= weight.
-    FamilySession p5b = c5.openFamily(c5.forKey(key("p5b"), 1L, 1L), FAM1);
+    FamilySession p5b = c5.openFamily(c5.forKey(key("p5b"), 1L, 1L, false), FAM1, null);
     p5b.put(GLOBAL, tag("x"), FakeState.plain(), 600L);
     p5b.persist(Long.MAX_VALUE);
     assertEquals(1, overShrink.shrinkCalls.get());
@@ -1205,10 +1236,11 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testWindmillCombiningStateReReferenceTracking() throws Exception {
-    // WindmillCombiningState keeps its accumulators in a WindmillBag and compacts them at persist.
-    // Internal compaction must not mark the state as re-referenced; only a user read does.
+    // WindmillCombiningState keeps its accumulators in a WindmillBag and compacts them by reading
+    // the bag via readForCompaction(). That internal read does not count as a user read for
+    // re-reference tracking.
     WindmillStateCache facade =
-        WindmillStateCache.builder().setSizeMb(1).setEnableTieredCache(true).build();
+        WindmillStateCache.builder().setSizeMb(4).setEnableTieredCache(true).build();
     TieredWindmillStateCache store = facade.getTieredStoreForTesting();
     assertNotNull(store);
     WindmillComputationKey ck = key("comb");
@@ -1229,7 +1261,7 @@ public class TieredWindmillStateCacheTest {
     cs1.cleanupAfterWorkItem();
     wi1.persist();
 
-    // Blind add to the cached bag, compacted at persist: does not count as re-referenced.
+    // Blind add to the cached bag, compacted at persist: compaction does not count as a user read.
     WindmillStateCache.ForKeyAndFamily wi2 =
         facade.forComputation(COMP).forKey(ck, 1L, 2L).forFamily(FAM1);
     WindmillBag<?> cachedBag = (WindmillBag<?>) wi2.get(GLOBAL, encodedBagTag);
@@ -1242,7 +1274,7 @@ public class TieredWindmillStateCacheTest {
     wi2.persist();
     assertTrue(renderHtml(store).contains("smallCells=1 (reReferenced=0), "));
 
-    // Read-then-add: a user read marks the small group as re-referenced.
+    // A read by the user marks the group as re-referenced.
     WindmillStateCache.ForKeyAndFamily wi3 =
         facade.forComputation(COMP).forKey(ck, 1L, 3L).forFamily(FAM1);
     WindmillCombiningState<Integer, int[], Integer> cs3 =
@@ -1265,7 +1297,7 @@ public class TieredWindmillStateCacheTest {
             GLOBAL, mmKey, FAM1, StringUtf8Coder.of(), StringUtf8Coder.of(), true);
     WindmillStateReader reader = mock(WindmillStateReader.class);
     WindmillStateCache facade =
-        WindmillStateCache.builder().setSizeMb(1).setEnableTieredCache(true).build();
+        WindmillStateCache.builder().setSizeMb(4).setEnableTieredCache(true).build();
 
     assertEquals(0L, mm.shrinkBy(100L));
     assertFalse(mm.shouldRetainInCache());
@@ -1334,36 +1366,36 @@ public class TieredWindmillStateCacheTest {
     cache.invalidate(key("missing"));
     assertEquals(0L, cache.getEagerInvalidations());
 
-    KeyEntry ke1 = cache.forKey(ck, 1L, 2L);
-    FamilySession s1 = cache.openFamily(ke1, FAM1);
+    KeyEntry ke1 = cache.forKey(ck, 1L, 2L, false);
+    FamilySession s1 = cache.openFamily(ke1, FAM1, null);
     s1.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     s1.persist(Long.MAX_VALUE);
     assertTrue(cache.getWeight() > 0L);
 
     // Strictly older workToken replaces ke1.
-    KeyEntry keOlder = cache.forKey(ck, 1L, 1L);
+    KeyEntry keOlder = cache.forKey(ck, 1L, 1L, false);
     assertNotSame(ke1, keOlder);
     assertTrue(ke1.invalidated);
     assertEquals(0L, cache.getWeight());
 
     // Cache token flip eagerly invalidates the existing entry.
-    FamilySession sOlder = cache.openFamily(keOlder, FAM1);
+    FamilySession sOlder = cache.openFamily(keOlder, FAM1, null);
     sOlder.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     sOlder.persist(Long.MAX_VALUE);
-    KeyEntry ke2 = cache.forKey(ck, 2L, 2L);
+    KeyEntry ke2 = cache.forKey(ck, 2L, 2L, false);
     assertTrue(keOlder.invalidated);
     assertEquals(0L, cache.getWeight());
 
     // Equal workToken replaces ke2.
-    FamilySession s2 = cache.openFamily(ke2, FAM1);
+    FamilySession s2 = cache.openFamily(ke2, FAM1, null);
     s2.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     s2.persist(Long.MAX_VALUE);
-    KeyEntry ke3 = cache.forKey(ck, 2L, 2L);
+    KeyEntry ke3 = cache.forKey(ck, 2L, 2L, false);
     assertTrue(ke2.invalidated);
     assertEquals(0L, cache.getWeight());
 
     // openFamily on explicitly invalidated ke2 returns detached non-caching session.
-    FamilySession detached = cache.openFamily(ke2, FAM1);
+    FamilySession detached = cache.openFamily(ke2, FAM1, null);
     assertFalse(detached.attached);
     assertNull(detached.get(GLOBAL, tag("t")));
     detached.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
@@ -1371,12 +1403,12 @@ public class TieredWindmillStateCacheTest {
     assertEquals(0L, cache.getWeight());
 
     // Seed ke3, then invalidate; openFamily on invalidated ke3 must NOT resurrect it.
-    FamilySession s3 = cache.openFamily(ke3, FAM1);
+    FamilySession s3 = cache.openFamily(ke3, FAM1, null);
     s3.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     s3.persist(Long.MAX_VALUE);
     cache.invalidate(ck);
     assertEquals(0L, cache.getKeyCount());
-    FamilySession blocked = cache.openFamily(ke3, FAM1);
+    FamilySession blocked = cache.openFamily(ke3, FAM1, null);
     assertFalse(blocked.attached);
     blocked.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     blocked.persist(Long.MAX_VALUE);
@@ -1384,13 +1416,13 @@ public class TieredWindmillStateCacheTest {
     assertEquals(0L, cache.getWeight());
 
     // Abandoned inFlight > 0 entry is invalidated and replaced rather than reused.
-    KeyEntry live = cache.forKey(ck, 2L, 3L);
-    FamilySession seedLive = cache.openFamily(live, FAM1);
+    KeyEntry live = cache.forKey(ck, 2L, 3L, false);
+    FamilySession seedLive = cache.openFamily(live, FAM1, null);
     seedLive.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     seedLive.persist(Long.MAX_VALUE);
-    FamilySession abandoned = cache.openFamily(live, FAM1);
+    FamilySession abandoned = cache.openFamily(live, FAM1, null);
     assertEquals(1, live.inFlight);
-    KeyEntry replacement = cache.forKey(ck, 2L, 4L);
+    KeyEntry replacement = cache.forKey(ck, 2L, 4L, false);
     assertNotSame(live, replacement);
     assertTrue(live.invalidated);
     assertEquals(0, replacement.inFlight);
@@ -1402,28 +1434,28 @@ public class TieredWindmillStateCacheTest {
     // KeyEntry; if invalidate() happened after LRU eviction, openFamily refuses to attach.
     TieredWindmillStateCache small = newCache(2_000L, 256L);
     WindmillComputationKey ek = key("ev");
-    KeyEntry keEv = small.forKey(ek, 1L, 1L);
-    FamilySession se = small.openFamily(keEv, FAM1);
+    KeyEntry keEv = small.forKey(ek, 1L, 1L, false);
+    FamilySession se = small.openFamily(keEv, FAM1, null);
     se.put(GLOBAL, tag("x"), FakeState.plain(), 1_000L);
     se.persist(Long.MAX_VALUE);
-    KeyEntry handle = small.forKey(ek, 1L, 2L);
-    FamilySession push = small.openFamily(small.forKey(key("p"), 1L, 1L), FAM1);
+    KeyEntry handle = small.forKey(ek, 1L, 2L, false);
+    FamilySession push = small.openFamily(small.forKey(key("p"), 1L, 1L, false), FAM1, null);
     push.put(GLOBAL, tag("x"), FakeState.plain(), 1_000L);
     push.persist(Long.MAX_VALUE);
     assertTrue(handle.evicted);
     assertFalse(handle.invalidated);
 
-    FamilySession afterEvict = small.openFamily(handle, FAM1);
+    FamilySession afterEvict = small.openFamily(handle, FAM1, null);
     assertTrue(afterEvict.attached);
     assertNotSame(handle, afterEvict.keyEntry);
     afterEvict.persist(Long.MAX_VALUE);
 
     small.invalidate(ek);
-    FamilySession afterEvictAndInvalidate = small.openFamily(handle, FAM1);
+    FamilySession afterEvictAndInvalidate = small.openFamily(handle, FAM1, null);
     assertFalse(afterEvictAndInvalidate.attached);
     afterEvictAndInvalidate.put(GLOBAL, tag("x"), FakeState.plain(), 100L);
     afterEvictAndInvalidate.persist(Long.MAX_VALUE);
-    FamilySession verifyBlocked = small.openFamily(small.forKey(ek, 1L, 3L), FAM1);
+    FamilySession verifyBlocked = small.openFamily(small.forKey(ek, 1L, 3L, false), FAM1, null);
     assertNull(verifyBlocked.get(GLOBAL, tag("x")));
     verifyBlocked.persist(Long.MAX_VALUE);
     assertEquals(0, verifyBlocked.keyEntry.inFlight);
@@ -1447,13 +1479,13 @@ public class TieredWindmillStateCacheTest {
           }
         };
 
-    FamilySession s1 = cache.openFamily(cache.forKey(key("big"), 1L, 1L), FAM1);
+    FamilySession s1 = cache.openFamily(cache.forKey(key("big"), 1L, 1L, false), FAM1, null);
     s1.put(GLOBAL, tag("b"), shrinker, 2_000L);
     s1.persist(Long.MAX_VALUE);
 
     FakeState readerCell = FakeState.reporting(ReadIndication.NOT_READ);
-    KeyEntry readerKe = cache.forKey(key("reader"), 1L, 1L);
-    FamilySession s2 = cache.openFamily(readerKe, FAM1);
+    KeyEntry readerKe = cache.forKey(key("reader"), 1L, 1L, false);
+    FamilySession s2 = cache.openFamily(readerKe, FAM1, null);
     s2.put(GLOBAL, tag("s"), readerCell, 50L);
     s2.persist(Long.MAX_VALUE);
 
@@ -1462,7 +1494,8 @@ public class TieredWindmillStateCacheTest {
       Future<?> evictor =
           exec.submit(
               () -> {
-                FamilySession p = cache.openFamily(cache.forKey(key("push"), 1L, 1L), FAM1);
+                FamilySession p =
+                    cache.openFamily(cache.forKey(key("push"), 1L, 1L, false), FAM1, null);
                 p.put(GLOBAL, tag("p"), FakeState.plain(), 1_500L);
                 p.persist(Long.MAX_VALUE);
               });
@@ -1470,7 +1503,8 @@ public class TieredWindmillStateCacheTest {
 
       // While evictionLock is held inside shrinkBy, read-only persist must return immediately.
       // This work item also read its unchanged cell.
-      FamilySession readOnly = cache.openFamily(cache.forKey(key("reader"), 1L, 2L), FAM1);
+      FamilySession readOnly =
+          cache.openFamily(cache.forKey(key("reader"), 1L, 2L, false), FAM1, null);
       assertNotNull(readOnly.get(GLOBAL, tag("s")));
       readerCell.readIndication = ReadIndication.READ;
       readOnly.put(GLOBAL, tag("s"), readerCell, 50L);
@@ -1491,7 +1525,7 @@ public class TieredWindmillStateCacheTest {
     // leaving it behind for a later work item: one that touches the cell without reading it does
     // not make the group look re-referenced.
     readerCell.readIndication = ReadIndication.NOT_READ;
-    FamilySession later = cache.openFamily(cache.forKey(key("reader"), 1L, 3L), FAM1);
+    FamilySession later = cache.openFamily(cache.forKey(key("reader"), 1L, 3L, false), FAM1, null);
     later.put(GLOBAL, tag("s"), readerCell, 50L);
     later.persist(Long.MAX_VALUE);
     SmallCellGroup readerGroup = smallGroup(readerKe);
@@ -1499,7 +1533,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(Tier.SMALL_NEW, readerGroup.linkedTier);
     // Whereas a read that is persisted does.
     readerCell.readIndication = ReadIndication.READ;
-    FamilySession reread = cache.openFamily(cache.forKey(key("reader"), 1L, 4L), FAM1);
+    FamilySession reread = cache.openFamily(cache.forKey(key("reader"), 1L, 4L, false), FAM1, null);
     reread.put(GLOBAL, tag("s"), readerCell, 50L);
     reread.persist(Long.MAX_VALUE);
     assertTrue(readerGroup.proven);
@@ -1511,34 +1545,39 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(6_100L, 256L, 10);
     FakeState shrinker = FakeState.plain();
     shrinker.shrinkableBytes = 1_500L;
-    FamilySession s1 = cache.openFamily(cache.forKey(key("big"), 1L, 1L), FAM1);
+    FamilySession s1 = cache.openFamily(cache.forKey(key("big"), 1L, 1L, false), FAM1, null);
     s1.put(GLOBAL, tag("b"), shrinker, 3_000L);
     s1.persist(Long.MAX_VALUE);
 
-    FamilySession s2 = cache.openFamily(cache.forKey(key("inv"), 1L, 1L), FAM1);
+    FamilySession s2 = cache.openFamily(cache.forKey(key("inv"), 1L, 1L, false), FAM1, null);
     s2.put(GLOBAL, tag("s"), FakeState.plain(), 32L);
     s2.persist(Long.MAX_VALUE);
     cache.invalidate(key("inv"));
 
     // Trigger shrink then eviction.
-    FamilySession s3 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
+    FamilySession s3 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L, false), FAM1, null);
     s3.put(GLOBAL, tag("l"), FakeState.plain(), 3_000L);
     s3.persist(Long.MAX_VALUE);
     shrinker.shrinkableBytes = 0L;
-    FamilySession s4 = cache.openFamily(cache.forKey(key("p2"), 1L, 1L), FAM1);
+    FamilySession s4 = cache.openFamily(cache.forKey(key("p2"), 1L, 1L, false), FAM1, null);
     s4.put(windowNs(0, 10), tag("s"), FakeState.plain(), 32L);
     s4.put(windowNs(10, 20), tag("w"), FakeState.plain(), 2_000L);
     s4.persist(Long.MAX_VALUE);
 
     String html = renderHtml(cache);
     assertTrue(html.contains("<td>Tiered</td>"));
-    assertTrue(html, html.contains("Evictions</th><td>1 (small=0, large=1)</td>"));
-    assertTrue(html, html.contains("Entries</th><td>smallCells=1 (reReferenced=0), large=2</td>"));
+    assertTrue(html, html.contains("Evictions</th><td>1 (small=0, large=1, trackedOnly=0)</td>"));
+    assertTrue(
+        html,
+        html.contains(
+            "Entries</th><td>smallCells=1 (reReferenced=0), large=2, trackedOnly=0</td>"));
     assertTrue(html.contains("Shrinks</th><td>1 (750 bytes freed)"));
     assertTrue(html.contains("Eager Invalidations</th><td>1</td>"));
     assertTrue(html.contains("Read-Only tryLock Skips</th><td>0</td>"));
     assertTrue(
-        html, html.contains("Tier Config</th><td>largeCellThreshold=256B, smallProtect=10%</td>"));
+        html,
+        html.contains(
+            "Tier Config</th><td>largeCellThreshold=256B, smallProtect=10%, trackedOnlyCap=10%</td>"));
     assertTrue(html, html.contains("Small-State Bonus</th><td>fixed bonusBytes=0</td>"));
     assertTrue(html.contains("Keys</th><td>2</td>"));
     assertTrue(html.contains("Entry Size Limit"));
@@ -1557,7 +1596,7 @@ public class TieredWindmillStateCacheTest {
     // default configuration.
     long maxWeight = 64_000L;
     runConcurrentMultiFamilyAccessAndInvalidation(
-        new TieredWindmillStateCache(maxWeight, 256L, 5, -1L, 4), maxWeight);
+        new TieredWindmillStateCache(maxWeight, 256L, 5, -1L, 10, true, false, 4), maxWeight);
   }
 
   private static void runConcurrentMultiFamilyAccessAndInvalidation(
@@ -1591,11 +1630,11 @@ public class TieredWindmillStateCacheTest {
                       continue;
                     }
                     long wt = ++tokens[kid];
-                    KeyEntry ke = cache.forKey(ck, 1L, wt);
+                    KeyEntry ke = cache.forKey(ck, 1L, wt, false);
                     lastAbandoned[kid] = false;
-                    FamilySession s1 = cache.openFamily(ke, FAM1);
+                    FamilySession s1 = cache.openFamily(ke, FAM1, null);
                     KeyEntry shared = s1.attached ? s1.keyEntry : ke;
-                    FamilySession s2 = cache.openFamily(shared, FAM2);
+                    FamilySession s2 = cache.openFamily(shared, FAM2, null);
                     StateNamespace ns = rng.nextBoolean() ? GLOBAL : windowNs(0, 100);
                     String nsName = ns == GLOBAL ? "g" : "w";
 
@@ -1641,7 +1680,7 @@ public class TieredWindmillStateCacheTest {
                   // pinned keys inflate cache weight past maxWeight.
                   for (int kid = 0; kid < keysPerThread; kid++) {
                     if (lastAbandoned[kid]) {
-                      cache.forKey(key("t" + tid + "-k" + kid), 1L, ++tokens[kid]);
+                      cache.forKey(key("t" + tid + "-k" + kid), 1L, ++tokens[kid], false);
                     }
                   }
                 }));
@@ -1650,7 +1689,8 @@ public class TieredWindmillStateCacheTest {
         f.get();
       }
       // Run one dirty persist to trigger eviction if the final abandoned keys were holding weight.
-      FamilySession settle = cache.openFamily(cache.forKey(key("settle"), 1L, 1L), FAM1);
+      FamilySession settle =
+          cache.openFamily(cache.forKey(key("settle"), 1L, 1L, false), FAM1, null);
       settle.put(GLOBAL, tag("s"), FakeState.plain("settle"), 64L);
       settle.persist(Long.MAX_VALUE);
       cache.invalidate(key("settle"));
@@ -1686,8 +1726,8 @@ public class TieredWindmillStateCacheTest {
           pool.submit(
               () -> {
                 for (int i = 1; i <= 20_000; i++) {
-                  KeyEntry ke = cache.forKey(ck, 1L, i);
-                  FamilySession s = cache.openFamily(ke, FAM1);
+                  KeyEntry ke = cache.forKey(ck, 1L, i, false);
+                  FamilySession s = cache.openFamily(ke, FAM1, null);
                   s.get(GLOBAL, tag("s"));
                   if ((i & 1) == 0) {
                     s.put(GLOBAL, tag("s"), FakeState.plain(), 64L);
@@ -1720,7 +1760,7 @@ public class TieredWindmillStateCacheTest {
     // Part A: a single key writing windows across sequential work items evicts its own older
     // windows rather than growing unboundedly past maxWeight.
     for (int i = 0; i < 10; i++) {
-      FamilySession s = cache.openFamily(cache.forKey(solo, 1L, i + 1L), FAM1);
+      FamilySession s = cache.openFamily(cache.forKey(solo, 1L, i + 1L, false), FAM1, null);
       s.put(windowNs(i * 10L, (i + 1) * 10L), tag("l"), FakeState.plain(), 1_000L);
       s.persist(Long.MAX_VALUE);
       assertTrue("iter=" + i + " weight=" + cache.getWeight(), cache.getWeight() <= maxWeight);
@@ -1731,9 +1771,9 @@ public class TieredWindmillStateCacheTest {
     // holds inFlight == 1, so f2's read-only unpinAfterFinish() triggers deferred eviction.
     cache.invalidate(solo);
     for (int i = 0; i < 6; i++) {
-      KeyEntry ke = cache.forKey(solo, 2L, i + 1L);
-      FamilySession f1 = cache.openFamily(ke, FAM1);
-      FamilySession f2 = cache.openFamily(ke, FAM2);
+      KeyEntry ke = cache.forKey(solo, 2L, i + 1L, false);
+      FamilySession f1 = cache.openFamily(ke, FAM1, null);
+      FamilySession f2 = cache.openFamily(ke, FAM2, null);
       f1.put(GLOBAL, tag("t" + i), FakeState.plain(), 1_200L);
       f1.persist(Long.MAX_VALUE);
       f2.persist(Long.MAX_VALUE);
@@ -1748,12 +1788,12 @@ public class TieredWindmillStateCacheTest {
     // targetFree will be max(needed, 750) >= 750; returning 100 (< targetFree) must evict in 1 call
     // rather than looping repeatedly under evictionLock.
     partial.forcedShrinkReturn = 100L;
-    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L);
-    FamilySession s1 = cache.openFamily(k1, FAM1);
+    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(k1, FAM1, null);
     s1.put(GLOBAL, tag("x"), partial, 3_000L);
     s1.persist(Long.MAX_VALUE);
 
-    FamilySession p1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L), FAM1);
+    FamilySession p1 = cache.openFamily(cache.forKey(key("p1"), 1L, 1L, false), FAM1, null);
     p1.put(GLOBAL, tag("x"), FakeState.plain(), 2_000L);
     p1.persist(Long.MAX_VALUE);
 
@@ -1767,7 +1807,7 @@ public class TieredWindmillStateCacheTest {
   public void testFamilySessionClearsReferencesAfterPersistAndDeduplicatesInterleavedTouches() {
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     WindmillComputationKey ck = key("k");
-    FamilySession seed = cache.openFamily(cache.forKey(ck, 1L, 1L), FAM1);
+    FamilySession seed = cache.openFamily(cache.forKey(ck, 1L, 1L, false), FAM1, null);
     for (int i = 0; i < 20; i++) {
       seed.put(windowNs(i * 10L, (i + 1) * 10L), tag("s"), FakeState.plain(), 32L);
     }
@@ -1775,7 +1815,7 @@ public class TieredWindmillStateCacheTest {
     assertFalse(seed.hasRetainedReferencesForTesting());
 
     // Repeatedly interleave reads across 20 windows (above the 16-entry dedup-set threshold).
-    FamilySession reader = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession reader = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     for (int round = 0; round < 5; round++) {
       for (int i = 0; i < 20; i++) {
         assertNotNull(reader.get(windowNs(i * 10L, (i + 1) * 10L), tag("s")));
@@ -1821,9 +1861,9 @@ public class TieredWindmillStateCacheTest {
     // Unindexed key with sibling open: first put stores GLOBAL in singleWindow and links its node;
     // second put throws from its namespace key's hashCode() while its window is being created.
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
-    KeyEntry unindexed = cache.forKey(key("u"), 1L, 1L);
-    FamilySession f1 = cache.openFamily(unindexed, FAM1);
-    FamilySession f2 = cache.openFamily(unindexed, FAM2);
+    KeyEntry unindexed = cache.forKey(key("u"), 1L, 1L, false);
+    FamilySession f1 = cache.openFamily(unindexed, FAM1, null);
+    FamilySession f2 = cache.openFamily(unindexed, FAM2, null);
     AtomicBoolean armed1 = new AtomicBoolean(true);
     f1.put(GLOBAL, tag("ok"), FakeState.plain(), 64L);
     f1.put(throwingHashNamespace("bad1", armed1), tag("bad"), FakeState.plain(), 64L);
@@ -1838,14 +1878,14 @@ public class TieredWindmillStateCacheTest {
 
     // Indexed key: throwing mid-persistDirty keeps key overhead synced and inFlight decremented.
     WindmillComputationKey ik = key("idx");
-    FamilySession seed = cache.openFamily(cache.forKey(ik, 1L, 1L), FAM1);
+    FamilySession seed = cache.openFamily(cache.forKey(ik, 1L, 1L, false), FAM1, null);
     seed.put(GLOBAL, tag("ok"), FakeState.plain(), 64L);
     seed.put(windowNs(0, 10), tag("w"), FakeState.plain(), 64L);
     seed.persist(Long.MAX_VALUE);
     long singleWindowWeight = (WINDOW + 3L) + CELL + 64L;
     assertEquals(2L * singleWindowWeight, cache.getWeight());
-    KeyEntry live = cache.forKey(ik, 1L, 2L);
-    FamilySession s = cache.openFamily(live, FAM1);
+    KeyEntry live = cache.forKey(ik, 1L, 2L, false);
+    FamilySession s = cache.openFamily(live, FAM1, null);
     // Drop windowNs(0, 10) (demoting to singleWindow), then fail on creating a 2nd window.
     AtomicBoolean armed2 = new AtomicBoolean(false);
     s.put(windowNs(0, 10), tag("w"), FakeState.plain(), 1_000L);
@@ -1856,7 +1896,9 @@ public class TieredWindmillStateCacheTest {
     assertEquals(1L, cache.getKeyCount());
     assertEquals(singleWindowWeight, cache.getWeight());
     assertTrue(
-        renderHtml(cache).contains("Entries</th><td>smallCells=1 (reReferenced=0), large=0</td>"));
+        renderHtml(cache)
+            .contains(
+                "Entries</th><td>smallCells=1 (reReferenced=0), large=0, trackedOnly=0</td>"));
   }
 
   @Test
@@ -1865,13 +1907,13 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(maxWeight, 256L);
     long halfPlus = 5_000_000_000_000_000_000L;
 
-    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L);
-    FamilySession s1 = cache.openFamily(k1, FAM1);
+    KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(k1, FAM1, null);
     s1.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
     s1.persist(Long.MAX_VALUE);
 
-    KeyEntry k2 = cache.forKey(key("k2"), 1L, 1L);
-    FamilySession s2 = cache.openFamily(k2, FAM1);
+    KeyEntry k2 = cache.forKey(key("k2"), 1L, 1L, false);
+    FamilySession s2 = cache.openFamily(k2, FAM1, null);
     s2.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
     s2.persist(Long.MAX_VALUE);
 
@@ -1889,10 +1931,12 @@ public class TieredWindmillStateCacheTest {
     st1.shrinkableBytes = nineE18;
     FakeState st2 = FakeState.plain();
     st2.shrinkableBytes = nineE18;
-    FamilySession sk1 = shrinkCache.openFamily(shrinkCache.forKey(key("s1"), 1L, 1L), FAM1);
+    FamilySession sk1 =
+        shrinkCache.openFamily(shrinkCache.forKey(key("s1"), 1L, 1L, false), FAM1, null);
     sk1.put(GLOBAL, tag("a"), st1, nineE18);
     sk1.persist(Long.MAX_VALUE);
-    FamilySession sk2 = shrinkCache.openFamily(shrinkCache.forKey(key("s2"), 1L, 1L), FAM1);
+    FamilySession sk2 =
+        shrinkCache.openFamily(shrinkCache.forKey(key("s2"), 1L, 1L, false), FAM1, null);
     sk2.put(GLOBAL, tag("a"), st2, nineE18);
     sk2.persist(Long.MAX_VALUE);
     assertEquals(1, st1.shrinkCalls.get());
@@ -1901,12 +1945,12 @@ public class TieredWindmillStateCacheTest {
 
     // Direct Long.MAX_VALUE maxWeight also evicts properly instead of comparing saturated == max.
     TieredWindmillStateCache exactMax = newCache(Long.MAX_VALUE, 256L);
-    KeyEntry em1 = exactMax.forKey(key("k1"), 1L, 1L);
-    FamilySession es1 = exactMax.openFamily(em1, FAM1);
+    KeyEntry em1 = exactMax.forKey(key("k1"), 1L, 1L, false);
+    FamilySession es1 = exactMax.openFamily(em1, FAM1, null);
     es1.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
     es1.persist(Long.MAX_VALUE);
-    KeyEntry em2 = exactMax.forKey(key("k2"), 1L, 1L);
-    FamilySession es2 = exactMax.openFamily(em2, FAM1);
+    KeyEntry em2 = exactMax.forKey(key("k2"), 1L, 1L, false);
+    FamilySession es2 = exactMax.openFamily(em2, FAM1, null);
     es2.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
     es2.persist(Long.MAX_VALUE);
     assertTrue(em1.evicted);
@@ -1918,28 +1962,28 @@ public class TieredWindmillStateCacheTest {
   public void testForKeyDoesNotRefreshBirthEpochAcrossConcurrentInvalidate() {
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     WindmillComputationKey ck = key("k");
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
     long initialEpoch = ke.birthEpoch;
-    FamilySession seed = cache.openFamily(ke, FAM1);
+    FamilySession seed = cache.openFamily(ke, FAM1, null);
     seed.put(GLOBAL, tag("t"), FakeState.plain(), 64L);
     seed.persist(Long.MAX_VALUE);
 
     // Invalidate a different key sharing the same epoch stripe to bump invalidationEpochs[s].
     cache.invalidate(
         WindmillComputationKey.create(COMP, ByteString.copyFromUtf8("other"), ck.shardingKey()));
-    KeyEntry reused = cache.forKey(ck, 1L, 2L);
+    KeyEntry reused = cache.forKey(ck, 1L, 2L, false);
     assertSame(ke, reused);
     assertEquals(initialEpoch, reused.birthEpoch);
 
     // Drop the last window cleanly so ke becomes evicted (not invalidated); a subsequent openFamily
     // must refuse to attach because the stripe epoch changed since ke was created.
-    FamilySession drop = cache.openFamily(reused, FAM1);
+    FamilySession drop = cache.openFamily(reused, FAM1, null);
     drop.put(GLOBAL, tag("t"), FakeState.plain(), 1_000L);
     drop.persist(200L);
     assertTrue(reused.evicted);
     assertFalse(reused.invalidated);
 
-    FamilySession afterDrop = cache.openFamily(reused, FAM2);
+    FamilySession afterDrop = cache.openFamily(reused, FAM2, null);
     assertFalse(afterDrop.attached);
     afterDrop.persist(Long.MAX_VALUE);
   }
@@ -1951,8 +1995,8 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(2_000L, 256L, 50);
     KeyEntry[] smalls = new KeyEntry[4];
     for (int i = 0; i < smalls.length; i++) {
-      smalls[i] = cache.forKey(key("s" + i), 1L, 1L);
-      FamilySession fs = cache.openFamily(smalls[i], FAM1);
+      smalls[i] = cache.forKey(key("s" + i), 1L, 1L, false);
+      FamilySession fs = cache.openFamily(smalls[i], FAM1, null);
       fs.put(GLOBAL, tag("s"), FakeState.plain(), 50L);
       fs.persist(Long.MAX_VALUE);
     }
@@ -1961,8 +2005,8 @@ public class TieredWindmillStateCacheTest {
     KeyEntry[] larges = new KeyEntry[3];
     for (int i = 0; i < larges.length; i++) {
       assertEquals(0L, cache.getStats().evictionCount());
-      larges[i] = cache.forKey(key("l" + i), 1L, 1L);
-      FamilySession fl = cache.openFamily(larges[i], FAM1);
+      larges[i] = cache.forKey(key("l" + i), 1L, 1L, false);
+      FamilySession fl = cache.openFamily(larges[i], FAM1, null);
       fl.put(GLOBAL, tag("l"), FakeState.plain(), 300L);
       fl.persist(Long.MAX_VALUE);
     }
@@ -1984,9 +2028,9 @@ public class TieredWindmillStateCacheTest {
     WindmillComputationKey ck = key("burst");
     // Each window is charged the per-window overhead plus the key's 5 bytes.
     long perWindow = WINDOW + 5L;
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
 
-    FamilySession s1 = cache.openFamily(ke, FAM1);
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
     for (int i = 0; i < 40; i++) {
       s1.put(windowNs(i * 10L, (i + 1) * 10L), tag("t"), FakeState.plain(), 100L);
     }
@@ -1998,7 +2042,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(40L * (perWindow + groupWeight), cache.getWeight());
 
     // Drop 32 windows (leaving 8 <= 40 / 4): windows map rehashes to a fresh compacted HashMap.
-    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     for (int i = 0; i < 32; i++) {
       s2.put(windowNs(i * 10L, (i + 1) * 10L), tag("t"), FakeState.plain(), 1_000L);
     }
@@ -2009,7 +2053,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(8L * (perWindow + groupWeight), cache.getWeight());
 
     // Drop 7 more (leaving 1): demotes back to inline singleWindow with exact weight.
-    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     for (int i = 32; i < 39; i++) {
       s3.put(windowNs(i * 10L, (i + 1) * 10L), tag("t"), FakeState.plain(), 1_000L);
     }
@@ -2024,8 +2068,8 @@ public class TieredWindmillStateCacheTest {
   public void testPublishIfNeededLockedRaces() {
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     WindmillComputationKey ck1 = key("inv");
-    KeyEntry k1 = cache.forKey(ck1, 1L, 1L);
-    FamilySession s1 = cache.openFamily(k1, FAM1);
+    KeyEntry k1 = cache.forKey(ck1, 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(k1, FAM1, null);
     s1.put(GLOBAL, tag("t"), FakeState.plain(), 50L);
     cache.invalidate(ck1);
     s1.persist(Long.MAX_VALUE);
@@ -2035,10 +2079,10 @@ public class TieredWindmillStateCacheTest {
 
     // Two unindexed KeyEntrys racing to publish: winner survives, loser rolls back cleanly.
     WindmillComputationKey ck2 = key("race");
-    KeyEntry r1 = cache.forKey(ck2, 1L, 1L);
-    KeyEntry r2 = cache.forKey(ck2, 1L, 2L);
-    FamilySession fs1 = cache.openFamily(r1, FAM1);
-    FamilySession fs2 = cache.openFamily(r2, FAM1);
+    KeyEntry r1 = cache.forKey(ck2, 1L, 1L, false);
+    KeyEntry r2 = cache.forKey(ck2, 1L, 2L, false);
+    FamilySession fs1 = cache.openFamily(r1, FAM1, null);
+    FamilySession fs2 = cache.openFamily(r2, FAM1, null);
     FakeState winner = FakeState.plain("winner");
     fs1.put(GLOBAL, tag("t"), FakeState.plain("loser"), 50L);
     fs2.put(GLOBAL, tag("t"), winner, 50L);
@@ -2048,7 +2092,7 @@ public class TieredWindmillStateCacheTest {
     assertTrue(r1.invalidated);
     assertEquals(1L, cache.getKeyCount());
     assertEquals(winnerWeight, cache.getWeight());
-    FamilySession check = cache.openFamily(cache.forKey(ck2, 1L, 3L), FAM1);
+    FamilySession check = cache.openFamily(cache.forKey(ck2, 1L, 3L, false), FAM1, null);
     assertSame(winner, check.get(GLOBAL, tag("t")));
     check.persist(Long.MAX_VALUE);
   }
@@ -2059,7 +2103,7 @@ public class TieredWindmillStateCacheTest {
     // hasOversizedTouchedNode triggered by the 2nd node in touchedReadNodes.
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     WindmillComputationKey ck = key("k");
-    FamilySession s1 = cache.openFamily(cache.forKey(ck, 1L, 1L), FAM1);
+    FamilySession s1 = cache.openFamily(cache.forKey(ck, 1L, 1L, false), FAM1, null);
     s1.put(GLOBAL, tag("a"), FakeState.plain("a1"), 20L);
     s1.put(GLOBAL, tag("b"), FakeState.plain("b1"), 30L);
     FakeState b2 = FakeState.plain("b2");
@@ -2067,28 +2111,28 @@ public class TieredWindmillStateCacheTest {
     s1.put(GLOBAL, tag("lg"), FakeState.plain("lg"), 500L);
     s1.persist(Long.MAX_VALUE);
 
-    FamilySession r = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession r = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     assertSame(b2, r.get(GLOBAL, tag("b"))); // singleTouchedNode (within 300 B limit)
     assertNotNull(r.get(GLOBAL, tag("lg"))); // 2nd node in touchedReadNodes (532 > 300)
     r.persist(300L);
-    FamilySession r2 = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    FamilySession r2 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     assertSame(b2, r2.get(GLOBAL, tag("b")));
     assertNull(r2.get(GLOBAL, tag("lg")));
     r2.persist(Long.MAX_VALUE);
 
     // 2. removeSmallCellLocked with surviving sibling exceeding lowered limit, and
     // applySmallPutLocked dropping an existing SmallCellGroup.
-    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 4L), FAM1);
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 4L, false), FAM1, null);
     s3.put(GLOBAL, tag("a"), FakeState.plain("aBig"), 500L); // promotes a -> large
     s3.persist(60L); // remaining SmallCellGroup (b=40 -> 72 > 60) and a (532 > 60) both drop
     assertEquals(0L, cache.getKeyCount());
     assertEquals(0L, cache.getWeight());
 
-    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 5L), FAM1);
+    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 5L, false), FAM1, null);
     s4.put(GLOBAL, tag("a"), FakeState.plain(), 100L); // 32 + 100 = 132 <= 200
     s4.persist(200L);
     assertEquals(1L, cache.getKeyCount());
-    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 6L), FAM1);
+    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 6L, false), FAM1, null);
     s5.put(GLOBAL, tag("b"), FakeState.plain(), 100L); // 2 * 32 + 200 = 264 > 200
     s5.persist(200L);
     assertEquals(0L, cache.getKeyCount());
@@ -2096,22 +2140,24 @@ public class TieredWindmillStateCacheTest {
 
     // 3. removeSmallCellLocked does not promote untouched surviving small sibling to MRU head.
     TieredWindmillStateCache orderCache = newCache(2_000L, 256L);
-    KeyEntry kOld = orderCache.forKey(key("o1"), 1L, 1L);
-    FamilySession fo = orderCache.openFamily(kOld, FAM1);
+    KeyEntry kOld = orderCache.forKey(key("o1"), 1L, 1L, false);
+    FamilySession fo = orderCache.openFamily(kOld, FAM1, null);
     fo.put(GLOBAL, tag("stay"), FakeState.plain(), 50L);
     fo.put(GLOBAL, tag("move"), FakeState.plain(), 50L);
     fo.persist(Long.MAX_VALUE);
-    KeyEntry kNew = orderCache.forKey(key("n1"), 1L, 1L);
-    FamilySession fn = orderCache.openFamily(kNew, FAM1);
+    KeyEntry kNew = orderCache.forKey(key("n1"), 1L, 1L, false);
+    FamilySession fn = orderCache.openFamily(kNew, FAM1, null);
     fn.put(GLOBAL, tag("stay"), FakeState.plain(), 100L);
     fn.persist(Long.MAX_VALUE);
     // Promote "move" from small to large on kOld; "stay" stays LRU behind kNew.
-    FamilySession promote = orderCache.openFamily(orderCache.forKey(key("o1"), 1L, 2L), FAM1);
+    FamilySession promote =
+        orderCache.openFamily(orderCache.forKey(key("o1"), 1L, 2L, false), FAM1, null);
     promote.put(GLOBAL, tag("move"), FakeState.plain(), 300L);
     promote.persist(Long.MAX_VALUE);
     // Add 3 smalls (2,072 > 2,000) so only the single LRU small group (o1's, 82 B) is evicted.
     for (int i = 0; i < 3; i++) {
-      FamilySession fs = orderCache.openFamily(orderCache.forKey(key("f" + i), 1L, 1L), FAM1);
+      FamilySession fs =
+          orderCache.openFamily(orderCache.forKey(key("f" + i), 1L, 1L, false), FAM1, null);
       fs.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
       fs.persist(Long.MAX_VALUE);
     }
@@ -2122,18 +2168,18 @@ public class TieredWindmillStateCacheTest {
     // 4. Eviction falls back to the next oldest list when the oldest list's nodes are all pinned,
     // and evictIfNeededLocked terminates cleanly when every list is pinned.
     TieredWindmillStateCache pinnedCache = newCache(2_000L, 256L);
-    KeyEntry pSmall = pinnedCache.forKey(key("ps"), 1L, 1L);
-    FamilySession psw = pinnedCache.openFamily(pSmall, FAM1);
-    FamilySession psh = pinnedCache.openFamily(pSmall, FAM2);
+    KeyEntry pSmall = pinnedCache.forKey(key("ps"), 1L, 1L, false);
+    FamilySession psw = pinnedCache.openFamily(pSmall, FAM1, null);
+    FamilySession psh = pinnedCache.openFamily(pSmall, FAM2, null);
     psw.put(GLOBAL, tag("s"), FakeState.plain(), 250L); // 166 + 282 = 448, the oldest node
     psw.persist(Long.MAX_VALUE);
-    KeyEntry uLarge = pinnedCache.forKey(key("ul"), 1L, 1L);
-    FamilySession ulw = pinnedCache.openFamily(uLarge, FAM1);
+    KeyEntry uLarge = pinnedCache.forKey(key("ul"), 1L, 1L, false);
+    FamilySession ulw = pinnedCache.openFamily(uLarge, FAM1, null);
     ulw.put(GLOBAL, tag("l"), FakeState.plain(), 300L); // 166 + 332 = 498
     ulw.persist(Long.MAX_VALUE);
-    KeyEntry pRead = pinnedCache.forKey(key("pr"), 1L, 1L);
-    FamilySession prw = pinnedCache.openFamily(pRead, FAM1);
-    FamilySession prh = pinnedCache.openFamily(pRead, FAM2);
+    KeyEntry pRead = pinnedCache.forKey(key("pr"), 1L, 1L, false);
+    FamilySession prw = pinnedCache.openFamily(pRead, FAM1, null);
+    FamilySession prh = pinnedCache.openFamily(pRead, FAM2, null);
     prw.put(GLOBAL, tag("r"), FakeState.plain(), 900L); // 166 + 932 = 1,098 -> 2,044 in total
     prw.persist(Long.MAX_VALUE);
     assertTrue(uLarge.evicted);
@@ -2141,9 +2187,9 @@ public class TieredWindmillStateCacheTest {
 
     // Pin a node in every list and push over budget; terminates without hanging, then unpinning
     // drains.
-    KeyEntry pWrite = pinnedCache.forKey(key("pw"), 1L, 1L);
-    FamilySession pww = pinnedCache.openFamily(pWrite, FAM1);
-    FamilySession pwh = pinnedCache.openFamily(pWrite, FAM2);
+    KeyEntry pWrite = pinnedCache.forKey(key("pw"), 1L, 1L, false);
+    FamilySession pww = pinnedCache.openFamily(pWrite, FAM1, null);
+    FamilySession pwh = pinnedCache.openFamily(pWrite, FAM2, null);
     pww.put(GLOBAL, tag("w"), FakeState.plain(), 1_200L);
     pww.persist(Long.MAX_VALUE);
     assertTrue(pinnedCache.getWeight() > 2_000L);
@@ -2167,7 +2213,7 @@ public class TieredWindmillStateCacheTest {
         WindmillTagEncodingV1.instance()
             .stateTag(GLOBAL, StateTags.convertToBagTagInternal(combTag));
     WindmillStateCache facade =
-        WindmillStateCache.builder().setSizeMb(1).setEnableTieredCache(true).build();
+        WindmillStateCache.builder().setSizeMb(4).setEnableTieredCache(true).build();
     WindmillStateReader reader = mock(WindmillStateReader.class);
     when(reader.bagFuture(any(), any(), eq(accumCoder)))
         .thenReturn(Futures.immediateFuture(Collections.singletonList(new int[] {4})));
@@ -2335,20 +2381,26 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testTierOrderMatchesPolicyLists() {
-    // The cache indexes its lists by Tier ordinal and TieredCachePolicy picks victims by list
-    // index, so the two must agree.
+    // The cache indexes its policy lists by Tier ordinal and TieredCachePolicy picks victims by
+    // list index, followed by TRACKED_ONLY, so the two must agree.
     Tier[] tiers = Tier.values();
-    assertEquals(TieredCachePolicy.LIST_COUNT, tiers.length);
+    assertEquals(TieredCachePolicy.LIST_COUNT + 1, tiers.length);
     assertEquals(TieredCachePolicy.LARGE, Tier.LARGE.ordinal());
     assertEquals(TieredCachePolicy.SMALL_NEW, Tier.SMALL_NEW.ordinal());
     assertEquals(TieredCachePolicy.SMALL_PROVEN_BASE, Tier.SMALL_PROVEN_0.ordinal());
     assertEquals(
         TieredCachePolicy.SMALL_PROVEN_BASE + TieredCachePolicy.SMALL_PROVEN_CLASSES - 1,
         Tier.SMALL_PROVEN_4.ordinal());
+    assertEquals(TieredCachePolicy.LIST_COUNT, Tier.TRACKED_ONLY.ordinal());
     for (Tier tier : tiers) {
-      assertEquals(tier.name(), tier.ordinal() >= TieredCachePolicy.SMALL_NEW, tier.isSmall());
+      assertEquals(
+          tier.name(),
+          tier.ordinal() >= TieredCachePolicy.SMALL_NEW
+              && tier.ordinal() < TieredCachePolicy.LIST_COUNT,
+          tier.isSmall());
     }
     assertFalse(Tier.LARGE.isSmall());
+    assertFalse(Tier.TRACKED_ONLY.isSmall());
     // Every size class of TieredCachePolicy.smallList maps onto a small tier.
     for (long heldBytes : new long[] {0L, 512L, 1_024L, 2_048L, 4_096L}) {
       assertTrue(tiers[TieredCachePolicy.smallList(heldBytes, true, false)].isSmall());
@@ -2364,9 +2416,9 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(1_000_000L, 256L);
     WindmillComputationKey ck = key("7 bytes");
     assertEquals(7, ck.key().size());
-    KeyEntry ke = cache.forKey(ck, 1L, 1L);
-    FamilySession f1 = cache.openFamily(ke, FAM1);
-    FamilySession f2 = cache.openFamily(ke, FAM2);
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
+    FamilySession f1 = cache.openFamily(ke, FAM1, null);
+    FamilySession f2 = cache.openFamily(ke, FAM2, null);
     // (f1, global window): two small cells, one of them weightless, and a large cell.
     f1.put(GLOBAL, tag("a"), FakeState.plain(), 10L);
     f1.put(GLOBAL, tag("b"), FakeState.plain(), 0L);
@@ -2388,7 +2440,7 @@ public class TieredWindmillStateCacheTest {
 
     // Growing a cell changes the weight by exactly the difference, also when that moves the cell
     // from the small-cell group to a large node.
-    FamilySession grow = cache.openFamily(cache.forKey(ck, 1L, 2L), FAM1);
+    FamilySession grow = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
     grow.put(GLOBAL, tag("b"), FakeState.plain(), 7L);
     grow.put(GLOBAL, tag("a"), FakeState.plain(), 400L);
     grow.persist(Long.MAX_VALUE);
@@ -2396,7 +2448,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(expected, cache.getWeight());
 
     // Dropping a window's only cell gives back the cell, its entry and the window.
-    FamilySession drop = cache.openFamily(cache.forKey(ck, 1L, 3L), FAM1);
+    FamilySession drop = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
     drop.put(windowNs(0, 10), tag("big"), FakeState.plain(), 5_000L);
     drop.persist(1_000L);
     expected -= (300L + 32L) + (164L + 7L);
@@ -2416,8 +2468,8 @@ public class TieredWindmillStateCacheTest {
       TieredWindmillStateCache cache = newCache(maxWeight, 256L, protectPercent);
       WindmillComputationKey hotKey = key("hot");
       FakeState hot = FakeState.plain("hot");
-      KeyEntry hotKe = cache.forKey(hotKey, 1L, 1L);
-      FamilySession seed = cache.openFamily(hotKe, FAM1);
+      KeyEntry hotKe = cache.forKey(hotKey, 1L, 1L, false);
+      FamilySession seed = cache.openFamily(hotKe, FAM1, null);
       seed.put(GLOBAL, tag("big"), hot, 4_000L);
       seed.persist(Long.MAX_VALUE);
 
@@ -2426,7 +2478,7 @@ public class TieredWindmillStateCacheTest {
       KeyEntry lastCold = hotKe;
       for (int i = 0; i < 100; i++) {
         lastCold = writeCell(cache, "cold" + i, FakeState.plain(), 100L);
-        FamilySession use = cache.openFamily(cache.forKey(hotKey, 1L, i + 2L), FAM1);
+        FamilySession use = cache.openFamily(cache.forKey(hotKey, 1L, i + 2L, false), FAM1, null);
         assertSame("round " + i, hot, use.get(GLOBAL, tag("big")));
         use.persist(Long.MAX_VALUE);
         assertTrue(cache.getWeight() <= maxWeight);
@@ -2439,7 +2491,12 @@ public class TieredWindmillStateCacheTest {
       String html = renderHtml(cache);
       assertTrue(
           html,
-          html.contains("Evictions</th><td>" + evictions + " (small=" + evictions + ", large=0)"));
+          html.contains(
+              "Evictions</th><td>"
+                  + evictions
+                  + " (small="
+                  + evictions
+                  + ", large=0, trackedOnly=0)"));
 
       // Once nothing uses the large cell any more it ages like everything else: it outlives the
       // small groups that are older than its last use, and goes before any younger one.
@@ -2499,11 +2556,11 @@ public class TieredWindmillStateCacheTest {
     // its share: 10,782 B needs 782 B freed, which takes s1 and s2.
     List<FamilySession> pins = new ArrayList<>();
     for (int i = 2; i <= 4; i++) {
-      pins.add(cache.openFamily(cache.forKey(key("l" + i), 1L, 2L), FAM2));
+      pins.add(cache.openFamily(cache.forKey(key("l" + i), 1L, 2L, false), FAM2, null));
     }
-    larges[5] = cache.forKey(key("l5"), 1L, 1L);
-    FamilySession writer = cache.openFamily(larges[5], FAM1);
-    pins.add(cache.openFamily(larges[5], FAM2));
+    larges[5] = cache.forKey(key("l5"), 1L, 1L, false);
+    FamilySession writer = cache.openFamily(larges[5], FAM1, null);
+    pins.add(cache.openFamily(larges[5], FAM2, null));
     writer.put(GLOBAL, tag("c"), FakeState.plain(), 2_000L);
     writer.persist(Long.MAX_VALUE);
     assertTrue(smalls[1].evicted);
@@ -2528,7 +2585,7 @@ public class TieredWindmillStateCacheTest {
     // work item: by a cache without capacity ...
     FakeState cell = FakeState.reporting(ReadIndication.READ);
     TieredWindmillStateCache zero = newCache(0L, 256L);
-    FamilySession uncached = zero.openFamily(zero.forKey(key("k"), 1L, 1L), FAM1);
+    FamilySession uncached = zero.openFamily(zero.forKey(key("k"), 1L, 1L, false), FAM1, null);
     uncached.put(GLOBAL, tag("t"), cell, 10L);
     assertEquals(1, cell.readIndicationsConsumed);
     uncached.persist(Long.MAX_VALUE);
@@ -2537,7 +2594,7 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(100_000L, 256L);
     KeyEntry invalidated = writeCell(cache, "gone", FakeState.plain(), 10L);
     cache.invalidate(key("gone"));
-    FamilySession detached = cache.openFamily(invalidated, FAM1);
+    FamilySession detached = cache.openFamily(invalidated, FAM1, null);
     assertFalse(detached.attached);
     detached.put(GLOBAL, tag("t"), cell, 10L);
     assertEquals(2, cell.readIndicationsConsumed);
@@ -2545,14 +2602,14 @@ public class TieredWindmillStateCacheTest {
 
     // ... and by an attached session for a staged put, a repeated put of the staged cell and a
     // put of an unchanged cached cell alike. Lookups do not consume it.
-    FamilySession staged = cache.openFamily(cache.forKey(key("k"), 1L, 1L), FAM1);
+    FamilySession staged = cache.openFamily(cache.forKey(key("k"), 1L, 1L, false), FAM1, null);
     staged.put(GLOBAL, tag("t"), cell, 10L);
     assertEquals(3, cell.readIndicationsConsumed);
     assertSame(cell, staged.get(GLOBAL, tag("t")));
     staged.put(GLOBAL, tag("t"), cell, 20L);
     assertEquals(4, cell.readIndicationsConsumed);
     staged.persist(Long.MAX_VALUE);
-    FamilySession unchanged = cache.openFamily(cache.forKey(key("k"), 1L, 2L), FAM1);
+    FamilySession unchanged = cache.openFamily(cache.forKey(key("k"), 1L, 2L, false), FAM1, null);
     assertSame(cell, unchanged.get(GLOBAL, tag("t")));
     assertEquals(4, cell.readIndicationsConsumed);
     unchanged.put(GLOBAL, tag("t"), cell, 20L);
@@ -2594,7 +2651,9 @@ public class TieredWindmillStateCacheTest {
       assertEquals(weights[i] + CELL, group.linkedWeight);
     }
     assertTrue(
-        renderHtml(cache).contains("Entries</th><td>smallCells=9 (reReferenced=9), large=0</td>"));
+        renderHtml(cache)
+            .contains(
+                "Entries</th><td>smallCells=9 (reReferenced=9), large=0, trackedOnly=0</td>"));
 
     // The window's overhead includes the key, so a longer key can tip a group into the next class.
     FakeState cell = FakeState.reporting(ReadIndication.READ);
@@ -2635,7 +2694,7 @@ public class TieredWindmillStateCacheTest {
     assertEquals(Tier.SMALL_NEW, smallGroup(opaqueKe).linkedTier);
     // Looking a cell up without using it is not a read of it.
     KeyEntry lookedUp = writeCell(cache, "lookup", FakeState.reporting(ReadIndication.READ), 100L);
-    FamilySession lookup = cache.openFamily(cache.forKey(key("lookup"), 1L, 2L), FAM1);
+    FamilySession lookup = cache.openFamily(cache.forKey(key("lookup"), 1L, 2L, false), FAM1, null);
     assertNotNull(lookup.get(GLOBAL, tag("c")));
     lookup.persist(Long.MAX_VALUE);
     assertEquals(Tier.SMALL_NEW, smallGroup(lookedUp).linkedTier);
@@ -2653,12 +2712,12 @@ public class TieredWindmillStateCacheTest {
     // item the strongest indication counts.
     FakeState a = FakeState.reporting(ReadIndication.NOT_READ);
     FakeState b = FakeState.reporting(ReadIndication.NOT_READ);
-    KeyEntry pair = cache.forKey(key("pair"), 1L, 1L);
-    FamilySession create = cache.openFamily(pair, FAM1);
+    KeyEntry pair = cache.forKey(key("pair"), 1L, 1L, false);
+    FamilySession create = cache.openFamily(pair, FAM1, null);
     create.put(GLOBAL, tag("a"), a, 100L);
     create.put(GLOBAL, tag("b"), b, 100L);
     create.persist(Long.MAX_VALUE);
-    FamilySession readOne = cache.openFamily(cache.forKey(key("pair"), 1L, 2L), FAM1);
+    FamilySession readOne = cache.openFamily(cache.forKey(key("pair"), 1L, 2L, false), FAM1, null);
     a.readIndication = ReadIndication.READ;
     readOne.put(GLOBAL, tag("a"), a, 110L);
     a.readIndication = ReadIndication.NOT_READ;
@@ -2672,13 +2731,14 @@ public class TieredWindmillStateCacheTest {
     // The same goes for unchanged cells, whichever of them the work item puts last.
     FakeState c = FakeState.reporting(ReadIndication.NOT_READ);
     FakeState d = FakeState.reporting(ReadIndication.NOT_READ);
-    KeyEntry unchangedPair = cache.forKey(key("unchanged"), 1L, 1L);
-    FamilySession createUnchanged = cache.openFamily(unchangedPair, FAM1);
+    KeyEntry unchangedPair = cache.forKey(key("unchanged"), 1L, 1L, false);
+    FamilySession createUnchanged = cache.openFamily(unchangedPair, FAM1, null);
     createUnchanged.put(GLOBAL, tag("c"), c, 100L);
     createUnchanged.put(GLOBAL, tag("d"), d, 100L);
     createUnchanged.persist(Long.MAX_VALUE);
     c.readIndication = ReadIndication.READ;
-    FamilySession readFirst = cache.openFamily(cache.forKey(key("unchanged"), 1L, 2L), FAM1);
+    FamilySession readFirst =
+        cache.openFamily(cache.forKey(key("unchanged"), 1L, 2L, false), FAM1, null);
     readFirst.put(GLOBAL, tag("c"), c, 100L);
     readFirst.put(GLOBAL, tag("d"), d, 100L);
     readFirst.persist(Long.MAX_VALUE);
@@ -2730,8 +2790,9 @@ public class TieredWindmillStateCacheTest {
 
   @Test
   public void testSmallCellGroupCountsNonEmptyCells() {
-    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L);
-    SmallCellGroup group = new SmallCellGroup(new WindowEntry(ke, FAM1, GLOBAL.getCacheKey()));
+    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L, false);
+    SmallCellGroup group =
+        new SmallCellGroup(new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false));
     FakeState state = FakeState.plain();
     InternedByteString a = tag("aa");
     InternedByteString b = tag("bb");
@@ -2815,7 +2876,7 @@ public class TieredWindmillStateCacheTest {
   private static int largeWritesUntilGroupEvicted(long fixedBonusBytes, ReadIndication secondUse) {
     // 4,500 B hold the 297 B group and one 2,197 B large key, but not two of those.
     TieredWindmillStateCache cache =
-        new TieredWindmillStateCache(4_500L, 256L, 0, fixedBonusBytes, 4);
+        new TieredWindmillStateCache(4_500L, 256L, 0, fixedBonusBytes, 10, true, false, 4);
     assertEquals(fixedBonusBytes, cache.currentBonusBytes());
     FakeState cell = FakeState.reporting(ReadIndication.READ);
     KeyEntry group = workItem(cache, "g", 1L, "c", cell, 100L);
@@ -2869,7 +2930,8 @@ public class TieredWindmillStateCacheTest {
   @Test
   public void testFixedBonusPinsTheBonusAndNegativeValueLeavesItToTheTuner() {
     for (long fixed : new long[] {0L, 1L, 4_096L, Long.MAX_VALUE}) {
-      TieredWindmillStateCache cache = new TieredWindmillStateCache(10_000L, 256L, 5, fixed, 4);
+      TieredWindmillStateCache cache =
+          new TieredWindmillStateCache(10_000L, 256L, 5, fixed, 10, true, false, 4);
       assertEquals(fixed, cache.currentBonusBytes());
       String html = renderHtml(cache);
       assertTrue(
@@ -2878,7 +2940,8 @@ public class TieredWindmillStateCacheTest {
 
     // Any negative value selects the online tuner, which starts from plain LRU.
     for (long adaptive : new long[] {-1L, Long.MIN_VALUE}) {
-      TieredWindmillStateCache cache = new TieredWindmillStateCache(10_000L, 256L, 5, adaptive, 4);
+      TieredWindmillStateCache cache =
+          new TieredWindmillStateCache(10_000L, 256L, 5, adaptive, 10, true, false, 4);
       assertEquals(0L, cache.currentBonusBytes());
       String html = renderHtml(cache);
       assertTrue(html, html.contains("Small-State Bonus</th><td>adaptive bonusBytes=0 "));
@@ -2886,7 +2949,8 @@ public class TieredWindmillStateCacheTest {
 
     // There is nothing to tune without a budget, or with one too large to ever be under pressure.
     for (long maxWeight : new long[] {0L, Long.MAX_VALUE}) {
-      TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 5, -1L, 4);
+      TieredWindmillStateCache cache =
+          new TieredWindmillStateCache(maxWeight, 256L, 5, -1L, 10, true, false, 4);
       assertEquals(0L, cache.currentBonusBytes());
       String html = renderHtml(cache);
       assertTrue(html, html.contains("Small-State Bonus</th><td>fixed bonusBytes=0</td>"));
@@ -2908,7 +2972,8 @@ public class TieredWindmillStateCacheTest {
     long cellWeight = Math.max(new TieredCacheBonusTuner(maxWeight, 0L).sampleUnit(), 1_000L);
     // What a large cell on a one-byte key holds, its window's overhead included.
     long held = cellWeight + CELL + WINDOW + 1L;
-    TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 10, true, false, 4);
     assertEquals(0L, summaryStat(cache, "sampledWorkItems"));
     assertEquals(0L, summaryStat(cache, "shadow0Rounds"));
 
@@ -2973,7 +3038,8 @@ public class TieredWindmillStateCacheTest {
     // The tuner samples nodes in proportion to their size: a node is followed if it holds more
     // bytes than its window's cut. A tuner with the same budget tells which cut a window has.
     TieredCacheBonusTuner probe = new TieredCacheBonusTuner(maxWeight, 0L);
-    TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 10, true, false, 4);
     long sampledWorkItems = 0L;
     int unsampledGroups = 0;
     for (int i = 0; i < 100; i++) {
@@ -3266,6 +3332,539 @@ public class TieredWindmillStateCacheTest {
     WindmillBag<?> fetchedBag = (WindmillBag<?>) fetching.get(GLOBAL, encodedBagTag);
     assertNotNull(fetchedBag);
     assertEquals(ReadIndication.READ_FETCHED, fetchedBag.consumeReadIndication());
+  }
+
+  @Test
+  public void testSmallCellGroupRecomputeAllKnownEmpty() {
+    KeyEntry ke = new KeyEntry(key("k"), 1L, 1L, 0L, false);
+    WindowEntry we = new WindowEntry(ke, FAM1, GLOBAL.getCacheKey(), false);
+    SmallCellGroup group = new SmallCellGroup(we);
+    we.setSmallCells(group);
+    assertFalse(group.recomputeAllKnownEmpty());
+
+    FakeState s1 = FakeState.empty();
+    FakeState s2 = FakeState.empty();
+    group.put(tag("a"), s1, 10L);
+    group.put(tag("b"), s2, 10L);
+    assertTrue(group.recomputeAllKnownEmpty());
+    assertTrue(we.allCellsKnownEmpty());
+
+    s2.knownEmpty = false;
+    assertFalse(group.recomputeAllKnownEmpty());
+    assertFalse(we.allCellsKnownEmpty());
+  }
+
+  @Test
+  public void testZeroCapacityTrackedMaxCellCacheBytesAndStagedRemoveAbort() {
+    TieredWindmillStateCache zero = newCache(0L, 1024L, true);
+    KeyEntry zke = zero.forKey(key("k"), 1L, 1L, true);
+    assertFalse(zke.tracked);
+    FamilySession zs = zero.openFamily(zke, FAM1, null);
+    assertEquals(0L, zs.getMaxCellCacheBytes(tag("t"), Long.MAX_VALUE));
+    zs.put(GLOBAL, tag("t"), FakeState.plain(), 100L);
+    zs.remove(GLOBAL, tag("t"), true);
+    zs.abort();
+    assertEquals(0L, zero.getWeight());
+    assertEquals(0L, zero.getKeyCount());
+
+    TieredWindmillStateCache normal = newCache(10_000L, 1024L, false);
+    WindmillComputationKey ck = key("k");
+    FamilySession s0 = normal.openFamily(normal.forKey(ck, 1L, 1L, false), FAM1, null);
+    InternedByteString t = tag("abcd"); // 4 bytes
+    assertEquals(0L, s0.getMaxCellCacheBytes(t, 0L));
+    assertEquals(0L, s0.getMaxCellCacheBytes(t, -5L));
+    assertEquals(996L, s0.getMaxCellCacheBytes(t, 1_000L));
+    assertEquals(4_996L, s0.getMaxCellCacheBytes(t, Long.MAX_VALUE));
+    FakeState v1 = FakeState.plain("v1");
+    s0.put(GLOBAL, t, v1, 50L);
+    s0.persist(Long.MAX_VALUE);
+    assertThrows(IllegalStateException.class, () -> s0.remove(GLOBAL, t, true));
+
+    // Staged remove and put remain private; abort() discards them, releases pin, and is idempotent.
+    KeyEntry ke = normal.forKey(ck, 1L, 2L, false);
+    FamilySession s1 = normal.openFamily(ke, FAM1, null);
+    s1.remove(GLOBAL, t, true);
+    assertNull(s1.get(GLOBAL, t));
+    s1.put(GLOBAL, tag("extra"), FakeState.plain("ex"), 50L);
+    assertSame(v1, checkNotNullWindowCell(ke, GLOBAL, t));
+    s1.abort();
+    s1.abort();
+    assertEquals(0, ke.inFlight);
+    assertFalse(s1.hasRetainedReferencesForTesting());
+
+    // Original value is intact; staged put -> remove -> put commits the final value.
+    FamilySession s2 = normal.openFamily(normal.forKey(ck, 1L, 3L, false), FAM1, null);
+    assertSame(v1, s2.get(GLOBAL, t));
+    FakeState v2 = FakeState.plain("v2");
+    s2.put(GLOBAL, t, FakeState.plain("mid"), 50L);
+    s2.remove(GLOBAL, t, true);
+    assertNull(s2.get(GLOBAL, t));
+    s2.put(GLOBAL, t, v2, 60L);
+    assertSame(v2, s2.get(GLOBAL, t));
+    s2.persist(Long.MAX_VALUE);
+
+    FamilySession s3 = normal.openFamily(normal.forKey(ck, 1L, 4L, false), FAM1, null);
+    assertSame(v2, s3.get(GLOBAL, t));
+    assertNull(s3.get(GLOBAL, tag("extra")));
+    s3.remove(GLOBAL, t, true);
+    s3.persist(Long.MAX_VALUE);
+    assertEquals(0L, normal.getWeight());
+    assertEquals(0L, normal.getKeyCount());
+  }
+
+  @Test
+  public void testAbortClearsSessionReadIndication() {
+    TieredWindmillStateCache cache = newCache(10_000L, 256L, 0);
+    WindmillComputationKey ck = key("k");
+    InternedByteString t = tag("t");
+    FakeState cell = FakeState.reporting(ReadIndication.NOT_READ);
+
+    // Work item 1 creates the group without reading it -> stays SMALL_NEW (unproven).
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, false);
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
+    s1.put(GLOBAL, t, cell, 64L);
+    s1.persist(Long.MAX_VALUE);
+    SmallCellGroup group = smallGroup(ke);
+    assertFalse(group.proven);
+    assertEquals(Tier.SMALL_NEW, group.linkedTier);
+
+    // Work item 2 reads the cell via the unchanged fast path and then aborts.
+    cell.readIndication = ReadIndication.READ;
+    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
+    assertSame(cell, s2.get(GLOBAL, t));
+    s2.put(GLOBAL, t, cell, 64L);
+    s2.abort();
+    assertFalse(group.proven);
+
+    // Work item 3 touches without reading: aborted work item 2's READ must not leak into it.
+    cell.readIndication = ReadIndication.NOT_READ;
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
+    assertSame(cell, s3.get(GLOBAL, t));
+    s3.put(GLOBAL, t, cell, 64L);
+    s3.persist(Long.MAX_VALUE);
+    assertFalse(group.proven);
+    assertEquals(Tier.SMALL_NEW, group.linkedTier);
+  }
+
+  @Test
+  public void testTrackedOnlyCapAndConfigClamping() {
+    String htmlHigh =
+        renderHtml(new TieredWindmillStateCache(10_000L, 10L, 99, 0L, 99, true, true, 4));
+    assertTrue(htmlHigh, htmlHigh.contains("largeCellThreshold=64B"));
+    assertTrue(htmlHigh, htmlHigh.contains("smallProtect=50%,"));
+    assertTrue(htmlHigh, htmlHigh.contains("trackedOnlyCap=50%</td>"));
+
+    String htmlLow =
+        renderHtml(new TieredWindmillStateCache(10_000L, 512L, -1, 0L, 0, true, true, 4));
+    assertTrue(htmlLow, htmlLow.contains("smallProtect=0%,"));
+    assertTrue(htmlLow, htmlLow.contains("trackedOnlyCap=1%</td>"));
+
+    // Flood 200 tracked-only keys into a 10,000 B cache with 10% cap (1,000 B).
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(10_000L, 512L, 5, 0L, 10, true, true, 4);
+    for (int i = 0; i < 200; i++) {
+      KeyEntry ke = cache.forKey(key("tk" + i), 1L, 1L, true);
+      cache.openFamily(ke, FAM1, null).persist(Long.MAX_VALUE);
+    }
+    assertTrue("weight=" + cache.getWeight(), cache.getWeight() <= 1_000L);
+  }
+
+  @Test
+  public void testTrackedOnlyEvictionOrderingWithPolicy() {
+    // 2,000 B budget, 50% tracked-only cap (1,000 B), no small protection or bonus.
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(2_000L, 256L, 0, 0L, 50, true, true, 4);
+
+    // 1. Insert oldest tracked-only key (~230 B, clock 0), then two younger large cells (~700 B
+    //    each, clocks 1 and 2).
+    KeyEntry trackedOld = cache.forKey(key("tkOld"), 1L, 1L, true);
+    assertEquals(Tier.TRACKED_ONLY, trackedOld.linkedTier);
+
+    KeyEntry liveLarge1 = cache.forKey(key("liveL1"), 1L, 1L, false);
+    FamilySession sLive1 = cache.openFamily(liveLarge1, FAM1, null);
+    sLive1.put(GLOBAL, tag("l"), FakeState.plain(), 500L);
+    sLive1.persist(Long.MAX_VALUE);
+
+    KeyEntry liveLarge2 = cache.forKey(key("liveL2"), 1L, 1L, false);
+    FamilySession sLive2 = cache.openFamily(liveLarge2, FAM1, null);
+    sLive2.put(GLOBAL, tag("l"), FakeState.plain(), 500L);
+    sLive2.persist(Long.MAX_VALUE);
+
+    // 2. Push ~700 B: oldest TRACKED_ONLY goes first, then oldest liveLarge1 to finish making room.
+    KeyEntry push1 = cache.forKey(key("push1"), 1L, 1L, false);
+    FamilySession sPush1 = cache.openFamily(push1, FAM1, null);
+    sPush1.put(GLOBAL, tag("p"), FakeState.plain(), 500L);
+    sPush1.persist(Long.MAX_VALUE);
+    assertTrue(trackedOld.evicted);
+    assertTrue(liveLarge1.evicted);
+    assertFalse(liveLarge2.evicted);
+
+    // 3. Insert a younger tracked-only key (clock 3) and push ~800 B: older liveLarge2 (clock 2)
+    //    goes before the younger tracked-only key (which is under its 1,000 B cap).
+    KeyEntry trackedNew = cache.forKey(key("tkNew"), 1L, 1L, true);
+    assertEquals(Tier.TRACKED_ONLY, trackedNew.linkedTier);
+    KeyEntry push2 = cache.forKey(key("push2"), 1L, 1L, false);
+    FamilySession sPush2 = cache.openFamily(push2, FAM1, null);
+    sPush2.put(GLOBAL, tag("p"), FakeState.plain(), 600L);
+    sPush2.persist(Long.MAX_VALUE);
+    assertTrue(liveLarge2.evicted);
+    assertFalse(trackedNew.evicted);
+  }
+
+  @Test
+  public void testWindmillOrderedListShrinkByAndRetain() throws Exception {
+    WindmillTagEncoding encoding = WindmillTagEncodingV1.instance();
+    InternedByteString olKey =
+        encoding.stateTag(GLOBAL, StateTags.orderedList("ol", StringUtf8Coder.of()));
+    WindmillStateCache facade = WindmillStateCache.builder().setSizeMb(16).build();
+    WindmillStateCache.ForKeyAndFamily wi =
+        facade.forComputation(COMP).forKey(key("ol"), 1L, 1L).forFamily(FAM1);
+    WindmillStateInternals<String> internals =
+        new WindmillStateInternals<>(
+            "ol", FAM1, mock(WindmillStateReader.class), true, wi, encoding, () -> null);
+    WindmillOrderedList<String> wol =
+        (WindmillOrderedList<String>)
+            internals.state(GLOBAL, StateTags.orderedList("ol", StringUtf8Coder.of()));
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < 500; i++) {
+      sb.append('z');
+    }
+    String payload = sb.toString();
+    for (int i = 0; i < 40; i++) {
+      wol.add(TimestampedValue.of(payload, Instant.ofEpochMilli(i)));
+    }
+    wol.persist(wi).get();
+    wol.cleanupAfterWorkItem();
+    assertEquals(0L, wol.shrinkBy(0L));
+    long freed = wol.shrinkBy(5_000L);
+    assertTrue("Expected ordered list shrink to free bytes, got " + freed, freed > 0L);
+    assertTrue(wol.shouldRetainInCache());
+    assertNotNull(wi.get(GLOBAL, olKey));
+    wi.persist();
+  }
+
+  @Test
+  public void testTrackedKeyCompletenessRemoveOversizedEvictionAndOverflow() {
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(200_000L, 256L, 5, 0L, 50, true, true, 4);
+    WindmillComputationKey ck = key("tk");
+    StateNamespace w1 = windowNs(0, 10);
+    StateNamespace w2 = windowNs(10, 20);
+    StateNamespace w3 = windowNs(20, 30);
+
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, true);
+    assertTrue(ke.tracked);
+    assertEquals(Tier.TRACKED_ONLY, ke.linkedTier);
+
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
+    assertTrue(s1.isTrackedKey());
+    assertTrue(s1.isMissingCellKnownEmpty(w1));
+    // remove(..., false) on an uncached namespace marks it potentially non-empty.
+    s1.remove(w1, tag("ghost"), false);
+    assertFalse(s1.isMissingCellKnownEmpty(w1));
+    // Oversized cell (> maxEntryBytesLimit=500) is dropped and marks w2 non-empty.
+    s1.put(w2, tag("big"), FakeState.plain(), 600L);
+    // Normal small non-empty cell in w3 keeps w3 complete for other tags.
+    s1.put(w3, tag("a"), FakeState.plain(), 50L);
+    s1.persist(500L);
+
+    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
+    assertFalse(s2.isMissingCellKnownEmpty(w1));
+    assertFalse(s2.isMissingCellKnownEmpty(w2));
+    assertTrue(s2.isMissingCellKnownEmpty(w3));
+    assertTrue(s2.isMissingCellKnownEmpty(GLOBAL));
+    // Removing a different known-empty tag in an already-absent non-empty namespace must NOT clear
+    // its non-empty mark.
+    s2.remove(w1, tag("other"), true);
+    // Removing the only cell in complete w3 as known-empty clears w3 and returns ke to
+    // TRACKED_ONLY.
+    s2.remove(w3, tag("a"), true);
+    s2.persist(500L);
+    assertFalse(ke.hasWindows());
+    assertEquals(Tier.TRACKED_ONLY, ke.linkedTier);
+    assertTrue(ke.isNonEmptyEntry(FAM1, w1.getCacheKey()));
+    assertTrue(ke.isNonEmptyEntry(FAM1, w2.getCacheKey()));
+    assertFalse(ke.isNonEmptyEntry(FAM1, w3.getCacheKey()));
+
+    // Oversized SmallCellGroup (non-empty) dropped on persist also marks namespace non-empty.
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
+    assertFalse(s3.isMissingCellKnownEmpty(w1));
+    s3.put(GLOBAL, tag("s"), FakeState.plain(), 200L);
+    s3.persist(100L);
+    FamilySession s4 = cache.openFamily(cache.forKey(ck, 1L, 4L, false), FAM1, null);
+    assertNull(s4.get(GLOBAL, tag("s")));
+    assertFalse(s4.isMissingCellKnownEmpty(GLOBAL));
+    s4.persist(Long.MAX_VALUE);
+
+    // Sibling session keeping a tracked key pinned whose trackedOnlyWeight exceeds cap must still
+    // remove the key from keyIndex when the sibling aborts (no leak).
+    TieredWindmillStateCache tinyCap =
+        new TieredWindmillStateCache(2_000L, 256L, 5, 0L, 10, true, true, 4); // cap = 200 < 230
+    KeyEntry tke = tinyCap.forKey(key("tk"), 1L, 1L, true);
+    assertEquals(0L, tinyCap.getKeyCount());
+    FamilySession seed = tinyCap.openFamily(tke, FAM1, null);
+    seed.put(GLOBAL, tag("a"), FakeState.plain(), 50L);
+    seed.persist(Long.MAX_VALUE);
+    assertEquals(1L, tinyCap.getKeyCount());
+    FamilySession sib1 = tinyCap.openFamily(tke, FAM1, null);
+    FamilySession sib2 = tinyCap.openFamily(tke, FAM2, null);
+    sib1.remove(GLOBAL, tag("a"), true);
+    sib1.persist(Long.MAX_VALUE);
+    assertEquals(1L, tinyCap.getKeyCount());
+    sib2.abort();
+    assertTrue(tke.evicted);
+    assertEquals(0L, tinyCap.getKeyCount());
+
+    // Exceeding MAX_TRACKED_NON_EMPTY_ENTRIES (1024) disables tracking.
+    TieredWindmillStateCache bigCache =
+        new TieredWindmillStateCache(10 * MB, 256L, 5, 0L, 10, true, true, 4);
+    KeyEntry overflowKey = bigCache.forKey(key("ov"), 1L, 1L, true);
+    FamilySession so = bigCache.openFamily(overflowKey, FAM1, null);
+    for (int i = 0; i <= TieredWindmillStateCache.MAX_TRACKED_NON_EMPTY_ENTRIES; i++) {
+      so.put(windowNs(i * 10L, i * 10L + 10L), tag("t"), FakeState.plain(), 16L);
+    }
+    so.persist(Long.MAX_VALUE);
+    assertFalse(overflowKey.tracked);
+    assertNull(overflowKey.nonEmptyEntries);
+    assertFalse(so.isTrackedKey());
+    assertFalse(so.isMissingCellKnownEmpty(GLOBAL));
+  }
+
+  @Test
+  public void testTrackedInPlaceShrinkMarksNamespaceNonEmpty() {
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(5_200L, 256L, 5, 0L, 10, true, true, 4);
+    WindmillComputationKey ck = key("trackedBig");
+    FakeState shrinkable = FakeState.plain();
+    shrinkable.shrinkableBytes = 2_000L;
+    shrinkable.retainAfterShrink = true;
+
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, true);
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
+    assertTrue(s1.isTrackedKey());
+    assertTrue(s1.isMissingCellKnownEmpty(GLOBAL));
+    s1.put(GLOBAL, tag("mm"), shrinkable, 3_000L);
+    s1.persist(Long.MAX_VALUE);
+
+    FamilySession s2 = cache.openFamily(cache.forKey(key("pusher"), 1L, 1L, false), FAM1, null);
+    s2.put(GLOBAL, tag("p"), FakeState.plain(), 2_000L);
+    s2.persist(Long.MAX_VALUE);
+    assertEquals(1L, cache.getShrinkCalls());
+    assertTrue(ke.isNonEmptyEntry(FAM1, GLOBAL.getCacheKey()));
+
+    FamilySession s3 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
+    assertSame(shrinkable, s3.get(GLOBAL, tag("mm")));
+    s3.persist(Long.MAX_VALUE);
+
+    // Touch pusher so trackedBig is the eviction candidate again.
+    FamilySession touchPusher =
+        cache.openFamily(cache.forKey(key("pusher"), 1L, 2L, false), FAM1, null);
+    assertNotNull(touchPusher.get(GLOBAL, tag("p")));
+    touchPusher.persist(Long.MAX_VALUE);
+
+    shrinkable.shrinkableBytes = 5_000L;
+    shrinkable.retainAfterShrink = false;
+    FamilySession s4 = cache.openFamily(cache.forKey(key("pusher2"), 1L, 1L, false), FAM1, null);
+    s4.put(GLOBAL, tag("p"), FakeState.plain(), 1_000L);
+    s4.persist(Long.MAX_VALUE);
+
+    FamilySession s5 = cache.openFamily(cache.forKey(ck, 1L, 3L, false), FAM1, null);
+    assertNull(s5.get(GLOBAL, tag("mm")));
+    assertFalse(s5.isMissingCellKnownEmpty(GLOBAL));
+    s5.persist(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void testEvictingKnownEmptySmallCellGroupPreservesTrackedCompleteness() {
+    // 1,900 B budget, 0% smallProtect, 50% tracked-only cap (950 B).
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(1_900L, 512L, 0, 0L, 50, true, true, 4);
+    WindmillComputationKey ck = key("emptyTracked");
+    KeyEntry ke = cache.forKey(ck, 1L, 1L, true);
+    FamilySession s1 = cache.openFamily(ke, FAM1, null);
+    s1.put(GLOBAL, tag("e"), FakeState.empty(), 200L);
+    s1.persist(Long.MAX_VALUE);
+
+    // emptyTracked (408 B) + 4 * p (398 B = 1,592 B) = 2,000 B > 1,900 B -> emptyTracked's
+    // SmallCellGroup evicts and emptyTracked moves to TRACKED_ONLY (240 B; 1,832 B <= 1,900 B).
+    for (int i = 0; i < 4; i++) {
+      FamilySession sp = cache.openFamily(cache.forKey(key("p" + i), 1L, 1L, false), FAM1, null);
+      sp.put(GLOBAL, tag("x"), FakeState.plain(), 200L);
+      sp.persist(Long.MAX_VALUE);
+    }
+    assertFalse(ke.evicted);
+    assertEquals(Tier.TRACKED_ONLY, ke.linkedTier);
+    FamilySession s2 = cache.openFamily(cache.forKey(ck, 1L, 2L, false), FAM1, null);
+    assertNull(s2.get(GLOBAL, tag("e")));
+    assertTrue(s2.isTrackedKey());
+    assertTrue(s2.isMissingCellKnownEmpty(GLOBAL));
+    assertFalse(ke.isNonEmptyEntry(FAM1, GLOBAL.getCacheKey()));
+    s2.persist(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void testCacheHygieneExpiredAndTrackedEmptyWindowEviction() {
+    TieredWindmillStateCache cache = newCache(100_000L, 256L, true);
+    StateNamespace wOld = windowNs(0, 100); // maxTimestamp = 99
+    StateNamespace wEq = windowNs(0, 101); // maxTimestamp = 100
+    Instant cutoff = Instant.ofEpochMilli(100);
+
+    // Untracked key: empty expired window evicted on read-only touch, unexpired & global retained.
+    WindmillComputationKey uk = key("u");
+    FamilySession u1 = cache.openFamily(cache.forKey(uk, 1L, 1L, false), FAM1, null);
+    FakeState oldState = FakeState.empty();
+    FakeState eqState = FakeState.empty();
+    FakeState globalState = FakeState.empty();
+    u1.put(wOld, tag("t"), oldState, 20L);
+    u1.put(wEq, tag("t"), eqState, 20L);
+    u1.put(GLOBAL, tag("t"), globalState, 20L);
+    u1.persist(Long.MAX_VALUE);
+
+    FamilySession u2 = cache.openFamily(cache.forKey(uk, 1L, 2L, false), FAM1, cutoff);
+    assertSame(oldState, u2.get(wOld, tag("t")));
+    assertSame(eqState, u2.get(wEq, tag("t")));
+    assertSame(globalState, u2.get(GLOBAL, tag("t")));
+    u2.persist(Long.MAX_VALUE);
+
+    FamilySession u3 = cache.openFamily(cache.forKey(uk, 1L, 3L, false), FAM1, cutoff);
+    assertNull(u3.get(wOld, tag("t")));
+    assertSame(eqState, u3.get(wEq, tag("t")));
+    assertSame(globalState, u3.get(GLOBAL, tag("t")));
+    u3.persist(Long.MAX_VALUE);
+
+    // Tracked key: complete empty non-global window evicted immediately even with null cutoff.
+    WindmillComputationKey tk = key("t");
+    KeyEntry tke = cache.forKey(tk, 1L, 1L, true);
+    FamilySession t1 = cache.openFamily(tke, FAM1, null);
+    t1.put(wEq, tag("t"), FakeState.empty(), 20L);
+    t1.persist(Long.MAX_VALUE);
+    assertFalse(tke.hasWindows());
+    assertEquals(Tier.TRACKED_ONLY, tke.linkedTier);
+
+    // Hygiene disabled retains expired empty window.
+    TieredWindmillStateCache noHygiene =
+        new TieredWindmillStateCache(100_000L, 256L, 5, 0L, 10, false, false, 4);
+    FamilySession nh1 = noHygiene.openFamily(noHygiene.forKey(uk, 1L, 1L, false), FAM1, cutoff);
+    nh1.put(wOld, tag("t"), FakeState.empty(), 20L);
+    nh1.persist(Long.MAX_VALUE);
+    FamilySession nh2 = noHygiene.openFamily(noHygiene.forKey(uk, 1L, 2L, false), FAM1, cutoff);
+    assertNotNull(nh2.get(wOld, tag("t")));
+    nh2.persist(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void testSampleHeapToWeightAndSummaryHtml() {
+    TieredWindmillStateCache cache = newCache(4 * MB, 256L, true);
+    assertEquals(0, cache.sampleHeapToWeight(0).sampledEntries);
+    assertEquals(0, cache.sampleHeapToWeight(16).sampledEntries);
+
+    // Tracked-only key and in-flight key are skipped by sampler.
+    cache.openFamily(cache.forKey(key("tkOnly"), 1L, 1L, true), FAM1, null).persist(Long.MAX_VALUE);
+    FamilySession pinned = cache.openFamily(cache.forKey(key("pin"), 1L, 1L, false), FAM1, null);
+    pinned.put(GLOBAL, tag("s"), FakeState.plain(), 32L);
+    pinned.persist(Long.MAX_VALUE);
+    FamilySession keepPinned =
+        cache.openFamily(cache.forKey(key("pin"), 1L, 2L, false), FAM1, null);
+
+    // Single-window key with small cell.
+    FamilySession sw = cache.openFamily(cache.forKey(key("single"), 1L, 1L, false), FAM1, null);
+    sw.put(GLOBAL, tag("s"), FakeState.plain(), 32L);
+    sw.persist(Long.MAX_VALUE);
+
+    // Multi-window key with both small and large cells.
+    FamilySession mw = cache.openFamily(cache.forKey(key("multi"), 1L, 1L, false), FAM1, null);
+    mw.put(windowNs(0, 10), tag("s"), FakeState.plain(), 32L);
+    mw.put(windowNs(10, 20), tag("l"), FakeState.plain(), 512L);
+    mw.put(windowNs(10, 20), tag("w"), FakeState.plain(), 512L);
+    mw.persist(Long.MAX_VALUE);
+
+    CacheHeapSampler.Sample sample = cache.sampleHeapToWeight(16);
+    assertEquals(2, sample.sampledEntries);
+    assertTrue(sample.totalHeapBytes >= sample.totalWeightBytes);
+    assertEquals("structural", sample.method);
+
+    String html = renderHtml(cache);
+    assertTrue(html, html.contains("<td>Tiered</td>"));
+    assertTrue(html, html.contains("smallCells=3 (reReferenced=0), large=2, trackedOnly=1</td>"));
+    assertTrue(html, html.contains("Cell Hit Ratio"));
+    assertTrue(html, html.contains("Sampled Heap / Weight Ratio"));
+    assertTrue(html, html.contains("Keys</th><td>4</td>"));
+    assertTrue(html, html.contains("Entry Size Limit"));
+
+    keepPinned.abort();
+  }
+
+  @Test
+  public void testConcurrentTrackedRemoveAbortAndHeapSamplingWithAdaptiveBonus() throws Exception {
+    long maxWeight = 64_000L;
+    TieredWindmillStateCache cache =
+        new TieredWindmillStateCache(maxWeight, 256L, 5, -1L, 10, true, true, 8);
+    int threads = 8;
+    int keysPerThread = 12;
+    int iters = 300;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int t = 0; t < threads; t++) {
+        final int tid = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  Random rng = new Random(tid * 131L + 17L);
+                  long[] tokens = new long[keysPerThread];
+                  for (int i = 0; i < iters; i++) {
+                    int kid = rng.nextInt(keysPerThread);
+                    WindmillComputationKey ck = key("tk-" + tid + "-" + kid);
+                    int action = rng.nextInt(20);
+                    if (action == 0) {
+                      cache.invalidate(ck);
+                      continue;
+                    }
+                    if (action == 1) {
+                      cache.sampleHeapToWeight(8);
+                    }
+                    long wt = ++tokens[kid];
+                    boolean isNew = wt == 1L;
+                    KeyEntry ke = cache.forKey(ck, 1L, wt, isNew);
+                    FamilySession f1 = cache.openFamily(ke, FAM1, null);
+                    FamilySession f2 = cache.openFamily(ke, FAM2, null);
+                    StateNamespace ns = windowNs((i % 3) * 10L, (i % 3 + 1) * 10L);
+                    f1.get(ns, tag("s"));
+                    f1.get(ns, tag("l"));
+                    if (action == 2) {
+                      f1.abort();
+                      f2.abort();
+                      continue;
+                    }
+                    if (action % 4 == 0) {
+                      f1.remove(ns, tag("l"), rng.nextBoolean());
+                    } else {
+                      FakeState s = FakeState.reporting(ReadIndication.READ);
+                      f1.put(ns, tag("s"), s, 64L);
+                      f2.put(ns, tag("l"), FakeState.plain(), 512L + rng.nextInt(1024));
+                    }
+                    f1.persist(Long.MAX_VALUE);
+                    f2.persist(Long.MAX_VALUE);
+                  }
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+      assertTrue(
+          "weight=" + cache.getWeight() + " max=" + maxWeight, cache.getWeight() <= maxWeight);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static @Nullable State checkNotNullWindowCell(
+      KeyEntry ke, StateNamespace ns, InternedByteString encodedTag) {
+    WindowEntry we = ke.getWindow(FAM1, ns.getCacheKey());
+    if (we == null || we.smallCells == null) {
+      return null;
+    }
+    return we.smallCells.get(encodedTag);
   }
 
   private static void assertLabel(@Nullable State state, String expected) {

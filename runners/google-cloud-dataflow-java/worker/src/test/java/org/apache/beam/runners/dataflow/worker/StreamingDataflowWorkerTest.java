@@ -6685,55 +6685,74 @@ public class StreamingDataflowWorkerTest {
     String tiered = WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT;
     String largeCell = WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT + "=";
     String smallProtect = WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT + "=";
+    String trackedOnlyCap = WindmillStateCache.TRACKED_ONLY_CAP_PERCENT_EXPERIMENT + "=";
     assertEquals(
         "windmill_state_cache_small_protect_pct",
         WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT);
     String defaultThreshold =
         "largeCellThreshold=" + WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES + "B";
     String defaultProtect =
-        "smallProtect=" + WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT + "%</td>";
+        "smallProtect=" + WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT + "%,";
+    String defaultTrackedCap =
+        "trackedOnlyCap=" + WindmillStateCache.DEFAULT_TRACKED_ONLY_CAP_PERCENT + "%</td>";
 
     // Off by default, and the tuning experiments alone do not switch it on.
     assertTrue(tieredCacheSummary().contains("<td>Guava</td>"));
     assertTrue(
-        tieredCacheSummary(largeCell + "8192", smallProtect + "35").contains("<td>Guava</td>"));
+        tieredCacheSummary(largeCell + "8192", smallProtect + "35", trackedOnlyCap + "25")
+            .contains("<td>Guava</td>"));
 
     String enabledHtml = tieredCacheSummary(tiered);
     assertTrue(enabledHtml.contains("<td>Tiered</td>"));
     assertTrue(enabledHtml, enabledHtml.contains(defaultThreshold));
     assertTrue(enabledHtml, enabledHtml.contains(defaultProtect));
+    assertTrue(enabledHtml, enabledHtml.contains(defaultTrackedCap));
     assertEquals(5, WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT);
 
-    String customHtml = tieredCacheSummary(tiered, largeCell + "8192", smallProtect + "35");
+    String customHtml =
+        tieredCacheSummary(tiered, largeCell + "8192", smallProtect + "35", trackedOnlyCap + "25");
     assertTrue(customHtml, customHtml.contains("largeCellThreshold=8192B"));
-    assertTrue(customHtml, customHtml.contains("smallProtect=35%</td>"));
+    assertTrue(customHtml, customHtml.contains("smallProtect=35%,"));
+    assertTrue(customHtml, customHtml.contains("trackedOnlyCap=25%</td>"));
 
-    // Zero is a valid share: it switches small-state protection off. It is not a valid threshold.
-    String zeroHtml = tieredCacheSummary(tiered, largeCell + "0", smallProtect + "0");
+    // Zero is a valid smallProtect share: it switches small-state protection off. It is not a
+    // valid threshold or trackedOnlyCap.
+    String zeroHtml =
+        tieredCacheSummary(tiered, largeCell + "0", smallProtect + "0", trackedOnlyCap + "0");
     assertTrue(zeroHtml, zeroHtml.contains(defaultThreshold));
-    assertTrue(zeroHtml, zeroHtml.contains("smallProtect=0%</td>"));
+    assertTrue(zeroHtml, zeroHtml.contains("smallProtect=0%,"));
+    assertTrue(zeroHtml, zeroHtml.contains(defaultTrackedCap));
 
     // Negative and unparseable values fall back to the defaults.
     String[] invalidValues = {"-1", "abc", "", "1.5", "9223372036854775808"};
     for (String bad : invalidValues) {
-      String rendered = tieredCacheSummary(tiered, largeCell + bad, smallProtect + bad);
+      String rendered =
+          tieredCacheSummary(tiered, largeCell + bad, smallProtect + bad, trackedOnlyCap + bad);
       assertTrue("bad=" + bad + " html=" + rendered, rendered.contains(defaultThreshold));
       assertTrue("bad=" + bad + " html=" + rendered, rendered.contains(defaultProtect));
+      assertTrue("bad=" + bad + " html=" + rendered, rendered.contains(defaultTrackedCap));
     }
+    assertTrue(
+        tieredCacheSummary(tiered, trackedOnlyCap + "2147483648").contains(defaultTrackedCap));
 
     // Positive out-of-range values are clamped (in contrast to invalid ones falling back to the
-    // default): the threshold to at least 64 bytes, the protected share to at most 50%.
-    String lowHtml = tieredCacheSummary(tiered, largeCell + "1", smallProtect + "1");
+    // default): the threshold to at least 64 bytes, smallProtect to at most 50%, trackedOnlyCap to
+    // [1%, 50%].
+    String lowHtml =
+        tieredCacheSummary(tiered, largeCell + "1", smallProtect + "1", trackedOnlyCap + "1");
     assertTrue(lowHtml, lowHtml.contains("largeCellThreshold=64B"));
-    assertTrue(lowHtml, lowHtml.contains("smallProtect=1%</td>"));
+    assertTrue(lowHtml, lowHtml.contains("smallProtect=1%,"));
+    assertTrue(lowHtml, lowHtml.contains("trackedOnlyCap=1%</td>"));
     assertTrue(
         tieredCacheSummary(tiered, largeCell + "2147483648")
             .contains("largeCellThreshold=2147483648B"));
     for (String high :
         new String[] {"50", "51", "99", "100", "101", "2147483648", "9223372036854775807"}) {
       String highHtml = tieredCacheSummary(tiered, smallProtect + high);
-      assertTrue("high=" + high + " html=" + highHtml, highHtml.contains("smallProtect=50%</td>"));
+      assertTrue("high=" + high + " html=" + highHtml, highHtml.contains("smallProtect=50%,"));
     }
+    assertTrue(
+        tieredCacheSummary(tiered, trackedOnlyCap + "99").contains("trackedOnlyCap=50%</td>"));
   }
 
   @Test
@@ -6777,7 +6796,11 @@ public class StreamingDataflowWorkerTest {
             fixedBonus + "2048",
             WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT + "=512");
     assertTrue(
-        combinedHtml, combinedHtml.contains("largeCellThreshold=512B, smallProtect=0%</td>"));
+        combinedHtml,
+        combinedHtml.contains(
+            "largeCellThreshold=512B, smallProtect=0%, trackedOnlyCap="
+                + WindmillStateCache.DEFAULT_TRACKED_ONLY_CAP_PERCENT
+                + "%</td>"));
     assertTrue(
         combinedHtml,
         combinedHtml.contains("Small-State Bonus</th><td>fixed bonusBytes=2048</td>"));

@@ -468,6 +468,26 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     return this;
   }
 
+  @Override
+  long shrinkBy(long bytesToFree) {
+    if (bytesToFree <= 0L) {
+      return 0L;
+    }
+    long before = cacheWeight();
+    long keySize = stateKey.byteString().size();
+    long target = Math.max(0L, before - keySize - bytesToFree);
+    orderedListCache.trimToBudget(target);
+    if (!orderedListCache.shouldRetainInCache()) {
+      return before;
+    }
+    return Math.max(0L, before - cacheWeight());
+  }
+
+  @Override
+  boolean shouldRetainInCache() {
+    return orderedListCache.shouldRetainInCache();
+  }
+
   private void updateStateCacheEntry(WindmillStateCache.ForKeyAndFamily cache) {
     orderedListCache.trimToBudget(effectiveMaxCachedBytes);
     if (orderedListCache.shouldRetainInCache()) {

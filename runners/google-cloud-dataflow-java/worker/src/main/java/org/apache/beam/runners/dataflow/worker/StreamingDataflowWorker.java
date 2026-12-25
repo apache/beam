@@ -670,6 +670,16 @@ public final class StreamingDataflowWorker {
     }
   }
 
+  private static int parsePositiveIntExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, int defaultValue) {
+    long parsed = parsePositiveLongExperiment(options, experiment, defaultValue);
+    if (parsed > Integer.MAX_VALUE) {
+      LOG.warn("Invalid {}='{}'; using default {}.", experiment, parsed, defaultValue);
+      return defaultValue;
+    }
+    return (int) parsed;
+  }
+
   private static long parseNonNegativeLongExperiment(
       DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
     String raw = ExperimentalOptions.getExperimentValue(options, experiment);
@@ -713,7 +723,12 @@ public final class StreamingDataflowWorker {
             parseNonNegativeLongExperiment(
                 options,
                 WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT,
-                WindmillStateCache.ADAPTIVE_BONUS));
+                WindmillStateCache.ADAPTIVE_BONUS))
+        .setTrackedOnlyCapPercent(
+            parsePositiveIntExperiment(
+                options,
+                WindmillStateCache.TRACKED_ONLY_CAP_PERCENT_EXPERIMENT,
+                WindmillStateCache.DEFAULT_TRACKED_ONLY_CAP_PERCENT));
   }
 
   public static StreamingDataflowWorker fromOptions(DataflowWorkerHarnessOptions options) {

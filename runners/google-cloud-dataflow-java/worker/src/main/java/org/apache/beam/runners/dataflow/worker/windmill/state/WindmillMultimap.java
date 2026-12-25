@@ -277,16 +277,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     if (cache.isCacheHygieneEnabled()) {
       long budget = cache.getMaxCellCacheBytes(namespace, stateKey);
       long keySize = stateKey.byteString().size();
-      if (cacheWeight() - keySize > budget) {
-        Iterator<Map.Entry<Object, KeyState>> it = keyStateMap.entrySet().iterator();
-        while (it.hasNext() && cacheWeight() - keySize > budget) {
-          KeyState evicted = it.next().getValue();
-          cachedWeight -= evicted.weight();
-          it.remove();
-          complete = false;
-          allKeysKnown = false;
-          knownEmptyInBackend = false;
-        }
+      long excess = cacheWeight() - keySize - budget;
+      if (excess > 0L) {
+        shrinkBy(excess);
         if (cacheWeight() - keySize > budget) {
           cache.remove(namespace, stateKey, knownEmptyInBackend);
           return;
@@ -321,6 +314,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     if (removed > 0) {
       complete = false;
       allKeysKnown = false;
+      knownEmptyInBackend = false;
     }
     return Math.max(0L, before - cacheWeight());
   }

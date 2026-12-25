@@ -352,6 +352,75 @@ public class WindmillStateTrafficTest {
   }
 
   @Test
+  public void testDefaultTriggerCombineNewKeyTrackedFiresInZeroRounds() throws Exception {
+    cache =
+        WindmillStateCache.builder()
+            .setSizeMb(16)
+            .setSupportMapViaMultimap(true)
+            .setEnableTieredCache(true)
+            .setEnableTrackedNewKeys(true)
+            .build();
+    FixedWindows windowFn = FixedWindows.of(Duration.standardSeconds(10));
+    WindowingStrategy<Object, IntervalWindow> strategy = WindowingStrategy.of(windowFn);
+    AppliedCombineFn<String, Integer, ?, Integer> combineFn =
+        AppliedCombineFn.withInputCoder(
+            Sum.ofIntegers(),
+            CoderRegistry.createDefault(),
+            KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()));
+    SystemReduceFn<String, Integer, ?, Integer, IntervalWindow> reduceFn =
+        SystemReduceFn.combining(StringUtf8Coder.of(), combineFn);
+    InMemoryTimerInternals timers = new InMemoryTimerInternals();
+    timers.advanceInputWatermark(Instant.ofEpochMilli(0));
+    List<WindowedValue<KV<String, Integer>>> outputs = new ArrayList<>();
+    IntervalWindow w = new IntervalWindow(Instant.ofEpochMilli(0), Instant.ofEpochMilli(10_000));
+
+    // Work item 1: is_new_key = true -> key becomes tracked on TieredWindmillStateCache.
+    long t1 = workToken++;
+    WindmillComputationKey compKey =
+        WindmillComputationKey.create(COMPUTATION, KEY_BYTES, SHARDING_KEY);
+    WindmillStateInternals<String> s1 =
+        new WindmillStateInternals<>(
+            "k1",
+            FAMILY,
+            backend.newReader(KEY_BYTES, SHARDING_KEY, t1),
+            true,
+            cache
+                .forComputation(COMPUTATION)
+                .forKey(compKey, cacheToken, t1, true)
+                .forFamily(FAMILY),
+            WindmillTagEncodingV1.instance(),
+            WindmillStateTrafficTest::noopScope);
+    ReduceFnRunner<String, Integer, Integer, IntervalWindow> r1 =
+        newReduceRunner(strategy, reduceFn, s1, timers, outputs);
+    r1.processElements(
+        KeyedWorkItems.elementsWorkItem(
+            "k1",
+            Collections.singletonList(
+                WindowedValues.of(5, Instant.ofEpochMilli(100), w, PaneInfo.NO_FIRING))));
+    r1.persist();
+    persistAndApply(s1);
+    assertEquals(0, backend.getRecordedRequests().size());
+
+    // Work item 2: is_new_key = false -> tracked key fires in 0 fetch rounds!
+    backend.clearRecorded();
+    timers.advanceInputWatermark(Instant.ofEpochMilli(10_000));
+    TimerData eowTimer = timers.removeNextEventTimer();
+    assertNotNull(eowTimer);
+
+    WindmillStateInternals<String> s2 = newStateInternals(false);
+    ReduceFnRunner<String, Integer, Integer, IntervalWindow> r2 =
+        newReduceRunner(strategy, reduceFn, s2, timers, outputs);
+    r2.onTimers(Collections.singletonList(eowTimer));
+    r2.persist();
+    WorkItemCommitRequest c2 = persistAndApply(s2);
+
+    assertEquals(1, outputs.size());
+    assertEquals(Integer.valueOf(5), outputs.get(0).getValue().getValue());
+    assertEquals(0, backend.getRecordedRequests().size());
+    assertThat(mutationSummaries(c2), containsInAnyOrder("B_DEL:ubuf", "H_RST:uhold"));
+  }
+
+  @Test
   public void testNonDefaultTriggerEarlyAndRepeatFiring() throws Exception {
     FixedWindows windowFn = FixedWindows.of(Duration.standardSeconds(60));
     WindowingStrategy<Object, IntervalWindow> strategy =

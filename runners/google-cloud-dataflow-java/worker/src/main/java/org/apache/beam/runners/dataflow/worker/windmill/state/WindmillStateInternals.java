@@ -78,6 +78,7 @@ public class WindmillStateInternals<K> implements StateInternals {
       location.cleanupAfterWorkItem();
     }
     workItemDerivedState.clear();
+    cache.abort();
     this.poisoned = true;
   }
 

@@ -128,8 +128,18 @@ public class WindmillStateCache implements StatusDataProvider {
   public static final String FIXED_BONUS_BYTES_EXPERIMENT =
       "windmill_state_cache_fixed_bonus_bytes";
 
+  /**
+   * Percentage of cache budget capping tracked-only keys when {@link
+   * #ENABLE_TIERED_CACHE_EXPERIMENT} and {@link #ENABLE_TRACKED_NEW_KEYS_EXPERIMENT} are enabled
+   * (default 10). Non-positive or unparseable values fall back to the default with a warning;
+   * positive values are clamped to {@code [1, 50]}.
+   */
+  public static final String TRACKED_ONLY_CAP_PERCENT_EXPERIMENT =
+      "windmill_state_cache_tracked_only_pct";
+
   public static final long DEFAULT_LARGE_CELL_THRESHOLD_BYTES = 4096L;
   public static final int DEFAULT_SMALL_PROTECT_PERCENT = 5;
+  public static final int DEFAULT_TRACKED_ONLY_CAP_PERCENT = 10;
 
   /** Value of the fixed bonus that lets the cache choose the small-state bonus online. */
   public static final long ADAPTIVE_BONUS = -1L;
@@ -189,6 +199,7 @@ public class WindmillStateCache implements StatusDataProvider {
       long largeCellThresholdBytes,
       int smallProtectPercent,
       long fixedBonusBytes,
+      int trackedOnlyCapPercent,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     Preconditions.checkArgument(
@@ -211,6 +222,9 @@ public class WindmillStateCache implements StatusDataProvider {
               largeCellThresholdBytes,
               smallProtectPercent,
               fixedBonusBytes,
+              trackedOnlyCapPercent,
+              enableCacheHygiene,
+              enableTrackedNewKeys,
               keyIndexConcurrencyLevel);
       this.maxSegmentWeight = workerCacheBytes;
       this.stateCache = null;
@@ -285,6 +299,9 @@ public class WindmillStateCache implements StatusDataProvider {
      */
     Builder setFixedBonusBytes(long fixedBonusBytes);
 
+    /** Sets the cap percentage for tracked-only keys (clamped to {@code [1, 50]}). */
+    Builder setTrackedOnlyCapPercent(int trackedOnlyCapPercent);
+
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
     Builder setEnableHistogram(boolean enableHistogram);
@@ -304,6 +321,7 @@ public class WindmillStateCache implements StatusDataProvider {
         .setLargeCellThresholdBytes(DEFAULT_LARGE_CELL_THRESHOLD_BYTES)
         .setSmallProtectPercent(DEFAULT_SMALL_PROTECT_PERCENT)
         .setFixedBonusBytes(ADAPTIVE_BONUS)
+        .setTrackedOnlyCapPercent(DEFAULT_TRACKED_ONLY_CAP_PERCENT)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
   }
@@ -363,6 +381,10 @@ public class WindmillStateCache implements StatusDataProvider {
   }
 
   CacheHeapSampler.Sample sampleHeapToWeight(int maxSamples) {
+    TieredWindmillStateCache tiered = this.tieredStore;
+    if (tiered != null) {
+      return tiered.sampleHeapToWeight(maxSamples);
+    }
     return CacheHeapSampler.sample(checkStateNotNull(stateCache).asMap(), maxSamples);
   }
 
@@ -398,20 +420,54 @@ public class WindmillStateCache implements StatusDataProvider {
     return new ForComputation(computation);
   }
 
-  /** Appends the opening table header, backend name, and hit-ratio row to {@code /cachez}. */
-  static void appendSummaryHeaderHtml(PrintWriter response, String backend, double hitRate) {
+  /** Appends the opening table header, backend name, and hit-ratio rows to {@code /cachez}. */
+  static void appendSummaryHeaderHtml(
+      PrintWriter response, String backend, double hitRate, long cellHits, long cellMisses) {
     response.println("Cache Stats: <br><table>");
     response.println("<tr><th>Backend</th><td>" + backend + "</td></tr>");
     response.println("<tr><th>Hit Ratio</th><td>" + hitRate + "</td></tr>");
+    long totalCellLookups = cellHits + cellMisses;
+    response.println(
+        "<tr><th>Cell Hit Ratio</th><td>"
+            + (totalCellLookups == 0L ? 1.0 : (double) cellHits / totalCellLookups)
+            + " ("
+            + cellHits
+            + " / "
+            + totalCellLookups
+            + ")</td></tr>");
   }
 
-  /** Appends the trailing weight, key-count, and entry-size-limit rows to {@code /cachez}. */
+  /** Appends the trailing weight, heap-sample, key-count, and limit rows to {@code /cachez}. */
   static void appendSummaryFooterHtml(
-      PrintWriter response, long maxWeightBytes, long keyCount, long maxCachedEntryBytes) {
+      PrintWriter response,
+      long maxWeightBytes,
+      long keyCount,
+      long maxCachedEntryBytes,
+      CacheHeapSampler.Sample heapSample) {
     response.println("<tr><th>Max Weight</th><td>" + maxWeightBytes / MEGABYTES + "MB</td></tr>");
+    response.println(
+        "<tr><th>Sampled Heap / Weight Ratio</th><td>" + heapSample.formatSummary() + "</td></tr>");
     response.println("<tr><th>Keys</th><td>" + keyCount + "</td></tr>");
     response.println(
         "<tr><th>Entry Size Limit</th><td>" + maxCachedEntryBytes + " bytes</td></tr>");
+  }
+
+  static boolean shouldEvictEmptyWindow(
+      Object namespaceKey,
+      boolean allEmpty,
+      boolean trackedComplete,
+      boolean forcedNonEmpty,
+      @Nullable Instant expiredWindowCutoff) {
+    if (!allEmpty
+        || !(namespaceKey instanceof BoundedWindow)
+        || namespaceKey instanceof GlobalWindow) {
+      return false;
+    }
+    if (trackedComplete && !forcedNonEmpty) {
+      return true;
+    }
+    return expiredWindowCutoff != null
+        && expiredWindowCutoff.isAfter(((BoundedWindow) namespaceKey).maxTimestamp());
   }
 
   /** Print summary statistics of the cache to the given {@link PrintWriter}. */
@@ -419,24 +475,20 @@ public class WindmillStateCache implements StatusDataProvider {
   public void appendSummaryHtml(PrintWriter response) {
     TieredWindmillStateCache tiered = this.tieredStore;
     if (tiered != null) {
-      tiered.appendSummaryHtml(response, getMaxCachedEntryBytesLimit());
+      tiered.appendSummaryHtml(
+          response,
+          cellHits.sum(),
+          cellMisses.sum(),
+          getMaxCachedEntryBytesLimit(),
+          tiered.sampleHeapToWeight(DEFAULT_HEAP_SAMPLE_SIZE));
       return;
     }
     Cache<StateId, StateCacheEntry> guavaCache = checkStateNotNull(stateCache);
     CacheStats cacheStats = guavaCache.stats();
     EntryStats entryStats = calculateEntryStats();
 
-    appendSummaryHeaderHtml(response, "Guava", cacheStats.hitRate());
-    long hits = cellHits.sum();
-    long totalCellLookups = hits + cellMisses.sum();
-    response.println(
-        "<tr><th>Cell Hit Ratio</th><td>"
-            + (totalCellLookups == 0L ? 1.0 : (double) hits / totalCellLookups)
-            + " ("
-            + hits
-            + " / "
-            + totalCellLookups
-            + ")</td></tr>");
+    appendSummaryHeaderHtml(
+        response, "Guava", cacheStats.hitRate(), cellHits.sum(), cellMisses.sum());
     response.println("<tr><th>Evictions</th><td>" + cacheStats.evictionCount() + "</td></tr>");
     response.println(
         "<tr><th>Entries</th><td>"
@@ -453,15 +505,12 @@ public class WindmillStateCache implements StatusDataProvider {
         "<tr><th>Entry Weight</th><td>" + entryStats.entryWeight / MEGABYTES + "MB</td></tr>");
     response.println(
         "<tr><th>Max Segment Weight</th><td>" + maxSegmentWeight / MEGABYTES + "MB</td></tr>");
-    response.println(
-        "<tr><th>Sampled Heap / Weight Ratio</th><td>"
-            + sampleHeapToWeight(DEFAULT_HEAP_SAMPLE_SIZE).formatSummary()
-            + "</td></tr>");
     appendSummaryFooterHtml(
         response,
         getMaxWeight(),
         checkStateNotNull(keyIndex).size(),
-        getMaxCachedEntryBytesLimit());
+        getMaxCachedEntryBytesLimit(),
+        sampleHeapToWeight(DEFAULT_HEAP_SAMPLE_SIZE));
     if (enableHistogram) {
       response.println(
           "<tr><th>Entry Weight Dist</th><td>"
@@ -708,7 +757,7 @@ public class WindmillStateCache implements StatusDataProvider {
       TieredWindmillStateCache tiered = tieredStore;
       if (tiered != null) {
         TieredWindmillStateCache.KeyEntry entry =
-            tiered.forKey(computationKey, cacheToken, workToken);
+            tiered.forKey(computationKey, cacheToken, workToken, isNewKey);
         return new ForKey(computationKey, cacheToken, workToken, entry);
       }
       ConcurrentMap<WindmillComputationKey, ForKey> index = checkStateNotNull(keyIndex);
@@ -808,7 +857,8 @@ public class WindmillStateCache implements StatusDataProvider {
       TieredWindmillStateCache tiered = tieredStore;
       if (tiered != null) {
         TieredWindmillStateCache.FamilySession session =
-            tiered.openFamily(checkStateNotNull(forKey.tieredKeyEntry), stateFamily);
+            tiered.openFamily(
+                checkStateNotNull(forKey.tieredKeyEntry), stateFamily, expiredWindowCutoff);
         if (session.attached) {
           forKey.tieredKeyEntry = session.keyEntry;
         }
@@ -849,6 +899,10 @@ public class WindmillStateCache implements StatusDataProvider {
      */
     long getMaxCellCacheBytes(StateNamespace namespace, InternedByteString encodedAddress) {
       long limit = WindmillStateCache.this.getMaxCachedEntryBytesLimit();
+      TieredWindmillStateCache.@Nullable FamilySession session = this.tieredSession;
+      if (session != null) {
+        return session.getMaxCellCacheBytes(encodedAddress, limit);
+      }
       long segmentCap = WindmillStateCache.this.maxSegmentWeight / 4L;
       if (limit <= 0L || segmentCap <= 0L) {
         return 0L;
@@ -888,17 +942,19 @@ public class WindmillStateCache implements StatusDataProvider {
     }
 
     boolean isTrackedKey() {
-      return false;
+      TieredWindmillStateCache.@Nullable FamilySession session = this.tieredSession;
+      return session != null && session.isTrackedKey();
     }
 
     /**
      * Returns {@code true} if an uncached cell in {@code namespace} is guaranteed empty in Windmill
      * because this key arrived with {@code is_new_key} and has remained tracked without losing
-     * completeness for {@code namespace}. Always returns {@code false} on the default Guava
-     * backend.
+     * completeness for {@code namespace}. Delegates to {@link TieredWindmillStateCache} when
+     * enabled; always returns {@code false} on the default Guava backend.
      */
     boolean isMissingCellKnownEmpty(StateNamespace namespace) {
-      return false;
+      TieredWindmillStateCache.@Nullable FamilySession session = this.tieredSession;
+      return session != null && session.isMissingCellKnownEmpty(namespace);
     }
 
     private @Nullable StateCacheEntry lookupEntry(StateId id) {
@@ -986,6 +1042,11 @@ public class WindmillStateCache implements StatusDataProvider {
         StateNamespace namespace,
         InternedByteString encodedAddress,
         boolean isKnownEmptyInBackend) {
+      TieredWindmillStateCache.@Nullable FamilySession session = this.tieredSession;
+      if (session != null) {
+        session.remove(namespace, encodedAddress, isKnownEmptyInBackend);
+        return;
+      }
       StateId id = new StateId(forKey, stateFamily, namespace);
       @Nullable StateCacheEntry entry = lookupEntry(id);
       if (entry == null) {
@@ -997,13 +1058,8 @@ public class WindmillStateCache implements StatusDataProvider {
     }
 
     private boolean shouldEvictEmptyWindowEntry(StateId id, StateCacheEntry entry) {
-      if (!(id.namespaceKey instanceof BoundedWindow)
-          || id.namespaceKey instanceof GlobalWindow
-          || expiredWindowCutoff == null
-          || !expiredWindowCutoff.isAfter(((BoundedWindow) id.namespaceKey).maxTimestamp())) {
-        return false;
-      }
-      if (entry.values.isEmpty()) {
+      if (!shouldEvictEmptyWindow(id.namespaceKey, true, false, false, expiredWindowCutoff)
+          || entry.values.isEmpty()) {
         return false;
       }
       for (StateCacheEntry.WeightedValue<? extends State> wv : entry.values.values()) {
@@ -1013,6 +1069,14 @@ public class WindmillStateCache implements StatusDataProvider {
         }
       }
       return true;
+    }
+
+    /** Discards staged mutations and releases any key pin held by this view (no-op on Guava). */
+    void abort() {
+      TieredWindmillStateCache.@Nullable FamilySession session = this.tieredSession;
+      if (session != null) {
+        session.abort();
+      }
     }
 
     public void persist() {
