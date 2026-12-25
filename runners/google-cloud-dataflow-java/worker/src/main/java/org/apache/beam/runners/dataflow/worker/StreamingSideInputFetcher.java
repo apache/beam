@@ -73,6 +73,7 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
   private final StateTag<ValueState<Map<W, Set<Windmill.GlobalDataRequest>>>> blockedMapAddr;
 
   private Map<W, Set<Windmill.GlobalDataRequest>> blockedMap = null; // lazily initialized
+  private boolean blockedMapDirty = false;
 
   private final Coder<W> mainWindowCoder;
 
@@ -131,6 +132,10 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
           }
         }
 
+        if (found.isEmpty()) {
+          continue;
+        }
+        Set<Windmill.GlobalDataRequest> before = new HashSet<>(windowBlockedSet);
         windowBlockedSet.removeAll(found);
 
         if (windowBlockedSet.isEmpty()) {
@@ -151,6 +156,9 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
           if (allSideInputsCached) {
             readyWindows.add(window);
           }
+        }
+        if (!before.equals(windowBlockedSet)) {
+          blockedMapDirty = true;
         }
       }
     }
@@ -175,7 +183,9 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
       WatermarkHoldState watermarkHold = watermarkHold(window);
       watermarkHold.clear();
 
-      blockedMap().remove(window);
+      if (blockedMap().remove(window) != null) {
+        blockedMapDirty = true;
+      }
     }
   }
 
@@ -196,6 +206,7 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
           if (blocked == null) {
             blocked = new HashSet<>();
             blockedMap().put(window, blocked);
+            blockedMapDirty = true;
           }
           blocked.add(buildGlobalDataRequest(view, window));
         }
@@ -241,16 +252,19 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
       return;
     }
 
-    ValueState<Map<W, Set<Windmill.GlobalDataRequest>>> mapState =
-        stepContext.stateInternals().state(StateNamespaces.global(), blockedMapAddr);
-    if (blockedMap.isEmpty()) {
-      // Avoid storing the empty map so we don't leave unnecessary state behind from processing
-      // the key.
-      mapState.clear();
-    } else {
-      mapState.write(blockedMap);
+    if (blockedMapDirty) {
+      ValueState<Map<W, Set<Windmill.GlobalDataRequest>>> mapState =
+          stepContext.stateInternals().state(StateNamespaces.global(), blockedMapAddr);
+      if (blockedMap.isEmpty()) {
+        // Avoid storing the empty map so we don't leave unnecessary state behind from processing
+        // the key.
+        mapState.clear();
+      } else {
+        mapState.write(blockedMap);
+      }
     }
     blockedMap = null;
+    blockedMapDirty = false;
   }
 
   private Map<W, Set<Windmill.GlobalDataRequest>> blockedMap() {
