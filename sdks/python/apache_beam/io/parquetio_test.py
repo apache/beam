@@ -27,6 +27,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from tempfile import TemporaryDirectory
+from typing import Optional
 
 import hamcrest as hc
 import pandas
@@ -56,6 +57,8 @@ from apache_beam.testing.util import equal_to
 from apache_beam.transforms.display import DisplayData
 from apache_beam.transforms.display_test import DisplayDataItemMatcher
 from apache_beam.transforms.util import LogElements
+from apache_beam.typehints import row_type
+from apache_beam.typehints.decorators import with_output_types
 
 try:
   import pyarrow as pa
@@ -65,6 +68,15 @@ except ImportError:
   pa = None
   pq = None
   ARROW_MAJOR_VERSION = 0
+
+
+def _typed_identity_dofn(element_type):
+  @with_output_types(element_type)
+  class _Identity(beam.DoFn):
+    def process(self, element):
+      yield element
+
+  return _Identity()
 
 
 @unittest.skipIf(pa is None, "PyArrow is not installed.")
@@ -435,6 +447,130 @@ class TestParquet(unittest.TestCase):
             | ReadFromParquet(path.with_name(path.name + '*'), as_rows=True)
             | Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
+  def test_schema_write_nested_rows(self):
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(id=1, address=beam.Row(city='NYC', zip='10001')),
+          beam.Row(id=2, address=None),
+          beam.Row(id=3, address=beam.Row(city='SF', zip='94105')),
+      ]
+      with TestPipeline() as p:
+        _ = (
+            p
+            | Create(rows)
+            | WriteToParquet(path, num_shards=1, shard_name_template=''))
+
+      table = pq.read_table(path)
+      self.assertCountEqual(
+          table.to_pylist(),
+          [
+              {
+                  'id': 1, 'address': {
+                      'city': 'NYC', 'zip': '10001'
+                  }
+              },
+              {
+                  'id': 2, 'address': None
+              },
+              {
+                  'id': 3, 'address': {
+                      'city': 'SF', 'zip': '94105'
+                  }
+              },
+          ])
+
+  def test_schema_write_rows_in_lists(self):
+    tag_type = row_type.RowTypeConstraint.from_fields([('name', str)])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', int), ('tags', Optional[list[tag_type]])
+    ])
+
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(id=1, tags=[beam.Row(name='a'), beam.Row(name='b')]),
+          beam.Row(id=2, tags=[]),
+          beam.Row(id=3, tags=None),
+      ]
+      with TestPipeline() as p:
+        _ = (
+            p
+            | Create(rows)
+            | beam.ParDo(_typed_identity_dofn(element_type))
+            | WriteToParquet(path, num_shards=1, shard_name_template=''))
+
+      table = pq.read_table(path)
+      self.assertCountEqual(
+          table.to_pylist(),
+          [
+              {
+                  'id': 1, 'tags': [{
+                      'name': 'a'
+                  }, {
+                      'name': 'b'
+                  }]
+              },
+              {
+                  'id': 2, 'tags': []
+              },
+              {
+                  'id': 3, 'tags': None
+              },
+          ])
+
+  def test_schema_write_rows_in_maps(self):
+    address_type = row_type.RowTypeConstraint.from_fields([('city', str),
+                                                           ('zip', str)])
+    element_type = row_type.RowTypeConstraint.from_fields([
+        ('id', int), ('addrs', Optional[dict[str, address_type]])
+    ])
+
+    with TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      rows = [
+          beam.Row(
+              id=1,
+              addrs={
+                  'home': beam.Row(city='NYC', zip='10001'),
+                  'work': beam.Row(city='SF', zip='94105'),
+              }),
+          beam.Row(id=2, addrs={}),
+          beam.Row(id=3, addrs=None),
+      ]
+      with TestPipeline() as p:
+        # Avoid Create's row-type inference, which collapses
+        # Union[Dict[str, Row], Dict[Any, Any], None] and drops nullability.
+        _ = (
+            p
+            | Create(range(len(rows)))
+            | beam.Map(lambda i: rows[i])
+            | beam.ParDo(_typed_identity_dofn(element_type))
+            | WriteToParquet(path, num_shards=1, shard_name_template=''))
+
+      table = pq.read_table(path)
+      self.assertCountEqual(
+          table.to_pylist(),
+          [
+              {
+                  'id': 1,
+                  'addrs': [
+                      ('home', {
+                          'city': 'NYC', 'zip': '10001'
+                      }),
+                      ('work', {
+                          'city': 'SF', 'zip': '94105'
+                      }),
+                  ],
+              },
+              {
+                  'id': 2, 'addrs': []
+              },
+              {
+                  'id': 3, 'addrs': None
+              },
+          ])
 
   def test_write_with_nullable_fields_missing_data(self):
     """Test WriteToParquet with nullable fields where some fields are missing.

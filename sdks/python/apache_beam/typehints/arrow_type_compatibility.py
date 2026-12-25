@@ -21,7 +21,12 @@ For internal use only, no backward compatibility guarantees.
 """
 
 # ruff: noqa: UP006
+import dataclasses
+from collections.abc import Iterable
+from collections.abc import Mapping
 from functools import partial
+from typing import Any
+from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Optional
@@ -295,6 +300,112 @@ def _arrow_type_from_beam_fieldtype(
   return output_arrow_type
 
 
+def _to_arrow_value_fn(
+    arrow_type: pa.DataType) -> Optional[Callable[[Any], Any]]:
+  """Build a converter; pa.array rejects row objects for struct fields."""
+  # Local import: pvalue imports typehints, which imports this module.
+  from apache_beam.pvalue import Row
+
+  def _is_row_like(value):
+    return (
+        not isinstance(value, type) and (
+            isinstance(value, Row) or dataclasses.is_dataclass(value) or
+            (isinstance(value, tuple) and hasattr(type(value), '_fields'))))
+
+  if isinstance(arrow_type, pa.StructType):
+    fields = [(arrow_type[i].name, _to_arrow_value_fn(arrow_type[i].type))
+              for i in range(len(arrow_type))]
+    return _row_to_dict_fn(fields, _is_row_like)
+
+  if isinstance(arrow_type, (pa.ListType, pa.LargeListType)):
+    convert_element = _to_arrow_value_fn(arrow_type.value_type)
+    if convert_element is None:
+      return None
+
+    def convert_list(value):
+      if value is None:
+        return None
+      # PyArrow coerces empty str/bytes to [] and iterates NamedTuples;
+      # iterating Row/Mapping below would yield values/keys instead of failing.
+      if (isinstance(value, (str, bytes, bytearray, memoryview, Mapping)) or
+          _is_row_like(value)):
+        raise pa.ArrowTypeError(f'Could not convert {value!r} to a list value.')
+      # Match PyArrow: frozenset and non-1-D arrays fail (sets are accepted).
+      ndim = getattr(value, 'ndim', None)
+      if (not isinstance(value, Iterable) or isinstance(value, frozenset) or
+          (isinstance(ndim, int) and not isinstance(ndim, bool) and ndim != 1)):
+        return value
+      return [convert_element(element) for element in value]
+
+    return convert_list
+
+  if isinstance(arrow_type, pa.MapType):
+    convert_key = _to_arrow_value_fn(arrow_type.key_type)
+    convert_item = _to_arrow_value_fn(arrow_type.item_type)
+    if convert_key is None and convert_item is None:
+      return None
+
+    def convert_map(value):
+      if value is None:
+        return None
+      if isinstance(value, Mapping):
+        items = value.items()
+      elif isinstance(value, (list, tuple)) and not _is_row_like(value):
+        if not all(isinstance(pair, (tuple, list)) and
+                   not _is_row_like(pair) and len(pair) == 2 for pair in value):
+          # PyArrow crashes on some malformed pairs (e.g. [None]).
+          raise pa.ArrowTypeError(
+              f'Could not convert {value!r} to a map value.')
+        items = value
+      else:
+        raise pa.ArrowTypeError(f'Could not convert {value!r} to a map value.')
+      # A list of pairs (unlike a dict) keeps duplicate and unhashable keys.
+      return [(
+          convert_key(key) if convert_key is not None else key,
+          convert_item(item) if convert_item is not None else item,
+      ) for key, item in items]
+
+    return convert_map
+
+  return None
+
+
+def _row_to_dict_fn(fields, is_row_like):
+  needs_conversion = any(
+      convert_field is not None for _, convert_field in fields)
+
+  def convert(value):
+    if value is None:
+      return None
+    if isinstance(value, dict):
+      if not needs_conversion:
+        return value
+      return {
+          name: convert_field(value.get(name))
+          if convert_field is not None else value.get(name)
+          for name, convert_field in fields
+      }
+    # getattr makes missing schema fields fail fast.
+    if is_row_like(value):
+      return {
+          name: convert_field(getattr(value, name))
+          if convert_field is not None else getattr(value, name)
+          for name, convert_field in fields
+      }
+    if isinstance(value, tuple):
+      if not needs_conversion or len(value) != len(fields):
+        return value
+      return {
+          name: convert_field(field_value)
+          if convert_field is not None else field_value
+          for (name, convert_field), field_value in zip(fields, value)
+      }
+    # Let pyarrow report the unsupported value with its own error.
+    return value
+
+  return convert
+
+
 class PyarrowBatchConverter(BatchConverter):
   def __init__(self, element_type: RowTypeConstraint):
     super().__init__(pa.Table, element_type)
@@ -302,6 +413,11 @@ class PyarrowBatchConverter(BatchConverter):
     arrow_schema = arrow_schema_from_beam_schema(self._beam_schema)
 
     self._arrow_schema = arrow_schema
+    self._write_converters = [(
+        name,
+        self._arrow_schema.field(name).type,
+        _to_arrow_value_fn(self._arrow_schema.field(name).type))
+                              for name, _ in self._element_type._fields]
 
   @staticmethod
   def from_typehints(element_type,
@@ -319,10 +435,14 @@ class PyarrowBatchConverter(BatchConverter):
     return PyarrowBatchConverter(element_type)
 
   def produce_batch(self, elements):
+    columns = [[] for _ in self._write_converters]
+    for element in elements:
+      for column, (name, _, convert) in zip(columns, self._write_converters):
+        value = getattr(element, name)
+        column.append(convert(value) if convert is not None else value)
     arrays = [
-        pa.array([getattr(el, name) for el in elements],
-                 type=self._arrow_schema.field(name).type)
-        for name, _ in self._element_type._fields
+        pa.array(column, type=field_type)
+        for column, (_, field_type, _) in zip(columns, self._write_converters)
     ]
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
@@ -362,6 +482,7 @@ class PyarrowArrayBatchConverter(BatchConverter):
     self._element_type = element_type
     beam_fieldtype = typing_to_runner_api(element_type)
     self._arrow_type = _arrow_type_from_beam_fieldtype(beam_fieldtype)
+    self._write_converter = _to_arrow_value_fn(self._arrow_type)
 
   @staticmethod
   def from_typehints(element_type,
@@ -371,7 +492,14 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    return pa.array(list(elements), type=self._arrow_type)
+    if self._write_converter is None:
+      return pa.array(list(elements), type=self._arrow_type)
+    return pa.array([self._write_converter(element) for element in elements],
+                    type=self._arrow_type)
+
+  def __reduce__(self):
+    # Converter closures are not picklable; rebuild on unpickle.
+    return PyarrowArrayBatchConverter, (self._element_type, )
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
