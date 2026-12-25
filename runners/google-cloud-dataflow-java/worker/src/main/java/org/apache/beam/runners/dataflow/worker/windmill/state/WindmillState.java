@@ -62,12 +62,38 @@ abstract class WindmillState {
     this.scopedReadStateSupplier = null;
   }
 
+  /** How a cell's prior contents were used since the cache last asked. Ordered by strength. */
+  enum ReadIndication {
+    /** The cell was only written, appended to or cleared. */
+    NOT_READ,
+    /** The cell does not track reads. */
+    UNTRACKED,
+    /** The cell was read. */
+    READ,
+    /** The cell was read, which required fetching existing contents from Windmill. */
+    READ_FETCHED;
+
+    ReadIndication strongest(ReadIndication other) {
+      return compareTo(other) >= 0 ? this : other;
+    }
+  }
+
   /**
-   * Returns {@code true} if this cell is read-active rather than write-only/blind-append-only. Used
-   * by {@link TieredWindmillStateCache} to evict blind-append-only bags before read-active cells.
+   * Returns how this cell's prior contents were used since the cache last asked, and resets that
+   * indication. Used by {@link TieredWindmillStateCache} to tell state that is read again from
+   * state that is only written.
    */
-  boolean isReadActive() {
-    return true;
+  ReadIndication consumeReadIndication() {
+    return ReadIndication.UNTRACKED;
+  }
+
+  /**
+   * Returns {@code true} if this cell was cleared at least once after being written without ever
+   * being read, and has not been read since. Dropping such a cell from the cache costs nothing
+   * unless that pattern changes, so {@link TieredWindmillStateCache} evicts it first.
+   */
+  boolean isDeadWrite() {
+    return false;
   }
 
   /**

@@ -75,27 +75,40 @@ public class WindmillStateCache implements StatusDataProvider {
       "windmill_state_cache_large_cell_bytes";
 
   /**
-   * Soft floor percentage of cache budget reserved for small cells when {@link
-   * #ENABLE_TIERED_CACHE_EXPERIMENT} is enabled (default 50). Non-positive or unparseable values
-   * fall back to the default with a warning; positive values are clamped to {@code [10, 90]}.
+   * Share of the cache budget, in percent, below which small state is not evicted while a large
+   * cell can be evicted instead, when {@link #ENABLE_TIERED_CACHE_EXPERIMENT} is enabled (default
+   * 5). Zero disables this protection. Negative or unparseable values are ignored with a warning;
+   * larger values are clamped to 50.
    */
-  public static final String SMALL_TIER_PERCENT_EXPERIMENT = "windmill_state_cache_small_tier_pct";
+  public static final String SMALL_PROTECT_PERCENT_EXPERIMENT =
+      "windmill_state_cache_small_protect_pct";
+
+  /**
+   * Fixes the retention bonus, in bytes, given to small state that is read again when {@link
+   * #ENABLE_TIERED_CACHE_EXPERIMENT} is enabled, instead of letting the cache choose it online.
+   * Zero disables the bonus. Negative or unparseable values are ignored with a warning.
+   */
+  public static final String FIXED_BONUS_BYTES_EXPERIMENT =
+      "windmill_state_cache_fixed_bonus_bytes";
 
   public static final long DEFAULT_LARGE_CELL_THRESHOLD_BYTES = 4096L;
-  public static final int DEFAULT_SMALL_TIER_PERCENT = 50;
+  public static final int DEFAULT_SMALL_PROTECT_PERCENT = 5;
+
+  /** Value of the fixed bonus that lets the cache choose the small-state bonus online. */
+  public static final long ADAPTIVE_BONUS = -1L;
 
   private static final int STATE_CACHE_CONCURRENCY_LEVEL = 4;
   // Convert Megabytes to bytes.
   static final long MEGABYTES = 1024 * 1024;
   // Estimate of overhead per StateId.
-  private static final long PER_STATE_ID_OVERHEAD = 28;
+  static final long PER_STATE_ID_OVERHEAD = 28;
   // Initial size of hash tables per entry.
   private static final int INITIAL_HASH_MAP_CAPACITY = 4;
   // Overhead of each hash map entry.
   // https://appsintheopen.com/posts/52-the-memory-overhead-of-java-ojects
-  private static final int HASH_MAP_ENTRY_OVERHEAD = 32;
+  static final int HASH_MAP_ENTRY_OVERHEAD = 32;
   // Overhead of each StateCacheEntry.  One long, plus a hash table.
-  private static final int PER_CACHE_ENTRY_OVERHEAD =
+  static final int PER_CACHE_ENTRY_OVERHEAD =
       8 + HASH_MAP_ENTRY_OVERHEAD * INITIAL_HASH_MAP_CAPACITY;
 
   // Non-null only when tieredStore is null (default Guava backend).
@@ -118,7 +131,8 @@ public class WindmillStateCache implements StatusDataProvider {
       boolean supportMapViaMultimap,
       boolean enableTieredCache,
       long largeCellThresholdBytes,
-      int smallTierPercent,
+      int smallProtectPercent,
+      long fixedBonusBytes,
       long maxCachedEntryBytes,
       boolean enableHistogram) {
     Preconditions.checkArgument(
@@ -136,7 +150,8 @@ public class WindmillStateCache implements StatusDataProvider {
           new TieredWindmillStateCache(
               workerCacheBytes,
               largeCellThresholdBytes,
-              smallTierPercent,
+              smallProtectPercent,
+              fixedBonusBytes,
               stateCacheConcurrencyLevel);
       this.stateCache = null;
       this.keyIndex = null;
@@ -164,8 +179,8 @@ public class WindmillStateCache implements StatusDataProvider {
 
     /**
      * Enables the tiered global LRU backend (default {@code false}). When enabled, {@link
-     * #setEnableHistogram} is ignored; when disabled, {@link #setLargeCellThresholdBytes} and
-     * {@link #setSmallTierPercent} are ignored.
+     * #setEnableHistogram} is ignored; when disabled, {@link #setLargeCellThresholdBytes}, {@link
+     * #setSmallProtectPercent} and {@link #setFixedBonusBytes} are ignored.
      */
     Builder setEnableTieredCache(boolean enableTieredCache);
 
@@ -174,8 +189,17 @@ public class WindmillStateCache implements StatusDataProvider {
      */
     Builder setLargeCellThresholdBytes(long largeCellThresholdBytes);
 
-    /** Sets the soft floor percentage for small cells (clamped to {@code [10, 90]}). */
-    Builder setSmallTierPercent(int smallTierPercent);
+    /**
+     * Sets the share of the budget, in percent, below which small state is not evicted while a
+     * large cell can be evicted instead (clamped to {@code [0, 50]}).
+     */
+    Builder setSmallProtectPercent(int smallProtectPercent);
+
+    /**
+     * Fixes the retention bonus in bytes for small state that is read again, or {@link
+     * #ADAPTIVE_BONUS} (the default) to let the cache choose it online.
+     */
+    Builder setFixedBonusBytes(long fixedBonusBytes);
 
     Builder setMaxCachedEntryBytes(long maxCachedEntryBytes);
 
@@ -189,7 +213,8 @@ public class WindmillStateCache implements StatusDataProvider {
         .setSupportMapViaMultimap(false)
         .setEnableTieredCache(false)
         .setLargeCellThresholdBytes(DEFAULT_LARGE_CELL_THRESHOLD_BYTES)
-        .setSmallTierPercent(DEFAULT_SMALL_TIER_PERCENT)
+        .setSmallProtectPercent(DEFAULT_SMALL_PROTECT_PERCENT)
+        .setFixedBonusBytes(ADAPTIVE_BONUS)
         .setMaxCachedEntryBytes(Long.MAX_VALUE)
         .setEnableHistogram(true);
   }

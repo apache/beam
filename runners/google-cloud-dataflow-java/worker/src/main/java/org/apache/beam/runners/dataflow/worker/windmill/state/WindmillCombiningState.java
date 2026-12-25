@@ -117,14 +117,9 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
       throws IOException {
     if (hasLocalAdditions) {
       if (WindmillStateInternals.COMPACT_NOW.get().get() || bag.valuesAreCached()) {
-        // Implicitly clears the bag and combines local and persisted accumulators; preserve the
-        // prior read-activity status so internal compaction neither promotes blind-append bags nor
-        // demotes read-active bags.
-        boolean wasReadActive = bag.isReadActive();
-        localAdditionsAccumulator = getAccum();
-        if (!wasReadActive) {
-          bag.setReadActive(false);
-        }
+        // Implicitly clears the bag and combines local and persisted accumulators. This internal
+        // compaction is not a read by the user.
+        localAdditionsAccumulator = mergeIntoLocalAccumulator(bag.readForCompaction());
       }
       bag.add(combineFn.compact(localAdditionsAccumulator));
       localAdditionsAccumulator = combineFn.createAccumulator();
@@ -136,13 +131,16 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
 
   @Override
   public AccumT getAccum() {
+    return mergeIntoLocalAccumulator(bag.read());
+  }
+
+  private AccumT mergeIntoLocalAccumulator(Iterable<AccumT> persisted) {
     Iterable<AccumT> accumulators =
-        Iterables.concat(bag.read(), Collections.singleton(localAdditionsAccumulator));
+        Iterables.concat(persisted, Collections.singleton(localAdditionsAccumulator));
 
     // Compact things
     AccumT merged = combineFn.mergeAccumulators(accumulators);
     bag.clear();
-    bag.setReadActive(true);
     localAdditionsAccumulator = merged;
     hasLocalAdditions = true;
     return merged;

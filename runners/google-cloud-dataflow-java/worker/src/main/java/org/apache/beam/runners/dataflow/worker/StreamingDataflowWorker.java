@@ -666,14 +666,23 @@ public final class StreamingDataflowWorker {
     }
   }
 
-  private static int parsePositiveIntExperiment(
-      DataflowWorkerHarnessOptions options, String experiment, int defaultValue) {
-    long parsed = parsePositiveLongExperiment(options, experiment, defaultValue);
-    if (parsed > Integer.MAX_VALUE) {
-      LOG.warn("Invalid {}='{}'; using default {}.", experiment, parsed, defaultValue);
+  private static long parseNonNegativeLongExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
+    String raw = ExperimentalOptions.getExperimentValue(options, experiment);
+    if (raw == null) {
       return defaultValue;
     }
-    return (int) parsed;
+    try {
+      long parsed = Long.parseLong(raw);
+      if (parsed < 0L) {
+        LOG.warn("Negative {}='{}'; ignoring it.", experiment, raw);
+        return defaultValue;
+      }
+      return parsed;
+    } catch (NumberFormatException e) {
+      LOG.warn("Invalid {}='{}'; ignoring it.", experiment, raw);
+      return defaultValue;
+    }
   }
 
   @VisibleForTesting
@@ -688,11 +697,19 @@ public final class StreamingDataflowWorker {
                 options,
                 WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT,
                 WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES))
-        .setSmallTierPercent(
-            parsePositiveIntExperiment(
+        .setSmallProtectPercent(
+            (int)
+                Math.min(
+                    100L,
+                    parseNonNegativeLongExperiment(
+                        options,
+                        WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT,
+                        WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT)))
+        .setFixedBonusBytes(
+            parseNonNegativeLongExperiment(
                 options,
-                WindmillStateCache.SMALL_TIER_PERCENT_EXPERIMENT,
-                WindmillStateCache.DEFAULT_SMALL_TIER_PERCENT));
+                WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT,
+                WindmillStateCache.ADAPTIVE_BONUS));
   }
 
   public static StreamingDataflowWorker fromOptions(DataflowWorkerHarnessOptions options) {

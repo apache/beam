@@ -50,6 +50,8 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
 
   private T value;
 
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
+
   WindmillValue(
       StateNamespace namespace,
       InternedByteString encodeKey,
@@ -81,13 +83,24 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
   }
 
   @Override
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
+  }
+
+  @Override
   public T read() {
     try (Closeable scope = scopedReadState()) {
-      if (!valueIsKnown) {
+      boolean fetched = !valueIsKnown;
+      if (fetched) {
         cachedSize = -1;
       }
       value = getFuture().get();
       valueIsKnown = true;
+      readSinceLastPersist =
+          readSinceLastPersist.strongest(
+              fetched && value != null ? ReadIndication.READ_FETCHED : ReadIndication.READ);
       return value;
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {

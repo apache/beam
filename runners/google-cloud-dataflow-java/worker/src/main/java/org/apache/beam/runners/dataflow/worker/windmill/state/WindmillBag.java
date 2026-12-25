@@ -59,7 +59,13 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   private List<T> localAdditions = new ArrayList<>();
   private long encodedSize = 0;
+  // Whether the bag was read since it was last cleared (or created).
   private boolean readSinceClear = false;
+  // Whether anything was added since the bag was last cleared (or created).
+  private boolean addedSinceClear = false;
+  // Number of consecutive clears that followed additions with no read in between.
+  private int unreadClearCycles = 0;
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
 
   WindmillBag(
       StateNamespace namespace,
@@ -77,12 +83,15 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   }
 
   @Override
-  boolean isReadActive() {
-    return readSinceClear;
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
   }
 
-  void setReadActive(boolean readActive) {
-    this.readSinceClear = readActive;
+  @Override
+  boolean isDeadWrite() {
+    return unreadClearCycles > 0 && !readSinceClear;
   }
 
   @Override
@@ -91,14 +100,26 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
     cachedValues = new ConcatIterables<>();
     localAdditions = new ArrayList<>();
     encodedSize = 0;
+    if (readSinceClear) {
+      unreadClearCycles = 0;
+    } else if (addedSinceClear && unreadClearCycles < Integer.MAX_VALUE) {
+      unreadClearCycles++;
+    }
     readSinceClear = false;
+    addedSinceClear = false;
   }
 
   /**
    * Return iterable over all bag values in Windmill which should contribute to overall bag
    * contents.
+   *
+   * @param userRead whether the read is on behalf of the user rather than internal compaction
    */
-  private Iterable<T> fetchData(Future<Iterable<T>> persistedData) {
+  private Iterable<T> fetchData(Future<Iterable<T>> persistedData, boolean userRead) {
+    readSinceClear = true;
+    if (userRead) {
+      readSinceLastPersist = readSinceLastPersist.strongest(ReadIndication.READ);
+    }
     try (Closeable scope = scopedReadState()) {
       if (cachedValues != null) {
         return cachedValues.snapshot();
@@ -109,6 +130,9 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
         cachedValues = new ConcatIterables<>();
         cachedValues.extendWith(data);
         encodedSize = ((Weighted) data).getWeight();
+        if (userRead && encodedSize > 0) {
+          readSinceLastPersist = ReadIndication.READ_FETCHED;
+        }
         return cachedValues.snapshot();
       } else {
         // This is an iterable that may not fit in memory at once; don't cache it.
@@ -135,9 +159,18 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   @Override
   public Iterable<T> read() {
-    readSinceClear = true;
     return Iterables.concat(
-        fetchData(getFuture()), Iterables.limit(localAdditions, localAdditions.size()));
+        fetchData(getFuture(), true), Iterables.limit(localAdditions, localAdditions.size()));
+  }
+
+  /**
+   * Reads the bag on behalf of {@link WindmillCombiningState}'s compaction of accumulators at
+   * persist, which is not a read by the user and so is not reported by {@link
+   * #consumeReadIndication()}.
+   */
+  Iterable<T> readForCompaction() {
+    return Iterables.concat(
+        fetchData(getFuture(), false), Iterables.limit(localAdditions, localAdditions.size()));
   }
 
   @Override
@@ -151,14 +184,14 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
       @Override
       public Boolean read() {
-        readSinceClear = true;
-        return Iterables.isEmpty(fetchData(getFuture())) && localAdditions.isEmpty();
+        return Iterables.isEmpty(fetchData(getFuture(), true)) && localAdditions.isEmpty();
       }
     };
   }
 
   @Override
   public void add(T input) {
+    addedSinceClear = true;
     localAdditions.add(input);
   }
 

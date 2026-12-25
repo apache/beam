@@ -721,6 +721,160 @@ public class WindmillStateCacheTest {
     assertTrue(html.toString().contains("<td>Guava</td>"));
   }
 
+  private static String summaryHtml(WindmillStateCache cache) {
+    StringWriter html = new StringWriter();
+    cache.appendSummaryHtml(new PrintWriter(html));
+    return html.toString();
+  }
+
+  @Test
+  public void testTieredCacheBuilderDefaultsAndOverrides() {
+    assertEquals(5, WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT);
+    assertEquals(-1L, WindmillStateCache.ADAPTIVE_BONUS);
+
+    // By default a little small state is protected and the bonus is chosen online, starting at 0.
+    WindmillStateCache defaults =
+        WindmillStateCache.builder().setSizeMb(1).setEnableTieredCache(true).build();
+    String defaultsHtml = summaryHtml(defaults);
+    assertTrue(
+        defaultsHtml,
+        defaultsHtml.contains(
+            "largeCellThreshold="
+                + WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES
+                + "B, smallProtect=5%</td>"));
+    assertTrue(
+        defaultsHtml, defaultsHtml.contains("Small-State Bonus</th><td>adaptive bonusBytes=0 "));
+    TieredWindmillStateCache defaultStore = defaults.getTieredStoreForTesting();
+    assertNotNull(defaultStore);
+    assertEquals(0L, defaultStore.currentBonusBytes());
+
+    // Both can be set, including to zero, which switches the protection or the bonus off.
+    WindmillStateCache custom =
+        WindmillStateCache.builder()
+            .setSizeMb(1)
+            .setEnableTieredCache(true)
+            .setSmallProtectPercent(20)
+            .setFixedBonusBytes(2048L)
+            .build();
+    String customHtml = summaryHtml(custom);
+    assertTrue(customHtml, customHtml.contains("smallProtect=20%</td>"));
+    assertTrue(
+        customHtml, customHtml.contains("Small-State Bonus</th><td>fixed bonusBytes=2048</td>"));
+    TieredWindmillStateCache customStore = custom.getTieredStoreForTesting();
+    assertNotNull(customStore);
+    assertEquals(2048L, customStore.currentBonusBytes());
+    WindmillStateCache off =
+        WindmillStateCache.builder()
+            .setSizeMb(1)
+            .setEnableTieredCache(true)
+            .setSmallProtectPercent(0)
+            .setFixedBonusBytes(0L)
+            .build();
+    String offHtml = summaryHtml(off);
+    assertTrue(offHtml, offHtml.contains("smallProtect=0%</td>"));
+    assertTrue(offHtml, offHtml.contains("Small-State Bonus</th><td>fixed bonusBytes=0</td>"));
+
+    // Neither setting has any effect on the Guava backend.
+    WindmillStateCache guava =
+        WindmillStateCache.builder()
+            .setSizeMb(1)
+            .setSmallProtectPercent(20)
+            .setFixedBonusBytes(2048L)
+            .build();
+    assertNull(guava.getTieredStoreForTesting());
+    assertTrue(summaryHtml(guava).contains("<td>Guava</td>"));
+  }
+
+  /**
+   * Caches the same mix of keys, state families, windows and cells in {@code cache}, over two work
+   * items per key, and returns the summed length of the state family names of all (key, state
+   * family, window) entries it cached.
+   */
+  private long cacheSampleContent(WindmillStateCache cache) {
+    String[] families = {"f", "family-two"};
+    // The interval window's own state and its trigger state share one cache entry.
+    StateNamespace[] namespaces = {
+      StateNamespaces.global(), windowNamespace(0), triggerNamespace(0, 0)
+    };
+    assertEquals(namespaces[1].getCacheKey(), namespaces[2].getCacheKey());
+    WindmillComputationKey[] keys = {
+      computationKey(COMPUTATION, "k", 1L), computationKey(COMPUTATION, "a-longer-key", 2L)
+    };
+    long familyNameBytes = 0L;
+    for (WindmillComputationKey key : keys) {
+      // Work item 1: every family and namespace gets cells below, at and above the tiered
+      // backend's large-cell threshold (256 B here), one of them weightless.
+      WindmillStateCache.ForKey forKey = cache.forComputation(COMPUTATION).forKey(key, 0L, 1L);
+      for (String family : families) {
+        WindmillStateCache.ForKeyAndFamily workItem = forKey.forFamily(family);
+        for (StateNamespace namespace : namespaces) {
+          putInCache(workItem, namespace, new TestStateTag("none"), new TestState("n"), 0);
+          putInCache(workItem, namespace, new TestStateTag("small"), new TestState("s"), 100);
+          putInCache(workItem, namespace, new TestStateTag("edge"), new TestState("e"), 256);
+          putInCache(workItem, namespace, new TestStateTag("large"), new TestState("l"), 1_000);
+        }
+        // One window with more small cells than fit the tiered backend's unindexed cell arrays.
+        for (int i = 0; i < 40; i++) {
+          putInCache(
+              workItem, namespaces[0], new TestStateTag("many" + i), new TestState("m"), 1 + i);
+        }
+        workItem.persist();
+        // The global window and the interval window.
+        familyNameBytes += 2L * family.length();
+      }
+      // Work item 2: cells grow and shrink across the threshold, a cell is added to an existing
+      // window, a cell is overwritten in place, and a window is added.
+      forKey = cache.forComputation(COMPUTATION).forKey(key, 0L, 2L);
+      for (String family : families) {
+        WindmillStateCache.ForKeyAndFamily workItem = forKey.forFamily(family);
+        putInCache(workItem, namespaces[0], new TestStateTag("small"), new TestState("s2"), 5_000);
+        putInCache(workItem, namespaces[1], new TestStateTag("large"), new TestState("l2"), 10);
+        putInCache(workItem, namespaces[2], new TestStateTag("extra"), new TestState("x"), 300);
+        putInCache(workItem, namespaces[2], new TestStateTag("small"), new TestState("s3"), 150);
+        putInCache(workItem, windowNamespace(5), new TestStateTag("none"), new TestState("n"), 0);
+        workItem.persist();
+        familyNameBytes += family.length();
+      }
+    }
+    return familyNameBytes;
+  }
+
+  @Test
+  public void testTieredCacheWeightMatchesGuavaBackendUpToStateFamilyNames() {
+    WindmillStateCache guava = WindmillStateCache.builder().setSizeMb(400).build();
+    WindmillStateCache tiered =
+        WindmillStateCache.builder()
+            .setSizeMb(400)
+            .setEnableTieredCache(true)
+            .setLargeCellThresholdBytes(256L)
+            .build();
+
+    // A single cell in a single window: the tiered backend charges exactly what the Guava backend
+    // does, less the name of the state family.
+    for (WindmillStateCache cache : new WindmillStateCache[] {guava, tiered}) {
+      WindmillStateCache.ForKeyAndFamily workItem =
+          cache.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 0L, 1L).forFamily(STATE_FAMILY);
+      putInCache(workItem, StateNamespaces.global(), new TestStateTag("t"), new TestState("v"), 2);
+      workItem.persist();
+    }
+    // The 207 B that testInvalidation expects of the Guava backend for the same content.
+    assertEquals(207L, guava.getWeight());
+    assertEquals(207L - STATE_FAMILY.length(), tiered.getWeight());
+
+    // The same holds for any mix of keys, families, windows, and small and large cells: the two
+    // backends differ by the state family name of each cached (key, state family, window).
+    long guavaFamilyNameBytes = cacheSampleContent(guava);
+    long tieredFamilyNameBytes = cacheSampleContent(tiered);
+    assertEquals(guavaFamilyNameBytes, tieredFamilyNameBytes);
+    // Two keys, each with three windows in each of a 1-character and a 10-character family.
+    assertEquals(2L * 3L * (1L + 10L), tieredFamilyNameBytes);
+    long expectedDifference = STATE_FAMILY.length() + tieredFamilyNameBytes;
+    assertTrue(guava.getWeight() > 40_000L);
+    assertEquals(guava.getWeight() - expectedDifference, tiered.getWeight());
+    assertEquals(0L, guava.getCacheStats().evictionCount());
+    assertEquals(0L, tiered.getCacheStats().evictionCount());
+  }
+
   @Test
   public void testSizeMbValidation() {
     assertThrows(
@@ -732,12 +886,15 @@ public class WindmillStateCacheTest {
 
   @Test
   public void testTieredCacheIsolatesSmallFromLargeWithoutEntryLimit() {
+    // Each key's small cell is as old as its 150 KB cell, but small state adds up to well under the
+    // protected share of the budget, so only large cells are evicted.
     WindmillStateCache tiered =
         WindmillStateCache.builder()
             .setSizeMb(1)
             .setEnableTieredCache(true)
             .setLargeCellThresholdBytes(1024L)
-            .setSmallTierPercent(50)
+            .setSmallProtectPercent(5)
+            .setFixedBonusBytes(0L)
             .setMaxCachedEntryBytes(Long.MAX_VALUE)
             .build();
     StateNamespace ns = StateNamespaces.global();
@@ -816,7 +973,8 @@ public class WindmillStateCacheTest {
             .setSizeMb(1)
             .setEnableTieredCache(true)
             .setLargeCellThresholdBytes(512L)
-            .setSmallTierPercent(10)
+            .setSmallProtectPercent(10)
+            .setFixedBonusBytes(0L)
             .build();
     StateNamespace ns = StateNamespaces.global();
     TestStateTag mmTag = new TestStateTag("mm");
@@ -918,7 +1076,8 @@ public class WindmillStateCacheTest {
             .setSizeMb(1)
             .setEnableTieredCache(true)
             .setLargeCellThresholdBytes(256L)
-            .setSmallTierPercent(10)
+            .setSmallProtectPercent(10)
+            .setFixedBonusBytes(0L)
             .build();
     StateNamespace ns = StateNamespaces.global();
     TestStateTag t1 = new TestStateTag("t1");
@@ -1088,11 +1247,12 @@ public class WindmillStateCacheTest {
     assertEquals(Optional.empty(), getFromCache(evCheck, triggerNamespace(0, 0), tag3));
     evCheck.persist();
 
-    // maxCachedEntryBytes override: reject under limit, accept above limit, drop on growth.
+    // maxCachedEntryBytes override: reject under limit, accept above limit, drop on growth. The
+    // limit applies to what a node holds, i.e. its cells and their 32 B entries: 80 + 32 > 100.
     tiered.setMaxCachedEntryBytesOverride(100L);
     WindmillStateCache.ForKeyAndFamily m1 =
         tiered.forComputation(COMPUTATION).forKey(COMPUTATION_KEY, 2L, 1L).forFamily(STATE_FAMILY);
-    putInCache(m1, StateNamespaces.global(), tag1, new TestState("small"), 10L);
+    putInCache(m1, StateNamespaces.global(), tag1, new TestState("small"), 80L);
     m1.persist();
     assertEquals(0L, tiered.getWeight());
     tiered.setMaxCachedEntryBytesOverride(1_000L);
