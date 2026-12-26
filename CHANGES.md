@@ -150,6 +150,7 @@
 
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
+* (Java) `SpannerIO.readChangeStream()` now replays an aborted metadata transaction immediately. Previously it resent the aborted commit for up to a minute, which stalled the pipeline and could fail it with `DEADLINE_EXCEEDED` ([#40937](https://github.com/apache/beam/pull/40937)).
 * (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).

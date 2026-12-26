@@ -24,6 +24,7 @@ import com.google.api.gax.rpc.StatusCode.Code;
 import com.google.auth.Credentials;
 import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
@@ -122,7 +123,11 @@ public class MetadataSpannerConfigFactory {
 
     ImmutableSet<Code> retryableCodes = primaryConfig.getRetryableCodes();
     if (retryableCodes != null) {
-      config = config.withRetryableCodes(retryableCodes);
+      // Only TransactionRunner can recover an aborted metadata transaction, by running it again.
+      // An RPC retry sends the same aborted transaction until the commit deadline expires.
+      config =
+          config.withRetryableCodes(
+              Sets.difference(retryableCodes, ImmutableSet.of(Code.ABORTED)).immutableCopy());
     }
 
     ValueProvider<RpcPriority> rpcPriority = primaryConfig.getRpcPriority();

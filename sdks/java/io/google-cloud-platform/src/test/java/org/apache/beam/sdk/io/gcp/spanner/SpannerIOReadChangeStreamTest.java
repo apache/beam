@@ -212,7 +212,7 @@ public class SpannerIOReadChangeStreamTest {
               .setMaxRpcTimeout(org.threeten.bp.Duration.ofMinutes(5))
               .build();
       assertEquals(expectedRetryableCodes, changeStreamSpannerConfig.getRetryableCodes());
-      assertEquals(expectedRetryableCodes, metadataSpannerConfig.getRetryableCodes());
+      assertEquals(ImmutableSet.of(Code.UNAVAILABLE), metadataSpannerConfig.getRetryableCodes());
       assertEquals(
           expectedRetrySettings, changeStreamSpannerConfig.getExecuteStreamingSqlRetrySettings());
       assertEquals(
@@ -416,8 +416,13 @@ public class SpannerIOReadChangeStreamTest {
       SpannerIO.ReadChangeStream sameConfig = reader();
       sameConfig =
           sameConfig.withSpannerConfig(
-              sameConfig.getSpannerConfig().withCommitDeadline(Duration.standardSeconds(60)));
-      assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+              sameConfig
+                  .getSpannerConfig()
+                  .withCommitDeadline(Duration.standardSeconds(60))
+                  .withRetryableCodes(ImmutableSet.of(Code.UNAVAILABLE)));
+      SpannerConfig sharedMetadata =
+          assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+      assertEquals(sameConfig.buildChangeStreamSpannerConfig(), sharedMetadata);
       assertRouting(
           reader().withMetadataDatabase(TEST_METADATA_DATABASE),
           TEST_PROJECT,
