@@ -18,6 +18,7 @@
 
 """Unit tests for LocalFileSystem."""
 import contextlib
+import errno
 import filecmp
 import logging
 import os
@@ -620,6 +621,69 @@ class LocalFileSystemTest(unittest.TestCase):
       self.fs.rename([path1], [path2])
     self.assertEqual(
         list(error.exception.exception_details.keys()), [(path1, path2)])
+
+  def test_rename_overwrites_existing_file(self):
+    path1 = os.path.join(self.tmpdir, 'f1')
+    path2 = os.path.join(self.tmpdir, 'f2')
+    self._write_file(path1, 'new')
+    self._write_file(path2, 'old')
+
+    self.fs.rename([path1], [path2])
+    self.assertEqual(self._read_file(path2), 'new')
+    self.assertFalse(self.fs.exists(path1))
+
+  def test_rename_across_filesystems(self):
+    source, destination = self._files_on_two_filesystems()
+
+    with self._separate_filesystems():
+      self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(destination), 'new')
+    self.assertFalse(self.fs.exists(source))
+    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
+
+  def test_rename_across_filesystems_failed_copy(self):
+    source, destination = self._files_on_two_filesystems()
+
+    def partial_copy(unused_source, target):
+      self._write_file(target, 'n')
+      raise OSError(errno.ENOSPC, 'No space left on device')
+
+    with self._separate_filesystems():
+      with mock.patch.object(shutil, 'copy2', side_effect=partial_copy):
+        with self.assertRaisesRegex(BeamIOError, 'No space left on device'):
+          self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(source), 'new')
+    self.assertEqual(self._read_file(destination), 'old')
+    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
+
+  def _write_file(self, path, content):
+    with open(path, 'w') as f:
+      f.write(content)
+
+  def _read_file(self, path):
+    with open(path) as f:
+      return f.read()
+
+  def _files_on_two_filesystems(self):
+    """Returns a new source file and an existing destination to overwrite."""
+    source = os.path.join(self.tmpdir, 'fs1', 'f')
+    destination = os.path.join(self.tmpdir, 'fs2', 'f')
+    self.fs.mkdirs(os.path.dirname(source))
+    self.fs.mkdirs(os.path.dirname(destination))
+    self._write_file(source, 'new')
+    self._write_file(destination, 'old')
+    return source, destination
+
+  def _separate_filesystems(self):
+    """Makes os.replace treat each directory as a separate filesystem."""
+    real_replace = os.replace
+
+    def replace(source, destination):
+      if os.path.dirname(source) != os.path.dirname(destination):
+        raise OSError(errno.EXDEV, 'Invalid cross-device link')
+      real_replace(source, destination)
+
+    return mock.patch.object(os, 'replace', side_effect=replace)
 
   def test_rename_directory(self):
     path_t1 = os.path.join(self.tmpdir, 't1')
