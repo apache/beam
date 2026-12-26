@@ -18,6 +18,7 @@
 package org.apache.beam.runners.core.triggers;
 
 import java.util.Arrays;
+import org.apache.beam.sdk.state.TimeDomain;
 
 /**
  * Repeat a trigger, either until some condition is met or forever.
@@ -75,6 +76,11 @@ public class RepeatedlyStateMachine extends TriggerStateMachine {
   @Override
   public void prefetchShouldFire(PrefetchContext c) {
     getRepeated(c).invokePrefetchShouldFire(c);
+  }
+
+  @Override
+  public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+    return subTriggers().get(REPEATED).isLikelyToFireOnTimer(domain, endOfWindowReached);
   }
 
   @Override
