@@ -705,8 +705,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
                   .setCoder(fileResultCoder),
               destinationCoder,
               fileResultCoder,
-              "GroupTempFilesByDestination",
-              /* stampFiringPane= */ true);
+              "GroupTempFilesByDestination");
     } else if (fixedSharding) {
       tempFileResults =
           input
@@ -1547,24 +1546,22 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
       // on the indexing within a bundle.
       // "GroupByKey" matches the default name this step has always had (update compatibility).
       return groupTempFilesByDestination(
-          tempFiles, destinationCoder, fileResultCoder, "GroupByKey", /* stampFiringPane= */ false);
+          tempFiles, destinationCoder, fileResultCoder, "GroupByKey");
     }
   }
 
   /**
    * Groups temp file results by destination into one list per destination and window firing. Shared
    * by the auto-sharded write and the direct-write path. Produces the steps {@code
-   * KeyedByDestination}, {@code groupByKeyName} and {@code ExtractValuesToList}.
-   *
-   * @param stampFiringPane if true, each file is re-stamped with the firing's pane and an unknown
-   *     shard number so shard numbers can be assigned in finalize across all files of the firing.
+   * KeyedByDestination}, {@code groupByKeyName} and {@code ExtractValuesToList}. Each file receives
+   * the firing's pane and an unknown shard number so finalization can assign shards across the
+   * entire firing.
    */
   private PCollection<List<FileResult<DestinationT>>> groupTempFilesByDestination(
       PCollection<FileResult<DestinationT>> tempFiles,
       Coder<DestinationT> destinationCoder,
       Coder<FileResult<DestinationT>> fileResultCoder,
-      String groupByKeyName,
-      boolean stampFiringPane) {
+      String groupByKeyName) {
     return tempFiles
         .apply(
             "KeyedByDestination",
@@ -1577,30 +1574,19 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
                 }))
         .setCoder(KvCoder.of(destinationCoder, fileResultCoder))
         .apply(groupByKeyName, GroupByKey.create())
-        .apply("ExtractValuesToList", ParDo.of(new ExtractValuesToListFn<>(stampFiringPane)))
+        .apply("ExtractValuesToList", ParDo.of(new ExtractValuesToListFn<>()))
         .setCoder(ListCoder.of(fileResultCoder));
   }
 
   private static class ExtractValuesToListFn<DestinationT>
       extends DoFn<
           KV<DestinationT, Iterable<FileResult<DestinationT>>>, List<FileResult<DestinationT>>> {
-    private final boolean stampFiringPane;
-
-    ExtractValuesToListFn(boolean stampFiringPane) {
-      this.stampFiringPane = stampFiringPane;
-    }
-
     @ProcessElement
     public void processElement(ProcessContext c) {
       List<FileResult<DestinationT>> result = new ArrayList<>();
       for (FileResult<DestinationT> e : c.element().getValue()) {
-        if (stampFiringPane) {
-          // Stamp every file with this firing's pane so files from different firings of the
-          // same window get distinct final names.
-          result.add(e.withPane(c.pane()).withShard(UNKNOWN_SHARDNUM));
-        } else {
-          result.add(e);
-        }
+        // Stamp the firing's pane so different firings of the same window get distinct names.
+        result.add(e.withPane(c.pane()).withShard(UNKNOWN_SHARDNUM));
       }
       c.output(result);
     }

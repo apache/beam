@@ -28,6 +28,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -894,6 +895,46 @@ public class WriteFilesTest {
       total += counter.getAttempted();
     }
     return total;
+  }
+
+  @Test
+  @Category({NeedsRunner.class, UsesUnboundedPCollections.class, UsesTestStream.class})
+  public void testAutoShardedWritesPreserveSeparatePanes() throws IOException {
+    WriteOptions options = TestPipeline.testingPipelineOptions().as(WriteOptions.class);
+    options.setTestFlag("test_value");
+    Pipeline pipeline = TestPipeline.create(options);
+    Instant start = new Instant(0);
+    TestStream<String> input =
+        TestStream.create(StringUtf8Coder.of())
+            .advanceWatermarkTo(start)
+            .addElements("first")
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(1)))
+            .addElements("second")
+            .advanceWatermarkToInfinity();
+    SimpleSink<Void> sink =
+        SimpleSink.makeSimpleSink(
+            getBaseOutputDirectory(), "file", "-P-SS-of-NN", ".test", Compression.UNCOMPRESSED);
+
+    pipeline
+        .apply(input)
+        .apply(
+            Window.<String>into(FixedWindows.of(Duration.standardMinutes(1)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply(WriteFiles.to(sink).withWindowedWrites().withAutoSharding().withBatchSize(1))
+        .getPerDestinationOutputFilenames()
+        .apply(new VerifyFilesExist<>());
+    pipeline.run().waitUntilFinish();
+
+    checkFileContents(
+        getBaseOutputFilename(), Arrays.asList("first", "second"), Optional.absent(), false);
+    List<String> filenames =
+        Lists.transform(
+            FileSystems.match(getBaseOutputFilename() + "*").metadata(),
+            metadata -> metadata.resourceId().getFilename());
+    assertThat(
+        filenames, containsInAnyOrder(startsWith("file-pane-0-"), startsWith("file-pane-1-")));
   }
 
   /** Test a WriteFiles transform with an empty PCollection. */
