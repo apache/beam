@@ -123,8 +123,10 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
 
     // Initialize accumulators. Only the DStream streaming path uses the metrics checkpoint.
     MetricsEnvironment.setMetricsSupported(true);
-    MetricsAccumulator.init(
-        pipelineOptions, jsc, !useStructuredStreaming && pipelineOptions.isStreaming());
+    MetricsAccumulator.init(pipelineOptions, jsc, useDStreams);
+    if (useDStreams) {
+      GlobalWatermarkHolder.clear();
+    }
 
     final SparkTranslationContext context =
         translator.createTranslationContext(jsc, pipelineOptions, jobInfo);
@@ -200,7 +202,13 @@ public class SparkPipelineRunner implements PortablePipelineRunner {
       result = new SparkPipelineResult.PortableBatchMode(submissionFuture, jsc);
     }
     executorService.shutdown();
-    result.waitUntilFinish();
+    try {
+      result.waitUntilFinish();
+    } finally {
+      if (useDStreams) {
+        GlobalWatermarkHolder.clear();
+      }
+    }
 
     MetricsPusher metricsPusher =
         new MetricsPusher(

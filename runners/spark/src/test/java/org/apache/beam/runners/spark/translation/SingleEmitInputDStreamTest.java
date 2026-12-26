@@ -20,19 +20,30 @@ package org.apache.beam.runners.spark.translation;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasItems;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.runners.spark.SparkContextRule;
+import org.apache.beam.runners.spark.util.GlobalWatermarkHolder;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.api.java.JavaSparkContext$;
 import org.apache.spark.rdd.RDD;
 import org.apache.spark.streaming.Duration;
+import org.apache.spark.streaming.Time;
+import org.apache.spark.streaming.api.java.JavaBatchInfo;
 import org.apache.spark.streaming.api.java.JavaStreamingContext;
+import org.apache.spark.streaming.api.java.JavaStreamingListenerBatchCompleted;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -52,11 +63,17 @@ public class SingleEmitInputDStreamTest implements Serializable {
   /** Creates a temporary directory for storing checkpoints before each test execution. */
   @Before
   public void init() {
+    GlobalWatermarkHolder.clear();
     try {
       temporaryFolder.create();
     } catch (IOException e) {
       throw new RuntimeException(e);
     }
+  }
+
+  @After
+  public void tearDown() {
+    GlobalWatermarkHolder.clear();
   }
 
   @Test
@@ -159,5 +176,89 @@ public class SingleEmitInputDStreamTest implements Serializable {
       // Ensure recovered context is properly cleaned up
       recoveredJssc.stop(true, true);
     }
+  }
+
+  @Test
+  public void watermarkSyncWaitsOnceForEmittedBatchAndDoesNotBlockSubsequentBatches()
+      throws Exception {
+    JavaSparkContext jsc = sparkContext.getSparkContext();
+    JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
+    JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo", "bar"));
+    SingleEmitInputDStream<String> stream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 5_000L);
+
+    // Batch 0 emits the data.
+    Option<RDD<String>> batch0 = stream.compute(new Time(1000L));
+    assertTrue(batch0.isDefined());
+
+    // Batch 1 should block until GlobalWatermarkHolder advances to >= 1000L.
+    CountDownLatch batch1Done = new CountDownLatch(1);
+    AtomicReference<Option<RDD<String>>> batch1Ref = new AtomicReference<>();
+    Thread t =
+        new Thread(
+            () -> {
+              batch1Ref.set(stream.compute(new Time(2000L)));
+              batch1Done.countDown();
+            });
+    t.start();
+    assertFalse(batch1Done.await(150, TimeUnit.MILLISECONDS));
+
+    // Advance watermark for batch 0 via the listener.
+    new GlobalWatermarkHolder.WatermarkAdvancingStreamingListener()
+        .onBatchCompleted(
+            new JavaStreamingListenerBatchCompleted(
+                new JavaBatchInfo(
+                    new Time(1000L),
+                    Collections.emptyMap(),
+                    1000L,
+                    1000L,
+                    1010L,
+                    0L,
+                    10L,
+                    10L,
+                    0L,
+                    Collections.emptyMap())));
+
+    assertTrue(batch1Done.await(5, TimeUnit.SECONDS));
+    assertTrue(batch1Ref.get().isDefined());
+    assertThat(
+        JavaRDD.fromRDD(batch1Ref.get().get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(),
+        empty());
+
+    // Batch 2 should return immediately without waiting for watermark advancement to 2000L.
+    Option<RDD<String>> batch2 = stream.compute(new Time(3000L));
+    assertTrue(batch2.isDefined());
+    assertThat(
+        JavaRDD.fromRDD(batch2.get(), JavaSparkContext$.MODULE$.fakeClassTag()).collect(), empty());
+  }
+
+  @Test
+  public void watermarkSyncExitsOnStopAndOnTimeout() throws Exception {
+    JavaSparkContext jsc = sparkContext.getSparkContext();
+    JavaStreamingContext jssc = new JavaStreamingContext(jsc, checkpointDuration);
+    JavaRDD<String> stringRDD = jsc.parallelize(Lists.newArrayList("foo"));
+
+    // Timeout exit
+    SingleEmitInputDStream<String> timeoutStream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 50L);
+    assertTrue(timeoutStream.compute(new Time(1000L)).isDefined());
+    Option<RDD<String>> timedOutBatch = timeoutStream.compute(new Time(2000L));
+    assertTrue(timedOutBatch.isDefined());
+
+    // Stop exit
+    SingleEmitInputDStream<String> stopStream =
+        new SingleEmitInputDStream<>(jssc.ssc(), stringRDD.rdd(), true, 30_000L);
+    assertTrue(stopStream.compute(new Time(1000L)).isDefined());
+    CountDownLatch done = new CountDownLatch(1);
+    Thread t =
+        new Thread(
+            () -> {
+              stopStream.compute(new Time(2000L));
+              done.countDown();
+            });
+    t.start();
+    assertFalse(done.await(100, TimeUnit.MILLISECONDS));
+    stopStream.stop();
+    assertTrue(done.await(5, TimeUnit.SECONDS));
   }
 }
