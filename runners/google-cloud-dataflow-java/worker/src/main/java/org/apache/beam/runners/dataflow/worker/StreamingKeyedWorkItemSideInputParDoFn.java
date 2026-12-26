@@ -29,15 +29,11 @@ import java.util.stream.StreamSupport;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.KeyedWorkItems;
 import org.apache.beam.runners.core.SideInputReader;
-import org.apache.beam.runners.core.StateNamespaces;
-import org.apache.beam.runners.core.StateTag;
-import org.apache.beam.runners.core.StateTags;
 import org.apache.beam.runners.dataflow.worker.util.ValueInEmptyWindows;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.ParDoFn;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.Receiver;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.options.PipelineOptions;
-import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.DoFnInfo;
@@ -54,7 +50,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 /* Similar to {@link SimpleParDoFn} but for splittable ProcessFns. */
 public class StreamingKeyedWorkItemSideInputParDoFn<K, InputT, OutputT, W extends BoundedWindow>
     implements ParDoFn {
-  private final StateTag<ValueState<K>> keyAddr;
   private final Coder<InputT> inputCoder;
   private final SimpleParDoFnHelpers<KeyedWorkItem<K, InputT>, OutputT, W> helpers;
   protected @Nullable StreamingSideInputProcessor<InputT, W> sideInputProcessor;
@@ -84,12 +79,7 @@ public class StreamingKeyedWorkItemSideInputParDoFn<K, InputT, OutputT, W extend
             doFnSchemaInformation,
             sideInputMapping,
             runnerFactory);
-    this.keyAddr = StateTags.makeSystemTagInternal(StateTags.value("key", keyCoder));
     this.inputCoder = inputCoder;
-  }
-
-  ValueState<K> keyValue() {
-    return helpers.stepContext.stateInternals().state(StateNamespaces.global(), keyAddr);
   }
 
   @Override
@@ -118,8 +108,8 @@ public class StreamingKeyedWorkItemSideInputParDoFn<K, InputT, OutputT, W extend
     if (sideInputProcessor != null) {
       boolean hasState = helpers.hasState();
 
-      // TODO(relax): We should be able to get this without writing it to state!
-      @Nullable K key = keyValue().read();
+      @SuppressWarnings("unchecked")
+      @Nullable K key = (K) helpers.stepContext.stateInternals().getKey();
       if (key != null) {
         sideInputProcessor.tryUnblockElementsAndTimers(
             (unblockedElements, unblockedTimers) -> {
@@ -203,10 +193,6 @@ public class StreamingKeyedWorkItemSideInputParDoFn<K, InputT, OutputT, W extend
   }
 
   protected void onProcessWindowedValue(WindowedValue<KeyedWorkItem<K, InputT>> elem) {
-    // TODO: Get rid of this!
-    final K key = elem.getValue().key();
-    keyValue().write(key);
-
     boolean hasState = helpers.hasState();
     Collection<W> windowsProcessed;
     if (sideInputProcessor != null) {
