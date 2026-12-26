@@ -55,6 +55,7 @@ jobs:
         )
       )
     runs-on: [self-hosted, ubuntu-24.04, small]
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
@@ -109,6 +110,7 @@ jobs:
       issues: read
       statuses: read
     runs-on: [self-hosted, ubuntu-24.04, small]
+    timeout-minutes: 15
 
     steps:
       # Pin to master so users can't do anything malicious on their own branch and run it here.
