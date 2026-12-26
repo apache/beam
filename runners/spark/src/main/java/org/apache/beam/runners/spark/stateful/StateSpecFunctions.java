@@ -117,64 +117,77 @@ public class StateSpecFunctions {
           Option<CheckpointMarkT> startCheckpointMark,
           State<Tuple2<byte[], Instant>> state) {
 
+        MicrobatchSource<T, CheckpointMarkT> split = (MicrobatchSource<T, CheckpointMarkT>) source;
+        // A retry must not close or reuse this task's reader before its checkpoint is saved.
+        synchronized (split.readerLock()) {
+          return readBatch(split, startCheckpointMark, state);
+        }
+      }
+
+      private Tuple2<Iterable<byte[]>, Metadata> readBatch(
+          MicrobatchSource<T, CheckpointMarkT> microbatchSource,
+          Option<CheckpointMarkT> startCheckpointMark,
+          State<Tuple2<byte[], Instant>> state) {
         MetricsContainerStepMap metricsContainers = new MetricsContainerStepMap();
         MetricsContainer metricsContainer = metricsContainers.getContainer(stepName);
 
         // Add metrics container to the scope of org.apache.beam.sdk.io.Source.Reader methods
         // since they may report metrics.
         try (Closeable ignored = MetricsEnvironment.scopedMetricsContainer(metricsContainer)) {
-          // source as MicrobatchSource
-          MicrobatchSource<T, CheckpointMarkT> microbatchSource =
-              (MicrobatchSource<T, CheckpointMarkT>) source;
-
-          // Initial high/low watermarks.
-          Instant lowWatermark = BoundedWindow.TIMESTAMP_MIN_VALUE;
+          boolean hasState = state.exists();
+          byte[] storedCheckpoint = hasState ? state.get()._1() : null;
+          Instant lowWatermark = hasState ? state.get()._2() : BoundedWindow.TIMESTAMP_MIN_VALUE;
           final Instant highWatermark;
+          // Spark uses EmptyCheckpointMark instead of a null initial checkpoint.
+          CheckpointMarkT checkpointMark =
+              !hasState
+                      && startCheckpointMark.isDefined()
+                      && !EmptyCheckpointMark.get().equals(startCheckpointMark.get())
+                  ? startCheckpointMark.get()
+                  : null;
 
-          // if state exists, use it, otherwise it's first time so use the startCheckpointMark.
-          // startCheckpointMark may be EmptyCheckpointMark (the Spark Java API tries to apply
-          // Optional(null)), which is handled by the UnboundedSource implementation.
+          // Skip decoding the stored checkpoint and leave the underlying reader untouched.
+          if (!microbatchSource.hasRecordBudget()) {
+            microbatchSource.skipBatch(storedCheckpoint);
+            if (checkpointMark != null) {
+              state.update(
+                  new Tuple2<>(
+                      CoderHelpers.toByteArray(
+                          checkpointMark, microbatchSource.getCheckpointMarkCoder()),
+                      lowWatermark));
+            }
+            return new Tuple2<>(
+                new ArrayList<>(),
+                new Metadata(0, lowWatermark, lowWatermark, 0L, metricsContainers));
+          }
+
           Coder<CheckpointMarkT> checkpointCoder = microbatchSource.getCheckpointMarkCoder();
-          CheckpointMarkT checkpointMark;
-          if (state.exists()) {
-            // previous (output) watermark is now the low watermark.
-            lowWatermark = state.get()._2();
-            checkpointMark = CoderHelpers.fromByteArray(state.get()._1(), checkpointCoder);
+          if (hasState) {
+            checkpointMark = CoderHelpers.fromByteArray(storedCheckpoint, checkpointCoder);
             LOG.info("Continue reading from an existing CheckpointMark.");
-          } else if (startCheckpointMark.isDefined()
-              && !startCheckpointMark.get().equals(EmptyCheckpointMark.get())) {
-            checkpointMark = startCheckpointMark.get();
+          } else if (checkpointMark != null) {
             LOG.info("Start reading from a provided CheckpointMark.");
           } else {
-            checkpointMark = null;
             LOG.info("No CheckpointMark provided, start reading from default.");
           }
 
-          // create reader.
-          final MicrobatchSource.Reader /*<T>*/ microbatchReader;
           final Stopwatch stopwatch = Stopwatch.createStarted();
           long readDurationMillis = 0;
-
-          try {
-            microbatchReader =
-                (MicrobatchSource.Reader)
-                    microbatchSource.getOrCreateReader(options.get(), checkpointMark);
-          } catch (IOException e) {
-            throw new RuntimeException(e);
-          }
 
           // read microbatch as a serialized collection.
           final List<byte[]> readValues = new ArrayList<>();
           WindowedValues.FullWindowedValueCoder<T> coder =
               WindowedValues.FullWindowedValueCoder.of(
-                  source.getOutputCoder(), GlobalWindow.Coder.INSTANCE);
+                  microbatchSource.getOutputCoder(), GlobalWindow.Coder.INSTANCE);
+          MicrobatchSource<T, CheckpointMarkT>.Reader microbatchReader =
+              microbatchSource.checkoutReader(options.get(), checkpointMark, storedCheckpoint);
           try {
             // measure how long a read takes per-partition.
             boolean finished = !microbatchReader.start();
             while (!finished) {
               final WindowedValue<T> wv =
                   WindowedValues.of(
-                      (T) microbatchReader.getCurrent(),
+                      microbatchReader.getCurrent(),
                       microbatchReader.getCurrentTimestamp(),
                       GlobalWindow.INSTANCE,
                       PaneInfo.NO_FIRING);
@@ -193,18 +206,23 @@ public class StateSpecFunctions {
                 microbatchSource.getId(),
                 readDurationMillis);
 
-            // if the Source does not supply a CheckpointMark skip updating the state.
-            @SuppressWarnings("unchecked")
-            final CheckpointMarkT finishedReadCheckpointMark =
-                (CheckpointMarkT) microbatchReader.getCheckpointMark();
+            final CheckpointMarkT finishedReadCheckpointMark = microbatchReader.getCheckpointMark();
             byte[] codedCheckpoint =
                 CoderHelpers.toByteArray(finishedReadCheckpointMark, checkpointCoder);
 
             // persist the end-of-read (high) watermark for following read, where it will become
             // the next low watermark.
             state.update(new Tuple2<>(codedCheckpoint, highWatermark));
-          } catch (IOException e) {
-            throw new RuntimeException("Failed to read from reader.", e);
+            microbatchReader.cacheAfterCommit(codedCheckpoint);
+          } catch (Throwable failure) {
+            try {
+              microbatchReader.close();
+            } catch (Throwable closeFailure) {
+              if (closeFailure != failure) {
+                failure.addSuppressed(closeFailure);
+              }
+            }
+            throw failure;
           }
 
           final ArrayList<byte[]> payload =

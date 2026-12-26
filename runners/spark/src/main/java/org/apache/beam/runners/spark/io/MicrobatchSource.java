@@ -22,14 +22,16 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.RemovalListener;
 import com.google.common.cache.RemovalNotification;
+import com.google.common.collect.Interner;
+import com.google.common.collect.Interners;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.io.Source;
 import org.apache.beam.sdk.io.UnboundedSource;
@@ -53,12 +55,17 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     extends Source<T> {
 
   private static final Logger LOG = LoggerFactory.getLogger(MicrobatchSource.class);
-  private static volatile Cache<MicrobatchSource<?, ?>, Source.Reader<?>> readerCache;
+  // Separate task attempts deserialize distinct sources for the same split. Canonicalize
+  // by sourceId and splitId, without retaining a split after its readers expire.
+  private static final Interner<MicrobatchSource<?, ?>> SPLIT_LOCKS = Interners.newWeakInterner();
+  private static volatile Cache<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>>
+      readerCache;
 
   private final UnboundedSource<T, CheckpointMarkT> source;
   private final Duration maxReadTime;
   private final int numInitialSplits;
   private final long maxNumRecords;
+  private final long batchEpoch;
   private final int sourceId;
   private final double readerCacheInterval;
 
@@ -73,11 +80,13 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       final long maxNumRecords,
       final int splitId,
       final int sourceId,
-      final double readerCacheInterval) {
+      final double readerCacheInterval,
+      final long batchEpoch) {
     this.source = source;
     this.maxReadTime = maxReadTime;
     this.numInitialSplits = numInitialSplits;
     this.maxNumRecords = maxNumRecords;
+    this.batchEpoch = batchEpoch;
     this.splitId = splitId;
     this.sourceId = sourceId;
     this.readerCacheInterval = readerCacheInterval;
@@ -96,15 +105,17 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
   /**
    * Divide the given number of records into {@code numSplits} approximately equal parts that sum to
-   * {@code numRecords}.
+   * {@code numRecords}. Rotate the remainder so even a one-record batch serves every split over
+   * time.
    */
-  private static long[] splitNumRecords(final long numRecords, final int numSplits) {
+  private long[] splitNumRecords(final long numRecords, final int numSplits) {
     final long[] splitNumRecords = new long[numSplits];
     for (int i = 0; i < numSplits; i++) {
       splitNumRecords[i] = numRecords / numSplits;
     }
+    long offset = Math.floorMod(batchEpoch, numSplits);
     for (int i = 0; i < numRecords % numSplits; i++) {
-      splitNumRecords[i] = splitNumRecords[i] + 1;
+      splitNumRecords[(int) ((offset + i) % numSplits)]++;
     }
     return splitNumRecords;
   }
@@ -120,20 +131,87 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
       // for example: Kafka should not add partitions if more then one topic is read.
       result.add(
           new MicrobatchSource<>(
-              splits.get(i), maxReadTime, 1, numRecords[i], i, sourceId, readerCacheInterval));
+              splits.get(i),
+              maxReadTime,
+              1,
+              numRecords[i],
+              i,
+              sourceId,
+              readerCacheInterval,
+              batchEpoch));
     }
     return result;
   }
 
+  /** Hold this executor-local lock through the entire read and checkpoint update for a split. */
+  public Object readerLock() {
+    return SPLIT_LOCKS.intern(this);
+  }
+
+  /** Keep an owned split alive during a zero-quota batch without creating a new reader. */
+  public void skipBatch(byte[] checkpoint) {
+    synchronized (readerLock()) {
+      Reader reader = takeIdleReader(checkpoint);
+      if (reader != null) {
+        reader.cacheAfterCommit(checkpoint);
+      }
+    }
+  }
+
   @SuppressWarnings("unchecked")
+  private @Nullable Reader takeIdleReader(byte[] checkpoint) {
+    AtomicReference<Source.Reader<?>> entry =
+        readerCache == null ? null : readerCache.getIfPresent(this);
+    if (entry == null) {
+      return null;
+    }
+    // Only one of the task and the expiration listener may take ownership of the reader.
+    Reader reader = (Reader) entry.getAndSet(null);
+    readerCache.invalidate(this);
+    if (reader == null) {
+      return null;
+    }
+    // A speculative attempt can finish at a different offset than the task Spark accepted.
+    if (reader.currentSource.batchEpoch != batchEpoch - 1
+        || !Arrays.equals(reader.committedCheckpoint, checkpoint)) {
+      try {
+        reader.close();
+      } catch (IOException | RuntimeException e) {
+        LOG.warn("Failed to close stale cached reader for split [{}].", getId(), e);
+      }
+      return null;
+    }
+    reader.currentSource = this;
+    reader.checkedOut = true;
+    return reader;
+  }
+
+  /**
+   * Check out a reader while holding {@link #readerLock()}. Close it on failure or call {@link
+   * Reader#cacheAfterCommit(byte[])} after saving its checkpoint.
+   */
+  public Reader checkoutReader(
+      PipelineOptions options, CheckpointMarkT checkpointMark, byte[] checkpoint)
+      throws IOException {
+    synchronized (readerLock()) {
+      initReaderCache((long) readerCacheInterval);
+      Reader reader = takeIdleReader(checkpoint);
+      if (reader == null) {
+        reader = new Reader(source.createReader(options, checkpointMark));
+        reader.checkedOut = true;
+      }
+      return reader;
+    }
+  }
+
+  /**
+   * Check {@link #hasRecordBudget()} before reading a split. A zero budget leaves a new underlying
+   * reader unstarted, so callers must not query its watermark or checkpoint. Direct callers get a
+   * standalone reader at the requested checkpoint and must close it when finished.
+   */
   public Source.Reader<T> getOrCreateReader(
       final PipelineOptions options, final CheckpointMarkT checkpointMark) throws IOException {
-    try {
-      initReaderCache((long) readerCacheInterval);
-      return (Source.Reader<T>) readerCache.get(this, new ReaderLoader(options, checkpointMark));
-    } catch (final ExecutionException e) {
-      throw new RuntimeException("Failed to get or create reader", e);
-    }
+    return new Reader(source.createReader(options, checkpointMark));
   }
 
   @Override
@@ -148,6 +226,11 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
   public Coder<CheckpointMarkT> getCheckpointMarkCoder() {
     return source.getCheckpointMarkCoder();
+  }
+
+  /** Whether this split has a record budget for the current batch. */
+  public boolean hasRecordBudget() {
+    return maxNumRecords > 0;
   }
 
   public String getId() {
@@ -189,10 +272,26 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
    */
   public class Reader extends Source.Reader<T> {
     private long recordsRead = 0L;
+    private MicrobatchSource<T, CheckpointMarkT> currentSource = MicrobatchSource.this;
     private Instant readEndTime;
     private final FluentBackoff backoffFactory;
     private final UnboundedSource.UnboundedReader<T> unboundedReader;
     private boolean started;
+    private boolean checkedOut;
+    private byte[] committedCheckpoint;
+
+    /** Transfer ownership to the idle cache only after Spark accepts the state update. */
+    public void cacheAfterCommit(byte[] checkpoint) {
+      synchronized (currentSource.readerLock()) {
+        // A second put would evict and close the reader we just returned.
+        if (!checkedOut) {
+          return;
+        }
+        checkedOut = false;
+        committedCheckpoint = checkpoint == null ? null : checkpoint.clone();
+        readerCache.put(currentSource, new AtomicReference<>(this));
+      }
+    }
 
     private Reader(final UnboundedSource.UnboundedReader<T> unboundedReader) {
       this.unboundedReader = unboundedReader;
@@ -204,7 +303,12 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     }
 
     private boolean startIfNeeded() throws IOException {
-      return !started && ((started = true) && unboundedReader.start());
+      if (started) {
+        return false;
+      }
+      boolean available = unboundedReader.start();
+      started = true;
+      return available;
     }
 
     private void prepareForNewBatchReading() {
@@ -219,17 +323,27 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
               + "read time of {} millis, and max number of records {}.",
           splitId,
           maxReadTime,
-          maxNumRecords);
+          currentSource.maxNumRecords);
 
       prepareForNewBatchReading();
+      if (!currentSource.hasRecordBudget()) {
+        return false;
+      }
 
       // either start a new read, or continue an existing one
-      return startIfNeeded() || advanceWithBackoff();
+      if (startIfNeeded()) {
+        recordsRead++;
+        return true;
+      }
+      return advanceWithBackoff();
     }
 
     @Override
     public boolean advance() throws IOException {
-      if (recordsRead >= maxNumRecords) {
+      if (!currentSource.hasRecordBudget()) {
+        return false;
+      }
+      if (recordsRead >= currentSource.maxNumRecords) {
         finalizeCheckpoint();
         return false;
       } else {
@@ -283,7 +397,7 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
 
     @Override
     public Source<T> getCurrentSource() {
-      return MicrobatchSource.this;
+      return currentSource;
     }
 
     @SuppressWarnings("unchecked")
@@ -296,35 +410,19 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
     }
   }
 
-  /** {@link Callable} which creates a {@link Reader}. */
-  private class ReaderLoader implements Callable<Source.Reader<T>> {
-    private final PipelineOptions options;
-    private final CheckpointMarkT checkpointMark;
-
-    ReaderLoader(final PipelineOptions options, final CheckpointMarkT checkpointMark) {
-      this.options = options;
-      this.checkpointMark = checkpointMark;
-    }
-
-    @Override
-    public Reader call() throws Exception {
-      LOG.info(
-          "No cached reader found for split: [{}]. Creating new reader at checkpoint mark {}",
-          source,
-          checkpointMark);
-      return new Reader(source.createReader(options, checkpointMark));
-    }
-  }
-
   /** Listener to be called when a reader is removed from {@link MicrobatchSource#readerCache}. */
   private static class ReaderCacheRemovalListener
-      implements RemovalListener<MicrobatchSource<?, ?>, Source.Reader<?>> {
+      implements RemovalListener<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>> {
 
     @Override
     public void onRemoval(
-        final RemovalNotification<MicrobatchSource<?, ?>, Source.Reader<?>> notification) {
+        final RemovalNotification<MicrobatchSource<?, ?>, AtomicReference<Source.Reader<?>>>
+            notification) {
       try {
-        notification.getValue().close();
+        Source.Reader<?> reader = notification.getValue().getAndSet(null);
+        if (reader != null) {
+          reader.close();
+        }
       } catch (final IOException e) {
         throw new RuntimeException(e);
       }
@@ -332,9 +430,16 @@ public class MicrobatchSource<T, CheckpointMarkT extends UnboundedSource.Checkpo
   }
 
   @VisibleForTesting
+  boolean hasCacheEntry() {
+    return readerCache != null && readerCache.asMap().containsKey(this);
+  }
+
+  @VisibleForTesting
   public static void clearCache() {
     synchronized (MicrobatchSource.class) {
-      readerCache.invalidateAll();
+      if (readerCache != null) {
+        readerCache.invalidateAll();
+      }
     }
   }
 }
