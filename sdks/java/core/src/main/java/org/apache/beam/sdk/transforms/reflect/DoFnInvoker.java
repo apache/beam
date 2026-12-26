@@ -36,6 +36,8 @@ import org.apache.beam.sdk.transforms.DoFn.StartBundle;
 import org.apache.beam.sdk.transforms.DoFn.StateId;
 import org.apache.beam.sdk.transforms.DoFn.TimerId;
 import org.apache.beam.sdk.transforms.DoFn.TruncateRestriction;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.HasProgress;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.TruncateResult;
@@ -247,6 +249,21 @@ public interface DoFnInvoker<InputT, OutputT> {
     /** Provide a {@link MultiOutputReceiver} for outputting to the default output. */
     MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn);
 
+    /** Provide a {@link WindowedOutputReceiver} for outputting to the default output. */
+    default WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return outputReceiver(doFn);
+    }
+
+    /** Provide a {@link WindowedOutputReceiver} for outputting rows to the default output. */
+    default WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      return outputRowReceiver(doFn);
+    }
+
+    /** Provide a {@link WindowedMultiOutputReceiver} for outputting to tagged outputs. */
+    default WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return taggedOutputReceiver(doFn);
+    }
+
     /**
      * Provide a {@link BundleFinalizer} for being able to register a callback after the bundle has
      * been successfully persisted by the runner.
@@ -401,6 +418,24 @@ public interface DoFnInvoker<InputT, OutputT> {
     public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       throw new UnsupportedOperationException(
           String.format("MultiOutputReceiver unsupported in %s", getErrorContext()));
+    }
+
+    @Override
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedOutputReceiver unsupported in %s", getErrorContext()));
+    }
+
+    @Override
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedOutputReceiver<Row> unsupported in %s", getErrorContext()));
+    }
+
+    @Override
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      throw new UnsupportedOperationException(
+          String.format("WindowedMultiOutputReceiver unsupported in %s", getErrorContext()));
     }
 
     @Override
@@ -618,6 +653,21 @@ public interface DoFnInvoker<InputT, OutputT> {
     @Override
     public MultiOutputReceiver taggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
       return delegate.taggedOutputReceiver(doFn);
+    }
+
+    @Override
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return delegate.windowedOutputReceiver(doFn);
+    }
+
+    @Override
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      return delegate.windowedOutputRowReceiver(doFn);
+    }
+
+    @Override
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return delegate.windowedTaggedOutputReceiver(doFn);
     }
 
     @Override
