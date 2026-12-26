@@ -15,20 +15,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.beam.runners.dataflow.worker.windmill.state;
+package org.apache.beam.runners.core.cache;
 
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.LARGE;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.LIST_COUNT;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.MAX_MULTIPLIER;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.SMALL_NEW;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.SMALL_PROVEN_BASE;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.SMALL_PROVEN_CLASSES;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.cellHash;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.fillMultipliers;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.mix64;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.pickVictim;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.smallList;
-import static org.apache.beam.runners.dataflow.worker.windmill.state.TieredCachePolicy.windowHash;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.LARGE;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.LIST_COUNT;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.MAX_MULTIPLIER;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.SMALL_NEW;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.SMALL_PROVEN_BASE;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.SMALL_PROVEN_CLASSES;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.cellHash;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.fillMultipliers;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.mix64;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.pickVictim;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.smallList;
+import static org.apache.beam.runners.core.cache.TieredCachePolicy.windowHash;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;

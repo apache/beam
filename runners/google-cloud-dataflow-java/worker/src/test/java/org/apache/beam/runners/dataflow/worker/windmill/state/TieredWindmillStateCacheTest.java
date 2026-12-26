@@ -57,6 +57,9 @@ import org.apache.beam.runners.core.StateNamespace;
 import org.apache.beam.runners.core.StateNamespaces;
 import org.apache.beam.runners.core.StateTag;
 import org.apache.beam.runners.core.StateTags;
+import org.apache.beam.runners.core.cache.ReadIndication;
+import org.apache.beam.runners.core.cache.TieredCacheBonusTuner;
+import org.apache.beam.runners.core.cache.TieredCachePolicy;
 import org.apache.beam.runners.dataflow.worker.WindmillComputationKey;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.InternedByteString;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
@@ -66,7 +69,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.state.TieredWindmillStat
 import org.apache.beam.runners.dataflow.worker.windmill.state.TieredWindmillStateCache.SmallCellGroup;
 import org.apache.beam.runners.dataflow.worker.windmill.state.TieredWindmillStateCache.Tier;
 import org.apache.beam.runners.dataflow.worker.windmill.state.TieredWindmillStateCache.WindowEntry;
-import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillState.ReadIndication;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.StringUtf8Coder;

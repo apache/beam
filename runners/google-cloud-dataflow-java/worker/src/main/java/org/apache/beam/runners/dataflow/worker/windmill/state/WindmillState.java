@@ -22,6 +22,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.concurrent.Future;
 import javax.annotation.concurrent.NotThreadSafe;
+import org.apache.beam.runners.core.cache.ReadIndication;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
 
 /**
@@ -60,22 +61,6 @@ abstract class WindmillState {
   void cleanupAfterWorkItem() {
     this.reader = null;
     this.scopedReadStateSupplier = null;
-  }
-
-  /** How a cell's prior contents were used since the cache last asked. Ordered by strength. */
-  enum ReadIndication {
-    /** The cell was only written, appended to or cleared. */
-    NOT_READ,
-    /** The cell does not track reads. */
-    UNTRACKED,
-    /** The cell was read. */
-    READ,
-    /** The cell was read, which required fetching existing contents from Windmill. */
-    READ_FETCHED;
-
-    ReadIndication strongest(ReadIndication other) {
-      return compareTo(other) >= 0 ? this : other;
-    }
   }
 
   /**
