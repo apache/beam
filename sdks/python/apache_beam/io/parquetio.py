@@ -197,7 +197,9 @@ class _ArrowTableToBeamRows(DoFn):
 
   @DoFn.yields_batches
   def process(self, element) -> Iterator[paTable]:
-    yield element
+    # The batch can go straight to a Parquet sink, so give it the column types
+    # the Beam schema maps back to (e.g. timestamp[ns] -> timestamp[us]).
+    yield arrow_type_compatibility.normalize_arrow_table(element)
 
   def infer_output_type(self, input_type):
     return self._beam_type
