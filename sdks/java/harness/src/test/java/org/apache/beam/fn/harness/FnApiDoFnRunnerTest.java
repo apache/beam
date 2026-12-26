@@ -34,6 +34,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -41,10 +42,14 @@ import static org.junit.Assert.fail;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
+import io.opentelemetry.context.Scope;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -104,7 +109,12 @@ import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.testing.ResetDateTimeProvider;
 import org.apache.beam.sdk.transforms.Combine.CombineFn;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DirectWindowedElementFn;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.Filter;
+import org.apache.beam.sdk.transforms.MapElements;
+import org.apache.beam.sdk.transforms.MapKeys;
+import org.apache.beam.sdk.transforms.MapValues;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.splittabledofn.OffsetRangeTracker;
@@ -135,10 +145,14 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.sdk.values.TypeDescriptors;
+import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.util.Durations;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.collection.IsMapContaining;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -2933,6 +2947,710 @@ public class FnApiDoFnRunnerTest implements Serializable {
       public void accept(WindowedValue input) throws Exception {
         mainOutputValues.add(input);
       }
+    }
+
+    private static final ContextKey<String> INLINE_OTEL_KEY = ContextKey.named("inline-otel-test");
+
+    private static RunnerApi.PTransform findParDoProducing(
+        RunnerApi.Pipeline pProto, String outputPCollectionId) {
+      for (RunnerApi.PTransform t : pProto.getComponents().getTransformsMap().values()) {
+        if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(t.getSpec().getUrn())
+            && t.getOutputsMap().containsValue(outputPCollectionId)) {
+          return t;
+        }
+      }
+      throw new AssertionError("No ParDo transform producing " + outputPCollectionId);
+    }
+
+    @Test
+    public void testInlineableMapAndFilterFastPath() throws Exception {
+      // Inline MAP: preserves metadata, activates element OTel context, wraps exceptions.
+      Pipeline mapPipeline = Pipeline.create();
+      PCollection<String> mapIn = mapPipeline.apply(Create.of("a"));
+      PCollection<String> mapOut =
+          mapIn.apply(
+              TEST_TRANSFORM_ID,
+              MapElements.into(TypeDescriptors.strings())
+                  .via(
+                      s -> {
+                        if ("boom".equals(s)) {
+                          throw new IllegalStateException("map failure");
+                        }
+                        return s + ":" + Context.current().get(INLINE_OTEL_KEY);
+                      }));
+
+      SdkComponents mapComponents = SdkComponents.create(mapPipeline.getOptions());
+      RunnerApi.Pipeline mapProto = PipelineTranslation.toProto(mapPipeline, mapComponents);
+      String mapInId = mapComponents.registerPCollection(mapIn);
+      String mapOutId = mapComponents.registerPCollection(mapOut);
+      PTransformRunnerFactoryTestContext mapCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(mapProto, mapOutId))
+              .processBundleInstructionId("57")
+              .components(mapProto.getComponents())
+              .build();
+      List<WindowedValue<String>> mapResults = new ArrayList<>();
+      mapCtx.addPCollectionConsumer(
+          mapOutId, (FnDataReceiver) new OutputFnDataReceiver(mapResults));
+
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(mapCtx);
+      // Direct inline path bypasses FnApiDoFnRunner start/finish bundle registration.
+      assertThat(mapCtx.getStartBundleFunctions(), empty());
+      assertThat(mapCtx.getFinishBundleFunctions(), empty());
+
+      Context outer = Context.current();
+      Context elemOtel = Context.root().with(INLINE_OTEL_KEY, "trace-123");
+      WindowedValue<String> inputElem =
+          WindowedValues.of(
+              "hi",
+              new Instant(42L),
+              GlobalWindow.INSTANCE,
+              PaneInfo.NO_FIRING,
+              "rec-1",
+              99L,
+              CausedByDrain.CAUSED_BY_DRAIN,
+              elemOtel,
+              ValueKind.INSERT);
+      FnDataReceiver<WindowedValue<?>> mapConsumer = mapCtx.getPCollectionConsumer(mapInId);
+      mapConsumer.accept(inputElem);
+      assertEquals(outer, Context.current());
+      assertThat(mapResults, hasSize(1));
+      WindowedValue<String> mapped = mapResults.get(0);
+      assertEquals("hi:trace-123", mapped.getValue());
+      assertEquals(new Instant(42L), mapped.getTimestamp());
+      assertEquals("rec-1", mapped.getRecordId());
+      assertEquals(Long.valueOf(99L), mapped.getRecordOffset());
+      assertEquals(CausedByDrain.CAUSED_BY_DRAIN, mapped.causedByDrain());
+      assertEquals(elemOtel, mapped.getOpenTelemetryContext());
+
+      UserCodeException mapEx =
+          assertThrows(
+              UserCodeException.class, () -> mapConsumer.accept(valueInGlobalWindow("boom")));
+      assertThat(mapEx.getCause(), instanceOf(IllegalStateException.class));
+
+      // Inline FILTER: keeps matching elements with metadata, drops non-matching, wraps throws.
+      Pipeline filterPipeline = Pipeline.create();
+      PCollection<String> filterIn = filterPipeline.apply(Create.of("a"));
+      PCollection<String> filterOut =
+          filterIn.apply(
+              TEST_TRANSFORM_ID,
+              Filter.by(
+                  s -> {
+                    if ("boom".equals(s)) {
+                      throw new IllegalArgumentException("filter failure");
+                    }
+                    return "keep".equals(s)
+                        && "trace-123".equals(Context.current().get(INLINE_OTEL_KEY));
+                  }));
+
+      SdkComponents filterComponents = SdkComponents.create(filterPipeline.getOptions());
+      RunnerApi.Pipeline filterProto =
+          PipelineTranslation.toProto(filterPipeline, filterComponents);
+      String filterInId = filterComponents.registerPCollection(filterIn);
+      String filterOutId = filterComponents.registerPCollection(filterOut);
+      PTransformRunnerFactoryTestContext filterCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(filterProto, filterOutId))
+              .processBundleInstructionId("58")
+              .components(filterProto.getComponents())
+              .build();
+      List<WindowedValue<String>> filterResults = new ArrayList<>();
+      filterCtx.addPCollectionConsumer(
+          filterOutId, (FnDataReceiver) new OutputFnDataReceiver(filterResults));
+
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(filterCtx);
+      assertThat(filterCtx.getStartBundleFunctions(), empty());
+      assertThat(filterCtx.getFinishBundleFunctions(), empty());
+
+      FnDataReceiver<WindowedValue<?>> filterConsumer =
+          filterCtx.getPCollectionConsumer(filterInId);
+      filterConsumer.accept(inputElem.withValue("drop"));
+      filterConsumer.accept(inputElem.withValue("keep"));
+      assertEquals(outer, Context.current());
+      assertThat(filterResults, hasSize(1));
+      assertEquals("keep", filterResults.get(0).getValue());
+      assertEquals("rec-1", filterResults.get(0).getRecordId());
+      assertEquals(elemOtel, filterResults.get(0).getOpenTelemetryContext());
+
+      UserCodeException filterEx =
+          assertThrows(
+              UserCodeException.class, () -> filterConsumer.accept(valueInGlobalWindow("boom")));
+      assertThat(filterEx.getCause(), instanceOf(IllegalArgumentException.class));
+
+      // MapKeys and MapValues bypass Contextful and use the direct element fast path too.
+      Pipeline kvPipeline = Pipeline.create();
+      PCollection<KV<String, String>> kvIn = kvPipeline.apply(Create.of(KV.of("k", "v")));
+      PCollection<KV<String, String>> mappedKeys =
+          kvIn.apply("MapKeys", MapKeys.into(TypeDescriptors.strings()).via((String k) -> k + "!"))
+              .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()));
+      PCollection<KV<String, String>> mappedVals =
+          mappedKeys
+              .apply(
+                  "MapValues", MapValues.into(TypeDescriptors.strings()).via((String v) -> v + "?"))
+              .setCoder(KvCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()));
+      SdkComponents kvComponents = SdkComponents.create(kvPipeline.getOptions());
+      RunnerApi.Pipeline kvProto = PipelineTranslation.toProto(kvPipeline, kvComponents);
+      String kvInId = kvComponents.registerPCollection(kvIn);
+      String mappedKeysId = kvComponents.registerPCollection(mappedKeys);
+      String mappedValsId = kvComponents.registerPCollection(mappedVals);
+
+      PTransformRunnerFactoryTestContext mkCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  "MapKeys", findParDoProducing(kvProto, mappedKeysId))
+              .processBundleInstructionId("61")
+              .components(kvProto.getComponents())
+              .build();
+      List<WindowedValue<KV<String, String>>> mkResults = new ArrayList<>();
+      mkCtx.addPCollectionConsumer(
+          mappedKeysId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<KV<String, String>>>) mkResults::add);
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(mkCtx);
+      assertThat(mkCtx.getStartBundleFunctions(), empty());
+      assertThat(mkCtx.getFinishBundleFunctions(), empty());
+      mkCtx.getPCollectionConsumer(kvInId).accept(valueInGlobalWindow(KV.of("a", "b")));
+      assertEquals(KV.of("a!", "b"), Iterables.getOnlyElement(mkResults).getValue());
+
+      PTransformRunnerFactoryTestContext mvCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  "MapValues", findParDoProducing(kvProto, mappedValsId))
+              .processBundleInstructionId("62")
+              .components(kvProto.getComponents())
+              .build();
+      List<WindowedValue<KV<String, String>>> mvResults = new ArrayList<>();
+      mvCtx.addPCollectionConsumer(
+          mappedValsId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<KV<String, String>>>) mvResults::add);
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(mvCtx);
+      assertThat(mvCtx.getStartBundleFunctions(), empty());
+      assertThat(mvCtx.getFinishBundleFunctions(), empty());
+      mvCtx.getPCollectionConsumer(mappedKeysId).accept(valueInGlobalWindow(KV.of("a!", "b")));
+      assertEquals(KV.of("a!", "b?"), Iterables.getOnlyElement(mvResults).getValue());
+    }
+
+    @Test
+    public void testInlineableFunctionSkipsSchemaCoderAndSideOnlyOutput() throws Exception {
+      // SchemaCoder output must fall back to full FnApiDoFnRunner.
+      Schema schema = Schema.builder().addStringField("f").build();
+      Pipeline schemaPipeline = Pipeline.create();
+      PCollection<String> schemaIn = schemaPipeline.apply(Create.of("x"));
+      PCollection<Row> schemaOut =
+          schemaIn
+              .apply(
+                  TEST_TRANSFORM_ID,
+                  MapElements.into(TypeDescriptors.rows())
+                      .via(s -> Row.withSchema(schema).addValue(s).build()))
+              .setRowSchema(schema);
+
+      SdkComponents schemaComponents = SdkComponents.create(schemaPipeline.getOptions());
+      RunnerApi.Pipeline schemaProto =
+          PipelineTranslation.toProto(schemaPipeline, schemaComponents);
+      String schemaOutId = schemaComponents.registerPCollection(schemaOut);
+      PTransformRunnerFactoryTestContext schemaCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(schemaProto, schemaOutId))
+              .processBundleInstructionId("59")
+              .components(schemaProto.getComponents())
+              .build();
+      schemaCtx.addPCollectionConsumer(
+          schemaOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(schemaCtx);
+      assertThat(schemaCtx.getFinishBundleFunctions(), hasSize(1));
+
+      // Single output wired only to a non-main tag must fall back without NPE.
+      Pipeline sidePipeline = Pipeline.create();
+      PCollection<String> sideIn = sidePipeline.apply(Create.of("x"));
+      PCollection<String> sideOut =
+          sideIn.apply(TEST_TRANSFORM_ID, MapElements.into(TypeDescriptors.strings()).via(s -> s));
+      SdkComponents sideComponents = SdkComponents.create(sidePipeline.getOptions());
+      RunnerApi.Pipeline sideProto = PipelineTranslation.toProto(sidePipeline, sideComponents);
+      String sideOutId = sideComponents.registerPCollection(sideOut);
+      RunnerApi.PTransform sideOnlyTransform =
+          findParDoProducing(sideProto, sideOutId).toBuilder()
+              .clearOutputs()
+              .putOutputs("side", sideOutId)
+              .build();
+      PTransformRunnerFactoryTestContext sideCtx =
+          PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, sideOnlyTransform)
+              .processBundleInstructionId("60")
+              .components(sideProto.getComponents())
+              .build();
+      sideCtx.addPCollectionConsumer(
+          sideOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(sideCtx);
+      assertThat(sideCtx.getFinishBundleFunctions(), hasSize(1));
+    }
+
+    private static final Context CHILD_OTEL = Context.root().with(INLINE_OTEL_KEY, "child-trace");
+    private static final ThreadLocal<@Nullable Scope> LEAKED_OTEL_SCOPE = new ThreadLocal<>();
+
+    @SuppressWarnings("MustBeClosedChecker")
+    private static Scope openScopeUnchecked(Context context) {
+      return context.makeCurrent();
+    }
+
+    private static void closeLeakedOtelScope() {
+      Scope scope = LEAKED_OTEL_SCOPE.get();
+      if (scope != null) {
+        LEAKED_OTEL_SCOPE.remove();
+        scope.close();
+      }
+    }
+
+    private static final class EmptyWindowedValue<T> implements WindowedValue<T> {
+      private final WindowedValue<T> delegate;
+
+      EmptyWindowedValue(WindowedValue<T> delegate) {
+        this.delegate = delegate;
+      }
+
+      @Override
+      public T getValue() {
+        return delegate.getValue();
+      }
+
+      @Override
+      public Instant getTimestamp() {
+        return delegate.getTimestamp();
+      }
+
+      @Override
+      public Collection<? extends BoundedWindow> getWindows() {
+        return Collections.emptyList();
+      }
+
+      @Override
+      public PaneInfo getPaneInfo() {
+        return delegate.getPaneInfo();
+      }
+
+      @Override
+      public @Nullable String getRecordId() {
+        return delegate.getRecordId();
+      }
+
+      @Override
+      public @Nullable Context getOpenTelemetryContext() {
+        return delegate.getOpenTelemetryContext();
+      }
+
+      @Override
+      public @Nullable Long getRecordOffset() {
+        return delegate.getRecordOffset();
+      }
+
+      @Override
+      public CausedByDrain causedByDrain() {
+        return delegate.causedByDrain();
+      }
+
+      @Override
+      public ValueKind getValueKind() {
+        return delegate.getValueKind();
+      }
+
+      @Override
+      public Iterable<? extends WindowedValue<T>> explodeWindows() {
+        return Collections.emptyList();
+      }
+
+      @Override
+      public <OtherT> WindowedValue<OtherT> withValue(OtherT value) {
+        return new EmptyWindowedValue<>(delegate.withValue(value));
+      }
+    }
+
+    private static class ContextChangingDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        Context next = "to-root".equals(elem.getValue()) ? Context.root() : CHILD_OTEL;
+        LEAKED_OTEL_SCOPE.set(openScopeUnchecked(next));
+        return elem.withValue(elem.getValue() + ":ok");
+      }
+    }
+
+    private static class OomDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        throw new OutOfMemoryError("direct-oom");
+      }
+    }
+
+    private static class StartBundleDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @StartBundle
+      public void startBundle() {}
+
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static class SetupDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @Setup
+      public void setup() {}
+
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static class FinishBundleDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @FinishBundle
+      public void finishBundle() {}
+
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static class TeardownDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @Teardown
+      public void teardown() {}
+
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static class WindowObservingDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @ProcessElement
+      public void processElement(
+          @Element String elem, BoundedWindow window, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static class IdentityDirectDoFn extends DoFn<String, String>
+        implements DirectWindowedElementFn<String, String> {
+      @ProcessElement
+      public void processElement(@Element String elem, OutputReceiver<String> out) {
+        out.output(elem);
+      }
+
+      @Override
+      public WindowedValue<String> processElementDirect(WindowedValue<String> elem) {
+        return elem;
+      }
+    }
+
+    private static PTransformRunnerFactoryTestContext registerStringDoFn(
+        DoFn<String, String> doFn,
+        String instructionId,
+        List<WindowedValue<String>> results,
+        String[] inOutIds)
+        throws Exception {
+      Pipeline p = Pipeline.create();
+      PCollection<String> in = p.apply(Create.of("a"));
+      PCollection<String> out =
+          in.apply(TEST_TRANSFORM_ID, ParDo.of(doFn)).setCoder(StringUtf8Coder.of());
+      SdkComponents components = SdkComponents.create(p.getOptions());
+      RunnerApi.Pipeline proto = PipelineTranslation.toProto(p, components);
+      inOutIds[0] = components.registerPCollection(in);
+      inOutIds[1] = components.registerPCollection(out);
+      PTransformRunnerFactoryTestContext ctx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(proto, inOutIds[1]))
+              .processBundleInstructionId(instructionId)
+              .components(proto.getComponents())
+              .build();
+      ctx.addPCollectionConsumer(
+          inOutIds[1], (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) results::add);
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(ctx);
+      return ctx;
+    }
+
+    @Test
+    @SuppressWarnings("nullness")
+    public void testDirectElementNullValueAndOtelSemantics() throws Exception {
+      // Null user-value emission delivers a non-null WindowedValue with null value (unlike drop).
+      Pipeline nullPipeline = Pipeline.create();
+      PCollection<String> nullIn = nullPipeline.apply(Create.of("a"));
+      PCollection<String> nullOut =
+          nullIn.apply(
+              TEST_TRANSFORM_ID, MapElements.into(TypeDescriptors.strings()).via(s -> null));
+      SdkComponents nullComponents = SdkComponents.create(nullPipeline.getOptions());
+      RunnerApi.Pipeline nullProto = PipelineTranslation.toProto(nullPipeline, nullComponents);
+      String nullInId = nullComponents.registerPCollection(nullIn);
+      String nullOutId = nullComponents.registerPCollection(nullOut);
+      PTransformRunnerFactoryTestContext nullCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(nullProto, nullOutId))
+              .processBundleInstructionId("63")
+              .components(nullProto.getComponents())
+              .build();
+      List<WindowedValue<String>> nullResults = new ArrayList<>();
+      nullCtx.addPCollectionConsumer(
+          nullOutId, (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) nullResults::add);
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(nullCtx);
+      assertThat(nullCtx.getStartBundleFunctions(), empty());
+      assertThat(nullCtx.getFinishBundleFunctions(), empty());
+      nullCtx
+          .getPCollectionConsumer(nullInId)
+          .accept(timestampedValueInGlobalWindow("x", new Instant(42L)));
+      assertThat(nullResults, hasSize(1));
+      assertNull(nullResults.get(0).getValue());
+      assertEquals(new Instant(42L), nullResults.get(0).getTimestamp());
+
+      // Untraced element (null OTel context) must isolate against non-root ambient context.
+      Pipeline isoPipeline = Pipeline.create();
+      PCollection<String> isoIn = isoPipeline.apply(Create.of("a"));
+      PCollection<String> isoOut =
+          isoIn.apply(
+              TEST_TRANSFORM_ID,
+              MapElements.into(TypeDescriptors.strings())
+                  .via(s -> String.valueOf(Context.current().get(INLINE_OTEL_KEY))));
+      SdkComponents isoComponents = SdkComponents.create(isoPipeline.getOptions());
+      RunnerApi.Pipeline isoProto = PipelineTranslation.toProto(isoPipeline, isoComponents);
+      String isoInId = isoComponents.registerPCollection(isoIn);
+      String isoOutId = isoComponents.registerPCollection(isoOut);
+      PTransformRunnerFactoryTestContext isoCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(isoProto, isoOutId))
+              .processBundleInstructionId("64")
+              .components(isoProto.getComponents())
+              .build();
+      List<WindowedValue<String>> isoResults = new ArrayList<>();
+      isoCtx.addPCollectionConsumer(
+          isoOutId, (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) isoResults::add);
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(isoCtx);
+      Context ambient = Context.root().with(INLINE_OTEL_KEY, "ambient-trace");
+      try (Scope ignored = ambient.makeCurrent()) {
+        isoCtx.getPCollectionConsumer(isoInId).accept(valueInGlobalWindow("u"));
+        assertEquals(ambient, Context.current());
+      }
+      assertThat(isoResults, hasSize(1));
+      assertEquals("null", isoResults.get(0).getValue());
+      assertNull(isoResults.get(0).getOpenTelemetryContext());
+
+      // Changed OTel context propagates to output (including reset to root and empty windows).
+      List<WindowedValue<String>> otelResults = new ArrayList<>();
+      String[] otelIds = new String[2];
+      PTransformRunnerFactoryTestContext otelCtx =
+          registerStringDoFn(new ContextChangingDirectDoFn(), "65", otelResults, otelIds);
+      assertThat(otelCtx.getFinishBundleFunctions(), empty());
+      FnDataReceiver<WindowedValue<?>> otelConsumer = otelCtx.getPCollectionConsumer(otelIds[0]);
+      try {
+        otelConsumer.accept(valueInGlobalWindow("a"));
+      } finally {
+        closeLeakedOtelScope();
+      }
+      assertEquals("a:ok", otelResults.get(0).getValue());
+      assertEquals(CHILD_OTEL, otelResults.get(0).getOpenTelemetryContext());
+
+      Context initialOtel = Context.root().with(INLINE_OTEL_KEY, "initial-trace");
+      WindowedValue<String> tracedElem =
+          WindowedValues.of(
+              "to-root",
+              Instant.EPOCH,
+              GlobalWindow.INSTANCE,
+              PaneInfo.NO_FIRING,
+              null,
+              null,
+              CausedByDrain.NORMAL,
+              initialOtel,
+              ValueKind.INSERT);
+      try (Scope ignored = initialOtel.makeCurrent()) {
+        try {
+          otelConsumer.accept(tracedElem);
+        } finally {
+          closeLeakedOtelScope();
+        }
+      }
+      assertEquals("to-root:ok", otelResults.get(1).getValue());
+      assertNull(otelResults.get(1).getOpenTelemetryContext());
+
+      try {
+        otelConsumer.accept(new EmptyWindowedValue<>(valueInGlobalWindow("empty")));
+      } finally {
+        closeLeakedOtelScope();
+      }
+      assertThat(otelResults, hasSize(3));
+      assertEquals("empty:ok", otelResults.get(2).getValue());
+      assertThat(otelResults.get(2).getWindows(), empty());
+    }
+
+    @Test
+    public void testDirectElementExceptionSemanticsAndMalformedPayload() throws Exception {
+      // OutOfMemoryError from user code propagates unwrapped.
+      String[] oomIds = new String[2];
+      PTransformRunnerFactoryTestContext oomCtx =
+          registerStringDoFn(new OomDirectDoFn(), "66", new ArrayList<>(), oomIds);
+      assertThat(oomCtx.getFinishBundleFunctions(), empty());
+      FnDataReceiver<WindowedValue<?>> oomConsumer = oomCtx.getPCollectionConsumer(oomIds[0]);
+      OutOfMemoryError oom =
+          assertThrows(
+              OutOfMemoryError.class, () -> oomConsumer.accept(valueInGlobalWindow("boom")));
+      assertEquals("direct-oom", oom.getMessage());
+
+      // Downstream IOException is not wrapped in UserCodeException.
+      Pipeline ioPipeline = Pipeline.create();
+      PCollection<String> ioIn = ioPipeline.apply(Create.of("a"));
+      PCollection<String> ioOut =
+          ioIn.apply(TEST_TRANSFORM_ID, MapElements.into(TypeDescriptors.strings()).via(s -> s));
+      SdkComponents ioComponents = SdkComponents.create(ioPipeline.getOptions());
+      RunnerApi.Pipeline ioProto = PipelineTranslation.toProto(ioPipeline, ioComponents);
+      String ioInId = ioComponents.registerPCollection(ioIn);
+      String ioOutId = ioComponents.registerPCollection(ioOut);
+      PTransformRunnerFactoryTestContext ioCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(ioProto, ioOutId))
+              .processBundleInstructionId("67")
+              .components(ioProto.getComponents())
+              .build();
+      IOException downstreamFailure = new IOException("downstream boom");
+      ioCtx.addPCollectionConsumer(
+          ioOutId,
+          (FnDataReceiver)
+              (FnDataReceiver<WindowedValue<String>>)
+                  elem -> {
+                    throw downstreamFailure;
+                  });
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(ioCtx);
+      assertThat(ioCtx.getFinishBundleFunctions(), empty());
+      FnDataReceiver<WindowedValue<?>> ioConsumer = ioCtx.getPCollectionConsumer(ioInId);
+      IOException thrown =
+          assertThrows(IOException.class, () -> ioConsumer.accept(valueInGlobalWindow("x")));
+      assertSame(downstreamFailure, thrown);
+
+      // Malformed ParDoPayload delegates to the default Factory/FnApiStateAccessor path.
+      RunnerApi.PTransform malformed =
+          findParDoProducing(ioProto, ioOutId).toBuilder()
+              .setSpec(
+                  RunnerApi.FunctionSpec.newBuilder()
+                      .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                      .setPayload(ByteString.copyFromUtf8("not-a-valid-proto")))
+              .build();
+      PTransformRunnerFactoryTestContext malformedCtx =
+          PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, malformed)
+              .processBundleInstructionId("68")
+              .components(ioProto.getComponents())
+              .build();
+      malformedCtx.addPCollectionConsumer(
+          ioOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      assertThrows(
+          InvalidProtocolBufferException.class,
+          () -> new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(malformedCtx));
+    }
+
+    @Test
+    public void testDirectElementFallsBackForLifecycleWindowSideInputAndMultiOutput()
+        throws Exception {
+      String[] ids = new String[2];
+      assertThat(
+          registerStringDoFn(new StartBundleDirectDoFn(), "69", new ArrayList<>(), ids)
+              .getFinishBundleFunctions(),
+          hasSize(1));
+      assertThat(
+          registerStringDoFn(new SetupDirectDoFn(), "70", new ArrayList<>(), ids)
+              .getFinishBundleFunctions(),
+          hasSize(1));
+      assertThat(
+          registerStringDoFn(new FinishBundleDirectDoFn(), "71", new ArrayList<>(), ids)
+              .getFinishBundleFunctions(),
+          hasSize(1));
+      assertThat(
+          registerStringDoFn(new TeardownDirectDoFn(), "72", new ArrayList<>(), ids)
+              .getFinishBundleFunctions(),
+          hasSize(1));
+      assertThat(
+          registerStringDoFn(new WindowObservingDirectDoFn(), "73", new ArrayList<>(), ids)
+              .getFinishBundleFunctions(),
+          hasSize(1));
+
+      // Side input (also inputsCount != 1) falls back.
+      Pipeline sidePipeline = Pipeline.create();
+      PCollectionView<String> view =
+          sidePipeline.apply("Side", Create.of("s")).apply(View.asSingleton());
+      PCollection<String> sideIn = sidePipeline.apply("Main", Create.of("a"));
+      PCollection<String> sideOut =
+          sideIn.apply(TEST_TRANSFORM_ID, ParDo.of(new IdentityDirectDoFn()).withSideInputs(view));
+      SdkComponents sideComponents = SdkComponents.create(sidePipeline.getOptions());
+      RunnerApi.Pipeline sideProto = PipelineTranslation.toProto(sidePipeline, sideComponents);
+      String sideOutId = sideComponents.registerPCollection(sideOut);
+      PTransformRunnerFactoryTestContext sideCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(sideProto, sideOutId))
+              .processBundleInstructionId("74")
+              .components(sideProto.getComponents())
+              .build();
+      sideCtx.addPCollectionConsumer(
+          sideOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(sideCtx);
+      assertThat(sideCtx.getFinishBundleFunctions(), hasSize(1));
+
+      // Multiple outputs (outputsCount != 1) falls back.
+      TupleTag<String> mainTag = new TupleTag<String>("main") {};
+      TupleTag<String> extraTag = new TupleTag<String>("extra") {};
+      Pipeline multiPipeline = Pipeline.create();
+      PCollection<String> multiIn = multiPipeline.apply(Create.of("a"));
+      PCollectionTuple multiOut =
+          multiIn.apply(
+              TEST_TRANSFORM_ID,
+              ParDo.of(new IdentityDirectDoFn())
+                  .withOutputTags(mainTag, TupleTagList.of(extraTag)));
+      multiOut.get(mainTag).setCoder(StringUtf8Coder.of());
+      multiOut.get(extraTag).setCoder(StringUtf8Coder.of());
+      SdkComponents multiComponents = SdkComponents.create(multiPipeline.getOptions());
+      RunnerApi.Pipeline multiProto = PipelineTranslation.toProto(multiPipeline, multiComponents);
+      String mainOutId = multiComponents.registerPCollection(multiOut.get(mainTag));
+      String extraOutId = multiComponents.registerPCollection(multiOut.get(extraTag));
+      PTransformRunnerFactoryTestContext multiCtx =
+          PTransformRunnerFactoryTestContext.builder(
+                  TEST_TRANSFORM_ID, findParDoProducing(multiProto, mainOutId))
+              .processBundleInstructionId("75")
+              .components(multiProto.getComponents())
+              .build();
+      multiCtx.addPCollectionConsumer(
+          mainOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      multiCtx.addPCollectionConsumer(
+          extraOutId, (FnDataReceiver) new OutputFnDataReceiver(new ArrayList<>()));
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(multiCtx);
+      assertThat(multiCtx.getFinishBundleFunctions(), hasSize(1));
     }
 
     @Test
