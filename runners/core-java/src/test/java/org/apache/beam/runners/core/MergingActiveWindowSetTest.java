@@ -19,8 +19,11 @@ package org.apache.beam.runners.core;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -246,5 +249,26 @@ public class MergingActiveWindowSetTest {
 
     // For then on we are back to the eager case.
     assertEquals(ImmutableSet.of(window(1, 10)), set.readStateAddresses(window(1, 12)));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testLazyLoadPrefetchesAndSkipsReadWhenUnused() {
+    StateInternals mockState = mock(StateInternals.class);
+    org.apache.beam.sdk.state.ValueState<Map<IntervalWindow, java.util.Set<IntervalWindow>>>
+        treeState = mock(org.apache.beam.sdk.state.ValueState.class);
+    when(mockState.state(any(), any())).thenReturn((org.apache.beam.sdk.state.State) treeState);
+
+    MergingActiveWindowSet<IntervalWindow> lazy = new MergingActiveWindowSet<>(windowFn, mockState);
+    verify(treeState).readLater();
+    verify(treeState, never()).read();
+
+    lazy.persist();
+    verify(treeState, never()).read();
+    verify(treeState, never()).clear();
+    verify(treeState, never()).write(any());
+
+    lazy.isActive(window(1, 10));
+    verify(treeState).read();
   }
 }
