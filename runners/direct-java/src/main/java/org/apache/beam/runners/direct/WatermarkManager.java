@@ -1073,20 +1073,18 @@ class WatermarkManager<ExecutableT extends @NonNull Object, CollectionT extends 
   /**
    * Updates the watermarks of a executable with one or more inputs.
    *
-   * <p>Each executable has two monotonically increasing watermarks: the input watermark, which can,
-   * at any time, be updated to equal:
+   * <p>Each executable has two monotonically increasing watermarks. The input watermark can, at any
+   * time, be updated to equal:
    *
    * <pre>
    * MAX(CurrentInputWatermark, MIN(PendingElements, InputPCollectionWatermarks))
    * </pre>
    *
-   * and the output watermark, which can, at any time, be updated to equal:
+   * <p>The output watermark can, at any time, be updated to equal:
    *
    * <pre>
    * MAX(CurrentOutputWatermark, MIN(InputWatermark, WatermarkHolds))
    * </pre>
-   *
-   * .
    *
    * <p>Updates to watermarks may not be immediately visible.
    *
