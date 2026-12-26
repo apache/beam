@@ -80,7 +80,6 @@ import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverride;
-import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
 import org.apache.beam.sdk.schemas.SchemaRegistry;
@@ -113,7 +112,7 @@ import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimators.WallTim
 import org.apache.beam.sdk.util.InstanceBuilder;
 import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.construction.PTransformMatchers;
-import org.apache.beam.sdk.util.construction.ReplacementOutputs;
+import org.apache.beam.sdk.util.construction.SingleInputOutputOverrideFactory;
 import org.apache.beam.sdk.util.construction.TransformUpgrader;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
@@ -1838,7 +1837,7 @@ public class KafkaIO {
             new KafkaReadOverrideFactory<>());
 
     private static class KafkaReadOverrideFactory<K, V>
-        implements PTransformOverrideFactory<
+        extends SingleInputOutputOverrideFactory<
             PBegin, PCollection<KafkaRecord<K, V>>, ReadFromKafkaViaSDF<K, V>> {
 
       @Override
@@ -1859,12 +1858,6 @@ public class KafkaIO {
                   + e.getConflictingProperties()
                   + ". For example if you are using Dataflow then consider using Dataflow Runner v2.");
         }
-      }
-
-      @Override
-      public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-          Map<TupleTag<?>, PCollection<?>> outputs, PCollection<KafkaRecord<K, V>> newOutput) {
-        return ReplacementOutputs.singleton(outputs, newOutput);
       }
     }
 
