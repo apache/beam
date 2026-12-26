@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.beam.model.pipeline.v1.RunnerApi;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
@@ -34,6 +36,9 @@ import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableFunction;
+import org.apache.beam.sdk.util.construction.PTransformTranslation;
+import org.apache.beam.sdk.util.construction.ParDoTranslation;
+import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.kafka.clients.consumer.Consumer;
@@ -186,6 +191,41 @@ public class KafkaCommitOffsetTest {
     expectedOffsets.put(d3.getTopicPartition(), 31L);
     expectedOffsets.put(d4.getTopicPartition(), 41L);
     Assert.assertEquals(expectedOffsets, COMPOSITE_CONSUMER_BOOTSTRAP.commitOffsets);
+  }
+
+  @Test
+  public void testOnlyCommitOffsetDoFnRequiresStableInput() throws Exception {
+    ReadSourceDescriptors<String, String> descriptors =
+        ReadSourceDescriptors.<String, String>read()
+            .withBootstrapServers("bootstrap_server")
+            .withConsumerConfigUpdates(configMap);
+    // The pipeline is only translated, not run.
+    Pipeline p = Pipeline.create();
+    p.apply(
+            Create.empty(
+                KvCoder.of(
+                    p.getCoderRegistry().getCoder(KafkaSourceDescriptor.class),
+                    KafkaRecordCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))))
+        .apply(new KafkaCommitOffset<>(descriptors, false));
+
+    List<String> doFns = new ArrayList<>();
+    List<String> stableInputDoFns = new ArrayList<>();
+    for (RunnerApi.PTransform transform :
+        PipelineTranslation.toProto(p).getComponents().getTransformsMap().values()) {
+      if (PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(transform.getSpec().getUrn())) {
+        RunnerApi.ParDoPayload payload =
+            RunnerApi.ParDoPayload.parseFrom(transform.getSpec().getPayload());
+        String doFn = ParDoTranslation.getDoFn(payload).getClass().getSimpleName();
+        doFns.add(doFn);
+        if (payload.getRequiresStableInput()) {
+          stableInputDoFns.add(doFn);
+        }
+      }
+    }
+
+    // MaxOffsetFn has no side effects. Only the DoFn that commits to Kafka needs stable input.
+    Assert.assertTrue(doFns.contains("MaxOffsetFn"));
+    Assert.assertEquals(ImmutableList.of("CommitOffsetDoFn"), stableInputDoFns);
   }
 
   @Test
