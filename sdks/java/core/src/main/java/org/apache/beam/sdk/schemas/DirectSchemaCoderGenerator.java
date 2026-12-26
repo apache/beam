@@ -21,6 +21,7 @@ import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -40,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.asm.AsmVisitorWrapper;
+import net.bytebuddy.description.modifier.Visibility;
 import net.bytebuddy.dynamic.ClassFileLocator;
 import net.bytebuddy.dynamic.DynamicType;
 import net.bytebuddy.dynamic.scaffold.InstrumentedType;
@@ -93,12 +95,17 @@ import org.slf4j.LoggerFactory;
  * format.
  *
  * <p>For schemas with {@code 1 <= fieldCount <= 64}, emits straight-line single-method encode,
- * decode, and byte-size implementations. On any unsupported type, annotation, access restriction,
- * or schema count above {@code 64}, {@link #tryGenerate} returns {@code null} and {@link
- * SchemaCoder} falls back cleanly to {@code RowCoderGenerator}. On schema evolution ({@code
- * streamFieldCount != fieldCount}, or an oversized null bitmap), the generated coder delegates the
+ * decode, and byte-size implementations. For wider schemas ({@code 65 <= fieldCount <= 512}), emits
+ * chunked 32-field private helper methods on the same generated coder class so every method stays
+ * well below HotSpot C2's 8KB {@code HugeMethodLimit} while still bypassing intermediate {@link
+ * Row} allocations. On any unsupported type, annotation, access restriction, or schema count above
+ * {@code 512}, {@link #tryGenerate} returns {@code null} and {@link SchemaCoder} falls back cleanly
+ * to {@code RowCoderGenerator}. On schema evolution ({@code streamFieldCount != fieldCount}, or an
+ * oversized null bitmap on the {@code <= 64} single-method path), the generated coder delegates the
  * remainder of the stream to {@link RowCoderGenerator#decodeAfterFieldCount} or {@link
- * RowCoderGenerator#decodeAfterNullByteLen}.
+ * RowCoderGenerator#decodeAfterNullByteLen}; nullable chunked wide decoders handle arbitrary {@code
+ * nullByteLen} directly via {@link RowWireCodec#readNullBytes} (non-nullable chunked decoders
+ * delegate {@code nullByteLen > 0} to {@link RowCoderGenerator#decodeAfterNullByteLen}).
  */
 @Internal
 @SuppressWarnings({"nullness", "rawtypes"})
@@ -106,12 +113,33 @@ public final class DirectSchemaCoderGenerator {
   private static final Logger LOG = LoggerFactory.getLogger(DirectSchemaCoderGenerator.class);
   private static final int MAX_DIRECT_FIELDS = 64;
   private static final int MAX_COMMIT_ATTEMPTS = 8;
+  // Chunked wide encode writes the null header + 4-byte-aligned chunk masks directly into the
+  // 512-byte ScratchPool buffer (VarInt(count) + VarInt(maxBitmapBytes) + ceil(count / 32) * 4 <=
+  // 512).
+  private static final int MAX_CHUNKED_DIRECT_FIELDS = 512;
+  private static final int DIRECT_CHUNK_SIZE = 32;
   private static final int MAX_CLASSES_PER_TYPE = 32;
+
+  static {
+    int maxBitmapBytes = (MAX_CHUNKED_DIRECT_FIELDS + 7) >>> 3;
+    int maxChunkBitmapBytes =
+        ((MAX_CHUNKED_DIRECT_FIELDS + DIRECT_CHUNK_SIZE - 1) / DIRECT_CHUNK_SIZE) * Integer.BYTES;
+    int maxHeaderBytes =
+        VarInt.getLength(MAX_CHUNKED_DIRECT_FIELDS) + VarInt.getLength(maxBitmapBytes);
+    if (maxHeaderBytes + maxChunkBitmapBytes > 512) {
+      throw new AssertionError(
+          "MAX_CHUNKED_DIRECT_FIELDS exceeds 512-byte in-place null header buffer limit");
+    }
+  }
 
   private static final String WIRE_CODEC = "org/apache/beam/sdk/coders/RowWireCodec";
   private static final String SCRATCH_POOL = "org/apache/beam/sdk/coders/RowWireCodec$ScratchPool";
   private static final String SCRATCH_POOL_DESC =
       "Lorg/apache/beam/sdk/coders/RowWireCodec$ScratchPool;";
+  private static final String REF_SCRATCH_POOL =
+      "org/apache/beam/sdk/coders/RowWireCodec$RefScratchPool";
+  private static final String REF_SCRATCH_POOL_DESC =
+      "Lorg/apache/beam/sdk/coders/RowWireCodec$RefScratchPool;";
   private static final String BASE_TYPE = Type.getInternalName(DirectSchemaCoderBase.class);
   private static final String GEN_TYPE = Type.getInternalName(DirectSchemaCoderGenerator.class);
   private static final String CODER_TYPE = "org/apache/beam/sdk/coders/Coder";
@@ -509,7 +537,7 @@ public final class DirectSchemaCoderGenerator {
       Set<Class<?>> visited,
       List<RowCoderGenerator.EncodingPositionSnapshot> pendingSnapshots) {
     int fieldCount = schema.getFieldCount();
-    if (fieldCount < 1 || fieldCount > MAX_DIRECT_FIELDS) {
+    if (fieldCount < 1 || fieldCount > MAX_CHUNKED_DIRECT_FIELDS) {
       return null;
     }
     if (schema.getUUID() == null) {
@@ -1036,6 +1064,10 @@ public final class DirectSchemaCoderGenerator {
       FieldSpec[] specsByEncPos,
       boolean staticEncoding,
       boolean hasNullableFields) {
+    if (specsByEncPos.length > MAX_DIRECT_FIELDS) {
+      return generateChunkedCoderClass(
+          targetClass, specsByEncPos, staticEncoding, hasNullableFields);
+    }
     DynamicType.Builder<DirectSchemaCoderBase> builder =
         BYTE_BUDDY
             .with(new InjectPackageStrategy(targetClass))
@@ -1051,6 +1083,175 @@ public final class DirectSchemaCoderGenerator {
                     .and(ElementMatchers.takesArguments(2)))
             .intercept(
                 new ByteSizeImpl(targetClass, specsByEncPos, staticEncoding, hasNullableFields));
+
+    ClassLoader targetLoader = ReflectHelpers.findClassLoader(targetClass.getClassLoader());
+    TypePool typePool =
+        TypePool.Default.of(
+            new ClassFileLocator.Compound(
+                ClassFileLocator.ForClassLoader.of(targetLoader),
+                ClassFileLocator.ForClassLoader.of(
+                    DirectSchemaCoderGenerator.class.getClassLoader())));
+    return builder
+        .visit(new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES))
+        .make(typePool)
+        .load(targetLoader, getClassLoadingStrategy(targetClass))
+        .getLoaded();
+  }
+
+  private static boolean kindHasDynamicByteSize(FieldKind kind) {
+    switch (kind) {
+      case PRIM_BYTE:
+      case PRIM_BOOL:
+      case PRIM_SHORT:
+      case PRIM_FLOAT:
+      case PRIM_DOUBLE:
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  private static Class<? extends DirectSchemaCoderBase> generateChunkedCoderClass(
+      Class<?> targetClass,
+      FieldSpec[] specsByEncPos,
+      boolean staticEncoding,
+      boolean hasNullableFields) {
+    int count = specsByEncPos.length;
+    int chunkCount = (count + DIRECT_CHUNK_SIZE - 1) / DIRECT_CHUNK_SIZE;
+    boolean isPojo = specsByEncPos[0].isPojo();
+    boolean nullableHeader = hasNullableFields && !staticEncoding;
+    boolean needsScratch = needsScratchForDecode(specsByEncPos);
+
+    int[] refSlotByPos = new int[count];
+    int refCount = 0;
+    boolean[] chunkHasRefs = new boolean[chunkCount];
+    boolean[] chunkHasNullable = new boolean[chunkCount];
+    boolean[] chunkNeedsByteSize = new boolean[chunkCount];
+    for (int c = 0; c < chunkCount; c++) {
+      int start = c * DIRECT_CHUNK_SIZE;
+      int end = Math.min(start + DIRECT_CHUNK_SIZE, count);
+      for (int pos = start; pos < end; pos++) {
+        FieldSpec spec = specsByEncPos[pos];
+        if (!spec.kind.isPrimitive()) {
+          refSlotByPos[pos] = refCount++;
+          chunkHasRefs[c] = true;
+        } else {
+          refSlotByPos[pos] = -1;
+        }
+        if (spec.nullable) {
+          chunkHasNullable[c] = true;
+        }
+        if (kindHasDynamicByteSize(spec.kind)) {
+          chunkNeedsByteSize[c] = true;
+        }
+      }
+    }
+
+    DynamicType.Builder<DirectSchemaCoderBase> builder =
+        BYTE_BUDDY
+            .with(new InjectPackageStrategy(targetClass))
+            .subclass(DirectSchemaCoderBase.class);
+
+    for (int c = 0; c < chunkCount; c++) {
+      int start = c * DIRECT_CHUNK_SIZE;
+      int end = Math.min(start + DIRECT_CHUNK_SIZE, count);
+      if (nullableHeader && !isPojo) {
+        if (chunkHasRefs[c]) {
+          builder =
+              builder
+                  .defineMethod("nullScanBeanC" + c, int.class, Visibility.PRIVATE)
+                  .withParameters(targetClass, Object[].class)
+                  .intercept(new NullScanChunkImpl(specsByEncPos, start, end, true, refSlotByPos))
+                  .defineMethod("encBeanC" + c, int.class, Visibility.PRIVATE)
+                  .withParameters(
+                      targetClass, Object[].class, OutputStream.class, byte[].class, int.class)
+                  .throwing(IOException.class)
+                  .intercept(new EncodeChunkImpl(specsByEncPos, start, end, true, refSlotByPos));
+        } else {
+          builder =
+              builder
+                  .defineMethod("encC" + c, int.class, Visibility.PRIVATE)
+                  .withParameters(targetClass, OutputStream.class, byte[].class, int.class)
+                  .throwing(IOException.class)
+                  .intercept(new EncodeChunkImpl(specsByEncPos, start, end, false, refSlotByPos));
+        }
+      } else {
+        if (nullableHeader && chunkHasRefs[c]) {
+          builder =
+              builder
+                  .defineMethod("nullScanC" + c, int.class, Visibility.PRIVATE)
+                  .withParameters(targetClass)
+                  .intercept(new NullScanChunkImpl(specsByEncPos, start, end, false, refSlotByPos));
+        }
+        builder =
+            builder
+                .defineMethod("encC" + c, int.class, Visibility.PRIVATE)
+                .withParameters(targetClass, OutputStream.class, byte[].class, int.class)
+                .throwing(IOException.class)
+                .intercept(new EncodeChunkImpl(specsByEncPos, start, end, false, refSlotByPos));
+      }
+
+      builder =
+          builder
+              .defineMethod("decNoNullC" + c, void.class, Visibility.PRIVATE)
+              .withParameters(targetClass, InputStream.class, byte[].class)
+              .throwing(IOException.class)
+              .intercept(new DecodeChunkImpl(specsByEncPos, start, end, false));
+      if (nullableHeader) {
+        builder =
+            builder
+                .defineMethod("decNullC" + c, void.class, Visibility.PRIVATE)
+                .withParameters(targetClass, InputStream.class, byte[].class, int.class)
+                .throwing(IOException.class)
+                .intercept(new DecodeChunkImpl(specsByEncPos, start, end, true));
+      }
+
+      if (chunkNeedsByteSize[c]) {
+        builder =
+            builder
+                .defineMethod("sizeC" + c, long.class, Visibility.PRIVATE)
+                .withParameters(targetClass, ElementByteSizeObserver.class)
+                .throwing(Exception.class)
+                .intercept(
+                    new ByteSizeChunkImpl(
+                        specsByEncPos, start, end, !staticEncoding && chunkHasNullable[c]));
+      }
+    }
+
+    builder =
+        builder
+            .method(ElementMatchers.named("encode").and(ElementMatchers.takesArguments(2)))
+            .intercept(
+                new ChunkedEncodeImpl(
+                    targetClass,
+                    count,
+                    chunkCount,
+                    staticEncoding,
+                    hasNullableFields,
+                    isPojo,
+                    refCount,
+                    chunkHasRefs))
+            .method(ElementMatchers.named("decode").and(ElementMatchers.takesArguments(1)))
+            .intercept(
+                new ChunkedDecodeImpl(
+                    targetClass,
+                    count,
+                    chunkCount,
+                    staticEncoding,
+                    hasNullableFields,
+                    needsScratch))
+            .method(
+                ElementMatchers.named("registerByteSizeObserver")
+                    .and(ElementMatchers.takesArguments(2)))
+            .intercept(
+                new ChunkedByteSizeImpl(
+                    targetClass,
+                    specsByEncPos,
+                    chunkCount,
+                    staticEncoding,
+                    hasNullableFields,
+                    chunkNeedsByteSize,
+                    chunkHasNullable));
 
     ClassLoader targetLoader = ReflectHelpers.findClassLoader(targetClass.getClassLoader());
     TypePool typePool =
@@ -2674,6 +2875,1002 @@ public final class DirectSchemaCoderGenerator {
           false);
       mv.visitInsn(Opcodes.LADD);
       mv.visitVarInsn(Opcodes.LSTORE, totalSlot);
+    }
+  }
+
+  private static final class NullScanChunkImpl implements Implementation {
+    private final FieldSpec[] specs;
+    private final int start;
+    private final int end;
+    private final boolean storeBeanRefs;
+    private final int[] refSlotByPos;
+
+    NullScanChunkImpl(
+        FieldSpec[] specs, int start, int end, boolean storeBeanRefs, int[] refSlotByPos) {
+      this.specs = specs;
+      this.start = start;
+      this.end = end;
+      this.storeBeanRefs = storeBeanRefs;
+      this.refSlotByPos = refSlotByPos;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        // POJO slots: 0=this, 1=obj, 2=chunkMask, 3=tempRef
+        // Bean slots: 0=this, 1=obj, 2=refs, 3=chunkMask, 4=tempRef
+        int maskSlot = storeBeanRefs ? 3 : 2;
+        int tempSlot = storeBeanRefs ? 4 : 3;
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitVarInsn(Opcodes.ISTORE, maskSlot);
+        for (int pos = start; pos < end; pos++) {
+          FieldSpec spec = specs[pos];
+          if (spec.kind.isPrimitive()) {
+            continue;
+          }
+          emitReadMember(mv, 1, spec);
+          mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
+          if (storeBeanRefs) {
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            pushInt(mv, refSlotByPos[pos]);
+            mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
+            mv.visitInsn(Opcodes.AASTORE);
+          }
+          Label notNull = new Label();
+          mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
+          mv.visitJumpInsn(Opcodes.IFNONNULL, notNull);
+          if (!spec.nullable) {
+            emitThrowNullNonNullable(mv, spec.rowIndex);
+          } else {
+            mv.visitVarInsn(Opcodes.ILOAD, maskSlot);
+            pushInt(mv, 1 << (pos - start));
+            mv.visitInsn(Opcodes.IOR);
+            mv.visitVarInsn(Opcodes.ISTORE, maskSlot);
+          }
+          mv.visitLabel(notNull);
+        }
+        mv.visitVarInsn(Opcodes.ILOAD, maskSlot);
+        mv.visitInsn(Opcodes.IRETURN);
+        return new ByteCodeAppender.Size(4, tempSlot + 1);
+      };
+    }
+  }
+
+  private static final class EncodeChunkImpl implements Implementation {
+    private final FieldSpec[] specs;
+    private final int start;
+    private final int end;
+    private final boolean useBeanRefs;
+    private final int[] refSlotByPos;
+
+    EncodeChunkImpl(
+        FieldSpec[] specs, int start, int end, boolean useBeanRefs, int[] refSlotByPos) {
+      this.specs = specs;
+      this.start = start;
+      this.end = end;
+      this.useBeanRefs = useBeanRefs;
+      this.refSlotByPos = refSlotByPos;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        // Non-bean slots: 0=this, 1=obj, 2=out, 3=buf, 4=pos, 5=tempRef
+        // Bean slots:     0=this, 1=obj, 2=refs, 3=out, 4=buf, 5=pos, 6=tempRef
+        int outSlot = useBeanRefs ? 3 : 2;
+        int bufSlot = useBeanRefs ? 4 : 3;
+        int posSlot = useBeanRefs ? 5 : 4;
+        int tempSlot = useBeanRefs ? 6 : 5;
+        for (int pos = start; pos < end; pos++) {
+          FieldSpec spec = specs[pos];
+          if (spec.kind.isPrimitive()) {
+            emitPackPrimitive(mv, spec, 1, outSlot, bufSlot, posSlot);
+          } else if (useBeanRefs) {
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            pushInt(mv, refSlotByPos[pos]);
+            mv.visitInsn(Opcodes.AALOAD);
+            if (spec.javaType != Object.class) {
+              mv.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(spec.javaType));
+            }
+            mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
+            if (!spec.nullable) {
+              emitPackNonNullValue(mv, spec, tempSlot, outSlot, bufSlot, posSlot);
+            } else {
+              Label skip = new Label();
+              mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
+              mv.visitJumpInsn(Opcodes.IFNULL, skip);
+              emitPackNonNullValue(mv, spec, tempSlot, outSlot, bufSlot, posSlot);
+              mv.visitLabel(skip);
+            }
+          } else {
+            emitReadMember(mv, 1, spec);
+            mv.visitVarInsn(Opcodes.ASTORE, tempSlot);
+            if (spec.nullable) {
+              Label skip = new Label();
+              mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
+              mv.visitJumpInsn(Opcodes.IFNULL, skip);
+              emitPackNonNullValue(mv, spec, tempSlot, outSlot, bufSlot, posSlot);
+              mv.visitLabel(skip);
+            } else {
+              Label ok = new Label();
+              mv.visitVarInsn(Opcodes.ALOAD, tempSlot);
+              mv.visitJumpInsn(Opcodes.IFNONNULL, ok);
+              emitThrowNullNonNullable(mv, spec.rowIndex);
+              mv.visitLabel(ok);
+              emitPackNonNullValue(mv, spec, tempSlot, outSlot, bufSlot, posSlot);
+            }
+          }
+        }
+        mv.visitVarInsn(Opcodes.ILOAD, posSlot);
+        mv.visitInsn(Opcodes.IRETURN);
+        return new ByteCodeAppender.Size(8, tempSlot + 1);
+      };
+    }
+  }
+
+  private static final class ChunkedEncodeImpl implements Implementation {
+    private final Class<?> targetClass;
+    private final int count;
+    private final int chunkCount;
+    private final boolean staticEncoding;
+    private final boolean hasNullableFields;
+    private final boolean isPojo;
+    private final int refCount;
+    private final boolean[] chunkHasRefs;
+
+    ChunkedEncodeImpl(
+        Class<?> targetClass,
+        int count,
+        int chunkCount,
+        boolean staticEncoding,
+        boolean hasNullableFields,
+        boolean isPojo,
+        int refCount,
+        boolean[] chunkHasRefs) {
+      this.targetClass = targetClass;
+      this.count = count;
+      this.chunkCount = chunkCount;
+      this.staticEncoding = staticEncoding;
+      this.hasNullableFields = hasNullableFields;
+      this.isPojo = isPojo;
+      this.refCount = refCount;
+      this.chunkHasRefs = chunkHasRefs;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        String ownerInternal = target.getInstrumentedType().getInternalName();
+        String targetInternal = Type.getInternalName(targetClass);
+        String targetDesc = Type.getDescriptor(targetClass);
+        // Slots: 0=this, 1=rawValue, 2=out, 3=obj
+        emitNonNullArgCheck(mv, targetClass);
+
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, targetInternal);
+        mv.visitVarInsn(Opcodes.ASTORE, 3);
+
+        boolean nullableHeader = hasNullableFields && !staticEncoding;
+        if (!nullableHeader) {
+          // Slots: 4=pool, 5=buf, 6=pos, 7=ex
+          String encDesc = "(" + targetDesc + OUT_DESC + "[BI)I";
+          Label tryStart = new Label();
+          Label tryEnd = new Label();
+          Label catchHandler = new Label();
+          mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "scratchPool", "()" + SCRATCH_POOL_DESC, false);
+          mv.visitVarInsn(Opcodes.ASTORE, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 5);
+
+          mv.visitLabel(tryStart);
+          mv.visitInsn(Opcodes.ICONST_0);
+          mv.visitVarInsn(Opcodes.ISTORE, 6);
+          if (!staticEncoding) {
+            pushInt(mv, count);
+            mv.visitInsn(Opcodes.LCONST_0);
+            emitPackCall(mv, "packHeader", "(IJ" + PACK_SUFFIX, 5, 6, 2);
+          }
+          for (int c = 0; c < chunkCount; c++) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ILOAD, 6);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerInternal, "encC" + c, encDesc, false);
+            mv.visitVarInsn(Opcodes.ISTORE, 6);
+          }
+          emitFlush(mv, 5, 6, 2);
+          mv.visitLabel(tryEnd);
+
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitInsn(Opcodes.RETURN);
+
+          mv.visitLabel(catchHandler);
+          mv.visitVarInsn(Opcodes.ASTORE, 7);
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 7);
+          mv.visitInsn(Opcodes.ATHROW);
+          return new ByteCodeAppender.Size(6, 8);
+        }
+
+        // Nullable wide encode (single ScratchPool buffer + optional RefScratchPool for beans):
+        // Slots: 4=pool, 5=buf, 6=pos, 7=highestNullByteLen, 8=chunkMask
+        //        If useRefs: 9=refPool, 10=refs, 11=ex; else 9=ex
+        boolean useRefs = !isPojo && refCount > 0;
+        int exSlot = useRefs ? 11 : 9;
+        int hdrLen = VarInt.getLength(count) + VarInt.getLength((count + 7) >>> 3);
+
+        Label tryStart = new Label();
+        Label tryEnd = new Label();
+        Label catchHandler = new Label();
+        Label tryRefStart = new Label();
+        Label tryRefEnd = new Label();
+        Label catchBufOnly = new Label();
+        if (useRefs) {
+          mv.visitTryCatchBlock(tryRefStart, tryRefEnd, catchBufOnly, null);
+        }
+        mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC, WIRE_CODEC, "scratchPool", "()" + SCRATCH_POOL_DESC, false);
+        mv.visitVarInsn(Opcodes.ASTORE, 4);
+        mv.visitVarInsn(Opcodes.ALOAD, 4);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+        mv.visitVarInsn(Opcodes.ASTORE, 5);
+
+        if (useRefs) {
+          mv.visitLabel(tryRefStart);
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC,
+              WIRE_CODEC,
+              "refScratchPool",
+              "()" + REF_SCRATCH_POOL_DESC,
+              false);
+          mv.visitVarInsn(Opcodes.ASTORE, 9);
+          mv.visitVarInsn(Opcodes.ALOAD, 9);
+          pushInt(mv, refCount);
+          mv.visitMethodInsn(
+              Opcodes.INVOKEVIRTUAL, REF_SCRATCH_POOL, "acquire", "(I)[Ljava/lang/Object;", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 10);
+          mv.visitLabel(tryRefEnd);
+        }
+
+        mv.visitLabel(tryStart);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitVarInsn(Opcodes.ISTORE, 7);
+
+        String beanScanDesc = "(" + targetDesc + "[Ljava/lang/Object;)I";
+        String pojoScanDesc = "(" + targetDesc + ")I";
+        for (int c = 0; c < chunkCount; c++) {
+          if (chunkHasRefs[c]) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            if (useRefs) {
+              mv.visitVarInsn(Opcodes.ALOAD, 10);
+              mv.visitMethodInsn(
+                  Opcodes.INVOKESPECIAL, ownerInternal, "nullScanBeanC" + c, beanScanDesc, false);
+            } else {
+              mv.visitMethodInsn(
+                  Opcodes.INVOKESPECIAL, ownerInternal, "nullScanC" + c, pojoScanDesc, false);
+            }
+            mv.visitVarInsn(Opcodes.ISTORE, 8);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            pushInt(mv, hdrLen);
+            pushInt(mv, c);
+            mv.visitVarInsn(Opcodes.ILOAD, 8);
+            mv.visitVarInsn(Opcodes.ILOAD, 7);
+          } else {
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            pushInt(mv, hdrLen);
+            pushInt(mv, c);
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitVarInsn(Opcodes.ILOAD, 7);
+          }
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "putChunkNullMask32", "([BIIII)I", false);
+          mv.visitVarInsn(Opcodes.ISTORE, 7);
+        }
+
+        // Patch VarInt(count) + VarInt(nullByteLen) in-place at buf[0..hdrLen).
+        mv.visitVarInsn(Opcodes.ALOAD, 5);
+        pushInt(mv, count);
+        mv.visitVarInsn(Opcodes.ILOAD, 7);
+        pushInt(mv, hdrLen);
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC, WIRE_CODEC, "patchWideNullHeaderPrefix", "([BIII)I", false);
+        mv.visitVarInsn(Opcodes.ISTORE, 6);
+
+        String beanEncDesc = "(" + targetDesc + "[Ljava/lang/Object;" + OUT_DESC + "[BI)I";
+        String pojoEncDesc = "(" + targetDesc + OUT_DESC + "[BI)I";
+        for (int c = 0; c < chunkCount; c++) {
+          mv.visitVarInsn(Opcodes.ALOAD, 0);
+          mv.visitVarInsn(Opcodes.ALOAD, 3);
+          if (useRefs && chunkHasRefs[c]) {
+            mv.visitVarInsn(Opcodes.ALOAD, 10);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ILOAD, 6);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "encBeanC" + c, beanEncDesc, false);
+          } else {
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ILOAD, 6);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "encC" + c, pojoEncDesc, false);
+          }
+          mv.visitVarInsn(Opcodes.ISTORE, 6);
+        }
+        emitFlush(mv, 5, 6, 2);
+        mv.visitLabel(tryEnd);
+
+        mv.visitVarInsn(Opcodes.ALOAD, 4);
+        mv.visitVarInsn(Opcodes.ALOAD, 5);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+        if (useRefs) {
+          mv.visitVarInsn(Opcodes.ALOAD, 9);
+          mv.visitVarInsn(Opcodes.ALOAD, 10);
+          pushInt(mv, refCount);
+          mv.visitMethodInsn(
+              Opcodes.INVOKEVIRTUAL, REF_SCRATCH_POOL, "release", "([Ljava/lang/Object;I)V", false);
+        }
+        mv.visitInsn(Opcodes.RETURN);
+
+        mv.visitLabel(catchHandler);
+        mv.visitVarInsn(Opcodes.ASTORE, exSlot);
+        mv.visitVarInsn(Opcodes.ALOAD, 4);
+        mv.visitVarInsn(Opcodes.ALOAD, 5);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+        if (useRefs) {
+          mv.visitVarInsn(Opcodes.ALOAD, 9);
+          mv.visitVarInsn(Opcodes.ALOAD, 10);
+          pushInt(mv, refCount);
+          mv.visitMethodInsn(
+              Opcodes.INVOKEVIRTUAL, REF_SCRATCH_POOL, "release", "([Ljava/lang/Object;I)V", false);
+        }
+        mv.visitVarInsn(Opcodes.ALOAD, exSlot);
+        mv.visitInsn(Opcodes.ATHROW);
+
+        if (useRefs) {
+          mv.visitLabel(catchBufOnly);
+          mv.visitVarInsn(Opcodes.ASTORE, exSlot);
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, exSlot);
+          mv.visitInsn(Opcodes.ATHROW);
+        }
+        return new ByteCodeAppender.Size(7, exSlot + 1);
+      };
+    }
+  }
+
+  private static final class DecodeChunkImpl implements Implementation {
+    private final FieldSpec[] specs;
+    private final int start;
+    private final int end;
+    private final boolean nullable;
+
+    DecodeChunkImpl(FieldSpec[] specs, int start, int end, boolean nullable) {
+      this.specs = specs;
+      this.start = start;
+      this.end = end;
+      this.nullable = nullable;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        // Instance slots: 0=this, 1=obj, 2=in, 3=buf [, 4=chunkMask]
+        if (nullable) {
+          for (int pos = start; pos < end; pos++) {
+            int bit = pos - start;
+            FieldSpec spec = specs[pos];
+            Label isNull = new Label();
+            Label after = new Label();
+            mv.visitVarInsn(Opcodes.ILOAD, 4);
+            pushInt(mv, 1 << bit);
+            mv.visitInsn(Opcodes.IAND);
+            mv.visitJumpInsn(Opcodes.IFNE, isNull);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            emitReadValueForDecode(mv, spec, 2, 3);
+            emitWriteMember(mv, spec);
+            mv.visitJumpInsn(Opcodes.GOTO, after);
+            mv.visitLabel(isNull);
+            if (spec.kind.isPrimitive()) {
+              mv.visitLdcInsn(spec.schemaFieldName);
+              mv.visitMethodInsn(
+                  Opcodes.INVOKESTATIC,
+                  BASE_TYPE,
+                  "nullPrimitive",
+                  "(Ljava/lang/String;)Ljava/lang/NullPointerException;",
+                  false);
+              mv.visitInsn(Opcodes.ATHROW);
+            } else {
+              // Explicitly write null to overwrite any non-null default field initializer in ctor.
+              mv.visitVarInsn(Opcodes.ALOAD, 1);
+              mv.visitInsn(Opcodes.ACONST_NULL);
+              emitWriteMember(mv, spec);
+            }
+            mv.visitLabel(after);
+          }
+          mv.visitInsn(Opcodes.RETURN);
+          return new ByteCodeAppender.Size(6, 5);
+        }
+
+        for (int pos = start; pos < end; pos++) {
+          mv.visitVarInsn(Opcodes.ALOAD, 1);
+          emitReadValueForDecode(mv, specs[pos], 2, 3);
+          emitWriteMember(mv, specs[pos]);
+        }
+        mv.visitInsn(Opcodes.RETURN);
+        return new ByteCodeAppender.Size(6, 4);
+      };
+    }
+  }
+
+  private static final class ChunkedDecodeImpl implements Implementation {
+    private final Class<?> targetClass;
+    private final int count;
+    private final int chunkCount;
+    private final boolean staticEncoding;
+    private final boolean hasNullableFields;
+    private final boolean needsScratch;
+
+    ChunkedDecodeImpl(
+        Class<?> targetClass,
+        int count,
+        int chunkCount,
+        boolean staticEncoding,
+        boolean hasNullableFields,
+        boolean needsScratch) {
+      this.targetClass = targetClass;
+      this.count = count;
+      this.chunkCount = chunkCount;
+      this.staticEncoding = staticEncoding;
+      this.hasNullableFields = hasNullableFields;
+      this.needsScratch = needsScratch;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        String ownerInternal = target.getInstrumentedType().getInternalName();
+        String targetInternal = Type.getInternalName(targetClass);
+        String targetDesc = Type.getDescriptor(targetClass);
+        String noNullDesc = "(" + targetDesc + IN_DESC + "[B)V";
+        String nullDesc = "(" + targetDesc + IN_DESC + "[BI)V";
+
+        if (staticEncoding) {
+          if (!needsScratch) {
+            // Slots: 0=this, 1=in, 2=res
+            emitNewTarget(mv, targetInternal, 2);
+            for (int c = 0; c < chunkCount; c++) {
+              mv.visitVarInsn(Opcodes.ALOAD, 0);
+              mv.visitVarInsn(Opcodes.ALOAD, 2);
+              mv.visitVarInsn(Opcodes.ALOAD, 1);
+              mv.visitInsn(Opcodes.ACONST_NULL);
+              mv.visitMethodInsn(
+                  Opcodes.INVOKESPECIAL, ownerInternal, "decNoNullC" + c, noNullDesc, false);
+            }
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitInsn(Opcodes.ARETURN);
+            return new ByteCodeAppender.Size(5, 3);
+          }
+          // Slots: 0=this, 1=in, 2=res, 3=pool, 4=buf, 5=ex
+          Label tryStart = new Label();
+          Label tryEnd = new Label();
+          Label catchHandler = new Label();
+          mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "scratchPool", "()" + SCRATCH_POOL_DESC, false);
+          mv.visitVarInsn(Opcodes.ASTORE, 3);
+          mv.visitVarInsn(Opcodes.ALOAD, 3);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 4);
+
+          mv.visitLabel(tryStart);
+          emitNewTarget(mv, targetInternal, 2);
+          for (int c = 0; c < chunkCount; c++) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 4);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "decNoNullC" + c, noNullDesc, false);
+          }
+          mv.visitLabel(tryEnd);
+
+          mv.visitVarInsn(Opcodes.ALOAD, 3);
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 2);
+          mv.visitInsn(Opcodes.ARETURN);
+
+          mv.visitLabel(catchHandler);
+          mv.visitVarInsn(Opcodes.ASTORE, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 3);
+          mv.visitVarInsn(Opcodes.ALOAD, 4);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitInsn(Opcodes.ATHROW);
+          return new ByteCodeAppender.Size(6, 6);
+        }
+
+        // Slots: 0=this, 1=in, 2=res, 3=streamFieldCount, 4=nullByteLen, 5=pool, 6=buf,
+        //        7=nullScratch, 8=nullBytes, 9=chunkMask, 10=ex
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC, WIRE_CODEC, "readVarInt", "(" + IN_DESC + ")I", false);
+        mv.visitVarInsn(Opcodes.ISTORE, 3);
+
+        Label matchingCount = new Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 3);
+        pushInt(mv, count);
+        mv.visitJumpInsn(Opcodes.IF_ICMPEQ, matchingCount);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ILOAD, 3);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(
+            Opcodes.INVOKEVIRTUAL,
+            BASE_TYPE,
+            "decodeEvolved",
+            "(I" + IN_DESC + ")Ljava/lang/Object;",
+            false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitLabel(matchingCount);
+
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC, WIRE_CODEC, "readVarInt", "(" + IN_DESC + ")I", false);
+        mv.visitVarInsn(Opcodes.ISTORE, 4);
+
+        Label badNullLen = new Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 4);
+        mv.visitJumpInsn(Opcodes.IFLT, badNullLen);
+
+        Label hasNulls = new Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 4);
+        mv.visitJumpInsn(Opcodes.IFNE, hasNulls);
+
+        // nullByteLen == 0 fast path: skip ScratchPool completely when !needsScratch.
+        if (!needsScratch) {
+          emitNewTarget(mv, targetInternal, 2);
+          for (int c = 0; c < chunkCount; c++) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitInsn(Opcodes.ACONST_NULL);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "decNoNullC" + c, noNullDesc, false);
+          }
+          mv.visitVarInsn(Opcodes.ALOAD, 2);
+          mv.visitInsn(Opcodes.ARETURN);
+        } else {
+          Label tryStart0 = new Label();
+          Label tryEnd0 = new Label();
+          Label catch0 = new Label();
+          mv.visitTryCatchBlock(tryStart0, tryEnd0, catch0, null);
+
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "scratchPool", "()" + SCRATCH_POOL_DESC, false);
+          mv.visitVarInsn(Opcodes.ASTORE, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 6);
+
+          mv.visitLabel(tryStart0);
+          emitNewTarget(mv, targetInternal, 2);
+          for (int c = 0; c < chunkCount; c++) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "decNoNullC" + c, noNullDesc, false);
+          }
+          mv.visitLabel(tryEnd0);
+
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 6);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 2);
+          mv.visitInsn(Opcodes.ARETURN);
+
+          mv.visitLabel(catch0);
+          mv.visitVarInsn(Opcodes.ASTORE, 10);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 6);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 10);
+          mv.visitInsn(Opcodes.ATHROW);
+        }
+
+        mv.visitLabel(hasNulls);
+        if (!hasNullableFields) {
+          mv.visitVarInsn(Opcodes.ALOAD, 0);
+          mv.visitVarInsn(Opcodes.ILOAD, 3);
+          mv.visitVarInsn(Opcodes.ILOAD, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 1);
+          mv.visitMethodInsn(
+              Opcodes.INVOKEVIRTUAL,
+              BASE_TYPE,
+              "decodeEvolvedAfterNullLen",
+              "(II" + IN_DESC + ")Ljava/lang/Object;",
+              false);
+          mv.visitInsn(Opcodes.ARETURN);
+        } else {
+          Label tryStart1 = new Label();
+          Label tryEnd1 = new Label();
+          Label catch1 = new Label();
+          Label tryBufAcqStart = new Label();
+          Label tryBufAcqEnd = new Label();
+          Label catchNullOnly = new Label();
+          if (needsScratch) {
+            mv.visitTryCatchBlock(tryBufAcqStart, tryBufAcqEnd, catchNullOnly, null);
+          }
+          mv.visitTryCatchBlock(tryStart1, tryEnd1, catch1, null);
+
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "scratchPool", "()" + SCRATCH_POOL_DESC, false);
+          mv.visitVarInsn(Opcodes.ASTORE, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 7);
+          if (needsScratch) {
+            mv.visitLabel(tryBufAcqStart);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "acquire", "()[B", false);
+            mv.visitVarInsn(Opcodes.ASTORE, 6);
+            mv.visitLabel(tryBufAcqEnd);
+          } else {
+            mv.visitInsn(Opcodes.ACONST_NULL);
+            mv.visitVarInsn(Opcodes.ASTORE, 6);
+          }
+
+          mv.visitLabel(tryStart1);
+          mv.visitVarInsn(Opcodes.ALOAD, 1);
+          mv.visitVarInsn(Opcodes.ILOAD, 4);
+          mv.visitVarInsn(Opcodes.ALOAD, 7);
+          mv.visitMethodInsn(
+              Opcodes.INVOKESTATIC, WIRE_CODEC, "readNullBytes", "(" + IN_DESC + "I[B)[B", false);
+          mv.visitVarInsn(Opcodes.ASTORE, 8);
+
+          emitNewTarget(mv, targetInternal, 2);
+          for (int c = 0; c < chunkCount; c++) {
+            Label chunkHasNulls = new Label();
+            Label nextChunk = new Label();
+            mv.visitVarInsn(Opcodes.ALOAD, 8);
+            mv.visitVarInsn(Opcodes.ILOAD, 4);
+            pushInt(mv, c);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESTATIC, WIRE_CODEC, "extractChunkNullMask32", "([BII)I", false);
+            mv.visitVarInsn(Opcodes.ISTORE, 9);
+            mv.visitVarInsn(Opcodes.ILOAD, 9);
+            mv.visitJumpInsn(Opcodes.IFNE, chunkHasNulls);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "decNoNullC" + c, noNullDesc, false);
+            mv.visitJumpInsn(Opcodes.GOTO, nextChunk);
+            mv.visitLabel(chunkHasNulls);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitVarInsn(Opcodes.ILOAD, 9);
+            mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL, ownerInternal, "decNullC" + c, nullDesc, false);
+            mv.visitLabel(nextChunk);
+          }
+          mv.visitLabel(tryEnd1);
+
+          if (needsScratch) {
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          }
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 7);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 2);
+          mv.visitInsn(Opcodes.ARETURN);
+
+          mv.visitLabel(catch1);
+          mv.visitVarInsn(Opcodes.ASTORE, 10);
+          if (needsScratch) {
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          }
+          mv.visitVarInsn(Opcodes.ALOAD, 5);
+          mv.visitVarInsn(Opcodes.ALOAD, 7);
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+          mv.visitVarInsn(Opcodes.ALOAD, 10);
+          mv.visitInsn(Opcodes.ATHROW);
+
+          if (needsScratch) {
+            mv.visitLabel(catchNullOnly);
+            mv.visitVarInsn(Opcodes.ASTORE, 10);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ALOAD, 7);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SCRATCH_POOL, "release", "([B)V", false);
+            mv.visitVarInsn(Opcodes.ALOAD, 10);
+            mv.visitInsn(Opcodes.ATHROW);
+          }
+        }
+
+        mv.visitLabel(badNullLen);
+        mv.visitVarInsn(Opcodes.ILOAD, 4);
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC,
+            BASE_TYPE,
+            "invalidNullBitmapLength",
+            "(I)Ljava/io/IOException;",
+            false);
+        mv.visitInsn(Opcodes.ATHROW);
+        return new ByteCodeAppender.Size(8, 11);
+      };
+    }
+  }
+
+  private static final class ByteSizeChunkImpl implements Implementation {
+    private final FieldSpec[] specs;
+    private final int start;
+    private final int end;
+    private final boolean trackNulls;
+
+    ByteSizeChunkImpl(FieldSpec[] specs, int start, int end, boolean trackNulls) {
+      this.specs = specs;
+      this.start = start;
+      this.end = end;
+      this.trackNulls = trackNulls;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        // Instance slots: 0=this, 1=obj, 2=observer, 3..4=chunkBytes, 5=tempRef [, 6=localNullTag]
+        // When trackNulls is true, returns (chunkBytes << 6) | localNullTag where localNullTag is
+        // 0 (no null in chunk) or 1..32 ((pos - start) + 1), eliminating any heap allocation.
+        mv.visitInsn(Opcodes.LCONST_0);
+        mv.visitVarInsn(Opcodes.LSTORE, 3);
+        if (trackNulls) {
+          mv.visitInsn(Opcodes.ICONST_0);
+          mv.visitVarInsn(Opcodes.ISTORE, 6);
+        }
+        for (int pos = start; pos < end; pos++) {
+          FieldSpec spec = specs[pos];
+          switch (spec.kind) {
+            case PRIM_BYTE:
+            case PRIM_BOOL:
+            case PRIM_SHORT:
+            case PRIM_FLOAT:
+            case PRIM_DOUBLE:
+              break;
+            case PRIM_INT:
+              mv.visitVarInsn(Opcodes.LLOAD, 3);
+              emitReadMember(mv, 1, spec);
+              mv.visitMethodInsn(Opcodes.INVOKESTATIC, VARINT_TYPE, "getLength", "(I)I", false);
+              mv.visitInsn(Opcodes.I2L);
+              mv.visitInsn(Opcodes.LADD);
+              mv.visitVarInsn(Opcodes.LSTORE, 3);
+              break;
+            case PRIM_LONG:
+              mv.visitVarInsn(Opcodes.LLOAD, 3);
+              emitReadMember(mv, 1, spec);
+              mv.visitMethodInsn(Opcodes.INVOKESTATIC, VARINT_TYPE, "getLength", "(J)I", false);
+              mv.visitInsn(Opcodes.I2L);
+              mv.visitInsn(Opcodes.LADD);
+              mv.visitVarInsn(Opcodes.LSTORE, 3);
+              break;
+            default:
+              emitReadMember(mv, 1, spec);
+              mv.visitVarInsn(Opcodes.ASTORE, 5);
+              Label notNull = new Label();
+              mv.visitVarInsn(Opcodes.ALOAD, 5);
+              mv.visitJumpInsn(Opcodes.IFNONNULL, notNull);
+              if (!spec.nullable) {
+                emitThrowNullNonNullable(mv, spec.rowIndex);
+                mv.visitLabel(notNull);
+                ByteSizeImpl.emitAddRefSize(mv, spec, 5, 3, 2);
+              } else {
+                Label after = new Label();
+                if (trackNulls) {
+                  pushInt(mv, (pos - start) + 1);
+                  mv.visitVarInsn(Opcodes.ISTORE, 6);
+                }
+                mv.visitJumpInsn(Opcodes.GOTO, after);
+                mv.visitLabel(notNull);
+                ByteSizeImpl.emitAddRefSize(mv, spec, 5, 3, 2);
+                mv.visitLabel(after);
+              }
+              break;
+          }
+        }
+        if (!trackNulls) {
+          mv.visitVarInsn(Opcodes.LLOAD, 3);
+          mv.visitInsn(Opcodes.LRETURN);
+          return new ByteCodeAppender.Size(6, 6);
+        }
+
+        // Overflow guard: if chunkBytes >= (1L << 57), flush directly to observer before packing.
+        Label fits = new Label();
+        mv.visitVarInsn(Opcodes.LLOAD, 3);
+        mv.visitLdcInsn(1L << 57);
+        mv.visitInsn(Opcodes.LCMP);
+        mv.visitJumpInsn(Opcodes.IFLT, fits);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitVarInsn(Opcodes.LLOAD, 3);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, OBSERVER_TYPE, "update", "(J)V", false);
+        mv.visitInsn(Opcodes.LCONST_0);
+        mv.visitVarInsn(Opcodes.LSTORE, 3);
+        mv.visitLabel(fits);
+
+        mv.visitVarInsn(Opcodes.LLOAD, 3);
+        pushInt(mv, 6);
+        mv.visitInsn(Opcodes.LSHL);
+        mv.visitVarInsn(Opcodes.ILOAD, 6);
+        mv.visitInsn(Opcodes.I2L);
+        mv.visitInsn(Opcodes.LOR);
+        mv.visitInsn(Opcodes.LRETURN);
+        return new ByteCodeAppender.Size(6, 7);
+      };
+    }
+  }
+
+  private static final class ChunkedByteSizeImpl implements Implementation {
+    private final Class<?> targetClass;
+    private final FieldSpec[] specs;
+    private final int chunkCount;
+    private final boolean staticEncoding;
+    private final boolean hasNullableFields;
+    private final boolean[] chunkNeedsByteSize;
+    private final boolean[] chunkHasNullable;
+
+    ChunkedByteSizeImpl(
+        Class<?> targetClass,
+        FieldSpec[] specs,
+        int chunkCount,
+        boolean staticEncoding,
+        boolean hasNullableFields,
+        boolean[] chunkNeedsByteSize,
+        boolean[] chunkHasNullable) {
+      this.targetClass = targetClass;
+      this.specs = specs;
+      this.chunkCount = chunkCount;
+      this.staticEncoding = staticEncoding;
+      this.hasNullableFields = hasNullableFields;
+      this.chunkNeedsByteSize = chunkNeedsByteSize;
+      this.chunkHasNullable = chunkHasNullable;
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(Target target) {
+      return (mv, context, method) -> {
+        String ownerInternal = target.getInstrumentedType().getInternalName();
+        String targetDesc = Type.getDescriptor(targetClass);
+        String chunkDesc = "(" + targetDesc + OBSERVER_DESC + ")J";
+        // Slots: 0=this, 1=rawValue, 2=observer, 3=obj, 4..5=total, 6=highestNull,
+        //        7..8=packed, 9=tag
+        emitNonNullArgCheck(mv, targetClass);
+
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(targetClass));
+        mv.visitVarInsn(Opcodes.ASTORE, 3);
+
+        long constBytes = computeFixedConstBytes(specs, staticEncoding, hasNullableFields);
+        mv.visitLdcInsn(constBytes);
+        mv.visitVarInsn(Opcodes.LSTORE, 4);
+
+        boolean trackNullsOverall = hasNullableFields && !staticEncoding;
+        if (trackNullsOverall) {
+          mv.visitInsn(Opcodes.ICONST_M1);
+          mv.visitVarInsn(Opcodes.ISTORE, 6);
+        }
+
+        for (int c = 0; c < chunkCount; c++) {
+          if (!chunkNeedsByteSize[c]) {
+            continue;
+          }
+          if (trackNullsOverall && chunkHasNullable[c]) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerInternal, "sizeC" + c, chunkDesc, false);
+            mv.visitVarInsn(Opcodes.LSTORE, 7);
+
+            mv.visitVarInsn(Opcodes.LLOAD, 4);
+            mv.visitVarInsn(Opcodes.LLOAD, 7);
+            pushInt(mv, 6);
+            mv.visitInsn(Opcodes.LUSHR);
+            mv.visitInsn(Opcodes.LADD);
+            mv.visitVarInsn(Opcodes.LSTORE, 4);
+
+            mv.visitVarInsn(Opcodes.LLOAD, 7);
+            mv.visitLdcInsn(0x3FL);
+            mv.visitInsn(Opcodes.LAND);
+            mv.visitInsn(Opcodes.L2I);
+            mv.visitVarInsn(Opcodes.ISTORE, 9);
+            Label noChunkNull = new Label();
+            mv.visitVarInsn(Opcodes.ILOAD, 9);
+            mv.visitJumpInsn(Opcodes.IFEQ, noChunkNull);
+            pushInt(mv, c * DIRECT_CHUNK_SIZE - 1);
+            mv.visitVarInsn(Opcodes.ILOAD, 9);
+            mv.visitInsn(Opcodes.IADD);
+            mv.visitVarInsn(Opcodes.ISTORE, 6);
+            mv.visitLabel(noChunkNull);
+          } else {
+            mv.visitVarInsn(Opcodes.LLOAD, 4);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerInternal, "sizeC" + c, chunkDesc, false);
+            mv.visitInsn(Opcodes.LADD);
+            mv.visitVarInsn(Opcodes.LSTORE, 4);
+          }
+        }
+
+        if (trackNullsOverall) {
+          mv.visitVarInsn(Opcodes.LLOAD, 4);
+          mv.visitVarInsn(Opcodes.ILOAD, 6);
+          mv.visitMethodInsn(Opcodes.INVOKESTATIC, WIRE_CODEC, "sizeOfNullMask", "(I)J", false);
+          mv.visitInsn(Opcodes.LADD);
+          mv.visitVarInsn(Opcodes.LSTORE, 4);
+        }
+
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitVarInsn(Opcodes.LLOAD, 4);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, OBSERVER_TYPE, "update", "(J)V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        return new ByteCodeAppender.Size(6, 10);
+      };
     }
   }
 }
