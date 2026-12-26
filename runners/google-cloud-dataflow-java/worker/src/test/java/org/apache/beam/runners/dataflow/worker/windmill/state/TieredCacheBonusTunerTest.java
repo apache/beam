@@ -1790,4 +1790,516 @@ public class TieredCacheBonusTunerTest {
       assertTrue(tuner.dueForClockCheck());
     }
   }
+
+  @Test
+  public void testSingleWindowRepeatedHitsCannotPassThreeSigma() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    // One sampled small window (cut == 0) hit repeatedly across work items and intervals. Because
+    // inclusion in the sample is per window rather than per work item, all repeated disagreements
+    // on this one window fall into a single variance bucket (z == 1.0 < 3.0) and cannot adopt.
+    long window = 5L;
+    assertEquals(0L, h.tuner.cutFor(window));
+    long held = h.unit / 10L;
+
+    // Seed and make the group proven, then repeatedly let plain LRU evict it while bonus shadows
+    // keep it, accumulating > 30 disagreements on the same single window.
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(window, held, held, READ_FETCHED, false);
+    for (int interval = 0; interval < 6; interval++) {
+      for (int rep = 0; rep < 6; rep++) {
+        // Churn enough large cells to push the group out of plain LRU while top bonus retains it.
+        for (long i = 0; i < h.budgetUnits + 4L; i++) {
+          h.tuner.beginWorkItem();
+          h.large(h.newWindow(), 1L, READ_FETCHED);
+        }
+        h.tuner.evictedGroup(window);
+        h.tuner.beginWorkItem();
+        h.tuner.accessGroup(window, held, held, READ_FETCHED, false);
+      }
+      h.endInterval();
+      assertEquals(
+          "Single sampled window must not pass 3-sigma on interval "
+              + interval
+              + ": "
+              + h.tuner.describe(),
+          0,
+          h.level());
+    }
+    // Confirm the saving itself was large (> 30 * 10 = 300 rounds), yet variance blocked adoption.
+    assertTrue(h.tuner.describe(), h.tuner.shadowRounds(0) - h.tuner.shadowRounds(TOP) > 250.0);
+  }
+
+  @Test
+  public void testLargeCellFlushWithCoLocatedGhostGroupDoesNotChargePhantomGroupMiss() {
+    long window = 5L;
+    long groupHeld = 300L;
+    long groupReadBytes = 10L;
+    for (ReadIndication flushRead : new ReadIndication[] {READ, READ_FETCHED}) {
+      Harness h = new Harness(SMALL_BUDGET, 0L);
+      assertEquals(0L, h.tuner.cutFor(window));
+      // Seed a proven small group and churn so plain LRU evicts the small group while keeping a
+      // freshly written large cell on the same window (top bonus keeps the small group and evicts
+      // the large cell once we churn again).
+      h.tuner.beginWorkItem();
+      h.tuner.accessGroup(window, groupHeld, groupHeld, READ_FETCHED, false);
+      // Push group out of plain LRU (shadows[0]), leaving it as a ghost there while live in TOP.
+      for (long i = 0; i < h.budgetUnits + 2L; i++) {
+        h.writeNewLarge();
+      }
+      // Write a large cell on the same window, keeping it live in shadows[0] while the small group
+      // remains an evicted ghost in shadows[0].
+      h.tuner.beginWorkItem();
+      h.tuner.accessLarge(window, 0, 2L * h.unit, NOT_READ, true);
+      double roundsBefore = h.tuner.shadowRounds(0);
+      double bytesBefore = h.tuner.shadowBytes(0);
+
+      // Flush large cell into the small group: shadows[0] still holds the large cell so it must
+      // add 0 rounds and 0 bytes (NOT a phantom scaled miss against the ghost SmallCellGroup!).
+      h.tuner.beginWorkItem();
+      h.tuner.removeLarge(window, 0, flushRead, true);
+      h.tuner.accessGroup(window, groupHeld, groupReadBytes, flushRead, true);
+      assertEquals(
+          "flushRead=" + flushRead + " must not charge phantom small-group miss",
+          0.0,
+          h.tuner.shadowRounds(0) - roundsBefore,
+          EXACT);
+      assertEquals(
+          "flushRead=" + flushRead + " must not charge phantom small-group bytes",
+          0.0,
+          h.tuner.shadowBytes(0) - bytesBefore,
+          EXACT);
+
+      // Now test when BOTH the large cell AND the small group are evicted ghosts in shadows[0]:
+      // flushing the large cell must charge ONLY 1.0 round and 2.0 * unit bytes (the large cell),
+      // never an extra scaled small-group miss on top.
+      Harness bothGhost = new Harness(SMALL_BUDGET, 0L);
+      bothGhost.tuner.beginWorkItem();
+      bothGhost.tuner.accessGroup(window, groupHeld, groupHeld, READ_FETCHED, false);
+      bothGhost.tuner.beginWorkItem();
+      bothGhost.tuner.accessLarge(window, 0, 2L * bothGhost.unit, NOT_READ, true);
+      bothGhost.flush();
+      double ghostRoundsBefore = bothGhost.tuner.shadowRounds(0);
+      double ghostBytesBefore = bothGhost.tuner.shadowBytes(0);
+      bothGhost.tuner.beginWorkItem();
+      bothGhost.tuner.removeLarge(window, 0, flushRead, true);
+      bothGhost.tuner.accessGroup(window, groupHeld, groupReadBytes, flushRead, true);
+      assertEquals(
+          "flushRead=" + flushRead + " should charge only the evicted large cell round",
+          1.0,
+          bothGhost.tuner.shadowRounds(0) - ghostRoundsBefore,
+          EXACT);
+      assertEquals(
+          "flushRead=" + flushRead + " should charge only the evicted large cell bytes",
+          2.0 * bothGhost.unit,
+          bothGhost.tuner.shadowBytes(0) - ghostBytesBefore,
+          EXACT * bothGhost.unit);
+    }
+
+    // Oversized drop (demotedToGroup == false) with READ_FETCHED counts fetchedWorkItems and does
+    // NOT suppress a sibling small group's READ_FETCHED in the same window.
+    Harness drop = new Harness(SMALL_BUDGET, 0L);
+    long unsampledWindow = 0L;
+    for (long i = 1; i < 10_000L; i++) {
+      long w = TieredCachePolicy.mix64(900_000L + i);
+      if (drop.tuner.cutFor(w) > groupHeld) {
+        unsampledWindow = w;
+        break;
+      }
+    }
+    drop.tuner.beginWorkItem();
+    drop.tuner.removeLarge(unsampledWindow, 0, READ_FETCHED, false);
+    drop.tuner.beginWorkItem();
+    assertEquals(1L, fetchedWorkItems(drop.tuner));
+
+    drop.tuner.accessLarge(window, 0, 2L * drop.unit, NOT_READ, false);
+    drop.tuner.beginWorkItem();
+    drop.tuner.removeLarge(window, 0, READ_FETCHED, false);
+    drop.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, false);
+    double groupScale = drop.unit / (double) groupHeld;
+    assertEquals(groupScale, drop.tuner.shadowRounds(0), EXACT);
+    assertEquals(groupReadBytes * groupScale, drop.tuner.shadowBytes(0), EXACT);
+  }
+
+  @Test
+  public void testMultiCellGroupNotReadBeforeReadIsOrderIndependent() {
+    long window = 5L;
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    assertEquals(0L, h.tuner.cutFor(window));
+    long smallHeld = h.unit / 8L;
+    double smallScale = h.unit / (double) smallHeld;
+
+    // Case A: node unknown (n == null, e.g. ghost trimmed). NOT_READ followed by READ_FETCHED in
+    // the same work item must still count the READ_FETCHED miss.
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(window, smallHeld, 0L, NOT_READ, false);
+    h.tuner.accessGroup(window, smallHeld, 40L, READ_FETCHED, false);
+    assertEquals(smallScale, h.tuner.shadowRounds(0), EXACT);
+    assertEquals(40.0 * smallScale, h.tuner.shadowBytes(0), EXACT);
+
+    // Case B: ghost group grows 4x on NOT_READ before sibling READ arrives -> miss must be scaled
+    // by the smaller pre-write evicted size, not the enlarged post-write size.
+    Harness grow = new Harness(SMALL_BUDGET, 0L);
+    grow.tuner.beginWorkItem();
+    grow.tuner.accessGroup(window, smallHeld, 0L, NOT_READ, false);
+    grow.flush();
+    grow.tuner.beginWorkItem();
+    grow.tuner.accessGroup(window, 4L * smallHeld, 0L, NOT_READ, false);
+    grow.tuner.accessGroup(window, 4L * smallHeld, 50L, READ, false);
+    assertEquals(smallScale, grow.tuner.shadowRounds(0), EXACT);
+    assertEquals(50.0 * smallScale, grow.tuner.shadowBytes(0), EXACT);
+
+    // Case C: ghost group shrinks below cutFor on NOT_READ before sibling READ arrives -> must
+    // still count the ghost miss instead of dropping the node early.
+    Harness shrink = new Harness(SMALL_BUDGET, 0L);
+    long cutWindow = 0L;
+    long cut = 0L;
+    for (long i = 1; i < 10_000L; i++) {
+      long w = TieredCachePolicy.mix64(400_000L + i);
+      long c = shrink.tuner.cutFor(w);
+      if (c > shrink.unit / 4L && c < shrink.unit / 2L) {
+        cutWindow = w;
+        cut = c;
+        break;
+      }
+    }
+    assertTrue(cut > 0L);
+    long aboveCut = cut + 100L;
+    long belowCut = Math.max(1L, cut - 100L);
+    double aboveScale = shrink.unit / (double) aboveCut;
+    shrink.tuner.beginWorkItem();
+    shrink.tuner.accessGroup(cutWindow, aboveCut, 0L, NOT_READ, false);
+    shrink.flush();
+    shrink.tuner.beginWorkItem();
+    shrink.tuner.accessGroup(cutWindow, belowCut, 0L, NOT_READ, false);
+    shrink.tuner.accessGroup(cutWindow, belowCut, 30L, READ, false);
+    assertEquals(aboveScale, shrink.tuner.shadowRounds(0), EXACT);
+    assertEquals(30.0 * aboveScale, shrink.tuner.shadowBytes(0), EXACT);
+  }
+
+  @Test
+  public void testGrowingAppendOnlyLargeBagDoesNotHarmonicOvercount() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    int bagCount = 200;
+    int steps = 20;
+    long[] bags = h.newWindows(bagCount);
+
+    // Grow each bag linearly from unit/20 to unit across 20 appendOnly steps, flushing the shadow
+    // between steps so every bag becomes a ghost at the earliest step it crossed cutFor(w).
+    for (int step = 1; step <= steps; step++) {
+      long held = Math.max(1L, (h.unit * step) / steps);
+      for (long bag : bags) {
+        h.tuner.beginWorkItem();
+        h.tuner.accessLarge(bag, 0, held, NOT_READ, true);
+      }
+      // Churn enough large cells to evict the bags before the next append.
+      for (long i = 0; i < h.budgetUnits + 10L; i++) {
+        h.writeNewLarge();
+      }
+    }
+
+    // Finally read every bag once at full size (unit): true misses = 200 rounds / 200 * unit bytes.
+    // Without updating ghost heldBytes on appendOnly growth, harmonic overcount was ~3.6x (~720).
+    for (long bag : bags) {
+      h.tuner.beginWorkItem();
+      h.tuner.accessLarge(bag, 0, h.unit, READ_FETCHED, false);
+    }
+    assertEquals(
+        "Growing appendOnly bags should have ~1.0x miss rounds, not harmonic overcount",
+        (double) bagCount,
+        h.tuner.shadowRounds(0),
+        0.15 * bagCount);
+    assertEquals(
+        "Growing appendOnly bags should have ~1.0x miss bytes, not harmonic overcount",
+        bagCount * (double) h.unit,
+        h.tuner.shadowBytes(0),
+        0.15 * bagCount * h.unit);
+  }
+
+  @Test
+  public void testIdleGapDoesNotDisableBytesGuard() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    ModelCache cache = new ModelCache(h);
+    DisplacingWorkload workload = new DisplacingWorkload(h, cache, true);
+    int perInterval = Math.max(4 * workload.cycle(), 2 * MIN_WORK_ITEMS);
+
+    for (int i = 0; i < 15; i++) {
+      workload.run(perInterval);
+      // Simulate a 10,000-second idle gap before each evaluation.
+      h.nowNanos += 1_000L * INTERVAL_NANOS;
+      h.tuner.maybeStep(h.nowNanos);
+      assertEquals(
+          "Idle gap must not inject unbounded bytes slack on interval "
+              + i
+              + ": "
+              + h.tuner.describe(),
+          0L,
+          h.tuner.bonusBytes());
+    }
+  }
+
+  @Test
+  public void testUnconfirmedRoundsFromAdoptedLevelDoNotBlockReAdoptionAfterStepDown() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    ModelCache cache = new ModelCache(h);
+    ChurnWorkload churn = new ChurnWorkload(h, cache);
+    int perInterval = Math.max(2 * churn.cycle(), 2 * MIN_WORK_ITEMS);
+
+    // Adopt a positive bonus and run for many intervals so shadows[0] accumulates plenty of
+    // unconfirmed rounds while level > 0.
+    runUntilSettled(h, () -> churn.run(perInterval), 40);
+    int adopted = h.level();
+    assertTrue(adopted > 0);
+    for (int i = 0; i < 10; i++) {
+      churn.run(perInterval);
+      h.endInterval();
+      assertEquals(adopted, h.level());
+    }
+
+    // Step back down to 0 via quiet traffic.
+    long[] warm = h.newWindows(8);
+    Runnable quiet =
+        () -> {
+          for (int i = 0; i < 2 * MIN_WORK_ITEMS; i++) {
+            cache.beginWorkItem();
+            cache.readGroup(warm[i % warm.length], 1L);
+          }
+        };
+    for (int i = 0; i < 100 && h.level() > 0; i++) {
+      quiet.run();
+      h.endInterval();
+    }
+    assertEquals(0, h.level());
+
+    // Immediately resume churn: stale level > 0 unconfirmed rounds must NOT block re-adoption.
+    runUntilSettled(h, () -> churn.run(perInterval), 40);
+    assertTrue("Expected re-adoption after step-down: " + h.tuner.describe(), h.level() > 0);
+  }
+
+  @Test
+  public void testUpdateWeightDropTouchLiveGroupAndFilterSaturationRebuild() {
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    long gGhost = h.newWindow();
+    long lShrink = h.newWindow();
+
+    // touchLiveGroup promotes a live node without resurrecting an evicted ghost.
+    h.tuner.beginWorkItem();
+    h.group(gGhost, 1L, NOT_READ);
+    h.flush();
+    h.tuner.beginWorkItem();
+    h.tuner.touchLiveGroup(gGhost, h.unit, false);
+    // Reading gGhost afterwards still sees it as an evicted ghost (1 miss).
+    h.tuner.beginWorkItem();
+    h.group(gGhost, 1L, READ);
+    h.assertFetched(1.0, 1.0);
+
+    // Live group touched via touchLiveGroup moves to MRU and survives a budget-1 churn.
+    Harness liveH = new Harness(SMALL_BUDGET, 0L);
+    long gLive2 = liveH.newWindow();
+    liveH.tuner.beginWorkItem();
+    liveH.group(gLive2, 1L, NOT_READ);
+    for (long i = 0; i < liveH.budgetUnits - 2L; i++) {
+      liveH.writeNewLarge();
+    }
+    liveH.tuner.beginWorkItem();
+    liveH.tuner.touchLiveGroup(gLive2, liveH.unit, false);
+    for (long i = 0; i < liveH.budgetUnits - 1L; i++) {
+      liveH.writeNewLarge();
+    }
+    liveH.tuner.beginWorkItem();
+    liveH.group(gLive2, 1L, READ);
+    liveH.assertFetched(0.0, 0.0);
+
+    // updateLargeWeight shrinks a live large cell so other nodes are not evicted unnecessarily.
+    Harness shrinkH = new Harness(SMALL_BUDGET, 0L);
+    shrinkH.tuner.beginWorkItem();
+    shrinkH.large(lShrink, shrinkH.budgetUnits - 2L, NOT_READ);
+    long companion = shrinkH.newWindow();
+    shrinkH.tuner.beginWorkItem();
+    shrinkH.large(companion, 1L, NOT_READ);
+    shrinkH.tuner.updateLargeWeight(lShrink, 0, shrinkH.unit);
+    // Shrinking freed (budgetUnits - 3) units: adding 2 new units must not evict companion.
+    shrinkH.writeNewLarge();
+    shrinkH.writeNewLarge();
+    shrinkH.tuner.beginWorkItem();
+    shrinkH.large(companion, 1L, READ);
+    shrinkH.assertFetched(0.0, 0.0);
+
+    // dropGroup and dropLarge silently remove nodes without advancing sampledWorkItems or rounds.
+    int beforeCount = shrinkH.tuner.shadowNodeCount(0);
+    shrinkH.tuner.dropLarge(lShrink, 0);
+    assertEquals(beforeCount - 1, shrinkH.tuner.shadowNodeCount(0));
+    long droppedGroup = shrinkH.newWindow();
+    shrinkH.tuner.beginWorkItem();
+    shrinkH.group(droppedGroup, 1L, NOT_READ);
+    int withGroup = shrinkH.tuner.shadowNodeCount(0);
+    shrinkH.tuner.dropGroup(droppedGroup);
+    assertEquals(withGroup - 1, shrinkH.tuner.shadowNodeCount(0));
+
+    // appendOnly on ghostsGone (!inCache): cache reports a blind append on a bag it now holds
+    // (moving the evicted shadow ghost from ghostsGone back to ghostsInCache with inCache=true);
+    // a subsequent READ from cache is an unconfirmed shadow miss of the grown size, whereas a
+    // READ_FETCHED is confirmed.
+    Harness gone = new Harness(SMALL_BUDGET, 0L);
+    long bag = gone.newWindow();
+    gone.tuner.beginWorkItem();
+    gone.large(bag, 1L, NOT_READ);
+    gone.tuner.evictedLarge(bag, 0);
+    gone.flush();
+    gone.tuner.beginWorkItem();
+    gone.tuner.accessLarge(bag, 0, 3L * gone.unit, NOT_READ, true);
+    gone.tuner.beginWorkItem();
+    gone.tuner.accessLarge(bag, 0, 3L * gone.unit, READ, false);
+    gone.assertFetched(1.0, 3.0);
+    assertEquals(1L, unconfirmedRounds(gone.tuner));
+
+    Harness goneFetched = new Harness(SMALL_BUDGET, 0L);
+    long bag2 = goneFetched.newWindow();
+    goneFetched.tuner.beginWorkItem();
+    goneFetched.large(bag2, 1L, NOT_READ);
+    goneFetched.tuner.evictedLarge(bag2, 0);
+    goneFetched.flush();
+    goneFetched.tuner.beginWorkItem();
+    goneFetched.tuner.accessLarge(bag2, 0, 3L * goneFetched.unit, NOT_READ, true);
+    goneFetched.tuner.beginWorkItem();
+    goneFetched.tuner.accessLarge(bag2, 0, 3L * goneFetched.unit, READ_FETCHED, false);
+    goneFetched.assertFetched(1.0, 3.0);
+    assertEquals(0L, unconfirmedRounds(goneFetched.tuner));
+
+    // High-churn filter saturation triggers mid-interval rebuild without dropping tracked nodes.
+    Harness churn = new Harness(SMALL_BUDGET, 0L);
+    long tracked = churn.newWindow();
+    churn.tuner.beginWorkItem();
+    churn.large(tracked, 1L, NOT_READ);
+    for (int i = 0; i < 4_000; i++) {
+      churn.writeNewLarge();
+    }
+    // Re-adding tracked after heavy churn still works cleanly.
+    churn.tuner.beginWorkItem();
+    churn.large(tracked, 1L, READ_FETCHED);
+    assertTrue(churn.tuner.shadowRounds(0) >= 1.0);
+  }
+
+  @Test
+  public void testMultiWindowLargeDemotionInOneWorkItemDoesNotClobberEarlierWindow() {
+    long w1 = 5L;
+    long w2 = 6L;
+    long groupHeld = 300L;
+    long groupReadBytes = 10L;
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    assertEquals(0L, h.tuner.cutFor(w1));
+    assertEquals(0L, h.tuner.cutFor(w2));
+
+    // Seed ghost small groups AND live large cells on both w1 and w2.
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(w1, groupHeld, groupHeld, READ_FETCHED, false);
+    h.tuner.accessGroup(w2, groupHeld, groupHeld, READ_FETCHED, false);
+    h.flush();
+    h.tuner.beginWorkItem();
+    h.tuner.accessLarge(w1, 0, 2L * h.unit, NOT_READ, true);
+    h.tuner.accessLarge(w2, 0, 2L * h.unit, NOT_READ, true);
+    double roundsBefore = h.tuner.shadowRounds(0);
+    double bytesBefore = h.tuner.shadowBytes(0);
+
+    // One work item batches BOTH removeLarge calls before BOTH accessGroup calls (matching
+    // TieredWindmillStateCache.persistDirty()). Neither window may charge a phantom group miss.
+    h.tuner.beginWorkItem();
+    h.tuner.removeLarge(w1, 0, READ_FETCHED, true);
+    h.tuner.removeLarge(w2, 0, READ_FETCHED, true);
+    h.tuner.accessGroup(w1, groupHeld, groupReadBytes, READ_FETCHED, true);
+    h.tuner.accessGroup(w2, groupHeld, groupReadBytes, READ_FETCHED, true);
+    assertEquals(0.0, h.tuner.shadowRounds(0) - roundsBefore, EXACT);
+    assertEquals(0.0, h.tuner.shadowBytes(0) - bytesBefore, EXACT);
+  }
+
+  @Test
+  public void testSingleWindowPenaltyOnBonusShadowIsNotSmearedAcrossBaselineBuckets() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    // One single sampled large window B (sub-sample-unit, cut == 0) that bonus shadows evict while
+    // plain LRU keeps, paired with 100 distinct sampled small windows A_i that plain LRU evicts
+    // while bonus shadows keep. Because B is one single sampled cluster, its negative contribution
+    // must stay concentrated in B's variance bucket so the net difference cannot pass 3-sigma.
+    long singleLarge = 5L;
+    assertEquals(0L, h.tuner.cutFor(singleLarge));
+    long smallHeld = h.unit / 12L;
+    long largeHeld = smallHeld + h.unit / 200L; // slightly larger -> slightly smaller scale
+
+    // Find 80 distinct small windows with cut == 0 (always sampled at smallHeld).
+    long[] smalls = new long[80];
+    int found = 0;
+    for (long i = 10; found < smalls.length && i < 1_000_000L; i++) {
+      long w = TieredCachePolicy.mix64(7_000_000L + i);
+      if (h.tuner.cutFor(w) < smallHeld && w != singleLarge) {
+        smalls[found++] = w;
+      }
+    }
+    assertEquals(smalls.length, found);
+
+    // Seed smalls as proven and singleLarge as live.
+    for (long w : smalls) {
+      h.tuner.beginWorkItem();
+      h.tuner.accessGroup(w, smallHeld, smallHeld, READ_FETCHED, false);
+    }
+    h.tuner.beginWorkItem();
+    h.tuner.accessLarge(singleLarge, 0, largeHeld, NOT_READ, false);
+
+    // Drive work items where shadows[0] misses smalls[i] (scale ~12) while shadows[TOP] misses
+    // singleLarge (scale ~11.4): raw rounds saving is ~5% and bytes are equal, but ALL of TOP's
+    // penalty comes from a single window, so true cluster z << 3.0.
+    for (int interval = 0; interval < 6; interval++) {
+      for (int i = 0; i < smalls.length; i++) {
+        // Churn enough large cells to push smalls[i] out of plain LRU while keeping singleLarge
+        // live in plain LRU and evicted in TOP.
+        for (long c = 0; c < h.budgetUnits; c++) {
+          h.writeNewLarge();
+        }
+        h.tuner.evictedGroup(smalls[i]);
+        h.tuner.beginWorkItem();
+        h.tuner.accessGroup(smalls[i], smallHeld, smallHeld, READ_FETCHED, false);
+        h.tuner.accessLarge(singleLarge, 0, largeHeld, READ, false);
+      }
+      h.endInterval();
+      assertEquals(
+          "Single-window penalty must not be smeared across baseline buckets: "
+              + h.tuner.describe(),
+          0,
+          h.level());
+    }
+  }
+
+  @Test
+  public void testQuietTrafficAfterBytesGuardStepDownDoesNotBounceBackUp() {
+    Harness h = new Harness(WORKLOAD_BUDGET, 0L);
+    ModelCache cache = new ModelCache(h);
+    ChurnWorkload churn = new ChurnWorkload(h, cache);
+    int churnPerInterval = Math.max(2 * churn.cycle(), 2 * MIN_WORK_ITEMS);
+    runUntilSettled(h, () -> churn.run(churnPerInterval), 40);
+    assertTrue(h.level() > 0);
+
+    // Force step-down to level 0 via displacing workload (bytes guard fails).
+    DisplacingWorkload displacing = new DisplacingWorkload(h, cache, true);
+    int dispPerInterval = Math.max(4 * displacing.cycle(), 2 * MIN_WORK_ITEMS);
+    for (int i = 0; i < 60 && h.level() > 0; i++) {
+      displacing.run(dispPerInterval);
+      h.endInterval();
+    }
+    assertEquals(0, h.level());
+
+    // Immediately switch to completely quiet zero-miss traffic: must stay at level 0 and NEVER
+    // bounce back to level 1 as smoothedBytes decays faster than smoothedBytesSlack.
+    long[] warm = h.newWindows(8);
+    for (int interval = 0; interval < 20; interval++) {
+      for (int i = 0; i < 2 * MIN_WORK_ITEMS; i++) {
+        cache.beginWorkItem();
+        cache.readGroup(warm[i % warm.length], 1L);
+      }
+      h.endInterval();
+      assertEquals(
+          "Quiet zero-miss traffic after step-down must not bounce back up on interval "
+              + interval
+              + ": "
+              + h.tuner.describe(),
+          0,
+          h.level());
+    }
+  }
 }

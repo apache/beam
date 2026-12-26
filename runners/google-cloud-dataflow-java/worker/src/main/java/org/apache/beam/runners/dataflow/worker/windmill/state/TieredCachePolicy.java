@@ -22,8 +22,8 @@ package org.apache.beam.runners.dataflow.worker.windmill.state;
  * TieredCacheBonusTuner}.
  *
  * <p>Nodes live in a fixed set of LRU lists. Every node records the logical time it was last
- * touched, and the victim is the list tail with the greatest {@code age / multiplier}. With every
- * multiplier equal to 1 this is exactly one global LRU across all lists (large nodes first on
+ * touched, and the victim is the list tail with the greatest {@code (age + 1) / multiplier}. With
+ * every multiplier equal to 1 this is exactly one global LRU across all lists (large nodes first on
  * ties). Two bounded deviations from plain LRU apply:
  *
  * <ul>
@@ -100,10 +100,12 @@ final class TieredCachePolicy {
    *     share of the budget
    */
   static int pickVictim(long[] ages, double[] multipliers, boolean smallProtected) {
-    int end = (smallProtected && ages[LARGE] >= 0L) ? LARGE + 1 : LIST_COUNT;
+    if (smallProtected && ages[LARGE] >= 0L) {
+      return LARGE;
+    }
     int best = -1;
     double bestScore = -1.0;
-    for (int i = LARGE; i < end; i++) {
+    for (int i = LARGE; i < LIST_COUNT; i++) {
       long age = ages[i];
       if (age < 0L) {
         continue;

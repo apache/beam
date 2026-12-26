@@ -140,7 +140,7 @@ class WindmillCombiningState<InputT, AccumT, OutputT> extends WindmillState
 
     // Compact things
     AccumT merged = combineFn.mergeAccumulators(accumulators);
-    bag.clear();
+    bag.clearForCompaction();
     localAdditionsAccumulator = merged;
     hasLocalAdditions = true;
     return merged;

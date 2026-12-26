@@ -98,9 +98,11 @@ public class WindmillValue<T> extends SimpleWindmillState implements ValueState<
       }
       value = getFuture().get();
       valueIsKnown = true;
-      readSinceLastPersist =
-          readSinceLastPersist.strongest(
-              fetched && value != null ? ReadIndication.READ_FETCHED : ReadIndication.READ);
+      if (!modified) {
+        readSinceLastPersist =
+            readSinceLastPersist.strongest(
+                fetched && value != null ? ReadIndication.READ_FETCHED : ReadIndication.READ);
+      }
       return value;
     } catch (InterruptedException | ExecutionException | IOException e) {
       if (e instanceof InterruptedException) {

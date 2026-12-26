@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +59,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * their cells reported being read (see {@link ReadIndication}). It treats a read of a node it has
  * evicted as one fetch round, counts at most one round per work item, and follows a small-cell
  * group as a whole rather than cell by cell, so its estimates are indicative rather than exact.
+ * Small cells of state types that do not implement {@link ReadIndication} (currently maps, sets,
+ * multimaps, ordered lists and watermark holds) remain in {@link TieredCachePolicy#SMALL_NEW} and
+ * are not charged miss penalties on small-group eviction.
  *
  * <p>Not thread safe: every method must be called with the owning cache's eviction lock held,
  * except {@link #bonusBytes()}.
@@ -92,12 +96,19 @@ final class TieredCacheBonusTuner {
   // Evicted nodes a shadow remembers beyond the number of nodes it holds.
   private static final int GHOST_SLACK = 64;
   private static final int FILTER_BITS_PER_TRACKED_NODE = 64;
+  // Fixed hash buckets for cluster-aware variance of shadow round differences across windows.
+  private static final int VARIANCE_BUCKETS = 64;
+  // Cap the elapsed time folded into bytes slack so idle or low-QPS gaps cannot disable the
+  // bytes guard.
+  private static final double MAX_SLACK_SECONDS = 2.0 * STEP_INTERVAL_NANOS / 1e9;
+  // Bound re-tiering scan steps so ShadowList.insertByLastTouch stays O(1) under evictionLock.
+  private static final int MAX_RETIER_SCAN = 64;
 
   private static final class ShadowNode {
     final long hash;
     final long windowHash;
     final boolean large;
-    // Bytes the node holds in the cache; while evicted, the bytes it held when it was evicted.
+    // Bytes the node holds in the cache; while evicted, the largest bytes it held while tracked.
     long heldBytes;
     // For a large cell, the bytes a fetch of it returns (kept up to date while it is evicted).
     long fetchBytes;
@@ -107,10 +118,15 @@ final class TieredCacheBonusTuner {
     int list = -1;
     boolean ghost;
     boolean proven;
-    // Brought back by a write without a read; a read later in the same work item still fetches.
+    // Brought back by a write without a read; a read later in the same work item still fetches,
+    // scaled by pendingMissHeldBytes.
     boolean pendingMiss;
+    long pendingMissHeldBytes;
     // Whether the cache itself held the node when it was brought back that way.
     boolean pendingMissUnconfirmed;
+    // Freshly inserted by a write without a fetch; a READ_FETCHED later in the same work item
+    // still counts as a fetch.
+    boolean pendingFetchOnly;
     // Whether the cache itself currently holds this node, as far as the tuner was told.
     boolean inCache = true;
     @Nullable ShadowNode prev;
@@ -165,6 +181,67 @@ final class TieredCacheBonusTuner {
       ShadowNode l = tail.prev;
       return l == head ? null : l;
     }
+
+    /**
+     * Inserts {@code n} near its {@code lastTouch} position in O(1) bounded steps from the nearer
+     * list end.
+     */
+    void insertByLastTouch(ShadowNode n, long weight) {
+      ShadowNode first = head.next;
+      ShadowNode last = tail.prev;
+      if (count == 0 || first == null || last == null || n.lastTouch >= first.lastTouch) {
+        addFirst(n, weight);
+        return;
+      }
+      if (n.lastTouch <= last.lastTouch) {
+        n.prev = last;
+        n.next = tail;
+        last.next = n;
+        tail.prev = n;
+        total += weight;
+        count++;
+        return;
+      }
+      if (first.lastTouch - n.lastTouch <= n.lastTouch - last.lastTouch) {
+        ShadowNode cur = first;
+        int steps = 0;
+        while (cur != tail && cur.lastTouch > n.lastTouch && steps < MAX_RETIER_SCAN) {
+          ShadowNode next = cur.next;
+          if (next == null) {
+            break;
+          }
+          cur = next;
+          steps++;
+        }
+        ShadowNode before = cur.prev;
+        n.prev = before;
+        n.next = cur;
+        if (before != null) {
+          before.next = n;
+        }
+        cur.prev = n;
+      } else {
+        ShadowNode cur = last;
+        int steps = 0;
+        while (cur != head && cur.lastTouch < n.lastTouch && steps < MAX_RETIER_SCAN) {
+          ShadowNode prev = cur.prev;
+          if (prev == null) {
+            break;
+          }
+          cur = prev;
+          steps++;
+        }
+        ShadowNode after = cur.next;
+        n.prev = cur;
+        n.next = after;
+        cur.next = n;
+        if (after != null) {
+          after.prev = n;
+        }
+      }
+      total += weight;
+      count++;
+    }
   }
 
   /** Metadata-only model of the cache running with one fixed bonus. */
@@ -177,23 +254,33 @@ final class TieredCacheBonusTuner {
     final ShadowList ghostsInCache = new ShadowList();
     final ShadowList ghostsGone = new ShadowList();
     final HashMap<Long, ShadowNode> nodes = new HashMap<>();
+    // Per-bucket round differences (baseline - this shadow) for the current interval and EWMA.
+    final double[] intervalBucketDiff = new double[VARIANCE_BUCKETS];
+    final double[] smoothedBucketDiff = new double[VARIANCE_BUCKETS];
     long total;
-    // Estimates for the whole cache, i.e. already scaled up from the sample.
+    // Cumulative estimates for status/debug reporting.
     double rounds;
-    // Variance of the difference between the plain-LRU shadow's rounds and this shadow's.
-    double roundsDifferenceVariance;
     double bytes;
-    double misses;
-    // Rounds counted on state the cache itself still held, i.e. that the cache did not need.
     double unconfirmedRounds;
-    // Scale of the fetch round already counted for the current work item, or zero, and how much
-    // of it is currently counted as unconfirmed.
+    // Per-interval accumulators reset at each evaluation to avoid cumulative precision loss.
+    double intervalRounds;
+    double intervalBytes;
+    double intervalMisses;
+    double intervalUnconfirmedRounds;
+    // Scale and window identity of the fetch round already counted for the current work item, or
+    // zero, and how much of it is currently counted as unconfirmed.
     double workItemRoundScale;
     double workItemUnconfirmedScale;
-    // Window and work item of a large cell whose removal already accounted for a fetch that the
-    // cache reported, so that the cell's new place in its small-cell group does not count it again.
-    long fetchAccountedWindow;
-    long fetchAccountedClock = -1L;
+    long workItemRoundWindow;
+    // Windows whose large cell was removed/demoted into their small-cell group in the current
+    // work item, so that the subsequent group access does not count the large cell's read again.
+    long largeReadAccountedWindow;
+    long largeReadAccountedClock = -1L;
+    long @Nullable [] extraAccountedWindows;
+    int extraAccountedCount;
+    // Nodes shrank below cutFor on a NOT_READ ghost access; kept unlinked until endWorkItem()
+    // so a sibling READ in the same work item still observes the ghost miss.
+    @Nullable ArrayList<ShadowNode> deferredDrops;
 
     Shadow(long bonus) {
       TieredCachePolicy.fillMultipliers(bonus, multipliers);
@@ -241,19 +328,83 @@ final class TieredCacheBonusTuner {
      *
      * @param unconfirmed whether the cache itself still held the node and did not report a fetch
      */
-    private void countMiss(long fetchedBytes, double scale, boolean unconfirmed) {
+    private void countMiss(long windowHash, long fetchedBytes, double scale, boolean unconfirmed) {
       workItemHasRound = true;
-      bytes += fetchedBytes * scale;
-      misses += 1.0;
+      double scaledBytes = fetchedBytes * scale;
+      bytes += scaledBytes;
+      intervalBytes += scaledBytes;
+      intervalMisses += 1.0;
       double counted = workItemRoundScale;
-      double roundScale = counted == 0.0 ? scale : Math.min(counted, scale);
+      double roundScale;
+      if (counted == 0.0 || scale < counted) {
+        roundScale = scale;
+        workItemRoundWindow = windowHash;
+      } else {
+        roundScale = counted;
+      }
       // The work item's round is unconfirmed only if every miss in it is.
       boolean roundUnconfirmed = unconfirmed && (counted == 0.0 || workItemUnconfirmedScale > 0.0);
       double unconfirmedScale = roundUnconfirmed ? roundScale : 0.0;
-      rounds += roundScale - counted;
-      unconfirmedRounds += unconfirmedScale - workItemUnconfirmedScale;
+      double deltaRounds = roundScale - counted;
+      double deltaUnconfirmed = unconfirmedScale - workItemUnconfirmedScale;
+      rounds += deltaRounds;
+      intervalRounds += deltaRounds;
+      unconfirmedRounds += deltaUnconfirmed;
+      intervalUnconfirmedRounds += deltaUnconfirmed;
       workItemRoundScale = roundScale;
       workItemUnconfirmedScale = unconfirmedScale;
+    }
+
+    private void noteLargeReadAccounted(long windowHash) {
+      if (largeReadAccountedClock != clock) {
+        largeReadAccountedClock = clock;
+        largeReadAccountedWindow = windowHash;
+        extraAccountedCount = 0;
+        return;
+      }
+      if (largeReadAccountedWindow == windowHash) {
+        return;
+      }
+      long[] extra = extraAccountedWindows;
+      if (extra == null) {
+        extra = new long[4];
+        extraAccountedWindows = extra;
+      }
+      for (int i = 0; i < extraAccountedCount; i++) {
+        if (extra[i] == windowHash) {
+          return;
+        }
+      }
+      if (extraAccountedCount == extra.length) {
+        extra = Arrays.copyOf(extra, extra.length * 2);
+        extraAccountedWindows = extra;
+      }
+      extra[extraAccountedCount++] = windowHash;
+    }
+
+    private boolean consumeLargeReadAccounted(long windowHash) {
+      if (largeReadAccountedClock != clock) {
+        return false;
+      }
+      if (largeReadAccountedWindow == windowHash) {
+        long[] extra = extraAccountedWindows;
+        if (extra != null && extraAccountedCount > 0) {
+          largeReadAccountedWindow = extra[--extraAccountedCount];
+        } else {
+          largeReadAccountedClock = -1L;
+        }
+        return true;
+      }
+      long[] extra = extraAccountedWindows;
+      if (extra != null) {
+        for (int i = 0; i < extraAccountedCount; i++) {
+          if (extra[i] == windowHash) {
+            extra[i] = extra[--extraAccountedCount];
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     /** Returns whether this shadow tracked the node before or tracks it after the access. */
@@ -268,13 +419,12 @@ final class TieredCacheBonusTuner {
         boolean appendOnly,
         boolean sampled) {
       if (!large
-          && read == ReadIndication.READ_FETCHED
-          && fetchAccountedClock == clock
-          && fetchAccountedWindow == windowHash) {
-        // The fetch was of a large cell that has just been emptied into this group, and this
+          && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)
+          && consumeLargeReadAccounted(windowHash)) {
+        // The read was of a large cell that has just been emptied/shrunk into this group, and this
         // shadow has already accounted for it on the large cell.
-        read = ReadIndication.READ;
-        fetchAccountedClock = -1L;
+        read = ReadIndication.NOT_READ;
+        fetchBytes = 0L;
       }
       boolean fetched = read == ReadIndication.READ_FETCHED;
       ShadowNode n = nodes.get(hash);
@@ -293,13 +443,17 @@ final class TieredCacheBonusTuner {
         nodes.put(hash, n);
         if (fetched) {
           // The cache had to fetch this state, and so would a cache that never held it.
-          countMiss(fetchBytes, scaleFor(heldBytes), false);
+          countMiss(windowHash, fetchBytes, scaleFor(heldBytes), false);
           n.proven = !large;
+        } else {
+          n.pendingFetchOnly = !large;
+          n.pendingMissHeldBytes = heldBytes;
         }
       } else if (n.ghost) {
         if (appendOnly) {
           // Blind append to a bag this shadow evicted: the bag stays uncached, and a later read
-          // fetches all of it.
+          // fetches all of it. Keep heldBytes at the high-water mark so growing bags stay unbiased.
+          n.heldBytes = Math.max(n.heldBytes, heldBytes);
           n.fetchBytes = fetchBytes;
           if (!n.inCache) {
             ghostsGone.remove(n, 0L);
@@ -311,32 +465,66 @@ final class TieredCacheBonusTuner {
         if (readsContents) {
           // This shadow evicted the node and its contents are needed again: one fetch.
           countMiss(
-              Math.max(fetchBytes, n.fetchBytes), scaleFor(n.heldBytes), n.inCache && !fetched);
+              windowHash,
+              Math.max(fetchBytes, n.fetchBytes),
+              scaleFor(n.heldBytes),
+              n.inCache && !fetched);
           n.proven = !large;
           n.pendingMiss = false;
+          n.pendingFetchOnly = false;
         } else {
           // Written without being read: back in the cache without a fetch, unless another cell of
           // a small-cell group is read later in this work item.
           n.proven = false;
           n.pendingMiss = !large;
+          n.pendingMissHeldBytes = n.heldBytes;
           n.pendingMissUnconfirmed = n.inCache;
+          n.pendingFetchOnly = false;
         }
         n.birth = clock;
       } else if (!large && (read == ReadIndication.READ || fetched)) {
         if (n.pendingMiss && n.birth == clock) {
           countMiss(
+              windowHash,
               Math.max(fetchBytes, n.fetchBytes),
-              scaleFor(n.heldBytes),
+              scaleFor(n.pendingMissHeldBytes),
               n.pendingMissUnconfirmed && !fetched);
           n.pendingMiss = false;
+          n.proven = true;
+        } else if (fetched && n.pendingFetchOnly && n.birth == clock) {
+          countMiss(
+              windowHash,
+              fetchBytes,
+              scaleFor(sampled ? heldBytes : n.pendingMissHeldBytes),
+              false);
+          n.pendingFetchOnly = false;
           n.proven = true;
         } else if (n.birth != clock || fetched) {
           n.proven = true;
         }
       }
+      if (n.birth != clock) {
+        n.pendingMiss = false;
+        n.pendingFetchOnly = false;
+      }
       if (!sampled) {
-        // The node shrank below its window's cut and leaves the sample.
-        drop(n);
+        // The node shrank below its window's cut and leaves the sample. If a ghost SmallCellGroup
+        // was just written with NOT_READ, keep it unlinked until endWorkItem() so a sibling READ
+        // in the same work item still observes the ghost miss.
+        if (n.pendingMiss && n.birth == clock) {
+          boolean alreadyDeferred = n.list < 0 && !n.ghost;
+          unlink(n);
+          n.inCache = true;
+          if (!alreadyDeferred) {
+            if (deferredDrops == null) {
+              deferredDrops = new ArrayList<>(2);
+            }
+            deferredDrops.add(n);
+            hasDeferredDrops = true;
+          }
+        } else {
+          drop(n);
+        }
         return true;
       }
       link(n, heldBytes, fetchBytes, empty);
@@ -345,14 +533,95 @@ final class TieredCacheBonusTuner {
       return true;
     }
 
+    void finishDeferredDrops() {
+      ArrayList<ShadowNode> drops = deferredDrops;
+      if (drops != null && !drops.isEmpty()) {
+        for (int i = 0; i < drops.size(); i++) {
+          ShadowNode n = drops.get(i);
+          if (n.list < 0 && !n.ghost) {
+            nodes.remove(n.hash, n);
+          }
+        }
+        drops.clear();
+      }
+    }
+
+    /**
+     * Promotes a live small-cell group on a get-only touch without resurrecting an evicted ghost.
+     */
+    boolean touchLiveGroup(long windowHash, long heldBytes, boolean empty, boolean sampled) {
+      ShadowNode n = nodes.get(windowHash);
+      if (n == null || n.ghost || n.list < 0) {
+        return false;
+      }
+      if (!sampled) {
+        drop(n);
+        return true;
+      }
+      link(n, heldBytes, 0L, empty);
+      n.inCache = true;
+      evictToBudget();
+      return true;
+    }
+
+    /**
+     * Updates a tracked node's weight in place without advancing {@code lastTouch} or resurrecting
+     * an evicted ghost.
+     */
+    void updateWeight(long hash, long newHeldBytes, boolean empty, boolean sampled) {
+      ShadowNode n = nodes.get(hash);
+      if (n == null) {
+        return;
+      }
+      if (n.ghost) {
+        if (n.large) {
+          n.fetchBytes = newHeldBytes;
+        }
+        return;
+      }
+      if (n.list < 0) {
+        return;
+      }
+      if (!sampled) {
+        drop(n);
+        return;
+      }
+      long oldCharged = chargedBytes(n.heldBytes);
+      long newCharged = chargedBytes(newHeldBytes);
+      int desiredList =
+          n.large
+              ? TieredCachePolicy.LARGE
+              : TieredCachePolicy.smallList(newHeldBytes, n.proven, empty);
+      if (desiredList == n.list) {
+        n.heldBytes = newHeldBytes;
+        if (n.large) {
+          n.fetchBytes = newHeldBytes;
+        }
+        long delta = newCharged - oldCharged;
+        lists[n.list].total += delta;
+        total += delta;
+      } else {
+        unlink(n);
+        n.heldBytes = newHeldBytes;
+        n.fetchBytes = n.large ? newHeldBytes : 0L;
+        n.list = desiredList;
+        lists[desiredList].insertByLastTouch(n, newCharged);
+        total += newCharged;
+      }
+      if (total > maxWeight) {
+        evictToBudget();
+      }
+    }
+
     /**
      * The node went away for a reason other than eviction (cleared, resized, dropped). Returns
      * whether this shadow tracked it.
      *
      * @param read how a large cell was read in the current work item before it went away
+     * @param demotedToGroup whether the large cell is transitioning into its window's small-cell
+     *     group in the same work item
      */
-    boolean remove(long windowHash, long hash, ReadIndication read) {
-      fetchAccountedClock = -1L;
+    boolean remove(long windowHash, long hash, ReadIndication read, boolean demotedToGroup) {
       ShadowNode n = nodes.get(hash);
       if (n == null) {
         return false;
@@ -361,15 +630,23 @@ final class TieredCacheBonusTuner {
       if (n.large) {
         if (n.ghost && read != ReadIndication.NOT_READ) {
           // The cell was read and then emptied in the same work item (e.g. a buffer flush).
-          countMiss(n.fetchBytes, scaleFor(n.heldBytes), n.inCache && !fetched);
+          countMiss(windowHash, n.fetchBytes, scaleFor(n.heldBytes), n.inCache && !fetched);
         }
-        if (fetched) {
-          fetchAccountedWindow = windowHash;
-          fetchAccountedClock = clock;
+        if (demotedToGroup
+            && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)) {
+          noteLargeReadAccounted(windowHash);
         }
       }
       drop(n);
       return true;
+    }
+
+    /** Silently forgets a node invalidated or rolled back by the cache. */
+    void dropSilent(long hash) {
+      ShadowNode n = nodes.get(hash);
+      if (n != null) {
+        drop(n);
+      }
     }
 
     /** The cache itself evicted the node. */
@@ -421,7 +698,8 @@ final class TieredCacheBonusTuner {
       while (ghostsGone.count > live + GHOST_SLACK) {
         forgetOldest(ghostsGone);
       }
-      // Only reached if the cache dropped nodes without telling the tuner (e.g. invalidation).
+      // Cap ghosts retained for nodes still held by the real cache (e.g., when a higher bonus or
+      // small protection keeps nodes alive that a lower-bonus shadow evicted, or after drops).
       while (ghostsInCache.count > 2 * trackedNodeTarget + GHOST_SLACK) {
         forgetOldest(ghostsInCache);
       }
@@ -443,20 +721,18 @@ final class TieredCacheBonusTuner {
   private final int trackedNodeTarget;
   private final long sampleUnit;
   // One bit per window that may have a tracked node, so that untracked traffic is rejected
-  // without a map lookup. Rebuilt at every evaluation.
+  // without a map lookup. Rebuilt at every evaluation or if churn fills the filter past 25%.
   private final long[] trackedWindowFilter;
+  private final int maxFilterMarks;
+  private int filterMarks;
+  private int marksAfterLastRebuild;
   private final Shadow[] shadows = new Shadow[BONUS_LEVELS.length];
-  private final double[] roundsAtLastStep = new double[BONUS_LEVELS.length];
-  private final double[] varianceAtLastStep = new double[BONUS_LEVELS.length];
-  private final double[] bytesAtLastStep = new double[BONUS_LEVELS.length];
   private final double[] smoothedRounds = new double[BONUS_LEVELS.length];
-  private final double[] smoothedVariance = new double[BONUS_LEVELS.length];
   private final double[] smoothedBytes = new double[BONUS_LEVELS.length];
-  private double missesAtLastStep;
   private double smoothedBaselineMisses;
   private double smoothedBytesSlack;
-  private double unconfirmedAtLastStep;
   private double smoothedUnconfirmedRounds;
+  private double smoothedLevel0BaselineRounds;
   // Work items in which the cache itself had to fetch existing state, counted on all traffic.
   private boolean workItemFetched;
   private long fetchedWorkItems;
@@ -469,6 +745,7 @@ final class TieredCacheBonusTuner {
   private boolean workItemSampled;
   // Whether any shadow counted a fetch round in the current work item.
   private boolean workItemHasRound;
+  private boolean hasDeferredDrops;
   private long sampledWorkItems;
   private long sampledAtLastStep;
   private int persistsSinceClockCheck;
@@ -487,6 +764,7 @@ final class TieredCacheBonusTuner {
     int filterBits =
         Integer.highestOneBit(trackedNodeTarget * FILTER_BITS_PER_TRACKED_NODE - 1) << 1;
     this.trackedWindowFilter = new long[filterBits >>> 6];
+    this.maxFilterMarks = filterBits >>> 2;
     for (int i = 0; i < shadows.length; i++) {
       shadows[i] = new Shadow(BONUS_LEVELS[i]);
     }
@@ -518,7 +796,8 @@ final class TieredCacheBonusTuner {
   }
 
   private int filterIndex(long windowHash) {
-    return (int) (windowHash >>> 20) & ((trackedWindowFilter.length << 6) - 1);
+    // Use the lowest bits so the filter index is uncorrelated with cutFor(windowHash)'s top bits.
+    return (int) windowHash & ((trackedWindowFilter.length << 6) - 1);
   }
 
   private boolean mayTrack(long windowHash) {
@@ -528,16 +807,31 @@ final class TieredCacheBonusTuner {
 
   private void markTracked(long windowHash) {
     int i = filterIndex(windowHash);
-    trackedWindowFilter[i >>> 6] |= 1L << i;
+    int word = i >>> 6;
+    long bit = 1L << i;
+    if ((trackedWindowFilter[word] & bit) == 0L) {
+      trackedWindowFilter[word] |= bit;
+      if (++filterMarks > Math.max(maxFilterMarks, marksAfterLastRebuild * 2)) {
+        rebuildTrackedWindowFilter();
+      }
+    }
   }
 
   private void rebuildTrackedWindowFilter() {
     Arrays.fill(trackedWindowFilter, 0L);
+    filterMarks = 0;
     for (Shadow s : shadows) {
       for (ShadowNode n : s.nodes.values()) {
-        markTracked(n.windowHash);
+        int i = filterIndex(n.windowHash);
+        int word = i >>> 6;
+        long bit = 1L << i;
+        if ((trackedWindowFilter[word] & bit) == 0L) {
+          trackedWindowFilter[word] |= bit;
+          filterMarks++;
+        }
       }
     }
+    marksAfterLastRebuild = filterMarks;
   }
 
   /** Starts a work item; at most one fetch round per shadow is counted until the next. */
@@ -547,9 +841,10 @@ final class TieredCacheBonusTuner {
   }
 
   /**
-   * Folds the finished work item into the variance of each shadow's difference from the plain-LRU
-   * shadow. The shadows see the same sampled work items, so the difference of their round counts
-   * varies far less than the counts themselves; only work items they disagree on contribute.
+   * Folds the finished work item into each shadow's window-bucketed round difference against the
+   * plain-LRU shadow. Grouping by {@code windowHash} captures cluster-sampling correlation across
+   * repeated accesses to the same sampled window (both within and across intervals) as well as
+   * paired cancellation on work items the shadows agree on.
    */
   private void endWorkItem() {
     if (workItemFetched) {
@@ -557,19 +852,38 @@ final class TieredCacheBonusTuner {
       fetchedWorkItems++;
     }
     workItemSampled = false;
+    if (hasDeferredDrops) {
+      hasDeferredDrops = false;
+      for (Shadow s : shadows) {
+        s.finishDeferredDrops();
+      }
+    }
     if (!workItemHasRound) {
       return;
     }
     workItemHasRound = false;
     double base = shadows[0].workItemRoundScale;
+    long baseWindow = shadows[0].workItemRoundWindow;
     shadows[0].workItemRoundScale = 0.0;
     shadows[0].workItemUnconfirmedScale = 0.0;
+    shadows[0].workItemRoundWindow = 0L;
     for (int k = 1; k < shadows.length; k++) {
       Shadow s = shadows[k];
-      double difference = base - s.workItemRoundScale;
-      s.roundsDifferenceVariance += difference * difference;
+      double scale = s.workItemRoundScale;
+      if (base != scale) {
+        if (base > 0.0 && scale > 0.0 && baseWindow != s.workItemRoundWindow) {
+          // Both shadows missed different windows: attribute each miss to its own window's bucket
+          // so a single sampled window on one side cannot be smeared across many buckets.
+          s.intervalBucketDiff[(int) baseWindow & (VARIANCE_BUCKETS - 1)] += base;
+          s.intervalBucketDiff[(int) s.workItemRoundWindow & (VARIANCE_BUCKETS - 1)] -= scale;
+        } else {
+          long bucketWindow = base > 0.0 ? baseWindow : s.workItemRoundWindow;
+          s.intervalBucketDiff[(int) bucketWindow & (VARIANCE_BUCKETS - 1)] += base - scale;
+        }
+      }
       s.workItemRoundScale = 0.0;
       s.workItemUnconfirmedScale = 0.0;
+      s.workItemRoundWindow = 0L;
     }
   }
 
@@ -656,6 +970,47 @@ final class TieredCacheBonusTuner {
     }
   }
 
+  /**
+   * Reports a get-only touch of a small-cell group (no {@code put} in this work item): promotes
+   * live shadow nodes without resurrecting evicted ghosts.
+   */
+  void touchLiveGroup(long windowHash, long heldBytes, boolean empty) {
+    if (!mayTrack(windowHash)) {
+      return;
+    }
+    boolean sampled = heldBytes > cutFor(windowHash);
+    boolean tracked = false;
+    for (Shadow s : shadows) {
+      tracked |= s.touchLiveGroup(windowHash, heldBytes, empty, sampled);
+    }
+    if (tracked) {
+      noteSampledWorkItem();
+    }
+  }
+
+  /** Reports an in-place weight/empty change on a small-cell group without promoting it. */
+  void updateGroupWeight(long windowHash, long newHeldBytes, boolean empty) {
+    if (!mayTrack(windowHash)) {
+      return;
+    }
+    boolean sampled = newHeldBytes > cutFor(windowHash);
+    for (Shadow s : shadows) {
+      s.updateWeight(windowHash, newHeldBytes, empty, sampled);
+    }
+  }
+
+  /** Reports an in-place weight reduction on a large cell (e.g. shrink) without promoting it. */
+  void updateLargeWeight(long windowHash, int tagHash, long newHeldBytes) {
+    if (!mayTrack(windowHash)) {
+      return;
+    }
+    long hash = TieredCachePolicy.cellHash(windowHash, tagHash);
+    boolean sampled = newHeldBytes > cutFor(windowHash);
+    for (Shadow s : shadows) {
+      s.updateWeight(hash, newHeldBytes, false, sampled);
+    }
+  }
+
   /** Reports that a small-cell group went away for a reason other than eviction. */
   void removeGroup(long windowHash) {
     if (!mayTrack(windowHash)) {
@@ -663,7 +1018,7 @@ final class TieredCacheBonusTuner {
     }
     boolean tracked = false;
     for (Shadow s : shadows) {
-      tracked |= s.remove(windowHash, windowHash, ReadIndication.NOT_READ);
+      tracked |= s.remove(windowHash, windowHash, ReadIndication.NOT_READ, false);
     }
     if (tracked) {
       noteSampledWorkItem();
@@ -671,22 +1026,57 @@ final class TieredCacheBonusTuner {
   }
 
   /**
-   * Reports that a tag is not, or is no longer, a large cell: it was cleared, shrank into its
-   * window's small-cell group, or was dropped for a reason other than eviction.
+   * Reports that a tag is no longer a large cell because it shrank or cleared into its window's
+   * small-cell group.
    *
    * @param read the cell's read indication for the current work item
    */
   void removeLarge(long windowHash, int tagHash, ReadIndication read) {
+    removeLarge(windowHash, tagHash, read, true);
+  }
+
+  /**
+   * Reports that a tag is not, or is no longer, a large cell.
+   *
+   * @param read the cell's read indication for the current work item
+   * @param demotedToGroup {@code true} if the tag is moving into its window's small-cell group in
+   *     the same work item; {@code false} if it was dropped outright (e.g. oversized)
+   */
+  void removeLarge(long windowHash, int tagHash, ReadIndication read, boolean demotedToGroup) {
+    if (read == ReadIndication.READ_FETCHED) {
+      workItemFetched = true;
+    }
     if (!mayTrack(windowHash)) {
       return;
     }
     long hash = TieredCachePolicy.cellHash(windowHash, tagHash);
     boolean tracked = false;
     for (Shadow s : shadows) {
-      tracked |= s.remove(windowHash, hash, read);
+      tracked |= s.remove(windowHash, hash, read, demotedToGroup);
     }
     if (tracked) {
       noteSampledWorkItem();
+    }
+  }
+
+  /** Silently drops a small-cell group invalidated or rolled back by the cache. */
+  void dropGroup(long windowHash) {
+    if (!mayTrack(windowHash)) {
+      return;
+    }
+    for (Shadow s : shadows) {
+      s.dropSilent(windowHash);
+    }
+  }
+
+  /** Silently drops a large cell invalidated or rolled back by the cache. */
+  void dropLarge(long windowHash, int tagHash) {
+    if (!mayTrack(windowHash)) {
+      return;
+    }
+    long hash = TieredCachePolicy.cellHash(windowHash, tagHash);
+    for (Shadow s : shadows) {
+      s.dropSilent(hash);
     }
   }
 
@@ -712,8 +1102,8 @@ final class TieredCacheBonusTuner {
   }
 
   /**
-   * Called on every dirty persist; returns {@code true} occasionally, when the caller should read
-   * the clock and call {@link #maybeStep}.
+   * Called on every persist (dirty or read-only); returns {@code true} occasionally, when the
+   * caller should read the clock and call {@link #maybeStep}.
    */
   boolean dueForClockCheck() {
     if (++persistsSinceClockCheck < PERSISTS_PER_CLOCK_CHECK) {
@@ -735,29 +1125,49 @@ final class TieredCacheBonusTuner {
       return; // Keep accumulating evidence.
     }
     endWorkItem();
-    double seconds = (nowNanos - lastStepNanos) / 1e9;
+    double slackSeconds =
+        Math.min(Math.max(0.0, (nowNanos - lastStepNanos) / 1e9), MAX_SLACK_SECONDS);
+    double baseIntervalRounds = shadows[0].intervalRounds;
+    double baseIntervalMisses = shadows[0].intervalMisses;
+    double baseIntervalUnconfirmed = shadows[0].intervalUnconfirmedRounds;
+    double[] variance = new double[shadows.length];
     for (int k = 0; k < shadows.length; k++) {
       Shadow s = shadows[k];
-      smoothedRounds[k] = smoothedRounds[k] * EVIDENCE_DECAY + (s.rounds - roundsAtLastStep[k]);
-      smoothedVariance[k] =
-          smoothedVariance[k] * EVIDENCE_DECAY
-              + (s.roundsDifferenceVariance - varianceAtLastStep[k]);
-      smoothedBytes[k] = smoothedBytes[k] * EVIDENCE_DECAY + (s.bytes - bytesAtLastStep[k]);
-      roundsAtLastStep[k] = s.rounds;
-      varianceAtLastStep[k] = s.roundsDifferenceVariance;
-      bytesAtLastStep[k] = s.bytes;
+      smoothedRounds[k] = smoothedRounds[k] * EVIDENCE_DECAY + s.intervalRounds;
+      smoothedBytes[k] = smoothedBytes[k] * EVIDENCE_DECAY + s.intervalBytes;
+      if (k > 0) {
+        double var = 0.0;
+        for (int b = 0; b < VARIANCE_BUCKETS; b++) {
+          double d = s.smoothedBucketDiff[b] * EVIDENCE_DECAY + s.intervalBucketDiff[b];
+          s.smoothedBucketDiff[b] = d;
+          s.intervalBucketDiff[b] = 0.0;
+          var += d * d;
+        }
+        variance[k] = var;
+      }
+      s.intervalRounds = 0.0;
+      s.intervalBytes = 0.0;
+      s.intervalMisses = 0.0;
+      s.intervalUnconfirmedRounds = 0.0;
     }
-    smoothedBaselineMisses =
-        smoothedBaselineMisses * EVIDENCE_DECAY + (shadows[0].misses - missesAtLastStep);
-    missesAtLastStep = shadows[0].misses;
-    smoothedBytesSlack = smoothedBytesSlack * EVIDENCE_DECAY + BYTES_SLACK_PER_SECOND * seconds;
-    smoothedUnconfirmedRounds =
-        smoothedUnconfirmedRounds * EVIDENCE_DECAY
-            + (shadows[0].unconfirmedRounds - unconfirmedAtLastStep);
-    unconfirmedAtLastStep = shadows[0].unconfirmedRounds;
-    boolean baselineCredible =
-        level > 0
-            || smoothedUnconfirmedRounds <= MAX_UNCONFIRMED_BASELINE_SHARE * smoothedRounds[0];
+    smoothedBaselineMisses = smoothedBaselineMisses * EVIDENCE_DECAY + baseIntervalMisses;
+    smoothedBytesSlack =
+        smoothedBytesSlack * EVIDENCE_DECAY + BYTES_SLACK_PER_SECOND * slackSeconds;
+    boolean baselineCredible;
+    if (level == 0) {
+      smoothedUnconfirmedRounds =
+          smoothedUnconfirmedRounds * EVIDENCE_DECAY + baseIntervalUnconfirmed;
+      smoothedLevel0BaselineRounds =
+          smoothedLevel0BaselineRounds * EVIDENCE_DECAY + baseIntervalRounds;
+      baselineCredible =
+          smoothedLevel0BaselineRounds > 0.0
+              && smoothedUnconfirmedRounds
+                  <= MAX_UNCONFIRMED_BASELINE_SHARE * smoothedLevel0BaselineRounds;
+    } else {
+      smoothedUnconfirmedRounds = 0.0;
+      smoothedLevel0BaselineRounds = 0.0;
+      baselineCredible = true;
+    }
 
     int best = 0;
     boolean keepLevel = level == 0;
@@ -769,8 +1179,7 @@ final class TieredCacheBonusTuner {
         double rounds = smoothedRounds[k];
         boolean bytesOk = smoothedBytes[k] <= bytesLimit;
         boolean significant =
-            baseRounds - rounds
-                > SIGNIFICANCE_SIGMAS * Math.sqrt(Math.max(0.0, smoothedVariance[k]));
+            baseRounds - rounds > SIGNIFICANCE_SIGMAS * Math.sqrt(Math.max(0.0, variance[k]));
         if (k == level) {
           // Adopting a level takes significant evidence; keeping it only takes that it still
           // passes the bytes guard and needs fewer rounds than plain LRU, so that noise in a

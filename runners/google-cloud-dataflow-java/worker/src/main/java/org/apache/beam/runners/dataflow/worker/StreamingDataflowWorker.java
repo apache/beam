@@ -700,7 +700,7 @@ public final class StreamingDataflowWorker {
         .setSmallProtectPercent(
             (int)
                 Math.min(
-                    100L,
+                    Integer.MAX_VALUE,
                     parseNonNegativeLongExperiment(
                         options,
                         WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT,
