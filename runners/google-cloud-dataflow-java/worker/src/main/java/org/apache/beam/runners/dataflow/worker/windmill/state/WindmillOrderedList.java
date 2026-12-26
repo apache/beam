@@ -283,7 +283,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
             ? WindmillTimeUtils.harnessToWindmillTimestamp(limitTimestamp)
             : MAX_TS_MICROS;
 
-    if (complete) {
+    if (complete || startSortKey == limitSortKey) {
       // Right now we don't cache any data, so complete means an empty list.
       // TODO(reuvenlax): change this once we start caching data.
       return Futures.immediateFuture(Collections.emptyList());
