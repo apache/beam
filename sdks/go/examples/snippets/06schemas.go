@@ -23,6 +23,8 @@ import (
 
 	"github.com/apache/beam/sdks/v2/go/pkg/beam"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph/coder"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/register"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/filter"
 )
 
 // [START schema_define]
@@ -141,3 +143,137 @@ func LogicalTypeExample() {
 	beam.RegisterSchemaProvider(tnType, &TimestampNanosProvider{})
 	// [END schema_logical_register]
 }
+
+// [START schema_filter]
+func isGermanPurchaseOver20Dollars(p Purchase) bool {
+	return p.Cost > 100*20 && p.ShippingAddress.Country == "de"
+}
+
+func init() {
+	register.Function1x1(isGermanPurchaseOver20Dollars)
+}
+
+func filterPurchases(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return filter.Include(s, purchases, isGermanPurchaseOver20Dollars)
+}
+
+// [END schema_filter]
+
+// [START schema_add_fields]
+type PurchaseWithCurrency struct {
+	UserID          string          `beam:"userId"`
+	ItemID          int64           `beam:"itemId"`
+	ShippingAddress ShippingAddress `beam:"shippingAddress"`
+	Cost            int64           `beam:"cost"`
+	Transactions    []Transaction   `beam:"transactions"`
+	Currency        string          `beam:"currency"`
+}
+
+func addCurrency(p Purchase) PurchaseWithCurrency {
+	return PurchaseWithCurrency{
+		UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
+		Cost: p.Cost, Transactions: p.Transactions, Currency: "USD",
+	}
+}
+
+func init() {
+	register.Function1x1(addCurrency)
+}
+
+func addFields(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, addCurrency, purchases)
+}
+
+// [END schema_add_fields]
+
+// [START schema_drop_fields]
+type PurchaseWithoutUser struct {
+	ItemID          int64           `beam:"itemId"`
+	ShippingAddress ShippingAddress `beam:"shippingAddress"`
+	Cost            int64           `beam:"cost"`
+	Transactions    []Transaction   `beam:"transactions"`
+}
+
+func dropUser(p Purchase) PurchaseWithoutUser {
+	return PurchaseWithoutUser{
+		ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
+		Cost: p.Cost, Transactions: p.Transactions,
+	}
+}
+
+func init() {
+	register.Function1x1(dropUser)
+}
+
+func dropFields(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, dropUser, purchases)
+}
+
+// [END schema_drop_fields]
+
+// [START schema_rename_fields]
+type RenamedPurchase struct {
+	UserIdentifier  string          `beam:"userIdentifier"`
+	ItemID          int64           `beam:"itemId"`
+	ShippingAddress ShippingAddress `beam:"shippingAddress"`
+	Cost            int64           `beam:"cost"`
+	Transactions    []Transaction   `beam:"transactions"`
+}
+
+func renamePurchase(p Purchase) RenamedPurchase {
+	return RenamedPurchase{
+		UserIdentifier: p.UserID, ItemID: p.ItemID,
+		ShippingAddress: p.ShippingAddress, Cost: p.Cost, Transactions: p.Transactions,
+	}
+}
+
+func init() {
+	register.Function1x1(renamePurchase)
+}
+
+func renameFields(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, renamePurchase, purchases)
+}
+
+// [END schema_rename_fields]
+
+// [START schema_convert]
+type ConvertedPurchase struct {
+	UserID          string          `beam:"userId"`
+	ItemID          int64           `beam:"itemId"`
+	ShippingAddress ShippingAddress `beam:"shippingAddress"`
+	Cost            int64           `beam:"cost"`
+	Transactions    []Transaction   `beam:"transactions"`
+}
+
+func toConvertedPurchase(p Purchase) ConvertedPurchase {
+	return ConvertedPurchase{
+		UserID: p.UserID, ItemID: p.ItemID, ShippingAddress: p.ShippingAddress,
+		Cost: p.Cost, Transactions: p.Transactions,
+	}
+}
+
+func init() {
+	register.Function1x1(toConvertedPurchase)
+}
+
+func convertPurchase(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, toConvertedPurchase, purchases)
+}
+
+// [END schema_convert]
+
+// [START schema_extract_field]
+func extractCost(p Purchase) int64 {
+	return p.Cost
+}
+
+func init() {
+	register.Function1x1(extractCost)
+}
+
+func extractField(s beam.Scope, purchases beam.PCollection) beam.PCollection {
+	return beam.ParDo(s, extractCost, purchases)
+}
+
+// [END schema_extract_field]

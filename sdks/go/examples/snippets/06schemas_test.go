@@ -25,6 +25,8 @@ import (
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph/coder/testutil"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/graphx/schema"
 	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/testing/passert"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/testing/ptest"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -112,6 +114,54 @@ func TestSchemaTypes(t *testing.T) {
 			},
 		},
 	}, {
+		rt: reflect.TypeOf(PurchaseWithCurrency{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userId", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+				atomicSchemaField("currency", pipepb.AtomicType_STRING),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(PurchaseWithoutUser{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(RenamedPurchase{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userIdentifier", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
+		rt: reflect.TypeOf(ConvertedPurchase{}),
+		st: &pipepb.Schema{
+			Fields: []*pipepb.Field{
+				atomicSchemaField("userId", pipepb.AtomicType_STRING),
+				atomicSchemaField("itemId", pipepb.AtomicType_INT64),
+				rowSchemaField("shippingAddress", shippingAddressSchema),
+				atomicSchemaField("cost", pipepb.AtomicType_INT64),
+				listSchemaField("transactions",
+					rowSchemaField("n/a", transactionSchema)),
+			},
+		},
+	}, {
 		rt: tnType,
 		st: &pipepb.Schema{
 			Fields: []*pipepb.Field{
@@ -167,4 +217,92 @@ func TestSchema_validate(t *testing.T) {
 		}
 		sc.Validate(t, test.rt, test.p.BuildEncoder, test.p.BuildDecoder, test.storage, test.logical)
 	}
+}
+
+func TestSchemaFilterExample(t *testing.T) {
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", Cost: 2500, ShippingAddress: ShippingAddress{Country: "de"}},
+		{UserID: "u2", Cost: 100, ShippingAddress: ShippingAddress{Country: "de"}},
+		{UserID: "u3", Cost: 3000, ShippingAddress: ShippingAddress{Country: "us"}},
+		{UserID: "u4", Cost: 2000, ShippingAddress: ShippingAddress{Country: "de"}},
+	})
+	passert.Equals(s, filterPurchases(s, purchases),
+		Purchase{UserID: "u1", Cost: 2500, ShippingAddress: ShippingAddress{Country: "de"}})
+	ptest.RunAndValidate(t, p)
+}
+
+func TestSchemaAddFieldsExample(t *testing.T) {
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 70}}
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 7000, Transactions: txs},
+	})
+	passert.Equals(s, addFields(s, purchases),
+		PurchaseWithCurrency{
+			UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 7000,
+			Transactions: txs, Currency: "USD",
+		})
+	ptest.RunAndValidate(t, p)
+}
+
+func TestSchemaDropFieldsExample(t *testing.T) {
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
+	})
+	passert.Equals(s, dropFields(s, purchases),
+		PurchaseWithoutUser{
+			ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs,
+		})
+	ptest.RunAndValidate(t, p)
+}
+
+func TestSchemaRenameFieldsExample(t *testing.T) {
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
+	})
+	passert.Equals(s, renameFields(s, purchases),
+		RenamedPurchase{
+			UserIdentifier: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500,
+			Transactions: txs,
+		})
+	ptest.RunAndValidate(t, p)
+}
+
+func TestSchemaConvertExample(t *testing.T) {
+	state := "BY"
+	addr := ShippingAddress{
+		StreetAddress: "s", City: "c", State: &state, Country: "de", PostCode: "80331",
+	}
+	txs := []Transaction{{Bank: "bank", PurchaseAmount: 25}}
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500, Transactions: txs},
+	})
+	passert.Equals(s, convertPurchase(s, purchases),
+		ConvertedPurchase{
+			UserID: "u1", ItemID: 7, ShippingAddress: addr, Cost: 2500,
+			Transactions: txs,
+		})
+	ptest.RunAndValidate(t, p)
+}
+
+func TestSchemaExtractFieldExample(t *testing.T) {
+	p, s, purchases := ptest.CreateList([]Purchase{
+		{UserID: "u1", Cost: 2500},
+		{UserID: "u2", Cost: 100},
+	})
+	passert.Equals(s, extractField(s, purchases), int64(2500), int64(100))
+	ptest.RunAndValidate(t, p)
 }
