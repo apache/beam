@@ -15,14 +15,20 @@
 # limitations under the License.
 #
 
+import asyncio
+import copy
 import logging
 import math
 import multiprocessing
+import os
 import random
+import tempfile
 import time
 import unittest
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError
+from threading import Event
 from threading import Lock
 
 from parameterized import parameterized_class
@@ -103,6 +109,554 @@ class FakeEncodedBagState(FakeBagState):
 
   def read(self):
     return [self.coder.decode(item) for item in super().read()]
+
+
+class FileWritingDoFn(beam.DoFn):
+  def __init__(self, directory):
+    self.directory = directory
+
+  def setup(self):
+    self.file = open(os.path.join(self.directory, 'output.txt'), 'w')
+
+  def process(self, element):
+    deadline = time.monotonic() + 0.2
+    closed_marker = os.path.join(self.directory, 'closed')
+    while not os.path.exists(closed_marker) and time.monotonic() < deadline:
+      time.sleep(0.01)
+    self.file.write(element[1])
+
+  def teardown(self):
+    self.file.close()
+    with open(os.path.join(self.directory, 'closed'), 'w'):
+      pass
+
+
+class AsyncFileWritingDoFn(FileWritingDoFn):
+  async def process(self, element):
+    deadline = time.monotonic() + 0.2
+    closed_marker = os.path.join(self.directory, 'closed')
+    while not os.path.exists(closed_marker) and time.monotonic() < deadline:
+      await asyncio.sleep(0.01)
+    self.file.write(element[1])
+
+
+@parameterized_class([{'use_asyncio': True}, {'use_asyncio': False}])
+class AsyncTeardownTest(unittest.TestCase):
+  def setUp(self):
+    async_lib.AsyncWrapper.reset_state()
+
+  def tearDown(self):
+    async_lib.AsyncWrapper.reset_state()
+
+  def test_runner_teardown_preserves_active_resource(self):
+    with tempfile.TemporaryDirectory() as directory:
+      dofn = (
+          AsyncFileWritingDoFn(directory)
+          if self.use_asyncio else FileWritingDoFn(directory))
+      wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=self.use_asyncio)
+      pipeline = beam.Pipeline(runner='DirectRunner')
+      pipeline | beam.Create([('orders', 'order-123')]) | beam.ParDo(wrapper)
+      result = pipeline.run()
+      result.wait_until_finish()
+
+      for _, future in async_lib.AsyncWrapper._processing_elements[
+          wrapper._uuid].values():
+        future.result(timeout=5)
+      with open(os.path.join(directory, 'output.txt')) as output:
+        self.assertEqual(output.read(), 'order-123')
+
+  def test_teardown_without_setup_tears_down_wrapped_dofn(self):
+    class TrackingDoFn(beam.DoFn):
+      def __init__(self):
+        self.closed = False
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = TrackingDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=self.use_asyncio)
+    wrapper.teardown()
+    self.assertTrue(dofn.closed)
+
+  def test_teardown_does_not_wait_for_other_instance(self):
+    class BlockingDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release = Event()
+
+      def process(self, element):
+        self.started.set()
+        if not self.release.wait(timeout=5):
+          raise TimeoutError('background work was not released')
+        return element
+
+    class AsyncBlockingDoFn(BlockingDoFn):
+      async def process(self, element):
+        self.started.set()
+        if not await asyncio.to_thread(self.release.wait, 5):
+          raise TimeoutError('background work was not released')
+        return element
+
+    dofn_type = AsyncBlockingDoFn if self.use_asyncio else BlockingDoFn
+    wrapper = async_lib.AsyncWrapper(
+        dofn_type(), parallelism=2, use_asyncio=self.use_asyncio)
+    other = copy.copy(wrapper)
+    other._sync_fn = dofn_type()
+    wrapper.setup()
+    other.setup()
+    wrapper.schedule_item(('first', 1))
+    other.schedule_item(('other', 2))
+    self.assertTrue(wrapper._sync_fn.started.wait(timeout=5))
+    self.assertTrue(other._sync_fn.started.wait(timeout=5))
+    try:
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        wrapper._sync_fn.release.set()
+        teardown.result(timeout=3)
+        self.assertFalse(other._sync_fn.release.is_set())
+    finally:
+      wrapper._sync_fn.release.set()
+      other._sync_fn.release.set()
+      for _, future in async_lib.AsyncWrapper._processing_elements[
+          wrapper._uuid].values():
+        future.result(timeout=5)
+
+  def test_asyncio_teardown_waits_for_cancelled_coroutine_cleanup(self):
+    if not self.use_asyncio:
+      self.skipTest('coroutine cancellation only applies to asyncio')
+
+    class CancelledDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.cleaning_up = Event()
+        self.cleanup_finished = Event()
+        self.release = Event()
+        self.closed = False
+        self.closed_during_cleanup = False
+
+      async def process(self, element):
+        if element[1] == 'keep':
+          return element
+        self.started.set()
+        try:
+          await asyncio.sleep(60)
+        finally:
+          self.cleaning_up.set()
+          await asyncio.to_thread(self.release.wait, 5)
+          self.closed_during_cleanup = self.closed
+          self.cleanup_finished.set()
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = CancelledDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'cancel'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    wrapper.commit_finished_items(
+        FakeBagState([('orders', 'keep')]), FakeTimer(0))
+    self.assertTrue(dofn.cleaning_up.wait(timeout=5))
+    try:
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=3)
+      self.assertFalse(dofn.closed_during_cleanup)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
+      self.assertTrue(dofn.cleanup_finished.wait(timeout=5))
+
+  def test_asyncio_teardown_with_cancelled_queued_work(self):
+    if not self.use_asyncio:
+      self.skipTest('coroutine cancellation only applies to asyncio')
+
+    class QueuedDoFn(beam.DoFn):
+      def setup(self):
+        self.closed = False
+        self.closed_during_process = False
+        self.closed_during_cleanup = False
+
+      async def process(self, element):
+        self.closed_during_process = self.closed
+        try:
+          await asyncio.sleep(0)
+        finally:
+          self.closed_during_cleanup = self.closed
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = QueuedDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    loop_blocked = Event()
+    release_loop = Event()
+
+    def block_loop():
+      loop_blocked.set()
+      release_loop.wait(timeout=5)
+
+    async_lib.AsyncWrapper._event_loop.call_soon_threadsafe(block_loop)
+    self.assertTrue(loop_blocked.wait(timeout=5))
+    try:
+      wrapper.schedule_item(('orders', 'queued'))
+      future = next(
+          iter(
+              async_lib.AsyncWrapper._processing_elements[
+                  wrapper._uuid].values()))[1]
+      self.assertTrue(future.cancel())
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        release_loop.set()
+        teardown.result(timeout=3)
+      self.assertFalse(dofn.closed_during_process)
+      self.assertFalse(dofn.closed_during_cleanup)
+      self.assertTrue(dofn.closed)
+    finally:
+      release_loop.set()
+      asyncio.run_coroutine_threadsafe(
+          asyncio.sleep(0),
+          async_lib.AsyncWrapper._event_loop).result(timeout=5)
+
+  def test_asyncio_teardown_waits_for_queued_work(self):
+    if not self.use_asyncio:
+      self.skipTest('queued asyncio work ordering only applies to asyncio')
+
+    class QueuedDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release_process = Event()
+        self.closed = False
+        self.processed = False
+        self.closed_during_process = False
+
+      async def process(self, element):
+        self.started.set()
+        await asyncio.to_thread(self.release_process.wait, 5)
+        self.processed = True
+        self.closed_during_process = self.closed
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = QueuedDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    loop_blocked = Event()
+    release_loop = Event()
+
+    def block_loop():
+      loop_blocked.set()
+      release_loop.wait(timeout=5)
+
+    async_lib.AsyncWrapper._event_loop.call_soon_threadsafe(block_loop)
+    self.assertTrue(loop_blocked.wait(timeout=5))
+    try:
+      wrapper.schedule_item(('orders', 'queued'))
+      self.assertEqual(wrapper._pending_async_tasks, set())
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        release_loop.set()
+        self.assertTrue(dofn.started.wait(timeout=5))
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release_process.set()
+        teardown.result(timeout=3)
+      self.assertTrue(dofn.processed)
+      self.assertFalse(dofn.closed_during_process)
+      self.assertTrue(dofn.closed)
+    finally:
+      release_loop.set()
+      dofn.release_process.set()
+      if async_lib.AsyncWrapper._event_loop is not None:
+        asyncio.run_coroutine_threadsafe(
+            asyncio.sleep(0),
+            async_lib.AsyncWrapper._event_loop).result(timeout=5)
+
+  def test_teardown_does_not_wait_to_dequeue_cancelled_work(self):
+    if self.use_asyncio:
+      self.skipTest('queued threadpool cancellation only applies to threads')
+
+    class BlockingDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release = Event()
+
+      def process(self, element):
+        self.started.set()
+        self.release.wait(timeout=5)
+        return element
+
+    class TrackingDoFn(BasicDofn):
+      def setup(self):
+        self.closed = False
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = TrackingDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn)
+    other = copy.copy(wrapper)
+    other._sync_fn = BlockingDoFn()
+    wrapper.setup()
+    other.setup()
+    other.schedule_item(('orders', 'busy'))
+    self.assertTrue(other._sync_fn.started.wait(timeout=5))
+    wrapper.schedule_item(('orders', 'queued'))
+    try:
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        other.commit_finished_items(
+            FakeBagState([('orders', 'busy')]), FakeTimer(0))
+        teardown.result(timeout=3)
+        self.assertFalse(other._sync_fn.release.is_set())
+      self.assertTrue(dofn.closed)
+    finally:
+      other._sync_fn.release.set()
+      other.teardown()
+
+  def test_teardown_ignores_background_exception_and_closes_wrapped_dofn(self):
+    class FailingDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release = Event()
+        self.closed = False
+
+      def process(self, element):
+        self.started.set()
+        self.release.wait(timeout=5)
+        raise RuntimeError('boom')
+
+      def teardown(self):
+        self.closed = True
+
+    class AsyncFailingDoFn(FailingDoFn):
+      async def process(self, element):
+        self.started.set()
+        await asyncio.to_thread(self.release.wait, 5)
+        raise RuntimeError('boom')
+
+    dofn = AsyncFailingDoFn() if self.use_asyncio else FailingDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=self.use_asyncio)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'fail'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    try:
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=3)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
+
+  def test_threadpool_teardown_waits_for_running_evicted_future(self):
+    if self.use_asyncio:
+      self.skipTest('evicted running future test only applies to threadpool')
+
+    class RunningDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release = Event()
+        self.closed = False
+        self.closed_while_running = False
+
+      def process(self, element):
+        if element[1] == 'keep':
+          return element
+        self.started.set()
+        self.release.wait(timeout=5)
+        self.closed_while_running = self.closed
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = RunningDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, parallelism=2, use_asyncio=False)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'running'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    # Evict the running future from _processing_elements via commit_finished_items.
+    wrapper.commit_finished_items(
+        FakeBagState([('orders', 'keep')]), FakeTimer(0))
+    try:
+      with ThreadPoolExecutor(max_workers=1) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=3)
+      self.assertFalse(dofn.closed_while_running)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
+
+  def test_asyncio_teardown_handles_concurrent_reset_state(self):
+    if not self.use_asyncio:
+      self.skipTest('event loop reset only applies to asyncio')
+
+    class SlowAsyncDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.cleaning_up = Event()
+        self.release = Event()
+        self.closed = False
+        self.closed_during_cleanup = False
+
+      async def process(self, element):
+        self.started.set()
+        try:
+          await asyncio.sleep(60)
+        finally:
+          self.cleaning_up.set()
+          await asyncio.to_thread(self.release.wait, 5)
+          self.closed_during_cleanup = self.closed
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = SlowAsyncDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'slow'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    try:
+      with ThreadPoolExecutor(max_workers=2) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        reset = executor.submit(async_lib.AsyncWrapper.reset_state)
+        self.assertTrue(dofn.cleaning_up.wait(timeout=5))
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=5)
+        reset.result(timeout=5)
+      self.assertFalse(dofn.closed_during_cleanup)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
+
+  def test_asyncio_teardown_after_reset_waits_for_owning_loop(self):
+    if not self.use_asyncio:
+      self.skipTest('event loop reset only applies to asyncio')
+
+    class DrainingAsyncDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.cleaning_up = Event()
+        self.release = Event()
+        self.closed = False
+        self.closed_during_cleanup = False
+
+      async def process(self, element):
+        self.started.set()
+        try:
+          await asyncio.sleep(60)
+        finally:
+          self.cleaning_up.set()
+          await asyncio.to_thread(self.release.wait, 5)
+          self.closed_during_cleanup = self.closed
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = DrainingAsyncDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'draining'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    other = async_lib.AsyncWrapper(BasicDofn(), use_asyncio=True)
+    try:
+      with ThreadPoolExecutor(max_workers=2) as executor:
+        reset = executor.submit(async_lib.AsyncWrapper.reset_state)
+        self.assertTrue(dofn.cleaning_up.wait(timeout=5))
+        # Starting a new loop via another wrapper's setup() must not divert
+        # wrapper.teardown() onto the new loop while its owning loop drains.
+        other.setup()
+        self.assertIsNotNone(async_lib.AsyncWrapper._event_loop)
+        self.assertIsNot(
+            async_lib.AsyncWrapper._event_loop, wrapper._owning_event_loop)
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=5)
+        reset.result(timeout=5)
+      self.assertFalse(dofn.closed_during_cleanup)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
+      other.teardown()
+
+  def test_asyncio_teardown_waits_for_default_executor_on_reset(self):
+    if not self.use_asyncio:
+      self.skipTest('default executor shutdown only applies to asyncio')
+
+    class ExecutorAsyncDoFn(beam.DoFn):
+      def setup(self):
+        self.started = Event()
+        self.release = Event()
+        self.task_cancelled = Event()
+        self.closed = False
+        self.closed_during_work = False
+
+      def _blocking_work(self):
+        self.started.set()
+        self.release.wait(timeout=5)
+        self.closed_during_work = self.closed
+
+      async def process(self, element):
+        try:
+          await asyncio.to_thread(self._blocking_work)
+        except asyncio.CancelledError:
+          self.task_cancelled.set()
+          raise
+        return element
+
+      def teardown(self):
+        self.closed = True
+
+    dofn = ExecutorAsyncDoFn()
+    wrapper = async_lib.AsyncWrapper(dofn, use_asyncio=True)
+    wrapper.setup()
+    wrapper.schedule_item(('orders', 'executor'))
+    self.assertTrue(dofn.started.wait(timeout=5))
+    try:
+      with ThreadPoolExecutor(max_workers=2) as executor:
+        teardown = executor.submit(wrapper.teardown)
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        reset = executor.submit(async_lib.AsyncWrapper.reset_state)
+        self.assertTrue(dofn.task_cancelled.wait(timeout=5))
+        with self.assertRaises(TimeoutError):
+          teardown.result(timeout=0.05)
+        dofn.release.set()
+        teardown.result(timeout=5)
+        reset.result(timeout=5)
+      self.assertFalse(dofn.closed_during_work)
+      self.assertTrue(dofn.closed)
+    finally:
+      dofn.release.set()
 
 
 @parameterized_class([
