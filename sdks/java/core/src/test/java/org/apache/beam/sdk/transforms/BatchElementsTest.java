@@ -25,13 +25,27 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.testing.TestStream;
+import org.apache.beam.sdk.testing.UsesOnWindowExpiration;
+import org.apache.beam.sdk.testing.UsesStatefulParDo;
+import org.apache.beam.sdk.testing.UsesTestStream;
+import org.apache.beam.sdk.testing.UsesTestStreamWithProcessingTime;
+import org.apache.beam.sdk.testing.UsesTimersInParDo;
+import org.apache.beam.sdk.testing.ValidatesRunner;
+import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
@@ -134,6 +148,33 @@ public class BatchElementsTest implements Serializable {
     pipeline
         .apply("Create", Create.of("a", "bb"))
         .apply("Batch", BatchElements.<String>withDefaults().withMaxBatchWeight(10));
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void testNullMaxBatchDurationThrows() {
+    BatchElements.<String>withDefaults().withMaxBatchDuration(null);
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void testNegativeMaxBatchDurationThrows() {
+    BatchElements.<String>withDefaults().withMaxBatchDuration(Duration.millis(-1));
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void testZeroMaxBatchDurationThrows() {
+    BatchElements.<String>withDefaults().withMaxBatchDuration(Duration.ZERO);
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void testStatefulMaxBatchWeightRequiresElementSizeFn() {
+    pipeline.enableAbandonedNodeEnforcement(false);
+    pipeline
+        .apply("Create", Create.of("a", "bb"))
+        .apply(
+            "Batch",
+            BatchElements.<String>withDefaults()
+                .withMaxBatchDuration(Duration.standardSeconds(10))
+                .withMaxBatchWeight(10));
   }
 
   //  BatchSizeEstimator unit tests
@@ -965,7 +1006,423 @@ public class BatchElementsTest implements Serializable {
     assertEquals(3.5, ab[1], 1e-9);
   }
 
+  // Stateful BatchElements pipeline tests
+
+  @Test
+  public void testWithSharedKeyShardsAcrossThreadsBoundedByProcessors() {
+    int expectedShards = Math.max(1, Runtime.getRuntime().availableProcessors());
+    Set<String> keys = new HashSet<>();
+    for (long tid = 1; tid <= expectedShards * 10L; tid++) {
+      keys.add(BatchElements.WithSharedKey.keyForThreadId(tid));
+    }
+    assertEquals(expectedShards, keys.size());
+    assertEquals(
+        BatchElements.WithSharedKey.keyForThreadId(5L),
+        BatchElements.WithSharedKey.keyForThreadId(5L + expectedShards * 17L));
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testStatefulConstantBatchInGlobalWindow() {
+    // Stateful batching buffers across bundles per key, producing exact full batches.
+    PCollection<Integer> sizes =
+        pipeline
+            .apply("Create", Create.of(range(35)))
+            .apply(
+                "Batch",
+                BatchElements.<Integer>withConfig(constantConfig(10))
+                    .withMaxBatchDuration(Duration.standardSeconds(100)))
+            .apply(
+                "Sizes",
+                MapElements.via(
+                    new SimpleFunction<List<Integer>, Integer>() {
+                      @Override
+                      public Integer apply(List<Integer> batch) {
+                        return batch.size();
+                      }
+                    }));
+
+    PAssert.that(sizes).containsInAnyOrder(10, 10, 10, 5);
+    runSingleThreaded();
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class,
+    UsesTestStream.class,
+    UsesTestStreamWithProcessingTime.class
+  })
+  public void testStatefulBufferingTimerInFixedWindowStreaming() {
+    // Window [0s, 6s) receives 3 elements before processing time advances past maxBatchDuration
+    // (100s) and 2 more elements after (batch size 5): the first 3 flush via bufferingTimer and
+    // the remaining 2 flush on window expiration (emitting [3, 2] rather than [5]). Window
+    // [6s, 12s) receives 4 elements and flushes on window expiration.
+    Instant start = new Instant(0L);
+    IntervalWindow firstWindow = new IntervalWindow(start, start.plus(Duration.standardSeconds(6)));
+    IntervalWindow secondWindow =
+        new IntervalWindow(
+            start.plus(Duration.standardSeconds(6)), start.plus(Duration.standardSeconds(12)));
+
+    TestStream<Integer> stream =
+        TestStream.create(VarIntCoder.of())
+            .advanceWatermarkTo(start)
+            .addElements(
+                TimestampedValue.of(0, start),
+                TimestampedValue.of(1, start.plus(Duration.standardSeconds(1))),
+                TimestampedValue.of(2, start.plus(Duration.standardSeconds(2))))
+            .advanceProcessingTime(Duration.standardSeconds(150))
+            .addElements(
+                TimestampedValue.of(3, start.plus(Duration.standardSeconds(3))),
+                TimestampedValue.of(4, start.plus(Duration.standardSeconds(4))),
+                TimestampedValue.of(6, start.plus(Duration.standardSeconds(6))),
+                TimestampedValue.of(7, start.plus(Duration.standardSeconds(7))),
+                TimestampedValue.of(8, start.plus(Duration.standardSeconds(8))),
+                TimestampedValue.of(9, start.plus(Duration.standardSeconds(9))))
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(6)))
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(12)))
+            .advanceWatermarkToInfinity();
+
+    PCollection<Integer> sizes =
+        pipeline
+            .apply("Stream", stream)
+            .apply("FixedWindow", Window.into(FixedWindows.of(Duration.standardSeconds(6))))
+            .apply(
+                "Batch",
+                BatchElements.<Integer>withConfig(constantConfig(5))
+                    .withMaxBatchDuration(Duration.standardSeconds(100)))
+            .apply(
+                "Sizes",
+                MapElements.via(
+                    new SimpleFunction<List<Integer>, Integer>() {
+                      @Override
+                      public Integer apply(List<Integer> batch) {
+                        return batch.size();
+                      }
+                    }));
+
+    PAssert.that(sizes).inWindow(firstWindow).containsInAnyOrder(3, 2);
+    PAssert.that(sizes).inWindow(secondWindow).containsInAnyOrder(4);
+    runSingleThreaded();
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class,
+    UsesTestStream.class,
+    UsesTestStreamWithProcessingTime.class
+  })
+  public void testStatefulBufferingTimerInGlobalWindowStreaming() {
+    // 10 elements arrive 5s of processing time apart; maxBatchDuration is 42s and target batch
+    // size is 20. Element 0 sets the timer for t=42s; after element 8 (t=40s -> 45s), the timer
+    // fires and flushes 9 elements. Element 9 flushes on global window end (1 element).
+    Instant start = new Instant(0L);
+    TestStream.Builder<Integer> builder =
+        TestStream.create(VarIntCoder.of()).advanceWatermarkTo(start);
+    for (int i = 0; i < 10; i++) {
+      builder =
+          builder
+              .addElements(TimestampedValue.of(i, start.plus(Duration.standardSeconds(i))))
+              .advanceProcessingTime(Duration.standardSeconds(5));
+    }
+    TestStream<Integer> stream =
+        builder
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(11)))
+            .advanceWatermarkToInfinity();
+
+    PCollection<Integer> sizes =
+        pipeline
+            .apply("Stream", stream)
+            .apply(
+                "GlobalWindowTrigger",
+                Window.<Integer>into(new GlobalWindows())
+                    .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                    .discardingFiredPanes())
+            .apply(
+                "Batch",
+                BatchElements.<Integer>withConfig(constantConfig(20))
+                    .withMaxBatchDuration(Duration.standardSeconds(42)))
+            .apply(
+                "Sizes",
+                MapElements.via(
+                    new SimpleFunction<List<Integer>, Integer>() {
+                      @Override
+                      public Integer apply(List<Integer> batch) {
+                        return batch.size();
+                      }
+                    }))
+            .apply("ResetGlobalWindow", Window.into(new GlobalWindows()));
+
+    PAssert.that(sizes).containsInAnyOrder(9, 1);
+    runSingleThreaded();
+  }
+
+  @Test
+  @Category({
+    ValidatesRunner.class,
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testStatefulAdaptiveRespectsMaxBatchSizeAndPreservesElements() {
+    BatchElements.BatchConfig config =
+        BatchElements.BatchConfig.builder()
+            .withMinBatchSize(1)
+            .withMaxBatchSize(15)
+            .withTargetBatchDurationSecs(10.0)
+            .withTargetBatchOverhead(0.05)
+            .withVariance(0.0)
+            .build();
+
+    PCollection<List<Integer>> batches =
+        pipeline
+            .apply("Create", Create.of(range(1000)))
+            .apply(
+                "Batch",
+                BatchElements.<Integer>withConfig(config)
+                    .withMaxBatchDuration(Duration.standardSeconds(100)));
+
+    PAssert.that(batches)
+        .satisfies(
+            allBatches -> {
+              List<Integer> seen = new ArrayList<>();
+              int maxSeen = 0;
+              for (List<Integer> batch : allBatches) {
+                int size = batch.size();
+                assertTrue("Batch size must be > 0", size > 0);
+                assertTrue("Batch size " + size + " exceeded maxBatchSize 15", size <= 15);
+                maxSeen = Math.max(maxSeen, size);
+                seen.addAll(batch);
+              }
+              assertTrue("Adaptive estimator should grow beyond minBatchSize 1", maxSeen > 1);
+              Collections.sort(seen);
+              assertEquals(
+                  "All 1000 elements must be preserved without duplicates", range(1000), seen);
+              return null;
+            });
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testStatefulSizedBatches() {
+    // 6 strings of length 5 with target size 10 -> 3 batches of 2 elements each.
+    List<String> input = Arrays.asList("aaaaa", "aaaaa", "aaaaa", "aaaaa", "aaaaa", "aaaaa");
+
+    PCollection<Integer> sizes =
+        pipeline
+            .apply("Create", Create.of(input))
+            .apply(
+                "Batch",
+                BatchElements.<String>withConfig(constantConfig(10))
+                    .withMaxBatchDuration(Duration.standardSeconds(100))
+                    .withElementSizeFn(String::length))
+            .apply(
+                "Sizes",
+                MapElements.via(
+                    new SimpleFunction<List<String>, Integer>() {
+                      @Override
+                      public Integer apply(List<String> batch) {
+                        return batch.size();
+                      }
+                    }));
+
+    PAssert.that(sizes).containsInAnyOrder(2, 2, 2);
+    runSingleThreaded();
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class
+  })
+  public void testStatefulMaxBatchWeight() {
+    // Heavy: at most 2 elements of length 4 fit within maxBatchWeight=10.
+    PCollection<Integer> heavySizes =
+        pipeline
+            .apply(
+                "CreateHeavy",
+                Create.of(Arrays.asList("aaaa", "aaaa", "aaaa", "aaaa", "aaaa", "aaaa")))
+            .apply(
+                "BatchHeavy",
+                BatchElements.<String>withConfig(constantConfig(3))
+                    .withMaxBatchDuration(Duration.standardSeconds(100))
+                    .withElementSizeFn(String::length)
+                    .withMaxBatchWeight(10))
+            .apply(
+                "HeavySizes",
+                MapElements.via(
+                    new SimpleFunction<List<String>, Integer>() {
+                      @Override
+                      public Integer apply(List<String> batch) {
+                        return batch.size();
+                      }
+                    }));
+
+    // Light: at most 3 elements of length 1 fit within maxBatchSize=3 (also tests reverse builder
+    // chaining order).
+    PCollection<Integer> lightSizes =
+        pipeline
+            .apply("CreateLight", Create.of(Arrays.asList("a", "a", "a", "a", "a", "a", "a")))
+            .apply(
+                "BatchLight",
+                BatchElements.<String>withConfig(constantConfig(3))
+                    .withElementSizeFn(String::length)
+                    .withMaxBatchWeight(10)
+                    .withMaxBatchDuration(Duration.standardSeconds(100)))
+            .apply(
+                "LightSizes",
+                MapElements.via(
+                    new SimpleFunction<List<String>, Integer>() {
+                      @Override
+                      public Integer apply(List<String> batch) {
+                        return batch.size();
+                      }
+                    }));
+
+    PAssert.that(heavySizes).containsInAnyOrder(2, 2, 2);
+    PAssert.that(lightSizes).containsInAnyOrder(3, 3, 1);
+    runSingleThreaded();
+  }
+
+  @Test
+  @Category({
+    ValidatesRunner.class,
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class,
+    UsesTestStream.class
+  })
+  public void testStatefulMaxBatchWeightOversizedElement() {
+    String oversized = "aaaaaaaaaaaaaaaaaaaa"; // length 20 > maxBatchWeight 10
+    TestStream<String> stream =
+        TestStream.create(StringUtf8Coder.of())
+            .addElements("a")
+            .addElements(oversized)
+            .addElements("aaaa", "aaaa")
+            .addElements("aaaa")
+            .advanceWatermarkToInfinity();
+
+    PCollection<List<String>> batches =
+        pipeline
+            .apply("Stream", stream)
+            .apply(
+                "Batch",
+                BatchElements.<String>withConfig(constantConfig(3))
+                    .withMaxBatchDuration(Duration.standardSeconds(100))
+                    .withMaxBatchWeight(10)
+                    .withElementSizeFn(String::length));
+
+    PAssert.that(batches)
+        .satisfies(
+            allBatches -> {
+              List<String> seen = new ArrayList<>();
+              boolean sawOversizedSingleton = false;
+              for (List<String> batch : allBatches) {
+                assertTrue("Batch must not be empty", !batch.isEmpty());
+                if (batch.contains(oversized)) {
+                  assertEquals(
+                      "Oversized element must be emitted in a singleton batch", 1, batch.size());
+                  sawOversizedSingleton = true;
+                } else {
+                  assertTrue("Batch count exceeded maxBatchSize 3", batch.size() <= 3);
+                  int weight = batch.stream().mapToInt(String::length).sum();
+                  assertTrue("Batch weight exceeded maxBatchWeight 10", weight <= 10);
+                }
+                seen.addAll(batch);
+              }
+              assertTrue("Expected oversized singleton batch", sawOversizedSingleton);
+              Collections.sort(seen);
+              List<String> expected = Arrays.asList("a", oversized, "aaaa", "aaaa", "aaaa");
+              Collections.sort(expected);
+              assertEquals(expected, seen);
+              return null;
+            });
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  @Category({
+    NeedsRunner.class,
+    UsesStatefulParDo.class,
+    UsesTimersInParDo.class,
+    UsesOnWindowExpiration.class,
+    UsesTestStream.class
+  })
+  public void testStatefulLateDataBatchesWithAllowedLateness() {
+    // Late elements arriving after window.maxTimestamp() (6s) while still within allowedLateness
+    // (6s + 10s = 16s) should buffer up to target batch size (3) and flush remaining elements (2)
+    // on @OnWindowExpiration rather than flushing one-by-one.
+    Instant start = new Instant(0L);
+    TestStream<Integer> stream =
+        TestStream.create(VarIntCoder.of())
+            .advanceWatermarkTo(start.plus(Duration.standardSeconds(10)))
+            .addElements(TimestampedValue.of(0, start.plus(Duration.standardSeconds(1))))
+            .addElements(TimestampedValue.of(1, start.plus(Duration.standardSeconds(2))))
+            .addElements(TimestampedValue.of(2, start.plus(Duration.standardSeconds(3))))
+            .addElements(TimestampedValue.of(3, start.plus(Duration.standardSeconds(4))))
+            .addElements(TimestampedValue.of(4, start.plus(Duration.standardSeconds(5))))
+            .advanceWatermarkToInfinity();
+
+    PCollection<Integer> sizes =
+        pipeline
+            .apply("Stream", stream)
+            .apply(
+                "FixedWindowWithLateness",
+                Window.<Integer>into(FixedWindows.of(Duration.standardSeconds(6)))
+                    .withAllowedLateness(Duration.standardSeconds(10))
+                    .accumulatingFiredPanes())
+            .apply(
+                "Batch",
+                BatchElements.<Integer>withConfig(constantConfig(3))
+                    .withMaxBatchDuration(Duration.standardSeconds(100)))
+            .apply(
+                "Sizes",
+                MapElements.via(
+                    new SimpleFunction<List<Integer>, Integer>() {
+                      @Override
+                      public Integer apply(List<Integer> batch) {
+                        return batch.size();
+                      }
+                    }))
+            .apply("GlobalWindow", Window.into(new GlobalWindows()));
+
+    PAssert.that(sizes).containsInAnyOrder(3, 2);
+    runSingleThreaded();
+  }
+
   // Utility
+
+  private void runSingleThreaded() {
+    if (pipeline.getOptions().getRunner().getSimpleName().equals("DirectRunner")) {
+      pipeline
+          .runWithAdditionalOptionArgs(Collections.singletonList("--targetParallelism=1"))
+          .waitUntilFinish();
+    } else {
+      pipeline.run().waitUntilFinish();
+    }
+  }
 
   private static Void assertBatchSizesWithinLimitAndTotal(
       Iterable<Integer> sizes, int maxBatchSize, int expectedTotal) {
