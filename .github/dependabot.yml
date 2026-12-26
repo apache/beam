@@ -45,6 +45,9 @@ updates:
     - dependency-name: "com.google.http-client:*"
     - dependency-name: "com.google.apis:google-api-services-*"
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/setup-environment-action"
+      - "/.github/actions/setup-k8s-access"
     schedule:
       interval: "daily"
