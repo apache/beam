@@ -148,6 +148,7 @@
 
 ## Bugfixes
 
+* (Go) Fixed a bug that could cause bundles to hang or finish too early when a `DoFn` declared multiple timer families, even if no timers were set. The hang affected both Prism and Dataflow ([#42521](https://github.com/apache/beam/issues/42521)).
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
 * (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).

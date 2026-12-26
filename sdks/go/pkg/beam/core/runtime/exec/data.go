@@ -58,6 +58,8 @@ type SideCache interface {
 // opened by one consumer only.
 type DataManager interface {
 	// OpenElementChan opens a channel for data and timers.
+	// expectedTimerTransforms contains one transform ID per declared timer family,
+	// since each family ends its own stream even when no timers are set.
 	OpenElementChan(ctx context.Context, id StreamID, expectedTimerTransforms []string) (<-chan Elements, error)
 	// OpenWrite opens a closable byte stream for data writing.
 	OpenWrite(ctx context.Context, id StreamID) (io.WriteCloser, error)
