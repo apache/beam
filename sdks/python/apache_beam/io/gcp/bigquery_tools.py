@@ -28,8 +28,10 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 # pytype: skip-file
 # pylint: disable=wrong-import-order, wrong-import-position
 
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -87,13 +89,6 @@ try:
   from google.cloud import bigquery_storage_v1 as bq_storage
 except ImportError:
   bq_storage = None
-
-try:
-  from orjson import dumps as fast_json_dumps
-  from orjson import loads as fast_json_loads
-except ImportError:
-  fast_json_dumps = json.dumps
-  fast_json_loads = json.loads
 
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -258,6 +253,125 @@ def default_encoder(obj):
   _LOGGER.error("Unable to serialize %r to JSON", obj)
   raise TypeError(
       "Object of type '%s' is not JSON serializable" % type(obj).__name__)
+
+
+_INFINITY = float('inf')
+_MIN_INT = -2**63
+_MAX_INT = 2**64 - 1
+_UNSET = object()
+
+
+def _format_datetime(value):
+  result = value.isoformat()
+  if value.tzinfo is None or result[-6] in '+-':
+    return result
+  # The UTC offset is not a whole number of minutes, as with local mean time
+  # before standard time zones. It is rounded to the nearest minute and kept
+  # below 24 hours.
+  offset = value.utcoffset()
+  if offset is None:
+    # A tzinfo that gives no offset was written as UTC before.
+    return result + '+00:00'
+  microseconds = ((offset.days * 86400 + offset.seconds) * 1000000 +
+                  offset.microseconds)
+  minutes = min((abs(microseconds) + 30000000) // 60000000, 23 * 60 + 59)
+  return '%s%s%02d:%02d' % (
+      value.replace(tzinfo=None).isoformat(),
+      '-' if microseconds < 0 and minutes else '+',
+      minutes // 60,
+      minutes % 60)
+
+
+def _check_key(key):
+  if type(key) is not str:
+    raise TypeError("Dict key must be str, not '%s'" % type(key).__name__)
+  # Raises UnicodeEncodeError for a lone surrogate.
+  key.encode('utf-8')
+
+
+def _convert_dict(value):
+  result = {}
+  for k, v in value.items():
+    if type(k) is not str or not k.isascii():
+      _check_key(k)
+    result[k] = _to_json_compatible(v)
+  return result
+
+
+def _to_json_compatible(value):
+  """Converts a row value to types that the json module can write.
+
+  Floats that are NaN or infinite become None, tuples become lists, and values
+  that JSON has no type for become strings or dicts.
+
+  Streaming inserts used to convert rows by writing them with orjson and
+  reading the result back. The output here is meant to be the same, apart from
+  a few values that were written incorrectly, so that BigQuery receives what
+  it received before.
+  """
+  value_type = type(value)
+  if value_type is str:
+    if not value.isascii():
+      # Raises UnicodeEncodeError for a lone surrogate.
+      value.encode('utf-8')
+    return value
+  if value_type is int:
+    if not _MIN_INT <= value <= _MAX_INT:
+      raise TypeError('Integer exceeds 64-bit range')
+    return value
+  if value_type is bool or value is None:
+    return value
+  if value_type is float:
+    return value if -_INFINITY < value < _INFINITY else None
+  if value_type is dict:
+    return _convert_dict(value)
+  if value_type is list or value_type is tuple:
+    return [_to_json_compatible(v) for v in value]
+  if value_type is datetime.datetime:
+    return _format_datetime(value)
+  if value_type is datetime.date:
+    return value.isoformat()
+  if value_type is datetime.time:
+    if value.tzinfo is not None:
+      raise TypeError('datetime.time must not have tzinfo set')
+    return value.isoformat()
+  return _convert_other_value(value)
+
+
+def _convert_other_value(value):
+  """Converts the values that _to_json_compatible does not handle itself."""
+  if isinstance(value, enum.Enum):
+    return _to_json_compatible(value.value)
+  if isinstance(value, (decimal.Decimal, bytes, datetime.date, datetime.time)):
+    # Includes subclasses of date and datetime, such as pandas.Timestamp.
+    return default_encoder(value)
+  if isinstance(value, str):
+    return _to_json_compatible(str.__str__(value))
+  if isinstance(value, int):
+    return _to_json_compatible(int.__int__(value))
+  if isinstance(value, dict):
+    return _convert_dict(value)
+  if isinstance(value, list):
+    return [_to_json_compatible(v) for v in value]
+  if type(value) is uuid.UUID:
+    return str(value)
+  if dataclasses.is_dataclass(value) and not isinstance(value, type):
+    # Preserve the fields sent to existing schemas. For a plain subclass
+    # of a slotted dataclass, orjson wrote only the instance dictionary.
+    attrs = getattr(value, '__dict__', None)
+    if attrs is None or '__slots__' in vars(type(value)):
+      attrs = {
+          f.name: getattr(value, f.name, _UNSET)
+          for f in dataclasses.fields(value) if not f.name.startswith('_')
+      }
+    result = {}
+    for k, v in attrs.items():
+      if type(k) is not str or not k.isascii():
+        _check_key(k)
+      if not k.startswith('_') and v is not _UNSET:
+        result[k] = _to_json_compatible(v)
+    return result
+  return default_encoder(value)
 
 
 def get_hashable_destination(destination):
@@ -1570,10 +1684,12 @@ class BigQueryWrapper(object):
         str(self.unique_row_id) if not insert_ids else insert_ids[i]
         for i, _ in enumerate(rows)
     ]
-    rows = [
-        fast_json_loads(fast_json_dumps(r, default=default_encoder))
-        for r in rows
-    ]
+    try:
+      rows = [_to_json_compatible(r) for r in rows]
+    except (RecursionError, UnicodeError) as e:
+      # A row that nests too deeply, contains itself, or holds bytes or text
+      # that are not UTF-8. These raised TypeError before as well.
+      raise TypeError('Unable to convert row to JSON: %s' % e) from e
 
     result, errors = self._insert_all_rows(
         project_id, dataset_id, table_id, rows, insert_ids,

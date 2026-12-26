@@ -17,8 +17,11 @@
 
 # pytype: skip-file
 
+import collections
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -26,6 +29,7 @@ import math
 import os
 import re
 import unittest
+import uuid
 from typing import Optional
 from typing import Sequence
 
@@ -820,6 +824,249 @@ class TestBigQueryWrapper(unittest.TestCase):
         "my_project", "my_dataset", "my_table", "invalid", 2)
     self.verify_write_call_metric(
         "my_project", "my_dataset", "my_table", "stopped", 1)
+
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_converts_values_to_json_types(self):
+    class Color(enum.Enum):
+      RED = 'red'
+
+    class Rate(decimal.Decimal, enum.Enum):
+      STANDARD = decimal.Decimal('1.5')
+
+    class Stamp(datetime.datetime):
+      pass
+
+    class Name(str):
+      pass
+
+    class Count(int):
+      pass
+
+    class Items(list):
+      pass
+
+    class NoOffset(datetime.tzinfo):
+      def utcoffset(self, dt):
+        return None
+
+    @dataclasses.dataclass
+    class Point:
+      x: int
+      _hidden: int = 0
+      unset: str = dataclasses.field(init=False)
+      version: int = dataclasses.field(init=False, default=1)
+
+    @dataclasses.dataclass(slots=True)
+    class SlotsPoint:
+      x: int
+      _hidden: int = 0
+      unset: str = dataclasses.field(init=False)
+
+    @dataclasses.dataclass
+    class ChildPoint(SlotsPoint):
+      y: int = 2
+
+    @dataclasses.dataclass
+    class PlainBase:
+      x: int
+
+    @dataclasses.dataclass(slots=True)
+    class SlotsChildPoint(PlainBase):
+      y: int = 2
+
+    noted = Point(4)
+    noted.note = 'n'
+
+    def at_offset(**offset):
+      return datetime.datetime(
+          2026,
+          12,
+          22,
+          14,
+          30,
+          5,
+          tzinfo=datetime.timezone(datetime.timedelta(**offset)))
+
+    row = {
+        'str': 'café',
+        'int': 1,
+        'int_max': 2**64 - 1,
+        'int_min': -2**63,
+        'bool': True,
+        'none': None,
+        'float': 1.5,
+        'not_finite': [float('nan'), float('inf'), float('-inf'), 'NaN'],
+        'tuple': (1, (2, 3)),
+        'decimal': decimal.Decimal('12.340'),
+        'bytes': b'caf\xc3\xa9',
+        'date': datetime.date(2026, 12, 22),
+        'time': datetime.time(12, 37, 7, 83733),
+        'datetime': datetime.datetime(2026, 12, 22, 14, 30, 5, 123456),
+        'datetime_utc': at_offset(),
+        'datetime_offset': at_offset(hours=-5),
+        'datetime_offset_seconds': at_offset(minutes=19, seconds=32),
+        'datetime_offset_negative': at_offset(minutes=-44, seconds=-30),
+        'datetime_offset_to_hour': at_offset(minutes=59, seconds=30),
+        'datetime_offset_near_zero': at_offset(seconds=-10),
+        'datetime_offset_near_day': at_offset(hours=23, minutes=59, seconds=30),
+        'datetime_offset_fraction': at_offset(seconds=-30, microseconds=500000),
+        'datetime_no_offset': datetime.datetime(
+            2026, 12, 22, 14, 30, 5, tzinfo=NoOffset()),
+        'datetime_subclass': Stamp(2026, 12, 22, 14, 30, 5),
+        'uuid': uuid.UUID(int=5),
+        'enum': Color.RED,
+        'decimal_enum': Rate.STANDARD,
+        'dataclass': Point(1),
+        'slots_dataclass': SlotsPoint(2),
+        'dataclass_inherited': ChildPoint(3),
+        'dataclass_slots_child': SlotsChildPoint(5),
+        'dataclass_attribute': noted,
+        'ordered_dict': collections.OrderedDict(a=decimal.Decimal('1')),
+        'str_subclass': Name('n'),
+        'int_subclass': Count(3),
+        'list_subclass': Items([decimal.Decimal('1')]),
+    }
+    expected = {
+        'str': 'café',
+        'int': 1,
+        'int_max': 2**64 - 1,
+        'int_min': -2**63,
+        'bool': True,
+        'none': None,
+        'float': 1.5,
+        'not_finite': [None, None, None, 'NaN'],
+        'tuple': [1, [2, 3]],
+        'decimal': '12.340',
+        'bytes': 'café',
+        'date': '2026-12-22',
+        'time': '12:37:07.083733',
+        'datetime': '2026-12-22T14:30:05.123456',
+        'datetime_utc': '2026-12-22T14:30:05+00:00',
+        'datetime_offset': '2026-12-22T14:30:05-05:00',
+        'datetime_offset_seconds': '2026-12-22T14:30:05+00:20',
+        'datetime_offset_negative': '2026-12-22T14:30:05-00:45',
+        'datetime_offset_to_hour': '2026-12-22T14:30:05+01:00',
+        'datetime_offset_near_zero': '2026-12-22T14:30:05+00:00',
+        'datetime_offset_near_day': '2026-12-22T14:30:05+23:59',
+        'datetime_offset_fraction': '2026-12-22T14:30:05+00:00',
+        'datetime_no_offset': '2026-12-22T14:30:05+00:00',
+        'datetime_subclass': '2026-12-22 14:30:05',
+        'uuid': '00000000-0000-0000-0000-000000000005',
+        'enum': 'red',
+        'decimal_enum': '1.5',
+        'dataclass': {
+            'x': 1
+        },
+        'slots_dataclass': {
+            'x': 2
+        },
+        'dataclass_inherited': {
+            'y': 2
+        },
+        'dataclass_slots_child': {
+            'x': 5, 'y': 2
+        },
+        'dataclass_attribute': {
+            'x': 4, 'note': 'n'
+        },
+        'ordered_dict': {
+            'a': '1'
+        },
+        'str_subclass': 'n',
+        'int_subclass': 3,
+        'list_subclass': ['1'],
+    }
+    client = mock.Mock()
+    client.insert_rows_json.return_value = []
+    wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+    wrapper.insert_rows('my_project', 'my_dataset', 'my_table', [row])
+
+    sent = client.insert_rows_json.call_args.kwargs['json_rows'][0]
+    self.assertEqual(expected, sent)
+    self.assertIs(dict, type(sent['ordered_dict']))
+    self.assertIs(str, type(sent['str_subclass']))
+    self.assertIs(int, type(sent['int_subclass']))
+    self.assertIs(list, type(sent['list_subclass']))
+    # The client writes the rows with json.dumps.
+    json.dumps(sent, allow_nan=False)
+
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_preserves_timestamp_nanoseconds(self):
+    try:
+      import pandas as pd
+    except ImportError:
+      self.skipTest('pandas is not installed')
+    timestamp = '2026-12-23 09:01:02.123456789+00:00'
+    client = mock.Mock()
+    client.insert_rows_json.return_value = []
+    BigQueryWrapper(client).insert_rows(
+        'project', 'dataset', 'table', [{
+            'ts': pd.Timestamp(timestamp)
+        }])
+    rows = client.insert_rows_json.call_args.kwargs['json_rows']
+    self.assertEqual(rows, [{'ts': timestamp}])
+
+  @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
+  def test_insert_rows_raises_type_error_for_unsupported_values(self):
+    @dataclasses.dataclass
+    class Node:
+      child: object = None
+
+    class Name(str):
+      pass
+
+    class Count(int):
+      pass
+
+    class Ratio(float):
+      pass
+
+    class Pair(tuple):
+      pass
+
+    class Id(uuid.UUID):
+      pass
+
+    client = mock.Mock()
+    wrapper = beam.io.gcp.bigquery_tools.BigQueryWrapper(client)
+    contains_itself = {}
+    contains_itself['self'] = contains_itself
+    node = Node()
+    node.child = node
+    keyed = Node()
+    keyed.__dict__[1] = 'a'
+    values = (
+        object(), {1, 2},
+        b'\xff',
+        '\ud800',
+        Name('\ud800'),
+        2**64,
+        -2**63 - 1,
+        Count(2**64),
+        Count(-2**63 - 1),
+        Ratio(1.5),
+        Pair((1, 2)),
+        Id(int=5),
+        contains_itself,
+        node,
+        keyed,
+        Node, {
+            1: 'a'
+        }, {(1, 2): 'a'}, {
+                Name('a'): 1
+            }, {
+                '\ud800': 1
+            },
+        collections.OrderedDict([(1, 'a')]),
+        datetime.time(12, tzinfo=datetime.timezone.utc))
+    for index, value in enumerate(values):
+      with self.subTest(index):
+        with self.assertRaises(TypeError):
+          wrapper.insert_rows(
+              'my_project', 'my_dataset', 'my_table', [{
+                  'value': value
+              }])
+    client.insert_rows_json.assert_not_called()
 
   @unittest.skipIf(ClientError is None, 'GCP dependencies are not installed')
   def test_start_query_job_priority_configuration(self):
