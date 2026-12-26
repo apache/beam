@@ -223,7 +223,8 @@ class LocalFileSystem(FileSystem):
     err_msg = (
         "source_file_names and destination_file_names should "
         "be equal in length")
-    assert len(source_file_names) == len(destination_file_names), err_msg
+    if len(source_file_names) != len(destination_file_names):
+      raise BeamIOError(err_msg)
 
     def _copy_path(source, destination):
       """Recursively copy the file tree from the source to the destination
@@ -284,7 +285,8 @@ class LocalFileSystem(FileSystem):
     err_msg = (
         "source_file_names and destination_file_names should "
         "be equal in length")
-    assert len(source_file_names) == len(destination_file_names), err_msg
+    if len(source_file_names) != len(destination_file_names):
+      raise BeamIOError(err_msg)
 
     def _rename_file(source, destination):
       """Rename a single file object"""
