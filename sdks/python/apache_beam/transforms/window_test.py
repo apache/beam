@@ -22,8 +22,10 @@ import unittest
 
 import apache_beam as beam
 from apache_beam.coders import coders
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.runners import pipeline_context
 from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.transforms import CombinePerKey
@@ -38,6 +40,7 @@ from apache_beam.transforms import core
 from apache_beam.transforms.core import Windowing
 from apache_beam.transforms.trigger import AccumulationMode
 from apache_beam.transforms.trigger import AfterCount
+from apache_beam.transforms.trigger import AfterWatermark
 from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import GlobalWindow
 from apache_beam.transforms.window import GlobalWindows
@@ -402,6 +405,44 @@ class WindowTest(unittest.TestCase):
     self.assertFalse(w3.intersects(w1))
     self.assertFalse(w1.intersects(adjacent))
     self.assertFalse(adjacent.intersects(w1))
+
+  def test_window_into_windowing_keeps_allowed_lateness(self):
+    windowing = Windowing(FixedWindows(10), allowed_lateness=100)
+    self.assertEqual(100, WindowInto(windowing).windowing.allowed_lateness)
+    self.assertEqual(
+        5,
+        WindowInto(windowing, allowed_lateness=5).windowing.allowed_lateness)
+    self.assertEqual(
+        0,
+        WindowInto(windowing, allowed_lateness=0).windowing.allowed_lateness)
+    self.assertEqual(0, WindowInto(FixedWindows(10)).windowing.allowed_lateness)
+
+  def test_window_into_runner_api_keeps_allowed_lateness(self):
+    transform = WindowInto(FixedWindows(10), allowed_lateness=100)
+    context = pipeline_context.PipelineContext()
+    _, payload = transform.to_runner_api_parameter(context)
+    restored = WindowInto.from_runner_api_parameter(None, payload, context)
+    self.assertEqual(100, restored.windowing.allowed_lateness)
+
+  def test_hot_key_fanout_keeps_late_data(self):
+    options = PipelineOptions(['--streaming', '--allow_unsafe_triggers'])
+    with TestPipeline(options=options) as p:
+      events = (
+          TestStream().advance_watermark_to(0).add_elements([
+              TimestampedValue(('k', 1), 1)
+          ]).advance_watermark_to(15).add_elements([
+              TimestampedValue(('k', 10), 2)
+          ]).advance_watermark_to_infinity())
+      result = (
+          p
+          | events
+          | WindowInto(
+              FixedWindows(10),
+              trigger=AfterWatermark(late=AfterCount(1)),
+              accumulation_mode=AccumulationMode.DISCARDING,
+              allowed_lateness=100)
+          | CombinePerKey(sum).with_hot_key_fanout(2))
+      assert_that(result, equal_to([('k', 1), ('k', 10)]))
 
 
 class RunnerApiTest(unittest.TestCase):
