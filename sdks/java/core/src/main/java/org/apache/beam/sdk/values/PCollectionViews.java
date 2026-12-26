@@ -31,7 +31,6 @@ import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.primitives.Ints;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -49,6 +48,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
@@ -1721,7 +1721,7 @@ public class PCollectionViews {
    * @param <K> key type
    * @param <V> value type
    */
-  private static class StructuralValueMap<K, V> implements Map<K, V> {
+  private static class StructuralValueMap<K, V> extends AbstractMap<K, V> {
     private final Coder<K> keyCoder;
 
     private final Map<Object, Map.Entry<K, V>> entries;
@@ -1758,8 +1758,12 @@ public class PCollectionViews {
         for (KV<K, V> elem : kvs) {
           multimap.put(elem.getKey(), elem.getValue());
         }
-        return ImmutableMap.copyOf(
-            Maps.transformValues(multimap.asMap(), v -> ImmutableList.copyOf(v)));
+        // ArrayListMultimap and LinkedHashMap allow null keys and values, ImmutableMap does not.
+        Map<K, Iterable<V>> map = new LinkedHashMap<>();
+        for (Map.Entry<K, Collection<V>> e : multimap.asMap().entrySet()) {
+          map.put(e.getKey(), Collections.unmodifiableList(new ArrayList<>(e.getValue())));
+        }
+        return Collections.unmodifiableMap(map);
       } else {
         Map<Object, Map.Entry<K, List<V>>> entries = new HashMap<>();
         for (KV<K, V> elem : kvs) {
@@ -1774,7 +1778,7 @@ public class PCollectionViews {
         }
         for (Entry<K, List<V>> e : entries.values()) {
           // Make all values immutable here rather than having to wrap at every access.
-          e.setValue(ImmutableList.copyOf(e.getValue()));
+          e.setValue(Collections.unmodifiableList(e.getValue()));
         }
         // Safe covariant cast that Java cannot express without rawtypes, even with unchecked casts
         @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1815,7 +1819,8 @@ public class PCollectionViews {
     @Override
     public V get(Object key) {
       try {
-        return entries.get(keyCoder.structuralValue((K) key)).getValue();
+        Map.Entry<K, V> entry = entries.get(keyCoder.structuralValue((K) key));
+        return entry == null ? null : entry.getValue();
       } catch (ClassCastException exn) {
         return null;
       }

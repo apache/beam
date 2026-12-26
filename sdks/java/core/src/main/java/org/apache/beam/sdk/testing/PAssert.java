@@ -42,7 +42,6 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.Pipeline.PipelineVisitor;
 import org.apache.beam.sdk.PipelineRunner;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.MapCoder;
@@ -61,7 +60,6 @@ import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.SimpleFunction;
 import org.apache.beam.sdk.transforms.Values;
-import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -77,6 +75,7 @@ import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.PCollectionView;
+import org.apache.beam.sdk.values.PCollectionViews;
 import org.apache.beam.sdk.values.PDone;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.beam.sdk.values.WindowingStrategy;
@@ -528,9 +527,14 @@ public class PAssert {
       String reason, PCollection<KV<K, V>> actual) {
     @SuppressWarnings("unchecked")
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
+    PCollectionViews.InMemoryMultimapViewFn<K, V> viewFn =
+        new PCollectionViews.InMemoryMultimapViewFn<>(
+            kvCoder.getKeyCoder(), kvCoder.getValueCoder());
+    SerializableFunction<Iterable<KV<K, V>>, Map<K, Iterable<V>>> toMultimap =
+        contents -> viewFn.apply(() -> contents);
     return new PCollectionViewAssert<>(
         actual,
-        View.asMultimap(),
+        toMultimap,
         MapCoder.of(kvCoder.getKeyCoder(), IterableCoder.of(kvCoder.getValueCoder())),
         PAssertionSite.capture(reason));
   }
@@ -557,9 +561,13 @@ public class PAssert {
       String reason, PCollection<KV<K, V>> actual) {
     @SuppressWarnings("unchecked")
     KvCoder<K, V> kvCoder = (KvCoder<K, V>) actual.getCoder();
+    PCollectionViews.InMemoryMapViewFn<K, V> viewFn =
+        new PCollectionViews.InMemoryMapViewFn<>(kvCoder.getKeyCoder(), kvCoder.getValueCoder());
+    SerializableFunction<Iterable<KV<K, V>>, Map<K, V>> toMap =
+        contents -> viewFn.apply(() -> contents);
     return new PCollectionViewAssert<>(
         actual,
-        View.asMap(),
+        toMap,
         MapCoder.of(kvCoder.getKeyCoder(), kvCoder.getValueCoder()),
         PAssertionSite.capture(reason));
   }
@@ -1087,11 +1095,11 @@ public class PAssert {
 
   /**
    * An assertion about the contents of a {@link PCollection} when it is viewed as a single value of
-   * type {@code ViewT}. This requires side input support from the runner.
+   * type {@code ViewT}. This does not require the runner to support side inputs.
    */
   private static class PCollectionViewAssert<ElemT, ViewT> implements SingletonAssert<ViewT> {
     private final PCollection<ElemT> actual;
-    private final PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view;
+    private final SerializableFunction<Iterable<ElemT>, ViewT> view;
     private final AssertionWindows rewindowActuals;
     private final SimpleFunction<Iterable<ValueInSingleWindow<ElemT>>, Iterable<ElemT>>
         paneExtractor;
@@ -1100,7 +1108,7 @@ public class PAssert {
 
     protected PCollectionViewAssert(
         PCollection<ElemT> actual,
-        PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view,
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
         Coder<ViewT> coder,
         PAssertionSite site) {
       this(actual, view, IntoGlobalWindow.of(), PaneExtractors.allPanes(), coder, site);
@@ -1108,7 +1116,7 @@ public class PAssert {
 
     private PCollectionViewAssert(
         PCollection<ElemT> actual,
-        PTransform<PCollection<ElemT>, PCollectionView<ViewT>> view,
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
         AssertionWindows rewindowActuals,
         SimpleFunction<Iterable<ValueInSingleWindow<ElemT>>, Iterable<ElemT>> paneExtractor,
         Coder<ViewT> coder,
@@ -1177,15 +1185,10 @@ public class PAssert {
     @Override
     public PCollectionViewAssert<ElemT, ViewT> satisfies(
         SerializableFunction<ViewT, Void> checkerFn) {
-      actual
-          .getPipeline()
-          .apply(
-              nextAssertionName(),
-              new OneSideInputAssert<>(
-                  CreateActual.from(actual, rewindowActuals, paneExtractor, view),
-                  rewindowActuals.windowDummy(),
-                  checkerFn,
-                  site));
+      actual.apply(
+          nextAssertionName(),
+          new GroupThenAssert<>(
+              new ViewCheckerFn<>(view, checkerFn), rewindowActuals, paneExtractor, site));
       return this;
     }
 
@@ -1230,53 +1233,22 @@ public class PAssert {
 
   ////////////////////////////////////////////////////////////////////////
 
-  private static class CreateActual<T, ActualT>
-      extends PTransform<PBegin, PCollectionView<ActualT>> {
+  /** Applies a checker to the view of the grouped contents built by {@code view}. */
+  private static class ViewCheckerFn<ElemT, ViewT>
+      implements SerializableFunction<Iterable<ElemT>, Void> {
+    private final SerializableFunction<Iterable<ElemT>, ViewT> view;
+    private final SerializableFunction<ViewT, Void> checkerFn;
 
-    private final transient PCollection<T> actual;
-    private final transient AssertionWindows rewindowActuals;
-    private final transient SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>>
-        extractPane;
-    private final transient PTransform<PCollection<T>, PCollectionView<ActualT>> actualView;
-
-    public static <T, ActualT> CreateActual<T, ActualT> from(
-        PCollection<T> actual,
-        AssertionWindows rewindowActuals,
-        SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>> extractPane,
-        PTransform<PCollection<T>, PCollectionView<ActualT>> actualView) {
-      return new CreateActual<>(actual, rewindowActuals, extractPane, actualView);
-    }
-
-    private CreateActual(
-        PCollection<T> actual,
-        AssertionWindows rewindowActuals,
-        SimpleFunction<Iterable<ValueInSingleWindow<T>>, Iterable<T>> extractPane,
-        PTransform<PCollection<T>, PCollectionView<ActualT>> actualView) {
-      this.actual = actual;
-      this.rewindowActuals = rewindowActuals;
-      this.extractPane = extractPane;
-      this.actualView = actualView;
+    ViewCheckerFn(
+        SerializableFunction<Iterable<ElemT>, ViewT> view,
+        SerializableFunction<ViewT, Void> checkerFn) {
+      this.view = view;
+      this.checkerFn = checkerFn;
     }
 
     @Override
-    public PCollectionView<ActualT> expand(PBegin input) {
-      final Coder<T> coder = actual.getCoder();
-      return actual
-          .apply("FilterActuals", rewindowActuals.prepareActuals())
-          .apply("GatherPanes", GatherAllPanes.globally())
-          .apply("ExtractPane", MapElements.via(extractPane))
-          .setCoder(IterableCoder.of(actual.getCoder()))
-          .apply(Flatten.iterables())
-          .apply("RewindowActuals", rewindowActuals.windowActuals())
-          .apply(
-              ParDo.of(
-                  new DoFn<T, T>() {
-                    @ProcessElement
-                    public void processElement(ProcessContext context) throws CoderException {
-                      context.output(CoderUtils.clone(coder, context.element()));
-                    }
-                  }))
-          .apply(actualView);
+    public Void apply(Iterable<ElemT> contents) {
+      return checkerFn.apply(view.apply(contents));
     }
   }
 
@@ -1517,7 +1489,10 @@ public class PAssert {
    *
    * <p>This is generally useful for assertion functions that are serializable but whose underlying
    * data may not have a coder.
+   *
+   * @deprecated PAssert no longer creates this transform. It will be removed in a future release.
    */
+  @Deprecated
   public static class OneSideInputAssert<ActualT> extends PTransform<PBegin, PDone>
       implements Serializable {
     private final transient PTransform<PBegin, PCollectionView<ActualT>> createActual;
