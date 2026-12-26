@@ -15,8 +15,11 @@
 # limitations under the License.
 #
 
+import dataclasses
 import logging
 import unittest
+from typing import Any
+from unittest.mock import MagicMock
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import StandardOptions
@@ -377,6 +380,84 @@ class SqlJoinQueryTest(unittest.TestCase):
     with self.assertRaisesRegex(
         ValueError, 'The provided equalities do not connect all of'):
       yaml_join._validate_equalities([], dict(f=f_pcoll, q=q_pcoll))
+
+  def test_validate_equalities_dataclass(self):
+    @dataclasses.dataclass
+    class LeftRecord:
+      id: int
+      name: str
+
+    @dataclasses.dataclass
+    class RightRecord:
+      id: int
+      age: int
+
+    left_pcoll = MagicMock()
+    left_pcoll.element_type = LeftRecord
+    right_pcoll = MagicMock()
+    right_pcoll.element_type = RightRecord
+
+    pcolls = {'left': left_pcoll, 'right': right_pcoll}
+
+    # String equality should validate successfully
+    equalities_str = yaml_join._validate_equalities('id', pcolls)
+    self.assertEqual(equalities_str, [{'left': 'id', 'right': 'id'}])
+
+    # Mapping equality should validate successfully
+    equalities_dict = yaml_join._validate_equalities([{
+        'left': 'id', 'right': 'id'
+    }],
+                                                     pcolls)
+    self.assertEqual(equalities_dict, [{'left': 'id', 'right': 'id'}])
+
+    # Invalid field in dataclass should raise ValueError
+    with self.assertRaisesRegex(ValueError,
+                                '"nonexistent" is not a valid field in "left"'):
+      yaml_join._validate_equalities([{
+          'left': 'nonexistent', 'right': 'id'
+      }],
+                                     pcolls)
+
+    # Dynamic dataclass with leading underscore fields (e.g. CDC columns)
+    DynamicLeft = dataclasses.make_dataclass(
+        'DynamicLeft', [('_change_type', str), ('id', int)])
+    dyn_left_pcoll = MagicMock()
+    dyn_left_pcoll.element_type = DynamicLeft
+    dyn_pcolls = {'left': dyn_left_pcoll, 'right': right_pcoll}
+    self.assertEqual(
+        yaml_join._validate_equalities([{
+            'left': '_change_type', 'right': 'id'
+        }],
+                                       dyn_pcolls),
+        [{
+            'left': '_change_type', 'right': 'id'
+        }])
+
+  def test_validate_equalities_untyped(self):
+    left_pcoll = MagicMock()
+    left_pcoll.element_type = Any
+    right_pcoll = MagicMock()
+    right_pcoll.element_type = None
+    int_pcoll = MagicMock()
+    int_pcoll.element_type = int
+
+    pcolls = {'left': left_pcoll, 'right': right_pcoll}
+
+    # Should not raise for untyped inputs
+    equalities = yaml_join._validate_equalities([{
+        'left': 'colA', 'right': 'colB'
+    }],
+                                                pcolls)
+    self.assertEqual(equalities, [{'left': 'colA', 'right': 'colB'}])
+
+    # Concrete non-schema element_type should raise ValueError
+    with self.assertRaisesRegex(
+        ValueError, 'Input "left" has element type int, which has no schema'):
+      yaml_join._validate_equalities([{
+          'left': 'colA', 'right': 'colB'
+      }], {
+          'left': int_pcoll, 'right': right_pcoll
+      })
 
 
 if __name__ == '__main__':
