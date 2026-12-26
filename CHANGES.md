@@ -106,6 +106,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* (Python) `MetricResults.query` accepts `names`, `namespaces` and `steps` keyword arguments in addition to a `MetricsFilter` ([#18597](https://github.com/apache/beam/issues/18597)).
 
 ### Performance
 
