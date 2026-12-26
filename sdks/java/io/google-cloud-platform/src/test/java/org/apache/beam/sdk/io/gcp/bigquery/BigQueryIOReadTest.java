@@ -24,6 +24,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 import com.google.api.services.bigquery.model.Dataset;
 import com.google.api.services.bigquery.model.Job;
@@ -1104,19 +1105,35 @@ public class BigQueryIOReadTest implements Serializable {
 
   @Test
   public void testEstimatedSizeWhenTableNotFound() throws Exception {
-    TableReference table = BigQueryHelpers.parseTableSpec("project:data_set.table_name");
-    fakeDatasetService.createDataset("project", "data_set", "", "", null);
+    // No project is given, so the error should name the default one.
+    TableReference table = BigQueryHelpers.parseTableSpec("data_set.table_name");
+    fakeDatasetService.createDataset("project-id", "data_set", "", "", null);
 
     String stepUuid = "testStepUuid";
     BoundedSource<TableRow> bqSource =
         BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table))
             .toSource(stepUuid, TableRowJsonCoder.of(), datumReaderFactoryFn, false);
 
-    PipelineOptions options = PipelineOptionsFactory.create();
-
     thrown.expect(IllegalStateException.class);
-    thrown.expectMessage("Table not found: project:data_set.table_name");
+    thrown.expectMessage("Table not found: project-id:data_set.table_name");
     bqSource.getEstimatedSizeBytes(options);
+  }
+
+  @Test
+  public void testTableSchemaWhenTableNotFound() throws Exception {
+    // No project is given, so the error should name the default one.
+    TableReference table = BigQueryHelpers.parseTableSpec("data_set.table_name");
+    fakeDatasetService.createDataset("project-id", "data_set", "", "", null);
+
+    BigQuerySourceDef sourceDef =
+        BigQueryTableSourceDef.create(fakeBqServices, ValueProvider.StaticValueProvider.of(table));
+
+    BigQuerySchemaRetrievalException exception =
+        assertThrows(
+            BigQuerySchemaRetrievalException.class,
+            () -> sourceDef.getTableSchema(options.as(BigQueryOptions.class)));
+    assertEquals(
+        "Table not found: project-id:data_set.table_name", exception.getCause().getMessage());
   }
 
   @Test

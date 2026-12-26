@@ -481,8 +481,9 @@ public class BigQueryIOStorageReadTest {
 
   @Test
   public void testTableSourceInitialSplit_WhenTableNotFound() throws Exception {
-    fakeDatasetService.createDataset("foo.com:project", "dataset", "", "", null);
-    TableReference tableRef = BigQueryHelpers.parseTableSpec("foo.com:project:dataset.table");
+    // No project is given, so the error should name the default one.
+    fakeDatasetService.createDataset("project-id", "dataset", "", "", null);
+    TableReference tableRef = BigQueryHelpers.parseTableSpec("dataset.table");
 
     BigQueryStorageTableSource<TableRow> tableSource =
         BigQueryStorageTableSource.create(
@@ -494,7 +495,7 @@ public class BigQueryIOStorageReadTest {
             new FakeBigQueryServices().withDatasetService(fakeDatasetService));
 
     thrown.expect(IllegalArgumentException.class);
-    thrown.expectMessage("Table not found: foo.com:project:dataset.table");
+    thrown.expectMessage("Table not found: project-id:dataset.table");
     tableSource.split(1024L, options);
   }
 
