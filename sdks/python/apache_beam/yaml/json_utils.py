@@ -20,14 +20,23 @@
 For internal use, no backward compatibility guarantees.
 """
 
+import collections
+import dataclasses
+import datetime
+import decimal
 import json
+import math
 from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
 from typing import Optional
 
 import apache_beam as beam
 from apache_beam.portability.api import schema_pb2
 from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import DateTime
+from apache_beam.utils.timestamp import Timestamp
 
 try:
   import jsonschema
@@ -280,8 +289,58 @@ class _PicklableFromConstructor:
     return {'_constructor': self._constructor, '_value': None}
 
 
+def _logical_value_to_json(value: Any) -> Any:
+  """Converts date, time and decimal values to Json, also inside containers.
+
+  Tuples and ``Any`` fields are logical types too, so their values can be
+  containers. Decimals become floats, which keep about 15 significant digits.
+  """
+  if isinstance(value, Timestamp):
+    try:
+      return value.to_rfc3339()
+    except OverflowError:
+      # Outside the datetime range, e.g. the bounds of the global window.
+      # Add the fraction separately, as it can be finer than microseconds.
+      result = Timestamp(seconds=value.seconds()).to_utc_isoformat()
+      if value.subseconds():
+        result += '.%0*d' % (value.precision(), value.subseconds())
+      return result + 'Z'
+  elif isinstance(value, (DateTime, datetime.date, datetime.time)):
+    return value.isoformat()
+  elif isinstance(value, decimal.Decimal):
+    result = float(value)
+    if not math.isfinite(result):
+      raise ValueError(f'{value!r} cannot be represented as a Json number.')
+    return result
+  elif hasattr(value, '_asdict'):  # beam.Row or NamedTuple
+    return {
+        k: _logical_value_to_json(v)
+        for (k, v) in value._asdict().items() if v is not None
+    }
+  elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+    return {
+        field.name: _logical_value_to_json(v)
+        for field in dataclasses.fields(value)
+        if (v := getattr(value, field.name)) is not None
+    }
+  elif isinstance(value, Mapping):
+    return {k: _logical_value_to_json(v) for (k, v) in value.items()}
+  elif isinstance(value, Sequence) and not isinstance(
+      value, (str, bytes, bytearray, memoryview, collections.UserString)):
+    return [_logical_value_to_json(v) for v in value]
+  else:
+    return value
+
+
 def row_to_json(beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
   """Returns a callable converting rows of the given type to Json objects."""
+  if beam_type.nullable:
+    non_null_type = schema_pb2.FieldType()
+    non_null_type.CopyFrom(beam_type)
+    non_null_type.nullable = False
+    non_null_converter = row_to_json(non_null_type)
+    return lambda value: None if value is None else non_null_converter(value)
+
   type_info = beam_type.WhichOneof("type_info")
   if type_info == "atomic_type":
     return lambda value: value
@@ -310,7 +369,7 @@ def row_to_json(beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
         if (converted := convert(getattr(row, name, None))) is not None
     }
   elif type_info == "logical_type":
-    return lambda value: value
+    return _logical_value_to_json
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
 
@@ -334,23 +393,25 @@ def _validate_compatible(weak_schema, strong_schema):
   elif weak_schema['type'] == 'object':
     # If the weak schema allows for arbitrary keys (is a map),
     # the strong schema must also allow for arbitrary keys.
-    if weak_schema.get('additionalProperties'):
-      if not strong_schema.get('additionalProperties', True):
+    # An empty schema ({}) allows any value, just like True.
+    strong_additional = strong_schema.get('additionalProperties', True)
+    if weak_schema.get('additionalProperties', False) is not False:
+      if strong_additional is False:
         raise ValueError('Incompatible types: map vs object')
-      _validate_compatible(
-          weak_schema['additionalProperties'],
-          strong_schema['additionalProperties'])
+      if isinstance(strong_additional, dict) and strong_additional:
+        _validate_compatible(
+            weak_schema['additionalProperties'], strong_additional)
     for required in strong_schema.get('required', []):
       if required not in weak_schema['properties']:
         raise ValueError(f"Missing or unknown property '{required}'")
     for name, spec in weak_schema.get('properties', {}).items():
 
-      if name in strong_schema['properties']:
+      if name in strong_schema.get('properties', {}):
         try:
           _validate_compatible(spec, strong_schema['properties'][name])
         except Exception as exn:
           raise ValueError(f"Incompatible schema for '{name}'") from exn
-      elif not strong_schema.get('additionalProperties', True):
+      elif strong_additional is False:
         # The property is not explicitly in the strong schema, and the strong
         # schema does not allow for extra properties.
         raise ValueError(
