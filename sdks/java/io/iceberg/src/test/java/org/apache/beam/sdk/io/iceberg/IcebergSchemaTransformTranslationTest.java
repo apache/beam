@@ -103,6 +103,20 @@ public class IcebergSchemaTransformTranslationTest {
           .withFieldValue("keep", Collections.singletonList("str"))
           .build();
 
+  private static final Row WRITE_OVERWRITE_CONFIG_ROW =
+      Row.withSchema(WRITE_PROVIDER.configurationSchema())
+          .withFieldValue("table", "test_table_identifier")
+          .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
+          .withFieldValue("mode", "overwrite")
+          .withFieldValue("overwrite_filter", "str = 'a'")
+          .withFieldValue("validate_from_snapshot_id", 123L)
+          .withFieldValue("distribution_mode", "hash")
+          .withFieldValue(
+              "write_properties", ImmutableMap.of("write.parquet.compression-codec", "gzip"))
+          .withFieldValue("use_side_input_table_cache", true)
+          .withFieldValue("maximum_table_cache_size", 10)
+          .build();
+
   /** A merge-on-read write config: the mode plus the options gated to it. */
   private static final Row WRITE_CDC_CONFIG_ROW =
       Row.withSchema(WRITE_PROVIDER.configurationSchema())
@@ -178,8 +192,50 @@ public class IcebergSchemaTransformTranslationTest {
   }
 
   @Test
+  public void testReCreateOverwriteWriteTransformFromRow() {
+    IcebergWriteSchemaTransform writeTransform =
+        (IcebergWriteSchemaTransform) WRITE_PROVIDER.from(WRITE_OVERWRITE_CONFIG_ROW);
+    IcebergSchemaTransformTranslation.IcebergWriteSchemaTransformTranslator translator =
+        new IcebergSchemaTransformTranslation.IcebergWriteSchemaTransformTranslator();
+    IcebergWriteSchemaTransform recreated =
+        translator.fromConfigRow(
+            translator.toConfigRow(writeTransform), PipelineOptionsFactory.create());
+    assertEquals(WRITE_OVERWRITE_CONFIG_ROW, recreated.getConfigurationRow());
+  }
+
+  @Test
   public void testWriteTransformProtoTranslation()
       throws InvalidProtocolBufferException, IOException {
+    assertWriteTransformProtoTranslation(WRITE_CONFIG_ROW);
+  }
+
+  @Test
+  public void testOverwriteWriteTransformProtoTranslation() throws IOException {
+    String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(Types.NestedField.required(1, "str", Types.StringType.get()));
+    Table table = warehouse.createTable(TableIdentifier.parse(identifier), schema);
+    table
+        .newAppend()
+        .appendFile(
+            warehouse.writeRecords(
+                "overwrite-translation.parquet",
+                schema,
+                Collections.singletonList(
+                    TestFixtures.createRecord(schema, ImmutableMap.of("str", "a")))))
+        .commit();
+    Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
+    properties.put("warehouse", warehouse.location);
+    Row configRow =
+        Row.fromRow(WRITE_OVERWRITE_CONFIG_ROW)
+            .withFieldValue("table", identifier)
+            .withFieldValue("catalog_properties", properties)
+            .withFieldValue("validate_from_snapshot_id", table.currentSnapshot().snapshotId())
+            .build();
+    assertWriteTransformProtoTranslation(configRow);
+  }
+
+  private void assertWriteTransformProtoTranslation(Row configRow) throws IOException {
     // First build a pipeline
     Pipeline p = Pipeline.create();
     Schema inputSchema = Schema.builder().addStringField("str").build();
@@ -190,7 +246,7 @@ public class IcebergSchemaTransformTranslationTest {
             .setRowSchema(inputSchema);
 
     IcebergWriteSchemaTransform writeTransform =
-        (IcebergWriteSchemaTransform) WRITE_PROVIDER.from(WRITE_CONFIG_ROW);
+        (IcebergWriteSchemaTransform) WRITE_PROVIDER.from(configRow);
     PCollectionRowTuple.of(INPUT_TAG, input).apply(writeTransform);
 
     // Then translate the pipeline to a proto and extract IcebergWriteSchemaTransform proto
@@ -219,7 +275,7 @@ public class IcebergSchemaTransformTranslationTest {
     assertEquals(WRITE_PROVIDER.configurationSchema(), schemaFromSpec);
     Row rowFromSpec = RowCoder.of(schemaFromSpec).decode(payload.getConfigurationRow().newInput());
 
-    assertEquals(WRITE_CONFIG_ROW, rowFromSpec);
+    assertEquals(configRow, rowFromSpec);
 
     // Use the information in the proto to recreate the IcebergWriteSchemaTransform
     IcebergSchemaTransformTranslation.IcebergWriteSchemaTransformTranslator translator =
@@ -227,7 +283,7 @@ public class IcebergSchemaTransformTranslationTest {
     IcebergWriteSchemaTransform writeTransformFromSpec =
         translator.fromConfigRow(rowFromSpec, PipelineOptionsFactory.create());
 
-    assertEquals(WRITE_CONFIG_ROW, writeTransformFromSpec.getConfigurationRow());
+    assertEquals(configRow, writeTransformFromSpec.getConfigurationRow());
   }
 
   @Test

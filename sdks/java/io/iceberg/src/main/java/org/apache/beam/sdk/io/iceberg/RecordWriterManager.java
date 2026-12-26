@@ -291,6 +291,9 @@ class RecordWriterManager implements AutoCloseable {
   private Table loadOrCreateTable(IcebergDestination destination, Schema dataSchema) {
     Catalog catalog = catalogConfig.catalog();
     TableIdentifier identifier = destination.getTableIdentifier();
+    if (destination.getRequireExistingTable()) {
+      return catalog.loadTable(identifier);
+    }
     Namespace namespace = identifier.namespace();
     @Nullable IcebergTableCreateConfig createConfig = destination.getTableCreateConfig();
     PartitionSpec partitionSpec =

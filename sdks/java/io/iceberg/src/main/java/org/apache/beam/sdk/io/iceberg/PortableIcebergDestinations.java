@@ -50,8 +50,16 @@ class PortableIcebergDestinations implements DynamicDestinations {
     this.partitionFields = partitionFields;
     this.sortFields = sortFields;
     this.tableProperties = tableProperties;
-    RowFilter rf = new RowFilter(inputSchema);
+    this.rowFilter = createRowFilter(inputSchema, fieldsToDrop, fieldsToKeep, onlyField);
+    this.fileFormat = fileFormat;
+  }
 
+  static RowFilter createRowFilter(
+      Schema inputSchema,
+      @Nullable List<String> fieldsToDrop,
+      @Nullable List<String> fieldsToKeep,
+      @Nullable String onlyField) {
+    RowFilter rf = new RowFilter(inputSchema);
     if (fieldsToDrop != null) {
       rf = rf.drop(fieldsToDrop);
     }
@@ -61,8 +69,7 @@ class PortableIcebergDestinations implements DynamicDestinations {
     if (onlyField != null) {
       rf = rf.only(onlyField);
     }
-    this.rowFilter = rf;
-    this.fileFormat = fileFormat;
+    return rf;
   }
 
   @Override

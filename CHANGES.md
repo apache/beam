@@ -88,6 +88,7 @@
 
 ## I/Os
 
+* (Java) IcebergIO and Managed Iceberg writes support atomic, bounded replacement by an explicit row filter, including empty replacements, with optional snapshot-based conflict validation ([#42419](https://github.com/apache/beam/issues/42419)).
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).
@@ -117,6 +118,7 @@
 [comment]: # "generic breaking changes if not covered in following sections."
 
 * Iceberg read filters (IcebergIO, Managed `ICEBERG` and `ICEBERG_CDC`, YAML and Python) now leave out rows where the column is null for `NOT IN`, `<>`, `<` and `<=` (also with the column on the right, such as `10 > "c"`), as SQL does. To keep those rows, write `"c" IS NULL OR <predicate>` ([#41999](https://github.com/apache/beam/pull/41999)).
+* Iceberg SQL filters used by reads and `RewriteDataFiles` now treat comparisons with `NULL`, such as `column = NULL` and `column <> NULL` (including reversed operands), as matching no rows. Use `column IS NULL` or `column IS NOT NULL` to test for null values ([#42420](https://github.com/apache/beam/pull/42420)).
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
 * (Python) File-based sinks such as `WriteToText` now fail at construction if `num_shards` is a boolean, negative or not an `int`. `None` is accepted and means 0, the default ([#40331](https://github.com/apache/beam/pull/40331)).

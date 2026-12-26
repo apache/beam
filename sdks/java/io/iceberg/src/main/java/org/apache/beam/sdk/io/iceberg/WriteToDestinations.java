@@ -63,21 +63,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
   private final @Nullable Integer directWriteByteLimit;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
-
-  WriteToDestinations(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      @Nullable Duration triggeringFrequency,
-      @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties) {
-    this(
-        catalogConfig,
-        dynamicDestinations,
-        triggeringFrequency,
-        directWriteByteLimit,
-        writeProperties,
-        null);
-  }
+  private final PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>>
+      committer;
 
   WriteToDestinations(
       IcebergCatalogConfig catalogConfig,
@@ -85,13 +72,15 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
       @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> committer) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
     this.directWriteByteLimit = directWriteByteLimit;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.committer = committer;
     // single unique prefix per write transform
     this.filePrefix = UUID.randomUUID().toString();
   }
@@ -110,8 +99,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
     }
 
     // Commit files to tables
-    PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+    PCollection<KV<String, SnapshotInfo>> snapshots = writtenFiles.apply(committer);
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }

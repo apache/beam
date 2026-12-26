@@ -40,8 +40,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>Only {@link #getSnapshots()} is always present. {@link #getDeadLetterRows()} (late-but-valid
  * records) and {@link #getFailedRows()} (per-record poison rows) are non-null only for results
  * built by {@link #cdc}, that is, by {@code IcebergIO.writeCdcRows}, and {@code getFailedRows()}
- * additionally only when error handling was enabled. The append-only sink ({@code
- * IcebergIO.writeRows}) leaves both null rather than exposing outputs that can never carry data.
+ * additionally only when error handling was enabled. The file-writing sink ({@code
+ * IcebergIO.writeRows}), in either append or overwrite mode, leaves both null rather than exposing
+ * outputs that can never carry data.
  */
 public final class IcebergWriteResult implements POutput {
 
@@ -78,7 +79,7 @@ public final class IcebergWriteResult implements POutput {
    *
    * @return the dead-letter {@code PCollection<Row>} for results produced by {@code
    *     IcebergIO.writeCdcRows}/{@link #cdc}. Throws when attempting to retrieve it for the
-   *     append-only sink ({@code IcebergIO.writeRows}) as has no dead-letter output.
+   *     file-writing sink ({@code IcebergIO.writeRows}) as it has no dead-letter output.
    */
   public PCollection<Row> getDeadLetterRows() {
     return checkStateNotNull(deadLetterRows);

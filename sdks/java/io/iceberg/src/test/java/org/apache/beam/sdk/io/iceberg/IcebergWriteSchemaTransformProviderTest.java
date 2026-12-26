@@ -30,8 +30,11 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import com.fasterxml.jackson.core.JsonParseException;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.UncheckedIOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -45,6 +48,7 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.StreamingOptions;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.testing.PAssert;
@@ -137,6 +141,476 @@ public class IcebergWriteSchemaTransformProviderTest {
             .build();
 
     new IcebergWriteSchemaTransformProvider().from(transformConfigRow);
+  }
+
+  @Test
+  public void testMergeOnReadRejectsSideInputCacheOptionsWithSchemaNames() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    Map<String, Object> options =
+        ImmutableMap.of(
+            "use_side_input_table_cache", true,
+            "table_cache_refresh_interval_seconds", 60,
+            "maximum_table_cache_size", 100,
+            "table_cache_polling_buckets", 2);
+    for (Map.Entry<String, Object> option : options.entrySet()) {
+      Row config =
+          Row.withSchema(provider.configurationSchema())
+              .withFieldValue("table", "default.table")
+              .withFieldValue("mode", "merge-on-read")
+              .withFieldValue(option.getKey(), option.getValue())
+              .build();
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, () -> provider.from(config));
+      assertEquals(
+          "The following options are not supported in 'merge-on-read' mode yet: ["
+              + option.getKey()
+              + "]",
+          error.getMessage());
+    }
+  }
+
+  @Test
+  public void testOverwritePipelineValidation() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    Configuration.Builder requiredOptions =
+        Configuration.builder().setTable("default.table").setMode("overwrite");
+    // Overwrite requires a filter, but a baseline snapshot is optional
+    assertThrows(IllegalArgumentException.class, () -> provider.from(requiredOptions.build()));
+    assertNotNull(provider.from(requiredOptions.setOverwriteFilter("id = 1").build()));
+    // A baseline snapshot without a filter is invalid
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            provider.from(
+                Configuration.builder()
+                    .setTable("default.table")
+                    .setMode("overwrite")
+                    .setValidateFromSnapshotId(123L)
+                    .build()));
+    for (String blank : asList("", " ", "\t\n")) {
+      // Empty or whitespace-only filters are invalid even with a baseline snapshot
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              provider.from(
+                  requiredOptions
+                      .setOverwriteFilter(blank)
+                      .setValidateFromSnapshotId(123L)
+                      .build()));
+    }
+    assertNotNull(provider.from(requiredOptions.setOverwriteFilter("id = 1").build()));
+    for (String mode : asList("append", "merge-on-read")) {
+      Configuration.Builder builder =
+          Configuration.builder().setTable("default.table").setMode(mode);
+      // Overwrite filters are not supported in append or merge-on-read mode
+      IllegalArgumentException filterError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> provider.from(builder.setOverwriteFilter("id = 1").build()));
+      assertThat(filterError.getMessage(), Matchers.containsString("overwrite_filter"));
+      // Overwrite baseline snapshots are not supported in append or merge-on-read mode
+      IllegalArgumentException snapshotError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  provider.from(
+                      Configuration.builder()
+                          .setTable("default.table")
+                          .setMode(mode)
+                          .setValidateFromSnapshotId(123L)
+                          .build()));
+      assertThat(snapshotError.getMessage(), Matchers.containsString("validate_from_snapshot_id"));
+    }
+    // Omitting the mode defaults to append, which rejects overwrite options
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            provider.from(
+                Configuration.builder()
+                    .setTable("default.table")
+                    .setOverwriteFilter("id = 1")
+                    .setValidateFromSnapshotId(123L)
+                    .build()));
+    for (String table :
+        asList(
+            "default.table_{id}",
+            "default.{nested.id}",
+            "default.table_{$YYYY}",
+            "{db}.{table}",
+            "{table}",
+            "{\"namespace\":[\"default\"],\"name\":\"table_{id}\"}")) {
+      // Overwrite does not support dynamic destinations
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable(table)
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setValidateFromSnapshotId(123L)
+                              .build()));
+      assertThat(error.getMessage(), Matchers.containsString("fixed table identifier"));
+    }
+    Configuration.Builder builder =
+        Configuration.builder()
+            .setTable("default.table")
+            .setMode("OVERWRITE")
+            .setOverwriteFilter("id = 1")
+            .setValidateFromSnapshotId(123L)
+            .setDistributionMode("hash")
+            .setAutosharding(true)
+            .setWriteProperties(ImmutableMap.of("write.parquet.compression-codec", "gzip"))
+            .setUseSideInputTableCache(true)
+            .setMaximumTableCacheSize(100)
+            .setTableCachePollingBuckets(2);
+    new IcebergWriteSchemaTransformProvider().from(builder.build());
+    // Overwrite accepts shared writer options but rejects CDC-only options
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new IcebergWriteSchemaTransformProvider()
+                    .from(builder.setUpsert(true).setNumShards(4).setSinkId("sink").build()));
+    assertThat(error.getMessage(), Matchers.containsString("[upsert, num_shards, sink_id]"));
+  }
+
+  @Test
+  public void testOverwriteRejectsUnsupportedFiltersEagerly() {
+    for (String filter :
+        asList(
+            "id =",
+            "(id = 1",
+            "id IN (1, )",
+            "NOT (id = 1)",
+            "event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-07'",
+            "category LIKE 'a%'",
+            "TRUE",
+            "1 = 1",
+            "id = 1 OR category LIKE 'a%'")) {
+      assertThrows(
+          filter,
+          IllegalArgumentException.class,
+          () ->
+              new IcebergWriteSchemaTransformProvider()
+                  .from(
+                      Configuration.builder()
+                          .setTable("default.table")
+                          .setMode("overwrite")
+                          .setOverwriteFilter(filter)
+                          .build()));
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsTableCreationOptions() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    for (boolean empty : asList(false, true)) {
+      Map<String, Object> options =
+          ImmutableMap.of(
+              "partition_fields",
+              empty ? Collections.emptyList() : asList("id"),
+              "sort_fields",
+              empty ? Collections.emptyList() : asList("id desc"),
+              "table_properties",
+              empty ? Collections.emptyMap() : ImmutableMap.of("format-version", "2"));
+      for (Map.Entry<String, Object> option : options.entrySet()) {
+        Row config =
+            Row.withSchema(provider.configurationSchema())
+                .withFieldValue("table", "default.table")
+                .withFieldValue("mode", "overwrite")
+                .withFieldValue("overwrite_filter", "id = 1")
+                .withFieldValue(option.getKey(), option.getValue())
+                .build();
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> provider.from(config));
+        assertThat(error.getMessage(), Matchers.containsString(option.getKey()));
+      }
+    }
+  }
+
+  @Test
+  public void testAppendAndMergeOnReadRetainSharedOptions() {
+    for (String mode : asList("append", "merge-on-read")) {
+      assertNotNull(
+          new IcebergWriteSchemaTransformProvider()
+              .from(
+                  Configuration.builder()
+                      .setTable("default.table")
+                      .setMode(mode)
+                      .setPartitionFields(asList("id"))
+                      .setSortFields(asList("id desc"))
+                      .setTableProperties(ImmutableMap.of("format-version", "2"))
+                      .setTriggeringFrequencySeconds(60)
+                      .build()));
+    }
+  }
+
+  @Test
+  public void testOverwriteAcceptsJsonTableIdentifiers() {
+    Map<String, TableIdentifier> identifiers =
+        ImmutableMap.of(
+            "{\"namespace\":[\"default\"],\"name\":\"table\"}",
+            TableIdentifier.of("default", "table"),
+            " \n{ \n\"namespace\": [\"db.with.dots\"], \"name\": \"table.with.dots\"} \r\t",
+            TableIdentifier.of("db.with.dots", "table.with.dots"));
+    Schema schema = Schema.builder().addInt64Field("id").build();
+    Row row = Row.withSchema(schema).addValues(1L).build();
+    for (Map.Entry<String, TableIdentifier> table : identifiers.entrySet()) {
+      Pipeline pipeline = Pipeline.create();
+      PCollectionRowTuple.of(INPUT_TAG, pipeline.apply(Create.of(row).withRowSchema(schema)))
+          .apply(
+              new IcebergWriteSchemaTransformProvider()
+                  .from(
+                      Configuration.builder()
+                          .setTable(table.getKey())
+                          .setMode("overwrite")
+                          .setOverwriteFilter("id = 1")
+                          .setDistributionMode(distributionMode.name())
+                          .build()));
+      List<TableIdentifier> actual = new ArrayList<>();
+      pipeline.traverseTopologically(
+          new Pipeline.PipelineVisitor.Defaults() {
+            @Override
+            public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+              if (node.getTransform() instanceof IcebergIO.WriteRows) {
+                actual.add(((IcebergIO.WriteRows) node.getTransform()).getTableIdentifier());
+              }
+              return CompositeBehavior.ENTER_TRANSFORM;
+            }
+          });
+      assertEquals(Collections.singletonList(table.getValue()), actual);
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsTrailingJsonContent() {
+    for (String suffix : asList(" trailing", "_{col}", " {}", " true")) {
+      UncheckedIOException error =
+          assertThrows(
+              UncheckedIOException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"}" + suffix)
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .build()));
+      assertThat(error.getCause(), Matchers.instanceOf(JsonProcessingException.class));
+    }
+  }
+
+  @Test
+  public void testOverwriteReportsTruncatedJsonParseFailure() {
+    UncheckedIOException error =
+        assertThrows(
+            UncheckedIOException.class,
+            () ->
+                new IcebergWriteSchemaTransformProvider()
+                    .from(
+                        Configuration.builder()
+                            .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"")
+                            .setMode("overwrite")
+                            .setOverwriteFilter("id = 1")
+                            .build()));
+    assertThat(error.getCause(), Matchers.instanceOf(JsonParseException.class));
+    assertThat(error.getCause().getMessage(), Matchers.containsString("end-of-input"));
+  }
+
+  @Test
+  public void testOverwriteRejectsNonpositiveValidationSnapshots() {
+    for (long snapshot : asList(Long.MIN_VALUE, -1L, 0L)) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setValidateFromSnapshotId(snapshot)
+                              .build()));
+      assertThat(error.getMessage(), Matchers.containsString("validate_from_snapshot_id"));
+    }
+  }
+
+  @Test
+  public void testOverwriteRejectsStreamingWriterOptions() {
+    for (int value : asList(-1, 0, 1024)) {
+      IllegalArgumentException triggeringError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setTriggeringFrequencySeconds(value)
+                              .build()));
+      assertThat(
+          triggeringError.getMessage(), Matchers.containsString("triggering_frequency_seconds"));
+      IllegalArgumentException directWriteError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setDirectWriteByteLimit(value)
+                              .build()));
+      assertThat(directWriteError.getMessage(), Matchers.containsString("direct_write_byte_limit"));
+      IllegalArgumentException refreshError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new IcebergWriteSchemaTransformProvider()
+                      .from(
+                          Configuration.builder()
+                              .setTable("default.table")
+                              .setMode("overwrite")
+                              .setOverwriteFilter("id = 1")
+                              .setUseSideInputTableCache(true)
+                              .setTableCacheRefreshIntervalSeconds(value)
+                              .build()));
+      assertThat(
+          refreshError.getMessage(),
+          Matchers.containsString("table_cache_refresh_interval_seconds"));
+    }
+  }
+
+  @Test
+  public void testWriteModesRejectConflictingProjections() {
+    Schema schema = Schema.builder().addInt64Field("id").addStringField("extra").build();
+    Row row = Row.withSchema(schema).addValues(1L, "discard").build();
+    for (String mode : asList("append", "overwrite")) {
+      for (Configuration.Builder projection :
+          asList(
+              Configuration.builder().setDrop(asList("extra")).setKeep(asList("id")),
+              Configuration.builder().setDrop(asList("extra")).setOnly("extra"),
+              Configuration.builder().setKeep(asList("id")).setOnly("extra"))) {
+        Configuration.Builder config = projection.setTable("default.table").setMode(mode);
+        if ("overwrite".equals(mode)) {
+          config.setOverwriteFilter("id = 1");
+        }
+        PCollectionRowTuple input =
+            PCollectionRowTuple.of(
+                INPUT_TAG, Pipeline.create().apply(Create.of(row).withRowSchema(schema)));
+        IllegalStateException error =
+            assertThrows(
+                IllegalStateException.class,
+                () -> input.apply(new IcebergWriteSchemaTransformProvider().from(config.build())));
+        assertThat(
+            error.getMessage(), Matchers.containsString("only one of 'keep', 'drop', or 'only'"));
+      }
+    }
+  }
+
+  @Test
+  public void testOverwriteUsingManagedTransform() throws Exception {
+    writeOverwriteUsingManagedTransform(null);
+  }
+
+  @Test
+  public void testOverwriteWithDrop() throws Exception {
+    writeOverwriteUsingManagedTransform("drop");
+  }
+
+  @Test
+  public void testOverwriteWithKeep() throws Exception {
+    writeOverwriteUsingManagedTransform("keep");
+  }
+
+  @Test
+  public void testOverwriteWithOnly() throws Exception {
+    writeOverwriteUsingManagedTransform("only");
+  }
+
+  @Test
+  public void testOverwriteWithoutBaselineUsingManagedTransform() throws Exception {
+    writeOverwriteUsingManagedTransform(null, false);
+  }
+
+  private void writeOverwriteUsingManagedTransform(@Nullable String projection) throws Exception {
+    writeOverwriteUsingManagedTransform(projection, true);
+  }
+
+  private void writeOverwriteUsingManagedTransform(@Nullable String projection, boolean validate)
+      throws Exception {
+    String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
+    Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+    table
+        .newAppend()
+        .appendFile(
+            warehouse.writeRecords("replace.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
+        .appendFile(
+            warehouse.writeRecords("retain.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT2))
+        .commit();
+    long baseSnapshot = table.currentSnapshot().snapshotId();
+    Map<String, Object> config = new HashMap<>();
+    config.put("table", identifier);
+    config.put(
+        "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
+    config.put("mode", "overwrite");
+    config.put("overwrite_filter", "id < 3");
+    if (validate) {
+      config.put("validate_from_snapshot_id", baseSnapshot);
+    }
+    config.put("distribution_mode", distributionMode.name());
+    config.put("use_side_input_table_cache", true);
+    config.put("maximum_table_cache_size", 10);
+    config.put("write_properties", ImmutableMap.of("write.parquet.compression-codec", "gzip"));
+    Schema dataSchema = IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+    Row replacement = Row.withSchema(dataSchema).addValues(0L, "replacement").build();
+    Row input = replacement;
+    if ("only".equals(projection)) {
+      Schema inputSchema =
+          Schema.builder().addRowField("record", dataSchema).addStringField("extra").build();
+      input = Row.withSchema(inputSchema).addValues(replacement, "discard").build();
+      config.put("only", "record");
+    } else if (projection != null) {
+      Schema inputSchema =
+          Schema.builder().addFields(dataSchema.getFields()).addStringField("extra").build();
+      input = Row.withSchema(inputSchema).addValues(0L, "replacement", "discard").build();
+      config.put(projection, "drop".equals(projection) ? asList("extra") : asList("id", "data"));
+    }
+    PCollection<Row> snapshots =
+        testPipeline
+            .apply(Create.of(input).withRowSchema(input.getSchema()))
+            .apply(Managed.write(Managed.ICEBERG).withConfig(config))
+            .get(SNAPSHOTS_TAG);
+    int[] fieldFilters = {0};
+    testPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().endsWith("/Filter overwrite fields")) {
+              fieldFilters[0]++;
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+        });
+    assertEquals(projection == null ? 0 : 1, fieldFilters[0]);
+    PAssert.that(snapshots)
+        .satisfies(new VerifyOutputs(Collections.singletonList(identifier), "overwrite"));
+    testPipeline.run().waitUntilFinish();
+
+    table.refresh();
+    List<Record> expected = new ArrayList<>(TestFixtures.FILE1SNAPSHOT2);
+    expected.add(IcebergUtils.beamRowToIcebergRecord(table.schema(), replacement));
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(table).build()),
+        Matchers.containsInAnyOrder(expected.toArray()));
+    assertEquals(baseSnapshot, table.currentSnapshot().parentId().longValue());
   }
 
   @Test
@@ -316,6 +790,11 @@ public class IcebergWriteSchemaTransformProviderTest {
             p.apply("DummyInput", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
                 .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA)));
 
+    String expectedMessage =
+        "Cannot specify side-input cache sub-options (table_cache_refresh_interval_seconds, "
+            + "maximum_table_cache_size, table_cache_polling_buckets) without explicitly setting "
+            + "use_side_input_table_cache to true.";
+
     // Setting sub-options when use_side_input_table_cache is not set (null) must throw
     // IllegalArgumentException
     Configuration configWithMaxCacheSizeOnly =
@@ -325,9 +804,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setMaximumTableCacheSize(50)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithMaxCacheSizeOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithMaxCacheSizeOnly)))
+            .getMessage());
 
     Configuration configWithRefreshIntervalOnly =
         Configuration.builder()
@@ -336,9 +818,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setTableCacheRefreshIntervalSeconds(60)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithRefreshIntervalOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithRefreshIntervalOnly)))
+            .getMessage());
 
     Configuration configWithPollingBucketsOnly =
         Configuration.builder()
@@ -347,9 +832,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setCatalogProperties(Collections.singletonMap("type", "hadoop"))
             .setTableCachePollingBuckets(2)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(configWithPollingBucketsOnly)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(configWithPollingBucketsOnly)))
+            .getMessage());
 
     // Setting use_side_input_table_cache to false while setting sub-options must throw
     // IllegalArgumentException
@@ -361,9 +849,12 @@ public class IcebergWriteSchemaTransformProviderTest {
             .setUseSideInputTableCache(false)
             .setMaximumTableCacheSize(50)
             .build();
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dummyInput.apply(provider.from(invalidConfigWithFalse)));
+    assertEquals(
+        expectedMessage,
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dummyInput.apply(provider.from(invalidConfigWithFalse)))
+            .getMessage());
 
     // Explicitly setting use_side_input_table_cache to true with sub-options succeeds
     Configuration validConfig =

@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.Read;
 import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
@@ -34,6 +35,9 @@ import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.transforms.windowing.DefaultTrigger;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -448,6 +452,10 @@ public class IcebergIO {
 
     abstract @Nullable Duration getTriggeringFrequency();
 
+    abstract @Nullable String getOverwriteByRowFilter();
+
+    abstract @Nullable Long getValidateFromSnapshot();
+
     abstract @Nullable Integer getDirectWriteByteLimit();
 
     abstract DistributionMode getDistributionMode();
@@ -479,6 +487,10 @@ public class IcebergIO {
       abstract Builder setDynamicDestinations(DynamicDestinations destinations);
 
       abstract Builder setTriggeringFrequency(Duration triggeringFrequency);
+
+      abstract Builder setOverwriteByRowFilter(String filter);
+
+      abstract Builder setValidateFromSnapshot(Long fromSnapshotId);
 
       abstract Builder setDirectWriteByteLimit(Integer directWriteByteLimit);
 
@@ -526,6 +538,75 @@ public class IcebergIO {
      */
     public WriteRows withTriggeringFrequency(Duration triggeringFrequency) {
       return toBuilder().setTriggeringFrequency(triggeringFrequency).build();
+    }
+
+    /**
+     * Atomically replaces files matching a SQL row filter in a single existing table instead of
+     * appending. Optionally set {@link #withValidateFromSnapshot(long)} to enable conflict
+     * validation.
+     *
+     * <p>Overwrite operations are only supported for bounded input in {@link GlobalWindows}. Late
+     * elements, custom triggers, and dynamic destinations are not allowed.
+     *
+     * <p>Empty {@link org.apache.beam.sdk.values.PCollection}s are supported: matching files will
+     * be deleted without adding replacements.
+     *
+     * <p>The resulting snapshot is available through the usual {@link IcebergWriteResult} output.
+     *
+     * <p>This is a file-level overwrite, not a row-level update: every removed file must match the
+     * filter completely, and all added files must contain only matching rows. If a file only
+     * partially matches, or Iceberg cannot prove containment from its metadata, the commit fails
+     * rather than removing unrelated rows or adding rows outside the filter. All replacement files
+     * must use the same partition specification; mixed-spec additions fail before committing.
+     *
+     * <p>Without a validation snapshot (set via {@link #withValidateFromSnapshot(long)}), the
+     * overwrite logs a warning and does not check for concurrent conflicting changes; intervening
+     * changes within the filter may be replaced. With a validation snapshot, Iceberg's serializable
+     * conflict checks reject conflicting data additions and deletions within the filter since that
+     * baseline; however, disjoint concurrent writes may still commit.
+     *
+     * <p>Each independent run requires a freshly expanded pipeline graph. The operation UUID is
+     * embedded during graph expansion, so reusing a graph with repeated {@code Pipeline.run()}
+     * calls or Classic Dataflow templates is unsupported.
+     *
+     * <p>Operational note: the Iceberg connector records an operation ID in the summary of each
+     * committed snapshot so retries can recognize completed overwrites. To preserve this recovery
+     * behavior, configure snapshot-expiration maintenance to retain these snapshots and contiguous
+     * history back to them throughout the pipeline's execution and retry window. A history gap that
+     * hides a retained marker causes failure rather than risking replacement of later writes. If a
+     * committed snapshot expires before a retry, an overwrite without a validation baseline may be
+     * applied again.
+     *
+     * @param filter nonblank SQL predicate selecting the replacement scope, e.g. {@code event_date
+     *     = DATE '2026-12-11'}
+     */
+    public WriteRows withOverwriteByRowFilter(String filter) {
+      Preconditions.checkArgument(
+          filter != null && !filter.trim().isEmpty(),
+          "Overwrite filter must not be null or blank.");
+      FilterUtils.validateSyntax(filter);
+      return toBuilder().setOverwriteByRowFilter(filter).build();
+    }
+
+    /**
+     * Sets the caller-supplied conflict-validation baseline for {@link
+     * #withOverwriteByRowFilter(String)}. The snapshot must exist in the destination table's
+     * history.
+     *
+     * <p>This baseline is optional and is never inferred or reset by workers. If left unset, the
+     * overwrite logs a warning and skips concurrent-change validation, so intervening changes
+     * within the overwrite filter may be replaced. Capture it before computing replacement data,
+     * especially before reading the destination table. It selects the starting point for conflict
+     * validation, not a snapshot to read or restore. Reuse it on retries and restarts; choosing a
+     * newer snapshot deliberately changes which concurrent writes are protected against. This
+     * option cannot be used without an overwrite filter.
+     *
+     * @param fromSnapshotId positive ID of the snapshot captured before computing replacement data
+     */
+    public WriteRows withValidateFromSnapshot(long fromSnapshotId) {
+      Preconditions.checkArgument(
+          fromSnapshotId > 0, "Validation snapshot ID must be greater than 0.");
+      return toBuilder().setValidateFromSnapshot(fromSnapshotId).build();
     }
 
     public WriteRows withDirectWriteByteLimit(Integer directWriteByteLimit) {
@@ -634,6 +715,12 @@ public class IcebergIO {
     @Override
     public void populateDisplayData(DisplayData.Builder builder) {
       super.populateDisplayData(builder);
+      builder.addIfNotNull(
+          DisplayData.item("overwriteByRowFilter", getOverwriteByRowFilter())
+              .withLabel("Overwrite Row Filter"));
+      builder.addIfNotNull(
+          DisplayData.item("validateFromSnapshot", getValidateFromSnapshot())
+              .withLabel("Validation Snapshot ID"));
       builder.add(
           DisplayData.item("useSideInputTableCache", getUseSideInputTableCache())
               .withLabel("Using Side-Input Table Cache"));
@@ -655,6 +742,51 @@ public class IcebergIO {
           1 == allToArgs.stream().filter(Predicates.notNull()).count(),
           "Must set exactly one of table identifier or dynamic destinations object.");
 
+      Preconditions.checkArgument(
+          getValidateFromSnapshot() == null || getOverwriteByRowFilter() != null,
+          "withValidateFromSnapshot() requires withOverwriteByRowFilter().");
+      PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> committer;
+      if (getOverwriteByRowFilter() != null) {
+        Preconditions.checkArgument(
+            getTableIdentifier() != null,
+            "Overwrite requires a static table identifier; dynamic destinations are not"
+                + " supported.");
+        Preconditions.checkArgument(
+            !IcebergUtils.isUnbounded(input), "Overwrite requires bounded input.");
+        Preconditions.checkArgument(
+            input.getWindowingStrategy().getWindowFn() instanceof GlobalWindows,
+            "Overwrite requires GlobalWindows.");
+        Preconditions.checkArgument(
+            input.getWindowingStrategy().getTrigger() instanceof DefaultTrigger,
+            "Overwrite requires DefaultTrigger.");
+        Preconditions.checkArgument(
+            input.getWindowingStrategy().getAllowedLateness().equals(Duration.ZERO),
+            "Overwrite requires zero allowed lateness.");
+        Preconditions.checkArgument(
+            getTriggeringFrequency() == null, "Overwrite does not support a triggering frequency.");
+        Preconditions.checkArgument(
+            getPartitionFields() == null,
+            "Overwrite does not support partition fields for table creation.");
+        Preconditions.checkArgument(
+            getSortFields() == null, "Overwrite does not support sort fields for table creation.");
+        Preconditions.checkArgument(
+            getDirectWriteByteLimit() == null,
+            "Overwrite does not support a direct write byte limit.");
+        Preconditions.checkArgument(
+            getTableCacheRefreshInterval() == null,
+            "Overwrite does not support a table cache refresh interval.");
+        committer =
+            new OverwriteFilesToTable(
+                getCatalogConfig(),
+                IcebergUtils.tableIdentifierToString(
+                    Preconditions.checkNotNull(getTableIdentifier())),
+                Preconditions.checkNotNull(getOverwriteByRowFilter()),
+                getValidateFromSnapshot(),
+                UUID.randomUUID().toString());
+      } else {
+        committer = new AppendFilesToTables(getCatalogConfig(), UUID.randomUUID().toString());
+      }
+
       DynamicDestinations destinations = getDynamicDestinations();
       if (destinations == null) {
         destinations =
@@ -663,6 +795,10 @@ public class IcebergIO {
                 input.getSchema(),
                 getPartitionFields(),
                 getSortFields());
+      }
+
+      if (getOverwriteByRowFilter() != null) {
+        destinations = DynamicDestinations.existingDestination(destinations);
       }
 
       // Assign destinations before re-windowing to global in WriteToDestinations because
@@ -679,8 +815,9 @@ public class IcebergIO {
               || getTableCachePollingBuckets() != null;
       Preconditions.checkArgument(
           getUseSideInputTableCache() || !hasSideInputOptions,
-          "Cannot specify side-input cache sub-options (maximumTableCacheSize, "
-              + "tableCacheRefreshInterval, tableCachePollingBuckets) without enabling side-input table cache via withSideInputTableCache().");
+          "Cannot specify side-input cache sub-options (maximumTableCacheSize,"
+              + " tableCacheRefreshInterval, tableCachePollingBuckets) without enabling side-input"
+              + " table cache via withSideInputTableCache().");
 
       PCollectionView<Map<String, SerializableTableSpec>> metadataView = null;
       if (getUseSideInputTableCache()) {
@@ -717,7 +854,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      committer));
         case HASH:
           return input
               .apply(
@@ -732,7 +870,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getAutoSharding(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      committer));
         default:
           throw new UnsupportedOperationException(
               "Unsupported distribution mode: " + getDistributionMode());
