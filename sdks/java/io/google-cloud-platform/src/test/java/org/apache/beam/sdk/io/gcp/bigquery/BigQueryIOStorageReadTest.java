@@ -479,6 +479,26 @@ public class BigQueryIOStorageReadTest {
     assertEquals(5, sources.size());
   }
 
+  @Test
+  public void testTableSourceInitialSplit_WhenTableNotFound() throws Exception {
+    // No project is given, so the error should name the default one.
+    fakeDatasetService.createDataset("project-id", "dataset", "", "", null);
+    TableReference tableRef = BigQueryHelpers.parseTableSpec("dataset.table");
+
+    BigQueryStorageTableSource<TableRow> tableSource =
+        BigQueryStorageTableSource.create(
+            ValueProvider.StaticValueProvider.of(tableRef),
+            null,
+            null,
+            new TableRowParser(),
+            TableRowJsonCoder.of(),
+            new FakeBigQueryServices().withDatasetService(fakeDatasetService));
+
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Table not found: project-id:dataset.table");
+    tableSource.split(1024L, options);
+  }
+
   private static final String AVRO_SCHEMA_STRING =
       "{\"namespace\": \"example.avro\",\n"
           + " \"type\": \"record\",\n"
