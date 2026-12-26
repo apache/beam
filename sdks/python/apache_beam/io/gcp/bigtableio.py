@@ -37,8 +37,11 @@ those generated rows in the table.
 """
 # pytype: skip-file
 
+import atexit
 import logging
+import os
 import struct
+import threading
 
 import apache_beam as beam
 from apache_beam import version as beam_version
@@ -70,6 +73,155 @@ except ImportError:
 
 __all__ = ['WriteToBigTable', 'ReadFromBigtable']
 
+# Process-wide Bigtable clients keyed by (project_id, emulator host).
+# google-cloud-bigtable >=2.42.0 starts a PeriodicExportingMetricReader per
+# classic Client that is not released when the Client is garbage collected
+# (googleapis/google-cloud-python#19597), and Client.close() does not close
+# the internal data client. Keep one Client per project for the process
+# lifetime; do not close entries from DoFn teardown.
+# apache_beam.utils.shared.Shared is a weakref keepalive that can be displaced
+# by another Shared acquire, which would recreate Clients and leak exporter
+# threads. A non-evicting module-level dict holds a strong reference for the
+# worker process lifetime (unlike a TTL cache such as Datastore IO's
+# ttl_cache, which would periodically recreate Clients and leak exporter
+# threads).
+#
+# Client.__init__ reads BIGTABLE_EMULATOR_HOST to decide whether to connect to
+# the emulator or to production Bigtable, so the emulator host is part of the
+# key. Otherwise a process that changes BIGTABLE_EMULATOR_HOST would reuse a
+# client bound to the previous endpoint. On production workers the variable is
+# unset or empty, so there is still one client per project. Empty and unset
+# both map to None in the cache key.
+_CLIENT_CACHE_LOCK = threading.Lock()
+_CLIENT_CACHE = {}
+
+
+def _client_cache_key(project_id):
+  return (project_id, os.environ.get('BIGTABLE_EMULATOR_HOST') or None)
+
+
+def _get_shared_client(project_id):
+  """Return a process-wide Bigtable Client for ``project_id``."""
+  cache_key = _client_cache_key(project_id)
+  # Fast path: dict lookups are atomic, so cache hits skip the lock and are
+  # not blocked by Client construction for another key.
+  client = _CLIENT_CACHE.get(cache_key)
+  if client is not None:
+    return client
+  with _CLIENT_CACHE_LOCK:
+    cache_key = _client_cache_key(project_id)
+    client = _CLIENT_CACHE.get(cache_key)
+    if client is None:
+      client = Client(
+          project=project_id,
+          client_info=client_info_lib.ClientInfo(
+              user_agent="apache-beam/%s (GPN:Beam)" %
+              beam_version.__version__))
+      # google-cloud-bigtable 2.44-2.47 creates the underlying data client
+      # lazily on first access, via an unlocked
+      # ``if self._table_data_client is None`` check. Create it now, while
+      # holding the cache lock and before publishing the client, so that
+      # concurrent worker threads sharing the client cannot each create a
+      # data client and leak the superseded channel.
+      try:
+        _ = client.table_data_client
+      except Exception:
+        # Best-effort cleanup of the abandoned client; never published to
+        # the cache, so a later call retries initialization.
+        try:
+          client.close()
+        except Exception:  # pylint: disable=broad-except
+          _LOGGER.warning(
+              'Failed to close Bigtable client after initialization error.',
+              exc_info=True)
+        raise
+      _CLIENT_CACHE[cache_key] = client
+    return client
+
+
+def _clear_client_cache():
+  """Drop cached clients. For tests only."""
+  with _CLIENT_CACHE_LOCK:
+    _CLIENT_CACHE.clear()
+
+
+def _abort_delegated_data_batcher(batcher):
+  """Abort the google-cloud-bigtable >=2.48 inner data-client batcher.
+
+  Classic ``MutationsBatcher`` delegates to
+  ``table._table_impl.mutations_batcher()``. That inner batcher registers
+  ``_on_exit`` with ``atexit``, runs a flush timer, and holds pending mutations in
+  ``_staged_entries``. Its ``close()`` always flushes (``MutateRows``), so
+  aborted-bundle teardown cannot call it. Discard staged rows, stop the
+  timer, unregister ``atexit``, and shut down executor threads without
+  scheduling a flush. No-op on 2.44-2.47 (no inner batcher) and on mocks.
+  """
+  inner = getattr(batcher, '_batcher', None)
+  if inner is None:
+    return
+  # Real data-client batchers store pending mutations in a list. MagicMock
+  # tables used in unit tests produce a MagicMock here instead.
+  if not isinstance(getattr(inner, '_staged_entries', None), list):
+    return
+  closed = getattr(inner, '_closed', None)
+  if closed is not None:
+    try:
+      closed.set()
+    except Exception:  # pylint: disable=broad-except
+      pass
+  flush_timer = getattr(inner, '_flush_timer', None)
+  if flush_timer is not None:
+    try:
+      flush_timer.cancel()
+    except Exception:  # pylint: disable=broad-except
+      pass
+
+  def _discard_staged():
+    inner._staged_entries = []
+    if hasattr(inner, '_staged_count'):
+      inner._staged_count = 0
+    if hasattr(inner, '_staged_bytes'):
+      inner._staged_bytes = 0
+
+  stage_lock = getattr(inner, '_stage_lock', None)
+  try:
+    if stage_lock is not None:
+      with stage_lock:
+        _discard_staged()
+    else:
+      _discard_staged()
+  except Exception:  # pylint: disable=broad-except
+    try:
+      _discard_staged()
+    except Exception:  # pylint: disable=broad-except
+      pass
+  on_exit = getattr(inner, '_on_exit', None)
+  if callable(on_exit):
+    atexit.unregister(on_exit)
+  flush_jobs = getattr(inner, '_flush_jobs', None)
+  if flush_jobs:
+    try:
+      for job in list(flush_jobs):
+        try:
+          job.cancel()
+        except Exception:  # pylint: disable=broad-except
+          pass
+    except Exception:  # pylint: disable=broad-except
+      pass
+  for executor_attr in ('_sync_flush_executor', '_sync_rpc_executor'):
+    executor = getattr(inner, executor_attr, None)
+    if executor is None:
+      continue
+    try:
+      executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+      try:
+        executor.shutdown(wait=False)
+      except Exception:  # pylint: disable=broad-except
+        pass
+    except Exception:  # pylint: disable=broad-except
+      pass
+
 
 class _BigTableWriteFn(beam.DoFn):
   """ Creates the connector can call and add_row to the batcher using each
@@ -100,7 +252,6 @@ class _BigTableWriteFn(beam.DoFn):
         'flush_count': flush_count,
         'max_row_bytes': max_row_bytes,
     }
-    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
@@ -111,18 +262,22 @@ class _BigTableWriteFn(beam.DoFn):
 
   def __setstate__(self, options):
     self.beam_options = options
-    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
     self.written = Metrics.counter(self.__class__, 'Written Row')
 
   def write_mutate_metrics(self, status_list):
+    # Capture locally: teardown() may clear self.service_call_metric while an
+    # in-flight MutationsBatcher callback still runs on another thread.
+    service_call_metric = self.service_call_metric
+    if service_call_metric is None:
+      return
     for status in status_list:
       code = status.code if status else None
       grpc_status_string = (
           ServiceCallMetric.bigtable_error_code_to_grpc_status_string(code))
-      self.service_call_metric.call(grpc_status_string)
+      service_call_metric.call(grpc_status_string)
 
   def start_service_call_metrics(self, project_id, instance_id, table_id):
     resource = resource_identifiers.BigtableTable(
@@ -143,13 +298,8 @@ class _BigTableWriteFn(beam.DoFn):
 
   def start_bundle(self):
     if self.table is None:
-      if self._client is None:
-        self._client = Client(
-            project=self.beam_options['project_id'],
-            client_info=client_info_lib.ClientInfo(
-                user_agent="apache-beam/%s (GPN:Beam)" %
-                beam_version.__version__))
-      instance = self._client.instance(self.beam_options['instance_id'])
+      client = _get_shared_client(self.beam_options['project_id'])
+      instance = client.instance(self.beam_options['instance_id'])
       self.table = instance.table(self.beam_options['table_id'])
     self.service_call_metric = self.start_service_call_metrics(
         self.beam_options['project_id'],
@@ -174,27 +324,43 @@ class _BigTableWriteFn(beam.DoFn):
     self.batcher.mutate(row)
 
   def finish_bundle(self):
-    if self.batcher:
-      self.batcher.close()
-      self.batcher = None
-      # Report Lineage metrics on write
-      Lineage.sinks().add(
-          'bigtable',
-          self.beam_options['project_id'],
-          self.beam_options['instance_id'],
-          self.beam_options['table_id'])
+    batcher = self.batcher
+    self.batcher = None
+    if batcher is not None:
+      closed = False
+      try:
+        batcher.close()
+        closed = True
+        # Report Lineage metrics on write
+        Lineage.sinks().add(
+            'bigtable',
+            self.beam_options['project_id'],
+            self.beam_options['instance_id'],
+            self.beam_options['table_id'])
+      finally:
+        # MutationsBatcher.close() unregisters its atexit hook after flush()
+        # and, on >=2.48, closes the inner data-client batcher. If close()
+        # raises before that, unregister atexit and abort the inner batcher
+        # (its close() always flushes, so abort discards leftover rows).
+        if not closed:
+          atexit.unregister(batcher.close)
+          _abort_delegated_data_batcher(batcher)
 
   def teardown(self):
-    try:
-      if self._client is not None:
-        self._client.close()
-    except Exception:  # pylint: disable=broad-except
-      _LOGGER.warning(
-          'Failed to close Bigtable client during teardown.', exc_info=True)
-    finally:
-      self._client = None
-      self.table = None
-      self.batcher = None
+    # Drop DoFn-local refs without flushing. finish_bundle() is the commit
+    # path; teardown after an aborted bundle must not MutateRows. Do not
+    # close the process-wide shared Client. Unregister the batcher's atexit
+    # hook so leftover rows are not flushed on interpreter exit. On
+    # google-cloud-bigtable >=2.48, also abort the inner data-client batcher
+    # (discard staged rows, stop its flush timer, unregister atexit) without
+    # calling close(), which would MutateRows.
+    batcher = self.batcher
+    self.batcher = None
+    self.table = None
+    self.service_call_metric = None
+    if batcher is not None:
+      atexit.unregister(batcher.close)
+      _abort_delegated_data_batcher(batcher)
 
   def display_data(self):
     return {
