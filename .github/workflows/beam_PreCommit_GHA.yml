@@ -19,10 +19,10 @@ on:
   push:
     tags: ['v*']
     branches: ['master', 'release-*']
-    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**']
+    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.github/gh-actions-self-hosted-runners/arc/images/release-job-guard*.sh', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**']
   pull_request:
     branches: ['master', 'release-*' ]
-    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
+    paths: ['.github/**/*.yml', '.github/**/*.yaml', '.github/build.gradle', '.github/gh-actions-self-hosted-runners/arc/images/release-job-guard*.sh', '.test-infra/actions/**', 'infra/gemini_code_review/**', 'scripts/ci/pr-bot/**', 'release/trigger_all_tests.json', '.github/trigger_files/beam_PreCommit_GHA.json']
   schedule:
   - cron: '0 */6 * * *'
   workflow_dispatch:
@@ -109,6 +109,8 @@ jobs:
     - name: Build and unit-test pr-bot
       run: npm ci && npm run build && npm test
       working-directory: 'scripts/ci/pr-bot'
+    - name: Run release-job-guard unit tests
+      run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
     - name: run GHA PreCommit script
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:

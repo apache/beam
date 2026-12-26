@@ -80,6 +80,11 @@ RUN curl -OL https://archive.apache.org/dist/maven/maven-3/3.9.4/binaries/apache
 ENV PATH="${PATH}:/usr/local/maven/bin"
 ENV MAVEN_HOME="/usr/local/maven"
 
+# Pre-job policy guard script used by release-runner-2404 when
+# ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh is enabled.
+COPY release-job-guard.sh /opt/beam/release-job-guard.sh
+RUN chown root:root /opt/beam/release-job-guard.sh && chmod 0755 /opt/beam/release-job-guard.sh
+
 # Needed to transfer path addtitions to runner environment
 RUN echo PATH=$PATH >> /runnertmp/.env
 RUN echo USE_GKE_GCLOUD_AUTH_PLUGIN=$USE_GKE_GCLOUD_AUTH_PLUGIN >> /runnertmp/.env
