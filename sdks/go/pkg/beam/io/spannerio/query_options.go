@@ -16,9 +16,13 @@
 package spannerio
 
 import (
-	"cloud.google.com/go/spanner"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
+
+	"cloud.google.com/go/spanner"
 )
 
 const (
@@ -33,6 +37,89 @@ type queryOptions struct {
 	Batching       bool                   `json:"batching"`       // Batched reading, default is true.
 	MaxPartitions  int64                  `json:"maxPartitions"`  // Maximum partitions
 	TimestampBound spanner.TimestampBound `json:"timestampBound"` // The TimestampBound to use for batched reading
+}
+
+// spanner.TimestampBound has no exported fields, so encoding/json writes it as
+// an empty object. queryOptions is serialized as part of a DoFn, so it encodes
+// the bound as text to keep it from being silently replaced by a strong read.
+
+// encodedQueryOptions is the serialized form of queryOptions.
+type encodedQueryOptions struct {
+	Batching       bool   `json:"batching"`
+	MaxPartitions  int64  `json:"maxPartitions"`
+	TimestampBound string `json:"timestampBound"`
+}
+
+// MarshalJSON implements json.Marshaler.
+func (o queryOptions) MarshalJSON() ([]byte, error) {
+	return json.Marshal(encodedQueryOptions{
+		Batching:       o.Batching,
+		MaxPartitions:  o.MaxPartitions,
+		TimestampBound: o.TimestampBound.String(),
+	})
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (o *queryOptions) UnmarshalJSON(data []byte) error {
+	var encoded encodedQueryOptions
+	if err := json.Unmarshal(data, &encoded); err != nil {
+		return err
+	}
+
+	bound, err := parseTimestampBound(encoded.TimestampBound)
+	if err != nil {
+		return err
+	}
+
+	*o = queryOptions{
+		Batching:       encoded.Batching,
+		MaxPartitions:  encoded.MaxPartitions,
+		TimestampBound: bound,
+	}
+	return nil
+}
+
+// parseTimestampBound parses the output of spanner.TimestampBound.String, which
+// is the only way the client exposes the contents of a bound.
+func parseTimestampBound(s string) (spanner.TimestampBound, error) {
+	var none spanner.TimestampBound
+	if s == spanner.StrongRead().String() {
+		return spanner.StrongRead(), nil
+	}
+
+	mode, value, found := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(s, "("), ")"), ": ")
+	if !found {
+		return none, fmt.Errorf("unknown timestamp bound %q", s)
+	}
+
+	switch mode {
+	case "exactStaleness", "maxStaleness":
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return none, fmt.Errorf("invalid timestamp bound %q: %w", s, err)
+		}
+		if mode == "exactStaleness" {
+			return spanner.ExactStaleness(d), nil
+		}
+		return spanner.MaxStaleness(d), nil
+	case "readTimestamp", "minReadTimestamp":
+		// The value is in the format of time.Time.String. Only the date, time and
+		// numeric offset are needed to identify the instant.
+		fields := strings.Fields(value)
+		if len(fields) < 3 {
+			return none, fmt.Errorf("invalid timestamp bound %q", s)
+		}
+		t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", strings.Join(fields[:3], " "))
+		if err != nil {
+			return none, fmt.Errorf("invalid timestamp bound %q: %w", s, err)
+		}
+		if mode == "readTimestamp" {
+			return spanner.ReadTimestamp(t), nil
+		}
+		return spanner.MinReadTimestamp(t), nil
+	default:
+		return none, fmt.Errorf("unknown timestamp bound %q", s)
+	}
 }
 
 func newQueryOptions(options ...QueryOptionFn) queryOptions {
