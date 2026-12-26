@@ -109,18 +109,18 @@ func (j *Job) PipelineOptions() *structpb.Struct {
 }
 
 // ContributeTentativeMetrics returns the datachannel read index, and any unknown monitoring short ids.
-func (j *Job) ContributeTentativeMetrics(payloads *fnpb.ProcessBundleProgressResponse) (map[string]int64, []string) {
-	return j.metrics.ContributeTentativeMetrics(payloads)
+func (j *Job) ContributeTentativeMetrics(workerID string, payloads *fnpb.ProcessBundleProgressResponse) (map[string]int64, []string) {
+	return j.metrics.ContributeTentativeMetrics(workerID, payloads)
 }
 
 // ContributeFinalMetrics returns any unknown monitoring short ids.
-func (j *Job) ContributeFinalMetrics(payloads *fnpb.ProcessBundleResponse) []string {
-	return j.metrics.ContributeFinalMetrics(payloads)
+func (j *Job) ContributeFinalMetrics(workerID string, payloads *fnpb.ProcessBundleResponse) []string {
+	return j.metrics.ContributeFinalMetrics(workerID, payloads)
 }
 
 // AddMetricShortIDs populates metric short IDs with their metadata.
-func (j *Job) AddMetricShortIDs(ids *fnpb.MonitoringInfosMetadataResponse) {
-	j.metrics.AddShortIDs(ids)
+func (j *Job) AddMetricShortIDs(workerID string, ids *fnpb.MonitoringInfosMetadataResponse) {
+	j.metrics.AddShortIDs(workerID, ids)
 }
 
 func (j *Job) String() string {

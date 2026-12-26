@@ -26,6 +26,7 @@ import (
 	fnpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/fnexecution_v1"
 	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -174,12 +175,12 @@ func Test_metricsStore_ContributeMetrics(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ms := metricsStore{}
 
-			ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+			ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 				MonitoringInfo: test.shortIDs,
 			})
 
 			for _, payload := range test.input {
-				ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+				ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 					MonitoringData: payload,
 				})
 			}
@@ -197,7 +198,7 @@ func Test_metricsStore_UnresolvedCommittedPayloads(t *testing.T) {
 	ms := metricsStore{}
 
 	for i := range 2 {
-		unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c1": {8}},
 		})
 		if diff := cmp.Diff([]string{"c1"}, unknown); diff != "" {
@@ -205,7 +206,7 @@ func Test_metricsStore_UnresolvedCommittedPayloads(t *testing.T) {
 		}
 	}
 
-	ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+	ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 		MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 			"c1": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 		},
@@ -223,7 +224,7 @@ func Test_metricsStore_UnresolvedTentativePayloads(t *testing.T) {
 	ms := metricsStore{}
 
 	for i, val := range []byte{5, 12} {
-		_, unknown := ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
+		_, unknown := ms.ContributeTentativeMetrics("wk1", &fnpb.ProcessBundleProgressResponse{
 			MonitoringData: map[string][]byte{"t1": {val}},
 		})
 		if diff := cmp.Diff([]string{"t1"}, unknown); diff != "" {
@@ -231,7 +232,7 @@ func Test_metricsStore_UnresolvedTentativePayloads(t *testing.T) {
 		}
 	}
 
-	ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+	ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 		MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 			"t1": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 		},
@@ -255,29 +256,29 @@ func Test_metricsStore_DuplicateAddShortIDs(t *testing.T) {
 		}
 
 		// Bundles 1 and 2 finish before short ID metadata arrives.
-		if unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		if unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c1": {8}},
 		}); len(unknown) != 1 || unknown[0] != "c1" {
 			t.Fatalf("bundle 1 unknown = %v, want [c1]", unknown)
 		}
-		if unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		if unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c1": {8}},
 		}); len(unknown) != 1 || unknown[0] != "c1" {
 			t.Fatalf("bundle 2 unknown = %v, want [c1]", unknown)
 		}
 
 		// Bundle 1 registers metadata first.
-		ms.AddShortIDs(md)
+		ms.AddShortIDs("wk1", md)
 
 		// Bundle 3 contributes against the resolved short ID.
-		if unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		if unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c1": {8}},
 		}); len(unknown) != 0 {
 			t.Fatalf("bundle 3 unknown = %v, want empty", unknown)
 		}
 
 		// Bundle 2 delivers duplicate metadata after bundle 3 updated the accumulator.
-		ms.AddShortIDs(md)
+		ms.AddShortIDs("wk1", md)
 
 		want := []*pipepb.MonitoringInfo{
 			makeInfoWBytes(pipepb.MonitoringInfoSpecs_USER_SUM_INT64, []byte{24}),
@@ -290,19 +291,19 @@ func Test_metricsStore_DuplicateAddShortIDs(t *testing.T) {
 	t.Run("secondShortIDSameMetricKey", func(t *testing.T) {
 		ms := metricsStore{}
 
-		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c1": {8}},
 		})
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"c1": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 			},
 		})
 
-		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"c2": {5}},
 		})
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"c2": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 			},
@@ -331,14 +332,14 @@ func Test_metricsStore_ConcurrentShortIDResolution(t *testing.T) {
 	for range bundles {
 		go func() {
 			defer wg.Done()
-			ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
+			ms.ContributeTentativeMetrics("wk1", &fnpb.ProcessBundleProgressResponse{
 				MonitoringData: map[string][]byte{"c1": {3}},
 			})
-			unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+			unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 				MonitoringData: map[string][]byte{"c1": {2}},
 			})
 			if len(unknown) > 0 {
-				ms.AddShortIDs(md)
+				ms.AddShortIDs("wk1", md)
 			}
 			_ = ms.Results(committed)
 			_ = ms.Results(tentative)
@@ -357,7 +358,7 @@ func Test_metricsStore_ConcurrentShortIDResolution(t *testing.T) {
 func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 	t.Run("partialResolutionKeepsOtherBufferedShortIDs", func(t *testing.T) {
 		ms := metricsStore{}
-		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{
 				"c1": {4},
 				"c2": {7},
@@ -365,7 +366,7 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 		})
 
 		// Resolve only c1 first; c2 must stay buffered for a later metadata response.
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"c1": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 			},
@@ -377,7 +378,7 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 			t.Fatalf("after first AddShortIDs diff (-want,+got):\n%s", diff)
 		}
 
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"c2": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 			},
@@ -392,14 +393,14 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 
 	t.Run("unknownUrnDropsBufferedPayloadsAndSkipsAccumulation", func(t *testing.T) {
 		ms := metricsStore{}
-		ms.ContributeTentativeMetrics(&fnpb.ProcessBundleProgressResponse{
+		ms.ContributeTentativeMetrics("wk1", &fnpb.ProcessBundleProgressResponse{
 			MonitoringData: map[string][]byte{"u1": {1}},
 		})
-		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"u1": {2}},
 		})
 
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"u1": {
 					Urn:  "beam:metric:unknown_test_urn:v1",
@@ -412,10 +413,10 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 		}
 
 		// Also exercise accumulatePayload/contributeMetrics when shortIDsToKeys holds an unknown URN.
-		ms.shortIDsToKeys = map[string]metricKey{
-			"u2": ptransformKey{urn: "beam:metric:unknown_test_urn:v1", ptransform: "s1"},
+		ms.shortIDsToKeys = map[shortIDKey]metricKey{
+			{workerID: "wk1", shortID: "u2"}: ptransformKey{urn: "beam:metric:unknown_test_urn:v1", ptransform: "s1"},
 		}
-		if unknown := ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		if unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"u2": {3}},
 		}); len(unknown) != 0 {
 			t.Fatalf("unexpected unknown IDs: %v", unknown)
@@ -427,7 +428,7 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 
 	t.Run("malformedPayloadPanics", func(t *testing.T) {
 		ms := metricsStore{}
-		ms.AddShortIDs(&fnpb.MonitoringInfosMetadataResponse{
+		ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
 			MonitoringInfo: map[string]*pipepb.MonitoringInfo{
 				"bad": makeInfo(pipepb.MonitoringInfoSpecs_USER_SUM_INT64),
 			},
@@ -437,8 +438,61 @@ func Test_metricsStore_PartialAndUnknownShortIDs(t *testing.T) {
 				t.Fatal("expected panic on truncated varint payload")
 			}
 		}()
-		ms.ContributeFinalMetrics(&fnpb.ProcessBundleResponse{
+		ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
 			MonitoringData: map[string][]byte{"bad": {0x80}},
 		})
 	})
+}
+
+func Test_metricsStore_CollidingShortIDsAcrossWorkers(t *testing.T) {
+	ms := metricsStore{}
+
+	distInfo := makeInfo(pipepb.MonitoringInfoSpecs_SAMPLED_BYTE_SIZE)
+	sumInfo := makeInfo(pipepb.MonitoringInfoSpecs_ELEMENT_COUNT)
+
+	// Worker 1 maps short ID "1" to a distribution (4 varints);
+	// Worker 2 maps the same short ID "1" to a sum_int64 (1 varint).
+	// Previously, decoding worker 2's 1-byte payload as worker 1's distribution panicked with EOF.
+	unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
+		MonitoringData: map[string][]byte{"1": {2, 18, 8, 10}},
+	})
+	if diff := cmp.Diff([]string{"1"}, unknown); diff != "" {
+		t.Fatalf("wk1 unknown diff (-want,+got):\n%s", diff)
+	}
+	unknown = ms.ContributeFinalMetrics("wk2", &fnpb.ProcessBundleResponse{
+		MonitoringData: map[string][]byte{"1": {5}},
+	})
+	if diff := cmp.Diff([]string{"1"}, unknown); diff != "" {
+		t.Fatalf("wk2 unknown diff (-want,+got):\n%s", diff)
+	}
+
+	ms.AddShortIDs("wk1", &fnpb.MonitoringInfosMetadataResponse{
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"1": distInfo},
+	})
+	ms.AddShortIDs("wk2", &fnpb.MonitoringInfosMetadataResponse{
+		MonitoringInfo: map[string]*pipepb.MonitoringInfo{"1": sumInfo},
+	})
+
+	// Subsequent contributions on both workers with the same short ID must stay isolated.
+	if unknown := ms.ContributeFinalMetrics("wk1", &fnpb.ProcessBundleResponse{
+		MonitoringData: map[string][]byte{"1": {1, 12, 12, 12}},
+	}); len(unknown) != 0 {
+		t.Fatalf("wk1 second contribution unknown = %v, want empty", unknown)
+	}
+	if unknown := ms.ContributeFinalMetrics("wk2", &fnpb.ProcessBundleResponse{
+		MonitoringData: map[string][]byte{"1": {7}},
+	}); len(unknown) != 0 {
+		t.Fatalf("wk2 second contribution unknown = %v, want empty", unknown)
+	}
+
+	got := ms.Results(committed)
+	want := []*pipepb.MonitoringInfo{
+		makeInfoWBytes(pipepb.MonitoringInfoSpecs_SAMPLED_BYTE_SIZE, []byte{3, 30, 8, 12}),
+		makeInfoWBytes(pipepb.MonitoringInfoSpecs_ELEMENT_COUNT, []byte{12}),
+	}
+	if diff := cmp.Diff(want, got, protocmp.Transform(), cmpopts.SortSlices(func(a, b *pipepb.MonitoringInfo) bool {
+		return a.GetUrn() < b.GetUrn()
+	})); diff != "" {
+		t.Fatalf("Results(committed) diff (-want,+got):\n%s", diff)
+	}
 }
