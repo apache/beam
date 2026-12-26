@@ -647,6 +647,71 @@ public final class StreamingDataflowWorker {
         WindmillStreamPool.create(1, GET_DATA_STREAM_TIMEOUT, windmillClient::getDataStream));
   }
 
+  private static long parsePositiveLongExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
+    String raw = ExperimentalOptions.getExperimentValue(options, experiment);
+    if (raw == null) {
+      return defaultValue;
+    }
+    try {
+      long parsed = Long.parseLong(raw);
+      if (parsed <= 0L) {
+        LOG.warn("Non-positive {}='{}'; using default {}.", experiment, raw, defaultValue);
+        return defaultValue;
+      }
+      return parsed;
+    } catch (NumberFormatException e) {
+      LOG.warn("Invalid {}='{}'; using default {}.", experiment, raw, defaultValue);
+      return defaultValue;
+    }
+  }
+
+  private static long parseNonNegativeLongExperiment(
+      DataflowWorkerHarnessOptions options, String experiment, long defaultValue) {
+    String raw = ExperimentalOptions.getExperimentValue(options, experiment);
+    if (raw == null) {
+      return defaultValue;
+    }
+    try {
+      long parsed = Long.parseLong(raw);
+      if (parsed < 0L) {
+        LOG.warn("Negative {}='{}'; ignoring it.", experiment, raw);
+        return defaultValue;
+      }
+      return parsed;
+    } catch (NumberFormatException e) {
+      LOG.warn("Invalid {}='{}'; ignoring it.", experiment, raw);
+      return defaultValue;
+    }
+  }
+
+  @VisibleForTesting
+  static WindmillStateCache.Builder applyTieredCacheOptions(
+      WindmillStateCache.Builder builder, DataflowWorkerHarnessOptions options) {
+    return builder
+        .setEnableTieredCache(
+            ExperimentalOptions.hasExperiment(
+                options, WindmillStateCache.ENABLE_TIERED_CACHE_EXPERIMENT))
+        .setLargeCellThresholdBytes(
+            parsePositiveLongExperiment(
+                options,
+                WindmillStateCache.LARGE_CELL_THRESHOLD_EXPERIMENT,
+                WindmillStateCache.DEFAULT_LARGE_CELL_THRESHOLD_BYTES))
+        .setSmallProtectPercent(
+            (int)
+                Math.min(
+                    100L,
+                    parseNonNegativeLongExperiment(
+                        options,
+                        WindmillStateCache.SMALL_PROTECT_PERCENT_EXPERIMENT,
+                        WindmillStateCache.DEFAULT_SMALL_PROTECT_PERCENT)))
+        .setFixedBonusBytes(
+            parseNonNegativeLongExperiment(
+                options,
+                WindmillStateCache.FIXED_BONUS_BYTES_EXPERIMENT,
+                WindmillStateCache.ADAPTIVE_BONUS));
+  }
+
   public static StreamingDataflowWorker fromOptions(DataflowWorkerHarnessOptions options) {
     long clientId = CLIENT_ID_GENERATOR.nextLong();
     MemoryMonitor memoryMonitor = MemoryMonitor.fromOptions(options);
@@ -663,9 +728,11 @@ public final class StreamingDataflowWorker {
                 .setDaemon(true)
                 .build());
     WindmillStateCache windmillStateCache =
-        WindmillStateCache.builder()
-            .setSizeMb(options.getWorkerCacheMb())
-            .setSupportMapViaMultimap(options.isEnableStreamingEngine())
+        applyTieredCacheOptions(
+                WindmillStateCache.builder()
+                    .setSizeMb(options.getWorkerCacheMb())
+                    .setSupportMapViaMultimap(options.isEnableStreamingEngine()),
+                options)
             .setMaxCachedEntryBytes(options.getMaxWindmillStateCacheEntryBytes())
             .setEnableHistogram(
                 !ExperimentalOptions.hasExperiment(
@@ -918,9 +985,11 @@ public final class StreamingDataflowWorker {
                 .setDaemon(true)
                 .build());
     WindmillStateCache stateCache =
-        WindmillStateCache.builder()
-            .setSizeMb(options.getWorkerCacheMb())
-            .setSupportMapViaMultimap(options.isEnableStreamingEngine())
+        applyTieredCacheOptions(
+                WindmillStateCache.builder()
+                    .setSizeMb(options.getWorkerCacheMb())
+                    .setSupportMapViaMultimap(options.isEnableStreamingEngine()),
+                options)
             .build();
     ComputationConfig.Fetcher configFetcher =
         options.isEnableStreamingEngine()

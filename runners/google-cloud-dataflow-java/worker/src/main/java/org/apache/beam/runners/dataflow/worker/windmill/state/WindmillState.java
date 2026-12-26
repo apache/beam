@@ -62,6 +62,49 @@ abstract class WindmillState {
     this.scopedReadStateSupplier = null;
   }
 
+  /** How a cell's prior contents were used since the cache last asked. Ordered by strength. */
+  enum ReadIndication {
+    /** The cell was only written, appended to or cleared. */
+    NOT_READ,
+    /** The cell does not track reads. */
+    UNTRACKED,
+    /** The cell was read. */
+    READ,
+    /** The cell was read, which required fetching existing contents from Windmill. */
+    READ_FETCHED;
+
+    ReadIndication strongest(ReadIndication other) {
+      return compareTo(other) >= 0 ? this : other;
+    }
+  }
+
+  /**
+   * Returns how this cell's prior contents were used since the cache last asked, and resets that
+   * indication. Used by {@link TieredWindmillStateCache} to tell state that is read again from
+   * state that is only written.
+   */
+  ReadIndication consumeReadIndication() {
+    return ReadIndication.UNTRACKED;
+  }
+
+  /**
+   * Attempts to trim at least {@code bytesToFree} (or until empty) from this cached cell in place.
+   * Only invoked by the cache evictor when the owning key is not in flight. Returns the actual
+   * number of bytes freed (which may exceed {@code bytesToFree} or equal/exceed the caller's
+   * tracked weight if emptied).
+   */
+  long shrinkBy(long bytesToFree) {
+    return 0L;
+  }
+
+  /**
+   * Returns {@code true} if this cell still contains useful cached state and should remain cached
+   * after {@link #shrinkBy(long)}.
+   */
+  boolean shouldRetainInCache() {
+    return true;
+  }
+
   Closeable scopedReadState() {
     return scopedReadStateSupplier.get();
   }
