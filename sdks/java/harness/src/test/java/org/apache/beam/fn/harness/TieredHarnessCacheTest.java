@@ -550,7 +550,7 @@ public class TieredHarnessCacheTest {
 
   @Test
   public void testAdaptiveTunerStepsUpOnMixedWorkloadAndResetsWithoutPressure() {
-    long maxWeight = 200_000L;
+    long maxWeight = 400_000L;
     AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
     Cache<Object, Object> cache =
         Caches.forMaximumBytesTiered(maxWeight, 1024L, 0, -1L, fakeNanos::get);
@@ -560,20 +560,21 @@ public class TieredHarnessCacheTest {
 
     backend.stepTunerForTesting(fakeNanos.get()); // initialize tuner clock
 
-    // Workload: 80 hot small entries (~400 B each -> ~32 KB total) repeatedly read via
-    // peek-miss-then-put, while large 25 KB streaming buffers churn continuously (never re-read).
-    int smallCount = 80;
+    // Workload: 300 hot small entries (~400 B each -> ~120 KB total; ~10+ sampled across distinct
+    // variance buckets at sampleUnit=12.5 KB) repeatedly read via peek-miss-then-put, while large
+    // 25 KB streaming buffers churn continuously (never re-read).
+    int smallCount = 300;
     int largeSeq = 0;
     for (int step = 0; step < 6; step++) {
-      for (int round = 0; round < 40; round++) {
+      for (int round = 0; round < 15; round++) {
         for (int s = 0; s < smallCount; s++) {
           String k = "small-" + s;
           if (cache.peek(k) == null) {
-            cache.put(k, WeightedValue.of("sv-" + s, 250L));
+            cache.put(k, WeightedValue.of("sv-" + s, 300L));
           }
         }
-        // Push 10 churning large entries (250 KB > 200 KB budget).
-        for (int l = 0; l < 10; l++) {
+        // Push 18 churning large entries (450 KB > 400 KB budget).
+        for (int l = 0; l < 18; l++) {
           cache.put("churn-" + largeSeq++, WeightedValue.of("lv", 25_000L));
         }
       }
@@ -594,7 +595,7 @@ public class TieredHarnessCacheTest {
       for (int i = 0; i < 400; i++) {
         String k = "fit-" + (i % 5);
         if (cache.peek(k) == null) {
-          cache.put(k, WeightedValue.of("fv", 7_000L));
+          cache.put(k, WeightedValue.of("fv", 15_000L));
         }
       }
       backend.stepTunerForTesting(
