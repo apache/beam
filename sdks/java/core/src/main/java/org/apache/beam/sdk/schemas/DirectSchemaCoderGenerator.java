@@ -103,8 +103,9 @@ import org.slf4j.LoggerFactory;
  * to {@code RowCoderGenerator}. On schema evolution ({@code streamFieldCount != fieldCount}, or an
  * oversized null bitmap on the {@code <= 64} single-method path), the generated coder delegates the
  * remainder of the stream to {@link RowCoderGenerator#decodeAfterFieldCount} or {@link
- * RowCoderGenerator#decodeAfterNullByteLen}; chunked wide decoders handle arbitrary {@code
- * nullByteLen} directly via {@link RowWireCodec#readNullBytes}.
+ * RowCoderGenerator#decodeAfterNullByteLen}; nullable chunked wide decoders handle arbitrary {@code
+ * nullByteLen} directly via {@link RowWireCodec#readNullBytes} (non-nullable chunked decoders
+ * delegate {@code nullByteLen > 0} to {@link RowCoderGenerator#decodeAfterNullByteLen}).
  */
 @Internal
 @SuppressWarnings({"nullness", "rawtypes"})
@@ -112,17 +113,20 @@ public final class DirectSchemaCoderGenerator {
   private static final Logger LOG = LoggerFactory.getLogger(DirectSchemaCoderGenerator.class);
   private static final int MAX_DIRECT_FIELDS = 64;
   private static final int MAX_COMMIT_ATTEMPTS = 8;
-  // Chunked wide encode writes the null header + bitmap directly into the 512-byte ScratchPool
-  // buffer (VarInt(count) + VarInt(maxBitmapBytes) + ceil(count / 8) <= 512).
+  // Chunked wide encode writes the null header + 4-byte-aligned chunk masks directly into the
+  // 512-byte ScratchPool buffer (VarInt(count) + VarInt(maxBitmapBytes) + ceil(count / 32) * 4 <=
+  // 512).
   private static final int MAX_CHUNKED_DIRECT_FIELDS = 512;
   private static final int DIRECT_CHUNK_SIZE = 32;
   private static final int MAX_CLASSES_PER_TYPE = 32;
 
   static {
     int maxBitmapBytes = (MAX_CHUNKED_DIRECT_FIELDS + 7) >>> 3;
+    int maxChunkBitmapBytes =
+        ((MAX_CHUNKED_DIRECT_FIELDS + DIRECT_CHUNK_SIZE - 1) / DIRECT_CHUNK_SIZE) * Integer.BYTES;
     int maxHeaderBytes =
         VarInt.getLength(MAX_CHUNKED_DIRECT_FIELDS) + VarInt.getLength(maxBitmapBytes);
-    if (maxHeaderBytes + maxBitmapBytes > 512) {
+    if (maxHeaderBytes + maxChunkBitmapBytes > 512) {
       throw new AssertionError(
           "MAX_CHUNKED_DIRECT_FIELDS exceeds 512-byte in-place null header buffer limit");
     }

@@ -1305,9 +1305,30 @@ public class DirectSchemaCoderTest {
         .getLoaded();
   }
 
+  private static Class<?> generateMixedByteAndNullableIntPojoClass(
+      String className, int byteFieldCount, int nullableIntFieldCount) {
+    DynamicType.Builder<Object> builder =
+        new ByteBuddy().subclass(Object.class).name(className).modifiers(Visibility.PUBLIC);
+    AnnotationDescription nullable = AnnotationDescription.Builder.ofType(Nullable.class).build();
+    for (int i = 0; i < byteFieldCount; i++) {
+      builder = builder.defineField(String.format("f%03d", i), byte.class, Visibility.PUBLIC);
+    }
+    for (int i = 0; i < nullableIntFieldCount; i++) {
+      builder =
+          builder
+              .defineField(
+                  String.format("f%03d", byteFieldCount + i), Integer.class, Visibility.PUBLIC)
+              .annotateField(nullable);
+    }
+    return builder
+        .make()
+        .load(DirectSchemaCoderTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+        .getLoaded();
+  }
+
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  public void testWide64FieldsAnd65FieldFallback() throws Exception {
+  public void testWide64And65Fields() throws Exception {
     // 1. 64-field POJO: exercises the 33..64-field DecodeImpl/EncodeImpl branch (8-byte null mask,
     // including bit 63 null).
     Class<?> pojo64Class =
@@ -2465,8 +2486,37 @@ public class DirectSchemaCoderTest {
       p.d34 = 34.5;
       p.s00 = "first";
       p.s01 = sparseNulls ? null : "second";
+      p.s02 = "s02";
+      p.s03 = "s03";
+      p.s04 = "s04";
+      p.s05 = "s05";
+      p.s06 = "s06";
+      p.s07 = "s07";
+      p.s08 = "s08";
+      p.s09 = "s09";
+      p.s10 = "s10";
+      p.s11 = "s11";
+      p.s12 = "s12";
+      p.s13 = "s13";
+      p.s14 = "s14";
+      p.s15 = "s15";
+      p.s16 = "s16";
       p.s17 = "mid-café";
+      p.s18 = "s18";
+      p.s19 = "s19";
       p.s20 = sparseNulls ? null : "twenty";
+      p.s21 = "s21";
+      p.s22 = "s22";
+      p.s23 = "s23";
+      p.s24 = "s24";
+      p.s25 = "s25";
+      p.s26 = "s26";
+      p.s27 = "s27";
+      p.s28 = "s28";
+      p.s29 = "s29";
+      p.s30 = "s30";
+      p.s31 = "s31";
+      p.s32 = "s32";
       p.s33 = "thirty-three";
       p.s34 = sparseNulls ? null : "last";
       return p;
@@ -2484,6 +2534,11 @@ public class DirectSchemaCoderTest {
     for (boolean sparseNulls : new boolean[] {false, true}) {
       Wide140Pojo sample = Wide140Pojo.sample(sparseNulls);
       byte[] directBytes = encode(coder, sample);
+      ByteArrayInputStream headerIn = new ByteArrayInputStream(directBytes);
+      assertEquals(140, VarInt.decodeInt(headerIn));
+      // sample(false) must genuinely hit nullByteLen == 0; sample(true) nulls s34 (pos 139 -> 18B).
+      assertEquals(sparseNulls ? 18 : 0, VarInt.decodeInt(headerIn));
+
       Row asRow = coder.getToRowFunction().apply(sample);
       byte[] rowBytes = encode(rowCoder, asRow);
       assertArrayEquals(rowBytes, directBytes);
@@ -2526,12 +2581,16 @@ public class DirectSchemaCoderTest {
       Arrays.fill(strGetterCounts, 0);
     }
 
-    static Wide68Bean sample(boolean sparseNulls) {
-      Wide68Bean b = new Wide68Bean();
+    static void populate(Wide68Bean b, String prefix, boolean sparseNulls) {
       for (int i = 0; i < 34; i++) {
         b.iv[i] = 100 + i;
-        b.sv[i] = (sparseNulls && (i == 1 || i == 17 || i == 33)) ? null : ("str-" + i);
+        b.sv[i] = (sparseNulls && (i == 1 || i == 17 || i == 33)) ? null : (prefix + i);
       }
+    }
+
+    static Wide68Bean sample(boolean sparseNulls) {
+      Wide68Bean b = new Wide68Bean();
+      populate(b, "str-", sparseNulls);
       return b;
     }
 
@@ -3725,7 +3784,32 @@ public class DirectSchemaCoderTest {
   }
 
   /**
-   * 68-field strictly non-nullable POJO exercising !nullableHeader, staticEncoding, and IsCheap.
+   * 69-field nullable JavaBean nesting a 68-field nullable JavaBean to exercise nested {@code
+   * RefScratchPool} re-entrancy and verify outer cached refs are not clobbered by inner chunked
+   * encode.
+   */
+  @DefaultSchema(JavaBeanSchema.class)
+  public static class Wide69NestedBean extends Wide68Bean {
+    private @Nullable Wide68Bean child;
+    transient int childGetterCount;
+
+    public Wide69NestedBean() {
+      this.child = new Wide68Bean();
+    }
+
+    public @Nullable Wide68Bean getChild() {
+      childGetterCount++;
+      return child;
+    }
+
+    public void setChild(@Nullable Wide68Bean child) {
+      this.child = child;
+    }
+  }
+
+  /**
+   * 68-field strictly non-nullable POJO exercising !nullableHeader, staticEncoding, and
+   * ChunkedByteSizeImpl.
    */
   @DefaultSchema(JavaFieldSchema.class)
   public static class Wide68NonNullPojo {
@@ -3755,7 +3839,7 @@ public class DirectSchemaCoderTest {
     public Wide68NonNullPojo() {}
   }
 
-  /** 68-field all-primitive POJO exercising !needsScratch decode and O(1) !anyNeedsIsCheap. */
+  /** 68-field all-primitive POJO exercising !needsScratch decode and ByteSizeChunkImpl. */
   @DefaultSchema(JavaFieldSchema.class)
   public static class Wide68PrimitivesPojo {
     public int i00, i01, i02, i03, i04, i05, i06, i07, i08, i09;
@@ -3771,7 +3855,7 @@ public class DirectSchemaCoderTest {
   }
 
   /**
-   * 68-field nullable POJO with Map/String/Nested to test IsCheapChunkImpl Map & SUB_ROW branches.
+   * 68-field nullable POJO with Map/String/Nested to test ByteSizeChunkImpl Map & SUB_ROW branches.
    */
   @DefaultSchema(JavaFieldSchema.class)
   public static class Wide68MapNullablePojo {
@@ -4434,13 +4518,22 @@ public class DirectSchemaCoderTest {
     assertArrayEquals(
         encode(RowCoder.of(reorderedSchema), reorderedCoder.getToRowFunction().apply(freshSample)),
         reordDirect);
+    assertEquals(reordDirect.length, observeSize(reorderedCoder, freshSample));
     assertEquals(
         reorderedCoder.getToRowFunction().apply(freshSample),
         reorderedCoder
             .getToRowFunction()
             .apply(reorderedCoder.decode(new ByteArrayInputStream(reordDirect))));
+    Wide68NonNullPojo nullNonNullStr = new Wide68NonNullPojo();
+    nullNonNullStr.fStr = null;
+    RuntimeException reordEncErr =
+        assertThrows(RuntimeException.class, () -> encode(reorderedCoder, nullNonNullStr));
+    assertTrue(reordEncErr.getMessage().contains("fStr"));
+    RuntimeException reordSizeErr =
+        assertThrows(RuntimeException.class, () -> observeSize(reorderedCoder, nullNonNullStr));
+    assertTrue(reordSizeErr.getMessage().contains("fStr"));
 
-    // All-primitive wide POJO (!needsScratch decode).
+    // All-primitive wide POJO (!needsScratch decode), both normal and staticEncoding.
     SchemaCoder<Wide68PrimitivesPojo> primCoder =
         registry.getSchemaCoder(Wide68PrimitivesPojo.class);
     assertTrue(primCoder.hasDirectCoder());
@@ -4456,6 +4549,34 @@ public class DirectSchemaCoderTest {
     assertEquals(
         primCoder.getToRowFunction().apply(prim),
         primCoder.getToRowFunction().apply(primCoder.decode(new ByteArrayInputStream(primBytes))));
+
+    Schema staticPrimSchema =
+        Schema.builder()
+            .addFields(primCoder.getSchema().getFields())
+            .setOptions(
+                Schema.Options.builder()
+                    .setOption("beam:option:row:static_encoding", FieldType.BOOLEAN, true)
+                    .build())
+            .build();
+    SchemaCoder<Wide68PrimitivesPojo> staticPrimCoder =
+        SchemaCoder.of(
+            staticPrimSchema,
+            TypeDescriptor.of(Wide68PrimitivesPojo.class),
+            provider
+            .new ToRowWithValueGetters<>(
+                staticPrimSchema, TypeDescriptor.of(Wide68PrimitivesPojo.class)),
+            provider.fromRowFunction(TypeDescriptor.of(Wide68PrimitivesPojo.class)));
+    assertTrue(staticPrimCoder.hasDirectCoder());
+    byte[] staticPrimBytes = encode(staticPrimCoder, prim);
+    assertArrayEquals(
+        encode(RowCoder.of(staticPrimSchema), staticPrimCoder.getToRowFunction().apply(prim)),
+        staticPrimBytes);
+    assertEquals(staticPrimBytes.length, observeSize(staticPrimCoder, prim));
+    assertEquals(
+        staticPrimCoder.getToRowFunction().apply(prim),
+        staticPrimCoder
+            .getToRowFunction()
+            .apply(staticPrimCoder.decode(new ByteArrayInputStream(staticPrimBytes))));
 
     // Nullable Map + SUB_ROW & evolution/primitive-null/truncated-stream errors.
     SchemaCoder<Wide68MapNullablePojo> mapCoder =
@@ -4532,18 +4653,58 @@ public class DirectSchemaCoderTest {
             .apply(staticBeanCoder.decode(new ByteArrayInputStream(staticBeanBytes))));
 
     // Bit-31 null, streamFieldCount < count evolution (139 -> 140), primitive null -> NPE,
-    // truncated stream -> CoderException, and clone on Wide140Pojo.
+    // truncated stream -> CoderException (both catch0 and catch1), oversized nullByteLen > 512,
+    // and clone on Wide140Pojo.
     SchemaCoder<Wide140Pojo> wide140Coder =
         SerializableUtils.clone(registry.getSchemaCoder(Wide140Pojo.class));
     assertTrue(wide140Coder.hasDirectCoder());
+    Wide140Pojo nonNull140 = Wide140Pojo.sample(false);
+    byte[] b140NoNulls = encode(wide140Coder, nonNull140);
+    ByteArrayInputStream noNullsHeader = new ByteArrayInputStream(b140NoNulls);
+    assertEquals(140, VarInt.decodeInt(noNullsHeader));
+    assertEquals(0, VarInt.decodeInt(noNullsHeader));
+
     Wide140Pojo bit31Pojo = Wide140Pojo.sample(false);
-    bit31Pojo.s22 = null; // pos 127 = chunk 3 bit 31
+    bit31Pojo.s22 = null; // pos 127 = chunk 3 bit 31 (sole & highest null bit -> nullByteLen == 16)
     byte[] b140 = encode(wide140Coder, bit31Pojo);
+    ByteArrayInputStream bit31Header = new ByteArrayInputStream(b140);
+    assertEquals(140, VarInt.decodeInt(bit31Header));
+    assertEquals(16, VarInt.decodeInt(bit31Header));
+    byte[] bit31Bitmap = new byte[16];
+    assertEquals(16, bit31Header.read(bit31Bitmap));
+    for (int i = 0; i < 15; i++) {
+      assertEquals("Unexpected null bit in bitmap byte " + i, 0, bit31Bitmap[i]);
+    }
+    assertEquals((byte) 0x80, bit31Bitmap[15]);
+    assertArrayEquals(
+        encode(
+            RowCoder.of(wide140Coder.getSchema()),
+            wide140Coder.getToRowFunction().apply(bit31Pojo)),
+        b140);
+    assertEquals(b140.length, observeSize(wide140Coder, bit31Pojo));
     Wide140Pojo d140 = wide140Coder.decode(new ByteArrayInputStream(b140));
     assertNull(d140.s22);
     assertEquals(
         wide140Coder.getToRowFunction().apply(bit31Pojo),
         wide140Coder.getToRowFunction().apply(d140));
+
+    // Oversized nullByteLen > 512 forces RowWireCodec#readNullBytes heap allocation on nullable
+    // chunked wide decode.
+    byte[] bit31Payload = new byte[bit31Header.available()];
+    assertEquals(bit31Payload.length, bit31Header.read(bit31Payload));
+    ByteArrayOutputStream oversizedNullStream = new ByteArrayOutputStream();
+    VarInt.encode(140, oversizedNullStream);
+    VarInt.encode(520, oversizedNullStream);
+    oversizedNullStream.write(bit31Bitmap);
+    oversizedNullStream.write(new byte[520 - bit31Bitmap.length]);
+    oversizedNullStream.write(bit31Payload);
+    byte[] oversizedBytes = oversizedNullStream.toByteArray();
+    Row oversizedExpected =
+        RowCoder.of(wide140Coder.getSchema()).decode(new ByteArrayInputStream(oversizedBytes));
+    Wide140Pojo oversizedDecoded = wide140Coder.decode(new ByteArrayInputStream(oversizedBytes));
+    assertNull(oversizedDecoded.s22);
+    assertEquals(oversizedExpected, wide140Coder.getToRowFunction().apply(oversizedDecoded));
+
     // Growing evolution (139-field stream decoded by 140-field chunked DirectSchemaCoder).
     Schema s139 =
         Schema.builder().addFields(wide140Coder.getSchema().getFields().subList(0, 139)).build();
@@ -4557,10 +4718,19 @@ public class DirectSchemaCoderTest {
     assertNull(decFrom139.s34);
     assertEquals(bit31Pojo.i00, decFrom139.i00);
     assertEquals(bit31Pojo.s33, decFrom139.s33);
-    // Truncated stream exercises catch0/catch1 scratch release.
+    // Truncated streams exercise both catch0 (nullByteLen == 0) and catch1 (nullByteLen > 0)
+    // scratch release paths, followed by a clean decode verifying pool reuse.
+    assertThrows(
+        CoderException.class,
+        () -> wide140Coder.decode(new ByteArrayInputStream(Arrays.copyOf(b140NoNulls, 20))));
     assertThrows(
         CoderException.class,
         () -> wide140Coder.decode(new ByteArrayInputStream(Arrays.copyOf(b140, 20))));
+    assertEquals(
+        wide140Coder.getToRowFunction().apply(nonNull140),
+        wide140Coder
+            .getToRowFunction()
+            .apply(wide140Coder.decode(new ByteArrayInputStream(b140NoNulls))));
     // Null bit set on primitive field 0 (i00) throws NullPointerException (nullPrimitive).
     ByteArrayOutputStream primNullStream = new ByteArrayOutputStream();
     VarInt.encode(140, primNullStream);
@@ -4581,5 +4751,303 @@ public class DirectSchemaCoderTest {
     Wide520Pojo d520 = wide520Coder.decode(new ByteArrayInputStream(b520));
     assertEquals(123, d520.f000);
     assertEquals(456, d520.f519);
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testChunkedNoScratchNullableFixedChunkSkipBoundariesAndNestedRefPool()
+      throws Exception {
+    JavaFieldSchema provider = new JavaFieldSchema();
+
+    // 1. 68-field POJO with chunk 0 = 32 fixed-size bytes (!chunkNeedsByteSize[0],
+    // !chunkHasRefs[0])
+    //    and chunks 1..2 = 36 nullable Integers (hasNullableFields && !needsScratch).
+    Class<?> mixedClass =
+        generateMixedByteAndNullableIntPojoClass(
+            DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo68ByteNullableInt",
+            32,
+            36);
+    TypeDescriptor mixedTd = TypeDescriptor.of(mixedClass);
+    Schema mixedSchema = provider.schemaFor(mixedTd);
+    assertEquals(68, mixedSchema.getFieldCount());
+    Coder<?> rawMixedDirect =
+        DirectSchemaCoderGenerator.tryGenerate(
+            mixedSchema,
+            mixedTd,
+            provider.new ToRowWithValueGetters<>(mixedSchema, mixedTd),
+            provider.fromRowFunction(mixedTd));
+    assertNotNull("Expected chunked DirectSchemaCoder for mixed 68-field POJO", rawMixedDirect);
+    boolean hasSizeC0 = false;
+    boolean hasSizeC1 = false;
+    boolean hasSizeC2 = false;
+    for (java.lang.reflect.Method m : rawMixedDirect.getClass().getDeclaredMethods()) {
+      if ("sizeC0".equals(m.getName())) {
+        hasSizeC0 = true;
+      } else if ("sizeC1".equals(m.getName())) {
+        hasSizeC1 = true;
+      } else if ("sizeC2".equals(m.getName())) {
+        hasSizeC2 = true;
+      }
+    }
+    assertFalse("All-byte chunk 0 must omit sizeC0 (!chunkNeedsByteSize[0])", hasSizeC0);
+    assertTrue("Nullable-int chunk 1 must emit sizeC1", hasSizeC1);
+    assertTrue("Nullable-int chunk 2 must emit sizeC2", hasSizeC2);
+
+    SchemaCoder mixedCoder =
+        SchemaCoder.of(
+            mixedSchema,
+            mixedTd,
+            provider.toRowFunction(mixedTd),
+            provider.fromRowFunction(mixedTd));
+    assertTrue(mixedCoder.hasDirectCoder());
+    RowCoder mixedRowCoder = RowCoder.of(mixedSchema);
+
+    Field[] mixedFields = new Field[68];
+    for (int i = 0; i < 68; i++) {
+      mixedFields[i] = mixedClass.getField(mixedSchema.getField(i).getName());
+    }
+    byte[] lastMixedNullBytes = null;
+    for (boolean withNulls : new boolean[] {false, true}) {
+      Object inst = mixedClass.getDeclaredConstructor().newInstance();
+      for (int i = 0; i < 32; i++) {
+        mixedFields[i].setByte(inst, (byte) (i - 16));
+      }
+      for (int i = 32; i < 68; i++) {
+        mixedFields[i].set(inst, (withNulls && (i == 32 || i == 67)) ? null : (i * 100));
+      }
+      byte[] directBytes = encode(mixedCoder, inst);
+      ByteArrayInputStream hdr = new ByteArrayInputStream(directBytes);
+      assertEquals(68, VarInt.decodeInt(hdr));
+      assertEquals(withNulls ? 9 : 0, VarInt.decodeInt(hdr));
+      Row asRow = (Row) mixedCoder.getToRowFunction().apply(inst);
+      assertArrayEquals(encode(mixedRowCoder, asRow), directBytes);
+      assertEquals(directBytes.length, observeSize(mixedCoder, inst));
+      Object decoded = mixedCoder.decode(new ByteArrayInputStream(directBytes));
+      assertEquals(asRow, mixedCoder.getToRowFunction().apply(decoded));
+      if (withNulls) {
+        lastMixedNullBytes = directBytes;
+      }
+    }
+    // Truncated stream on !needsScratch && nullByteLen > 0 exercises catch1 (nullScratch only).
+    final byte[] truncatedMixed = Arrays.copyOf(Objects.requireNonNull(lastMixedNullBytes), 12);
+    assertThrows(
+        CoderException.class, () -> mixedCoder.decode(new ByteArrayInputStream(truncatedMixed)));
+
+    // 2. Exact MAX_CHUNKED_DIRECT_FIELDS (512) upper bound & first fallback (513).
+    Class<?> pojo512Class =
+        generateNullableStringPojoClass(
+            DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo512Test", 512);
+    TypeDescriptor td512 = TypeDescriptor.of(pojo512Class);
+    Schema schema512 = provider.schemaFor(td512);
+    assertEquals(512, schema512.getFieldCount());
+    SchemaCoder coder512 =
+        SchemaCoder.of(
+            schema512, td512, provider.toRowFunction(td512), provider.fromRowFunction(td512));
+    assertTrue("Expected chunked DirectSchemaCoder for 512-field POJO", coder512.hasDirectCoder());
+    RowCoder rowCoder512 = RowCoder.of(schema512);
+
+    Field[] fields512 = new Field[512];
+    for (int i = 0; i < 512; i++) {
+      fields512[i] = pojo512Class.getField(schema512.getField(i).getName());
+    }
+
+    // 2a. All 512 non-null (nullByteLen == 0) and bit 511 sole null (64-byte bitmap, byte 63=0x80).
+    for (boolean nullBit511 : new boolean[] {false, true}) {
+      Object inst512 = pojo512Class.getDeclaredConstructor().newInstance();
+      for (int i = 0; i < 512; i++) {
+        fields512[i].set(inst512, (nullBit511 && i == 511) ? null : ("v" + i));
+      }
+      byte[] direct512 = encode(coder512, inst512);
+      ByteArrayInputStream hdr512 = new ByteArrayInputStream(direct512);
+      assertEquals(512, VarInt.decodeInt(hdr512));
+      int nullLen512 = VarInt.decodeInt(hdr512);
+      assertEquals(nullBit511 ? 64 : 0, nullLen512);
+      if (nullBit511) {
+        byte[] bm512 = new byte[64];
+        assertEquals(64, hdr512.read(bm512));
+        for (int i = 0; i < 63; i++) {
+          assertEquals(0, bm512[i]);
+        }
+        assertEquals((byte) 0x80, bm512[63]);
+      }
+      Row row512 = (Row) coder512.getToRowFunction().apply(inst512);
+      assertArrayEquals(encode(rowCoder512, row512), direct512);
+      assertEquals(direct512.length, observeSize(coder512, inst512));
+      Object dec512 = coder512.decode(new ByteArrayInputStream(direct512));
+      assertEquals(row512, coder512.getToRowFunction().apply(dec512));
+    }
+
+    // 2b. 513-field POJO is the exact first fallback above MAX_CHUNKED_DIRECT_FIELDS.
+    Class<?> pojo513Class =
+        generateNullableStringPojoClass(
+            DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo513Test", 513);
+    TypeDescriptor td513 = TypeDescriptor.of(pojo513Class);
+    Schema schema513 = provider.schemaFor(td513);
+    assertEquals(513, schema513.getFieldCount());
+    SchemaCoder coder513 =
+        SchemaCoder.of(
+            schema513, td513, provider.toRowFunction(td513), provider.fromRowFunction(td513));
+    assertFalse("513-field POJO must fall back cleanly", coder513.hasDirectCoder());
+    Object inst513 = pojo513Class.getDeclaredConstructor().newInstance();
+    Field f513First = pojo513Class.getField(schema513.getField(0).getName());
+    Field f513Last = pojo513Class.getField(schema513.getField(512).getName());
+    f513First.set(inst513, "first-513");
+    f513Last.set(inst513, "last-513");
+    byte[] bytes513 = encode(coder513, inst513);
+    Object dec513 = coder513.decode(new ByteArrayInputStream(bytes513));
+    assertEquals("first-513", f513First.get(dec513));
+    assertEquals("last-513", f513Last.get(dec513));
+
+    // 3. Nested wide-in-wide JavaBean (69-field outer containing 68-field inner) exercising
+    //    re-entrant RefScratchPool acquire/release and evaluate-once on both levels.
+    SchemaRegistry registry = SchemaRegistry.createDefault();
+    SchemaCoder<Wide69NestedBean> nestedBeanCoder = registry.getSchemaCoder(Wide69NestedBean.class);
+    assertEquals(69, nestedBeanCoder.getSchema().getFieldCount());
+    assertTrue(
+        "Expected chunked DirectSchemaCoder for Wide69NestedBean",
+        nestedBeanCoder.hasDirectCoder());
+    RowCoder nestedBeanRowCoder = RowCoder.of(nestedBeanCoder.getSchema());
+
+    for (int mode = 0; mode < 3; mode++) {
+      boolean sparseNulls = mode != 0;
+      boolean nullChild = mode == 2;
+      Wide69NestedBean outer = new Wide69NestedBean();
+      Wide68Bean.populate(outer, "outer-", sparseNulls);
+      Wide68Bean child = null;
+      if (!nullChild) {
+        child = new Wide68Bean();
+        Wide68Bean.populate(child, "child-", sparseNulls);
+      }
+      outer.setChild(child);
+      outer.resetGetterCounts();
+      outer.childGetterCount = 0;
+      if (child != null) {
+        child.resetGetterCounts();
+      }
+
+      byte[] directBytes = encode(nestedBeanCoder, outer);
+      assertEquals(1, outer.childGetterCount);
+      for (int i = 0; i < 34; i++) {
+        assertEquals("Outer getter s" + i + " must be evaluated once", 1, outer.strGetterCounts[i]);
+        if (child != null) {
+          assertEquals(
+              "Child getter s" + i + " must be evaluated once", 1, child.strGetterCounts[i]);
+        }
+      }
+
+      Row expectedRow = nestedBeanCoder.getToRowFunction().apply(outer);
+      assertArrayEquals(encode(nestedBeanRowCoder, expectedRow), directBytes);
+      assertEquals(directBytes.length, observeSize(nestedBeanCoder, outer));
+
+      Wide69NestedBean decoded = nestedBeanCoder.decode(new ByteArrayInputStream(directBytes));
+      assertEquals(expectedRow, nestedBeanCoder.getToRowFunction().apply(decoded));
+      if (nullChild) {
+        assertNull(decoded.getChild());
+      } else {
+        assertNotNull(decoded.getChild());
+        assertEquals("outer-0", decoded.getS00());
+        assertEquals("child-0", decoded.getChild().getS00());
+      }
+    }
+
+    // 4. Reversed overrideEncodingPositions on nullable wide schemas (encPos != rowIndex):
+    //    (a) Wide68Bean covering null-bitmap indexing, highestNull byte size, and evaluate-once;
+    //    (b) 66-field nullable POJO with a non-nullable reference field verifying NullScanChunkImpl
+    //        and ByteSizeChunkImpl report spec.rowIndex (not spec.encPos) on null non-nullable.
+    JavaBeanSchema beanProvider = new JavaBeanSchema();
+    TypeDescriptor<Wide68Bean> beanTd = TypeDescriptor.of(Wide68Bean.class);
+    Schema reordBeanSchema =
+        Schema.builder().addFields(beanProvider.schemaFor(beanTd).getFields()).build();
+    Map<String, Integer> revBeanPos = new HashMap<>();
+    for (int i = 0; i < 68; i++) {
+      revBeanPos.put(reordBeanSchema.getField(i).getName(), 67 - i);
+    }
+    RowCoderGenerator.overrideEncodingPositions(
+        Objects.requireNonNull(reordBeanSchema.getUUID()), revBeanPos);
+    SchemaCoder<Wide68Bean> reordBeanCoder =
+        SchemaCoder.of(
+            reordBeanSchema,
+            beanTd,
+            beanProvider.new ToRowWithValueGetters<>(reordBeanSchema, beanTd),
+            beanProvider.fromRowFunction(beanTd));
+    assertTrue(reordBeanCoder.hasDirectCoder());
+    RowCoder reordBeanRowCoder = RowCoder.of(reordBeanSchema);
+    for (boolean sparseNulls : new boolean[] {false, true}) {
+      Wide68Bean b = Wide68Bean.sample(sparseNulls);
+      b.resetGetterCounts();
+      byte[] bBytes = encode(reordBeanCoder, b);
+      for (int i = 0; i < 34; i++) {
+        assertEquals(1, b.strGetterCounts[i]);
+      }
+      Row bRow = reordBeanCoder.getToRowFunction().apply(b);
+      assertArrayEquals(encode(reordBeanRowCoder, bRow), bBytes);
+      assertEquals(bBytes.length, observeSize(reordBeanCoder, b));
+      assertEquals(
+          bRow,
+          reordBeanCoder
+              .getToRowFunction()
+              .apply(reordBeanCoder.decode(new ByteArrayInputStream(bBytes))));
+    }
+
+    DynamicType.Builder<Object> reqPojoBuilder =
+        new ByteBuddy()
+            .subclass(Object.class)
+            .name(DirectSchemaCoderTest.class.getPackage().getName() + ".DirectPojo66ReordReq")
+            .modifiers(Visibility.PUBLIC)
+            .defineField("reqField", String.class, Visibility.PUBLIC);
+    AnnotationDescription nullableAnn =
+        AnnotationDescription.Builder.ofType(Nullable.class).build();
+    for (int i = 0; i < 65; i++) {
+      reqPojoBuilder =
+          reqPojoBuilder
+              .defineField(String.format("f%02d", i), String.class, Visibility.PUBLIC)
+              .annotateField(nullableAnn);
+    }
+    Class<?> reqPojoClass =
+        reqPojoBuilder
+            .make()
+            .load(
+                DirectSchemaCoderTest.class.getClassLoader(),
+                ClassLoadingStrategy.Default.INJECTION)
+            .getLoaded();
+    TypeDescriptor reqTd = TypeDescriptor.of(reqPojoClass);
+    Schema reordReqSchema =
+        Schema.builder().addFields(provider.schemaFor(reqTd).getFields()).build();
+    Map<String, Integer> revReqPos = new HashMap<>();
+    for (int i = 0; i < 66; i++) {
+      revReqPos.put(reordReqSchema.getField(i).getName(), 65 - i);
+    }
+    RowCoderGenerator.overrideEncodingPositions(
+        Objects.requireNonNull(reordReqSchema.getUUID()), revReqPos);
+    SchemaCoder reqCoder =
+        SchemaCoder.of(
+            reordReqSchema,
+            reqTd,
+            provider.new ToRowWithValueGetters<>(reordReqSchema, reqTd),
+            provider.fromRowFunction(reqTd));
+    assertTrue(reqCoder.hasDirectCoder());
+    RowCoder reqRowCoder = RowCoder.of(reordReqSchema);
+    Object reqInst = reqPojoClass.getDeclaredConstructor().newInstance();
+    Field reqField = reqPojoClass.getField("reqField");
+    reqField.set(reqInst, "required-val");
+    reqPojoClass.getField("f00").set(reqInst, "v0");
+    reqPojoClass.getField("f64").set(reqInst, "v64");
+    byte[] reqBytes = encode(reqCoder, reqInst);
+    Row reqRow = (Row) reqCoder.getToRowFunction().apply(reqInst);
+    assertArrayEquals(encode(reqRowCoder, reqRow), reqBytes);
+    assertEquals(reqBytes.length, observeSize(reqCoder, reqInst));
+    assertEquals(
+        reqRow,
+        reqCoder.getToRowFunction().apply(reqCoder.decode(new ByteArrayInputStream(reqBytes))));
+
+    // Setting reqField = null must report "reqField" (spec.rowIndex) even though encPos !=
+    // rowIndex.
+    reqField.set(reqInst, null);
+    RuntimeException nullScanErr =
+        assertThrows(RuntimeException.class, () -> encode(reqCoder, reqInst));
+    assertTrue(nullScanErr.getMessage().contains("reqField"));
+    RuntimeException nullSizeErr =
+        assertThrows(RuntimeException.class, () -> observeSize(reqCoder, reqInst));
+    assertTrue(nullSizeErr.getMessage().contains("reqField"));
   }
 }
