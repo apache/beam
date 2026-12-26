@@ -553,11 +553,12 @@ class GenericMergingWindowFn(window.WindowFn):
         data_spec.api_service_descriptor.url = (data_api_service_descriptor.url)
       return data_spec.SerializeToString()
 
-    pipeline_context = self._execution_context_ref().pipeline_context
+    execution_context = self._execution_context_ref()
+    context = execution_context.pipeline_context
     global_windowing_strategy_id = self.uid('global_windowing_strategy')
     global_windowing_strategy_proto = core.Windowing(
-        window.GlobalWindows()).to_runner_api(pipeline_context)
-    coders = dict(pipeline_context.coders.get_id_to_proto_map())
+        window.GlobalWindows()).to_runner_api(context)
+    coders = dict(context.coders.get_id_to_proto_map())
 
     def make_coder(urn: str, *components: str) -> str:
       coder_proto = beam_runner_api_pb2.Coder(
@@ -565,41 +566,80 @@ class GenericMergingWindowFn(window.WindowFn):
           component_coder_ids=components)
       coder_id = self.uid('coder')
       coders[coder_id] = coder_proto
-      pipeline_context.coders.put_proto(coder_id, coder_proto)
       return coder_id
 
     bytes_coder_id = make_coder(common_urns.coders.BYTES.urn)
-    window_coder_id = self._windowing_strategy_proto.window_coder_id
     global_window_coder_id = make_coder(common_urns.coders.GLOBAL_WINDOW.urn)
-    iter_window_coder_id = make_coder(
-        common_urns.coders.ITERABLE.urn, window_coder_id)
-    input_coder_id = make_coder(
-        common_urns.coders.KV.urn, bytes_coder_id, iter_window_coder_id)
-    output_coder_id = make_coder(
-        common_urns.coders.KV.urn,
-        bytes_coder_id,
-        make_coder(
-            common_urns.coders.KV.urn,
-            iter_window_coder_id,
-            make_coder(
-                common_urns.coders.ITERABLE.urn,
-                make_coder(
-                    common_urns.coders.KV.urn,
-                    window_coder_id,
-                    iter_window_coder_id))))
-    windowed_input_coder_id = make_coder(
-        common_urns.coders.WINDOWED_VALUE.urn,
-        input_coder_id,
-        global_window_coder_id)
-    windowed_output_coder_id = make_coder(
-        common_urns.coders.WINDOWED_VALUE.urn,
-        output_coder_id,
-        global_window_coder_id)
 
-    self.windowed_input_coder_impl = pipeline_context.coders[
-        windowed_input_coder_id].get_impl()
-    self.windowed_output_coder_impl = pipeline_context.coders[
-        windowed_output_coder_id].get_impl()
+    def make_io_coders(window_coder_id: str) -> tuple[str, str, str, str]:
+      """Returns the (input, output, windowed input, windowed output) coders."""
+      iter_window_coder_id = make_coder(
+          common_urns.coders.ITERABLE.urn, window_coder_id)
+      input_coder_id = make_coder(
+          common_urns.coders.KV.urn, bytes_coder_id, iter_window_coder_id)
+      output_coder_id = make_coder(
+          common_urns.coders.KV.urn,
+          bytes_coder_id,
+          make_coder(
+              common_urns.coders.KV.urn,
+              iter_window_coder_id,
+              make_coder(
+                  common_urns.coders.ITERABLE.urn,
+                  make_coder(
+                      common_urns.coders.KV.urn,
+                      window_coder_id,
+                      iter_window_coder_id))))
+      return (
+          input_coder_id,
+          output_coder_id,
+          make_coder(
+              common_urns.coders.WINDOWED_VALUE.urn,
+              input_coder_id,
+              global_window_coder_id),
+          make_coder(
+              common_urns.coders.WINDOWED_VALUE.urn,
+              output_coder_id,
+              global_window_coder_id))
+
+    window_coder_id = self._windowing_strategy_proto.window_coder_id
+    known_coder_urns = translations.TransformContext.known_coder_urns(
+        execution_context.pipeline_components)
+    if (execution_context.pipeline_components.coders[window_coder_id].spec.urn
+        in known_coder_urns):
+      (
+          input_coder_id,
+          output_coder_id,
+          windowed_input_coder_id,
+          windowed_output_coder_id) = make_io_coders(window_coder_id)
+      descriptor_coders = coders
+      runner_windowed_input_coder_id = windowed_input_coder_id
+      runner_windowed_output_coder_id = windowed_output_coder_id
+    else:
+      # The runner does not understand this window coder, so it holds these
+      # windows as opaque timestamp-prefixed bytes (see
+      # TransformContext.timestamped_prefixed_window_coder). Exchange them with
+      # the SDK in that same wire format: the SDK decodes the real windows and
+      # the runner keeps treating them as opaque.
+      (
+          input_coder_id,
+          output_coder_id,
+          windowed_input_coder_id,
+          windowed_output_coder_id) = make_io_coders(
+              make_coder(
+                  common_urns.coders.CUSTOM_WINDOW.urn,
+                  make_coder(
+                      common_urns.coders.LENGTH_PREFIX.urn, window_coder_id)))
+      descriptor_coders = coders.copy()
+      _, _, runner_windowed_input_coder_id, runner_windowed_output_coder_id = (
+          make_io_coders(
+              make_coder(python_urns.TIMESTAMP_PREFIXED_OPAQUE_WINDOW_CODER)))
+
+    runner_coders = pipeline_context.PipelineContext(
+        beam_runner_api_pb2.Components(coders=coders)).coders
+    self.windowed_input_coder_impl = runner_coders[
+        runner_windowed_input_coder_id].get_impl()
+    self.windowed_output_coder_impl = runner_coders[
+        runner_windowed_output_coder_id].get_impl()
 
     self._bundle_processor_id = self.uid('merge_windows')
     return beam_fn_api_pb2.ProcessBundleDescriptor(
@@ -636,13 +676,11 @@ class GenericMergingWindowFn(window.WindowFn):
                 windowing_strategy_id=global_windowing_strategy_id,
                 coder_id=output_coder_id),
         },
-        coders=coders,
+        coders=descriptor_coders,
         windowing_strategies={
             global_windowing_strategy_id: global_windowing_strategy_proto,
         },
-        environments=dict(
-            self._execution_context_ref().pipeline_components.environments.
-            items()),
+        environments=dict(execution_context.pipeline_components.environments),
         state_api_service_descriptor=state_api_service_descriptor,
         timer_api_service_descriptor=data_api_service_descriptor)
 
