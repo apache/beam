@@ -16,6 +16,7 @@
 #
 import logging
 import time
+import typing
 import unittest
 
 from tenacity import retry
@@ -177,6 +178,350 @@ class TestCaller(unittest.TestCase):
     metrics = result.metrics().query(
         beam.metrics.MetricsFilter().with_name('responses'))
     self.assertEqual(metrics['counters'][0].committed, 1)
+
+  def test_batched_caller_preserves_event_timestamps_and_windows(self):
+    from apache_beam.testing.util import assert_that
+    from apache_beam.testing.util import equal_to
+    from apache_beam.transforms.enrichment import Enrichment
+    from apache_beam.transforms.enrichment import EnrichmentSourceHandler
+    from apache_beam.transforms.window import FixedWindows
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _OutOfOrderBatchedHandler(EnrichmentSourceHandler):
+      def __call__(self, request, *args, **kwargs):
+        # Return responses in reverse order to verify per-request timestamp
+        # matching even when the handler reorders batch results.
+        return [(req, beam.Row(tier=f'tier_{req.id}'))
+                for req in reversed(request)]
+
+      def batch_elements_kwargs(self):
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 10,
+            'element_size_fn': lambda row: 1 if row.id > 0 else 1,
+        }
+
+    inputs = [
+        TimestampedValue(beam.Row(id=1), 1700000045.0),
+        TimestampedValue(beam.Row(id=2), 1700000055.0),
+        TimestampedValue(beam.Row(id=3), 1700000125.0),
+    ]
+
+    with TestPipeline() as p:
+      enriched = (
+          p
+          | beam.Create(inputs, reshuffle=False)
+          | Enrichment(_OutOfOrderBatchedHandler()))
+      with_timestamps = enriched | 'CaptureTimestamps' >> beam.Map(
+          lambda row, ts=beam.DoFn.TimestampParam:
+          (row.id, row.tier, float(ts)))
+      assert_that(
+          with_timestamps,
+          equal_to([
+              (1, 'tier_1', 1700000045.0),
+              (2, 'tier_2', 1700000055.0),
+              (3, 'tier_3', 1700000125.0),
+          ]),
+          label='CheckTimestamps',
+      )
+
+      windowed_counts = (
+          enriched
+          | beam.WindowInto(FixedWindows(60))
+          | beam.Map(lambda _: ('k', 1))
+          | beam.CombinePerKey(sum))
+      assert_that(
+          windowed_counts,
+          equal_to([('k', 2), ('k', 1)]),
+          label='CheckFixedWindows',
+      )
+
+      pre_windowed = (
+          p
+          | 'CreatePreWindowed' >> beam.Create(inputs, reshuffle=False)
+          | 'PreWindow' >> beam.WindowInto(FixedWindows(60))
+          | 'EnrichPreWindowed' >> Enrichment(_OutOfOrderBatchedHandler())
+          | 'CapturePreWindowed' >> beam.Map(
+              lambda row, ts=beam.DoFn.TimestampParam, w=beam.DoFn.WindowParam:
+              (row.id, float(ts), float(w.start), float(w.end))))
+      assert_that(
+          pre_windowed,
+          equal_to([
+              (1, 1700000045.0, 1700000040.0, 1700000100.0),
+              (2, 1700000055.0, 1700000040.0, 1700000100.0),
+              (3, 1700000125.0, 1700000100.0, 1700000160.0),
+          ]),
+          label='CheckPreWindowed',
+      )
+
+  def test_batched_caller_drops_adds_and_merges_keep_batch_metadata(self):
+    from apache_beam.testing.util import assert_that
+    from apache_beam.testing.util import equal_to
+    from apache_beam.transforms.window import GlobalWindow
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _DropAddMergeCaller(Caller):
+      def __enter__(self):
+        pass
+
+      def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+      def batch_elements_kwargs(self):
+        return {'min_batch_size': 3, 'max_batch_size': 3}
+
+      def __call__(self, requests, *args, **kwargs):
+        return [
+            (requests[1], 'matched_resp'),
+            ('synthetic_key', 'added_resp'),
+            'merged_' + '_'.join(str(r.id) for r in requests),
+        ]
+
+    inputs = [
+        TimestampedValue(beam.Row(id=1), 100.0),
+        TimestampedValue(beam.Row(id=2), 200.0),
+        TimestampedValue(beam.Row(id=3), 300.0),
+    ]
+    batch_ts = GlobalWindow().max_timestamp()
+
+    with TestPipeline() as p:
+      out = (
+          p
+          | beam.Create(inputs, reshuffle=False)
+          | RequestResponseIO(caller=_DropAddMergeCaller())
+          | beam.Map(lambda elem, ts=beam.DoFn.TimestampParam: (elem, ts)))
+      assert_that(
+          out,
+          equal_to([
+              ((beam.Row(id=2), 'matched_resp'),
+               beam.utils.timestamp.Timestamp(200.0)),
+              (('synthetic_key', 'added_resp'), batch_ts),
+              ('merged_1_2_3', batch_ts),
+          ]),
+      )
+
+  def test_reattach_window_metadata_matching_and_fallbacks(self):
+    import numpy as np
+
+    from apache_beam.io.requestresponse import FlattenBatch
+    from apache_beam.io.requestresponse import _adapt_batching_kwargs
+    from apache_beam.io.requestresponse import _reattach_window_metadata
+    from apache_beam.io.requestresponse import _WindowedElement
+    from apache_beam.transforms.util import BatchElements
+    from apache_beam.transforms.window import GlobalWindow
+    from apache_beam.utils.timestamp import Timestamp
+
+    batch_ts = GlobalWindow().max_timestamp()
+    req1 = beam.Row(id=1)
+    req2 = beam.Row(id=2)
+    w1 = _WindowedElement(req1, Timestamp(100), (GlobalWindow(), ))
+    w2 = _WindowedElement(req2, Timestamp(200), (GlobalWindow(), ))
+
+    # Reconstructed Row objects (different object id, equal value) in reverse.
+    reconstructed_responses = [
+        (beam.Row(id=2), beam.Row(val='b')),
+        (beam.Row(id=1), beam.Row(val='a')),
+    ]
+    matched = _reattach_window_metadata([w1, w2],
+                                        reconstructed_responses,
+                                        batch_timestamp=batch_ts)
+    self.assertEqual([float(m.timestamp) for m in matched], [200.0, 100.0])
+
+    # Plain non-tuple responses (even when len matches) do NOT guess
+    # positionally; they keep the batch's original metadata.
+    plain_same_len = _reattach_window_metadata([w1, w2], ['resp1', 'resp2'],
+                                               batch_timestamp=batch_ts)
+    self.assertEqual([m.timestamp for m in plain_same_len],
+                     [batch_ts, batch_ts])
+
+    # 2-field NamedTuple responses must not be mistaken for (request, response)
+    # plain 2-tuples and misattributed to another request's timestamp.
+    class _ApiResult(typing.NamedTuple):
+      status_code: int
+      body: str
+
+    w_int1 = _WindowedElement(1, Timestamp(100), (GlobalWindow(), ))
+    w_int2 = _WindowedElement(2, Timestamp(200), (GlobalWindow(), ))
+    nt_matched = _reattach_window_metadata(
+        [w_int1, w_int2],
+        [_ApiResult(status_code=2, body='err')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([m.timestamp for m in nt_matched], [batch_ts])
+
+    # Unmatched tuple after out-of-order match keeps batch metadata.
+    mixed_responses = [
+        (beam.Row(id=2), 'resp_b'),
+        (beam.Row(id=1, normalized=True), 'resp_a'),
+    ]
+    mixed_matched = _reattach_window_metadata([w1, w2],
+                                              mixed_responses,
+                                              batch_timestamp=batch_ts)
+    self.assertEqual([m.timestamp for m in mixed_matched],
+                     [Timestamp(200), batch_ts])
+
+    # 1-to-N fan-out: multiple (request, response) tuples for the same request
+    # object retain that request's event-time timestamp.
+    fanout = _reattach_window_metadata(
+        [w1, w2],
+        [(req1, 'm1'), (req1, 'm2'), (req2, 'm3')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in fanout],
+                     [100.0, 100.0, 200.0])
+
+    # 1-to-N fan-out with reconstructed request objects (different id, equal
+    # value) also preserves the matched request's event-time timestamp.
+    reconstructed_fanout = _reattach_window_metadata(
+        [w1, w2],
+        [(beam.Row(id=1), 'm1'), (beam.Row(id=1), 'm2'),
+         (beam.Row(id=2), 'm3')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in reconstructed_fanout],
+                     [100.0, 100.0, 200.0])
+
+    # 1-to-N fan-out with distinct equal request objects must keep each
+    # request's own timestamp rather than stealing the other equal request's
+    # timestamp.
+    eq_req1 = beam.Row(id=1)
+    eq_req2 = beam.Row(id=1)
+    eq_w1 = _WindowedElement(eq_req1, Timestamp(100), (GlobalWindow(), ))
+    eq_w2 = _WindowedElement(eq_req2, Timestamp(200), (GlobalWindow(), ))
+    eq_fanout = _reattach_window_metadata(
+        [eq_w1, eq_w2],
+        [(eq_req1, 'a'), (eq_req1, 'b'), (eq_req2, 'c')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in eq_fanout],
+                     [100.0, 100.0, 200.0])
+
+    # None response from batched Caller must fail fast with TypeError.
+    with self.assertRaises(TypeError):
+      _reattach_window_metadata([w1], None, batch_timestamp=batch_ts)
+
+    # Duplicate equal requests with distinct timestamps match in FIFO order.
+    dup_a = _WindowedElement(
+        beam.Row(id=1), Timestamp(100), (GlobalWindow(), ))
+    dup_b = _WindowedElement(
+        beam.Row(id=1), Timestamp(250), (GlobalWindow(), ))
+    dup_matched = _reattach_window_metadata(
+        [dup_a, dup_b],
+        [(beam.Row(id=1), 'first'), (beam.Row(id=1), 'second')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([float(m.timestamp) for m in dup_matched], [100.0, 250.0])
+
+    # Requests containing numpy arrays must not raise ValueError on ==.
+    arr_row = beam.Row(vec=np.array([1, 2, 3]))
+    w_arr = _WindowedElement(arr_row, Timestamp(150), (GlobalWindow(), ))
+    arr_resp = _reattach_window_metadata(
+        [w_arr],
+        [(beam.Row(vec=np.array([1, 2, 3])), 'ok')],
+        batch_timestamp=batch_ts,
+    )
+    self.assertEqual([m.timestamp for m in arr_resp], [batch_ts])
+
+    # Scalar response fallback: size 1 keeps element timestamp; size > 1 uses
+    # batch_timestamp.
+    scalar_matched = _reattach_window_metadata([w1],
+                                               'single_resp',
+                                               batch_timestamp=batch_ts)
+    self.assertEqual(float(scalar_matched[0].timestamp), 100.0)
+    multi_scalar = _reattach_window_metadata([w1, w2],
+                                             'batch_resp',
+                                             batch_timestamp=batch_ts)
+    self.assertEqual(multi_scalar[0].timestamp, batch_ts)
+
+    # Non-callable key_fn passes through so BatchElements raises ValueError.
+    adapted_invalid = _adapt_batching_kwargs({'key_fn': 'user_id'})
+    self.assertEqual(adapted_invalid['key_fn'], 'user_id')
+    with self.assertRaises(ValueError):
+      BatchElements(**adapted_invalid)
+
+    # Callable key_fn and length_fn receive unwrapped request values.
+    adapted_valid = _adapt_batching_kwargs({
+        'key_fn': lambda r: r.id, 'length_fn': lambda r: r.id * 2
+    })
+    self.assertEqual(adapted_valid['key_fn'](w2), 2)
+    self.assertEqual(adapted_valid['length_fn'](w2), 4)
+
+    self.assertEqual(
+        list(FlattenBatch().process(['raw_a', 'raw_b'])), ['raw_a', 'raw_b'])
+
+  def test_batched_caller_stateful_key_fn_preserves_timestamps(self):
+    from apache_beam.testing.util import assert_that
+    from apache_beam.testing.util import equal_to
+    from apache_beam.transforms.enrichment import Enrichment
+    from apache_beam.transforms.enrichment import EnrichmentSourceHandler
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _StatefulKeyedHandler(EnrichmentSourceHandler):
+      def batch_elements_kwargs(self):
+        return {
+            'min_batch_size': 2,
+            'max_batch_size': 4,
+            'max_batch_duration_secs': 5,
+            'key_fn': lambda row: row.group,
+        }
+
+      def __call__(self, requests, *args, **kwargs):
+        return [(req, beam.Row(tag=f'{req.group}_{req.id}'))
+                for req in reversed(requests)]
+
+    inputs = [
+        TimestampedValue(beam.Row(id=1, group='a'), 100.0),
+        TimestampedValue(beam.Row(id=2, group='a'), 120.0),
+        TimestampedValue(beam.Row(id=3, group='b'), 200.0),
+        TimestampedValue(beam.Row(id=4, group='b'), 240.0),
+    ]
+    with TestPipeline() as p:
+      out = (
+          p
+          | beam.Create(inputs)
+          | Enrichment(_StatefulKeyedHandler())
+          | beam.Map(
+              lambda row, ts=beam.DoFn.TimestampParam:
+              (row.id, row.tag, float(ts))))
+      assert_that(
+          out,
+          equal_to([
+              (1, 'a_1', 100.0),
+              (2, 'a_2', 120.0),
+              (3, 'b_3', 200.0),
+              (4, 'b_4', 240.0),
+          ]),
+      )
+
+  def test_unbatched_caller_sliding_windows_invokes_once_per_element(self):
+    from apache_beam.metrics import MetricsFilter
+    from apache_beam.transforms.window import SlidingWindows
+    from apache_beam.transforms.window import TimestampedValue
+
+    class _CountingCaller(Caller[str, str]):
+      def __enter__(self):
+        pass
+
+      def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+      def __call__(self, request: str, *args, **kwargs) -> str:
+        return f'ack:{request}'
+
+    with TestPipeline() as p:
+      _ = (
+          p
+          | beam.Create([
+              TimestampedValue('a', 15.0),
+              TimestampedValue('b', 25.0),
+          ],
+                        reshuffle=False)
+          | beam.WindowInto(SlidingWindows(size=60, period=10))
+          | RequestResponseIO(caller=_CountingCaller()))
+    res = p.result
+    req_counters = res.metrics().query(
+        MetricsFilter().with_name('requests'))['counters']
+    self.assertEqual(sum(c.committed for c in req_counters), 2)
 
 
 if __name__ == '__main__':
