@@ -40,7 +40,7 @@ The bot consists of three core workflows and a persistent state tracking system:
 
 ### 2. PR Updates & Commands (`processPrUpdate.ts`)
 * Triggered on PR pushes (`synchronize`), draft transitions (`converted_to_draft`, `ready_for_review`), and comments (`issue_comment: created`).
-* Shifts attention to author (`Next Action: Author`) when a PR is marked as draft (`converted_to_draft`) and back to reviewers (`Next Action: Reviewers`) when taken out of draft (`ready_for_review`) or when the author pushes new commits or posts comments on a non-draft PR.
+* Shifts attention to author (`Next Action: Author`) when a PR is marked as draft (`converted_to_draft`) and back to reviewers (`Next Action: Reviewers`) when taken out of draft (`ready_for_review`) or when the author pushes new commits or posts comments on a non-draft PR (skipping standalone `/gemini review` comments, PRs with unresolved automated review findings where `reviewed-by-gemini` is present without `ready-for-human`, and stale events superseded by a newer `Next Action: Author` label).
 * When a PR is marked `ready_for_review` and has no reviewers assigned yet, immediately runs `processPull` so reviewers are assigned if all gates (author attestation, `ready-for-human`, and passing CI checks) and label/grace-period eligibility are satisfied.
 * Removes `slow-review` label upon receiving a comment from a non-author reviewer.
 * Processes commands like `assign to next reviewer`, `waiting on author`, `stop reviewer notifications`, `assign set of reviewers`, and `remind me after tests pass`.
