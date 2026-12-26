@@ -484,15 +484,13 @@ class ModelManager:
     est_cost = self._estimator.get_estimate(tag)
     limit = total * (1 - self._slack_percentage)
 
-    # Use current usage for capacity check (ignore old spikes)
-    if (curr + self._pending_reservations + est_cost) <= limit:
+    # Use current usage for capacity check (ignore old spikes), evicting idle
+    # models if needed to make space.
+    if ((curr + self._pending_reservations + est_cost) <= limit or
+        self._evict_to_make_space(limit, est_cost, requesting_tag=tag)):
       self._pending_reservations += est_cost
       self._total_active_jobs += 1
       self._active_counts[tag] += 1
-      return True
-
-    # Evict to make space (passing tag to check demand/existence)
-    if self._evict_to_make_space(limit, est_cost, requesting_tag=tag):
       return True
 
     # Manually log status for debugging if we are going to wait
