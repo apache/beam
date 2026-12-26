@@ -79,8 +79,11 @@ class RunnerPoolValidator {
   private static final java.util.regex.Pattern RELEASE_LITERAL = ~/(?i)'release'/
   private static final java.util.regex.Pattern PR_EQ_TERNARY =
     ~/^\$\{\{\s*(?:github\.event_name\s*==\s*'pull_request'|'pull_request'\s*==\s*github\.event_name)\s*&&\s*'([a-z0-9_-]+)'\s*\|\|\s*'release'\s*\}\}$/
-  private static final java.util.regex.Pattern PR_NE_TERNARY =
-    ~/^\$\{\{\s*(?:github\.event_name\s*!=\s*'pull_request'|'pull_request'\s*!=\s*github\.event_name)\s*&&\s*'release'\s*\|\|\s*'([a-z0-9_-]+)'\s*\}\}$/
+  private static final String PR_NE_COND =
+    /(?:github\.event_name\s*!=\s*'pull_request'|'pull_request'\s*!=\s*github\.event_name)(?:\s*&&\s*[^|{}()]+)?/
+  private static final java.util.regex.Pattern PR_NE_TERNARY = java.util.regex.Pattern.compile(
+    /^\$\{\{\s*(?:\(\s*/ + PR_NE_COND + /\s*\)|/ + PR_NE_COND + /)\s*&&\s*'release'\s*\|\|\s*'([a-z0-9_-]+)'\s*\}\}$/
+  )
 
   static Object parseWorkflowYaml(InputStream stream) {
     def settings = org.snakeyaml.engine.v2.api.LoadSettings.builder()
@@ -360,7 +363,7 @@ on:
   schedule:
 jobs:
   build_source:
-    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') && 'release' || 'main' }}"]
   build_wheels:
     runs-on: ${{ matrix.os_python.runner }}
     strategy:
@@ -369,12 +372,39 @@ jobs:
           - runner: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
           - runner: macos-15
   upload_wheels:
-    if: needs.check.outputs.ok == 'true' && github.event_name != 'pull_request'
+    if: needs.check.outputs.ok == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: [self-hosted, ubuntu-24.04, release]
   branch_nightly:
-    if: github.repository_owner == 'apache' && github.event_name == 'schedule'
+    if: github.repository_owner == 'apache' && github.event_name == 'schedule' && github.ref == 'refs/heads/master'
     runs-on: [self-hosted, ubuntu-24.04, release]
 ''')
+
+    expectFail('disjunctive runs-on ternary allowing pull_request to release rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' || github.ref == 'refs/heads/master') && 'release' || 'main' }}"]
+''', "exclude 'pull_request'")
+
+    expectFail('inverted parenthesized runs-on ternary rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') == false && 'release' || 'main' }}"]
+''', "exclude 'pull_request'")
+
+    expectFail('unbalanced parentheses in runs-on ternary rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && 'release' || 'main' }}"]
+''', "exclude 'pull_request'")
 
     expectFail('unguarded release job in pull_request workflow rejected', 'build_wheels.yml', '''
 on:
