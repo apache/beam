@@ -94,4 +94,8 @@ pub enum SchemaError {
     /// Logical type encoding or decoding failed.
     #[error("Logical type encoding error: {0}")]
     LogicalTypeEncoding(String),
+
+    /// Row builder combined positional and named field setters.
+    #[error("Row builder cannot mix positional and named values")]
+    MixedRowBuilder,
 }
