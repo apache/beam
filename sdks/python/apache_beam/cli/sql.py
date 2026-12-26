@@ -206,9 +206,7 @@ def run(
   cache_dir = os.path.join(home, 'cache')
   os.makedirs(cache_dir, mode=0o700, exist_ok=True)
   jar_path = os.path.join(
-      cache_dir,
-      f"beam-{resolved_version}_runner-{runner_key}_ios-{'-'.join(clean_ios)}.jar"
-  )
+      cache_dir, _cache_filename(resolved_version, runner_key, clean_ios))
   if os.path.islink(cache_dir) or os.path.islink(jar_path):
     raise SqlError(
         f'refusing symlinked Beam SQL cache path {jar_path!r}', _EXIT_USAGE)
@@ -515,6 +513,23 @@ def _validated_dep_version(env_var: str, default: str) -> str:
   if '..' in val or not _VALID_ARTIFACT_PART.match(val.lower()):
     raise SqlError(f'invalid {env_var}={val!r}', _EXIT_USAGE)
   return val
+
+
+def _cache_filename(version, runner_key, ios):
+  # Include defaults too: older cache entries do not record which dependency
+  # versions built them. Keep this key in sync with scripts/beam-sql.sh.
+  dependencies = []
+  if 'iceberg' in ios:
+    dependencies.append(
+        'iceberg-' +
+        _validated_dep_version('ICEBERG_VERSION', _DEFAULT_ICEBERG_VERSION))
+  if 'delta' in ios:
+    dependencies.append(
+        'gcs-' + _validated_dep_version(
+            'BIGDATAOSS_GCS_CONNECTOR_VERSION',
+            _DEFAULT_BIGDATAOSS_GCS_CONNECTOR_VERSION))
+  suffix = '_deps-' + '+'.join(dependencies) if dependencies else ''
+  return f"beam-{version}_runner-{runner_key}_ios-{'-'.join(ios)}{suffix}.jar"
 
 
 def _dep_xml(group_id: str, artifact_id: str, version_expr: str) -> str:
