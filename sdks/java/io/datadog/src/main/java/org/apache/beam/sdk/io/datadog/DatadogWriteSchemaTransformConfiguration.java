@@ -92,6 +92,27 @@ public abstract class DatadogWriteSchemaTransformConfiguration {
   @SchemaFieldDescription("Specifies how to handle errors.")
   public abstract @Nullable ErrorHandling getErrorHandling();
 
+  @SchemaFieldDescription(
+      "Optional static ddsource value applied to all events, overriding any per-row value.")
+  public abstract @Nullable String getDdsource();
+
+  @SchemaFieldDescription(
+      "Optional static ddtags value applied to all events, overriding any per-row value.")
+  public abstract @Nullable String getDdtags();
+
+  @SchemaFieldDescription(
+      "Optional static hostname value applied to all events, overriding any per-row value.")
+  public abstract @Nullable String getHostname();
+
+  @SchemaFieldDescription(
+      "Optional static service value applied to all events, overriding any per-row value.")
+  public abstract @Nullable String getService();
+
+  @SchemaFieldDescription(
+      "Whether to read ddsource, ddtags, hostname, and service from input rows when no static "
+          + "value is configured. Defaults to false.")
+  public abstract @Nullable Boolean getAllowPerRowMetadata();
+
   @AutoValue.Builder
   public abstract static class Builder {
     public abstract Builder setUrl(String url);
@@ -107,6 +128,16 @@ public abstract class DatadogWriteSchemaTransformConfiguration {
     public abstract Builder setParallelism(Integer parallelism);
 
     public abstract Builder setErrorHandling(@Nullable ErrorHandling errorHandling);
+
+    public abstract Builder setDdsource(@Nullable String ddsource);
+
+    public abstract Builder setDdtags(@Nullable String ddtags);
+
+    public abstract Builder setHostname(@Nullable String hostname);
+
+    public abstract Builder setService(@Nullable String service);
+
+    public abstract Builder setAllowPerRowMetadata(@Nullable Boolean allowPerRowMetadata);
 
     /** Builds the {@link DatadogWriteSchemaTransformConfiguration} configuration. */
     public abstract DatadogWriteSchemaTransformConfiguration build();

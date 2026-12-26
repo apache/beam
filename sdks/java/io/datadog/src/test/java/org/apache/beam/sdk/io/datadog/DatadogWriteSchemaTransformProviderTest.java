@@ -183,7 +183,12 @@ public class DatadogWriteSchemaTransformProviderTest {
             "batch_count",
             "max_buffer_size",
             "parallelism",
-            "error_handling"),
+            "error_handling",
+            "ddsource",
+            "ddtags",
+            "hostname",
+            "service",
+            "allow_per_row_metadata"),
         datadogProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));
@@ -192,9 +197,53 @@ public class DatadogWriteSchemaTransformProviderTest {
   @Test
   public void testRowToDatadogEvent() {
     for (int i = 0; i < ROWS.size(); i++) {
-      DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(i));
+      DatadogEvent actual =
+          DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(i), null, null, null, null, true);
       assertEquals(events.get(i), actual);
     }
+  }
+
+  @Test
+  public void testRowToDatadogEventOmitsPerRowMetadataByDefault() {
+    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(0));
+    DatadogEvent expected = DatadogEvent.newBuilder().withMessage("Hello World 1").build();
+    assertEquals(expected, actual);
+  }
+
+  @Test
+  public void testRowToDatadogEventAppliesStaticOverrides() {
+    Row row = ROWS.get(0);
+
+    DatadogEvent allStatic =
+        DatadogWriteSchemaTransformProvider.rowToEvent(
+            row, "static-source", "static:tag", "static-host", "static-service", true);
+    assertEquals(
+        DatadogEvent.newBuilder()
+            .withSource("static-source")
+            .withTags("static:tag")
+            .withHostname("static-host")
+            .withService("static-service")
+            .withMessage("Hello World 1")
+            .build(),
+        allStatic);
+
+    DatadogEvent partialStaticOptIn =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, "static-svc", true);
+    assertEquals(
+        DatadogEvent.newBuilder()
+            .withSource("my-source")
+            .withTags("tag1:value1,tag2")
+            .withHostname("my-host")
+            .withService("static-svc")
+            .withMessage("Hello World 1")
+            .build(),
+        partialStaticOptIn);
+
+    DatadogEvent partialStaticDefault =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, "static-svc", false);
+    assertEquals(
+        DatadogEvent.newBuilder().withService("static-svc").withMessage("Hello World 1").build(),
+        partialStaticDefault);
   }
 
   @Test
@@ -220,7 +269,8 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withMessage("Hello World 1")
             .build();
 
-    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
     assertEquals(expectedEvent, actual);
   }
 
@@ -255,7 +305,8 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withMessage("Hello World 1")
             .build();
 
-    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
     assertEquals(expectedEvent, actual);
   }
 
@@ -396,7 +447,7 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withFieldValue("message", "Hello World 1")
             .build();
 
-    DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
   }
 
   @Test
@@ -510,7 +561,7 @@ public class DatadogWriteSchemaTransformProviderTest {
 
     LOG.info("Schema fields: {}", schema.getFieldNames());
 
-    assertEquals(7, schema.getFieldCount());
+    assertEquals(12, schema.getFieldCount());
     assertTrue(schema.hasField("url"));
     assertTrue(schema.hasField("apiKey"));
     assertTrue(schema.hasField("minBatchCount"));
@@ -518,6 +569,11 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertTrue(schema.hasField("maxBufferSize"));
     assertTrue(schema.hasField("parallelism"));
     assertTrue(schema.hasField("errorHandling"));
+    assertTrue(schema.hasField("ddsource"));
+    assertTrue(schema.hasField("ddtags"));
+    assertTrue(schema.hasField("hostname"));
+    assertTrue(schema.hasField("service"));
+    assertTrue(schema.hasField("allowPerRowMetadata"));
 
     LOG.info("URL field type: {}", schema.getField("url").getType().getTypeName());
     assertEquals(Schema.FieldType.STRING.withNullable(false), schema.getField("url").getType());
@@ -531,5 +587,12 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertEquals(
         Schema.FieldType.row(errorHandlingSchema).withNullable(true),
         schema.getField("errorHandling").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddsource").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddtags").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("hostname").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("service").getType());
+    assertEquals(
+        Schema.FieldType.BOOLEAN.withNullable(true),
+        schema.getField("allowPerRowMetadata").getType());
   }
 }

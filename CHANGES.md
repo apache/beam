@@ -132,6 +132,7 @@
 
 * (Java) Added `Secret.resolvePlaceholders` to replace inline `${type:<secret_type>;<secret_param>:<value>}` secret placeholders in a string. In `--openTelemetryProperties`, only `${...}` with a `type` parameter is now treated as a secret placeholder; other `${...}` (e.g. `${env.HOME}`) are kept as is instead of failing worker startup ([#42226](https://github.com/apache/beam/pull/42226)).
 * (Java/Python) `ManagedSchemaTransformProvider` now restricts default transform discovery to registered ones, and introduced `denied` parameters to be filtered out when resolving the underlying SchemaTransform. In particular, for Managed Postgres, MySQL, and SQL Server transforms `driver_class_name` and `driver_jars` are now ignored ([#42264](https://github.com/apache/beam/pull/42264)).
+* (Java/Python) `DatadogWriteSchemaTransformProvider` (Beam YAML `WriteToDatadog`) now ignores per-row `ddsource`, `ddtags`, `hostname`, and `service` fields by default. Optional static `ddsource`, `ddtags`, `hostname`, and `service` configuration fields and an opt-in `allow_per_row_metadata` (`allowPerRowMetadata`) boolean defaulting to `false` were added; static values take precedence when set. Existing pipelines that rely on per-row metadata columns should set `allow_per_row_metadata: true` or configure static sink values ([#42491](https://github.com/apache/beam/pull/42491)).
 
 ### Upgrade compatibility
 

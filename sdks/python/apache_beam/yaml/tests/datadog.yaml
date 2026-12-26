@@ -46,6 +46,7 @@ pipelines:
             batch_count: 2
             max_buffer_size: 1000
             parallelism: 1
+            allow_per_row_metadata: true
             error_handling:
               output: error_output
         - type: MapToFields
