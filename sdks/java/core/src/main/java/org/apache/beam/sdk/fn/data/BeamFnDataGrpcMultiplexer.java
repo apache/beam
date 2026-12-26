@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.pipeline.v1.Endpoints;
@@ -62,6 +63,7 @@ public class BeamFnDataGrpcMultiplexer implements AutoCloseable {
           CompletableFuture<CloseableFnDataReceiver<BeamFnApi.Elements>>>
       receivers;
   private final Cache</* instructionId= */ String, /* unused= */ Boolean> poisonedInstructionIds;
+  private final AtomicBoolean closed = new AtomicBoolean(false);
 
   private static class PoisonedException extends RuntimeException {
     private PoisonedException() {
@@ -172,6 +174,7 @@ public class BeamFnDataGrpcMultiplexer implements AutoCloseable {
 
   @Override
   public void close() throws Exception {
+    closed.set(true);
     Exception exception = null;
     for (CompletableFuture<CloseableFnDataReceiver<BeamFnApi.Elements>> receiver :
         ImmutableList.copyOf(receivers.values())) {
@@ -319,6 +322,13 @@ public class BeamFnDataGrpcMultiplexer implements AutoCloseable {
 
     @Override
     public void onError(Throwable t) {
+      if (closed.get() && Status.fromThrowable(t).getCode() == Status.Code.CANCELLED) {
+        LOG.debug(
+            "Closed stream for {}",
+            apiServiceDescriptor == null ? "unknown endpoint" : apiServiceDescriptor,
+            t);
+        return;
+      }
       LOG.error(
           "Failed to handle for {}",
           apiServiceDescriptor == null ? "unknown endpoint" : apiServiceDescriptor,
