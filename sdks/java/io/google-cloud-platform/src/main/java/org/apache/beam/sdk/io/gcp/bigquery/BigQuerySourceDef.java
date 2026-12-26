@@ -21,7 +21,9 @@ import com.google.api.services.bigquery.model.TableSchema;
 import java.io.Serializable;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.extensions.avro.io.AvroSource;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.ExportCompression;
 import org.apache.beam.sdk.transforms.SerializableFunction;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Represents a source used for {@link BigQueryIO#read(SerializableFunction)}. Currently this could
@@ -35,6 +37,7 @@ interface BigQuerySourceDef extends Serializable {
    * @param coder Coder
    * @param readerFactory Reader factory
    * @param useAvroLogicalTypes Use avro logical types i.e DATE, TIME
+   * @param exportCompression Compression of the exported Avro files, or null for none
    * @param <T> Type of the resulting PCollection
    * @return An implementation of {@link BigQuerySourceBase}
    */
@@ -42,7 +45,8 @@ interface BigQuerySourceDef extends Serializable {
       String stepUuid,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes);
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression);
 
   /**
    * Extract the {@link TableSchema} corresponding to this source.
