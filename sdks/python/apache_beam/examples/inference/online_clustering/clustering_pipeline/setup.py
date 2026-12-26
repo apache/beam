@@ -28,7 +28,7 @@ from setuptools import find_packages
 
 REQUIREMENTS = [
     "apache-beam[gcp]>=2.60.0",
-    "transformers==5.10.0",
+    "transformers==5.25.0",
     "torch==2.13.0",
     "scikit-learn>=1.5.0",
 ]
