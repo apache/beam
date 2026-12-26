@@ -28,8 +28,10 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 # pytype: skip-file
 # pylint: disable=wrong-import-order, wrong-import-position
 
+import dataclasses
 import datetime
 import decimal
+import enum
 import io
 import json
 import logging
@@ -87,13 +89,6 @@ try:
   from google.cloud import bigquery_storage_v1 as bq_storage
 except ImportError:
   bq_storage = None
-
-try:
-  from orjson import dumps as fast_json_dumps
-  from orjson import loads as fast_json_loads
-except ImportError:
-  fast_json_dumps = json.dumps
-  fast_json_loads = json.loads
 
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -250,10 +245,18 @@ def default_encoder(obj):
     # on python 3 base64-encoded bytes are decoded to strings
     # before being sent to BigQuery
     return obj.decode('utf-8')
+  elif isinstance(obj, datetime.datetime):
+    # Must be checked before datetime.date/datetime.time since
+    # datetime.datetime is a subclass of datetime.date.
+    return obj.isoformat()
   elif isinstance(obj, (datetime.date, datetime.time)):
     return str(obj)
-  elif isinstance(obj, datetime.datetime):
-    return obj.isoformat()
+  elif isinstance(obj, uuid.UUID):
+    return str(obj)
+  elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    return {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+  elif isinstance(obj, enum.Enum):
+    return obj.value
 
   _LOGGER.error("Unable to serialize %r to JSON", obj)
   raise TypeError(
@@ -1571,8 +1574,10 @@ class BigQueryWrapper(object):
         for i, _ in enumerate(rows)
     ]
     rows = [
-        fast_json_loads(fast_json_dumps(r, default=default_encoder))
-        for r in rows
+        json.loads(
+            json.dumps(r, ensure_ascii=False, default=default_encoder),
+            # NaN and Infinity are sent as null.
+            parse_constant=lambda _: None) for r in rows
     ]
 
     result, errors = self._insert_all_rows(
