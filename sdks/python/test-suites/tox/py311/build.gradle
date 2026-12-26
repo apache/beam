@@ -106,9 +106,9 @@ toxTask "testPy311pytorch-23", "py311-pytorch-23", "${posargs}"
 test.dependsOn "testPy311pytorch-23"
 postCommitPyDep.dependsOn "testPy311pytorch-23"
 
-toxTask "testPy311pytorch-215", "py311-pytorch-215", "${posargs}"
-test.dependsOn "testPy311pytorch-215"
-postCommitPyDep.dependsOn "testPy311pytorch-215"
+toxTask "testPy311pytorch-216", "py311-pytorch-216", "${posargs}"
+test.dependsOn "testPy311pytorch-216"
+postCommitPyDep.dependsOn "testPy311pytorch-216"
 
 // Keep in sync with [testenv:py311-tft-...] in tox.ini.
 toxTask "testPy311tft-121", "py311-tft-121", "${posargs}"
