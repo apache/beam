@@ -256,9 +256,10 @@ if PYARROW_VERSION < (6, 0):
 else:
 
   def _make_arrow_map(beam_map_type: schema_pb2.MapType):
+    # MapScalar.as_py() looks up both fields by name.
     return pa.map_(
-        _arrow_field_from_beam_fieldtype(beam_map_type.key_type),
-        _arrow_field_from_beam_fieldtype(beam_map_type.value_type))
+        _arrow_field_from_beam_fieldtype(beam_map_type.key_type, b'key'),
+        _arrow_field_from_beam_fieldtype(beam_map_type.value_type, b'value'))
 
   def _arrow_map_to_beam_map(arrow_map_type):
     return schema_pb2.MapType(
@@ -329,20 +330,55 @@ def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
     return (
         _arrow_value_fn(not_none[0], to_arrow=to_arrow)
         if len(not_none) == 1 else None)
+  if isinstance(origin, type) and issubclass(
+      origin, collections.abc.Mapping):
+    if not to_arrow or len(args) != 2:
+      return None
+    convert_key = _arrow_value_fn(args[0], to_arrow=True)
+    convert_value = _arrow_value_fn(args[1], to_arrow=True)
+    if convert_key is None and convert_value is None:
+      return None
+
+    def convert_pair(pair):
+      if not isinstance(pair, tuple) or len(pair) != 2:
+        return pair
+      key, value = pair
+      return (convert_key(key) if convert_key else key,
+              convert_value(value) if convert_value else value)
+
+    def convert_map(value):
+      if value is None:
+        return None
+      # Arrow also accepts the ordered pairs returned by as_py(), which
+      # can contain duplicate keys.
+      if isinstance(value, collections.abc.Mapping):
+        value = value.items()
+      elif not isinstance(value, (list, tuple)):
+        return value
+      return [convert_pair(pair) for pair in value]
+
+    return convert_map
   if (args and isinstance(origin, type) and
       issubclass(origin, collections.abc.Iterable) and
-      not issubclass(origin, (str, bytes, tuple, collections.abc.Mapping))):
+      not issubclass(origin, (str, bytes, tuple))):
     convert_element = _arrow_value_fn(args[0], to_arrow=to_arrow)
     if convert_element is not None:
-      return lambda value: None if value is None else [
-          convert_element(element) for element in value
-      ]
+
+      def convert_sequence(value):
+        if value is None or (to_arrow and isinstance(
+            value, collections.abc.Mapping)):
+          return value
+        return [convert_element(element) for element in value]
+
+      return convert_sequence
     if to_arrow and (origin is collections.abc.Sequence or
                      not issubclass(origin, collections.abc.Sequence)):
       # A worker may reconstruct an Iterable or Iterator as a Sequence.
       # Keep sequences intact and materialize one-shot iterators for Arrow.
+      # Let Arrow reject mappings instead of silently keeping just the keys.
       return lambda value: value if value is None or isinstance(
-          value, collections.abc.Sequence) else list(value)
+          value, (list, tuple, collections.abc.Sequence,
+                  collections.abc.Mapping)) else list(value)
   return None
 
 

@@ -480,6 +480,53 @@ class ArrowBatchConverterNestedRowsTest(unittest.TestCase):
         batch = restored.produce_batch([Event(iter(['a', 'b']))])
         self.assertEqual(batch.to_pylist(), [{'tags': ['a', 'b']}])
 
+  @parameterized.expand([
+      ('scalar', str, 'a'),
+      ('row', DataclassAddress, Address('NY', 2)),
+  ])
+  def test_sequence_rejects_mapping(self, _, item_type, key):
+    class Event(NamedTuple):
+      items: Sequence[item_type]
+
+    converter = BatchConverter.from_typehints(
+        element_type=Event, batch_type=pa.Table)
+    payload = pickle.dumps(converter)
+    with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+      restored = pickle.loads(payload)
+      with self.assertRaises((pa.ArrowInvalid, pa.ArrowTypeError)):
+        restored.produce_batch([Event({key: 1})])
+
+  def test_map_with_dataclass_values(self):
+    converter = BatchConverter.from_typehints(
+        element_type=dict[str, Optional[DataclassAddress]], batch_type=pa.Array)
+    address = DataclassAddress('NY', 2)
+    pairs = [('home', address), ('home', None)]
+    batch = converter.produce_batch([{'home': address}, pairs, {}, None])
+    values = list(converter.explode_batch(batch))
+    home = ('home', {'city': 'NY', 'zip': 2})
+    self.assertEqual(values, [[home], [home, ('home', None)], [], None])
+    self.assertEqual(converter.produce_batch(values), batch)
+
+  def test_map_with_dataclass_keys(self):
+    converter = BatchConverter.from_typehints(
+        element_type=dict[DataclassAddress, str], batch_type=pa.Array)
+    batch = converter.produce_batch([[(DataclassAddress('NY', 2), 'home')]])
+    self.assertEqual(
+        list(converter.explode_batch(batch)),
+        [[({'city': 'NY', 'zip': 2}, 'home')]])
+
+  def test_map_with_iterator_values_on_worker(self):
+    class Event(NamedTuple):
+      tags: dict[str, Iterator[str]]
+
+    converter = BatchConverter.from_typehints(
+        element_type=Event, batch_type=pa.Table)
+    payload = pickle.dumps(converter)
+    with mock.patch.dict(schemas.SCHEMA_REGISTRY.by_id, clear=True):
+      restored = pickle.loads(payload)
+      batch = restored.produce_batch([Event({'x': iter(['a', 'b'])})])
+      self.assertEqual(batch.to_pylist(), [{'tags': [('x', ['a', 'b'])]}])
+
   def test_pickle_row_constraint_with_generated_child(self):
     Child = schemas.named_tuple_from_schema(
         schemas.named_fields_to_schema([('_id', int)]))
