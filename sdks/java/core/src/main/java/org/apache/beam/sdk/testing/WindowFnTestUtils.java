@@ -61,7 +61,9 @@ public class WindowFnTestUtils {
    * Runs the {@link WindowFn} over the provided input, returning a map of windows to the timestamps
    * in those windows.
    *
-   * @deprecated use {@link #assignedWindows} and assert on the windows of each timestamp.
+   * @deprecated use {@link #assignedWindows} and assert on the windows of each timestamp. It does
+   *     not merge windows, so for a merging {@link WindowFn} also test {@link
+   *     WindowFn#mergeWindows}.
    */
   @Deprecated
   public static <T, W extends BoundedWindow> Map<W, Set<String>> runWindowFn(
@@ -78,7 +80,9 @@ public class WindowFnTestUtils {
    * in those windows. This version allows to pass a list of {@link TimestampedValue} in case the
    * values are used to assign windows.
    *
-   * @deprecated use {@link #assignedWindowsWithValue} and assert on the windows of each element.
+   * @deprecated use {@link #assignedWindowsWithValue} and assert on the windows of each element. It
+   *     does not merge windows, so for a merging {@link WindowFn} also test {@link
+   *     WindowFn#mergeWindows}.
    */
   @Deprecated
   public static <T, W extends BoundedWindow> Map<W, Set<String>> runWindowFnWithValue(

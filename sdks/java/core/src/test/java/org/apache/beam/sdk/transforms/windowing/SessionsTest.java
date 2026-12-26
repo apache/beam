@@ -23,6 +23,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
@@ -88,9 +90,12 @@ public class SessionsTest {
     public void merge(Collection<IntervalWindow> toBeMerged, IntervalWindow mergeResult) {
       Set<Long> merged = new HashSet<>();
       for (IntervalWindow window : toBeMerged) {
-        merged.addAll(windows.remove(window));
+        Set<Long> timestamps = windows.remove(window);
+        assertNotNull("Merged a window that does not exist: " + window, timestamps);
+        merged.addAll(timestamps);
       }
-      windows.computeIfAbsent(mergeResult, w -> new HashSet<>()).addAll(merged);
+      // As in a runner, the result may only be an existing window if that window is merged too.
+      assertNull("Result already exists: " + mergeResult, windows.put(mergeResult, merged));
     }
   }
 

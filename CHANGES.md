@@ -141,7 +141,7 @@
 
 ## Deprecations
 
-* (Java) `WindowFnTestUtils.runWindowFn`, `runWindowFnWithValue` and `set` are deprecated; use `WindowFnTestUtils.assignedWindows` instead ([#18458](https://github.com/apache/beam/issues/18458)).
+* (Java) `WindowFnTestUtils.runWindowFn`, `runWindowFnWithValue` and `set` are deprecated; use `WindowFnTestUtils.assignedWindows` or `assignedWindowsWithValue` to test window assignment, and test `WindowFn.mergeWindows` directly for merging `WindowFn`s ([#18458](https://github.com/apache/beam/issues/18458)).
 * X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Bugfixes
