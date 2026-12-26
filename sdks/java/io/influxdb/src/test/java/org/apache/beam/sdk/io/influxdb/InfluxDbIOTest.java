@@ -22,6 +22,7 @@ import static org.mockito.ArgumentMatchers.any;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Random;
@@ -29,8 +30,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.PipelineResult.State;
+import org.apache.beam.sdk.io.BoundedSource;
 import org.apache.beam.sdk.io.influxdb.InfluxDbIO.DataSourceConfiguration;
 import org.apache.beam.sdk.io.influxdb.InfluxDbIO.DataSourceConfiguration.ConnectionFactory;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -161,6 +164,141 @@ public class InfluxDbIOTest {
     PAssert.that(data).containsInAnyOrder(20L);
     PipelineResult result = pipeline.run();
     Assert.assertEquals(State.DONE, result.waitUntilFinish());
+  }
+
+  @Test
+  public void testQueryToRunWithDateRange() {
+    InfluxDbIO.Read read = InfluxDbIO.read().withMetric("cpu");
+    Assert.assertEquals("SELECT * FROM autogen.cpu", InfluxDbIO.getQueryToRun(read, null, null));
+    Assert.assertEquals(
+        "SELECT * FROM autogen.cpu WHERE time >= '2026-01-06T00:00:00Z'"
+            + " AND time <= '2026-01-07T00:00:00Z'",
+        InfluxDbIO.getQueryToRun(
+            read.withFromDateTime("2026-01-06T00:00:00Z").withToDateTime("2026-01-07T00:00:00Z"),
+            null,
+            null));
+    Assert.assertEquals(
+        "SELECT * FROM autogen.cpu WHERE time >= '2026-01-06T00:00:00Z'",
+        InfluxDbIO.getQueryToRun(read.withFromDateTime("2026-01-06T00:00:00Z"), null, null));
+    Assert.assertEquals(
+        "SELECT * FROM autogen.cpu WHERE time <= '2026-01-07T00:00:00Z'",
+        InfluxDbIO.getQueryToRun(read.withToDateTime("2026-01-07T00:00:00Z"), null, null));
+    Assert.assertEquals(
+        "SELECT * FROM autogen.cpu WHERE time >= '2026-01-06T00:00:00Z'"
+            + " AND time <= '2026-01-07T00:00:00Z'"
+            + " AND time >= '2026-01-05T00:00:00Z' AND time <= '2026-01-12T00:00:00Z'",
+        InfluxDbIO.getQueryToRun(
+            read.withFromDateTime("2026-01-06T00:00:00Z").withToDateTime("2026-01-07T00:00:00Z"),
+            "2026-01-05T00:00:00Z",
+            "2026-01-12T00:00:00Z"));
+    Assert.assertEquals(
+        "SELECT * FROM cpu",
+        InfluxDbIO.getQueryToRun(
+            read.withQuery("SELECT * FROM cpu").withFromDateTime("2026-01-06T00:00:00Z"),
+            "2026-01-05T00:00:00Z",
+            "2026-01-12T00:00:00Z"));
+  }
+
+  @Test
+  public void testReadWithDateRangeWithoutShards() {
+    String database = "testDataBase";
+    mockDatabaseAndShards(database);
+    Mockito.doReturn(mockResult("cpu", 20))
+        .when(influxDb)
+        .query(
+            new Query(
+                "SELECT * FROM autogen.cpu WHERE time >= '2026-01-06T00:00:00Z'"
+                    + " AND time <= '2026-01-07T00:00:00Z'",
+                database));
+
+    PCollection<Long> data = pipeline.apply(readCpuWithDateRange(database)).apply(Count.globally());
+    PAssert.that(data).containsInAnyOrder(20L);
+    Assert.assertEquals(State.DONE, pipeline.run().waitUntilFinish());
+  }
+
+  @Test
+  public void testReadWithDateRangeAndShards() {
+    String database = "testDataBase";
+    mockDatabaseAndShards(
+        database,
+        shard(1, database, "2026-01-05T00:00:00Z", "2026-01-12T00:00:00Z"),
+        shard(2, database, "2026-01-12T00:00:00Z", "2026-01-19T00:00:00Z"));
+    String range = "time >= '2026-01-06T00:00:00Z' AND time <= '2026-01-07T00:00:00Z'";
+    Mockito.doReturn(mockResult("cpu", 3))
+        .when(influxDb)
+        .query(
+            new Query(
+                "SELECT * FROM autogen.cpu WHERE "
+                    + range
+                    + " AND time >= '2026-01-05T00:00:00Z' AND time <= '2026-01-12T00:00:00Z'",
+                database));
+    Mockito.doReturn(mockResult("cpu", 5))
+        .when(influxDb)
+        .query(
+            new Query(
+                "SELECT * FROM autogen.cpu WHERE "
+                    + range
+                    + " AND time >= '2026-01-12T00:00:00Z' AND time <= '2026-01-19T00:00:00Z'",
+                database));
+
+    PCollection<Long> data = pipeline.apply(readCpuWithDateRange(database)).apply(Count.globally());
+    PAssert.that(data).containsInAnyOrder(8L);
+    Assert.assertEquals(State.DONE, pipeline.run().waitUntilFinish());
+  }
+
+  @Test
+  public void testSplitByShardDoesNotSplitAgain() throws Exception {
+    String database = "testDataBase";
+    mockDatabaseAndShards(
+        database,
+        shard(1, database, "2026-01-05T00:00:00Z", "2026-01-12T00:00:00Z"),
+        shard(2, database, "2026-01-12T00:00:00Z", "2026-01-19T00:00:00Z"));
+    InfluxDbIO.InfluxDBSource source =
+        new InfluxDbIO.InfluxDBSource(readCpuWithDateRange(database));
+
+    List<? extends BoundedSource<String>> splits = source.split(1, PipelineOptionsFactory.create());
+    Assert.assertEquals(2, splits.size());
+    for (BoundedSource<String> split : splits) {
+      Assert.assertEquals(
+          Collections.singletonList(split), split.split(1, PipelineOptionsFactory.create()));
+    }
+  }
+
+  private InfluxDbIO.Read readCpuWithDateRange(String database) {
+    return InfluxDbIO.read()
+        .withDataSourceConfiguration(
+            getDataSourceConfiguration("http://localhost", "admin", "admin"))
+        .withDatabase(database)
+        .withMetric("cpu")
+        .withFromDateTime("2026-01-06T00:00:00Z")
+        .withToDateTime("2026-01-07T00:00:00Z");
+  }
+
+  /**
+   * Stubs the database and its shards. Any other query returns an empty result, so a query that
+   * does not match an explicit stub reads no data.
+   */
+  @SafeVarargs
+  private final void mockDatabaseAndShards(String database, List<Object>... shards) {
+    Mockito.doReturn(emptyResult()).when(influxDb).query(any(Query.class));
+    Mockito.doReturn(getDatabase(database)).when(influxDb).query(new Query("SHOW DATABASES"));
+    QueryResult shardResult = getDatabase(database);
+    Series shardSeries = shardResult.getResults().get(0).getSeries().get(0);
+    shardSeries.setName(database);
+    shardSeries.setValues(Arrays.asList(shards));
+    Mockito.doReturn(shardResult).when(influxDb).query(new Query("SHOW SHARDS"));
+  }
+
+  private static List<Object> shard(int id, String database, String startTime, String endTime) {
+    // Columns of SHOW SHARDS: id, database, retention_policy, shard_group, start_time, end_time,
+    // expiry_time, owners.
+    return Arrays.asList(id, database, "autogen", id, startTime, endTime, endTime, "");
+  }
+
+  private static QueryResult emptyResult() {
+    QueryResult queryResult = new QueryResult();
+    queryResult.setResults(Collections.singletonList(new QueryResult.Result()));
+    return queryResult;
   }
 
   private QueryResult getDatabase(String name) {
