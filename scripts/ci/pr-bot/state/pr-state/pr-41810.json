@@ -3,9 +3,13 @@
   "reviewersAssignedForLabels": {
     "iceberg": "chamikaramj"
   },
-  "nextAction": "Reviewers",
+  "nextAction": "Author",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
   "committerAssigned": false,
-  "reviewersAssignedAt": 1796070908654
+  "reviewersAssignedAt": 1796070908654,
+  "lastMissingAttestationCommentAt": 0,
+  "lastAutomatedReviewCommentAt": 0,
+  "firstAwaitingAutomatedReviewAt": 0,
+  "lastAutomatedReviewFallbackCommentAt": 0
 }
