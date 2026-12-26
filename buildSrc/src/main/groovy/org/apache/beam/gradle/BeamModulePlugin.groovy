@@ -629,13 +629,15 @@ class BeamModulePlugin implements Plugin<Project> {
     // (e.g. v1b3-rev20260503-2.0.0). This is NOT the google-api-client version.
     def google_api_services_version_suffix = "2.0.0"
     def google_cloud_bigdataoss_version = "3.1.16"
+    // Bigdataoss 4.x requires Java 17+ and is binary-compatible with Hadoop 3.4+.
+    def google_cloud_bigdataoss_java17_version = "4.0.4"
     def google_code_gson_version = "2.10.1"
     def google_oauth_clients_version = "1.34.1"
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
     def grpc_version = "1.85.1"
     // [bomupgrader] determined by: com.google.guava:guava, consistent with: google_cloud_platform_libraries_bom
     def guava_version = "33.8.0-jre"
-    def hadoop_version = "3.4.2"
+    def hadoop_version = "3.4.3"
     def hamcrest_version = "2.1"
     def influxdb_version = "2.19"
     def httpclient_version = "4.5.13"
@@ -677,6 +679,9 @@ class BeamModulePlugin implements Plugin<Project> {
     // Export Spark versions, so they are defined in a single place only
     project.ext.spark3_version = spark3_version
     project.ext.spark4_version = spark4_version
+    // Export Hadoop and Java 17+ bigdataoss versions, so they are defined in a single place only
+    project.ext.hadoop_version = hadoop_version
+    project.ext.google_cloud_bigdataoss_java17_version = google_cloud_bigdataoss_java17_version
     // version for BigQueryMetastore catalog (used by sdks:java:io:iceberg:bqms)
     // TODO: remove this and download the jar normally when the catalog gets
     // open-sourced (https://github.com/apache/iceberg/pull/11039)

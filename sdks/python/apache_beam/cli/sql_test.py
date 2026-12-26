@@ -245,6 +245,42 @@ class SqlShellTest(unittest.TestCase):
       self.assertIn(('org.conscrypt', '*'), excl_pairs)
     self.assertIn('beam-sdks-java-extensions-sql-delta', pom_xml)
     self.assertIn('beam-sdks-java-extensions-sql-iceberg', pom_xml)
+    expected_bigdataoss = [
+        (art, sql._DEFAULT_BIGDATAOSS_GCS_CONNECTOR_VERSION)
+        for art in ('gcs-connector', 'util-hadoop', 'gcsio', 'util')
+    ]
+
+    def _bigdataoss_deps(xml_text):
+      parsed_root = ET.fromstring(xml_text)
+      return [(
+          dep_el.findtext('m:artifactId', default='', namespaces=ns),
+          dep_el.findtext('m:version', default='', namespaces=ns)
+      ) for dep_el in parsed_root.findall('./m:dependencies/m:dependency', ns)
+              if dep_el.findtext('m:groupId', default='', namespaces=ns) ==
+              'com.google.cloud.bigdataoss']
+
+    # Delta always pins all four BigDataOSS artifacts; combined with Iceberg
+    # on >= 2.80.0 it must not emit duplicate entries.
+    self.assertEqual(_bigdataoss_deps(pom_xml), expected_bigdataoss)
+    self.assertEqual(
+        _bigdataoss_deps(
+            sql._render_pom('2.80.0', 'dataflow', ['delta', 'iceberg'])),
+        expected_bigdataoss)
+    # Iceberg >= 2.80.0 (including SNAPSHOT) pins BigDataOSS 4.x; < 2.80.0
+    # stays on Hadoop 3.3.6 and must not inject 4.x.
+    self.assertEqual(
+        _bigdataoss_deps(sql._render_pom('2.80.0', 'dataflow', ['iceberg'])),
+        expected_bigdataoss)
+    self.assertEqual(
+        _bigdataoss_deps(
+            sql._render_pom('2.80.0-SNAPSHOT', 'dataflow', ['iceberg'])),
+        expected_bigdataoss)
+    self.assertEqual(
+        _bigdataoss_deps(sql._render_pom('2.79.0', 'dataflow', ['iceberg'])),
+        [])
+    # Non-GCS connectors should not emit BigDataOSS dependencies.
+    self.assertEqual(
+        _bigdataoss_deps(sql._render_pom('2.80.0', 'direct', ['kafka'])), [])
     self.assertIn('<Multi-Release>true</Multi-Release>', pom_xml)
     self.assertNotIn('<id>apache.snapshots</id>', pom_xml)
     self.assertIn(
