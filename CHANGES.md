@@ -98,6 +98,8 @@
 
 [comment]: # "generic improvements if not covered in following sections."
 
+* (Java) `Watch.growthOf(...).withMaxPendingResults()` can limit the checkpointed pending outputs from finite, repeatable incomplete polls ([#18459](https://github.com/apache/beam/issues/18459)).
+
 ### New Feature
 
 * (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
