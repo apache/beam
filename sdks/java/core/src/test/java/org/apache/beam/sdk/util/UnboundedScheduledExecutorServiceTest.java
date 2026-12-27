@@ -584,48 +584,80 @@ public class UnboundedScheduledExecutorServiceTest {
 
   @Test
   public void testThreadsAreAddedOnlyAsNeededWithContention() throws Exception {
-    UnboundedScheduledExecutorService executorService = new UnboundedScheduledExecutorService();
-    CountDownLatch start = new CountDownLatch(100);
+    int numThreads = 20;
+    int iterations = 200;
+    int expectedPoolSize = numThreads + 1; // numThreads workers + 1 TaskLauncher thread.
+    // Use a generous offer timeout so CI scheduling delays or GC pauses between FutureTask
+    // completion and SynchronousQueue.poll() do not spuriously spawn extra threads.
+    UnboundedScheduledExecutorService executorService =
+        new UnboundedScheduledExecutorService(NanoClock.SYSTEM, 1, SECONDS);
+    CountDownLatch workersStarted = new CountDownLatch(numThreads);
+    CountDownLatch releaseWorkers = new CountDownLatch(1);
+    CountDownLatch startContention = new CountDownLatch(numThreads);
 
     ThreadPoolExecutor executor =
-        new ThreadPoolExecutor(100, 100, Long.MAX_VALUE, MILLISECONDS, new SynchronousQueue<>());
-    // Schedule 100 threads that are going to be scheduling work non-stop but sequentially.
-    for (int i = 0; i < 100; ++i) {
-      executor.execute(
-          () -> {
-            start.countDown();
-            try {
-              start.await();
-            } catch (InterruptedException e) {
-              throw new RuntimeException(e);
-            }
-            for (int j = 0; j < 200; ++j) {
-              try {
-                executorService
-                    .submit(
-                        () -> {
-                          try {
-                            Thread.sleep(5);
-                          } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                          }
-                        })
-                    .get();
-              } catch (InterruptedException | ExecutionException e) {
-                // Ignore, happens on executor shutdown.
-              }
-            }
-          });
+        new ThreadPoolExecutor(
+            numThreads, numThreads, Long.MAX_VALUE, MILLISECONDS, new SynchronousQueue<>());
+    try {
+      List<Future<?>> callerFutures = new ArrayList<>(numThreads);
+      // Warm up numThreads worker threads concurrently, then contend by submitting work
+      // sequentially from each caller thread.
+      for (int i = 0; i < numThreads; ++i) {
+        callerFutures.add(
+            executor.submit(
+                () -> {
+                  try {
+                    executorService
+                        .submit(
+                            () -> {
+                              workersStarted.countDown();
+                              try {
+                                releaseWorkers.await();
+                              } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                              }
+                            })
+                        .get();
+                    startContention.countDown();
+                    startContention.await();
+                    for (int j = 0; j < iterations; ++j) {
+                      executorService.submit(UnboundedScheduledExecutorServiceTest::runnable).get();
+                    }
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                  } catch (ExecutionException e) {
+                    throw new RuntimeException(e);
+                  }
+                }));
+      }
+
+      assertTrue(
+          "Timed out waiting for warmup worker threads to start", workersStarted.await(1, MINUTES));
+      assertEquals(
+          "Unexpected pool size after warmup",
+          expectedPoolSize,
+          executorService.threadPoolExecutor.getLargestPoolSize());
+      releaseWorkers.countDown();
+
+      for (Future<?> future : callerFutures) {
+        future.get(3, MINUTES);
+      }
+
+      int largestPool = executorService.threadPoolExecutor.getLargestPoolSize();
+      LOG.info("Created {} threads to execute at most {} parallel tasks", largestPool, numThreads);
+      assertEquals(
+          String.format(
+              "Created %d threads to execute at most %d parallel tasks (expected %d including"
+                  + " TaskLauncher)",
+              largestPool, numThreads, expectedPoolSize),
+          expectedPoolSize,
+          largestPool);
+    } finally {
+      releaseWorkers.countDown();
+      executor.shutdownNow();
+      executorService.shutdown();
     }
-
-    executor.shutdown();
-    executor.awaitTermination(3, MINUTES);
-
-    int largestPool = executorService.threadPoolExecutor.getLargestPoolSize();
-    LOG.info("Created {} threads to execute at most 100 parallel tasks", largestPool);
-    // Ideally we would never create more than 100, however with contention it is still possible
-    // some extra threads will be created.
-    assertTrue(largestPool <= 120);
-    executorService.shutdown();
   }
 }
