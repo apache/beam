@@ -112,6 +112,7 @@
 
 * Optimized (Java/Python) SDK ([#X](https://github.com/apache/beam/issues/X)).
 * Optimized (Dataflow/Flink) runner ([#X](https://github.com/apache/beam/issues/X)).
+* (Java) Reading and writing local files is faster in directories with many subdirectories. Only patterns with `**` still search all of them ([#18193](https://github.com/apache/beam/issues/18193)).
 
 ## Breaking Changes
 

@@ -18,12 +18,9 @@
 package org.apache.beam.sdk.io;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.io.Files.fileTraverser;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -39,14 +36,13 @@ import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.io.fs.CreateOptions;
 import org.apache.beam.sdk.io.fs.MatchResult;
 import org.apache.beam.sdk.io.fs.MatchResult.Metadata;
@@ -90,6 +86,12 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
 
   /** Matches a glob containing a wildcard, capturing the portion before the first wildcard. */
   private static final Pattern GLOB_PREFIX = Pattern.compile("(?<PREFIX>[^\\[*?]*)[\\[*?].*");
+
+  /**
+   * Finds a character that makes a spec a glob. Unlike {@link #GLOB_PREFIX}, this includes groups
+   * such as {a,b}.
+   */
+  private static final Pattern GLOB_CHARACTER = Pattern.compile("[*?\\[{]");
 
   LocalFileSystem() {}
 
@@ -284,18 +286,16 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
     final PathMatcher matcher =
         java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + pathToMatch);
 
-    // TODO: Avoid iterating all files: https://github.com/apache/beam/issues/18193
-    Iterable<File> files = fileTraverser().depthFirstPreOrder(parent);
-    Iterable<File> matchedFiles =
-        StreamSupport.stream(files.spliterator(), false)
-            .filter(
-                Predicates.and(
-                    com.google.common.io.Files.isFile(), input -> matcher.matches(input.toPath())))
-            .collect(Collectors.toList());
-
-    List<Metadata> result = Lists.newLinkedList();
-    for (File match : matchedFiles) {
-      result.add(toMetadata(match));
+    List<Metadata> result = new ArrayList<>();
+    // Without a wildcard, only the file itself could match, and it doesn't exist.
+    if (GLOB_CHARACTER.matcher(spec).find()) {
+      // Only "**" matches across directories. Without it, a match can't be deeper than the spec, so
+      // deeper directories don't have to be listed.
+      int maxDepth =
+          pathToMatch.contains("**")
+              ? Integer.MAX_VALUE
+              : getDepth(absoluteFile) - getDepth(parent);
+      addMatches(parent, maxDepth, matcher, result);
     }
     if (result.isEmpty()) {
       // TODO: consider to return Status.OK for globs.
@@ -306,6 +306,38 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
     } else {
       return MatchResult.create(Status.OK, result);
     }
+  }
+
+  /** Adds all matching files that are at most {@code maxDepth} levels below {@code dir}. */
+  private void addMatches(File dir, int maxDepth, PathMatcher matcher, List<Metadata> result) {
+    File[] files = listFiles(dir);
+    if (files == null) {
+      // Not a directory, or a directory that can't be read.
+      return;
+    }
+    for (File file : files) {
+      if (file.isFile()) {
+        if (matcher.matches(file.toPath())) {
+          result.add(toMetadata(file));
+        }
+      } else if (maxDepth > 1) {
+        addMatches(file, maxDepth - 1, matcher, result);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  File[] listFiles(File dir) {
+    return dir.listFiles();
+  }
+
+  /** Returns the number of parents of {@code file}, for example 2 for {@code /tmp/a}. */
+  private static int getDepth(File file) {
+    int depth = 0;
+    for (File parent = file.getParentFile(); parent != null; parent = parent.getParentFile()) {
+      depth++;
+    }
+    return depth;
   }
 
   private File getSpecNonGlobPrefixParentFile(String spec) {

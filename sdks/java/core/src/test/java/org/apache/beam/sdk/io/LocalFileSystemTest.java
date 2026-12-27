@@ -26,6 +26,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -46,6 +47,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.io.fs.CreateOptions.StandardCreateOptions;
@@ -485,6 +487,61 @@ public class LocalFileSystemTest {
   }
 
   @Test
+  public void testMatchWithSingleWildcard() throws Exception {
+    List<String> expected =
+        ImmutableList.of(
+            temporaryFolder.newFile("aa").toString(), temporaryFolder.newFile("ab").toString());
+    temporaryFolder.newFile("ba");
+
+    for (String wildcard : ImmutableList.of("*", "?", "[ab]", "{a,b}")) {
+      List<MatchResult> matchResults =
+          matchGlobWithPathPrefix(temporaryFolder.getRoot().toPath().resolve("a"), wildcard);
+      assertThat(
+          wildcard,
+          toFilenames(matchResults),
+          containsInAnyOrder(expected.toArray(new String[expected.size()])));
+    }
+  }
+
+  @Test
+  public void testMatchGroupWithDifferentDepths() throws Exception {
+    File fileInDir = new File(temporaryFolder.newFolder("dir"), "b");
+    assertTrue(fileInDir.createNewFile());
+    List<String> expected =
+        ImmutableList.of(temporaryFolder.newFile("a.txt").toString(), fileInDir.toString());
+
+    List<MatchResult> matchResults =
+        matchGlobWithPathPrefix(temporaryFolder.getRoot().toPath(), "/*{.txt,/b}");
+    assertThat(
+        toFilenames(matchResults),
+        containsInAnyOrder(expected.toArray(new String[expected.size()])));
+  }
+
+  @Test
+  public void testMatchOnlyListsDirectoriesThatCanContainMatches() throws Exception {
+    File root = temporaryFolder.getRoot();
+    File dir = temporaryFolder.newFolder("dir");
+    File subDir = temporaryFolder.newFolder("dir", "sub_dir");
+
+    assertEquals(ImmutableList.of(), getListedDirectories("/missing"));
+    assertEquals(ImmutableList.of(root), getListedDirectories("/*"));
+    assertEquals(ImmutableList.of(root, dir), getListedDirectories("/*/*"));
+    assertEquals(ImmutableList.of(root, dir, subDir), getListedDirectories("/**"));
+  }
+
+  @Test
+  public void testMatchSkipsUnreadableDirectory() throws Exception {
+    File file = new File(temporaryFolder.newFolder("readable"), "a");
+    assertTrue(file.createNewFile());
+    // Windows doesn't support this.
+    assumeTrue(temporaryFolder.newFolder("unreadable").setReadable(false));
+
+    List<MatchResult> matchResults =
+        matchGlobWithPathPrefix(temporaryFolder.getRoot().toPath(), "/*/*");
+    assertThat(toFilenames(matchResults), containsInAnyOrder(file.toString()));
+  }
+
+  @Test
   public void testMatchWithDirectoryFiltersOutDirectory() throws Exception {
     List<String> expected = ImmutableList.of(temporaryFolder.newFile("a").toString());
     temporaryFolder.newFolder("a_dir_that_should_not_be_matched");
@@ -568,6 +625,21 @@ public class LocalFileSystemTest {
       throws IOException {
     // Windows doesn't like resolving paths with * in glob, so the glob is concatenated as String.
     return localFileSystem.match(ImmutableList.of(pathPrefix + glob));
+  }
+
+  /** Returns the directories that are listed to match {@code glob} in the temporary folder. */
+  private List<File> getListedDirectories(String glob) throws IOException {
+    List<File> directories = new ArrayList<>();
+    LocalFileSystem fileSystem =
+        new LocalFileSystem() {
+          @Override
+          File[] listFiles(File dir) {
+            directories.add(dir);
+            return super.listFiles(dir);
+          }
+        };
+    fileSystem.match(ImmutableList.of(temporaryFolder.getRoot() + glob));
+    return directories;
   }
 
   private List<LocalResourceId> toLocalResourceIds(List<Path> paths, final boolean isDirectory) {
