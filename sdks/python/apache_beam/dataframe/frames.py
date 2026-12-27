@@ -4947,6 +4947,11 @@ def _function_agg_proxy(
         })
     return grouped.agg(*args, **kwargs).iloc[:0]
 
+  if callable(kwargs.get('key')):
+    # The key of max and min doesn't change the dtype of the result, and it may
+    # not support the sample value.
+    kwargs = {**kwargs, 'key': lambda _: 0}
+
   sample = _one_row_sample(ungrouped)
   try:
     proxy = agg(sample, observed=True)
@@ -5039,12 +5044,14 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   is_method = (
       _is_associative(method) or _is_liftable_with_sum(method) or
       _is_unliftable(method))
-  needs_args = callable(agg_func) and agg_func in (np.cov, np.quantile)
-  if callable(agg_func) and is_method and (args or kwargs or needs_args):
+  never_replaced = callable(agg_func) and agg_func in (
+      all, any, np.cov, np.quantile, np.size)
+  if callable(agg_func) and is_method and (args or kwargs or never_replaced):
     # Like pandas, replace a NumPy or builtin function with the GroupBy method of
     # the same name only if there are no arguments. The two can have different
     # parameters. For example, np.std starts with axis and GroupBy.std with ddof.
-    # pandas never replaces np.cov and np.quantile, which need arguments.
+    # pandas never replaces the functions in never_replaced. For example, any
+    # doesn't skip null values, but GroupBy.any does.
     return _unliftable_agg('agg')(gb, agg_func, *args, **kwargs)
 
   if _is_associative(method):

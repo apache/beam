@@ -2310,6 +2310,46 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(
         lambda df: df.groupby('group').agg(None, arg, x=('bar', func)), df)
 
+  # pandas replaces np.max and np.min with the GroupBy method, but not the others.
+  @parameterized.expand([
+      ('builtin_all', all),
+      ('builtin_any', any),
+      ('max', np.max),
+      ('min', np.min),
+      ('size', np.size),
+  ])
+  def test_groupby_agg_function_no_args(self, _, func):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2],
+        'bar': [1, 2, 3, 5],
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    self._run_test(lambda df: df.groupby('group').foo.agg(func), df)
+    self._run_test(lambda df: df.groupby('group').agg(func), df)
+    self._run_test(lambda df: df.groupby('group').agg(x=('foo', func)), df)
+
+    df['group'] = pd.Categorical(df['group'], categories=['a', 'b', 'c'])
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).foo.agg(func),
+        df,
+        nonparallel=True)
+
+  def test_groupby_agg_function_key(self):
+    # These keys don't support every value, for example 0 or an empty string.
+    df = pd.DataFrame({
+        'int': [1, 2, 3, 5],
+        'object': ['a-2', 'b-1', 'c-3', 'd-4'],
+        'string': pd.array(['a-2', 'b-1', 'c-3', 'd-4'], dtype='string'),
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    self._run_test(
+        lambda df: df.groupby('group').int.agg(max, key=lambda x: 1 / x), df)
+    for column in ('object', 'string'):
+      self._run_test(
+          lambda df: df.groupby('group')[column].agg(
+              min, key=lambda s: s.split('-')[1]),
+          df)
+
   def test_groupby_agg_builtin_sum_start(self):
     # The second argument of sum is start, not axis. pandas supports this only
     # for a single key.
