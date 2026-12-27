@@ -64,9 +64,9 @@ def generate_from_string(
     inference_args: dict[str, Any]):
   """ Request function that expects inputs to be composed of strings, then
   sends requests to Gemini to generate text responses based on the text
-  prompts. Each prompt is sent as its own generate_content request (up to
-  _MAX_CONCURRENT_REQUESTS_PER_BATCH at a time), because Gemini treats a list
-  of strings in a single request as one message and returns one response.
+  prompts. Each prompt is sent as its own generate_content request (up to 32
+  at a time), because Gemini treats a list of strings in a single request as
+  one message and returns one response.
 
   Args:
     model_name: the Gemini model to use for the request. This model should be
@@ -95,9 +95,8 @@ def generate_image_from_strings_and_images(
   and PIL Image instances, then sends requests to Gemini to generate images
   based on the text prompts and contextual images. This is currently intended
   to be used with the gemini-2.5-flash-image model (AKA Nano Banana.) Each
-  element of the batch is sent as its own generate_content request (up to
-  _MAX_CONCURRENT_REQUESTS_PER_BATCH at a time), so every element gets its own
-  response.
+  element of the batch is sent as its own generate_content request (up to 32
+  at a time), so every element gets its own response.
 
   Args:
     model_name: the Gemini model to use for the request. This model should be
