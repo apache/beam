@@ -3702,7 +3702,7 @@ public class TieredWindmillStateCacheTest {
     TieredWindmillStateCache cache = newCache(2_500L, 256L);
     KeyEntry dead = writeCell(cache, "dead", FakeState.plain(), 1_000L);
     KeyEntry alive = writeCell(cache, "alive", FakeState.plain(), 800L);
-    assertTrue(dead.accountedKeyOverhead > 0L);
+    assertTrue(dead.accountedKeyOverhead() > 0L);
 
     // Simulate a concurrent invalidate() that marked dead.invalidated = true and is waiting on
     // evictionLock while another thread pushes weight over maxWeight.
@@ -3711,7 +3711,7 @@ public class TieredWindmillStateCacheTest {
 
     // Eviction scans dead, zeros its accountedKeyOverhead, and unlinks its node without
     // spuriously evicting alive.
-    assertEquals(0L, dead.accountedKeyOverhead);
+    assertEquals(0L, dead.accountedKeyOverhead());
     assertFalse(alive.evicted);
     assertFalse(newcomer.evicted);
     assertTrue(cache.getWeight() <= 2_500L);
@@ -3836,6 +3836,75 @@ public class TieredWindmillStateCacheTest {
     s3b.persist(Long.MAX_VALUE);
     // Both the surviving SmallCellGroup AND the new LargeNode(t2) are tracked in shadow0.
     assertTrue(summaryStat(c3, "shadow0Nodes") >= nodesBefore + 1L);
+  }
+
+  @Test
+  public void testKeyOverheadSplitMultiTagReconciliationAndLargeOnlyWindowOverhead() {
+    // 1. Per-window key overhead is split between smallKeyOverheadWeight (smallWindowCount) and
+    // largeKeyOverheadWeight (large-only windows), so many large-only windows on a key with one
+    // small window do not prematurely disable small-state protection.
+    TieredWindmillStateCache c1 = newCache(20_000L, 256L, 5); // smallProtectBytes = 1,000 B
+    WindmillComputationKey mk = key("multiWin");
+    KeyEntry mke = c1.forKey(mk, 1L, 1L);
+    FamilySession sm = c1.openFamily(mke, FAM1);
+    // 1 small window (~232 B + 174 B overhead = 406 B <= 1,000 B protected share).
+    sm.put(GLOBAL, tag("meta"), FakeState.plain(), 200L);
+    // 15 large-only windows (15 * 174 B = 2,610 B overhead, which would blow past 1,000 B if
+    // charged to smallKeyOverheadWeight).
+    for (int i = 0; i < 15; i++) {
+      sm.put(windowNs(i * 10L, (i + 1) * 10L), tag("buf"), FakeState.plain(), 600L);
+    }
+    sm.persist(Long.MAX_VALUE);
+    long perWin = mke.keyOverhead();
+    assertEquals(perWin, mke.accountedSmallOverhead);
+    assertEquals(15L * perWin, mke.accountedLargeOverhead);
+    // Push enough large traffic to trigger eviction: small GLOBAL window stays protected (evicts
+    // older large windows first, not the small window).
+    for (int i = 0; i < 6; i++) {
+      writeCell(c1, "push-" + i, FakeState.plain(), 2_000L);
+    }
+    FamilySession checkSmall = c1.openFamily(c1.forKey(mk, 1L, 2L), FAM1);
+    assertNotNull(checkSmall.get(GLOBAL, tag("meta")));
+    checkSmall.persist(Long.MAX_VALUE);
+
+    // 2. Multi-tag unchanged put() reconciliation on a SmallCellGroup:
+    // tagA unchanged READ + tagB unchanged NOT_READ + modifying tagA -> LargeNode (NOT_READ).
+    // tagA keeps its READ on the new LargeNode while tagB's remaining group stays unproven.
+    TieredWindmillStateCache c2 = newCache(100_000L, 256L);
+    WindmillComputationKey k2 = key("multiUnchanged");
+    FakeState stateA = FakeState.reporting(ReadIndication.NOT_READ);
+    FakeState stateB = FakeState.reporting(ReadIndication.NOT_READ);
+    KeyEntry ke2 = c2.forKey(k2, 1L, 1L);
+    FamilySession s2a = c2.openFamily(ke2, FAM1);
+    s2a.put(GLOBAL, tag("tagA"), stateA, 50L);
+    s2a.put(GLOBAL, tag("tagB"), stateB, 50L);
+    s2a.persist(Long.MAX_VALUE);
+    assertFalse(smallGroup(ke2).proven);
+
+    FamilySession s2b = c2.openFamily(c2.forKey(k2, 1L, 2L), FAM1);
+    stateA.readIndication = ReadIndication.READ;
+    s2b.put(GLOBAL, tag("tagA"), stateA, 50L); // unchanged fast path #1 (READ)
+    stateB.readIndication = ReadIndication.NOT_READ;
+    s2b.put(GLOBAL, tag("tagB"), stateB, 50L); // unchanged fast path #2 (NOT_READ) -> multi-tag
+    // Modifying put on tagA (weight 5000, NOT_READ) must reconcile tagA's READ out of group.
+    stateA.readIndication = ReadIndication.NOT_READ;
+    s2b.put(GLOBAL, tag("tagA"), stateA, 5_000L);
+    s2b.persist(Long.MAX_VALUE);
+    assertFalse("tagA's reconciled READ must not remain on tagB's group", smallGroup(ke2).proven);
+
+    // 3. Large-only window with 2 large cells splits window keyOverhead() across largeCells.size().
+    long maxWeight = 120_000L;
+    long unit = new TieredCacheBonusTuner(maxWeight, 0L).sampleUnit();
+    TieredWindmillStateCache c3 = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+    WindmillComputationKey k3 = key("twoLarge");
+    KeyEntry ke3 = c3.forKey(k3, 1L, 1L);
+    FamilySession s3 = c3.openFamily(ke3, FAM1);
+    s3.put(GLOBAL, tag("l1"), FakeState.reporting(ReadIndication.NOT_READ), unit);
+    s3.put(GLOBAL, tag("l2"), FakeState.reporting(ReadIndication.READ_FETCHED), unit);
+    s3.persist(Long.MAX_VALUE);
+    // l2 was inserted when largeCells.size() == 2, so its held bytes charge keyOverhead() / 2.
+    long expectedL2Held = unit + CELL + ke3.keyOverhead() / 2L;
+    assertEquals(expectedL2Held, summaryStat(c3, "shadow0Bytes"));
   }
 
   private static void assertLabel(@Nullable State state, String expected) {

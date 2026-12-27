@@ -2302,4 +2302,55 @@ public class TieredCacheBonusTunerTest {
           h.level());
     }
   }
+
+  @Test
+  public void testEvictedLargeDemotionPreservesCoLocatedSmallSiblingReadAndTrimsAppendOnlyGhosts() {
+    // 1. A shadow that already accounted for a demoted large cell falls back to nonDemotedRead /
+    // nonDemotedReadBytes for co-located small sibling reads in the same window.
+    long window = 5L;
+    long groupHeld = 300L;
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    assertEquals(0L, h.tuner.cutFor(window));
+    double groupScale = h.unit / (double) groupHeld;
+
+    // Seed small group, flush to ghost, then add live large cell on the same window.
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(window, groupHeld, 0L, NOT_READ, false);
+    h.flush();
+    h.tuner.beginWorkItem();
+    h.tuner.accessLarge(window, 0, 2L * h.unit, NOT_READ, true);
+    double roundsBefore = h.tuner.shadowRounds(0);
+    double bytesBefore = h.tuner.shadowBytes(0);
+
+    // Demote large cell (READ_FETCHED) AND read a 100 B small sibling (READ) in the same window:
+    // shadow0 accounted for the live large cell (0 large miss), and must fall back to the sibling's
+    // READ (100 B) rather than wiping to NOT_READ / 0 B.
+    h.tuner.beginWorkItem();
+    assertTrue(h.tuner.removeLarge(window, 0, READ_FETCHED, true));
+    h.tuner.accessGroup(window, groupHeld, 110L, READ_FETCHED, false, READ, 100L);
+    assertEquals(groupScale, h.tuner.shadowRounds(0) - roundsBefore, EXACT);
+    assertEquals(100.0 * groupScale, h.tuner.shadowBytes(0) - bytesBefore, EXACT);
+
+    // 2. Moving appendOnly ghosts from ghostsGone -> ghostsInCache enforces the ghostsInCache cap
+    // via trimGhosts().
+    Harness trimH = new Harness(SMALL_BUDGET, 0L);
+    int cap = (int) (3L * trimH.budgetUnits + 128L);
+    long[] bags = trimH.newWindows(cap);
+    for (long bag : bags) {
+      trimH.tuner.beginWorkItem();
+      trimH.large(bag, 1L, NOT_READ);
+      trimH.tuner.evictedLarge(bag, 0);
+    }
+    trimH.flush();
+    for (long bag : bags) {
+      trimH.tuner.beginWorkItem();
+      trimH.tuner.accessLarge(bag, 0, 2L * trimH.unit, NOT_READ, true);
+    }
+    // Total live + ghost nodes stays strictly bounded (live <= budgetUnits, ghostsInCache <=
+    // 2*B+64,
+    // ghostsGone <= B+64).
+    assertTrue(
+        "shadowNodeCount=" + trimH.tuner.shadowNodeCount(0),
+        trimH.tuner.shadowNodeCount(0) <= 4L * trimH.budgetUnits + 128L);
+  }
 }

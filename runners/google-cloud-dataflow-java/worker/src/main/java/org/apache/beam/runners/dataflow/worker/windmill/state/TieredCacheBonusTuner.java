@@ -417,14 +417,17 @@ final class TieredCacheBonusTuner {
         ReadIndication read,
         boolean empty,
         boolean appendOnly,
-        boolean sampled) {
+        boolean sampled,
+        ReadIndication nonDemotedRead,
+        long nonDemotedFetchBytes) {
       if (!large
           && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)
           && consumeLargeReadAccounted(windowHash)) {
-        // The read was of a large cell that has just been emptied/shrunk into this group, and this
-        // shadow has already accounted for it on the large cell.
-        read = ReadIndication.NOT_READ;
-        fetchBytes = 0L;
+        // The read included a large cell that has just been emptied/shrunk into this group and was
+        // already accounted for on the large cell; fall back to any non-demoted small sibling read
+        // in the same window.
+        read = nonDemotedRead;
+        fetchBytes = nonDemotedFetchBytes;
       }
       boolean fetched = read == ReadIndication.READ_FETCHED;
       ShadowNode n = nodes.get(hash);
@@ -459,6 +462,7 @@ final class TieredCacheBonusTuner {
             ghostsGone.remove(n, 0L);
             n.inCache = true;
             ghostsInCache.addFirst(n, 0L);
+            trimGhosts();
           }
           return true;
         }
@@ -906,14 +910,41 @@ final class TieredCacheBonusTuner {
    */
   void accessGroup(
       long windowHash, long heldBytes, long readBytes, ReadIndication read, boolean empty) {
-    if (read == ReadIndication.READ_FETCHED) {
+    accessGroup(windowHash, heldBytes, readBytes, read, empty, ReadIndication.NOT_READ, 0L);
+  }
+
+  /**
+   * Reports that the current work item touched a small-cell group, distinguishing reads from
+   * non-demoted small cells so shadows that already accounted for a demoted large cell in the same
+   * window still observe co-located small sibling reads.
+   */
+  void accessGroup(
+      long windowHash,
+      long heldBytes,
+      long readBytes,
+      ReadIndication read,
+      boolean empty,
+      ReadIndication nonDemotedRead,
+      long nonDemotedReadBytes) {
+    if (read == ReadIndication.READ_FETCHED || nonDemotedRead == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
     boolean sampled = heldBytes > cutFor(windowHash);
     if (!sampled && !mayTrack(windowHash)) {
       return;
     }
-    access(windowHash, windowHash, false, heldBytes, readBytes, read, empty, false, sampled);
+    access(
+        windowHash,
+        windowHash,
+        false,
+        heldBytes,
+        readBytes,
+        read,
+        empty,
+        false,
+        sampled,
+        nonDemotedRead,
+        nonDemotedReadBytes);
   }
 
   /**
@@ -943,7 +974,9 @@ final class TieredCacheBonusTuner {
         read,
         false,
         appendOnly,
-        sampled);
+        sampled,
+        ReadIndication.NOT_READ,
+        0L);
   }
 
   private void access(
@@ -955,12 +988,24 @@ final class TieredCacheBonusTuner {
       ReadIndication read,
       boolean empty,
       boolean appendOnly,
-      boolean sampled) {
+      boolean sampled,
+      ReadIndication nonDemotedRead,
+      long nonDemotedFetchBytes) {
     boolean tracked = false;
     for (Shadow s : shadows) {
       tracked |=
           s.access(
-              windowHash, hash, large, heldBytes, fetchBytes, read, empty, appendOnly, sampled);
+              windowHash,
+              hash,
+              large,
+              heldBytes,
+              fetchBytes,
+              read,
+              empty,
+              appendOnly,
+              sampled,
+              nonDemotedRead,
+              nonDemotedFetchBytes);
     }
     if (tracked) {
       noteSampledWorkItem();
@@ -1041,13 +1086,14 @@ final class TieredCacheBonusTuner {
    * @param read the cell's read indication for the current work item
    * @param demotedToGroup {@code true} if the tag is moving into its window's small-cell group in
    *     the same work item; {@code false} if it was dropped outright (e.g. oversized)
+   * @return {@code true} if at least one shadow tracked this tag as a large cell
    */
-  void removeLarge(long windowHash, int tagHash, ReadIndication read, boolean demotedToGroup) {
+  boolean removeLarge(long windowHash, int tagHash, ReadIndication read, boolean demotedToGroup) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
     if (!mayTrack(windowHash)) {
-      return;
+      return false;
     }
     long hash = TieredCachePolicy.cellHash(windowHash, tagHash);
     boolean tracked = false;
@@ -1057,6 +1103,7 @@ final class TieredCacheBonusTuner {
     if (tracked) {
       noteSampledWorkItem();
     }
+    return tracked;
   }
 
   /** Silently drops a small-cell group invalidated or rolled back by the cache. */
