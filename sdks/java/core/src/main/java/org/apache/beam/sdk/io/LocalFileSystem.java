@@ -271,30 +271,26 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
       return MatchResult.create(Status.NOT_FOUND, Collections.emptyList());
     }
 
-    // Method getAbsolutePath() on Windows platform may return something like
-    // "c:\temp\file.txt". FileSystem.getPathMatcher() call below will treat
-    // '\' (backslash) as an escape character, instead of a directory
-    // separator. Replacing backslash with double-backslash solves the problem.
-    // We perform the replacement on all platforms, even those that allow
-    // backslash as a part of the filename, because Globs.toRegexPattern will
-    // eat one backslash.
-    String pathToMatch =
-        absoluteFile
-            .getAbsolutePath()
-            .replaceAll(Matcher.quoteReplacement("\\"), Matcher.quoteReplacement("\\\\"));
-
-    final PathMatcher matcher =
-        java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + pathToMatch);
-
     List<Metadata> result = new ArrayList<>();
     // Without a wildcard, only the file itself could match, and it doesn't exist.
     if (GLOB_CHARACTER.matcher(spec).find()) {
+      // Method getAbsolutePath() on Windows platform may return something like
+      // "c:\temp\file.txt". FileSystem.getPathMatcher() call below will treat
+      // '\' (backslash) as an escape character, instead of a directory
+      // separator. Replacing backslash with double-backslash solves the problem.
+      // We perform the replacement on all platforms, even those that allow
+      // backslash as a part of the filename, because Globs.toRegexPattern will
+      // eat one backslash.
+      String pathToMatch = absoluteFile.getAbsolutePath().replace("\\", "\\\\");
+      PathMatcher matcher =
+          java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + pathToMatch);
+
       // Only "**" matches across directories. Without it, a match can't be deeper than the spec, so
       // deeper directories don't have to be listed.
       int maxDepth =
           pathToMatch.contains("**")
               ? Integer.MAX_VALUE
-              : getDepth(absoluteFile) - getDepth(parent);
+              : getDepth(absoluteFile.getAbsoluteFile()) - getDepth(parent);
       addMatches(parent, maxDepth, matcher, result);
     }
     if (result.isEmpty()) {

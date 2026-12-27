@@ -26,7 +26,6 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
-import static org.junit.Assume.assumeTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -324,6 +323,19 @@ public class LocalFileSystemTest {
   }
 
   @Test
+  public void testMatchWithRelativeBaseDir() throws Exception {
+    // On Windows, there is no relative path if the temporary folder is on another drive.
+    assumeFalse(SystemUtils.IS_OS_WINDOWS);
+    File file = new File(temporaryFolder.newFolder("a", "b"), "c");
+    assertTrue(file.createNewFile());
+    Path baseDir = Paths.get("").toAbsolutePath().relativize(temporaryFolder.getRoot().toPath());
+
+    List<MatchResult> matchResults =
+        localFileSystem.match(baseDir.toString(), ImmutableList.of("a/*/*"));
+    assertThat(toFilenames(matchResults), containsInAnyOrder(file.toString()));
+  }
+
+  @Test
   public void testMatchExact() throws Exception {
     List<String> expected = ImmutableList.of(temporaryFolder.newFile("a").toString());
     temporaryFolder.newFile("aa");
@@ -375,6 +387,16 @@ public class LocalFileSystemTest {
     List<MatchResult> matchResults =
         localFileSystem.match(
             ImmutableList.of(temporaryFolder.getRoot().toPath().resolve("a").toString()));
+    assertEquals(1, matchResults.size());
+    assertEquals(MatchResult.Status.NOT_FOUND, matchResults.get(0).status());
+  }
+
+  @Test
+  public void testMatchForNonExistentFileInDirectoryWithBracket() throws Exception {
+    // This name isn't a valid glob.
+    String directory = temporaryFolder.newFolder("a[b").toString();
+
+    List<MatchResult> matchResults = localFileSystem.match(directory, ImmutableList.of("c"));
     assertEquals(1, matchResults.size());
     assertEquals(MatchResult.Status.NOT_FOUND, matchResults.get(0).status());
   }
@@ -533,12 +555,36 @@ public class LocalFileSystemTest {
   public void testMatchSkipsUnreadableDirectory() throws Exception {
     File file = new File(temporaryFolder.newFolder("readable"), "a");
     assertTrue(file.createNewFile());
-    // Windows doesn't support this.
-    assumeTrue(temporaryFolder.newFolder("unreadable").setReadable(false));
+    File unreadable = temporaryFolder.newFolder("unreadable");
+    // File.setReadable(false) has no effect on Windows and for root, so this returns null instead.
+    LocalFileSystem fileSystem =
+        new LocalFileSystem() {
+          @Override
+          File[] listFiles(File dir) {
+            return dir.equals(unreadable) ? null : super.listFiles(dir);
+          }
+        };
 
     List<MatchResult> matchResults =
-        matchGlobWithPathPrefix(temporaryFolder.getRoot().toPath(), "/*/*");
+        fileSystem.match(ImmutableList.of(temporaryFolder.getRoot() + "/*/*"));
     assertThat(toFilenames(matchResults), containsInAnyOrder(file.toString()));
+  }
+
+  @Test
+  public void testMatchFollowsSymbolicLinkToDirectory() throws Exception {
+    // Creating symbolic links needs extra permissions on Windows.
+    assumeFalse(SystemUtils.IS_OS_WINDOWS);
+    Path root = temporaryFolder.getRoot().toPath();
+    File file = new File(temporaryFolder.newFolder("dir"), "a");
+    assertTrue(file.createNewFile());
+    Path link = java.nio.file.Files.createSymbolicLink(root.resolve("link"), root.resolve("dir"));
+
+    for (String glob : ImmutableList.of("/*/*", "/**")) {
+      assertThat(
+          glob,
+          toFilenames(matchGlobWithPathPrefix(root, glob)),
+          containsInAnyOrder(file.toString(), link.resolve("a").toString()));
+    }
   }
 
   @Test
