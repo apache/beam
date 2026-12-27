@@ -21,8 +21,15 @@ import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import java.io.Serializable;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,11 +37,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.util.ReleaseInfo;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Splitter;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.PartitionSpec;
@@ -58,7 +60,7 @@ import org.slf4j.LoggerFactory;
 @AutoValue
 public abstract class IcebergCatalogConfig implements Serializable {
   private static final Logger LOG = LoggerFactory.getLogger(IcebergCatalogConfig.class);
-  private static final ConcurrentHashMap<IcebergCatalogConfig, Catalog> CATALOG_CACHE =
+  private static final ConcurrentHashMap<IcebergCatalogConfig, CachedCatalog> CATALOG_CACHE =
       new ConcurrentHashMap<>();
 
   @Pure
@@ -81,7 +83,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
   public abstract Builder toBuilder();
 
   public Catalog catalog() {
-    return CATALOG_CACHE.computeIfAbsent(this, IcebergCatalogConfig::buildCatalog);
+    return CATALOG_CACHE.computeIfAbsent(this, IcebergCatalogConfig::buildCatalog).catalog;
   }
 
   /**
@@ -99,7 +101,55 @@ public abstract class IcebergCatalogConfig implements Serializable {
     return config;
   }
 
-  private static Catalog buildCatalog(IcebergCatalogConfig catalogConfig) {
+  /**
+   * Returns {@link #getCatalogProperties()} with their secret placeholders resolved. Each secret is
+   * fetched once per JVM (see {@link org.apache.beam.sdk.util.Secret#resolvePlaceholders(String,
+   * boolean)}).
+   *
+   * <p>The returned map can contain secret values, so it must not be serialized or logged.
+   */
+  public Map<String, String> getResolvedCatalogProperties() {
+    return CatalogSecrets.resolve(getCatalogProperties());
+  }
+
+  /**
+   * Puts the secret placeholders of {@link #getCatalogProperties()} back into the properties of
+   * {@link org.apache.iceberg.io.FileIOParser} JSON, e.g. of a {@link org.apache.iceberg.io.FileIO}
+   * created by the catalog, so the JSON can be serialized without secret values.
+   *
+   * <p>Values are compared with the properties the cached catalog was built with, not with newly
+   * resolved ones: a secret that was rotated after the catalog was built still matches the value in
+   * the catalog's FileIO.
+   */
+  String restoreSecretPlaceholdersInFileIoJson(String fileIoJson) {
+    return CatalogSecrets.restorePlaceholdersInFileIoJson(
+        fileIoJson, getCatalogProperties(), this::getCatalogBuildProperties);
+  }
+
+  /**
+   * The properties the cached catalog was built with, or the resolved catalog properties if the
+   * catalog wasn't built yet.
+   */
+  private Map<String, String> getCatalogBuildProperties() {
+    CachedCatalog cached = CATALOG_CACHE.get(this);
+    return cached != null ? cached.properties : getResolvedCatalogProperties();
+  }
+
+  /**
+   * A catalog and the properties it was built with. Not serializable, since the properties can
+   * contain secret values.
+   */
+  private static final class CachedCatalog {
+    final Catalog catalog;
+    final Map<String, String> properties;
+
+    CachedCatalog(Catalog catalog, Map<String, String> properties) {
+      this.catalog = catalog;
+      this.properties = properties;
+    }
+  }
+
+  private static CachedCatalog buildCatalog(IcebergCatalogConfig catalogConfig) {
     String catalogName = catalogConfig.getCatalogName();
     if (catalogName == null) {
       catalogName = "apache-beam-" + ReleaseInfo.getReleaseInfo().getVersion();
@@ -109,7 +159,9 @@ public abstract class IcebergCatalogConfig implements Serializable {
       catalogProps = Maps.newHashMap();
     }
     Configuration config = catalogConfig.getHadoopConfiguration();
-    return CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config);
+    return new CachedCatalog(
+        CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config),
+        Collections.unmodifiableMap(new HashMap<>(catalogProps)));
   }
 
   private void checkSupportsNamespaces() {

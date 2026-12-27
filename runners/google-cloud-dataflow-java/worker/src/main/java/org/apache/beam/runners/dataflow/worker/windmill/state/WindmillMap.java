@@ -17,6 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Futures;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.*;
@@ -33,13 +40,6 @@ import org.apache.beam.sdk.state.ReadableStates;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.UnknownKeyFor;
@@ -417,15 +417,18 @@ public class WindmillMap<K, V> extends AbstractWindmillMap<K, V> {
 
     @Override
     public @Nullable V read() {
-      try (Closeable scope = scopedReadState()) {
-        if (localRemovals.contains(key) || negativeCache.contains(key)) {
-          return null;
-        }
-        @Nullable V cachedValue = cachedValues.get(key);
-        if (cachedValue != null || complete) {
-          return cachedValue;
-        }
+      if (localRemovals.contains(key) || negativeCache.contains(key)) {
+        return defaultValue;
+      }
+      @Nullable V cachedValue = cachedValues.get(key);
+      if (cachedValue != null) {
+        return cachedValue;
+      }
+      if (complete) {
+        return defaultValue;
+      }
 
+      try (Closeable scope = scopedReadState()) {
         V persistedValue = getFutureForKey(key).get();
         if (persistedValue == null) {
           negativeCache.add(key);

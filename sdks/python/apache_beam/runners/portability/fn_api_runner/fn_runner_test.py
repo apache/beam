@@ -33,6 +33,7 @@ import uuid
 from typing import Any
 from typing import Iterator
 from typing import no_type_check
+from unittest import mock
 
 import hamcrest  # pylint: disable=ungrouped-imports
 import numpy as np
@@ -46,6 +47,7 @@ import apache_beam as beam
 from apache_beam.coders import coders
 from apache_beam.coders.coders import StrUtf8Coder
 from apache_beam.io import restriction_trackers
+from apache_beam.io.concat_source_test import RangeSource
 from apache_beam.io.unbounded_source import UnboundedCountingSource
 from apache_beam.io.watermark_estimators import ManualWatermarkEstimator
 from apache_beam.metrics import monitoring_infos
@@ -2447,6 +2449,91 @@ class FnApiRunnerSplitTest(unittest.TestCase):
         if expected_groups:
           assert_that(grouped, equal_to(expected_groups), label='CheckGrouped')
 
+  def run_window_observing_sdf_split_pipeline(
+      self, split_manager, elements, element_counter):
+    class WindowObservingProvider(beam.transforms.core.RestrictionProvider):
+      def initial_restriction(self, element):
+        return restriction_trackers.OffsetRange(0, element)
+
+      def create_tracker(self, restriction):
+        return restriction_trackers.OffsetRestrictionTracker(restriction)
+
+      def split(self, element, restriction):
+        # Keep the full restriction with all windows so runtime splitting
+        # exercises multi-window splitting.
+        return [restriction]
+
+      def restriction_size(self, element, restriction):
+        return element * restriction.size()
+
+      def is_bounded(self):
+        return True
+
+    class WindowObservingSdf(beam.DoFn):
+      def process(
+          self,
+          element,
+          w=beam.DoFn.WindowParam,
+          restriction_tracker=beam.DoFn.RestrictionParam(
+              WindowObservingProvider())):
+        cur = restriction_tracker.current_restriction().start
+        window_bounds = (int(w.start), int(w.end))
+        while restriction_tracker.try_claim(cur):
+          yield (element, cur, window_bounds)
+          element_counter.increment()
+          cur += 1
+
+    expected = [(e, k, w_bounds) for e in elements for k in range(e)
+                for w_bounds in ((0, 3), (1, 4), (2, 5))]
+
+    with fn_runner.split_manager('SDF', split_manager):
+      with self.create_pipeline() as p:
+        res = (
+            p
+            | beam.Create(elements, reshuffle=False)
+            | beam.Map(lambda e: window.TimestampedValue(e, 2))
+            | 'WindowSliding' >> beam.WindowInto(window.SlidingWindows(3, 1))
+            | 'SDF' >> beam.ParDo(WindowObservingSdf())
+            | 'WindowGlobal' >> beam.WindowInto(window.GlobalWindows()))
+        assert_that(res, equal_to(expected))
+
+  def test_window_observing_sdf_split_first_window(self):
+    element_counter = ElementCounter()
+    is_first_bundle = True
+
+    def split_manager(num_elements):
+      nonlocal is_first_bundle
+      if is_first_bundle and num_elements > 0:
+        is_first_bundle = False
+        breakpoint = element_counter.set_breakpoint(1)
+        yield
+        breakpoint.wait()
+        split_result = yield 0.5
+        self.assertTrue(split_result.residual_roots)
+        breakpoint.clear()
+
+    self.run_window_observing_sdf_split_pipeline(
+        split_manager, [4], element_counter)
+
+  def test_window_observing_sdf_split_second_window(self):
+    element_counter = ElementCounter()
+    is_first_bundle = True
+
+    def split_manager(num_elements):
+      nonlocal is_first_bundle
+      if is_first_bundle and num_elements > 0:
+        is_first_bundle = False
+        # Element 4 claims offsets 0..3 in window 0, so count 5 is in window 1.
+        breakpoint = element_counter.set_breakpoint(5)
+        yield
+        breakpoint.wait()
+        split_result = yield 0.5
+        self.assertTrue(split_result.residual_roots)
+        breakpoint.clear()
+
+    self.run_window_observing_sdf_split_pipeline(
+        split_manager, [4], element_counter)
+
   def test_time_based_split_manager(self):
 
     elements = [str(x) for x in range(100)]
@@ -2489,6 +2576,86 @@ class FnApiRunnerSplitTest(unittest.TestCase):
         first_residual - last_primary - 1,
         len(split_result.residual_roots),
         split_result.residual_roots)
+
+
+class FnApiRunnerProgressTest(unittest.TestCase):
+  def reported_fraction_done(self, read):
+    """Returns the fraction done that the SDK worker reports for a read.
+
+    Runs a pipeline that applies the read transform, and samples the progress
+    reported for the element being read while its second output is held in a
+    downstream transform.
+    """
+    progress_urns = (
+        monitoring_infos.WORK_COMPLETED_URN,
+        monitoring_infos.WORK_REMAINING_URN)
+    progress_coder = coders.IterableCoder(coders.FloatCoder())
+    element_counter = ElementCounter()
+    reported = []
+    in_flight = []
+
+    def record(response):
+      work = {
+          info.urn: sum(progress_coder.decode(info.payload))
+          for info in response.monitoring_infos if info.urn in progress_urns
+      }
+      if work:
+        reported.append(work)
+
+    class RecordingProgressRequester(fn_runner.ProgressRequester):
+      def __init__(self, worker_handler, instruction_id, frequency):
+        super().__init__(
+            worker_handler, instruction_id, frequency, callback=record)
+
+    def split_manager(num_elements):
+      breakpoint = element_counter.set_breakpoint(2)
+      try:
+        # Cede control back to the runner so data can be sent.
+        yield
+        breakpoint.wait()
+        # The second output is now held in the Map below. Skip one report, as
+        # it may have been requested before that.
+        index = len(reported) + 1
+        deadline = time.time() + 10
+        while len(reported) <= index:
+          if time.time() > deadline:
+            raise RuntimeError('Timed out waiting for a progress report')
+          time.sleep(0.01)
+        in_flight.append(reported[index])
+      finally:
+        breakpoint.clear()
+
+    with mock.patch.object(fn_runner,
+                           'ProgressRequester',
+                           RecordingProgressRequester):
+      with fn_runner.split_manager('Hold', split_manager):
+        # Must be GRPC so the progress requests are concurrent to the bundle
+        # process request.
+        with beam.Pipeline(runner=fn_api_runner.FnApiRunner(
+            default_environment=environments.EmbeddedPythonGrpcEnvironment.
+            default(),
+            progress_request_frequency=0.01)) as p:
+          _ = (
+              p
+              | read
+              | 'Hold' >> beam.Map(lambda x: element_counter.increment() or x))
+
+    work, = in_flight
+    completed = work[monitoring_infos.WORK_COMPLETED_URN]
+    remaining = work[monitoring_infos.WORK_REMAINING_URN]
+    # Confirm the worker reported output-byte-scaled work rather than the
+    # fraction_completed/fraction_remaining fallback (whose sum is 1.0).
+    self.assertGreater(completed + remaining, 1.0)
+    return completed / (completed + remaining)
+
+  def test_bounded_source_first_claim_past_range_start(self):
+    # Regression test for https://github.com/apache/beam/issues/42267.
+    # With split_freq=10 the source claims positions 10, 20, ... of the range
+    # [1, 100) and emits ten records per claim, like a file with a header
+    # followed by blocks of records. The second record is in the first block,
+    # which starts 9 positions into the range of 99.
+    read = beam.io.Read(RangeSource(1, 100, split_freq=10))
+    self.assertAlmostEqual(self.reported_fraction_done(read), 9 / 99)
 
 
 class ElementCounter(object):

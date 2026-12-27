@@ -17,15 +17,14 @@
  */
 package org.apache.beam.sdk.coders;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
 import org.apache.beam.sdk.transforms.SerializableFunctions;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A sub-class of SchemaCoder that can only encode {@link Row} instances. */
@@ -67,6 +66,6 @@ public class RowCoder extends SchemaCoder<Row> {
 
   @Override
   public int hashCode() {
-    return Objects.hash(schema);
+    return 31 + schema.hashCode();
   }
 }

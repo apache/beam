@@ -47,6 +47,7 @@ project.ext {
     ],
     'test': [
         // Used by DataSet API only
+        "org/apache/beam/runners/flink/FlinkBatchPortablePipelineTranslatorTest.java",
         "org/apache/beam/runners/flink/adapter/BeamFlinkDataSetAdapterTest.java",
         "org/apache/beam/runners/flink/batch/NonMergingGroupByKeyTest.java",
         "org/apache/beam/runners/flink/batch/ReshuffleTest.java",

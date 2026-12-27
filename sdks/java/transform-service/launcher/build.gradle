@@ -32,7 +32,7 @@ test {
 
 dependencies {
     //  This library is designed to be light-weight, having minimum amount of dependencies and is used by Beam runner artifacts.
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation library.java.slf4j_api
     implementation library.java.args4j
     compileOnly library.java.error_prone_annotations

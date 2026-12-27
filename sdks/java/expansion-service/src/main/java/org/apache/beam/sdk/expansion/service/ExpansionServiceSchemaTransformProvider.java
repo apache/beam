@@ -19,6 +19,7 @@ package org.apache.beam.sdk.expansion.service;
 
 import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
+import com.google.common.collect.ImmutableMap;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.util.HashMap;
@@ -32,12 +33,12 @@ import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaTranslation;
+import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 @SuppressWarnings({"rawtypes"})
@@ -141,7 +142,14 @@ public class ExpansionServiceSchemaTransformProvider
       throw new RuntimeException("Error decoding payload", e);
     }
 
-    return provider.from(configRow);
+    SchemaTransform transform = provider.from(configRow);
+    if (transform != null
+        && !identifier.isEmpty()
+        && transform.getSchemaTransformIdentifier() == null
+        && transform.getSchemaTransformConfigurationRow() == null) {
+      transform.setTransformMetadata(identifier, configRow);
+    }
+    return transform;
   }
 
   Iterable<org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider> getAllProviders() {

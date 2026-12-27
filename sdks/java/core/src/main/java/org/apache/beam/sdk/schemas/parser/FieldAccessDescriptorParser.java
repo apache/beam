@@ -17,13 +17,17 @@
  */
 package org.apache.beam.sdk.schemas.parser;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.Lists;
 import java.util.List;
 import java.util.stream.Collectors;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.RecognitionException;
+import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.TokenStream;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
@@ -42,7 +46,6 @@ import org.apache.beam.sdk.schemas.parser.generated.FieldSpecifierNotationParser
 import org.apache.beam.sdk.schemas.parser.generated.FieldSpecifierNotationParser.QualifyComponentContext;
 import org.apache.beam.sdk.schemas.parser.generated.FieldSpecifierNotationParser.SimpleIdentifierContext;
 import org.apache.beam.sdk.schemas.parser.generated.FieldSpecifierNotationParser.WildcardContext;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Parser for textual field-access selector. */
@@ -51,12 +54,139 @@ import org.checkerframework.checker.nullness.qual.Nullable;
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class FieldAccessDescriptorParser {
+  // Keep synchronized with the IDENTIFIER rule in FieldSpecifierNotation.g4.
+  private static boolean isIdentifierChar(char c) {
+    return (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '$';
+  }
+
+  /**
+   * Returns the index of the first character in {@code expr} starting at {@code start} that is not
+   * a valid {@code IDENTIFIER} character ({@code [a-zA-Z0-9_$]}), or {@code -1} if all remaining
+   * characters are valid identifier characters.
+   *
+   * @param expr the selector string to scan
+   * @param start inclusive start index in {@code [0, expr.length()]}
+   * @return the index of the first non-identifier character, or {@code -1} if none is found
+   */
+  public static int firstNonIdentifierChar(String expr, int start) {
+    int len = expr.length();
+    for (int i = start; i < len; i++) {
+      if (!isIdentifierChar(expr.charAt(i))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static @Nullable FieldAccessDescriptor tryParseSimpleDottedPath(
+      String expr, int firstDot) {
+    int len = expr.length();
+    // Single-pass validation of segments after firstDot (expr[0..firstDot) was already verified
+    // as non-empty identifier chars). Permits only a single terminal wildcard ("*"). Any other
+    // token falls back to ANTLR4 for identical behavior and exception messages.
+    int segStart = firstDot + 1;
+    if (segStart >= len) {
+      return null;
+    }
+    int lastDot = firstDot;
+    for (int i = segStart; i < len; i++) {
+      char c = expr.charAt(i);
+      if (c == '.') {
+        if (i == segStart) {
+          return null;
+        }
+        lastDot = i;
+        segStart = i + 1;
+      } else if (c == '*') {
+        // Only a lone terminal wildcard (".*") is supported without ANTLR4.
+        if (i != segStart || i != len - 1) {
+          return null;
+        }
+      } else if (!isIdentifierChar(c)) {
+        return null;
+      }
+    }
+    if (segStart >= len) {
+      return null;
+    }
+    // Build nested FieldAccessDescriptor right-to-left matching BuildFieldAccessDescriptor.
+    FieldAccessDescriptor descriptor =
+        (len - lastDot == 2 && expr.charAt(lastDot + 1) == '*')
+            ? FieldAccessDescriptor.withAllFields()
+            : FieldAccessDescriptor.withFields(
+                FieldDescriptor.builder().setFieldName(expr.substring(lastDot + 1)).build());
+    int end = lastDot;
+    while (end > 0) {
+      int prevDot = expr.lastIndexOf('.', end - 1);
+      String seg = expr.substring(prevDot + 1, end);
+      descriptor = FieldAccessDescriptor.create().withNestedField(seg, descriptor);
+      end = prevDot;
+    }
+    return descriptor;
+  }
+
   public static FieldAccessDescriptor parse(String expr) {
+    if (expr != null) {
+      int len = expr.length();
+      if (len > 0) {
+        if (len == 1 && expr.charAt(0) == '*') {
+          return FieldAccessDescriptor.withAllFields();
+        }
+        int nonIdent = firstNonIdentifierChar(expr, 0);
+        if (nonIdent < 0) {
+          return FieldAccessDescriptor.withFields(
+              FieldDescriptor.builder().setFieldName(expr).build());
+        }
+        if (nonIdent > 0 && expr.charAt(nonIdent) == '.') {
+          FieldAccessDescriptor fast = tryParseSimpleDottedPath(expr, nonIdent);
+          if (fast != null) {
+            return fast;
+          }
+        }
+      }
+    }
     CharStream charStream = CharStreams.fromString(expr);
+    ThrowingErrorListener errorListener = new ThrowingErrorListener(expr);
     FieldSpecifierNotationLexer lexer = new FieldSpecifierNotationLexer(charStream);
+    lexer.removeErrorListeners();
+    lexer.addErrorListener(errorListener);
     TokenStream tokens = new CommonTokenStream(lexer);
     FieldSpecifierNotationParser parser = new FieldSpecifierNotationParser(tokens);
+    parser.removeErrorListeners();
+    parser.addErrorListener(errorListener);
     return new BuildFieldAccessDescriptor().visit(parser.dotExpression());
+  }
+
+  /**
+   * Fails the parse on the first syntax error. ANTLR's default listener only logs syntax errors and
+   * recovers, which left a partial parse tree that later failed with a {@link
+   * NullPointerException}.
+   */
+  private static class ThrowingErrorListener extends BaseErrorListener {
+    private final String expr;
+
+    ThrowingErrorListener(String expr) {
+      this.expr = expr;
+    }
+
+    @Override
+    public void syntaxError(
+        Recognizer<?, ?> recognizer,
+        @Nullable Object offendingSymbol,
+        int line,
+        int charPositionInLine,
+        String msg,
+        @Nullable RecognitionException e) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Invalid field access expression '%s' at position %d: %s",
+              expr, charPositionInLine, msg),
+          e);
+    }
   }
 
   private static class BuildFieldAccessDescriptor

@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.services.bigquery.model.Clustering;
 import com.google.api.services.bigquery.model.EncryptionConfiguration;
@@ -27,6 +27,10 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.api.services.bigquery.model.TimePartitioning;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -72,10 +76,6 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -541,6 +541,9 @@ class WriteTables<DestinationT extends @NonNull Object>
                   jobService.startLoadJob(jobRef, loadConfig, reservation);
                 }
               } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
                 LOG.warn("Load job {} failed with {}", jobRef, e.toString());
                 throw new RuntimeException(e);
               }
@@ -556,6 +559,7 @@ class WriteTables<DestinationT extends @NonNull Object>
               try {
                 return jobService.pollJob(jobRef, BatchLoads.LOAD_JOB_POLL_MAX_RETRIES);
               } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
               }
             },
@@ -569,6 +573,9 @@ class WriteTables<DestinationT extends @NonNull Object>
               try {
                 return jobService.getJob(jobRef);
               } catch (InterruptedException | IOException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
                 throw new RuntimeException(e);
               }
             },

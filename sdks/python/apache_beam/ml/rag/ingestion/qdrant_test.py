@@ -395,7 +395,11 @@ class TestQdrantWriteFnBatching(unittest.TestCase):
         connection_params=QdrantConnectionParameters(location=":memory:"),
         collection_name="test",
         batch_size=10,
-        max_batch_byte_size=item_size * 2,
+        # Use a midpoint threshold between 2 and 3 items so minor per-instance
+        # get_deep_size() variance on CPython 3.13 (inline __dict__ sizing and
+        # objsize==0.7.1 transient module-dict id reuse) does not trigger a
+        # premature flush after the first item.
+        max_batch_byte_size=int(item_size * 2.5),
     )
     fn = _QdrantWriteFn(config)
     fn._client = mock.MagicMock()

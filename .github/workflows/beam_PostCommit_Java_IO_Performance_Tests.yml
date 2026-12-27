@@ -85,11 +85,18 @@ jobs:
         ref: ${{ env.BEAM_VERSION }}
         repository: apache/beam
         persist-credentials: false
+    - name: Set daily Dataflow staging location
+      # Scope shared staging directory by UTC date (mirroring TestDataflowRunner in #41258)
+      # so cached content-hashed JARs never sit near the bucket's 14-day GCS lifecycle Delete rule.
+      run: |
+        echo "STAGING_LOCATION=gs://dataflow-staging-us-central1-844138762903/temp/staging-$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
     - name: run scheduled javaPostcommitIOPerformanceTests script
       if: github.event_name == 'schedule' #This ensures only scheduled runs publish metrics publicly by changing which exportTable is configured
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:
         gradle-command: :it:${{ matrix.test_case }}  -DmaxNumWorkers=10
+        arguments: |
+          '-DbeamTestPipelineOptions=["--stagingLocation='"$STAGING_LOCATION"'"]'
       env:
         exportDataset: performance_tests
         exportTable: io_performance_metrics
@@ -98,6 +105,8 @@ jobs:
       uses: ./.github/actions/gradle-command-self-hosted-action
       with:
         gradle-command: :it:${{ matrix.test_case }}  -DmaxNumWorkers=10
+        arguments: |
+          '-DbeamTestPipelineOptions=["--stagingLocation='"$STAGING_LOCATION"'"]'
       env:
         exportDataset: performance_tests
         exportTable: io_performance_metrics_test

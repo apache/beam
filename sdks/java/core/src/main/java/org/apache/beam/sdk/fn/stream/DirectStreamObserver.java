@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.fn.stream;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
+import com.google.common.annotations.VisibleForTesting;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -39,7 +42,7 @@ import org.slf4j.LoggerFactory;
 @ThreadSafe
 public final class DirectStreamObserver<T> implements StreamObserver<T> {
   private static final Logger LOG = LoggerFactory.getLogger(DirectStreamObserver.class);
-  private static final int DEFAULT_MAX_MESSAGES_BEFORE_CHECK = 100;
+  static final int DEFAULT_MAX_MESSAGES_BEFORE_CHECK = 100;
 
   private final Phaser phaser;
   private final CallStreamObserver<T> outboundObserver;
@@ -61,9 +64,18 @@ public final class DirectStreamObserver<T> implements StreamObserver<T> {
 
   DirectStreamObserver(
       Phaser phaser, CallStreamObserver<T> outboundObserver, int maxMessagesBeforeCheck) {
+    checkArgument(
+        maxMessagesBeforeCheck >= 0,
+        "maxMessagesBeforeCheck must be non-negative: %s",
+        maxMessagesBeforeCheck);
     this.phaser = phaser;
     this.outboundObserver = outboundObserver;
     this.maxMessagesBeforeCheck = maxMessagesBeforeCheck;
+  }
+
+  @VisibleForTesting
+  public int getMaxMessagesBeforeCheck() {
+    return maxMessagesBeforeCheck;
   }
 
   @Override

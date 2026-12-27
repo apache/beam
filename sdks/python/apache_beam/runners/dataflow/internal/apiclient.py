@@ -52,6 +52,7 @@ import google.auth.credentials
 from google.api_core import exceptions
 from google.api_core import client_options as client_options_lib
 from google.cloud import dataflow
+from google.cloud.dataflow_v1beta3.services.jobs_v1_beta3.transports.base import DEFAULT_CLIENT_INFO  # pylint: disable=line-too-long
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Struct
 from google.protobuf.struct_pb2 import Value
@@ -68,6 +69,7 @@ from apache_beam.options.pipeline_options import StandardOptions
 from apache_beam.options.pipeline_options import WorkerOptions
 from apache_beam.portability import common_urns
 from apache_beam.portability.api import beam_runner_api_pb2
+from apache_beam.runners.dataflow.internal import agents
 from apache_beam.runners.dataflow.internal import names
 from apache_beam.runners.internal import names as shared_names
 from apache_beam.runners.pipeline_utils import validate_pipeline_graph
@@ -534,18 +536,22 @@ class DataflowApplicationClient(object):
         endpoint = endpoint.rstrip('/')
         client_options = client_options_lib.ClientOptions(api_endpoint=endpoint)
 
-    self._jobs_client = dataflow.JobsV1Beta3Client(
-        credentials=gapic_credentials,
-        client_options=client_options,
-        transport=transport)
-    self._messages_client = dataflow.MessagesV1Beta3Client(
-        credentials=gapic_credentials,
-        client_options=client_options,
-        transport=transport)
-    self._metrics_client = dataflow.MetricsV1Beta3Client(
-        credentials=gapic_credentials,
-        client_options=client_options,
-        transport=transport)
+    client_kwargs = {
+        'credentials': gapic_credentials,
+        'client_options': client_options,
+        'transport': transport,
+    }
+    # Adds "agent-name/<name>" to the client header of every request when an
+    # AI coding agent runs this process.
+    agent_fragment = agents.user_agent_fragment()
+    if agent_fragment:
+      # The three clients share the same default client info.
+      client_info = copy(DEFAULT_CLIENT_INFO)
+      client_info.user_agent = agent_fragment
+      client_kwargs['client_info'] = client_info
+    self._jobs_client = dataflow.JobsV1Beta3Client(**client_kwargs)
+    self._messages_client = dataflow.MessagesV1Beta3Client(**client_kwargs)
+    self._metrics_client = dataflow.MetricsV1Beta3Client(**client_kwargs)
     self._storage_client = create_storage_client(
         options, not self.google_cloud_options.no_auth)
     self._sdk_image_overrides = self._get_sdk_image_overrides(options)

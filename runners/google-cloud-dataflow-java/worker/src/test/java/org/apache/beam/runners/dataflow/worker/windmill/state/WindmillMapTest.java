@@ -24,6 +24,9 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+import com.google.common.base.Supplier;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.SettableFuture;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -51,9 +54,6 @@ import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.ReadableState;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Supplier;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.Futures;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.SettableFuture;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 import org.junit.Rule;
@@ -324,6 +324,49 @@ public class WindmillMapTest {
         "computeIfAbsent must invoke mappingFunction when complete == true",
         mappingFunctionCalled.get());
     assertEquals(Integer.valueOf(42), mapState.get("newKey").read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#getOrDefault} returns {@code defaultValue} on repeated lookups.
+   */
+  @Test
+  public void testGetOrDefaultReturnsDefaultValueOnRepeatedRead() throws Exception {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    final String key1 = "key1";
+    SettableFuture<Integer> future = SettableFuture.create();
+    when(mockReader.valueFuture(
+            protoKey(key1, StringUtf8Coder.of()), STATE_FAMILY, VarIntCoder.of()))
+        .thenReturn(future);
+    future.set(null);
+
+    // 1st read: returns defaultValue 99
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault(key1, 99).read());
+
+    // 2nd read: key is now in negativeCache, must still return defaultValue 99
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault(key1, 99).read());
+  }
+
+  /**
+   * Tests that {@link WindmillMap#getOrDefault} returns {@code defaultValue} after remove and
+   * clear.
+   */
+  @Test
+  public void testGetOrDefaultReturnsDefaultValueAfterRemoveAndClear() {
+    StateTag<MapState<String, Integer>> addr =
+        StateTags.map("map", StringUtf8Coder.of(), VarIntCoder.of());
+    MapState<String, Integer> mapState = underTest.state(NAMESPACE, addr);
+
+    // After remove:
+    mapState.put("key2", 1);
+    mapState.remove("key2");
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault("key2", 99).read());
+
+    // After clear:
+    mapState.clear();
+    assertEquals(Integer.valueOf(99), mapState.getOrDefault("key3", 99).read());
   }
 
   /**

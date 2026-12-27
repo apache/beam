@@ -16,7 +16,25 @@ limitations under the License.
 -->
 # PAssert
 
+{{< localstorage language language-py >}}
+
+{{< button-pydoc path="apache_beam.testing.util" class="assert_that" >}}
+
+The Python SDK has no `PAssert` class. To check the contents of a `PCollection`,
+use `assert_that` from `apache_beam.testing.util`.
+If the contents do not match, the pipeline fails when it runs.
+
 ## Examples
-See [Issue 19498](https://github.com/apache/beam/issues/19498) for updates.
+
+In the following example, we create a pipeline with a `PCollection` of plants and convert each name to uppercase.
+Then, we use `assert_that` with `equal_to` to check that the result has the expected elements, in any order.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="py" path="SDK_PYTHON_AssertThat" show="passert" >}}
+{{< /playground >}}
 
 ## Related transforms
+
+* [Create](/documentation/transforms/python/other/create) creates a `PCollection` from in-memory data.
+
+{{< button-pydoc path="apache_beam.testing.util" class="assert_that" >}}

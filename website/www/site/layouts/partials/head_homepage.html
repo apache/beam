@@ -16,6 +16,7 @@
 
 <title>{{ if .Title }}{{ .Title }}{{ else }}{{ .Site.Title }}{{ end }}</title>
 <meta name="description" content="{{ .Description | default $.Site.Params.description }}">
+{{ partial "opengraph.html" . }}
 
 {{ $roboto := resources.Get "css/roboto/roboto.css" | minify | fingerprint }}
 <link href="{{ $roboto.RelPermalink }}" rel="stylesheet">

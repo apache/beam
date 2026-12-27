@@ -16,6 +16,8 @@
 #
 # pytype: skip-file
 
+import copy
+import os
 import threading
 import time
 import unittest
@@ -233,12 +235,25 @@ class MessageFromStringTest(unittest.TestCase):
     self.assertEqual(call_args.kwargs['max_tokens'], 2048)
     self.assertEqual(call_args.kwargs['temperature'], 0.5)
 
-  def test_default_max_tokens(self):
+  def test_does_not_mutate_inference_args(self):
+    # RunInference reuses the same inference_args dict for every batch.
     client = mock.MagicMock()
     client.messages.create.return_value = _make_fake_response("ok")
-    message_from_string(_TEST_MODEL, ['test'], client, {})
-    call_args = client.messages.create.call_args
-    self.assertEqual(call_args.kwargs['max_tokens'], 1024)
+    inference_args = {
+        'max_tokens': 2048,
+        'temperature': 0.5,
+        'output_config': {
+            'format': {
+                'type': 'text'
+            }
+        },
+    }
+    expected = copy.deepcopy(inference_args)
+    message_from_string(_TEST_MODEL, ['a'], client, inference_args)
+    message_from_string(_TEST_MODEL, ['b'], client, inference_args)
+    self.assertEqual(inference_args, expected)
+    for call_args in client.messages.create.call_args_list:
+      self.assertEqual(call_args.kwargs['max_tokens'], 2048)
 
 
 class MessageFromConversationTest(unittest.TestCase):
@@ -254,6 +269,25 @@ class MessageFromConversationTest(unittest.TestCase):
     self.assertEqual(len(results), 1)
     call_args = client.messages.create.call_args
     self.assertEqual(call_args.kwargs['messages'], convo)
+
+  def test_does_not_mutate_inference_args(self):
+    client = mock.MagicMock()
+    client.messages.create.return_value = _make_fake_response("ok")
+    convo = [{"role": "user", "content": "hi"}]
+    inference_args = {
+        'max_tokens': 2048,
+        'output_config': {
+            'format': {
+                'type': 'text'
+            }
+        },
+    }
+    expected = copy.deepcopy(inference_args)
+    message_from_conversation(_TEST_MODEL, [convo], client, inference_args)
+    message_from_conversation(_TEST_MODEL, [convo], client, inference_args)
+    self.assertEqual(inference_args, expected)
+    for call_args in client.messages.create.call_args_list:
+      self.assertEqual(call_args.kwargs['max_tokens'], 2048)
 
   def test_sends_conversations_concurrently_and_preserves_order(self):
     barrier = threading.Barrier(3, timeout=5)
@@ -322,6 +356,48 @@ class AnthropicModelHandlerTest(unittest.TestCase):
     self.assertEqual(results[0].model_id, _TEST_MODEL)
     self.assertEqual(results[1].example, 'q2')
     self.assertEqual(results[1].inference, responses['q2'])
+
+  def test_request_applies_default_max_tokens(self):
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL, request_fn=message_from_string, api_key='fake')
+    mock_client = mock.MagicMock()
+    mock_client.messages.create.return_value = _make_fake_response("ok")
+
+    handler.request(['test'], mock_client, {'temperature': 0.5})
+    handler.request(['test'], mock_client, None)
+
+    for call_args in mock_client.messages.create.call_args_list:
+      self.assertEqual(call_args.kwargs['max_tokens'], 1024)
+
+  def test_request_max_tokens_override(self):
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL, request_fn=message_from_string, api_key='fake')
+    mock_client = mock.MagicMock()
+    mock_client.messages.create.return_value = _make_fake_response("ok")
+
+    handler.request(['test'], mock_client, {'max_tokens': 2048})
+
+    call_args = mock_client.messages.create.call_args
+    self.assertEqual(call_args.kwargs['max_tokens'], 2048)
+
+  def test_request_does_not_mutate_inference_args(self):
+    # RunInference reuses the same inference_args dict for every batch.
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=message_from_string,
+        api_key='fake',
+        system='Be concise.',
+        output_config={'format': {
+            'type': 'text'
+        }})
+    mock_client = mock.MagicMock()
+    mock_client.messages.create.return_value = _make_fake_response("ok")
+    inference_args = {'temperature': 0.5}
+
+    handler.request(['a'], mock_client, inference_args)
+    handler.request(['b'], mock_client, inference_args)
+
+    self.assertEqual(inference_args, {'temperature': 0.5})
 
   def test_batch_elements_kwargs(self):
     handler = AnthropicModelHandler(
@@ -490,7 +566,31 @@ class OutputConfigTest(unittest.TestCase):
     self.assertNotIn('output_config', call_args.kwargs)
 
 
+def _env_var_request_fn(model_name, batch, client, inference_args):
+  """A picklable request function that returns the value of FOO."""
+  return [os.environ.get('FOO') for _ in batch]
+
+
 class AnthropicRunInferencePipelineTest(unittest.TestCase):
+  def test_pipeline_sets_env_vars(self):
+    handler = AnthropicModelHandler(
+        model_name=_TEST_MODEL,
+        request_fn=_env_var_request_fn,
+        api_key='fake-key',
+        env_vars={'FOO': 'bar'},
+        num_retries=2)
+    self.assertEqual(handler.num_retries, 2)
+
+    with mock.patch.dict(os.environ):
+      os.environ.pop('FOO', None)
+      with TestPipeline() as p:
+        results = (
+            p
+            | beam.Create(['What is Beam?'])
+            | RunInference(handler)
+            | beam.Map(lambda r: r.inference))
+        assert_that(results, equal_to(['bar']))
+
   def test_pipeline_e2e(self):
     """Full pipeline test with a fake request function."""
     handler = AnthropicModelHandler(

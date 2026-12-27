@@ -58,7 +58,7 @@ jobs:
     strategy:
       matrix:
         job_name: ["beam_PostCommit_Java_Jpms_Direct_Versions"]
-        java_version: ["17", "21", "25"]
+        java_version: ["11", "17", "25"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -70,7 +70,7 @@ jobs:
         with:
           java-version: |
             ${{ matrix.java_version }}
-            11
+            21
       - name: run PostCommit Java Jpms Direct Java${{ matrix.java_version }} script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:

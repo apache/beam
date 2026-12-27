@@ -83,6 +83,7 @@ runs:
         DEFAULT_ARGUMENTS: ${{ steps.default_arguments.outputs.arguments }}
         INPUT_ARGUMENTS: ${{ inputs.arguments }}
         INPUT_TEST_TYPE: ${{ inputs.test-type }}
+        INPUT_TEST_LANGUAGE: ${{ inputs.test-language }}
         JOB_ID: ${{ github.job }}
       shell: bash
       run: |
@@ -90,6 +91,7 @@ runs:
           echo "::error::Invalid job identifier: ${JOB_ID}"
           exit 1
         fi
+        UTC_DATE=$(date -u +%Y-%m-%d)
         NOW_UTC=$(date '+%m%d%H%M%S' --utc)
         DATE_PATTERN='$(date '\''+%m%d%H%M%S'\'' --utc)'
         EXPANDED_INPUT="${INPUT_ARGUMENTS//"$DATE_PATTERN"/${NOW_UTC}}"
@@ -100,6 +102,30 @@ runs:
           ARGUMENTS=$(printf '%s %s %s' "${DEFAULT_ARGUMENTS}" "${EXPANDED_INPUT}" "${CONFIG}" | tr '\n\r' '  ' | tr -s ' ')
           ARGUMENTS="${ARGUMENTS# }"
           ARGUMENTS="${ARGUMENTS% }"
+          # Scope shared Java DataflowRunner staging directories by UTC date (mirroring
+          # TestDataflowRunner in #41258) so cached JARs stay well under the 14-day GCS
+          # lifecycle deletion threshold.
+          if [[ "${INPUT_TEST_LANGUAGE}" == "java" ]]; then
+            read -r -a arg_tokens <<< "${ARGUMENTS}"
+            is_dataflow=false
+            has_staging=false
+            staging_base=""
+            for tok in "${arg_tokens[@]}"; do
+              case "$tok" in
+                --runner=DataflowRunner) is_dataflow=true ;;
+                --stagingLocation|--stagingLocation=*) has_staging=true ;;
+                --tempLocation=gs://*) staging_base="${tok#--tempLocation=}" ;;
+                --tempRoot=gs://*)
+                  if [[ -z "$staging_base" ]]; then
+                    staging_base="${tok#--tempRoot=}"
+                  fi
+                  ;;
+              esac
+            done
+            if [[ "$is_dataflow" == "true" && "$has_staging" == "false" && -n "$staging_base" ]]; then
+              ARGUMENTS="$ARGUMENTS --stagingLocation=${staging_base%/}/staging-${UTC_DATE}"
+            fi
+          fi
           if [[ "${INPUT_TEST_TYPE}" == "performance" ]]; then
             arguments=""
             read -r -a args <<< "${ARGUMENTS}"

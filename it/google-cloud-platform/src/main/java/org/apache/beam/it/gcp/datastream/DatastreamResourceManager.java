@@ -17,7 +17,7 @@
  */
 package org.apache.beam.it.gcp.datastream;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.api.gax.core.CredentialsProvider;
 import com.google.cloud.datastream.v1.AvroFileFormat;
@@ -47,6 +47,8 @@ import com.google.cloud.datastream.v1.StaticServiceIpConnectivity;
 import com.google.cloud.datastream.v1.Stream;
 import com.google.cloud.datastream.v1.StreamName;
 import com.google.cloud.datastream.v1.UpdateStreamRequest;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import com.google.protobuf.Duration;
 import com.google.protobuf.FieldMask;
 import java.io.IOException;
@@ -55,8 +57,6 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import org.apache.beam.it.common.ResourceManager;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

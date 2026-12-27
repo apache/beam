@@ -19,7 +19,9 @@
 
 # pytype: skip-file
 
+import contextlib
 import io
+import json
 import logging
 import os
 import unittest
@@ -30,6 +32,7 @@ from hamcrest import has_entry
 
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.options.value_provider import RuntimeValueProvider
+from apache_beam.runners.internal import names
 from apache_beam.runners.worker import sdk_worker_main
 from apache_beam.runners.worker import worker_status
 from apache_beam.utils.plugin import BeamPlugin
@@ -177,6 +180,114 @@ class SdkWorkerMainTest(unittest.TestCase):
       finally:
         if staged_dir in sys.path:
           sys.path.remove(staged_dir)
+
+  def _run_harness_for_main_session(self, save_main_session, session=None):
+    """Runs a dry-run harness in a temporary worker directory.
+
+    Stages session as the main session file unless it is None. Returns the
+    session file path and the module's records for a missing session file.
+    Process-wide settings that create_harness configures stay unchanged.
+    """
+    import sys
+    import tempfile
+
+    options = {}
+    if save_main_session is not None:
+      options['beam:option:save_main_session:v1'] = save_main_session
+    root_logger = logging.getLogger()
+    self.addCleanup(root_logger.setLevel, root_logger.level)
+    with contextlib.ExitStack() as stack:
+      for target, setter in (
+          (RuntimeValueProvider, 'set_runtime_options'),
+          (sdk_worker_main.filesystems.FileSystems, 'set_options'),
+          (sdk_worker_main.MetricsFlag, 'set_default_pipeline_options'),
+          (sdk_worker_main.pickler, 'set_library')):
+        stack.enter_context(unittest.mock.patch.object(target, setter))
+      temp_dir = stack.enter_context(tempfile.TemporaryDirectory())
+      staged_dir = os.path.join(temp_dir, sdk_worker_main._STAGED_DIRECTORY)
+      session_file = os.path.join(staged_dir, names.PICKLED_MAIN_SESSION_FILE)
+      if session is not None:
+        os.mkdir(staged_dir)
+        with open(session_file, 'wb') as f:
+          f.write(session)
+      try:
+        with self.assertLogs(sdk_worker_main.__name__, level='INFO') as logs:
+          sdk_worker_main.create_harness({
+              'CONTROL_API_SERVICE_DESCRIPTOR': '',
+              'PIPELINE_OPTIONS': json.dumps(options),
+              'SEMI_PERSISTENT_DIRECTORY': temp_dir,
+          },
+                                         dry_run=True)
+      finally:
+        if staged_dir in sys.path:
+          sys.path.remove(staged_dir)
+    records = [
+        record for record in logs.records
+        if record.msg.startswith('No session file found')
+    ]
+    return session_file, records
+
+  def test_missing_main_session_file_logs_info_when_saving_disabled(self):
+    _, records = self._run_harness_for_main_session(False)
+    self.assertEqual([record.levelname for record in records], ['INFO'])
+
+  def test_missing_main_session_file_warns_unless_saving_disabled(self):
+    for save_main_session in (True, None):
+      with self.subTest(save_main_session=save_main_session):
+        _, records = self._run_harness_for_main_session(save_main_session)
+        self.assertEqual([record.levelname for record in records], ['WARNING'])
+
+  def test_existing_main_session_file_loads_when_saving_disabled(self):
+    with unittest.mock.patch.object(sdk_worker_main.pickler,
+                                    'load_session') as load_session:
+      session_file, records = self._run_harness_for_main_session(
+          False, session=b'session')
+    load_session.assert_called_once_with(session_file)
+    self.assertEqual(records, [])
+
+  def _load_main_session_record(self, dill, session=None):
+    """Runs the session loader in a temporary worker directory.
+
+    Stages session as the main session file unless it is None. Selects the
+    dill or cloudpickle message without changing the pickler library. Returns
+    the session file path and the single record the loader logs.
+    """
+    import tempfile
+
+    with contextlib.ExitStack() as stack:
+      for predicate, value in (('is_currently_dill', dill),
+                               ('is_currently_cloudpickle', not dill)):
+        stack.enter_context(
+            unittest.mock.patch.object(
+                sdk_worker_main.pickler, predicate, return_value=value))
+      temp_dir = stack.enter_context(tempfile.TemporaryDirectory())
+      staged_dir = os.path.join(temp_dir, sdk_worker_main._STAGED_DIRECTORY)
+      session_file = os.path.join(staged_dir, names.PICKLED_MAIN_SESSION_FILE)
+      if session is not None:
+        os.mkdir(staged_dir)
+        with open(session_file, 'wb') as f:
+          f.write(session)
+      with self.assertLogs(sdk_worker_main.__name__, level='INFO') as logs:
+        sdk_worker_main._load_main_session(temp_dir)
+    self.assertEqual(len(logs.records), 1)
+    return session_file, logs.records[0]
+
+  def test_missing_main_session_file_message_with_dill(self):
+    session_file, record = self._load_main_session_record(dill=True)
+    message = record.getMessage()
+    prefix = f'No session file found: {session_file}. '
+    self.assertTrue(message.startswith(prefix), message)
+    for fragment in ("pipeline's main script", 'notebook', 'fail to unpickle'):
+      self.assertIn(fragment, message)
+
+  def test_empty_main_session_file_message_with_cloudpickle(self):
+    session_file, record = self._load_main_session_record(
+        dill=False, session=b'')
+    message = record.getMessage()
+    prefix = f'Empty session file: {session_file}. '
+    self.assertEqual(record.levelname, 'WARNING')
+    self.assertTrue(message.startswith(prefix), message)
+    self.assertIn('through registries', message)
 
   @staticmethod
   def _overrides_case_to_option_dict(case):

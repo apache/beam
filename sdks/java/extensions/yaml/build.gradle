@@ -24,7 +24,7 @@ description = "Apache Beam :: SDKs :: Java :: Extensions :: Yaml"
 evaluationDependsOn(":sdks:java:core")
 
 dependencies {
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     implementation project(path: ":sdks:java:core", configuration: "shadow")
     implementation project(path: ":sdks:java:extensions:python")
     testImplementation library.java.junit

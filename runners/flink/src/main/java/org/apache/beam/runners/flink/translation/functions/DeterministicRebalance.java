@@ -17,7 +17,7 @@
  */
 package org.apache.beam.runners.flink.translation.functions;
 
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.IntMath;
+import com.google.common.math.IntMath;
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.functions.Partitioner;
 import org.apache.flink.api.common.functions.RichMapFunction;

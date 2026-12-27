@@ -35,9 +35,9 @@ package org.apache.beam.sdk.io.gcp.bigquery;
  * limitations under the License.
  */
 
+import com.google.common.collect.ImmutableSet;
 import java.util.Set;
 import java.util.regex.Pattern;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 /** Constants and variables for CDC support. */
 public class StorageApiCDC {
