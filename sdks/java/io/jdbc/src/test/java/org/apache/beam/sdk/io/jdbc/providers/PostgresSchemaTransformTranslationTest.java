@@ -230,4 +230,20 @@ public class PostgresSchemaTransformTranslationTest {
 
     assertEquals(READ_CONFIG, readTransformFromSpec.getConfigurationRow());
   }
+
+  @Test
+  public void testReadRejectsMySqlStreamingFetchSize() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", Integer.MIN_VALUE).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("only supported for MySQL");
+    READ_PROVIDER.from(config);
+  }
+
+  @Test
+  public void testReadRejectsNegativeFetchSize() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", -1).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("fetchSize must be >= 0");
+    READ_PROVIDER.from(config);
+  }
 }

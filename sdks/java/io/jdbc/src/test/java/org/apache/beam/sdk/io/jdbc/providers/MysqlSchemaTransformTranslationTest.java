@@ -228,4 +228,51 @@ public class MysqlSchemaTransformTranslationTest {
 
     assertEquals(READ_CONFIG, readTransformFromSpec.getConfigurationRow());
   }
+
+  @Test
+  public void testReadAllowsStreamingFetchSizeWithoutCursorFetch() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", Integer.MIN_VALUE).build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(
+        Integer.valueOf(Integer.MIN_VALUE),
+        readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadAllowsPositiveFetchSizeWithCursorFetchInUrl() {
+    Row config =
+        Row.fromRow(READ_CONFIG)
+            .withFieldValue("jdbc_url", "jdbc:mysql://host:port/database?useCursorFetch=true")
+            .withFieldValue("fetch_size", 100)
+            .build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(Integer.valueOf(100), readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadAllowsPositiveFetchSizeWithCursorFetchInConnectionProperties() {
+    Row config =
+        Row.fromRow(READ_CONFIG)
+            .withFieldValue("connection_properties", "useCursorFetch=true;")
+            .withFieldValue("fetch_size", 100)
+            .build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(Integer.valueOf(100), readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadRejectsPositiveFetchSizeWithoutCursorFetch() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", 100).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("useCursorFetch=true");
+    READ_PROVIDER.from(config);
+  }
+
+  @Test
+  public void testReadRejectsNegativeFetchSize() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", -1).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Integer.MIN_VALUE");
+    READ_PROVIDER.from(config);
+  }
 }

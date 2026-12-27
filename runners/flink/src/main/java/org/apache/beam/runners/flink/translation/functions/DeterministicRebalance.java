@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.flink.translation.functions;
 
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.IntMath;
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.functions.Partitioner;
 import org.apache.flink.api.common.functions.RichMapFunction;
@@ -27,24 +28,25 @@ import org.apache.flink.api.java.typeutils.TupleTypeInfo;
 import org.apache.flink.streaming.api.datastream.DataStream;
 
 /**
- * Round-robin redistribution where each sender starts at a channel derived from its own subtask
- * index rather than at a random one.
+ * Round-robin redistribution with deterministic per-sender start channels.
  *
  * <p>Flink's {@link DataStream#rebalance()} starts each sender's round-robin at a random channel.
- * That is even when senders emit many elements, but when they emit only a few each, as when a
- * {@code Reshuffle} redistributes file names or the restrictions of a splittable DoFn, the
- * assignment is close to random: with {@code k} elements per sender on average, the number of
- * elements per receiver follows a Poisson distribution of mean {@code k}, so some receivers get
- * none and others several times the mean.
+ * When senders emit only a few elements each (such as matched file names or Splittable DoFn
+ * restrictions), random starts cluster unevenly, leaving some receivers empty and overloading
+ * others.
  *
- * <p>Here sender {@code i} of {@code M} sends its {@code j}-th element to channel {@code (floor(i *
- * N / M) + j) mod N} for {@code N} receivers. The senders' start channels are spread evenly, so an
- * input that is already balanced stays balanced, and a single sender's elements still go
- * round-robin over all receivers.
+ * <p>Instead, sender {@code i} of {@code M} starts at channel {@code floor(slot * N / M)} and
+ * round-robins from there, where {@code slot = (i * step) mod M} and {@code step} is coprime to
+ * {@code M} near {@code M * (sqrt(5) - 1) / 2}. Being coprime makes {@code slot} a permutation of
+ * {@code 0..M-1}, so balanced inputs stay balanced. Choosing {@code step} near the golden ratio
+ * conjugate spreads consecutive senders far apart, so when only a block of consecutive subtasks has
+ * elements (e.g. a small {@code Create} or a few file patterns), their round-robin ranges don't
+ * pile up on the same receivers.
  *
- * <p>A {@link Partitioner} is not told which sender it runs in, so each element is first tagged
- * with its sender's index and parallelism. The tagging and untagging maps are chained to their
- * neighbours, so the only cost is the tag in the serialized elements.
+ * <p>Flink's {@link Partitioner} does not expose the sender's subtask index or parallelism, so each
+ * element is tagged with both (packed into a {@code long}) before partitioning and untagged after.
+ * Both maps chain to their neighbors, so the only cost is the extra {@code long} in each serialized
+ * record.
  */
 public final class DeterministicRebalance {
 
@@ -105,12 +107,13 @@ public final class DeterministicRebalance {
     }
   }
 
+  /** {@code (sqrt(5) - 1) / 2}. Multiples of it are spread almost evenly modulo one. */
+  private static final double GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
+
   /**
-   * Sends the {@code j}-th element of sender {@code i} of {@code M} to channel {@code (floor(i * N
-   * / M) + j) mod N}.
-   *
-   * <p>Stateful: Flink gives each sender subtask its own deserialized partitioner, which counts
-   * that sender's elements.
+   * Stateful round-robin partitioner. Flink gives each sender subtask its own deserialized
+   * instance, which computes its start channel on the first record and increments mod {@code
+   * numPartitions} thereafter.
    */
   static class DeterministicRoundRobinPartitioner implements Partitioner<Long> {
 
@@ -122,9 +125,13 @@ public final class DeterministicRebalance {
     public int partition(Long key, int numPartitions) {
       if (!started) {
         int senderIndex = SenderKey.senderIndex(key);
-        int numSenders = SenderKey.numSenders(key);
-        nextChannel =
-            (int) ((long) senderIndex * numPartitions / Math.max(1, numSenders)) % numPartitions;
+        int numSenders = Math.max(1, SenderKey.numSenders(key));
+        int step = (int) Math.round(numSenders * GOLDEN_RATIO_CONJUGATE);
+        while (step > 1 && IntMath.gcd(step, numSenders) != 1) {
+          step--;
+        }
+        long slot = (long) senderIndex * step % numSenders;
+        nextChannel = (int) (slot * numPartitions / numSenders);
         started = true;
       }
       int channel = nextChannel;

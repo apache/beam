@@ -152,31 +152,18 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
       Windmill.Message message, boolean parseValue) {
     try {
       Instant timestamp = WindmillTimeUtils.windmillToHarnessTimestamp(message.getTimestamp());
-      Collection<? extends BoundedWindow> windows =
-          WindmillSink.decodeMetadataWindows(windowsCoder, message.getMetadata());
-      PaneInfo paneInfo = WindmillSink.decodeMetadataPane(message.getMetadata());
-      /**
-       * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
-       * drain happened upstream
-       */
-      CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
-      ValueKind valueKind = ValueKind.INSERT;
-      Context openTelemetryContext = null;
-      if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
-        BeamFnApi.Elements.ElementMetadata elementMetadata =
-            WindmillSink.decodeAdditionalMetadata(windowsCoder, message.getMetadata());
-        drainingValueFromUpstream =
-            elementMetadata.getDrain() == BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                ? CausedByDrain.CAUSED_BY_DRAIN
-                : CausedByDrain.NORMAL;
-        valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
-        openTelemetryContext = WindmillOpenTelemetryContextPropagator.read(elementMetadata);
-      }
+      InputStream metadataStream = message.getMetadata().newInput();
+      PaneInfo paneInfo = PaneInfo.PaneInfoCoder.INSTANCE.decode(metadataStream);
       ElemT value = null;
       if (parseValue) {
         InputStream inputStream = message.getData().newInput();
         value = valueCoder.decode(inputStream, Coder.Context.OUTER);
       }
+      if (paneInfo.isElementMetadata()) {
+        return parseElemWithElementMetadata(message, value, timestamp, metadataStream, paneInfo);
+      }
+      Collection<? extends BoundedWindow> windows =
+          windowsCoder.decode(metadataStream, Coder.Context.OUTER);
       return WindowedValues.of(
           value,
           timestamp,
@@ -184,9 +171,9 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
           paneInfo,
           null,
           null,
-          drainingValueFromUpstream,
-          openTelemetryContext,
-          valueKind);
+          CausedByDrain.NORMAL,
+          null,
+          ValueKind.INSERT);
     } catch (RuntimeException | IOException e) {
       if (!skipUndecodableElements) {
         throw new RuntimeException(e);
@@ -198,6 +185,47 @@ public class WindmillKeyedWorkItem<K, ElemT> implements KeyedWorkItem<K, ElemT> 
           e);
       return null;
     }
+  }
+
+  private WindowedValue<ElemT> parseElemWithElementMetadata(
+      Windmill.Message message,
+      ElemT value,
+      Instant timestamp,
+      InputStream metadataStream,
+      PaneInfo paneInfo)
+      throws IOException {
+    Collection<? extends BoundedWindow> windows =
+        windowsCoder.decode(metadataStream, Coder.Context.NESTED);
+    /**
+     * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
+     * drain happened upstream
+     */
+    CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
+    ValueKind valueKind = ValueKind.INSERT;
+    @Nullable Context openTelemetryContext = null;
+    PaneInfo effectivePaneInfo = paneInfo;
+    if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
+      BeamFnApi.Elements.ElementMetadata elementMetadata =
+          WindmillMetadataCodec.parseTrailingElementMetadata(message.getMetadata(), metadataStream);
+      drainingValueFromUpstream =
+          elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
+              ? CausedByDrain.CAUSED_BY_DRAIN
+              : CausedByDrain.NORMAL;
+      valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
+      openTelemetryContext = WindmillMetadataCodec.extractOpenTelemetryContext(elementMetadata);
+    } else {
+      effectivePaneInfo = paneInfo.withElementMetadata(false);
+    }
+    return WindowedValues.of(
+        value,
+        timestamp,
+        windows,
+        effectivePaneInfo,
+        null,
+        null,
+        drainingValueFromUpstream,
+        openTelemetryContext,
+        valueKind);
   }
 
   @Override

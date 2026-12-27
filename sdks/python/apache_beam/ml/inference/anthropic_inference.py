@@ -70,11 +70,14 @@ import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from typing import Optional
+from typing import TypeVar
 from typing import Union
 
 from anthropic import Anthropic
+from anthropic import APIConnectionError
 from anthropic import APIStatusError
 
 from apache_beam.ml.inference import utils
@@ -84,19 +87,57 @@ from apache_beam.ml.inference.base import _validate_batching_args
 
 LOGGER = logging.getLogger("AnthropicModelHandler")
 
+# Upper bound on the number of in-flight HTTP requests issued concurrently for
+# a single batch. The Messages API takes one conversation per request, so the
+# request functions send one request per element. Bounds thread usage when
+# adaptive batching produces large batches; use max_batch_size to further
+# limit per-batch concurrency. Also the default max_batch_size for those
+# functions: a failed request retries the whole batch, so a larger batch only
+# adds work to repeat.
+_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
+
+_InputT = TypeVar('_InputT')
+_OutputT = TypeVar('_OutputT')
+
 
 def _retry_on_appropriate_error(exception: Exception) -> bool:
-  """Retry filter that returns True for 5xx errors or 429 (rate limiting).
+  """Retry filter that returns True for 5xx errors, 429 (rate limiting) and
+  connection errors.
 
   Args:
     exception: the exception encountered during the request/response loop.
 
   Returns:
-    True if the exception is retriable (429 or 5xx), False otherwise.
+    True if the exception is retriable (429, 5xx or a connection error),
+    False otherwise.
   """
+  if isinstance(exception, APIConnectionError):
+    return True
   if not isinstance(exception, APIStatusError):
     return False
   return exception.status_code == 429 or exception.status_code >= 500
+
+
+def _fan_out(fn: Callable[[_InputT], _OutputT],
+             items: Sequence[_InputT]) -> list[_OutputT]:
+  """Applies fn to each item concurrently and returns results in input order.
+
+  The synchronous Anthropic client is safe to share across threads (its
+  underlying httpx connection pool is guarded by thread locks), so per-item
+  requests are dispatched on a bounded thread pool while reusing the client's
+  pooled connections. If any request raises, pending requests are cancelled
+  and the first exception (in input order) is propagated so Beam's retry logic
+  can handle the batch.
+  """
+  if len(items) <= 1:
+    return [fn(item) for item in items]
+  executor = ThreadPoolExecutor(
+      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
+      thread_name_prefix='AnthropicModelHandler')
+  try:
+    return list(executor.map(fn, items))
+  finally:
+    executor.shutdown(wait=True, cancel_futures=True)
 
 
 def message_from_string(
@@ -106,8 +147,9 @@ def message_from_string(
     inference_args: dict[str, Any]):
   """Request function that sends string prompts to Claude as user messages.
 
-  Each string in the batch is sent as a separate request. The results are
-  returned as a list of response objects.
+  Each string in the batch is sent as a separate request, dispatched
+  concurrently. The results are returned as a list of response objects in
+  the batch order.
 
   Args:
     model_name: the Claude model to use (e.g. 'claude-haiku-4-5').
@@ -117,17 +159,17 @@ def message_from_string(
       Common args include 'max_tokens', 'system', 'temperature', 'top_p'.
   """
   max_tokens = inference_args.pop('max_tokens', 1024)
-  responses = []
-  for prompt in batch:
-    response = client.messages.create(
+
+  def _request(prompt: str) -> Any:
+    return client.messages.create(
         model=model_name,
         max_tokens=max_tokens,
         messages=[{
             "role": "user", "content": prompt
         }],
         **inference_args)
-    responses.append(response)
-  return responses
+
+  return _fan_out(_request, batch)
 
 
 def message_from_conversation(
@@ -138,7 +180,8 @@ def message_from_conversation(
   """Request function that sends multi-turn conversations to Claude.
 
   Each element in the batch is a list of message dicts with 'role' and
-  'content' keys, representing a multi-turn conversation.
+  'content' keys, representing a multi-turn conversation. Conversations are
+  sent as separate requests, dispatched concurrently.
 
   Args:
     model_name: the Claude model to use.
@@ -147,15 +190,15 @@ def message_from_conversation(
     inference_args: additional arguments passed to the messages.create call.
   """
   max_tokens = inference_args.pop('max_tokens', 1024)
-  responses = []
-  for messages in batch:
-    response = client.messages.create(
+
+  def _request(messages: list[dict[str, str]]) -> Any:
+    return client.messages.create(
         model=model_name,
         max_tokens=max_tokens,
         messages=messages,
         **inference_args)
-    responses.append(response)
-  return responses
+
+  return _fan_out(_request, batch)
 
 
 class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
@@ -221,7 +264,10 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
       min_batch_size: optional. the minimum batch size to use when
         batching inputs.
       max_batch_size: optional. the maximum batch size to use when
-        batching inputs.
+        batching inputs. Defaults to 32 with the built-in request
+        functions. There is no default when element_size_fn is set
+        without max_batch_weight, or with a custom request_fn: set it
+        to the largest batch the function can send.
       max_batch_duration_secs: optional. the maximum amount of time to
         buffer a batch before emitting; used in streaming contexts.
       max_batch_weight: optional. the maximum total weight of a batch.
@@ -234,6 +280,18 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
     self._env_vars = kwargs.get('env_vars', {})
     if min_batch_size is not None:
       self._batching_kwargs["min_batch_size"] = min_batch_size
+    # With element_size_fn and no max_batch_weight, BatchElements counts
+    # max_batch_size in element_size_fn units (e.g. characters), not prompts,
+    # so the default number of prompts does not apply.
+    sized_by_element_size_fn = (
+        element_size_fn is not None and max_batch_weight is None)
+    # A custom request_fn may send the whole batch in one request.
+    custom_request_fn = request_fn not in (
+        message_from_string, message_from_conversation)
+    skip_default = sized_by_element_size_fn or custom_request_fn
+    if max_batch_size is None and not skip_default:
+      max_batch_size = max(
+          min_batch_size or 0, _MAX_CONCURRENT_REQUESTS_PER_BATCH)
     if max_batch_size is not None:
       self._batching_kwargs["max_batch_size"] = max_batch_size
     if max_batch_duration_secs is not None:
@@ -260,13 +318,14 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
   def create_client(self) -> Anthropic:
     """Creates the Anthropic client used to send requests.
 
-    If api_key was provided at construction time, it is used directly.
-    Otherwise, the client will fall back to the ANTHROPIC_API_KEY
-    environment variable.
+    Sets ``max_retries=0`` so that Apache Beam's ``RemoteModelHandler`` retry
+    and client-side throttling mechanics are the only retry layer. If api_key
+    was provided at construction time, it is used directly. Otherwise, the
+    client will fall back to the ANTHROPIC_API_KEY environment variable.
     """
     if self.api_key:
-      return Anthropic(api_key=self.api_key)
-    return Anthropic()
+      return Anthropic(api_key=self.api_key, max_retries=0)
+    return Anthropic(max_retries=0)
 
   def request(
       self,

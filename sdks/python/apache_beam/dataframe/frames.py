@@ -1484,6 +1484,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           f"got {op!r}.")
 
     def compute_idx(s):
+      # pandas raises on an empty partition, and on an all-NA one for some
+      # dtypes (e.g. datetime). One NA row is enough for the final step to
+      # give the same result, for skipna=True and skipna=False.
+      if s.isna().all():
+        return s.iloc[:1]
       index = func(s, **kwargs)
       if pd.isna(index):
         return s
@@ -1639,9 +1644,21 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def var(self, axis, skipna, level, ddof, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.var(ddof=ddof))
+    self = self.dropna()  # pylint: disable=self-cls-assignment
+    return self._var(ddof)
 
+  def _nan_if_any_na(self, result):
+    """Returns NaN instead of the deferred scalar result if this Series has
+    any NaN, like pandas does for skipna=False. The moments computed for
+    var, skew and kurtosis skip NaN, so they can't give that themselves."""
+    return result.apply(
+        lambda result, has_na: float('nan') if has_na else result,
+        name='nan_if_any_na',
+        args=[self.isna().any()])
+
+  def _var(self, ddof=1, min_periods=None):
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
     # and
@@ -1650,22 +1667,30 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       n = len(x)
       m = x.std(ddof=0)**2 * n
       s = x.sum()
-      return pd.DataFrame(dict(m=[m], s=[s], n=[n]))
+      return pd.DataFrame(
+          dict(m=[m], s=[s], n=[n], min=[x.min()], max=[x.max()]))
 
     def combine_moments(data):
       m = s = n = 0.0
+      lo = hi = None
       for datum in data.itertuples():
         if datum.n == 0:
           continue
         elif n == 0:
           m, s, n = datum.m, datum.s, datum.n
+          lo, hi = datum.min, datum.max
         else:
           delta = s / n - datum.s / datum.n
           m += datum.m + delta**2 * n * datum.n / (n + datum.n)
           s += datum.s
           n += datum.n
-      if n <= ddof:
+          lo, hi = min(lo, datum.min), max(hi, datum.max)
+      if n <= ddof or n < (min_periods or 0):
         return float('nan')
+      elif lo == hi:
+        # Combining partitions can leave rounding error in m for a constant
+        # series, e.g. one of 0.1s, so return exactly 0.
+        return 0.0
       else:
         return m / (n - ddof)
 
@@ -1710,8 +1735,10 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def skew(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.skew())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
+
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
     # Note that we are calculating the unbias (sample) version of skew here.
@@ -1753,9 +1780,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       elif m2 == 0:
         return float(0)
       else:
-        return combined_n * math.sqrt(combined_n - 1) / (combined_n -
-                                                         2) * m3 / (
-                                                             m2**(3 / 2))
+        return n * math.sqrt(n - 1) / (n - 2) * m3 / (m2**(3 / 2))
 
     moments = expressions.ComputedExpression(
         'compute_moments',
@@ -1774,8 +1799,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
   @frame_base.populate_defaults(
       pd.Series, removed_args=["level"] if PD_VERSION >= (2, 0) else None)
   def kurtosis(self, axis, skipna, level, numeric_only, **kwargs):
-    if skipna is None or skipna:
-      self = self.dropna()  # pylint: disable=self-cls-assignment
+    if not (skipna is None or skipna):
+      return self._nan_if_any_na(self.kurtosis())
+    self = self.dropna()  # pylint: disable=self-cls-assignment
 
     # See the online, numerically stable formulae at
     # https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Higher-order_statistics
@@ -1827,12 +1853,9 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       elif m2 == 0:
         return float(0)
       else:
-        return (((combined_n + 1) * (combined_n) * (combined_n - 1)) /
-                ((combined_n - 2) *
-                 (combined_n - 3))) * (m4 /
-                                       (m2)**2) - ((3 * (combined_n - 1)**2) /
-                                                   ((combined_n - 2) *
-                                                    (combined_n - 3)))
+        return (((n + 1) * (n) * (n - 1)) /
+                ((n - 2) * (n - 3))) * (m4 / (m2)**2) - ((3 * (n - 1)**2) /
+                                                         ((n - 2) * (n - 3)))
 
     moments = expressions.ComputedExpression(
         'compute_moments',
@@ -1854,8 +1877,11 @@ class DeferredSeries(DeferredDataFrameOrSeries):
     std_x = self.std()
     std_y = other.std()
     cov = self._cov_aligned(other, min_periods)
+    # Like pandas, a series with no variance has a NaN correlation.
     return cov.apply(
-        lambda cov, std_x, std_y: cov / (std_x * std_y), args=[std_x, std_y])
+        lambda cov, std_x, std_y: cov / (std_x * std_y)
+        if std_x and std_y else float('nan'),
+        args=[std_x, std_y])
 
   @frame_base.with_docs_from(pd.Series)
   @frame_base.args_to_kwargs(pd.Series)
@@ -1891,7 +1917,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           sx += datum.sx
           sy += datum.sy
           n += datum.n
-      if n < max(2, ddof, min_periods or 0):
+      if n <= ddof or n < (min_periods or 0):
         return float('nan')
       else:
         return c / (n - ddof)
@@ -2076,14 +2102,50 @@ class DeferredSeries(DeferredDataFrameOrSeries):
           return result
 
       agg_kwargs = kwargs.copy()
+      final_proxy = None
       if ((_is_associative(base_func) or _is_liftable_with_sum(base_func)) and
           singleton_reason is None):
+
+        def to_series(s):
+          # Coerce to a Series, if the result is scalar we still want a
+          # Series so we can combine and do the final aggregation next.
+          return pd.Series(s.agg(func, *args, **kwargs))
+
+        if _check_str_or_np_builtin(base_func, ['min', 'max']):
+
+          def pre_aggregate(s):
+            # An empty partition has no min or max (pandas gives NaN, even
+            # with skipna=False), so it adds nothing to the final step.
+            if len(s) == 0:
+              return s
+            # Keep the dtype of the input. pd.Series() would turn the NaT or
+            # NA of an all-NA partition into datetime64 or object, which
+            # can't be combined with the other partitions.
+            result = s.agg(func, *args, **kwargs)
+            if isinstance(result, pd.Series):
+              return pd.Series(
+                  result.tolist(),
+                  index=result.index,
+                  name=result.name,
+                  dtype=s.dtype)
+            return pd.Series([result], dtype=s.dtype)
+
+          # pre_aggregate gives an empty Series for the (empty) proxy, keep
+          # the proxy that to_series gives instead.
+          intermediate_proxy = to_series(self._expr.proxy())
+          # min and max of the empty proxy give NaN, so compute the final
+          # proxy from a non-empty sample of the same dtype instead.
+          sample = _proxy_sample(self._expr.proxy())
+          if sample is not None:
+            final_proxy = sample.agg(func, *args, **kwargs)
+        else:
+          pre_aggregate = to_series
+          intermediate_proxy = None
+
         intermediate = expressions.ComputedExpression(
             f'pre_aggregate_{base_func}',
-            # Coerce to a Series, if the result is scalar we still want a Series
-            # so we can combine and do the final aggregation next.
-            lambda s: pd.Series(s.agg(func, *args, **kwargs)),
-            [self._expr],
+            pre_aggregate, [self._expr],
+            proxy=intermediate_proxy,
             requires_partition_by=partitionings.Arbitrary(),
             preserves_partition_by=partitionings.Singleton())
         allow_nonparallel_final = True
@@ -2108,6 +2170,7 @@ class DeferredSeries(DeferredDataFrameOrSeries):
             expressions.ComputedExpression(
                 f'post_aggregate_{base_func}',
                 lambda s: s.agg(agg_func, *args, **agg_kwargs), [intermediate],
+                proxy=final_proxy,
                 preserves_partition_by=partitionings.Singleton(),
                 requires_partition_by=partitionings.Singleton(
                     reason=singleton_reason)))
@@ -3082,16 +3145,22 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
       columns = list(proxy.columns)
       args = []
       arg_indices = []
+      for col in columns:
+        arg_indices.append((col, col))
+        args.append(self[col].dropna()._var(min_periods=min_periods))
       for col1, col2 in itertools.combinations(columns, 2):
         arg_indices.append((col1, col2))
         args.append(self[col1].corr(self[col2], method=method,
                                     min_periods=min_periods))
       def fill_matrix(*args):
         data = collections.defaultdict(dict)
-        for col in columns:
-          data[col][col] = 1.0
         for ix, (col1, col2) in enumerate(arg_indices):
-          data[col1][col2] = data[col2][col1] = args[ix]
+          if col1 == col2:
+            # The diagonal is NaN for a column with fewer than min_periods
+            # values or no variance, as in pandas.
+            data[col1][col1] = 1.0 if args[ix] > 0 else float('nan')
+          else:
+            data[col1][col2] = data[col2][col1] = args[ix]
         return pd.DataFrame(data, columns=columns, index=columns)
       with expressions.allow_non_parallel_operations(True):
         return frame_base.DeferredFrame.wrap(
@@ -3123,8 +3192,7 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     arg_indices = []
     for col in columns:
       arg_indices.append((col, col))
-      std = self[col].std(ddof)
-      args.append(std.apply(lambda x: x*x, 'square'))
+      args.append(self[col].dropna()._var(ddof, min_periods))
     for ix, col1 in enumerate(columns):
       for col2 in columns[ix+1:]:
         arg_indices.append((col1, col2))
@@ -4147,7 +4215,20 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     columns_dtype = self._expr.proxy().columns.dtype
 
     def compute_idx(df):
-      indexes = func(df, **kwargs).unique()
+      # pandas raises on an empty partition, and on an all-NA column for some
+      # dtypes (e.g. datetime). Reduce only the other columns. Each row passed
+      # on holds an NA for every all-NA column, which is enough for the final
+      # step to give the same result, for skipna=True and skipna=False.
+      all_na = df.isna().all()
+      if all_na.all():
+        return df.iloc[:1]
+      if all_na.any():
+        indexes = func(df.loc[:, ~all_na.to_numpy()], **kwargs).unique()
+      else:
+        indexes = func(df, **kwargs).unique()
+      if len(indexes) == 0:
+        # e.g. numeric_only=True and every numeric column is all-NA here.
+        return df.iloc[:1]
       if pd.isna(indexes).any():
         return df
       else:
@@ -4706,14 +4787,36 @@ def _unliftable_agg(meth):
 
     groupby_kwargs = self._kwargs
     project = _maybe_project_func(self._projection)
+
+    def grouped(df):
+      return project(
+          df.groupby(
+              level=list(range(df.index.nlevels)),
+              group_keys=group_keys,
+              **groupby_kwargs))
+
+    grouped_proxy = grouped(self._ungrouped.proxy())
+    proxy = getattr(grouped_proxy, agg_name)(**kwargs)
+    if agg_name == 'skew':
+      # pandas keeps the integer/bool dtype of an empty input, but the skew of
+      # integer/bool data is computed as float64.
+      if isinstance(proxy, pd.DataFrame):
+        proxy = proxy.astype({
+            col: 'float64'
+            for col, dtype in proxy.dtypes.items() if dtype.kind in 'iub'
+        })
+      elif proxy.dtype.kind in 'iub':
+        proxy = proxy.astype('float64')
+    elif agg_name == 'describe':
+      # pandas drops the names (and levels) of the group keys when describing
+      # an empty input.
+      proxy.index = grouped_proxy.size().index[:0]
+
     post_agg = expressions.ComputedExpression(
         agg_name,
-        lambda df: getattr(project(
-            df.groupby(level=list(range(df.index.nlevels)),
-                       group_keys=group_keys,
-                       **groupby_kwargs),
-        ), agg_name)(**kwargs),
+        lambda df: getattr(grouped(df), agg_name)(**kwargs),
         [self._ungrouped],
+        proxy=proxy,
         requires_partition_by=(partitionings.Singleton(reason=(
             "Aggregations grouped by a categorical column are not currently "
             "parallelizable (https://github.com/apache/beam/issues/21827)."
@@ -4743,6 +4846,17 @@ def _check_str_or_np_builtin(agg_func, func_list):
   return agg_func in func_list or (
       getattr(agg_func, '__name__', None) in func_list
       and agg_func.__module__ in ('numpy', 'builtins'))
+
+def _proxy_sample(proxy):
+  """Returns a one row Series with the dtype and name of the given Series
+  proxy, or None if the dtype has no obvious sample value (object and
+  categorical dtypes)."""
+  if proxy.dtype == object or isinstance(proxy.dtype, pd.CategoricalDtype):
+    return None
+  try:
+    return pd.Series([0], name=proxy.name).astype(proxy.dtype)
+  except (TypeError, ValueError):
+    return None
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """

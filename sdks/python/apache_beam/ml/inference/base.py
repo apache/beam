@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from abc import ABC
 from abc import abstractmethod
 from collections import OrderedDict
@@ -676,9 +677,10 @@ class _ModelHandlerManager:
     self._max_models = None
     # Process ids that have already contributed to _max_models
     self._incremented_process_ids: set[int] = set()
-    # Guards _max_models and _incremented_process_ids, since the shared
-    # manager serves calls from several processes on separate threads.
-    self._max_models_lock = threading.Lock()
+    # Guards the maps and counters below, since the shared manager serves calls
+    # from several processes on separate threads. Models are never loaded or
+    # released while holding it, so a slow load doesn't block other keys.
+    self._lock = threading.Lock()
     # Map keys to model handlers
     self._mh_map: dict[str, ModelHandler] = mh_map
     # Map keys to the last updated model path for that key
@@ -704,29 +706,48 @@ class _ModelHandlerManager:
     # is released. This needs to be unique between releasing/reacquiring th
     # model because otherwise the ProxyManager will try to reuse the model that
     # has been released and deleted.
-    if key in self._tag_map:
-      self._tag_map.move_to_end(key)
-      return _ModelLoadStats(self._tag_map[key], None, None)
-    else:
-      self._tag_map[key] = uuid.uuid4().hex
+    with self._lock:
+      if key in self._tag_map:
+        self._tag_map.move_to_end(key)
+        return _ModelLoadStats(self._tag_map[key], None, None)
 
-    tag = self._tag_map[key]
-    mh = self._mh_map[key]
+      mh = self._mh_map[key]
+      tag = uuid.uuid4().hex
+      # Reserve the tag before loading the model, so that a concurrent
+      # load(key) returns this tag and shares this model instead of loading
+      # another copy.
+      self._tag_map[key] = tag
 
-    if self._max_models is not None and self._max_models < len(self._tag_map):
-      # If we're about to exceed our LRU size, release the last used model.
-      tag_to_remove = self._tag_map.popitem(last=False)[1]
-      shared_handle, model_to_remove = self._proxy_map[tag_to_remove]
-      shared_handle.release(model_to_remove)
-      del self._proxy_map[tag_to_remove]
+      evicted = None
+      if (self._max_models is not None and
+          len(self._tag_map) > max(self._max_models, 1)):
+        # If we're about to exceed our LRU size, release the least recently
+        # used model. The new key is the most recently used one, so it is kept.
+        evicted = self._pop_proxy(self._tag_map.popitem(last=False)[1])
+    self._release_proxy(evicted)
 
     # Load the new model
     memory_before = _get_current_process_memory_in_bytes()
     start_time = _to_milliseconds(time.time_ns())
     shared_handle = multi_process_shared.MultiProcessShared(
         mh.load_model, tag=tag)
-    model_reference = shared_handle.acquire()
-    self._proxy_map[tag] = (shared_handle, model_reference)
+    try:
+      model_reference = shared_handle.acquire()
+    except BaseException:
+      # Forget the tag so that the next call loads the model again instead of
+      # returning a tag that has no model behind it.
+      with self._lock:
+        if self._tag_map.get(key) == tag:
+          del self._tag_map[key]
+      raise
+    with self._lock:
+      keep_model = self._tag_map.get(key) == tag
+      if keep_model:
+        self._proxy_map[tag] = (shared_handle, model_reference)
+    if not keep_model:
+      # The model was evicted or updated while it was loading, so don't keep
+      # a reference to it.
+      shared_handle.release(model_reference)
     memory_after = _get_current_process_memory_in_bytes()
     end_time = _to_milliseconds(time.time_ns())
 
@@ -745,7 +766,7 @@ class _ModelHandlerManager:
         only the first increment from each process is applied, since many
         copies of the model handler can share this manager within a process.
     """
-    with self._max_models_lock:
+    with self._lock:
       if process_id is not None:
         if process_id in self._incremented_process_ids:
           return
@@ -767,18 +788,33 @@ class _ModelHandlerManager:
         we will want to keep both the old and new models to serve different
         cohorts. In that case, the keys should be different.
     """
-    if self._key_to_last_update[key] == model_path:
-      return
-    self._key_to_last_update[key] = model_path
-    if key not in self._mh_map:
-      self._mh_map[key] = deepcopy(self._mh_map[previous_key])
-    self._mh_map[key].update_model_path(model_path)
-    if key in self._tag_map:
-      tag_to_remove = self._tag_map[key]
-      shared_handle, model_to_remove = self._proxy_map[tag_to_remove]
-      shared_handle.release(model_to_remove)
-      del self._tag_map[key]
-      del self._proxy_map[tag_to_remove]
+    with self._lock:
+      if self._key_to_last_update[key] == model_path:
+        return
+      self._key_to_last_update[key] = model_path
+      if key not in self._mh_map:
+        self._mh_map[key] = deepcopy(self._mh_map[previous_key])
+      self._mh_map[key].update_model_path(model_path)
+      old_model = None
+      if key in self._tag_map:
+        old_model = self._pop_proxy(self._tag_map.pop(key))
+    self._release_proxy(old_model)
+
+  def _pop_proxy(self, tag: str):
+    """Removes the model for a tag that was removed from _tag_map.
+
+    Must be called while holding self._lock. Returns the model to pass to
+    _release_proxy() once the lock is released, or None if there is none.
+    """
+    # A model that is still loading has no _proxy_map entry yet. load() releases
+    # it when it finishes, because its tag is no longer in _tag_map.
+    return self._proxy_map.pop(tag, None)
+
+  @staticmethod
+  def _release_proxy(proxy):
+    if proxy is not None:
+      shared_handle, model = proxy
+      shared_handle.release(model)
 
 
 # Use a dataclass instead of named tuple because NamedTuples and generics don't
@@ -1230,18 +1266,103 @@ class KeyedModelHandler(Generic[KeyT, ExampleT, PredictionT, ModelT],
       return self._unkeyed.should_skip_batching()
     return False
 
+  def set_environment_vars(self):
+    super().set_environment_vars()
+    if self._single_model:
+      return self._unkeyed.set_environment_vars()
+
   def should_garbage_collect_on_timeout(self) -> bool:
     if self._single_model:
       return self._unkeyed.should_garbage_collect_on_timeout()
     return False
 
 
+class _DelegatingModelHandler(Generic[ExampleT, PredictionT, ModelT],
+                              ModelHandler[ExampleT, PredictionT, ModelT]):
+  """A ModelHandler wrapper that forwards all hooks to an underlying handler.
+
+  Subclasses wrap a single underlying ``ModelHandler`` (stored as
+  ``self._base``) and override only the methods whose behavior they change, so
+  new hooks added to ``ModelHandler`` only need to be forwarded in one place.
+  """
+  def __init__(self, base: ModelHandler[Any, Any, ModelT]):
+    self._base = base
+    self._env_vars = getattr(base, '_env_vars', {})
+    self._model_identifier: Optional[str] = getattr(
+        base, '_model_identifier', None)
+
+  def load_model(self) -> ModelT:
+    return self._base.load_model()
+
+  def run_inference(
+      self,
+      batch: Sequence[Any],
+      model: ModelT,
+      inference_args: Optional[dict[str, Any]] = None) -> Iterable[Any]:
+    return self._base.run_inference(batch, model, inference_args)
+
+  def get_num_bytes(self, batch: Sequence[Any]) -> int:
+    return self._base.get_num_bytes(batch)
+
+  def get_metrics_namespace(self) -> str:
+    return self._base.get_metrics_namespace()
+
+  def get_resource_hints(self):
+    return self._base.get_resource_hints()
+
+  def batch_elements_kwargs(self):
+    return self._base.batch_elements_kwargs()
+
+  def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
+    return self._base.validate_inference_args(inference_args)
+
+  def update_model_path(self, model_path: Optional[str] = None):
+    return self._base.update_model_path(model_path=model_path)
+
+  def update_model_paths(
+      self,
+      model: ModelT,
+      model_paths: Optional[Union[str, list[KeyModelPathMapping]]] = None):
+    return self._base.update_model_paths(model, model_paths)
+
+  def set_model_identifier(self, model_identifier: str):
+    super().set_model_identifier(model_identifier)
+    return self._base.set_model_identifier(model_identifier)
+
+  def get_preprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
+    return self._base.get_preprocess_fns()
+
+  def get_postprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
+    return self._base.get_postprocess_fns()
+
+  def should_skip_batching(self) -> bool:
+    return self._base.should_skip_batching()
+
+  def set_environment_vars(self):
+    super().set_environment_vars()
+    return self._base.set_environment_vars()
+
+  def share_model_across_processes(self) -> bool:
+    return self._base.share_model_across_processes()
+
+  def model_copies(self) -> int:
+    return self._base.model_copies()
+
+  def override_metrics(self, metrics_namespace: str = '') -> bool:
+    return self._base.override_metrics(metrics_namespace)
+
+  def should_garbage_collect_on_timeout(self) -> bool:
+    return self._base.should_garbage_collect_on_timeout()
+
+
 class MaybeKeyedModelHandler(Generic[KeyT, ExampleT, PredictionT, ModelT],
-                             ModelHandler[Union[ExampleT, tuple[KeyT,
-                                                                ExampleT]],
-                                          Union[PredictionT,
-                                                tuple[KeyT, PredictionT]],
-                                          ModelT]):
+                             _DelegatingModelHandler[Union[ExampleT,
+                                                           tuple[KeyT,
+                                                                 ExampleT]],
+                                                     Union[PredictionT,
+                                                           tuple[KeyT,
+                                                                 PredictionT]],
+                                                     ModelT]):
   def __init__(self, unkeyed: ModelHandler[ExampleT, PredictionT, ModelT]):
     """A ModelHandler that takes examples that might have keys and returns
     predictions that might have keys.
@@ -1265,11 +1386,8 @@ class MaybeKeyedModelHandler(Generic[KeyT, ExampleT, PredictionT, ModelT],
           'postprocessing functions defined into a keyed model handler. All '
           'pre/postprocessing functions must be defined on the outer model'
           'handler.')
+    super().__init__(unkeyed)
     self._unkeyed = unkeyed
-    self._env_vars = getattr(unkeyed, '_env_vars', {})
-
-  def load_model(self) -> ModelT:
-    return self._unkeyed.load_model()
 
   def run_inference(
       self,
@@ -1303,135 +1421,34 @@ class MaybeKeyedModelHandler(Generic[KeyT, ExampleT, PredictionT, ModelT],
     else:
       return self._unkeyed.get_num_bytes(batch)  # type: ignore[arg-type]
 
-  def get_metrics_namespace(self) -> str:
-    return self._unkeyed.get_metrics_namespace()
-
-  def get_resource_hints(self):
-    return self._unkeyed.get_resource_hints()
-
   def batch_elements_kwargs(self):
     return _keyed_batch_elements_kwargs(
         self._unkeyed.batch_elements_kwargs(), maybe_keyed=True)
 
-  def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
-    return self._unkeyed.validate_inference_args(inference_args)
-
-  def update_model_path(self, model_path: Optional[str] = None):
-    return self._unkeyed.update_model_path(model_path=model_path)
-
-  def set_model_identifier(self, model_identifier: str):
-    super().set_model_identifier(model_identifier)
-    return self._unkeyed.set_model_identifier(model_identifier)
-
-  def get_preprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._unkeyed.get_preprocess_fns()
-
-  def get_postprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._unkeyed.get_postprocess_fns()
-
-  def should_skip_batching(self) -> bool:
-    return self._unkeyed.should_skip_batching()
-
-  def share_model_across_processes(self) -> bool:
-    return self._unkeyed.share_model_across_processes()
-
-  def model_copies(self) -> int:
-    return self._unkeyed.model_copies()
-
-  def update_model_paths(
-      self,
-      model: ModelT,
-      model_paths: Optional[Union[str, list[KeyModelPathMapping]]] = None):
-    return self._unkeyed.update_model_paths(model, model_paths)
-
-  def override_metrics(self, metrics_namespace: str = '') -> bool:
-    return self._unkeyed.override_metrics(metrics_namespace)
-
-  def should_garbage_collect_on_timeout(self) -> bool:
-    return self._unkeyed.should_garbage_collect_on_timeout()
-
 
 class _PrebatchedModelHandler(Generic[ExampleT, PredictionT, ModelT],
-                              ModelHandler[Sequence[ExampleT],
-                                           PredictionT,
-                                           ModelT]):
+                              _DelegatingModelHandler[Sequence[ExampleT],
+                                                      PredictionT,
+                                                      ModelT]):
   def __init__(self, base: ModelHandler[ExampleT, PredictionT, ModelT]):
     """A ModelHandler that skips batching in RunInference.
 
     Args:
       base: An implementation of the underlying model handler.
     """
-    self._base = base
-    self._env_vars = getattr(base, '_env_vars', {})
-
-  def load_model(self) -> ModelT:
-    return self._base.load_model()
-
-  def run_inference(
-      self,
-      batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]],
-      model: ModelT,
-      inference_args: Optional[dict[str, Any]] = None
-  ) -> Union[Iterable[PredictionT], Iterable[tuple[KeyT, PredictionT]]]:
-    return self._base.run_inference(batch, model, inference_args)
-
-  def get_num_bytes(
-      self, batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]]) -> int:
-    return self._base.get_num_bytes(batch)
-
-  def get_metrics_namespace(self) -> str:
-    return self._base.get_metrics_namespace()
-
-  def get_resource_hints(self):
-    return self._base.get_resource_hints()
-
-  def batch_elements_kwargs(self):
-    return self._base.batch_elements_kwargs()
-
-  def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
-    return self._base.validate_inference_args(inference_args)
-
-  def update_model_path(self, model_path: Optional[str] = None):
-    return self._base.update_model_path(model_path=model_path)
-
-  def set_model_identifier(self, model_identifier: str):
-    super().set_model_identifier(model_identifier)
-    return self._base.set_model_identifier(model_identifier)
-
-  def get_preprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._base.get_preprocess_fns()
+    super().__init__(base)
 
   def should_skip_batching(self) -> bool:
     return True
-
-  def share_model_across_processes(self) -> bool:
-    return self._base.share_model_across_processes()
-
-  def model_copies(self) -> int:
-    return self._base.model_copies()
-
-  def get_postprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._base.get_postprocess_fns()
-
-  def update_model_paths(
-      self,
-      model: ModelT,
-      model_paths: Optional[Union[str, list[KeyModelPathMapping]]] = None):
-    return self._base.update_model_paths(model, model_paths)
-
-  def override_metrics(self, metrics_namespace: str = '') -> bool:
-    return self._base.override_metrics(metrics_namespace)
-
-  def should_garbage_collect_on_timeout(self) -> bool:
-    return self._base.should_garbage_collect_on_timeout()
 
 
 class _PreProcessingModelHandler(Generic[ExampleT,
                                          PredictionT,
                                          ModelT,
                                          PreProcessT],
-                                 ModelHandler[PreProcessT, PredictionT,
-                                              ModelT]):
+                                 _DelegatingModelHandler[PreProcessT,
+                                                         PredictionT,
+                                                         ModelT]):
   def __init__(
       self,
       base: ModelHandler[ExampleT, PredictionT, ModelT],
@@ -1442,77 +1459,20 @@ class _PreProcessingModelHandler(Generic[ExampleT,
       base: An implementation of the underlying model handler.
       preprocess_fn: the preprocessing function to use.
     """
-    self._base = base
-    self._env_vars = getattr(base, '_env_vars', {})
+    super().__init__(base)
     self._preprocess_fn = preprocess_fn
-
-  def load_model(self) -> ModelT:
-    return self._base.load_model()
-
-  def run_inference(
-      self,
-      batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]],
-      model: ModelT,
-      inference_args: Optional[dict[str, Any]] = None
-  ) -> Union[Iterable[PredictionT], Iterable[tuple[KeyT, PredictionT]]]:
-    return self._base.run_inference(batch, model, inference_args)
-
-  def get_num_bytes(
-      self, batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]]) -> int:
-    return self._base.get_num_bytes(batch)
-
-  def get_metrics_namespace(self) -> str:
-    return self._base.get_metrics_namespace()
-
-  def get_resource_hints(self):
-    return self._base.get_resource_hints()
-
-  def batch_elements_kwargs(self):
-    return self._base.batch_elements_kwargs()
-
-  def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
-    return self._base.validate_inference_args(inference_args)
-
-  def update_model_path(self, model_path: Optional[str] = None):
-    return self._base.update_model_path(model_path=model_path)
-
-  def set_model_identifier(self, model_identifier: str):
-    super().set_model_identifier(model_identifier)
-    return self._base.set_model_identifier(model_identifier)
 
   def get_preprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
     return [self._preprocess_fn] + self._base.get_preprocess_fns()
-
-  def should_skip_batching(self) -> bool:
-    return self._base.should_skip_batching()
-
-  def share_model_across_processes(self) -> bool:
-    return self._base.share_model_across_processes()
-
-  def model_copies(self) -> int:
-    return self._base.model_copies()
-
-  def get_postprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._base.get_postprocess_fns()
-
-  def update_model_paths(
-      self,
-      model: ModelT,
-      model_paths: Optional[Union[str, list[KeyModelPathMapping]]] = None):
-    return self._base.update_model_paths(model, model_paths)
-
-  def override_metrics(self, metrics_namespace: str = '') -> bool:
-    return self._base.override_metrics(metrics_namespace)
-
-  def should_garbage_collect_on_timeout(self) -> bool:
-    return self._base.should_garbage_collect_on_timeout()
 
 
 class _PostProcessingModelHandler(Generic[ExampleT,
                                           PredictionT,
                                           ModelT,
                                           PostProcessT],
-                                  ModelHandler[ExampleT, PostProcessT, ModelT]):
+                                  _DelegatingModelHandler[ExampleT,
+                                                          PostProcessT,
+                                                          ModelT]):
   def __init__(
       self,
       base: ModelHandler[ExampleT, PredictionT, ModelT],
@@ -1523,70 +1483,11 @@ class _PostProcessingModelHandler(Generic[ExampleT,
       base: An implementation of the underlying model handler.
       postprocess_fn: the preprocessing function to use.
     """
-    self._base = base
-    self._env_vars = getattr(base, '_env_vars', {})
+    super().__init__(base)
     self._postprocess_fn = postprocess_fn
-
-  def load_model(self) -> ModelT:
-    return self._base.load_model()
-
-  def run_inference(
-      self,
-      batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]],
-      model: ModelT,
-      inference_args: Optional[dict[str, Any]] = None
-  ) -> Union[Iterable[PredictionT], Iterable[tuple[KeyT, PredictionT]]]:
-    return self._base.run_inference(batch, model, inference_args)
-
-  def get_num_bytes(
-      self, batch: Sequence[Union[ExampleT, tuple[KeyT, ExampleT]]]) -> int:
-    return self._base.get_num_bytes(batch)
-
-  def get_metrics_namespace(self) -> str:
-    return self._base.get_metrics_namespace()
-
-  def get_resource_hints(self):
-    return self._base.get_resource_hints()
-
-  def batch_elements_kwargs(self):
-    return self._base.batch_elements_kwargs()
-
-  def validate_inference_args(self, inference_args: Optional[dict[str, Any]]):
-    return self._base.validate_inference_args(inference_args)
-
-  def update_model_path(self, model_path: Optional[str] = None):
-    return self._base.update_model_path(model_path=model_path)
-
-  def set_model_identifier(self, model_identifier: str):
-    super().set_model_identifier(model_identifier)
-    return self._base.set_model_identifier(model_identifier)
-
-  def get_preprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
-    return self._base.get_preprocess_fns()
-
-  def should_skip_batching(self) -> bool:
-    return self._base.should_skip_batching()
-
-  def share_model_across_processes(self) -> bool:
-    return self._base.share_model_across_processes()
-
-  def model_copies(self) -> int:
-    return self._base.model_copies()
 
   def get_postprocess_fns(self) -> Iterable[Callable[[Any], Any]]:
     return self._base.get_postprocess_fns() + [self._postprocess_fn]
-
-  def update_model_paths(
-      self,
-      model: ModelT,
-      model_paths: Optional[Union[str, list[KeyModelPathMapping]]] = None):
-    return self._base.update_model_paths(model, model_paths)
-
-  def override_metrics(self, metrics_namespace: str = '') -> bool:
-    return self._base.override_metrics(metrics_namespace)
-
-  def should_garbage_collect_on_timeout(self) -> bool:
-    return self._base.should_garbage_collect_on_timeout()
 
 
 class OOMProtectedFn:
@@ -1615,11 +1516,8 @@ class OOMProtectedFn:
 
 def _is_multi_model_keyed_handler(model_handler: ModelHandler) -> bool:
   """Returns whether model_handler is a KeyedModelHandler with many models,
-  looking through any batching or pre/postprocessing wrappers."""
-  while isinstance(model_handler,
-                   (_PrebatchedModelHandler,
-                    _PreProcessingModelHandler,
-                    _PostProcessingModelHandler)):
+  looking through any delegating wrappers."""
+  while isinstance(model_handler, _DelegatingModelHandler):
     model_handler = model_handler._base
   return (
       isinstance(model_handler, KeyedModelHandler) and
@@ -2160,7 +2058,10 @@ def load_model_status(
   tag = f'{model_tag}_model_status'
   if share_across_processes:
     return multi_process_shared.MultiProcessShared(
-        lambda: _ModelStatus(True), tag=tag, always_proxy=True).acquire()
+        lambda: _ModelStatus(True),
+        tag=tag,
+        always_proxy=True,
+        spawn_process=True).acquire()
   return _model_statuses.setdefault(tag, _ModelStatus(False))
 
 
@@ -2187,6 +2088,17 @@ class _ProxyLoader:
         spawn_process=True).acquire()
     # Only return the tag to avoid pickling issues with the model itself.
     return unique_tag
+
+
+class _WeakRefableModelHolder():
+  """Holds a model that can't be weakly referenced, such as a dict or list.
+
+    shared.Shared caches objects through weak references, which several
+    built-in types don't support, so models of those types are cached inside
+    this holder instead.
+  """
+  def __init__(self, model: Any):
+    self.model = model
 
 
 class _SharedModelWrapper():
@@ -2224,7 +2136,8 @@ class _SharedModelWrapper():
       self.model_router = multi_process_shared.MultiProcessShared(
           lambda: _ModelRoutingStrategy(),
           tag=f'{model_tag}_counter',
-          always_proxy=True).acquire()
+          always_proxy=True,
+          spawn_process=True).acquire()
 
   def next_model(self):
     if self.use_model_manager:
@@ -2280,6 +2193,10 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
     """
     self._model_handler = model_handler
     self._shared_model_handle = shared.Shared()
+    # Strong reference to the object cached in _shared_model_handle, which is
+    # a _WeakRefableModelHolder rather than the model itself for models that
+    # can't be weakly referenced.
+    self._shared_model = None
     self._clock = clock
     self._model = None
     self._metrics_namespace = metrics_namespace
@@ -2344,15 +2261,35 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
           self._model_handler.load_model,
           metric_tag=self._model_tag)
     elif self._model_handler.share_model_across_processes():
+      if isinstance(side_input_model_path, str):
+        self._model_handler.update_model_path(side_input_model_path)
       models = []
       for copy_tag in _get_tags_for_copies(self._cur_tag,
                                            self._model_handler.model_copies()):
         models.append(
             multi_process_shared.MultiProcessShared(
-                load, tag=copy_tag, always_proxy=True).acquire())
+                self._model_handler.load_model,
+                tag=copy_tag,
+                always_proxy=True,
+                spawn_process=True).acquire())
       model_wrapper = _SharedModelWrapper(models, self._cur_tag)
     else:
-      model = self._shared_model_handle.acquire(load, tag=self._cur_tag)
+
+      def load_weakrefable():
+        model = load()
+        if model is None:
+          return None
+        try:
+          weakref.ref(model)
+        except TypeError:
+          return _WeakRefableModelHolder(model)
+        return model
+
+      self._shared_model = self._shared_model_handle.acquire(
+          load_weakrefable, tag=self._cur_tag)
+      model = self._shared_model
+      if isinstance(model, _WeakRefableModelHolder):
+        model = model.model
       model_wrapper = _SharedModelWrapper([model], self._cur_tag)
     # since shared_model_handle is shared across threads, the model path
     # might not get updated in the model handler
@@ -2419,7 +2356,8 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
         # ModelManager with MultiProcessShared returns the model tag
         unique_tag = model
         model = multi_process_shared.MultiProcessShared(
-            lambda: None, tag=model, always_proxy=True).acquire()
+            lambda: None, tag=model, always_proxy=True,
+            spawn_process=True).acquire()
       try:
         result_generator = (OOMProtectedFn(self._model_handler.run_inference))(
             batch, model, inference_args)
@@ -2498,8 +2436,8 @@ class _RunInferenceDoFn(beam.DoFn, Generic[ExampleT, PredictionT]):
       for unprefixed_tag in tags_to_gc:
         for tag in _get_tags_for_copies(unprefixed_tag,
                                         self._model_handler.model_copies()):
-          multi_process_shared.MultiProcessShared(lambda: None,
-                                                  tag).unsafe_hard_delete()
+          multi_process_shared.MultiProcessShared(
+              lambda: None, tag, spawn_process=True).unsafe_hard_delete()
       self._model_metadata.mark_tags_deleted(tags_to_gc)
 
 

@@ -18,14 +18,19 @@
 package org.apache.beam.runners.flink.translation.wrappers.streaming.state;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.SortedMap;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
 import org.apache.beam.runners.core.StateInternals;
@@ -38,7 +43,10 @@ import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.runners.flink.translation.types.CoderTypeSerializer;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.FlinkKeyUtils;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.InstantCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
+import org.apache.beam.sdk.coders.StructuredCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.CombiningState;
@@ -70,6 +78,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Immuta
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Range;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.TreeMultiset;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
@@ -81,12 +90,15 @@ import org.apache.flink.api.common.typeutils.TypeSerializerSchemaCompatibility;
 import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
 import org.apache.flink.api.common.typeutils.base.BooleanSerializer;
 import org.apache.flink.api.common.typeutils.base.StringSerializer;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.core.memory.DataInputView;
 import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.runtime.state.JavaSerializer;
 import org.apache.flink.runtime.state.KeyedStateBackend;
+import org.apache.flink.runtime.state.TestableKeyedStateBackend;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
+import org.apache.flink.runtime.state.heap.HeapKeyedStateBackend;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -170,6 +182,9 @@ public final class FlinkStateInternals<K> implements StateInternals {
   private final TreeMultiset<Long> watermarkHolds = TreeMultiset.create();
   // State to persist combined watermark holds for all keys of this partition
   private final MapStateDescriptor<String, Instant> watermarkHoldStateDescriptor;
+
+  /** Map/Set state IDs already checked for pre-StructuralKey heap savepoint migration. */
+  private final Set<String> migratedHeapMapStates = new HashSet<>();
 
   private final boolean fasterCopy;
 
@@ -274,6 +289,10 @@ public final class FlinkStateInternals<K> implements StateInternals {
       FlinkSetState<T2> setState =
           new FlinkSetState<>(
               flinkStateBackend, id, namespace, elemCoder, namespaceKeySerializer, fasterCopy);
+      if (setState.wrapStructuralKey && migratedHeapMapStates.add(id)) {
+        migrateLegacyHeapMapKeysIfNeeded(
+            flinkStateBackend, namespaceKeySerializer, setState.flinkStateDescriptor, elemCoder);
+      }
       collectGlobalWindowStateDescriptor(
           setState.flinkStateDescriptor, setState.namespace, namespaceKeySerializer);
       return setState;
@@ -294,6 +313,10 @@ public final class FlinkStateInternals<K> implements StateInternals {
               mapValueCoder,
               namespaceKeySerializer,
               fasterCopy);
+      if (mapState.wrapStructuralKey && migratedHeapMapStates.add(id)) {
+        migrateLegacyHeapMapKeysIfNeeded(
+            flinkStateBackend, namespaceKeySerializer, mapState.flinkStateDescriptor, mapKeyCoder);
+      }
       collectGlobalWindowStateDescriptor(
           mapState.flinkStateDescriptor, mapState.namespace, namespaceKeySerializer);
       return mapState;
@@ -620,18 +643,23 @@ public final class FlinkStateInternals<K> implements StateInternals {
 
     @Override
     public Iterable<TimestampedValue<T>> readRange(Instant minTimestamp, Instant limitTimestamp) {
-      return readAsMap().subMap(minTimestamp, limitTimestamp).values();
+      Range<Instant> range = Range.closedOpen(minTimestamp, limitTimestamp);
+      List<TimestampedValue<T>> values = readValues();
+      values.removeIf(value -> !range.contains(value.getTimestamp()));
+      values.sort(Comparator.comparing(TimestampedValue::getTimestamp));
+      return values;
     }
 
     @Override
     public void clearRange(Instant minTimestamp, Instant limitTimestamp) {
-      SortedMap<Instant, TimestampedValue<T>> sortedMap = readAsMap();
-      sortedMap.subMap(minTimestamp, limitTimestamp).clear();
+      Range<Instant> range = Range.closedOpen(minTimestamp, limitTimestamp);
+      List<TimestampedValue<T>> values = readValues();
+      values.removeIf(value -> range.contains(value.getTimestamp()));
       try {
         ListState<TimestampedValue<T>> partitionedState =
             flinkStateBackend.getPartitionedState(
                 namespace, namespaceSerializer, flinkStateDescriptor);
-        partitionedState.update(Lists.newArrayList(sortedMap.values()));
+        partitionedState.update(values);
       } catch (Exception e) {
         throw new RuntimeException("Error adding to bag state.", e);
       }
@@ -680,25 +708,21 @@ public final class FlinkStateInternals<K> implements StateInternals {
     @Override
     @Nullable
     public Iterable<TimestampedValue<T>> read() {
-      return readAsMap().values();
+      List<TimestampedValue<T>> values = readValues();
+      values.sort(Comparator.comparing(TimestampedValue::getTimestamp));
+      return values;
     }
 
-    private SortedMap<Instant, TimestampedValue<T>> readAsMap() {
-      Iterable<TimestampedValue<T>> listValues;
+    private List<TimestampedValue<T>> readValues() {
       try {
         ListState<TimestampedValue<T>> partitionedState =
             flinkStateBackend.getPartitionedState(
                 namespace, namespaceSerializer, flinkStateDescriptor);
-        listValues = MoreObjects.firstNonNull(partitionedState.get(), Collections.emptyList());
+        return Lists.newArrayList(
+            MoreObjects.firstNonNull(partitionedState.get(), Collections.emptyList()));
       } catch (Exception e) {
         throw new RuntimeException("Error reading state.", e);
       }
-
-      SortedMap<Instant, TimestampedValue<T>> sortedMap = Maps.newTreeMap();
-      for (TimestampedValue<T> value : listValues) {
-        sortedMap.put(value.getTimestamp(), value);
-      }
-      return sortedMap;
     }
 
     @Override
@@ -1309,11 +1333,214 @@ public final class FlinkStateInternals<K> implements StateInternals {
     }
   }
 
+  /**
+   * Whether keys of {@code coder} must be wrapped in {@link StructuralKey} before being stored in a
+   * Flink {@link org.apache.flink.api.common.state.MapState}.
+   *
+   * <p>Heap and batch keyed state backends back {@code MapState} with a Java {@link Map}, which
+   * compares keys by {@link Object#equals}, and both heap ({@code CopyOnWriteStateMap}) and RocksDB
+   * reject {@code null} keys. Coders that are {@link Coder#consistentWithEquals()} and cannot
+   * encode {@code null} (i.e. not {@link NullableCoder}) store raw keys directly.
+   */
+  private static boolean usesStructuralKey(Coder<?> coder) {
+    return !coder.consistentWithEquals() || coder instanceof NullableCoder;
+  }
+
+  private static <KeyT, ValueT> MapStateDescriptor<Object, ValueT> createMapStateDescriptor(
+      String stateId,
+      Coder<KeyT> keyCoder,
+      TypeSerializer<ValueT> valueSerializer,
+      boolean fasterCopy) {
+    Coder<?> stateKeyCoder =
+        usesStructuralKey(keyCoder) ? new StructuralKeyCoder<>(keyCoder) : keyCoder;
+    @SuppressWarnings("unchecked")
+    TypeSerializer<Object> keySerializer =
+        (TypeSerializer<Object>) new CoderTypeSerializer<>(stateKeyCoder, fasterCopy);
+    return new MapStateDescriptor<>(stateId, keySerializer, valueSerializer);
+  }
+
+  private static boolean isHeapKeyedStateBackend(KeyedStateBackend<?> backend) {
+    KeyedStateBackend<?> delegated =
+        backend instanceof TestableKeyedStateBackend
+            ? ((TestableKeyedStateBackend<?>) backend).getDelegatedKeyedStateBackend(true)
+            : backend;
+    return delegated instanceof HeapKeyedStateBackend;
+  }
+
+  /**
+   * Re-wraps raw {@code KeyT} entries restored from a pre-{@link StructuralKey} heap savepoint.
+   *
+   * <p>Note: {@code UnversionedTypeSerializerSnapshot.resolveSchemaCompatibility} must remain
+   * {@code compatibleAsIs()} rather than {@code compatibleAfterMigration()} because {@code
+   * RocksDBKeyedStateBackend.migrateStateValues} rejects key-serializer migration on {@code
+   * MapState} with {@code StateMigrationException} (RocksDB wire bytes already match), while {@code
+   * HeapKeyedStateBackend} deserializes snapshot entries via the old {@code restoreSerializer()}
+   * during {@code initializeState} and skips in-memory migration unless TTL changed.
+   */
+  private static <KeyT, ValueT> void migrateLegacyHeapMapKeysIfNeeded(
+      KeyedStateBackend<FlinkKey> flinkStateBackend,
+      FlinkStateNamespaceKeySerializer namespaceSerializer,
+      MapStateDescriptor<Object, ValueT> stateDescriptor,
+      Coder<KeyT> keyCoder) {
+    if (!usesStructuralKey(keyCoder) || !isHeapKeyedStateBackend(flinkStateBackend)) {
+      return;
+    }
+    try {
+      FlinkKey previousKey = flinkStateBackend.getCurrentKey();
+      try {
+        if (!hasLegacyRawKeys(flinkStateBackend, namespaceSerializer, stateDescriptor)) {
+          return;
+        }
+        List<Tuple2<FlinkKey, StateNamespace>> keysAndNamespaces;
+        try (Stream<Tuple2<FlinkKey, StateNamespace>> stream =
+            flinkStateBackend.getKeysAndNamespaces(stateDescriptor.getName())) {
+          keysAndNamespaces = stream.collect(Collectors.toList());
+        }
+        for (Tuple2<FlinkKey, StateNamespace> keyAndNamespace : keysAndNamespaces) {
+          flinkStateBackend.setCurrentKey(keyAndNamespace.f0);
+          org.apache.flink.api.common.state.MapState<Object, ValueT> state =
+              flinkStateBackend.getPartitionedState(
+                  keyAndNamespace.f1, namespaceSerializer, stateDescriptor);
+          Iterator<Object> keyIt = state.keys().iterator();
+          if (!keyIt.hasNext() || keyIt.next() instanceof StructuralKey) {
+            continue;
+          }
+          Map<Object, ValueT> migrated = new HashMap<>();
+          for (Map.Entry<Object, ValueT> entry : state.entries()) {
+            @SuppressWarnings("unchecked")
+            KeyT rawKey = (KeyT) entry.getKey();
+            migrated.put(new StructuralKey<>(keyCoder, rawKey), entry.getValue());
+          }
+          state.clear();
+          state.putAll(migrated);
+        }
+      } finally {
+        if (previousKey != null) {
+          flinkStateBackend.setCurrentKey(previousKey);
+        }
+      }
+    } catch (Exception e) {
+      throw new RuntimeException("Failed to migrate legacy heap MapState keys.", e);
+    }
+  }
+
+  private static <ValueT> boolean hasLegacyRawKeys(
+      KeyedStateBackend<FlinkKey> flinkStateBackend,
+      FlinkStateNamespaceKeySerializer namespaceSerializer,
+      MapStateDescriptor<Object, ValueT> stateDescriptor)
+      throws Exception {
+    try (Stream<Tuple2<FlinkKey, StateNamespace>> stream =
+        flinkStateBackend.getKeysAndNamespaces(stateDescriptor.getName())) {
+      Iterator<Tuple2<FlinkKey, StateNamespace>> it = stream.iterator();
+      while (it.hasNext()) {
+        Tuple2<FlinkKey, StateNamespace> keyAndNamespace = it.next();
+        flinkStateBackend.setCurrentKey(keyAndNamespace.f0);
+        org.apache.flink.api.common.state.MapState<Object, ValueT> state =
+            flinkStateBackend.getPartitionedState(
+                keyAndNamespace.f1, namespaceSerializer, stateDescriptor);
+        Iterator<Object> keyIt = state.keys().iterator();
+        if (keyIt.hasNext()) {
+          return !(keyIt.next() instanceof StructuralKey);
+        }
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Wraps a key together with its {@link Coder#structuralValue} so Flink's in-memory {@code
+   * MapState} implementations compare keys by encoded equality (and accept {@code null} keys) while
+   * still retaining the original {@code KeyT} for {@code keys()} and {@code entries()}.
+   */
+  private static final class StructuralKey<K> {
+    private final Coder<K> coder;
+    private final @Nullable K key;
+    private @Nullable Object structuralValue;
+    private boolean structuralValueComputed;
+
+    StructuralKey(Coder<K> coder, @Nullable K key) {
+      this.coder = coder;
+      this.key = key;
+    }
+
+    @Nullable K key() {
+      return key;
+    }
+
+    private @Nullable Object structuralValue() {
+      if (!structuralValueComputed) {
+        structuralValue = coder.structuralValue(key);
+        structuralValueComputed = true;
+      }
+      return structuralValue;
+    }
+
+    @Override
+    public boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof StructuralKey)) {
+        return false;
+      }
+      StructuralKey<?> that = (StructuralKey<?>) o;
+      return Objects.equals(structuralValue(), that.structuralValue());
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hashCode(structuralValue());
+    }
+  }
+
+  private static final class StructuralKeyCoder<K> extends StructuredCoder<StructuralKey<K>> {
+    private static final long serialVersionUID = 1L;
+
+    private final Coder<K> keyCoder;
+
+    StructuralKeyCoder(Coder<K> keyCoder) {
+      this.keyCoder = keyCoder;
+    }
+
+    @Override
+    public void encode(StructuralKey<K> value, OutputStream outStream)
+        throws CoderException, IOException {
+      keyCoder.encode(value.key(), outStream);
+    }
+
+    @Override
+    public StructuralKey<K> decode(InputStream inStream) throws CoderException, IOException {
+      return new StructuralKey<>(keyCoder, keyCoder.decode(inStream));
+    }
+
+    @Override
+    public List<? extends Coder<?>> getCoderArguments() {
+      return Collections.singletonList(keyCoder);
+    }
+
+    @Override
+    public void verifyDeterministic() throws NonDeterministicException {
+      keyCoder.verifyDeterministic();
+    }
+
+    @Override
+    public boolean consistentWithEquals() {
+      return true;
+    }
+
+    @Override
+    public Object structuralValue(StructuralKey<K> value) {
+      return value;
+    }
+  }
+
   private static class FlinkMapState<KeyT, ValueT> implements MapState<KeyT, ValueT> {
 
     private final StateNamespace namespace;
     private final String stateId;
-    private final MapStateDescriptor<KeyT, ValueT> flinkStateDescriptor;
+    private final Coder<KeyT> mapKeyCoder;
+    private final boolean wrapStructuralKey;
+    private final MapStateDescriptor<Object, ValueT> flinkStateDescriptor;
     private final KeyedStateBackend<FlinkKey> flinkStateBackend;
     private final FlinkStateNamespaceKeySerializer namespaceSerializer;
 
@@ -1327,13 +1554,27 @@ public final class FlinkStateInternals<K> implements StateInternals {
         boolean fasterCopy) {
       this.namespace = namespace;
       this.stateId = stateId;
+      this.mapKeyCoder = mapKeyCoder;
+      this.wrapStructuralKey = usesStructuralKey(mapKeyCoder);
       this.flinkStateBackend = flinkStateBackend;
       this.flinkStateDescriptor =
-          new MapStateDescriptor<>(
+          createMapStateDescriptor(
               stateId,
-              new CoderTypeSerializer<>(mapKeyCoder, fasterCopy),
-              new CoderTypeSerializer<>(mapValueCoder, fasterCopy));
+              mapKeyCoder,
+              new CoderTypeSerializer<>(mapValueCoder, fasterCopy),
+              fasterCopy);
       this.namespaceSerializer = namespaceSerializer;
+    }
+
+    private Object toStateKey(KeyT key) {
+      return wrapStructuralKey ? new StructuralKey<>(mapKeyCoder, key) : key;
+    }
+
+    @SuppressWarnings("unchecked")
+    private KeyT fromStateKey(Object stateKey) {
+      return stateKey instanceof StructuralKey
+          ? ((StructuralKey<KeyT>) stateKey).key()
+          : (KeyT) stateKey;
     }
 
     @Override
@@ -1351,7 +1592,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
             ValueT value =
                 flinkStateBackend
                     .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-                    .get(key);
+                    .get(toStateKey(key));
             return (value != null) ? value : defaultValue;
           } catch (Exception e) {
             throw new RuntimeException("Error get from state.", e);
@@ -1370,7 +1611,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
       try {
         flinkStateBackend
             .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-            .put(key, value);
+            .put(toStateKey(key), value);
       } catch (Exception e) {
         throw new RuntimeException("Error put kv to state.", e);
       }
@@ -1380,15 +1621,14 @@ public final class FlinkStateInternals<K> implements StateInternals {
     public ReadableState<ValueT> computeIfAbsent(
         final KeyT key, Function<? super KeyT, ? extends ValueT> mappingFunction) {
       try {
-        ValueT current =
-            flinkStateBackend
-                .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-                .get(key);
+        Object stateKey = toStateKey(key);
+        org.apache.flink.api.common.state.MapState<Object, ValueT> state =
+            flinkStateBackend.getPartitionedState(
+                namespace, namespaceSerializer, flinkStateDescriptor);
+        ValueT current = state.get(stateKey);
 
         if (current == null) {
-          flinkStateBackend
-              .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-              .put(key, mappingFunction.apply(key));
+          state.put(stateKey, mappingFunction.apply(key));
         }
         return ReadableStates.immediate(current);
       } catch (Exception e) {
@@ -1401,7 +1641,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
       try {
         flinkStateBackend
             .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-            .remove(key);
+            .remove(toStateKey(key));
       } catch (Exception e) {
         throw new RuntimeException("Error remove map state key.", e);
       }
@@ -1413,11 +1653,18 @@ public final class FlinkStateInternals<K> implements StateInternals {
         @Override
         public Iterable<KeyT> read() {
           try {
-            Iterable<KeyT> result =
+            Iterable<Object> result =
                 flinkStateBackend
                     .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
                     .keys();
-            return result != null ? ImmutableList.copyOf(result) : Collections.emptyList();
+            if (result == null) {
+              return Collections.emptyList();
+            }
+            List<KeyT> unwrapped = Lists.newArrayList();
+            for (Object stateKey : result) {
+              unwrapped.add(fromStateKey(stateKey));
+            }
+            return Collections.unmodifiableList(unwrapped);
           } catch (Exception e) {
             throw new RuntimeException("Error get map state keys.", e);
           }
@@ -1459,11 +1706,18 @@ public final class FlinkStateInternals<K> implements StateInternals {
         @Override
         public Iterable<Map.Entry<KeyT, ValueT>> read() {
           try {
-            Iterable<Map.Entry<KeyT, ValueT>> result =
+            Iterable<Map.Entry<Object, ValueT>> result =
                 flinkStateBackend
                     .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
                     .entries();
-            return result != null ? ImmutableList.copyOf(result) : Collections.emptyList();
+            if (result == null) {
+              return Collections.emptyList();
+            }
+            List<Map.Entry<KeyT, ValueT>> unwrapped = Lists.newArrayList();
+            for (Map.Entry<Object, ValueT> entry : result) {
+              unwrapped.add(Maps.immutableEntry(fromStateKey(entry.getKey()), entry.getValue()));
+            }
+            return Collections.unmodifiableList(unwrapped);
           } catch (Exception e) {
             throw new RuntimeException("Error get map state entries.", e);
           }
@@ -1532,7 +1786,9 @@ public final class FlinkStateInternals<K> implements StateInternals {
 
     private final StateNamespace namespace;
     private final String stateId;
-    private final MapStateDescriptor<T, Boolean> flinkStateDescriptor;
+    private final Coder<T> coder;
+    private final boolean wrapStructuralKey;
+    private final MapStateDescriptor<Object, Boolean> flinkStateDescriptor;
     private final KeyedStateBackend<FlinkKey> flinkStateBackend;
     private final FlinkStateNamespaceKeySerializer namespaceSerializer;
 
@@ -1545,11 +1801,21 @@ public final class FlinkStateInternals<K> implements StateInternals {
         boolean fasterCopy) {
       this.namespace = namespace;
       this.stateId = stateId;
+      this.coder = coder;
+      this.wrapStructuralKey = usesStructuralKey(coder);
       this.flinkStateBackend = flinkStateBackend;
       this.flinkStateDescriptor =
-          new MapStateDescriptor<>(
-              stateId, new CoderTypeSerializer<>(coder, fasterCopy), BooleanSerializer.INSTANCE);
+          createMapStateDescriptor(stateId, coder, BooleanSerializer.INSTANCE, fasterCopy);
       this.namespaceSerializer = namespaceSerializer;
+    }
+
+    private Object toStateKey(T value) {
+      return wrapStructuralKey ? new StructuralKey<>(coder, value) : value;
+    }
+
+    @SuppressWarnings("unchecked")
+    private T fromStateKey(Object stateKey) {
+      return stateKey instanceof StructuralKey ? ((StructuralKey<T>) stateKey).key() : (T) stateKey;
     }
 
     @Override
@@ -1558,7 +1824,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
         Boolean result =
             flinkStateBackend
                 .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-                .get(t);
+                .get(toStateKey(t));
         return ReadableStates.immediate(result != null && result);
       } catch (Exception e) {
         throw new RuntimeException("Error contains value from state.", e);
@@ -1568,12 +1834,13 @@ public final class FlinkStateInternals<K> implements StateInternals {
     @Override
     public ReadableState<Boolean> addIfAbsent(final T t) {
       try {
-        org.apache.flink.api.common.state.MapState<T, Boolean> state =
+        Object stateKey = toStateKey(t);
+        org.apache.flink.api.common.state.MapState<Object, Boolean> state =
             flinkStateBackend.getPartitionedState(
                 namespace, namespaceSerializer, flinkStateDescriptor);
-        boolean alreadyContained = state.contains(t);
+        boolean alreadyContained = state.contains(stateKey);
         if (!alreadyContained) {
-          state.put(t, true);
+          state.put(stateKey, true);
         }
         return ReadableStates.immediate(!alreadyContained);
       } catch (Exception e) {
@@ -1586,7 +1853,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
       try {
         flinkStateBackend
             .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-            .remove(t);
+            .remove(toStateKey(t));
       } catch (Exception e) {
         throw new RuntimeException("Error remove value to state.", e);
       }
@@ -1602,7 +1869,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
       try {
         flinkStateBackend
             .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
-            .put(value, true);
+            .put(toStateKey(value), true);
       } catch (Exception e) {
         throw new RuntimeException("Error add value to state.", e);
       }
@@ -1614,7 +1881,7 @@ public final class FlinkStateInternals<K> implements StateInternals {
         @Override
         public Boolean read() {
           try {
-            Iterable<T> result =
+            Iterable<Object> result =
                 flinkStateBackend
                     .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
                     .keys();
@@ -1634,11 +1901,18 @@ public final class FlinkStateInternals<K> implements StateInternals {
     @Override
     public Iterable<T> read() {
       try {
-        Iterable<T> result =
+        Iterable<Object> result =
             flinkStateBackend
                 .getPartitionedState(namespace, namespaceSerializer, flinkStateDescriptor)
                 .keys();
-        return result != null ? ImmutableList.copyOf(result) : Collections.emptyList();
+        if (result == null) {
+          return Collections.emptyList();
+        }
+        List<T> unwrapped = Lists.newArrayList();
+        for (Object stateKey : result) {
+          unwrapped.add(fromStateKey(stateKey));
+        }
+        return Collections.unmodifiableList(unwrapped);
       } catch (Exception e) {
         throw new RuntimeException("Error read from state.", e);
       }
@@ -1745,10 +2019,11 @@ public final class FlinkStateInternals<K> implements StateInternals {
     @Override
     public <T> SetState<T> bindSet(String id, StateSpec<SetState<T>> spec, Coder<T> elemCoder) {
       try {
-        keyedStateBackend.getOrCreateKeyedState(
-            namespaceSerializer,
-            new MapStateDescriptor<>(
-                id, new CoderTypeSerializer<>(elemCoder, fasterCopy), BooleanSerializer.INSTANCE));
+        MapStateDescriptor<Object, Boolean> descriptor =
+            createMapStateDescriptor(id, elemCoder, BooleanSerializer.INSTANCE, fasterCopy);
+        keyedStateBackend.getOrCreateKeyedState(namespaceSerializer, descriptor);
+        migrateLegacyHeapMapKeysIfNeeded(
+            keyedStateBackend, namespaceSerializer, descriptor, elemCoder);
       } catch (Exception e) {
         throw new RuntimeException(e);
       }
@@ -1762,12 +2037,12 @@ public final class FlinkStateInternals<K> implements StateInternals {
         Coder<KeyT> mapKeyCoder,
         Coder<ValueT> mapValueCoder) {
       try {
-        keyedStateBackend.getOrCreateKeyedState(
-            namespaceSerializer,
-            new MapStateDescriptor<>(
-                id,
-                new CoderTypeSerializer<>(mapKeyCoder, fasterCopy),
-                new CoderTypeSerializer<>(mapValueCoder, fasterCopy)));
+        MapStateDescriptor<Object, ValueT> descriptor =
+            createMapStateDescriptor(
+                id, mapKeyCoder, new CoderTypeSerializer<>(mapValueCoder, fasterCopy), fasterCopy);
+        keyedStateBackend.getOrCreateKeyedState(namespaceSerializer, descriptor);
+        migrateLegacyHeapMapKeysIfNeeded(
+            keyedStateBackend, namespaceSerializer, descriptor, mapKeyCoder);
       } catch (Exception e) {
         throw new RuntimeException(e);
       }

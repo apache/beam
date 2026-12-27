@@ -193,7 +193,8 @@ public class QueryablePipeline {
         network.addEdge(transformNode, producedNode, new PerElementEdge());
         checkArgument(
             network.inDegree(producedNode) == 1,
-            "A %s should have exactly one producing %s, but found %s:\nPCollection:\n%s\nProducers:\n%s",
+            "A %s should have exactly one producing %s, but found %s:\n"
+                + "PCollection:\n%s\nProducers:\n%s",
             PipelineNode.PCollectionNode.class.getSimpleName(),
             PipelineNode.PTransformNode.class.getSimpleName(),
             network.predecessors(producedNode).size(),

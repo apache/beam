@@ -61,8 +61,9 @@ public class SplittableParDoExpander {
    * <pre>{@code
    * sideInputA ---------\---------------------\--------------------------\
    * sideInputB ---------V---------------------V--------------------------V
-   * mainInput ---> PairWithRestricton --> SplitAndSize --> ProcessSizedElementsAndRestriction --> outputA
-   *                                                                                           \-> outputB
+   * mainInput ---> PairWithRestricton --> SplitAndSize
+   *     --> ProcessSizedElementsAndRestriction --> outputA
+   *                                            \-> outputB
    * }</pre>
    *
    * <p>Specifically this transform ensures that initial splitting is performed and that the sizing
@@ -87,8 +88,9 @@ public class SplittableParDoExpander {
    * <pre>{@code
    * sideInputA ---------\---------------------\----------------------\--------------------------\
    * sideInputB ---------V---------------------V----------------------V--------------------------V
-   * mainInput ---> PairWithRestriction --> SplitAndSize --> TruncateAndSize --> ProcessSizedElementsAndRestriction --> outputA
-   *                                                                                                                \-> outputB
+   * mainInput ---> PairWithRestriction --> SplitAndSize --> TruncateAndSize
+   *     --> ProcessSizedElementsAndRestriction --> outputA
+   *                                            \-> outputB
    * }</pre>
    *
    * .

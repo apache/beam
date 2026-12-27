@@ -26,6 +26,7 @@ import java.math.MathContext;
 import org.apache.beam.sdk.io.range.OffsetRange;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.HasProgress;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedLong;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -139,29 +140,12 @@ public class OffsetRangeTracker extends RestrictionTracker<OffsetRange, Long>
 
   @Override
   public Progress getProgress() {
-    // If we have never attempted an offset, we return the length of the entire range as work
-    // remaining.
-    // Convert to BigDecimal in computation to prevent overflow, which may result in loss of
-    // precision.
-    if (lastAttemptedOffset == null) {
-      return Progress.from(
-          0,
-          BigDecimal.valueOf(range.getTo())
-              .subtract(BigDecimal.valueOf(range.getFrom()), MathContext.DECIMAL128)
-              .doubleValue());
-    }
-
-    // Compute the amount of work remaining from where we are to where we are attempting to get to
-    // with a minimum of zero in case we have claimed beyond the end of the range.
-    BigDecimal workRemaining =
-        BigDecimal.valueOf(range.getTo())
-            .subtract(BigDecimal.valueOf(lastAttemptedOffset), MathContext.DECIMAL128)
-            .max(BigDecimal.ZERO);
-    BigDecimal totalWork =
-        BigDecimal.valueOf(range.getTo())
-            .subtract(BigDecimal.valueOf(range.getFrom()), MathContext.DECIMAL128);
+    final long completedEnd =
+        lastAttemptedOffset == null
+            ? range.getFrom()
+            : Math.min(lastAttemptedOffset, range.getTo());
     return Progress.from(
-        totalWork.subtract(workRemaining, MathContext.DECIMAL128).doubleValue(),
-        workRemaining.doubleValue());
+        UnsignedLong.fromLongBits(completedEnd - range.getFrom()).doubleValue(),
+        UnsignedLong.fromLongBits(range.getTo() - completedEnd).doubleValue());
   }
 }

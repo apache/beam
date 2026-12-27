@@ -227,7 +227,6 @@ public class ActiveWorkStateTest {
 
     activeWorkState.activateWorkForKey(workToBeCompleted);
     activeWorkState.activateWorkForKey(nextWork);
-    activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
 
     Optional<ExecutableWork> nextWorkOpt =
         activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
@@ -240,6 +239,49 @@ public class ActiveWorkStateTest {
 
     assertFalse(endOfWorkQueue.isPresent());
     assertFalse(readOnlyActiveWork.containsKey(shardedKey.shardingKey()));
+  }
+
+  @Test
+  public void testCompleteWorkAndGetNextWorkForKey_doesNotReturnWorkOnTokenMismatch() {
+    ShardedKey shardedKey = shardedKey("someKey", 1L);
+
+    ExecutableWork workToBeCompleted = createWork(createWorkItem(1L, 1L, shardedKey));
+    ExecutableWork nextWork = createWork(createWorkItem(2L, 2L, shardedKey));
+
+    activeWorkState.activateWorkForKey(workToBeCompleted);
+    activeWorkState.activateWorkForKey(nextWork);
+
+    Optional<ExecutableWork> firstNextWork =
+        activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
+    assertTrue(firstNextWork.isPresent());
+    assertSame(nextWork, firstNextWork.get());
+
+    // Duplicate/stale completion for workToBeCompleted must not reschedule currently active
+    // nextWork.
+    Optional<ExecutableWork> mismatchedCompletion =
+        activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, workToBeCompleted.id());
+    assertFalse(mismatchedCompletion.isPresent());
+    assertEquals(nextWork, firstValue(readOnlyActiveWork.get(shardedKey.shardingKey())));
+
+    Optional<ExecutableWork> endOfWorkQueue =
+        activeWorkState.completeWorkAndGetNextWorkForKey(shardedKey, nextWork.id());
+    assertFalse(endOfWorkQueue.isPresent());
+    assertFalse(readOnlyActiveWork.containsKey(shardedKey.shardingKey()));
+  }
+
+  @Test
+  public void testCompleteWorkAndGetNextWorkForKey_emptyWorkQueueIsRemoved() {
+    ShardedKey shardedKey = shardedKey("someKey", 1L);
+    Map<Long, LinkedHashMap<WorkId, ExecutableWork>> activeWorkMap = new HashMap<>();
+    activeWorkMap.put(shardedKey.shardingKey(), new LinkedHashMap<>());
+    ActiveWorkState stateWithEmptyQueue =
+        ActiveWorkState.forTesting(activeWorkMap, computationStateCache);
+
+    Optional<ExecutableWork> nextWork =
+        stateWithEmptyQueue.completeWorkAndGetNextWorkForKey(shardedKey, workId(1L, 1L));
+
+    assertFalse(nextWork.isPresent());
+    assertFalse(activeWorkMap.containsKey(shardedKey.shardingKey()));
   }
 
   @Test

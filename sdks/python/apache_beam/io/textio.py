@@ -833,7 +833,11 @@ class ReadFromTextWithFilename(ReadFromText):
 
 class WriteToText(PTransform):
   """A :class:`~apache_beam.transforms.ptransform.PTransform` for writing to
-  text files."""
+  text files.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
+  """
   def __init__(
       self,
       file_path_prefix: str,
@@ -1104,6 +1108,11 @@ try:
       kwargs['file_naming'] = file_naming
     if lines is None:
       lines = orient == 'records'
+    # pandas defaults to double_precision=10, which silently rounds floats to
+    # 10 decimal places. Use pandas' maximum (15) unless the caller overrides
+    # it. Floats that need 16-17 significant digits to round-trip exactly may
+    # still be rounded.
+    kwargs.setdefault('double_precision', 15)
     return 'WriteToJson' >> WriteViaPandas(
         'json', path, orient=orient, lines=lines, **kwargs)
 

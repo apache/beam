@@ -296,7 +296,7 @@ public class SparkSessionFactory {
       kryo.register(MapCoder.class);
       kryo.register(NullableCoder.class);
       kryo.register(RowCoder.class);
-      kryo.register(SerializableCoder.class);
+      kryo.register(SerializableCoder.class, new JavaSerializer());
       kryo.register(SetCoder.class);
       kryo.register(ShardedKeyCoder.class);
       kryo.register(SnappyCoder.class);

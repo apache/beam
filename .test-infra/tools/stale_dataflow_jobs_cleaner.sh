@@ -15,11 +15,11 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 #
-#    Cancels active Dataflow jobs older than 3 hours.
+#    Cancels active Dataflow jobs older than 4 hours.
 #
 set -euo pipefail
 
-STALE_JOBS=$(gcloud dataflow jobs list --created-before=-P3H \
+STALE_JOBS=$(gcloud dataflow jobs list --created-before=-P4H \
 --format='value(JOB_ID)' --status=active --region=us-central1)
 
 if [[ ${STALE_JOBS} ]]; then

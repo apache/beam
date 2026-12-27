@@ -22,6 +22,7 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 
 import com.google.api.core.ApiFuture;
 import com.google.api.core.ApiFutures;
+import com.google.api.services.bigquery.model.TableConstraints;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.AppendRowsRequest;
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse;
@@ -829,7 +830,7 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
                 }
                 return response;
               } catch (Exception e) {
-                throw new RuntimeException(e);
+                return ApiFutures.immediateFailedFuture(e);
               }
             },
             contexts -> {
@@ -902,14 +903,16 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
                         BigQuerySinkMetrics.RowStatus.RETRIED, errorCode, shortTableUrn)
                     .inc(numRowsRetried);
 
-                // Since we removed rows, we need to update the insert offsets for all remaining
-                // rows.
-                long newOffset = failedContext.offset;
-                for (AppendRowsContext context : contexts) {
-                  context.offset = newOffset;
-                  newOffset += context.protoRows.getSerializedRowsCount();
+                if (!this.useDefaultStream) {
+                  // Since we removed rows, we need to update the insert offsets for all remaining
+                  // rows.
+                  long newOffset = failedContext.offset;
+                  for (AppendRowsContext context : contexts) {
+                    context.offset = newOffset;
+                    newOffset += context.protoRows.getSerializedRowsCount();
+                  }
+                  this.currentOffset = newOffset;
                 }
-                this.currentOffset = newOffset;
                 return RetryType.RETRY_ALL_OPERATIONS;
               }
 
@@ -1003,21 +1006,35 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
 
               // The following errors are known to be persistent, so always fail the work item in
               // this case.
-              if (statusCode.equals(Status.Code.OUT_OF_RANGE)
-                  || statusCode.equals(Status.Code.ALREADY_EXISTS)) {
+              boolean isOffsetError =
+                  storageException instanceof Exceptions.OffsetOutOfRange
+                      || storageException instanceof Exceptions.OffsetAlreadyExists;
+              if (isOffsetError
+                  || statusCode == Status.Code.OUT_OF_RANGE
+                  || statusCode == Status.Code.ALREADY_EXISTS) {
+                if (isOffsetError && !this.useDefaultStream && failedContext.offset >= 0) {
+                  throw new RuntimeException(
+                      String.format(
+                          "Append to stream %s failed with invalid offset of %d. Error: %s",
+                          this.streamName,
+                          failedContext.offset,
+                          error != null ? error.toString() : "unknown"),
+                      error);
+                }
                 throw new RuntimeException(
-                    "Append to stream "
-                        + this.streamName
-                        + " failed with invalid "
-                        + "offset of "
-                        + failedContext.offset);
+                    String.format(
+                        "Append to stream %s failed with Status Code %s. Error: %s",
+                        this.streamName, statusCode, error != null ? error.toString() : "unknown"),
+                    error);
               }
 
+              boolean streamWriterClosed = error instanceof Exceptions.StreamWriterClosedException;
               boolean hasPersistentErrors =
                   failedContext.getError() instanceof Exceptions.StreamFinalizedException
                       || statusCode.equals(Status.Code.INVALID_ARGUMENT)
                       || (!this.useDefaultStream && statusCode.equals(Status.Code.NOT_FOUND))
-                      || statusCode.equals(Status.Code.FAILED_PRECONDITION);
+                      || (statusCode.equals(Status.Code.FAILED_PRECONDITION)
+                          && !streamWriterClosed);
               hasPersistentErrors = hasPersistentErrors && !schemaMismatchError;
               if (hasPersistentErrors) {
                 throw new RuntimeException(
@@ -1323,13 +1340,24 @@ public class StorageApiWriteUnshardedRecords<DestinationT, ElementT>
           dynamicDestinations,
           destination);
       @Nullable Coder<DestinationT> destinationCoder = dynamicDestinations.getDestinationCoder();
+      // Eagerly resolve schema and table constraints while ProcessContext/OnTimerContext is active,
+      // as dynamicDestinations may access side inputs which are not guaranteed to be available when
+      // tryCreateTable is invoked during @FinishBundle.
+      final com.google.api.services.bigquery.model.@Nullable TableSchema tableSchema =
+          createDisposition == BigQueryIO.Write.CreateDisposition.CREATE_NEVER
+              ? null
+              : dynamicDestinations.getSchema(destination);
+      final @Nullable TableConstraints tableConstraints =
+          createDisposition == BigQueryIO.Write.CreateDisposition.CREATE_NEVER
+              ? null
+              : dynamicDestinations.getTableConstraints(destination);
       Callable<Boolean> tryCreateTable =
           () -> {
             CreateTableHelpers.possiblyCreateTable(
                 options.as(BigQueryOptions.class),
                 tableDestination1,
-                () -> dynamicDestinations.getSchema(destination),
-                () -> dynamicDestinations.getTableConstraints(destination),
+                () -> tableSchema,
+                () -> tableConstraints,
                 createDisposition,
                 destinationCoder,
                 kmsKey,

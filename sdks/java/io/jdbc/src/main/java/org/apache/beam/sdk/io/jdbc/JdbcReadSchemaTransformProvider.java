@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.jdbc;
 
 import static org.apache.beam.sdk.io.jdbc.JdbcUtil.JDBC_DRIVER_MAP;
+import static org.apache.beam.sdk.io.jdbc.JdbcUtil.MYSQL;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
@@ -250,7 +251,7 @@ public class JdbcReadSchemaTransformProvider
         }
 
         @Nullable Integer fetchSize = config.getFetchSize();
-        if (fetchSize != null && fetchSize > 0) {
+        if (fetchSize != null && (fetchSize > 0 || fetchSize == Integer.MIN_VALUE)) {
           readRowsWithParitions = readRowsWithParitions.withFetchSize(fetchSize);
         }
 
@@ -270,7 +271,7 @@ public class JdbcReadSchemaTransformProvider
               .withQuery(readQuery);
 
       @Nullable Integer fetchSize = config.getFetchSize();
-      if (fetchSize != null && fetchSize > 0) {
+      if (fetchSize != null && (fetchSize > 0 || fetchSize == Integer.MIN_VALUE)) {
         readRows = readRows.withFetchSize(fetchSize);
       }
       @Nullable Boolean outputParallelization = config.getOutputParallelization();
@@ -345,7 +346,9 @@ public class JdbcReadSchemaTransformProvider
     public abstract String getDriverJars();
 
     @SchemaFieldDescription(
-        "This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors.")
+        "This method is used to override the size of the data that is going to be fetched and loaded in memory per every database call. It should ONLY be used if the default value throws memory errors. "
+            + "MySQL loads the whole result into memory unless the fetch size is -2147483648 (Integer.MIN_VALUE), which streams rows one by one, "
+            + "or useCursorFetch=true is set in the JDBC URL or connection properties, which fetches rows in batches of the fetch size.")
     @Nullable
     public abstract Integer getFetchSize();
 
@@ -431,6 +434,21 @@ public class JdbcReadSchemaTransformProvider
       // Reading with partitions only supports table argument.
       if (partitionColumnPresent && !locationPresent) {
         throw new IllegalArgumentException("Table must be specified to read with partitions.");
+      }
+
+      @Nullable Integer fetchSize = getFetchSize();
+      if (fetchSize != null && fetchSize < 0) {
+        if (jdbcTypePresent && !MYSQL.equalsIgnoreCase(jdbcType)) {
+          if (fetchSize == Integer.MIN_VALUE) {
+            throw new IllegalArgumentException(
+                "fetchSize of Integer.MIN_VALUE (-2147483648) is only supported for MySQL");
+          }
+          throw new IllegalArgumentException("fetchSize must be >= 0 for " + jdbcType);
+        }
+        if (fetchSize != Integer.MIN_VALUE) {
+          throw new IllegalArgumentException(
+              "fetchSize must be >= 0 or equal to Integer.MIN_VALUE (-2147483648)");
+        }
       }
     }
 

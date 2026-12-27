@@ -21,6 +21,9 @@ import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Pr
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializerProvider;
@@ -33,6 +36,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Serializable;
+import java.io.StringWriter;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
@@ -72,6 +76,10 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecord;
+import org.apache.beam.sdk.transforms.errorhandling.BadRecordRouter;
+import org.apache.beam.sdk.transforms.errorhandling.ErrorHandler;
+import org.apache.beam.sdk.transforms.errorhandling.ErrorHandler.DefaultErrorHandler;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
@@ -228,7 +236,10 @@ public class ElasticsearchIO {
   }
 
   public static DocToBulk docToBulk() {
-    return new AutoValue_ElasticsearchIO_DocToBulk.Builder().build();
+    return new AutoValue_ElasticsearchIO_DocToBulk.Builder()
+        .setBadRecordRouter(BadRecordRouter.THROWING_ROUTER)
+        .setBadRecordErrorHandler(new DefaultErrorHandler<>())
+        .build();
   }
 
   public static BulkIO bulkIO() {
@@ -1569,6 +1580,7 @@ public class ElasticsearchIO {
       SimpleModule module = new SimpleModule();
       module.addSerializer(DocumentMetadata.class, new DocumentMetadataSerializer());
       OBJECT_MAPPER.registerModule(module);
+      OBJECT_MAPPER.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     abstract @Nullable ConnectionConfiguration getConnectionConfiguration();
@@ -1594,6 +1606,10 @@ public class ElasticsearchIO {
     abstract Write.@Nullable BooleanFieldValueExtractFn getIsDeleteFn();
 
     abstract @Nullable Integer getBackendVersion();
+
+    abstract BadRecordRouter getBadRecordRouter();
+
+    abstract ErrorHandler<BadRecord, ?> getBadRecordErrorHandler();
 
     abstract Builder builder();
 
@@ -1622,6 +1638,10 @@ public class ElasticsearchIO {
       abstract Builder setUpsertScript(String source);
 
       abstract Builder setBackendVersion(Integer assumedBackendVersion);
+
+      abstract Builder setBadRecordRouter(BadRecordRouter badRecordRouter);
+
+      abstract Builder setBadRecordErrorHandler(ErrorHandler<BadRecord, ?> badRecordErrorHandler);
 
       abstract DocToBulk build();
     }
@@ -1809,6 +1829,22 @@ public class ElasticsearchIO {
       return builder().setBackendVersion(backendVersion).build();
     }
 
+    /**
+     * Routes documents that fail JSON validation or bulk directive serialization to the configured
+     * {@link ErrorHandler}. When not set, invalid documents throw an {@link IOException}. See
+     * {@link ErrorHandler} for details on configuring an error handler.
+     *
+     * @param badRecordErrorHandler the {@link ErrorHandler} to route invalid records to
+     * @return the {@link DocToBulk} with the error handler configured
+     */
+    public DocToBulk withErrorHandler(ErrorHandler<BadRecord, ?> badRecordErrorHandler) {
+      checkArgument(badRecordErrorHandler != null, "badRecordErrorHandler can not be null");
+      return builder()
+          .setBadRecordErrorHandler(badRecordErrorHandler)
+          .setBadRecordRouter(BadRecordRouter.RECORDING_ROUTER)
+          .build();
+    }
+
     @Override
     public PCollection<Document> expand(PCollection<String> docs) {
       ConnectionConfiguration connectionConfiguration = getConnectionConfiguration();
@@ -1822,7 +1858,17 @@ public class ElasticsearchIO {
           isDeleteFn == null || idFn != null,
           "Id needs to be specified by withIdFn for delete operation");
 
-      return docs.apply(ParDo.of(new DocToBulkFn(this)));
+      TupleTag<Document> outputTag = new TupleTag<Document>() {};
+      PCollectionTuple results =
+          docs.apply(
+              ParDo.of(new DocToBulkFn(this, docs.getCoder(), outputTag))
+                  .withOutputTags(outputTag, TupleTagList.of(BadRecordRouter.BAD_RECORD_TAG)));
+      getBadRecordErrorHandler()
+          .addErrorCollection(
+              results
+                  .get(BadRecordRouter.BAD_RECORD_TAG)
+                  .setCoder(BadRecord.getCoder(docs.getPipeline())));
+      return results.get(outputTag);
     }
 
     // Encapsulates the elements which form the metadata for an Elasticsearch bulk operation
@@ -1893,32 +1939,69 @@ public class ElasticsearchIO {
       }
     }
 
+    private static boolean containsLineBreak(String document) {
+      return document.indexOf('\n') >= 0 || document.indexOf('\r') >= 0;
+    }
+
+    private static String validateAndCompactDocument(String document) throws IOException {
+      boolean needsCompaction = containsLineBreak(document);
+      try (JsonParser parser = OBJECT_MAPPER.getFactory().createParser(document)) {
+        if (parser.nextToken() != JsonToken.START_OBJECT) {
+          throw new IOException("Document must be a single JSON object");
+        }
+        String result = document;
+        if (needsCompaction) {
+          StringWriter writer = new StringWriter(document.length());
+          try (JsonGenerator gen = OBJECT_MAPPER.getFactory().createGenerator(writer)) {
+            gen.copyCurrentStructure(parser);
+          }
+          result = writer.toString();
+        } else {
+          parser.skipChildren();
+        }
+        if (parser.nextToken() != null) {
+          throw new IOException("Document must not contain trailing tokens");
+        }
+        return result;
+      }
+    }
+
     @VisibleForTesting
     static String createBulkApiEntity(DocToBulk spec, String document, int backendVersion)
         throws IOException {
+      if (document == null) {
+        throw new IOException("Document must not be null");
+      }
+
       String documentMetadata = "{}";
-      boolean isDelete = false;
+      final boolean isAppendOnly = Boolean.TRUE.equals(spec.getAppendOnly());
+      final String serializedDocument;
       if (spec.getIndexFn() != null
           || spec.getTypeFn() != null
           || spec.getIdFn() != null
           || spec.getRoutingFn() != null) {
-        // parse once and reused for efficiency
+        // Parse once as a single JSON object (with FAIL_ON_TRAILING_TOKENS) for metadata
+        // extraction and validation.
         JsonNode parsedDocument = OBJECT_MAPPER.readTree(document);
-        documentMetadata = getDocumentMetadata(spec, parsedDocument, backendVersion);
-        if (spec.getIsDeleteFn() != null) {
-          isDelete = spec.getIsDeleteFn().apply(parsedDocument);
+        if (parsedDocument == null || !parsedDocument.isObject()) {
+          throw new IOException("Document must be a single JSON object");
         }
-      }
-      final boolean isAppendOnly = Boolean.TRUE.equals(spec.getAppendOnly());
-
-      if (isDelete) {
-        checkState(!isAppendOnly, "No deletions allowed for append-only indices");
-        // delete request used for deleting a document
-        return String.format("{ \"delete\" : %s }%n", documentMetadata);
+        documentMetadata = getDocumentMetadata(spec, parsedDocument, backendVersion);
+        if (spec.getIsDeleteFn() != null && spec.getIsDeleteFn().apply(parsedDocument)) {
+          checkState(!isAppendOnly, "No deletions allowed for append-only indices");
+          // delete request used for deleting a document
+          return String.format("{ \"delete\" : %s }%n", documentMetadata);
+        }
+        serializedDocument =
+            containsLineBreak(document)
+                ? OBJECT_MAPPER.writeValueAsString(parsedDocument)
+                : document;
+      } else {
+        serializedDocument = validateAndCompactDocument(document);
       }
 
       if (isAppendOnly) {
-        return String.format("{ \"create\" : %s }%n%s%n", documentMetadata, document);
+        return String.format("{ \"create\" : %s }%n%s%n", documentMetadata, serializedDocument);
       }
 
       // index is an insert/upsert and update is a partial update (or insert if not
@@ -1926,14 +2009,14 @@ public class ElasticsearchIO {
       if (Boolean.TRUE.equals(spec.getUsePartialUpdate())) {
         return String.format(
             "{ \"update\" : %s }%n{ \"doc\" : %s, " + "\"doc_as_upsert\" : true }%n",
-            documentMetadata, document);
+            documentMetadata, serializedDocument);
       } else if (spec.getUpsertScript() != null) {
         return String.format(
             "{ \"update\" : %s }%n{ \"script\" : {\"source\": \"%s\", "
                 + "\"params\": %s}, \"upsert\" : %s, \"scripted_upsert\": true}%n",
-            documentMetadata, spec.getUpsertScript(), document, document);
+            documentMetadata, spec.getUpsertScript(), serializedDocument, serializedDocument);
       } else {
-        return String.format("{ \"index\" : %s }%n%s%n", documentMetadata, document);
+        return String.format("{ \"index\" : %s }%n%s%n", documentMetadata, serializedDocument);
       }
     }
 
@@ -1976,10 +2059,14 @@ public class ElasticsearchIO {
     @VisibleForTesting
     static class DocToBulkFn extends DoFn<String, Document> {
       private final DocToBulk spec;
+      private final Coder<String> inputCoder;
+      private final TupleTag<Document> outputTag;
       private int backendVersion;
 
-      public DocToBulkFn(DocToBulk spec) {
+      public DocToBulkFn(DocToBulk spec, Coder<String> inputCoder, TupleTag<Document> outputTag) {
         this.spec = spec;
+        this.inputCoder = inputCoder;
+        this.outputTag = outputTag;
       }
 
       @Setup
@@ -1992,17 +2079,29 @@ public class ElasticsearchIO {
       }
 
       @ProcessElement
-      public void processElement(ProcessContext c) throws IOException {
-        String inputDoc = c.element();
-        String bulkDirective = createBulkApiEntity(spec, inputDoc, backendVersion);
-        c.output(
-            Document.create()
-                .withInputDoc(inputDoc)
-                .withBulkDirective(bulkDirective)
-                // N.B. Saving the element timestamp for later use allows for exactly emulating
-                // c.output(...) because c.output is equivalent to
-                // c.outputWithTimestamp(..., c.timestamp())
-                .withTimestamp(c.timestamp()));
+      public void processElement(
+          @Element String inputDoc, @Timestamp Instant timestamp, MultiOutputReceiver out)
+          throws Exception {
+        try {
+          String bulkDirective = createBulkApiEntity(spec, inputDoc, backendVersion);
+          out.get(outputTag)
+              .output(
+                  Document.create()
+                      .withInputDoc(inputDoc)
+                      .withBulkDirective(bulkDirective)
+                      // N.B. Saving the element timestamp for later use allows for exactly
+                      // emulating c.output(...) because c.output is equivalent to
+                      // c.outputWithTimestamp(..., c.timestamp())
+                      .withTimestamp(timestamp));
+        } catch (IOException e) {
+          spec.getBadRecordRouter()
+              .route(
+                  out,
+                  inputDoc,
+                  inputCoder,
+                  e,
+                  "Failed to serialize document for Elasticsearch bulk API");
+        }
       }
     }
   }
@@ -2158,7 +2257,7 @@ public class ElasticsearchIO {
     public static final TupleTag<Document> SUCCESSFUL_WRITES = new TupleTag<Document>() {};
     public static final TupleTag<Document> FAILED_WRITES = new TupleTag<Document>() {};
 
-    private DocToBulk docToBulk = new AutoValue_ElasticsearchIO_DocToBulk.Builder().build();
+    private DocToBulk docToBulk = docToBulk();
 
     private BulkIO bulkIO =
         new AutoValue_ElasticsearchIO_BulkIO.Builder()
@@ -2243,6 +2342,12 @@ public class ElasticsearchIO {
     /** Refer to {@link DocToBulk#withIsDeleteFn}. */
     public Write withIsDeleteFn(Write.BooleanFieldValueExtractFn isDeleteFn) {
       docToBulk = docToBulk.withIsDeleteFn(isDeleteFn);
+      return this;
+    }
+
+    /** Refer to {@link DocToBulk#withErrorHandler}. */
+    public Write withErrorHandler(ErrorHandler<BadRecord, ?> badRecordErrorHandler) {
+      docToBulk = docToBulk.withErrorHandler(badRecordErrorHandler);
       return this;
     }
 

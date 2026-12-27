@@ -142,7 +142,7 @@ class StatefulParDoTranslatorBatch<K, V, OutputT>
     Encoder<K> keyEnc = cxt.keyEncoderOf(inputCoder);
     MetricsAccumulator metrics = MetricsAccumulator.getInstance(cxt.getSparkSession());
     SideInputReader sideInputReader =
-        ParDoTranslatorBatch.createSideInputReader(transform.getSideInputs().values(), cxt);
+        SparkSideInputReader.create(transform.getSideInputs().values(), cxt);
 
     // Group by key, then order each group by event time before handing it to the DoFn. The
     // timestamp is a top level LongType column of the WindowedValue encoder (epoch millis), so

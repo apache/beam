@@ -421,6 +421,16 @@ public class CounterFactory {
     }
 
     @Override
+    public void addValue(T sum, long count) {
+      CounterMean<T> current;
+      CounterMean<T> update;
+      do {
+        current = aggregate.get();
+        update = current.addValue(sum, count);
+      } while (!aggregate.compareAndSet(current, update));
+    }
+
+    @Override
     public CounterMean<T> getAggregate() {
       return aggregate.get();
     }

@@ -162,6 +162,7 @@ tasks.withType(Test).configureEach {
   // (e.g. Integer.value, AtomicReferenceArray.array, ReentrantLock.sync, ReferenceQueue.head),
   // which requires --add-opens on Java 17+.
   jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED',
+          '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.ref=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
           '--add-opens=java.base/java.io=ALL-UNNAMED',

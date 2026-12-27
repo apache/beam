@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+
 import com.google.api.services.bigquery.model.EncryptionConfiguration;
 import com.google.api.services.bigquery.model.JobConfigurationTableCopy;
 import com.google.api.services.bigquery.model.JobReference;
@@ -75,6 +77,7 @@ class WriteRename
   private final int maxRetryJobs;
   private final @Nullable String kmsKey;
   private final @Nullable ValueProvider<String> loadJobProjectId;
+  private final @Nullable ValueProvider<String> loadJobReservation;
   private final PCollectionView<String> copyJobIdPrefixView;
 
   public WriteRename(
@@ -85,6 +88,7 @@ class WriteRename
       int maxRetryJobs,
       @Nullable String kmsKey,
       @Nullable ValueProvider<String> loadJobProjectId,
+      @Nullable ValueProvider<String> loadJobReservation,
       PCollectionView<String> copyJobIdPrefixView) {
     this.bqServices = bqServices;
     this.jobIdToken = jobIdToken;
@@ -93,6 +97,7 @@ class WriteRename
     this.maxRetryJobs = maxRetryJobs;
     this.kmsKey = kmsKey;
     this.loadJobProjectId = loadJobProjectId;
+    this.loadJobReservation = loadJobReservation;
     this.copyJobIdPrefixView = copyJobIdPrefixView;
   }
 
@@ -110,7 +115,8 @@ class WriteRename
                         firstPaneCreateDisposition,
                         maxRetryJobs,
                         kmsKey,
-                        loadJobProjectId))
+                        loadJobProjectId,
+                        loadJobReservation))
                 .withSideInputs(copyJobIdPrefixView))
         // We apply a fusion break here to ensure that on retries, the temp table renaming won't
         // attempt to rename a temp table that was previously deleted in TempTableCleanupFn
@@ -154,6 +160,7 @@ class WriteRename
     private final int maxRetryJobs;
     private final @Nullable String kmsKey;
     private final @Nullable ValueProvider<String> loadJobProjectId;
+    private final @Nullable ValueProvider<String> loadJobReservation;
     private transient @Nullable DatasetService datasetService;
 
     // All pending copy jobs.
@@ -166,7 +173,8 @@ class WriteRename
         CreateDisposition createDisposition,
         int maxRetryJobs,
         @Nullable String kmsKey,
-        @Nullable ValueProvider<String> loadJobProjectId) {
+        @Nullable ValueProvider<String> loadJobProjectId,
+        @Nullable ValueProvider<String> loadJobReservation) {
       this.bqServices = bqServices;
       this.jobIdToken = jobIdToken;
       this.firstPaneWriteDisposition = writeDisposition;
@@ -174,6 +182,7 @@ class WriteRename
       this.maxRetryJobs = maxRetryJobs;
       this.kmsKey = kmsKey;
       this.loadJobProjectId = loadJobProjectId;
+      this.loadJobReservation = loadJobReservation;
     }
 
     @StartBundle
@@ -304,7 +313,8 @@ class WriteRename
               writeDisposition,
               createDisposition,
               kmsKey,
-              loadJobProjectId);
+              loadJobProjectId,
+              loadJobReservation);
       return new PendingJobData(retryJob, finalTableDestination, tempTableStrings, window);
     }
 
@@ -317,7 +327,8 @@ class WriteRename
         WriteDisposition writeDisposition,
         CreateDisposition createDisposition,
         @Nullable String kmsKey,
-        @Nullable ValueProvider<String> loadJobProjectId) {
+        @Nullable ValueProvider<String> loadJobProjectId,
+        @Nullable ValueProvider<String> loadJobReservation) {
       JobConfigurationTableCopy copyConfig =
           new JobConfigurationTableCopy()
               .setSourceTables(tempTables)
@@ -337,6 +348,9 @@ class WriteRename
           loadJobProjectId == null || loadJobProjectId.get() == null
               ? ref.getProjectId()
               : loadJobProjectId.get();
+      String reservation = loadJobReservation == null ? null : loadJobReservation.get();
+      checkArgument(
+          reservation == null || !reservation.isEmpty(), "loadJobReservation cannot be empty");
       BigQueryHelpers.PendingJob retryJob =
           new BigQueryHelpers.PendingJob(
               jobId -> {
@@ -351,7 +365,11 @@ class WriteRename
                     jobRef,
                     jobId.getRetryIndex());
                 try {
-                  jobService.startCopyJob(jobRef, copyConfig);
+                  if (reservation == null) {
+                    jobService.startCopyJob(jobRef, copyConfig);
+                  } else {
+                    jobService.startCopyJob(jobRef, copyConfig, reservation);
+                  }
                 } catch (IOException | InterruptedException e) {
                   LOG.warn("Copy job {} failed.", jobRef, e);
                   throw new RuntimeException(e);

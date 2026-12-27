@@ -38,6 +38,7 @@ from typing import TypeVar
 
 import fasteners
 
+from apache_beam.internal import pickler
 from apache_beam.utils import retry
 
 # In some python versions, there is a bug where AutoProxy doesn't handle
@@ -192,6 +193,30 @@ _process_level_singleton_manager = _SingletonManager()
 
 _process_local_lock = threading.Lock()
 
+# Maps a remote server (host, port) to the (tag, st_ino, st_mtime_ns,
+# st_ctime_ns) of the address_file it was last connected for, so recycled
+# ephemeral ports invalidate stale BaseProxy per-thread connections.
+_address_to_server_key: dict[Any, Any] = {}
+
+
+def _reset_proxy_connection_cache(address):
+  """Evict cached per-thread BaseProxy connections for a recycled address.
+
+  Python's multiprocessing.managers.BaseProxy caches per-thread TCP connections
+  in a process-global dict keyed solely by server (host, port) and only closes
+  the connection on the thread that finalizes the last proxy. When a server
+  process exits and the OS later assigns the same ephemeral port to a new
+  server, another worker thread can reuse the stale dead connection and fail
+  with EOFError on conn.recv().
+  """
+  mutex = getattr(multiprocessing.managers.BaseProxy, '_mutex', None)
+  address_to_local = getattr(
+      multiprocessing.managers.BaseProxy, '_address_to_local', None)
+  if mutex is None or address_to_local is None:
+    return
+  with mutex:
+    address_to_local.pop(address, None)
+
 
 class _SingletonRegistrar(multiprocessing.managers.BaseManager):
   pass
@@ -232,7 +257,8 @@ class _AutoProxyWrapper:
     self._proxyObject.unsafe_hard_delete()
 
 
-def _run_server_process(address_file, tag, constructor, authkey, life_line):
+def _run_server_process(
+    address_file, tag, serialized_constructor, authkey, life_line):
   """
     Runs in a separate process.
     Includes a 'Suicide Pact' monitor: If parent dies, I die.
@@ -276,6 +302,7 @@ def _run_server_process(address_file, tag, constructor, authkey, life_line):
     logging.getLogger().setLevel(logging.INFO)
     multiprocessing.current_process().authkey = authkey
 
+    constructor = pickler.loads(serialized_constructor)
     serving_manager = _SingletonRegistrar(
         address=('localhost', 0), authkey=authkey)
     _process_level_singleton_manager.set_hard_delete_callback(
@@ -371,14 +398,20 @@ class MultiProcessShared(Generic[T]):
         os.path.join(self._path, self._tag) + '.lock')
     self._spawn_process = spawn_process
 
-  def _get_manager(self):
+  def _get_manager(self, create_if_missing: bool = True):
     if self._manager is None:
       address_file = os.path.join(self._path, self._tag) + ".address"
       while self._manager is None:
         with _process_local_lock:
           with self._cross_process_lock:
+            created_server = False
             if not os.path.exists(address_file):
+              if not create_if_missing:
+                if _process_level_singleton_manager.has_singleton(self._tag):
+                  self._manager = _process_level_singleton_manager
+                return self._manager
               self._create_server(address_file)
+              created_server = True
 
             if _process_level_singleton_manager.has_singleton(
                 self._tag) and not self._always_proxy:
@@ -386,12 +419,15 @@ class MultiProcessShared(Generic[T]):
             else:
               with open(address_file) as fin:
                 address = fin.read()
+                st = os.fstat(fin.fileno())
+              server_key = (
+                  self._tag, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
               logging.info('Connecting to remote proxy at %s', address)
               host, port = address.split(':')
+              addr = (host, int(port))
               # We need to be able to authenticate with both the manager and
               # the process.
-              manager = _SingletonRegistrar(
-                  address=(host, int(port)), authkey=AUTH_KEY)
+              manager = _SingletonRegistrar(address=addr, authkey=AUTH_KEY)
               multiprocessing.current_process().authkey = AUTH_KEY
 
               retryable_exceptions = (ConnectionError, EOFError)
@@ -406,10 +442,19 @@ class MultiProcessShared(Generic[T]):
 
               try:
                 connect_manager()
+                if (created_server or
+                    _address_to_server_key.get(addr) != server_key):
+                  _reset_proxy_connection_cache(addr)
+                  _address_to_server_key[addr] = server_key
                 self._manager = manager
               except retryable_exceptions:
                 # The server is no longer good, assume it died.
-                os.unlink(address_file)
+                _address_to_server_key.pop(addr, None)
+                _reset_proxy_connection_cache(addr)
+                try:
+                  os.unlink(address_file)
+                except FileNotFoundError:
+                  pass
 
     return self._manager
 
@@ -439,7 +484,22 @@ class MultiProcessShared(Generic[T]):
       to this object exist, or (b) you are ok with all existing references to
       this object throwing strange errors when derefrenced.
     """
-    self._get_manager().unsafe_hard_delete_singleton(self._tag)
+    manager = None
+    try:
+      manager = self._get_manager(create_if_missing=False)
+      if manager is not None:
+        manager.unsafe_hard_delete_singleton(self._tag)
+    except (EOFError, OSError, BrokenPipeError):
+      # Expected when a spawned server process exits via os._exit(0) before
+      # sending an RPC reply, or removes its address file while another
+      # caller is still connecting to it.
+      pass
+    finally:
+      if isinstance(manager, _SingletonRegistrar):
+        with _process_local_lock:
+          _address_to_server_key.pop(manager.address, None)
+          _reset_proxy_connection_cache(manager.address)
+      self._manager = None
 
   def _create_server(self, address_file):
     if self._spawn_process:
@@ -459,7 +519,12 @@ class MultiProcessShared(Generic[T]):
       ctx = multiprocessing.get_context('spawn')
       p = ctx.Process(
           target=_run_server_process,
-          args=(address_file, self._tag, self._constructor, AUTH_KEY, reader),
+          args=(
+              address_file,
+              self._tag,
+              pickler.dumps(self._constructor),
+              AUTH_KEY,
+              reader),
           daemon=False  # Must be False for nested proxies
       )
       p.start()

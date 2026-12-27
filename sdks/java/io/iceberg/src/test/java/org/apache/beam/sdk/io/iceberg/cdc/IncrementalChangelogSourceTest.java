@@ -25,12 +25,17 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertEquals;
 
 import java.io.IOException;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergIO;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
@@ -50,8 +55,11 @@ import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.apache.iceberg.ChangelogOperation;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
@@ -60,12 +68,14 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericFileWriterFactory;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.joda.time.Instant;
 import org.junit.ClassRule;
@@ -92,6 +102,28 @@ public class IncrementalChangelogSourceTest {
               optional(2, "data", Types.StringType.get()),
               required(3, "event_time", Types.TimestampType.withoutZone())),
           ImmutableSet.of(1));
+
+  /**
+   * A key column of each type that Iceberg compares in its internal form, such as a date as days
+   * since epoch.
+   */
+  private static final org.apache.iceberg.Schema INTERNAL_FORM_KEY_SCHEMA =
+      new org.apache.iceberg.Schema(
+          ImmutableList.of(
+              required(1, "day", Types.DateType.get()),
+              required(2, "time", Types.TimeType.get()),
+              required(3, "ts", Types.TimestampType.withoutZone()),
+              required(4, "tstz", Types.TimestampType.withZone()),
+              required(5, "bytes", Types.FixedType.ofLength(2)),
+              optional(6, "data", Types.StringType.get())),
+          ImmutableSet.of(1, 2, 3, 4, 5));
+
+  /** Columns for a key of {@code name} alone or of {@code name} and {@code id}. */
+  private static final org.apache.iceberg.Schema STRING_KEY_SCHEMA =
+      new org.apache.iceberg.Schema(
+          required(1, "name", Types.StringType.get()),
+          required(2, "id", Types.LongType.get()),
+          optional(3, "data", Types.StringType.get()));
 
   @ClassRule public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
 
@@ -422,6 +454,185 @@ public class IncrementalChangelogSourceTest {
 
     PAssert.that(changes).containsInAnyOrder("UPDATE_BEFORE:1:before", "UPDATE_AFTER:1:after");
 
+    // The same update on a key Iceberg compares in its internal form. SPLIT_SIZE=1 resolves it
+    // through the CoGroupByKey, the default resolves it locally.
+    for (String splitSize :
+        ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+      TableIdentifier keyedId =
+          TableIdentifier.of("default", testName.getMethodName() + "_" + splitSize);
+      Table keyed =
+          warehouse.createTable(
+              keyedId,
+              INTERNAL_FORM_KEY_SCHEMA,
+              null,
+              ImmutableMap.of(
+                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+      DataFile oldKeyed =
+          commitAppend(
+              keyed,
+              splitSize + "-old.parquet",
+              ImmutableList.of(
+                  internalFormKeyRecord(1, "before"), internalFormKeyRecord(2, "same")));
+      commitOverwrite(
+          keyed,
+          splitSize + "-new.parquet",
+          oldKeyed,
+          internalFormKeyRecord(1, "after"),
+          internalFormKeyRecord(2, "same"));
+      IcebergScanConfig keyedConfig =
+          baseConfigBuilder(keyed, keyedId)
+              .setKeepFields(ImmutableList.of("data"))
+              .setFromSnapshotInclusive(keyed.currentSnapshot().snapshotId())
+              .setToSnapshot(keyed.currentSnapshot().snapshotId())
+              .build();
+      PAssert.that(
+              "split size " + splitSize,
+              pipeline
+                  .apply("Read " + splitSize, new IncrementalChangelogSource(keyedConfig))
+                  .apply("Format " + splitSize, ParDo.of(new FormatValueKindAndValues())))
+          .containsInAnyOrder("UPDATE_BEFORE:[before]", "UPDATE_AFTER:[after]");
+    }
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * An upsert, one row delta of an equality delete and the new row, on a string key alone and on a
+   * string and a long. Iceberg decodes a string bound as a {@link java.nio.CharBuffer}.
+   */
+  @Test
+  public void upsertOnStringKeyIsResolvedAsUpdate() throws Exception {
+    // SPLIT_SIZE=1 resolves the update through the CoGroupByKey, the default resolves it locally.
+    for (Set<Integer> key : ImmutableList.of(ImmutableSet.of(1), ImmutableSet.of(1, 2))) {
+      for (String splitSize :
+          ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+        String name = key.size() + "_key_" + splitSize;
+        TableIdentifier tableId =
+            TableIdentifier.of("default", testName.getMethodName() + "_" + name);
+        Table table =
+            warehouse.createTable(
+                tableId,
+                new org.apache.iceberg.Schema(STRING_KEY_SCHEMA.columns(), key),
+                null,
+                ImmutableMap.of(
+                    TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+        commitAppend(
+            table, name + "-old.parquet", ImmutableList.of(stringKeyRecord("a", 1L, "before")));
+        commitUpsert(table, name + "-new.parquet", stringKeyRecord("a", 1L, "after"));
+        IcebergScanConfig scanConfig =
+            baseConfigBuilder(table, tableId)
+                .setFromSnapshotInclusive(table.currentSnapshot().snapshotId())
+                .setToSnapshot(table.currentSnapshot().snapshotId())
+                .build();
+        PAssert.that(
+                name,
+                pipeline
+                    .apply("Read " + name, new IncrementalChangelogSource(scanConfig))
+                    .apply("Format " + name, ParDo.of(new FormatValueKindAndValues())))
+            .containsInAnyOrder("UPDATE_BEFORE:[a, 1, before]", "UPDATE_AFTER:[a, 1, after]");
+      }
+    }
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * A copy-on-write update, one file replacing another, on a string key alone and on a string and a
+   * long. The bounds come from the data files here, not from an equality delete.
+   */
+  @Test
+  public void overwriteOnStringKeyIsResolvedAsUpdate() throws Exception {
+    // SPLIT_SIZE=1 resolves the update through the CoGroupByKey, the default resolves it locally.
+    for (Set<Integer> key : ImmutableList.of(ImmutableSet.of(1), ImmutableSet.of(1, 2))) {
+      for (String splitSize :
+          ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+        String name = key.size() + "_key_" + splitSize;
+        TableIdentifier tableId =
+            TableIdentifier.of("default", testName.getMethodName() + "_" + name);
+        Table table =
+            warehouse.createTable(
+                tableId,
+                new org.apache.iceberg.Schema(STRING_KEY_SCHEMA.columns(), key),
+                null,
+                ImmutableMap.of(
+                    TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+        DataFile oldFile =
+            commitAppend(
+                table,
+                name + "-old.parquet",
+                ImmutableList.of(
+                    stringKeyRecord("a", 1L, "before"), stringKeyRecord("b", 2L, "same")));
+        commitOverwrite(
+            table,
+            name + "-new.parquet",
+            oldFile,
+            stringKeyRecord("a", 1L, "after"),
+            stringKeyRecord("b", 2L, "same"));
+        IcebergScanConfig scanConfig =
+            baseConfigBuilder(table, tableId)
+                .setFromSnapshotInclusive(table.currentSnapshot().snapshotId())
+                .setToSnapshot(table.currentSnapshot().snapshotId())
+                .build();
+        PAssert.that(
+                name,
+                pipeline
+                    .apply("Read " + name, new IncrementalChangelogSource(scanConfig))
+                    .apply("Format " + name, ParDo.of(new FormatValueKindAndValues())))
+            .containsInAnyOrder("UPDATE_BEFORE:[a, 1, before]", "UPDATE_AFTER:[a, 1, after]");
+      }
+    }
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  /**
+   * An upsert on string keys longer than the 16 characters Iceberg keeps in a string bound by
+   * default, so the stored upper bound is a bumped prefix, not a key.
+   */
+  @Test
+  public void upsertOnStringKeyWithTruncatedBoundsIsResolvedAsUpdate() throws Exception {
+    // SPLIT_SIZE=1 resolves the update through the CoGroupByKey, the default resolves it locally.
+    for (String splitSize :
+        ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+      TableIdentifier tableId =
+          TableIdentifier.of("default", testName.getMethodName() + "_" + splitSize);
+      Table table =
+          warehouse.createTable(
+              tableId,
+              new org.apache.iceberg.Schema(STRING_KEY_SCHEMA.columns(), ImmutableSet.of(1)),
+              null,
+              ImmutableMap.of(
+                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+      commitAppend(
+          table,
+          splitSize + "-old.parquet",
+          ImmutableList.of(
+              stringKeyRecord("customer-000000000001", 1L, "same"),
+              stringKeyRecord("customer-000000000002", 2L, "before")));
+      commitUpsert(
+          table, splitSize + "-new.parquet", stringKeyRecord("customer-000000000002", 2L, "after"));
+      Snapshot upsert = table.currentSnapshot();
+      assertEquals(
+          "customer-0000000..customer-0000001",
+          nameBounds(Iterables.getOnlyElement(upsert.addedDataFiles(table.io()))));
+      assertEquals(
+          "customer-0000000..customer-0000001",
+          nameBounds(Iterables.getOnlyElement(upsert.addedDeleteFiles(table.io()))));
+      IcebergScanConfig scanConfig =
+          baseConfigBuilder(table, tableId)
+              .setFromSnapshotInclusive(upsert.snapshotId())
+              .setToSnapshot(upsert.snapshotId())
+              .build();
+      PAssert.that(
+              "split size " + splitSize,
+              pipeline
+                  .apply("Read " + splitSize, new IncrementalChangelogSource(scanConfig))
+                  .apply("Format " + splitSize, ParDo.of(new FormatValueKindAndValues())))
+          .containsInAnyOrder(
+              "UPDATE_BEFORE:[customer-000000000002, 2, before]",
+              "UPDATE_AFTER:[customer-000000000002, 2, after]");
+    }
+
     pipeline.run().waitUntilFinish();
   }
 
@@ -685,6 +896,91 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  @Test
+  public void batchReadWithNoSnapshotInRangeIsEmpty() throws Exception {
+    TableIdentifier emptyTableId = TableIdentifier.of("default", testName.getMethodName() + "_e");
+    warehouse.createTable(emptyTableId, CDC_SCHEMA, null, tableProperties());
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    commitAppend(table, "s1.parquet", records(1L, "one"));
+    long firstCommit = table.currentSnapshot().timestampMillis();
+
+    PCollection<Row> noSnapshots =
+        pipeline.apply(
+            "Read Table Without Snapshots",
+            IcebergIO.readRows(catalogConfig()).from(emptyTableId).withCdc());
+    PCollection<Row> noSnapshotsFromNow =
+        pipeline.apply(
+            "Read Table Without Snapshots From Now",
+            IcebergIO.readRows(catalogConfig())
+                .from(emptyTableId)
+                .withCdc()
+                .fromTimestamp(System.currentTimeMillis()));
+    PCollection<Row> afterLatest =
+        pipeline.apply(
+            "Read After Latest Snapshot",
+            IcebergIO.readRows(catalogConfig())
+                .from(tableId)
+                .withCdc()
+                .fromTimestamp(firstCommit + 1));
+    PCollection<Row> beforeFirst =
+        pipeline.apply(
+            "Read Before First Snapshot",
+            IcebergIO.readRows(catalogConfig())
+                .from(tableId)
+                .withCdc()
+                .toTimestamp(firstCommit - 1));
+
+    PAssert.that(noSnapshots).empty();
+    PAssert.that(noSnapshotsFromNow).empty();
+    PAssert.that(afterLatest).empty();
+    PAssert.that(beforeFirst).empty();
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void timestampWindowWithNoCommitsReadsNothing() throws Exception {
+    assertTimestampWindowWithNoCommitsReadsNothing(false);
+  }
+
+  @Test
+  public void timestampWindowWithNoCommitsReadsNothingWhenStreaming() throws Exception {
+    assertTimestampWindowWithNoCommitsReadsNothing(true);
+  }
+
+  private void assertTimestampWindowWithNoCommitsReadsNothing(boolean streaming) throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    commitAppend(table, "s1.parquet", records(1L, "one"));
+    long first = table.currentSnapshot().timestampMillis();
+    Thread.sleep(25);
+    commitAppend(table, "s2.parquet", records(2L, "two"));
+    long second = table.currentSnapshot().timestampMillis();
+
+    PCollection<Row> betweenCommits =
+        pipeline.apply(
+            "Read Between Commits",
+            IcebergIO.readRows(catalogConfig())
+                .from(tableId)
+                .withCdc()
+                .streaming(streaming)
+                .fromTimestamp(first + 1)
+                .toTimestamp(second - 1));
+    PCollection<Row> beforeFirstCommit =
+        pipeline.apply(
+            "Read Before First Commit",
+            IcebergIO.readRows(catalogConfig())
+                .from(tableId)
+                .withCdc()
+                .streaming(streaming)
+                .fromTimestamp(first - 20)
+                .toTimestamp(first - 10));
+
+    PAssert.that(betweenCommits).empty();
+    PAssert.that(beforeFirstCommit).empty();
+    pipeline.run().waitUntilFinish();
+  }
+
   private DataFile commitOverwrite(
       Table table, String fileName, DataFile replaced, Record... replacements) throws IOException {
     DataFile file =
@@ -699,14 +995,16 @@ public class IncrementalChangelogSourceTest {
     return TableIdentifier.of("default", testName.getMethodName());
   }
 
+  private IcebergCatalogConfig catalogConfig() {
+    return IcebergCatalogConfig.builder()
+        .setCatalogName("name")
+        .setCatalogProperties(ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
+        .build();
+  }
+
   private IcebergScanConfig.Builder baseConfigBuilder(Table table, TableIdentifier tableId) {
     return IcebergScanConfig.builder()
-        .setCatalogConfig(
-            IcebergCatalogConfig.builder()
-                .setCatalogName("name")
-                .setCatalogProperties(
-                    ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
-                .build())
+        .setCatalogConfig(catalogConfig())
         .setTableIdentifier(tableId)
         .setSchema(IcebergUtils.icebergSchemaToBeamSchema(table.schema()))
         .setUseCdc(true);
@@ -745,6 +1043,34 @@ public class IncrementalChangelogSourceTest {
     table.refresh();
   }
 
+  /** Commits one row delta that deletes the row's key with an equality delete and adds the row. */
+  private void commitUpsert(Table table, String fileName, Record row) throws IOException {
+    DataFile file =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-" + fileName, table.schema(), ImmutableList.of(row));
+    org.apache.iceberg.Schema keySchema =
+        table.schema().select(table.schema().identifierFieldNames());
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(Ints.toArray(table.schema().identifierFieldIds()))
+            .equalityDeleteRowSchema(keySchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table.io().newOutputFile(file.location() + ".deletes.parquet")),
+                table.spec(),
+                null);
+    Record key = GenericRecord.create(keySchema);
+    for (Types.NestedField field : keySchema.columns()) {
+      key.setField(field.name(), row.getField(field.name()));
+    }
+    try (writer) {
+      writer.write(key);
+    }
+    table.newRowDelta().addRows(file).addDeletes(writer.toDeleteFile()).commit();
+    table.refresh();
+  }
+
   private static List<Record> records(long id, String data) {
     return ImmutableList.of(record(id, data));
   }
@@ -756,6 +1082,37 @@ public class IncrementalChangelogSourceTest {
   private static Record eventRecord(long id, String data, LocalDateTime eventTime) {
     return TestFixtures.createRecord(
         EVENT_SCHEMA, ImmutableMap.of("id", id, "data", data, "event_time", eventTime));
+  }
+
+  /**
+   * Every key column grows with {@code n}, so a file's bounds are its first and last keys, and
+   * comparing a key with its own bound reaches every column.
+   */
+  private static Record internalFormKeyRecord(int n, String data) {
+    return TestFixtures.createRecord(
+        INTERNAL_FORM_KEY_SCHEMA,
+        ImmutableMap.of(
+            "day", LocalDate.of(2024, 1, n),
+            "time", LocalTime.of(n, 0),
+            "ts", LocalDateTime.of(2024, 1, n, 0, 0),
+            "tstz", OffsetDateTime.of(2024, 1, n, 0, 0, 0, 0, ZoneOffset.UTC),
+            "bytes", new byte[] {0, (byte) n},
+            "data", data));
+  }
+
+  private static Record stringKeyRecord(String name, long id, String data) {
+    return TestFixtures.createRecord(
+        STRING_KEY_SCHEMA, ImmutableMap.of("name", name, "id", id, "data", data));
+  }
+
+  /** The {@code name} column's stored bounds, as {@code lower..upper}. */
+  private static String nameBounds(ContentFile<?> file) {
+    int nameId = STRING_KEY_SCHEMA.findField("name").fieldId();
+    CharSequence lower =
+        Conversions.fromByteBuffer(Types.StringType.get(), file.lowerBounds().get(nameId));
+    CharSequence upper =
+        Conversions.fromByteBuffer(Types.StringType.get(), file.upperBounds().get(nameId));
+    return lower + ".." + upper;
   }
 
   private static final class FormatValueKindAndRow extends DoFn<Row, String> {

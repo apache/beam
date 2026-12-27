@@ -32,10 +32,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
+import org.apache.beam.sdk.schemas.FieldValueGetter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
@@ -895,5 +897,150 @@ public class RowTest {
 
     assertEquals(expectedCamelCaseInnerRow, row.toCamelCase().getRow("myRowField"));
     assertEquals(expectedCamelCaseRow, row.toCamelCase());
+  }
+
+  @Test
+  public void testLogicalTypeDeepEqualsAndHashCode() {
+    EnumerationType enumType = EnumerationType.create("A", "B");
+    FieldType fixedBytesType = FieldType.logicalType(FixedBytes.of(4));
+    FieldType enumFieldType = FieldType.logicalType(enumType);
+    Schema schema =
+        Schema.builder().addField("bytes", fixedBytesType).addField("enum", enumFieldType).build();
+
+    Row row1 =
+        Row.withSchema(schema).addValues(new byte[] {1, 2, 3, 4}, enumType.valueOf("A")).build();
+    Row row2 =
+        Row.withSchema(schema).addValues(new byte[] {1, 2, 3, 4}, enumType.valueOf("A")).build();
+    Row differentRow =
+        Row.withSchema(schema).addValues(new byte[] {1, 2, 3, 5}, enumType.valueOf("A")).build();
+
+    assertEquals(row1, row2);
+    assertEquals(row1.hashCode(), row2.hashCode());
+    assertNotEquals(row1, differentRow);
+
+    // Logical type deepHashCode must hash the converted base representation.
+    assertEquals(
+        Row.Equals.deepHashCode(enumType.valueOf("B"), enumFieldType),
+        Row.Equals.deepHashCode(1, enumType.getBaseType()));
+    assertEquals(
+        Arrays.hashCode(new byte[] {1, 2, 3, 4}),
+        Row.Equals.deepHashCode(new byte[] {1, 2, 3, 4}, fixedBytesType));
+  }
+
+  @Test
+  public void testRowWithGettersAndRowWithStorageHashCodeParity() {
+    FieldType fixedBytesType = FieldType.logicalType(FixedBytes.of(4));
+    Schema schema =
+        Schema.builder()
+            .addInt32Field("id")
+            .addByteArrayField("bytes")
+            .addArrayField("tags", FieldType.STRING)
+            .addMapField("counts", FieldType.STRING, FieldType.INT32)
+            .addField("fixed", fixedBytesType)
+            .build();
+
+    Row storageRow =
+        Row.withSchema(schema)
+            .addValues(
+                42,
+                new byte[] {1, 2, 3},
+                ImmutableList.of("a", "b"),
+                ImmutableMap.of("k", 7),
+                new byte[] {9, 8, 7, 6})
+            .build();
+
+    List<FieldValueGetter<Object, Object>> getters =
+        Arrays.asList(
+            new FieldValueGetter<Object, Object>() {
+              @Override
+              public Object get(Object object) {
+                return 42;
+              }
+
+              @Override
+              public String name() {
+                return "id";
+              }
+            },
+            new FieldValueGetter<Object, Object>() {
+              @Override
+              public Object get(Object object) {
+                return new byte[] {1, 2, 3};
+              }
+
+              @Override
+              public String name() {
+                return "bytes";
+              }
+            },
+            new FieldValueGetter<Object, Object>() {
+              @Override
+              public Object get(Object object) {
+                return ImmutableList.of("a", "b");
+              }
+
+              @Override
+              public String name() {
+                return "tags";
+              }
+            },
+            new FieldValueGetter<Object, Object>() {
+              @Override
+              public Object get(Object object) {
+                return ImmutableMap.of("k", 7);
+              }
+
+              @Override
+              public String name() {
+                return "counts";
+              }
+            },
+            new FieldValueGetter<Object, Object>() {
+              @Override
+              public Object get(Object object) {
+                return new byte[] {9, 8, 7, 6};
+              }
+
+              @Override
+              public String name() {
+                return "fixed";
+              }
+            });
+
+    // Wrap two distinct target objects whose identity equals/hashCode differ.
+    Row gettersRow1 =
+        Row.withFieldValueGetters(schema, getters, new Object(), TypeDescriptor.of(Object.class));
+    Row gettersRow2 =
+        Row.withFieldValueGetters(schema, getters, new Object(), TypeDescriptor.of(Object.class));
+
+    assertEquals(storageRow, gettersRow1);
+    assertEquals(gettersRow1, storageRow);
+    assertEquals(gettersRow1, gettersRow2);
+    assertEquals(storageRow.hashCode(), gettersRow1.hashCode());
+    assertEquals(gettersRow1.hashCode(), gettersRow2.hashCode());
+  }
+
+  @Test
+  public void testRowWithStorageArrayAndListSerialization() {
+    Schema schema = Schema.builder().addInt32Field("id").addNullableStringField("name").build();
+
+    Row fromArray = Row.attachValues(schema, 7, null);
+    Row fromList = Row.attachValues(schema, Arrays.asList(7, null));
+
+    assertEquals(fromArray, fromList);
+    assertEquals(Arrays.asList(7, null), fromArray.getValues());
+    assertEquals(Arrays.asList(7, null), fromList.getValues());
+    assertEquals(2, fromArray.getFieldCount());
+    assertEquals(Integer.valueOf(7), fromArray.getInt32(0));
+    assertNull(fromArray.getString(1));
+
+    Row cloned = SerializableUtils.clone(fromArray);
+    assertEquals(fromArray, cloned);
+    assertEquals(Arrays.asList(7, null), cloned.getValues());
+
+    Schema emptySchema = Schema.builder().build();
+    Row emptyRow = Row.withSchema(emptySchema).build();
+    assertEquals(0, emptyRow.getFieldCount());
+    assertTrue(emptyRow.getValues().isEmpty());
   }
 }

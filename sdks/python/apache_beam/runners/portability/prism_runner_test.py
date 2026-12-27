@@ -17,10 +17,12 @@
 # pytype: skip-file
 
 import argparse
+import ipaddress
 import logging
 import os.path
 import queue
 import shlex
+import socket
 import threading
 import time
 import typing
@@ -37,6 +39,7 @@ from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import DebugOptions
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.options.pipeline_options import PortableOptions
 from apache_beam.options.pipeline_options import StandardOptions
 from apache_beam.options.pipeline_options import TypeOptions
@@ -302,6 +305,29 @@ class PrismRunnerTest(portable_runner_test.PortableRunnerTest):
                   ('B-3', {10, 15, 16}),
               ])))
 
+  def test_early_processing_time_timer_after_window_closed(self):
+    # The early AfterProcessingTime(1) firing arms a processing-time timer.
+    # In batch, the watermark reaches the end of the global window first,
+    # fires the final pane, and garbage collects the window's trigger state.
+    # The slow downstream step keeps the job running until the stale timer
+    # fires, which must be dropped instead of crashing the runner.
+    def slow(x):
+      time.sleep(3)
+      return x
+
+    with self.create_pipeline() as p:
+      result = (
+          p
+          | beam.Create([1, 2, 3])
+          | beam.WindowInto(
+              window.GlobalWindows(),
+              trigger=trigger.AfterWatermark(
+                  early=trigger.AfterProcessingTime(1)),
+              accumulation_mode=trigger.AccumulationMode.DISCARDING)
+          | beam.CombineGlobally(sum).without_defaults()
+          | beam.Map(slow))
+      assert_that(result, equal_to([6]))
+
   def test_failing_dofn(self):
     # Prism interprets all bundle failures as RuntimeError
     with self.assertRaisesRegex(
@@ -562,6 +588,53 @@ class PrismRunnerSingletonTest(unittest.TestCase):
       servicer.StopWorker(
           beam_fn_api_pb2.StopWorkerRequest(worker_id="worker_2"), None)
       wait_for_workers(0)
+
+  def test_loopback_worker_binds_loopback_host(self):
+    runner = prism_runner.PrismRunner()
+    options = PipelineOptions()
+    p = beam.Pipeline(runner=runner, options=options)
+    _ = p | beam.Create([1])
+    proto_pipeline = p.to_runner_api(
+        default_environment=runner.default_environment(options))
+
+    bound_addresses = []
+    real_grpc_server = worker_pool_main.grpc.server
+
+    class _TrackingServer:
+      def __init__(self, inner):
+        self._inner = inner
+
+      def add_insecure_port(self, address):
+        bound_addresses.append(address)
+        return self._inner.add_insecure_port(address)
+
+      def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    cleanup_callbacks = []
+    try:
+      with mock.patch.object(worker_pool_main.grpc,
+                             'server',
+                             side_effect=lambda *a, **kw: _TrackingServer(
+                                 real_grpc_server(*a, **kw))):
+        cleanup_callbacks = runner.start_and_replace_loopback_environments(
+            proto_pipeline, options)
+    finally:
+      for callback in cleanup_callbacks:
+        callback()
+
+    self.assertEqual(len(bound_addresses), 1)
+    host, _ = bound_addresses[0].rsplit(':', 1)
+    host = host.strip('[]')
+    resolved_ips = {
+        info[4][0].split('%')[0]
+        for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    }
+    self.assertTrue(resolved_ips)
+    for ip in resolved_ips:
+      self.assertTrue(
+          ipaddress.ip_address(ip).is_loopback,
+          f'worker pool host {host!r} resolved to non-loopback IP {ip!r}')
 
 
 if __name__ == '__main__':
