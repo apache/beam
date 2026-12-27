@@ -288,7 +288,7 @@ class GenerateFromStringTest(unittest.TestCase):
 
     client = _make_mock_client()
     client.models.generate_content.side_effect = slow_generate
-    with mock.patch('apache_beam.ml.inference.gemini_inference.'
+    with mock.patch('apache_beam.ml.inference.utils.'
                     '_MAX_CONCURRENT_REQUESTS_PER_BATCH',
                     2):
       results = generate_from_string(

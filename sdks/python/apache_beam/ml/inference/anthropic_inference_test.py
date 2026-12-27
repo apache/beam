@@ -186,7 +186,7 @@ class MessageFromStringTest(unittest.TestCase):
 
     client = mock.MagicMock()
     client.messages.create.side_effect = slow_create
-    with mock.patch('apache_beam.ml.inference.anthropic_inference.'
+    with mock.patch('apache_beam.ml.inference.utils.'
                     '_MAX_CONCURRENT_REQUESTS_PER_BATCH',
                     2):
       results = message_from_string(

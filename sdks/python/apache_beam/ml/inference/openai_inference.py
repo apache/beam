@@ -81,12 +81,10 @@ import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Optional
-from typing import TypeVar
 from typing import Union
 
 from apache_beam.ml.inference import utils
@@ -113,19 +111,8 @@ __all__ = [
 
 LOGGER = logging.getLogger("OpenAIModelHandler")
 
-# Upper bound on the number of in-flight HTTP requests issued concurrently for
-# a single batch by request functions that call per-item endpoints (e.g. chat
-# completions). Bounds thread usage when adaptive batching produces large
-# batches; use max_batch_size to further limit per-batch concurrency. Also the
-# default max_batch_size for those functions: a failed request retries the
-# whole batch, so a larger batch only adds work to repeat.
-_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
-
 # The most inputs the embeddings endpoint accepts in one request.
 _MAX_INPUTS_PER_EMBEDDING_REQUEST = 2048
-
-_InputT = TypeVar('_InputT')
-_OutputT = TypeVar('_OutputT')
 
 
 def _retry_on_appropriate_error(exception: Exception) -> bool:
@@ -200,28 +187,6 @@ def _get_api_key(api_key: Optional[str],
   return api_key
 
 
-def _fan_out(fn: Callable[[_InputT], _OutputT],
-             items: Sequence[_InputT]) -> list[_OutputT]:
-  """Applies fn to each item concurrently and returns results in input order.
-
-  The synchronous OpenAI client is safe to share across threads (its
-  underlying connection pool is guarded by thread locks), so per-item requests
-  are dispatched on a bounded thread pool while reusing the client's pooled
-  connections. If any request raises, pending requests are cancelled and the
-  first exception (in input order) is propagated so Beam's retry logic can
-  handle the batch.
-  """
-  if len(items) <= 1:
-    return [fn(item) for item in items]
-  executor = ThreadPoolExecutor(
-      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
-      thread_name_prefix='OpenAIModelHandler')
-  try:
-    return list(executor.map(fn, items))
-  finally:
-    executor.shutdown(wait=True, cancel_futures=True)
-
-
 def chat_completion_from_string(
     model_name: str,
     batch: Sequence[str],
@@ -253,7 +218,7 @@ def chat_completion_from_string(
     return client.chat.completions.create(
         model=model_name, messages=messages, **inf_args)
 
-  return _fan_out(_request, batch)
+  return utils._fan_out(_request, batch, 'OpenAIModelHandler')
 
 
 def chat_completion_from_conversation(
@@ -286,7 +251,7 @@ def chat_completion_from_conversation(
     return client.chat.completions.create(
         model=model_name, messages=messages, **inf_args)
 
-  return _fan_out(_request, batch)
+  return utils._fan_out(_request, batch, 'OpenAIModelHandler')
 
 
 def embedding_from_string(
@@ -436,8 +401,9 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, 'OpenAI']):
     if max_batch_size is None and not skip_default:
       max_batch_size = max(
           min_batch_size or 0,
-          _MAX_INPUTS_PER_EMBEDDING_REQUEST if request_fn
-          is embedding_from_string else _MAX_CONCURRENT_REQUESTS_PER_BATCH)
+          _MAX_INPUTS_PER_EMBEDDING_REQUEST
+          if request_fn is embedding_from_string else
+          utils._MAX_CONCURRENT_REQUESTS_PER_BATCH)
     if max_batch_size is not None:
       self._batching_kwargs["max_batch_size"] = max_batch_size
     if max_batch_duration_secs is not None:
