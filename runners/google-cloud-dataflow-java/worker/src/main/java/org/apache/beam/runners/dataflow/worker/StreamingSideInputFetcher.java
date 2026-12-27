@@ -135,8 +135,8 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
         if (found.isEmpty()) {
           continue;
         }
-        Set<Windmill.GlobalDataRequest> before = new HashSet<>(windowBlockedSet);
         windowBlockedSet.removeAll(found);
+        blockedMapDirty = true;
 
         if (windowBlockedSet.isEmpty()) {
           // Notifications were received for all side inputs for this window.
@@ -156,9 +156,6 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
           if (allSideInputsCached) {
             readyWindows.add(window);
           }
-        }
-        if (!before.equals(windowBlockedSet)) {
-          blockedMapDirty = true;
         }
       }
     }
