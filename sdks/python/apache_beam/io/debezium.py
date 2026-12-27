@@ -108,7 +108,7 @@ ReadFromDebeziumSchema = NamedTuple(
     'ReadFromDebeziumSchema',
     [('connector_class', str), ('username', str), ('password', str),
      ('host', str), ('port', str), ('max_number_of_records', Optional[int]),
-     ('connection_properties', list[str]),
+     ('connection_properties', Optional[list[str]]),
      ('start_offset', Optional[list[str]]),
      ('offset_storage_path', Optional[str]), ('full_metadata', Optional[bool]),
      ('schema_change_events', Optional[bool])])
