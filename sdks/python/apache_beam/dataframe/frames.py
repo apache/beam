@@ -4729,12 +4729,11 @@ def _liftable_agg(meth, postagg_meth=None):
   else:
     post_agg_name, _ = frame_base.name_and_func(postagg_meth)
 
-  @frame_base.with_docs_from(DataFrameGroupBy, name=agg_name)
-  def wrapper(self, *args, **kwargs):
+  def wrapper(self, **kwargs):
     assert isinstance(self, DeferredGroupBy)
 
     if 'min_count' in kwargs:
-      return _unliftable_agg(meth)(self, *args, **kwargs)
+      return _unliftable_agg(meth)(self, **kwargs)
 
     to_group = self._ungrouped.proxy().index
     # With observed=True a partition emits only the categories it holds, so the
@@ -4782,7 +4781,10 @@ def _liftable_agg(meth, postagg_meth=None):
         preserves_partition_by=partitionings.Arbitrary())
     return frame_base.DeferredFrame.wrap(post_agg)
 
-  return wrapper
+  # args_to_kwargs uses this name to find the arguments of the pandas method.
+  wrapper.__name__ = agg_name
+  return frame_base.with_docs_from(DataFrameGroupBy)(
+      frame_base.args_to_kwargs(DataFrameGroupBy)(wrapper))
 
 
 def _unliftable_agg(meth):
@@ -4810,7 +4812,18 @@ def _unliftable_agg(meth):
               **groupby_kwargs))
 
     grouped_proxy = grouped(self._ungrouped.proxy())
-    proxy = getattr(grouped_proxy, agg_name)(**kwargs)
+    if (agg_name in ('corr', 'cov') and grouped_proxy.ndim == 1 and
+        (args or 'other' in kwargs)):
+      # pandas aligns other with the original index, but self._ungrouped only
+      # has the grouping keys in its index.
+      raise NotImplementedError(
+          f"SeriesGroupBy.{agg_name}(other) is not implemented yet. If both "
+          "Series are columns of the same DataFrame, use "
+          f"df.groupby(...)[[column, other_column]].{agg_name}() instead.")
+
+    # Let pandas match args to parameters. corr and cov have different
+    # parameters on a Series and on a DataFrame.
+    proxy = getattr(grouped_proxy, agg_name)(*args, **kwargs)
     if agg_name == 'skew':
       # pandas keeps the integer/bool dtype of an empty input, but the skew of
       # integer/bool data is computed as float64.
@@ -4828,7 +4841,7 @@ def _unliftable_agg(meth):
 
     post_agg = expressions.ComputedExpression(
         agg_name,
-        lambda df: getattr(grouped(df), agg_name)(**kwargs),
+        lambda df: getattr(grouped(df), agg_name)(*args, **kwargs),
         [self._ungrouped],
         proxy=proxy,
         requires_partition_by=(partitionings.Singleton(reason=(
@@ -4932,6 +4945,12 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   Raises:
       NotImplementedError: If the aggregation function type is unsupported.
   """
+  if callable(agg_func) and (_is_associative(agg_func) or
+                             _is_liftable_with_sum(agg_func)):
+    # For these NumPy functions args starts with axis, which has no effect on a
+    # single column. pandas would take it for skipna or numeric_only instead.
+    args = ()
+
   if _is_associative(agg_func):
     return _liftable_agg(agg_func)(gb, *args, **kwargs)
   elif _is_liftable_with_sum(agg_func):

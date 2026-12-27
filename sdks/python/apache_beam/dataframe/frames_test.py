@@ -1934,6 +1934,9 @@ class DeferredFrameTest(_AbstractFrameTest):
 # https://github.com/pandas-dev/pandas/issues/40139
 ALL_GROUPING_AGGREGATIONS = sorted(
     set(frames.ALL_AGGREGATIONS) - set(('kurt', 'kurtosis')))
+# corr, cov on a grouped Series require an other argument
+ALL_SERIES_GROUPING_AGGREGATIONS = sorted(
+    set(ALL_GROUPING_AGGREGATIONS) - set(('corr', 'cov')))
 AGGREGATIONS_WHERE_NUMERIC_ONLY_DEFAULTS_TO_TRUE_IN_PANDAS_1 = set(
     frames.ALL_AGGREGATIONS) - set((
         'nunique',
@@ -2034,14 +2037,9 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda df: df.groupby(['second', 'A']).sum(), df)
 
-  @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
+  @parameterized.expand(ALL_SERIES_GROUPING_AGGREGATIONS)
   def test_groupby_project_series(self, agg_type):
     df = GROUPBY_DF
-
-    if agg_type in ('corr', 'cov'):
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20895: "
-          "SeriesGroupBy.{corr, cov} do not raise the expected error.")
 
     kwargs = numeric_only_kwargs_for_pandas_2(agg_type)
     self._run_test(
@@ -2220,6 +2218,57 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda df: df.groupby('group').sum(min_count=2), df)
 
+  # All of these give a different result if the arguments are ignored. For max,
+  # min, prod and sum the second argument is min_count, and only one of the
+  # groups has 45 values.
+  @parameterized.expand([
+      ('describe', [.9]),
+      ('max', False, 45),
+      ('min', False, 45),
+      ('nunique', False),
+      ('prod', False, 45),
+      ('quantile', .9),
+      ('sem', 0),
+      ('std', 0),
+      ('sum', False, 45),
+      ('var', 0),
+  ])
+  def test_groupby_positional_args(self, agg_type, *args):
+    self._run_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(*args),
+        GROUPBY_DF)
+    self._run_test(
+        lambda df: getattr(df.groupby('group')[['foo', 'bar']], agg_type)
+        (*args),
+        GROUPBY_DF)
+    self._run_test(
+        lambda df: df.groupby('group').foo.agg(agg_type, *args), GROUPBY_DF)
+
+  def test_groupby_agg_numpy_positional_args(self):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2],
+        'bar': [1, 2, 3, 5],
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    # The first argument of these is axis. It must not be used as skipna.
+    self._run_test(lambda df: df.groupby('group').foo.agg(np.any, 0), df)
+    self._run_test(lambda df: df.groupby('group').foo.agg(np.size, 0), df)
+
+    self._run_test(lambda df: df.groupby('group').bar.agg(np.quantile, .9), df)
+
+  def test_groupby_positional_numeric_only(self):
+    # GROUPBY_DF also has a column of strings.
+    self._run_test(
+        lambda df: df.groupby('group').sum(True), GROUPBY_DF, check_proxy=False)
+    self._run_test(
+        lambda df: df.groupby('group').corr('pearson', 45, True),
+        GROUPBY_DF,
+        check_proxy=False)
+    self._run_test(
+        lambda df: df.groupby('group').cov(45, 0, True),
+        GROUPBY_DF,
+        check_proxy=False)
+
   def test_groupby_describe_multiple_keys(self):
     df = pd.DataFrame({
         'foo': [1, 2, 3, 4, 5, 6, 7, 9],
@@ -2262,18 +2311,36 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(
         lambda df: agg(df, df.foo % 3), GROUPBY_DF, check_proxy=False)
 
-  @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
+  @parameterized.expand(ALL_SERIES_GROUPING_AGGREGATIONS)
   def test_series_groupby_series(self, agg_type):
-    if agg_type in ('corr', 'cov'):
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20895: "
-          "SeriesGroupBy.{corr, cov} do not raise the expected error.")
     self._run_test(
         lambda df: df[df.foo < 40].bar.groupby(df.group).agg(agg_type),
         GROUPBY_DF)
     self._run_test(
         lambda df: df[df.foo < 40].bar.groupby(df.foo % 3).agg(agg_type),
         GROUPBY_DF)
+
+  @parameterized.expand(['corr', 'cov'])
+  def test_series_groupby_corr_cov(self, agg_type):
+    # Without other, Beam raises the same error as pandas.
+    self._run_error_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(), GROUPBY_DF)
+    self._run_error_test(
+        lambda df: getattr(df.foo.groupby(df.group), agg_type)(), GROUPBY_DF)
+    self._run_error_test(
+        lambda df: df.groupby('group').foo.agg(agg_type), GROUPBY_DF)
+
+    # With other, Beam says that it isn't supported, also when other isn't
+    # deferred.
+    df = _get_deferred_args(GROUPBY_DF)[0]
+    grouped = df.groupby('group').foo
+    for other in (df.bar, GROUPBY_DF.bar):
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(grouped, agg_type)(other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(grouped, agg_type)(other=other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        grouped.agg(agg_type, other)
 
   def test_groupby_series_apply(self):
     df = GROUPBY_DF
