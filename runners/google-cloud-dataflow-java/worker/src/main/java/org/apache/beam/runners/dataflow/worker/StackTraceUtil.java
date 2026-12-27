@@ -32,7 +32,10 @@ import org.slf4j.LoggerFactory;
 @Internal
 public final class StackTraceUtil {
   private static final ImmutableSet<String> FRAMEWORK_CLASSES =
-      ImmutableSet.of(SimpleDoFnRunner.class.getName(), DoFnInstanceManagers.class.getName());
+      ImmutableSet.of(
+          SimpleDoFnRunner.class.getName(),
+          DoFnInstanceManagers.class.getName(),
+          FastStatelessParDoFn.class.getName());
   private static final Logger LOG = LoggerFactory.getLogger(StackTraceUtil.class);
 
   public static String getStackTraceForLullMessage(StackTraceElement[] stackTrace) {
