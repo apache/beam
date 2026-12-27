@@ -4025,7 +4025,7 @@ public class TieredWindmillStateCacheTest {
       TieredCacheBonusTuner tuner = cache.tunerForTesting();
       assertNotNull(tuner);
       long unit = tuner.sampleUnit();
-      int topLevel = TieredCacheBonusTuner.BONUS_LEVELS.length - 1;
+      int topLevel = tuner.shadowCount() - 1;
       int budgetUnits = (int) (maxWeight / unit);
 
       // Seed half the budget with tiny proven small groups so shadows[topLevel] holds one more
