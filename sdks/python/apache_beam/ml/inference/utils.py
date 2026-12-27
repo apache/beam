@@ -35,6 +35,7 @@ from apache_beam.coders import FloatCoder
 from apache_beam.io.fileio import EmptyMatchTreatment
 from apache_beam.io.fileio import MatchContinuously
 from apache_beam.io.filesystem import FileMetadata
+from apache_beam.metrics.metric import Metrics
 from apache_beam.ml.inference.base import ModelMetadata
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.transforms import trigger
@@ -84,6 +85,56 @@ def _fan_out(
     return list(executor.map(fn, items))
   finally:
     executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _read_token_count(usage: Any, name: str) -> int:
+  """Returns a token count from the usage of a response, or 0 if it is unknown.
+
+  APIs can leave out the usage or parts of it, and the clients don't always
+  reject invalid values.
+  """
+  value = getattr(usage, name, None)
+  return value if isinstance(value, int) and value > 0 else 0
+
+
+def _count_tokens(
+    namespace: str, input_tokens: int, output_tokens: int) -> None:
+  """Adds the tokens of a response to the counters of the step.
+
+  Must be called on the thread that processes the bundle. Counter updates from
+  other threads are ignored.
+  """
+  # Skip unknown counts instead of reporting 0, and numbers that don't fit into
+  # a signed 64-bit counter.
+  if 0 < input_tokens < 2**63:
+    Metrics.counter(namespace, 'num_input_tokens').inc(input_tokens)
+  if 0 < output_tokens < 2**63:
+    Metrics.counter(namespace, 'num_output_tokens').inc(output_tokens)
+
+
+def _fan_out_and_count_tokens(
+    fn: Callable[[_InputT], _OutputT],
+    items: Sequence[_InputT],
+    namespace: str,
+    get_tokens: Callable[[_OutputT], tuple[int, int]]) -> list[_OutputT]:
+  """Calls _fan_out and counts the tokens of every response.
+
+  This includes the responses of a batch in which another request failed. They
+  are dropped here, so RemoteModelHandler never sees them, but their tokens were
+  used. get_tokens returns the number of input and output tokens of a response.
+  """
+  tokens: list[tuple[int, int]] = []
+
+  def _call(item: _InputT) -> _OutputT:
+    response = fn(item)
+    tokens.append(get_tokens(response))
+    return response
+
+  try:
+    return _fan_out(_call, items, thread_name_prefix=namespace)
+  finally:
+    for input_tokens, output_tokens in tokens:
+      _count_tokens(namespace, input_tokens, output_tokens)
 
 
 def _convert_to_result(

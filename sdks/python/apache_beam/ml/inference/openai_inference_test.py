@@ -27,12 +27,14 @@ import types
 import unittest
 import zlib
 from dataclasses import dataclass
+from typing import Any
 from unittest import mock
 
 from parameterized import parameterized
 
 import apache_beam as beam
 from apache_beam.internal import pickler
+from apache_beam.metrics.metric import MetricsFilter
 from apache_beam.ml.inference import openai_inference
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.ml.inference.base import RunInference
@@ -86,6 +88,7 @@ class FakeChatCompletion:
   choices: list
   model: str = _TEST_MODEL
   id: str = 'fake-id'
+  usage: Any = None
 
 
 @dataclass
@@ -101,6 +104,7 @@ class FakeEmbeddingResponse:
   """Picklable stand-in for CreateEmbeddingResponse."""
   data: list
   model: str = _TEST_EMBEDDING_MODEL
+  usage: Any = None
 
 
 class _FakeSecret(Secret):
@@ -142,6 +146,13 @@ def _fake_openai_module():
 def _make_fake_chat_response(text):
   return FakeChatCompletion(
       choices=[FakeChoice(message=FakeChatMessage(content=text))])
+
+
+def _make_fake_usage(prompt_tokens, completion_tokens, total_tokens):
+  return types.SimpleNamespace(
+      prompt_tokens=prompt_tokens,
+      completion_tokens=completion_tokens,
+      total_tokens=total_tokens)
 
 
 def _make_fake_embedding_response(batch, embedding_dim=4):
@@ -435,6 +446,27 @@ class EmbeddingFromStringTest(unittest.TestCase):
     self.assertEqual(call_args.kwargs['dimensions'], 256)
 
 
+class GetTokensTest(unittest.TestCase):
+  @parameterized.expand([
+      ('chat', (10, 2, 12), (10, 2)),
+      ('embeddings', (10, None, 10), (10, 0)),
+      ('no_total', (10, 2, None), (10, 2)),
+      # For example, Gemini's OpenAI-compatible endpoint.
+      ('reasoning_tokens_only_in_total', (10, 2, 62), (10, 52)),
+      ('no_input', (None, 2, 62), (0, 2)),
+      ('only_total', (None, None, 62), (0, 0)),
+      ('invalid', ('10', -2, 62.0), (0, 0)),
+  ])
+  def test_get_tokens(self, unused_name, usage, expected):
+    response = _make_fake_chat_response('ok')
+    response.usage = _make_fake_usage(*usage)
+    self.assertEqual(openai_inference._get_tokens(response), expected)
+
+  def test_no_usage(self):
+    response = _make_fake_chat_response('ok')
+    self.assertEqual(openai_inference._get_tokens(response), (0, 0))
+
+
 class OpenAIModelHandlerTest(unittest.TestCase):
   def test_max_batch_weight_requires_element_size_fn(self):
     with self.assertRaisesRegex(ValueError,
@@ -713,6 +745,37 @@ def _env_var_request_fn(model_name, batch, client, inference_args):
   return [os.environ.get('FOO') for _ in batch]
 
 
+class _OpenAIModelHandlerWithUsage(OpenAIModelHandler):
+  """Uses a fake client whose responses report token usage.
+
+  The first request for the prompt 'fails once' fails, but only after all three
+  requests of its batch were sent.
+  """
+  def create_client(self):
+    batch_is_sent = threading.Barrier(3, timeout=30)
+    errors = [ConnectionError()]
+
+    def create_chat_completion(model, messages):
+      batch_is_sent.wait()
+      prompt = messages[-1]['content']
+      if prompt == 'fails once' and errors:
+        raise errors.pop()
+      tokens = {'a': 1, 'fails once': 10, 'b': 100}[prompt]
+      response = _make_fake_chat_response(prompt)
+      response.usage = _make_fake_usage(tokens, 2 * tokens, 3 * tokens)
+      return response
+
+    def create_embeddings(model, input):
+      response = _make_fake_embedding_response(input)
+      response.usage = _make_fake_usage(10, None, 10)
+      return response
+
+    client = _make_mock_client()
+    client.chat.completions.create.side_effect = create_chat_completion
+    client.embeddings.create.side_effect = create_embeddings
+    return client
+
+
 @unittest.skipIf(APIStatusError is None, _OPENAI_NOT_INSTALLED)
 class OpenAIRunInferencePipelineTest(unittest.TestCase):
   def test_pipeline_sets_env_vars(self):
@@ -788,6 +851,55 @@ class OpenAIRunInferencePipelineTest(unittest.TestCase):
           | RunInference(handler)
           | beam.Map(lambda r: r.example))
       assert_that(results, equal_to(inputs))
+
+
+class OpenAITokenMetricsTest(unittest.TestCase):
+  """These tests don't require openai to be installed."""
+  def _run_and_get_counters(self, request_fn, batch, expected_answers=None):
+    handler = _OpenAIModelHandlerWithUsage(
+        model_name=_TEST_MODEL,
+        request_fn=request_fn,
+        api_key='fake-key',
+        retry_filter=lambda error: isinstance(error, ConnectionError))
+    pipeline = TestPipeline()
+    results = pipeline | beam.Create([batch]) | RunInference(
+        handler.with_no_batching())
+    if expected_answers:
+      answers = results | beam.Map(
+          lambda r: r.inference.choices[0].message.content)
+      assert_that(answers, equal_to(expected_answers))
+    result = pipeline.run()
+    result.wait_until_finish()
+    counters = result.metrics().query(
+        MetricsFilter().with_namespace('OpenAIModelHandler'))['counters']
+    return {c.key.metric.name: c.committed for c in counters}
+
+  @parameterized.expand([
+      ('string', chat_completion_from_string, ['a', 'fails once', 'b']),
+      (
+          'conversation',
+          chat_completion_from_conversation,
+          [[{
+              'role': 'user', 'content': prompt
+          }] for prompt in ('a', 'fails once', 'b')]),
+  ])
+  @mock.patch('apache_beam.ml.inference.base.ReactiveThrottler.throttle')
+  @mock.patch('apache_beam.ml.inference.base.retry.Clock.sleep')
+  def test_counts_tokens_of_every_response(
+      self, unused_name, request_fn, batch, unused_sleep, unused_throttle):
+    # Two responses from the first try, which were dropped, and three from the
+    # second.
+    counters = self._run_and_get_counters(
+        request_fn, batch, expected_answers=['a', 'fails once', 'b'])
+    self.assertEqual(
+        counters, {
+            'num_input_tokens': 101 + 111, 'num_output_tokens': 202 + 222
+        })
+
+  def test_counts_embedding_tokens(self):
+    self.assertEqual(
+        self._run_and_get_counters(embedding_from_string, ['a', 'b', 'c']),
+        {'num_input_tokens': 10})
 
 
 class ApiKeySecretTest(unittest.TestCase):

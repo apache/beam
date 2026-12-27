@@ -108,6 +108,16 @@ class FanOutTest(unittest.TestCase):
     self.assertEqual(sorted(finished), sorted(started)[1:])
 
 
+class CountTokensTest(unittest.TestCase):
+  @mock.patch.object(utils.Metrics, 'counter')
+  def test_skips_numbers_that_a_counter_cannot_hold(self, counter):
+    utils._count_tokens('TestHandler', 2**63, 5)
+    counter.assert_called_once_with('TestHandler', 'num_output_tokens')
+    counter.reset_mock()
+    utils._count_tokens('TestHandler', 5, 2**63)
+    counter.assert_called_once_with('TestHandler', 'num_input_tokens')
+
+
 class WatchFilePatternTest(unittest.TestCase):
   def test_latest_file_combine_fn_picks_newest_regardless_of_order(self):
     older = _file('older.py', 10)

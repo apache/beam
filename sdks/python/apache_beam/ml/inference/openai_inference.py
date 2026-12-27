@@ -111,6 +111,8 @@ __all__ = [
 
 LOGGER = logging.getLogger("OpenAIModelHandler")
 
+_METRICS_NAMESPACE = 'OpenAIModelHandler'
+
 # The most inputs the embeddings endpoint accepts in one request.
 _MAX_INPUTS_PER_EMBEDDING_REQUEST = 2048
 
@@ -187,6 +189,18 @@ def _get_api_key(api_key: Optional[str],
   return api_key
 
 
+def _get_tokens(response: Any) -> tuple[int, int]:
+  """Returns the number of input and output tokens that a response reports."""
+  usage = getattr(response, 'usage', None)
+  input_tokens = utils._read_token_count(usage, 'prompt_tokens')
+  output_tokens = utils._read_token_count(usage, 'completion_tokens')
+  if input_tokens:
+    # Some APIs, such as Gemini's, only include reasoning tokens in the total.
+    total_tokens = utils._read_token_count(usage, 'total_tokens')
+    output_tokens = max(output_tokens, total_tokens - input_tokens)
+  return input_tokens, output_tokens
+
+
 def chat_completion_from_string(
     model_name: str,
     batch: Sequence[str],
@@ -218,7 +232,8 @@ def chat_completion_from_string(
     return client.chat.completions.create(
         model=model_name, messages=messages, **inf_args)
 
-  return utils._fan_out(_request, batch, 'OpenAIModelHandler')
+  return utils._fan_out_and_count_tokens(
+      _request, batch, _METRICS_NAMESPACE, _get_tokens)
 
 
 def chat_completion_from_conversation(
@@ -251,7 +266,8 @@ def chat_completion_from_conversation(
     return client.chat.completions.create(
         model=model_name, messages=messages, **inf_args)
 
-  return utils._fan_out(_request, batch, 'OpenAIModelHandler')
+  return utils._fan_out_and_count_tokens(
+      _request, batch, _METRICS_NAMESPACE, _get_tokens)
 
 
 def embedding_from_string(
@@ -279,6 +295,7 @@ def embedding_from_string(
   inf_args = dict(inference_args)
   response = client.embeddings.create(
       model=model_name, input=list(batch), **inf_args)
+  utils._count_tokens(_METRICS_NAMESPACE, *_get_tokens(response))
   return sorted(response.data, key=lambda x: x.index)
 
 
@@ -316,6 +333,12 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, 'OpenAI']):
     conversations (with each batch's per-item requests dispatched
     concurrently), natively batched embeddings, system prompts, structured
     outputs, and custom OpenAI-compatible endpoints via `base_url`.
+
+    With the built-in request functions, the tokens that the API reports are
+    added to the ``num_input_tokens`` and ``num_output_tokens`` counters in the
+    ``OpenAIModelHandler`` metrics namespace. Input includes cached tokens and
+    output includes reasoning tokens. If the handler retries a batch, the tokens
+    of every attempt are counted.
 
     A single thread-safe ``OpenAI`` client is created per worker process and
     shared across bundle-processing threads, so pooled HTTP connections are
@@ -429,7 +452,7 @@ class OpenAIModelHandler(RemoteModelHandler[Any, PredictionResult, 'OpenAI']):
     retry_filter = kwargs.pop('retry_filter', _retry_on_appropriate_error)
 
     super().__init__(
-        namespace='OpenAIModelHandler', retry_filter=retry_filter, **kwargs)
+        namespace=_METRICS_NAMESPACE, retry_filter=retry_filter, **kwargs)
 
   def batch_elements_kwargs(self):
     return self._batching_kwargs
