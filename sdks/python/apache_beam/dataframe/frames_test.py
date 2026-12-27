@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import re
 import sys
 import unittest
@@ -2243,6 +2244,9 @@ class GroupByTest(_AbstractFrameTest):
         GROUPBY_DF)
     self._run_test(
         lambda df: df.groupby('group').foo.agg(agg_type, *args), GROUPBY_DF)
+    self._run_test(
+        lambda df: getattr(df.foo.groupby(df.group), agg_type)(*args),
+        GROUPBY_DF)
 
   def test_groupby_agg_numpy_positional_args(self):
     df = pd.DataFrame({
@@ -2287,12 +2291,24 @@ class GroupByTest(_AbstractFrameTest):
         lambda df: df.groupby(['group', 'other_group']).bar.agg(
             func, *args, **kwargs),
         df)
+    self._run_test(
+        lambda df: df.bar.groupby(df.group).agg(func, *args, **kwargs), df)
 
     df['group'] = pd.Categorical(df['group'], categories=['a', 'b', 'c'])
     self._run_test(
         lambda df: df.groupby('group', observed=True).bar.agg(
             func, *args, **kwargs),
         df)
+
+  @parameterized.expand([
+      ('builtin_sum', sum, 10),
+      ('numpy_std', np.std, 0),
+      ('quantile', 'quantile', .9),
+  ])
+  def test_groupby_named_agg_ignores_positional_args(self, _, func, arg):
+    df = pd.DataFrame({'bar': [1, 2, 3, 5], 'group': ['a', 'a', 'b', 'b']})
+    self._run_test(
+        lambda df: df.groupby('group').agg(None, arg, x=('bar', func)), df)
 
   def test_groupby_agg_builtin_sum_start(self):
     # The second argument of sum is start, not axis. pandas supports this only
@@ -2360,6 +2376,13 @@ class GroupByTest(_AbstractFrameTest):
         df,
         nonparallel=True)
 
+    df['key'] = [1, 2, 1, 1]
+    self._run_test(
+        lambda df: df.groupby(['group', 'key'], observed=False).bar.agg(
+            np.max, 0),
+        df,
+        nonparallel=True)
+
     # If all categories have rows the result has integers. The proxy is still a
     # float, like the proxy of max().
     df['group'] = df['group'].cat.remove_unused_categories()
@@ -2373,6 +2396,9 @@ class GroupByTest(_AbstractFrameTest):
       ('datetime', pd.date_range('2020-01-01', periods=3)),
       ('datetime_tz', pd.date_range('2020-01-01', periods=3, tz='UTC')),
       ('interval', pd.interval_range(0, 3)),
+      (
+          'interval_tz',
+          pd.interval_range(pd.Timestamp('2020-01-01', tz='UTC'), periods=3)),
       ('period', pd.period_range('2020-01-01', periods=3, freq='D')),
   ])
   def test_groupby_agg_function_args_dtypes(self, _, values):
@@ -2385,9 +2411,20 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(lambda df: df.groupby('group')['values'].agg(np.max, 0), df)
     self._run_test(lambda df: df.groupby('group')['values'].agg(np.size, 0), df)
 
+  def test_groupby_agg_function_args_arrow(self):
+    pa = pytest.importorskip('pyarrow')
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3)]
+    df = pd.DataFrame({
+        'date': pd.array(dates, dtype=pd.ArrowDtype(pa.date32())),
+        'group': ['a', 'a', 'b'],
+    })
+    self._run_test(lambda df: df.groupby('group').date.agg(np.max, 0), df)
+
   @parameterized.expand([
       ('any_axis', np.any, [1]),
       ('builtin_all', all, [0]),
+      ('cov_no_args', np.cov, []),
+      ('quantile_no_args', np.quantile, []),
       ('size_axis', np.size, [1]),
       ('sum_min_count', np.sum, [], {
           'min_count': 2
@@ -2418,6 +2455,10 @@ class GroupByTest(_AbstractFrameTest):
       grouped.size(1)
     with self.assertRaisesRegex(TypeError, 'numeric_only'):
       grouped.sum(False, numeric_only=True)
+    with self.assertRaisesRegex(TypeError, 'count'):
+      grouped.agg('count', True)
+    with self.assertRaisesRegex(TypeError, 'size'):
+      grouped.agg('size', 1)
 
   def test_groupby_positional_numeric_only(self):
     # GROUPBY_DF also has a column of strings.
@@ -2501,6 +2542,8 @@ class GroupByTest(_AbstractFrameTest):
     df = _get_deferred_args(GROUPBY_DF)[0]
     grouped = df.groupby('group').foo
     for other in (df.bar, GROUPBY_DF.bar):
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(df.foo.groupby(df.group), agg_type)(other)
       with self.assertRaisesRegex(NotImplementedError, agg_type):
         getattr(grouped, agg_type)(other)
       with self.assertRaisesRegex(NotImplementedError, agg_type):

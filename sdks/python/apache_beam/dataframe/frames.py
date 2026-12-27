@@ -4823,7 +4823,11 @@ def _unliftable_agg(meth):
 
     if agg_name == 'agg':
       proxy = _function_agg_proxy(
-          project(self._ungrouped.proxy()), groupby_kwargs, args, kwargs)
+          project(self._ungrouped.proxy()),
+          groupby_kwargs,
+          is_categorical_grouping,
+          args,
+          kwargs)
       proxy.index = grouped_proxy.size().index[:0]
     else:
       # Let pandas match args to parameters. corr and cov have different
@@ -4887,7 +4891,8 @@ def _proxy_sample(proxy):
     return None
   try:
     return pd.Series([0], name=proxy.name).astype(proxy.dtype)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, NotImplementedError):
+    # pyarrow raises a NotImplementedError, for example for dates and lists.
     return None
 
 def _one_row_sample(proxy):
@@ -4922,14 +4927,17 @@ def _one_row_sample(proxy):
   sample.columns = proxy.columns
   return sample
 
-def _function_agg_proxy(ungrouped, groupby_kwargs, args, kwargs):
-  """Returns the proxy of GroupBy.agg(*args, **kwargs) for a function that has
-  arguments. pandas doesn't call the function on an empty input, so this gets the
-  dtypes from one row. The index of the result is a placeholder.
+def _function_agg_proxy(
+    ungrouped, groupby_kwargs, is_categorical_grouping, args, kwargs):
+  """Returns the proxy of GroupBy.agg(*args, **kwargs) for a function. pandas
+  doesn't call the function on an empty input, so this gets the dtypes from one
+  row. The index of the result is a placeholder.
 
   Args:
       ungrouped: The proxy of the data, with only the group keys in its index.
       groupby_kwargs: The keyword arguments of the groupby call.
+      is_categorical_grouping: Whether the result can have categories that have no
+        rows.
       args: The function and its positional arguments.
       kwargs: The keyword arguments of the function."""
   def agg(data, **overrides):
@@ -4952,6 +4960,8 @@ def _function_agg_proxy(ungrouped, groupby_kwargs, args, kwargs):
     # The function may still support the real values of the other columns.
     return agg(ungrouped, observed=True)
 
+  if not is_categorical_grouping:
+    return proxy
   try:
     # With observed=False, all categories but one have no rows here. That can
     # change the dtype. For example, the max of integers is then NaN, which only a
@@ -4969,7 +4979,7 @@ def _agg_with_no_function(gb, *args, **kwargs):
 
   Args:
       gb: The groupby instance (DeferredGroupBy).
-      *args: Additional positional arguments passed to the aggregation funcs.
+      *args: Ignored, like in pandas.
       **kwargs: A dictionary where each key is the column name to aggregate,
                 the value is a tuple containing the input column name and
                 the aggregation function to apply.
@@ -4989,7 +4999,7 @@ def _agg_with_no_function(gb, *args, **kwargs):
   result_columns, result_frames = [], []
   for col_name, (input_col, agg_fn) in kwargs.items():
     frame = _handle_agg_function(
-      gb[input_col], agg_fn, f"agg_{col_name}", *args
+      gb[input_col], agg_fn, f"agg_{col_name}"
     )
     result_frames.append(frame)
     result_columns.append(col_name)
@@ -5022,16 +5032,23 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   Raises:
       NotImplementedError: If the aggregation function type is unsupported.
   """
-  if callable(agg_func) and (args or kwargs) and (
-      _is_associative(agg_func) or _is_liftable_with_sum(agg_func) or
-      _is_unliftable(agg_func)):
+  # Before NumPy 1.25 the names of np.max and np.min are amax and amin.
+  method = 'max' if agg_func is np.max else (
+      'min' if agg_func is np.min else agg_func)
+
+  is_method = (
+      _is_associative(method) or _is_liftable_with_sum(method) or
+      _is_unliftable(method))
+  needs_args = callable(agg_func) and agg_func in (np.cov, np.quantile)
+  if callable(agg_func) and is_method and (args or kwargs or needs_args):
     # Like pandas, replace a NumPy or builtin function with the GroupBy method of
     # the same name only if there are no arguments. The two can have different
     # parameters. For example, np.std starts with axis and GroupBy.std with ddof.
+    # pandas never replaces np.cov and np.quantile, which need arguments.
     return _unliftable_agg('agg')(gb, agg_func, *args, **kwargs)
 
-  if _is_associative(agg_func):
-    return _liftable_agg(agg_func)(gb, *args, **kwargs)
+  if _is_associative(method):
+    return _liftable_agg(method)(gb, *args, **kwargs)
   elif _is_liftable_with_sum(agg_func):
     return _liftable_agg(agg_func, postagg_meth='sum')(gb, *args, **kwargs)
   elif _is_unliftable(agg_func):
