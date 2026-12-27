@@ -4838,6 +4838,17 @@ def _unliftable_agg(meth):
       # pandas drops the names (and levels) of the group keys when describing
       # an empty input.
       proxy.index = grouped_proxy.size().index[:0]
+    elif agg_name == 'agg':
+      # pandas doesn't call the function on an empty input, so get the dtypes of
+      # the result from one row.
+      try:
+        proxy = grouped(_one_row_sample(
+            self._ungrouped.proxy())).agg(*args, **kwargs).iloc[:0]
+      except Exception:
+        # The function may still support the real values if a column has a dtype
+        # without an obvious sample value. Otherwise the arguments are invalid.
+        if _has_sample_values(project(self._ungrouped.proxy())):
+          raise
 
     post_agg = expressions.ComputedExpression(
         agg_name,
@@ -4884,6 +4895,45 @@ def _proxy_sample(proxy):
     return pd.Series([0], name=proxy.name).astype(proxy.dtype)
   except (TypeError, ValueError):
     return None
+
+def _columns(proxy):
+  return [proxy] if proxy.ndim == 1 else [col for _, col in proxy.items()]
+
+def _has_sample_values(proxy):
+  """Returns whether _proxy_sample supports all columns of the given proxy."""
+  return all(_proxy_sample(col) is not None for col in _columns(proxy))
+
+def _one_row_sample(proxy):
+  """Returns a one row DataFrame or Series with the dtypes and names of the
+  given proxy and its index. Columns that _proxy_sample doesn't support get an
+  empty string or the first category."""
+  def sample_values(dtype):
+    if isinstance(dtype, pd.CategoricalDtype):
+      code = 0 if len(dtype.categories) else -1
+      return pd.Categorical.from_codes([code], dtype=dtype)
+    sample = _proxy_sample(pd.Series(dtype=dtype))
+    return [''] if sample is None else sample.array
+
+  index = proxy.index
+  levels = [
+      sample_values(index.get_level_values(i).dtype)
+      for i in range(index.nlevels)
+  ]
+  if index.nlevels == 1:
+    sample_index = pd.Index(levels[0], name=index.name)
+  else:
+    sample_index = pd.MultiIndex.from_arrays(levels, names=index.names)
+
+  if proxy.ndim == 1:
+    return pd.Series(
+        sample_values(proxy.dtype), index=sample_index, name=proxy.name)
+  sample = pd.DataFrame({
+      i: sample_values(col.dtype)
+      for i, col in enumerate(_columns(proxy))
+  },
+                        index=sample_index)
+  sample.columns = proxy.columns
+  return sample
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """
@@ -4945,11 +4995,13 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   Raises:
       NotImplementedError: If the aggregation function type is unsupported.
   """
-  if callable(agg_func) and (_is_associative(agg_func) or
-                             _is_liftable_with_sum(agg_func)):
-    # For these NumPy functions args starts with axis, which has no effect on a
-    # single column. pandas would take it for skipna or numeric_only instead.
-    args = ()
+  if callable(agg_func) and (args or kwargs) and (
+      _is_associative(agg_func) or _is_liftable_with_sum(agg_func) or
+      _is_unliftable(agg_func)):
+    # Like pandas, replace a NumPy or builtin function with the GroupBy method of
+    # the same name only if there are no arguments. The two can have different
+    # parameters. For example, np.std starts with axis and GroupBy.std with ddof.
+    return _unliftable_agg('agg')(gb, agg_func, *args, **kwargs)
 
   if _is_associative(agg_func):
     return _liftable_agg(agg_func)(gb, *args, **kwargs)
