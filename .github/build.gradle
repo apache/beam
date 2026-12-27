@@ -9,11 +9,12 @@
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
  *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an AS IS BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
  */
 
 buildscript {
@@ -29,12 +30,385 @@ buildscript {
     }
   }
   dependencies {
-    classpath group: 'org.yaml', name: 'snakeyaml', version: '2.2'
+    classpath group: 'org.snakeyaml', name: 'snakeyaml-engine', version: '2.6'
+  }
+}
+
+/**
+ * Lightweight, best-effort CI validator for GitHub Actions workflow runner-pool configuration.
+ *
+ * <p>This check guards against accidental misconfigurations (e.g., forgetting an explicit pool
+ * label on {@code self-hosted} jobs, accidentally targeting the {@code release} pool from a
+ * non-release workflow, or leaving a {@code release} job reachable from {@code pull_request}).
+ * It is intentionally simple and is NOT an adversarial security boundary; enforcement against
+ * untrusted or malicious workflow edits is handled separately by runtime repo/runner policy gates.
+ */
+class RunnerPoolValidator {
+  static final Set<String> RELEASE_POOL_ALLOWED_WORKFLOWS = [
+    'beam_Release_NightlySnapshot.yml',
+    'beam_Release_Python_NightlySnapshot.yml',
+    'build_release_candidate.yml',
+    'build_wheels.yml',
+    'deploy_release_candidate_pypi.yaml',
+    'finalize_release.yml',
+    'republish_released_docker_containers.yml',
+  ] as Set
+
+  static final Set<String> NON_RELEASE_POOL_LABELS = [
+    'main',
+    'small',
+    'highmem',
+    'highmem22',
+  ] as Set
+
+  static final Set<String> ALLOWED_POOL_LABELS = (NON_RELEASE_POOL_LABELS + ['release']) as Set
+
+  // Workflow-level `on:` triggers permitted on workflows that contain `release`-pool jobs.
+  // `pull_request` is included solely because `build_wheels.yml` declares `on: pull_request`;
+  // actual execution on `release` during `pull_request` is still blocked below by requiring
+  // every job referencing `release` to either exclude `pull_request` in its `if:` condition
+  // or route `pull_request` to a non-release pool in `runs-on`.
+  static final Set<String> RELEASE_WORKFLOW_ALLOWED_TRIGGERS = [
+    'workflow_dispatch',
+    'schedule',
+    'push',
+    'pull_request',
+  ] as Set
+
+  private static final java.util.regex.Pattern MATRIX_EXPR = ~/^\$\{\{\s*matrix\.([A-Za-z0-9_.-]+)\s*\}\}$/
+  private static final java.util.regex.Pattern RELEASE_LITERAL = ~/(?i)'release'/
+  private static final java.util.regex.Pattern PR_EQ_TERNARY =
+    ~/^\$\{\{\s*(?:github\.event_name\s*==\s*'pull_request'|'pull_request'\s*==\s*github\.event_name)\s*&&\s*'([a-z0-9_-]+)'\s*\|\|\s*'release'\s*\}\}$/
+  private static final java.util.regex.Pattern PR_NE_TERNARY =
+    ~/^\$\{\{\s*(?:github\.event_name\s*!=\s*'pull_request'|'pull_request'\s*!=\s*github\.event_name)\s*&&\s*'release'\s*\|\|\s*'([a-z0-9_-]+)'\s*\}\}$/
+
+  static Object parseWorkflowYaml(InputStream stream) {
+    def settings = org.snakeyaml.engine.v2.api.LoadSettings.builder()
+      .setAllowDuplicateKeys(false)
+      .build()
+    return new org.snakeyaml.engine.v2.api.Load(settings).loadFromInputStream(stream)
+  }
+
+  static Object parseWorkflowYaml(String yamlText) {
+    return parseWorkflowYaml(new ByteArrayInputStream(yamlText.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+  }
+
+  static List<String> validateWorkflow(String fname, Object workflowObj) {
+    List<String> errs = []
+    if (!(workflowObj instanceof Map) || !(workflowObj['jobs'] instanceof Map)) {
+      return errs
+    }
+
+    Set<String> triggerNames = extractTriggerNames(workflowObj['on'])
+    (workflowObj['jobs'] as Map).each { jobName, jobSpec ->
+      if (!(jobSpec instanceof Map) || jobSpec['runs-on'] == null) {
+        return
+      }
+      Map matrix = (jobSpec['strategy'] instanceof Map && jobSpec['strategy']['matrix'] instanceof Map)
+        ? (jobSpec['strategy']['matrix'] as Map)
+        : [:]
+
+      resolveMatrixRef(jobSpec['runs-on'], matrix).each { resolvedRunsOn ->
+        validateRunsOnEntry(fname, jobName.toString(), jobSpec as Map, triggerNames, resolvedRunsOn, matrix, errs)
+      }
+    }
+    return errs
+  }
+
+  private static Set<String> extractTriggerNames(Object onSpec) {
+    Set<String> names = [] as Set
+    if (onSpec instanceof String) {
+      names.add(onSpec.trim().toLowerCase(Locale.ROOT))
+    } else if (onSpec instanceof List) {
+      onSpec.each { if (it != null) names.add(it.toString().trim().toLowerCase(Locale.ROOT)) }
+    } else if (onSpec instanceof Map) {
+      onSpec.keySet().each { if (it != null) names.add(it.toString().trim().toLowerCase(Locale.ROOT)) }
+    }
+    return names
+  }
+
+  private static List<Object> resolveMatrixRef(Object value, Map matrix) {
+    if (!(value instanceof String)) {
+      return [value]
+    }
+    def matcher = MATRIX_EXPR.matcher(value.trim())
+    if (!matcher.matches()) {
+      return [value]
+    }
+    List<String> path = matcher.group(1).split('\\.').toList()
+    List<Object> candidates = []
+    if (matrix[path[0]] instanceof List) {
+      (matrix[path[0]] as List).each { item ->
+        def resolved = lookupPath(item, path.drop(1))
+        if (resolved != null) {
+          candidates.add(resolved)
+        }
+      }
+    }
+    if (matrix['include'] instanceof List) {
+      (matrix['include'] as List).each { inc ->
+        if (inc instanceof Map) {
+          def resolved = lookupPath(inc, path)
+          if (resolved != null) {
+            candidates.add(resolved)
+          }
+        }
+      }
+    }
+    return candidates.isEmpty() ? [value] : candidates
+  }
+
+  private static Object lookupPath(Object cur, List<String> path) {
+    for (String key : path) {
+      if (!(cur instanceof Map) || !cur.containsKey(key)) {
+        return null
+      }
+      cur = cur[key]
+    }
+    return cur
+  }
+
+  private static boolean routesPullRequestAwayFromRelease(String rawLabel) {
+    String lower = rawLabel.trim().toLowerCase(Locale.ROOT)
+    def mEq = PR_EQ_TERNARY.matcher(lower)
+    if (mEq.matches() && NON_RELEASE_POOL_LABELS.contains(mEq.group(1))) {
+      return true
+    }
+    def mNe = PR_NE_TERNARY.matcher(lower)
+    return mNe.matches() && NON_RELEASE_POOL_LABELS.contains(mNe.group(1))
+  }
+
+  private static boolean isJobGuardedAgainstPullRequest(Object ifExprObj) {
+    if (ifExprObj == null) {
+      return false
+    }
+    String expr = ifExprObj.toString().trim()
+    if (expr.startsWith('${{') && expr.endsWith('}}')) {
+      expr = expr.substring(3, expr.length() - 2).trim()
+    }
+    String lower = expr.toLowerCase(Locale.ROOT)
+    // Conservatively reject disjunctions (`||`) that could allow `pull_request` through.
+    if (lower.contains('||')) {
+      return false
+    }
+    return (lower =~ /github\.event_name\s*!=\s*'pull_request'|'pull_request'\s*!=\s*github\.event_name/).find() ||
+      (lower =~ /github\.event_name\s*==\s*'(?:schedule|push|workflow_dispatch)'|'(?:schedule|push|workflow_dispatch)'\s*==\s*github\.event_name/).find()
+  }
+
+  private static void validateRunsOnEntry(
+      String fname,
+      String jobName,
+      Map jobSpec,
+      Set<String> triggerNames,
+      Object runsOn,
+      Map matrix,
+      List<String> errs) {
+    boolean hasGroup = false
+    List<String> labels = []
+    if (runsOn instanceof String) {
+      labels = [runsOn]
+    } else if (runsOn instanceof List) {
+      runsOn.each { elem ->
+        resolveMatrixRef(elem, matrix).each { r ->
+          if (r != null) {
+            labels.add(r.toString())
+          }
+        }
+      }
+    } else if (runsOn instanceof Map) {
+      hasGroup = runsOn.containsKey('group')
+      def rawLabels = runsOn['labels']
+      if (rawLabels instanceof String) {
+        labels = [rawLabels]
+      } else if (rawLabels instanceof List) {
+        rawLabels.each { if (it != null) labels.add(it.toString()) }
+      }
+    }
+
+    List<String> releaseLabels = labels.findAll { String l ->
+      String lower = l.trim().toLowerCase(Locale.ROOT)
+      lower == 'release' || (lower.contains('${{') && RELEASE_LITERAL.matcher(lower).find())
+    }
+
+    if (!releaseLabels.isEmpty()) {
+      if (!RELEASE_POOL_ALLOWED_WORKFLOWS.contains(fname)) {
+        errs.add("Error validating ${fname} (job '${jobName}'): only allowlisted release workflows may use the 'release' runner pool (${RELEASE_POOL_ALLOWED_WORKFLOWS.sort().join(', ')}).")
+      }
+      List<String> disallowedTriggers = triggerNames.findAll { !RELEASE_WORKFLOW_ALLOWED_TRIGGERS.contains(it) }.sort()
+      if (!disallowedTriggers.isEmpty()) {
+        errs.add("Error validating ${fname} (job '${jobName}'): workflows using the 'release' runner pool may only use allowed workflow triggers (${RELEASE_WORKFLOW_ALLOWED_TRIGGERS.sort().join(', ')}); found disallowed trigger(s): ${disallowedTriggers.join(', ')}.")
+      }
+      if (triggerNames.contains('pull_request')) {
+        boolean guardedByIf = isJobGuardedAgainstPullRequest(jobSpec['if'])
+        boolean guardedByLabels = releaseLabels.every { routesPullRequestAwayFromRelease(it) }
+        if (!guardedByIf && !guardedByLabels) {
+          errs.add("Error validating ${fname} (job '${jobName}'): job uses the 'release' runner pool in a workflow with a 'pull_request' trigger and must either exclude 'pull_request' in its job-level 'if' condition or route 'pull_request' to a non-release pool in 'runs-on'.")
+        }
+      }
+    }
+
+    boolean needsPoolLabel = hasGroup || labels.size() > 1 || labels.any { it.trim().equalsIgnoreCase('self-hosted') }
+    if (needsPoolLabel) {
+      boolean hasPoolLabel = labels.any { String l ->
+        String lower = l.trim().toLowerCase(Locale.ROOT)
+        ALLOWED_POOL_LABELS.contains(lower) || routesPullRequestAwayFromRelease(l)
+      }
+      if (!hasPoolLabel) {
+        errs.add("Error validating ${fname} (job '${jobName}'): self-hosted job is missing an explicit pool label (${ALLOWED_POOL_LABELS.sort().join(', ')}); found labels: ${labels}.")
+      }
+    }
+  }
+}
+
+task testRunnerPoolValidator {
+  doLast {
+    def expectPass = { String desc, String fname, String yamlText ->
+      def errs = RunnerPoolValidator.validateWorkflow(fname, RunnerPoolValidator.parseWorkflowYaml(yamlText))
+      if (!errs.isEmpty()) {
+        throw new GradleException("testRunnerPoolValidator FAILED (${desc}): expected no errors, got:\n${errs.join('\n')}")
+      }
+    }
+    def expectFail = { String desc, String fname, String yamlText, String expectedSubstring ->
+      def errs = RunnerPoolValidator.validateWorkflow(fname, RunnerPoolValidator.parseWorkflowYaml(yamlText))
+      if (errs.isEmpty() || !errs.any { it.contains(expectedSubstring) }) {
+        throw new GradleException("testRunnerPoolValidator FAILED (${desc}): expected error containing '${expectedSubstring}', got:\n${errs}")
+      }
+    }
+
+    expectPass('GitHub-hosted runners and expression', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  a:
+    runs-on: ubuntu-latest
+  b:
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+''')
+
+    expectPass('self-hosted test pools', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  a:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+  b:
+    runs-on: [self-hosted, ubuntu-24.04, highmem]
+''')
+
+    expectFail('bare self-hosted rejected', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  a:
+    runs-on: self-hosted
+''', 'missing an explicit pool label')
+
+    expectFail('self-hosted list without pool label rejected', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  a:
+    runs-on: [self-hosted, ubuntu-24.04]
+''', 'missing an explicit pool label')
+
+    expectFail('object-form runs-on without pool label rejected', 'some_workflow.yml', '''
+on: pull_request
+jobs:
+  a:
+    runs-on:
+      group: beam
+      labels: [ubuntu-24.04]
+''', 'missing an explicit pool label')
+
+    expectFail('non-allowlisted workflow using release rejected', 'some_workflow.yml', '''
+on: workflow_dispatch
+jobs:
+  a:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectFail('non-allowlisted workflow using release via matrix.include rejected', 'some_workflow.yml', '''
+on: workflow_dispatch
+jobs:
+  a:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [[self-hosted, ubuntu-24.04, main]]
+        include:
+          - runner: [self-hosted, ubuntu-24.04, release]
+''', 'only allowlisted release workflows')
+
+    expectPass('allowlisted release workflow on workflow_dispatch/schedule', 'finalize_release.yml', '''
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+jobs:
+  a:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
+    expectFail('disallowed trigger on release workflow rejected', 'finalize_release.yml', '''
+on:
+  pull_request_target:
+jobs:
+  a:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', 'disallowed trigger(s): pull_request_target')
+
+    expectPass('build_wheels.yml PR routing and non-PR guards allowed', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+  schedule:
+jobs:
+  build_source:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+  build_wheels:
+    runs-on: ${{ matrix.os_python.runner }}
+    strategy:
+      matrix:
+        os_python:
+          - runner: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'main' || 'release' }}"]
+          - runner: macos-15
+  upload_wheels:
+    if: needs.check.outputs.ok == 'true' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+  branch_nightly:
+    if: github.repository_owner == 'apache' && github.event_name == 'schedule'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
+    expectFail('unguarded release job in pull_request workflow rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  upload:
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
+
+    expectFail('inverted PR ternary routing pull_request to release rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'release' || 'main' }}"]
+''', "exclude 'pull_request'")
+
+    expectFail('disjunctive if guard allowing pull_request rejected', 'build_wheels.yml', '''
+on:
+  push:
+  pull_request:
+jobs:
+  upload:
+    if: github.event_name != 'pull_request' || github.repository == 'apache/beam'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''', "exclude 'pull_request'")
   }
 }
 
 /** check that yml are valid */
 task check {
+  dependsOn testRunnerPoolValidator
   doLast {
     def workflowDoc = new File("${project.projectDir}/workflows/README.md").text
     List<String> errors = []
@@ -43,14 +417,23 @@ task check {
       include "*.yaml"
     }.each {
       def fname = it.getName()
-      // attempt load yml to make sure its valid
-      def workflow = new org.yaml.snakeyaml.Yaml().load(it.newInputStream())
+      // Load workflow YAML using YAML 1.2 (matching GitHub Actions) with duplicate-key rejection
+      def workflow
+      try {
+        workflow = it.withInputStream { stream -> RunnerPoolValidator.parseWorkflowYaml(stream) }
+      } catch (org.snakeyaml.engine.v2.exceptions.YamlEngineException e) {
+        errors.add("Error parsing ${fname}: ${e.message}")
+        return
+      }
+
+      // Best-effort check for self-hosted runner pool labels across all jobs
+      errors.addAll(RunnerPoolValidator.validateWorkflow(fname, workflow))
 
       // additional guards to ensure tests configured in same way
       if ( fname.startsWith("beam_PreCommit") || fname.startsWith("beam_PostCommit") ) {
         List paths
         try {
-          paths = (workflow.getAt(true).pull_request ?: workflow.getAt(true).pull_request_target).paths as List
+          paths = (workflow['on'].pull_request ?: workflow['on'].pull_request_target).paths as List
         } catch (Exception e) {
           errors.add("Fail to get the trigger path for ${fname}. " +
                     "Make sure it has a pull_request or pull_request_target trigger.")

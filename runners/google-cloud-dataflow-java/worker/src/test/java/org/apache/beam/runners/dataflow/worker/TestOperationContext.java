@@ -23,6 +23,7 @@ import org.apache.beam.runners.core.metrics.ExecutionStateTracker.ExecutionState
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
+import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.NoopProfileScope;
 import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler.ProfileScope;
 import org.apache.beam.runners.dataflow.worker.util.common.worker.OperationContext;
@@ -104,7 +105,8 @@ public class TestOperationContext extends DataflowOperationContext {
         nameContext,
         metricsContainer,
         executionStateTracker,
-        new TestExecutionStateRegistry());
+        new TestExecutionStateRegistry(),
+        ScopedProfiler.disabled());
     this.metricsContainer = metricsContainer;
     this.counterSet = counterSet;
   }

@@ -21,6 +21,7 @@ import contextlib
 import filecmp
 import logging
 import os
+import platform
 import shutil
 import tempfile
 import unittest
@@ -31,6 +32,8 @@ from parameterized import parameterized
 
 from apache_beam.io import localfilesystem
 from apache_beam.io.filesystem import BeamIOError
+from apache_beam.io.filesystem import FileMetadata
+from apache_beam.io.filesystems import FileSystems
 from apache_beam.options.pipeline_options import PipelineOptions
 
 # pytype: skip-file
@@ -228,6 +231,63 @@ class LocalFileSystemTest(unittest.TestCase):
     files = [f.path for f in result.metadata_list]
     self.assertCountEqual(files, [path1, path2])
 
+  def test_match_glob_with_forward_slashes(self):
+    # On Windows, listed paths use '\', but a pattern may use '/'.
+    self.fs.mkdirs(os.path.join(self.tmpdir, 'data'))
+    for name in ['a.txt', 'b.txt', 'c.csv']:
+      open(os.path.join(self.tmpdir, 'data', name), 'a').close()
+
+    pattern = self.tmpdir.replace(os.sep, '/') + '/data/*.txt'
+    result = self.fs.match([pattern])[0]
+    files = [os.path.basename(f.path) for f in result.metadata_list]
+    self.assertCountEqual(files, ['a.txt', 'b.txt'])
+
+    with self.tmpdir_as_cwd():
+      result = self.fs.match(['data/*.txt'])[0]
+      files = [os.path.basename(f.path) for f in result.metadata_list]
+      self.assertCountEqual(files, ['a.txt', 'b.txt'])
+
+  @unittest.skipUnless(
+      platform.system() == 'Windows', 'Windows path separators')
+  def test_match_files_treats_both_separators_alike_on_windows(self):
+    file_metas = [
+        FileMetadata('C:\\data\\a.txt', 0),
+        FileMetadata('C:/data\\b.txt', 0),
+        FileMetadata('C:\\data\\c.csv', 0),
+        FileMetadata('C:\\data\\sub\\d.txt', 0),
+    ]
+    for pattern in ['C:/data/*.txt', 'C:\\data\\*.txt', 'C:\\data/*.txt']:
+      files = [f.path for f in self.fs.match_files(file_metas, pattern)]
+      self.assertEqual(files, ['C:\\data\\a.txt', 'C:/data\\b.txt'], pattern)
+
+  def test_match_relative_glob_in_cwd(self):
+    with self.tmpdir_as_cwd():
+      open('users.json-00000-of-00002', 'a').close()
+      open('users.json-00001-of-00002', 'a').close()
+      open('other.txt', 'a').close()
+      os.mkdir('subdir')
+      open(os.path.join('subdir', 'nested.json'), 'a').close()
+
+      result = self.fs.match(['users.json*'])[0]
+      files = [f.path for f in result.metadata_list]
+      self.assertCountEqual(
+          files, ['users.json-00000-of-00002', 'users.json-00001-of-00002'])
+
+      nested = self.fs.match(['**'])[0]
+      nested_files = [f.path for f in nested.metadata_list]
+      self.assertCountEqual(
+          nested_files,
+          [
+              'users.json-00000-of-00002',
+              'users.json-00001-of-00002',
+              'other.txt',
+              os.path.join('subdir', 'nested.json'),
+          ])
+
+      self.fs.delete(['users.json*'])
+      self.assertFalse(self.fs.exists('users.json-00000-of-00002'))
+      self.assertTrue(self.fs.exists('other.txt'))
+
   def test_copy(self):
     path1 = os.path.join(self.tmpdir, 'f1')
     path2 = os.path.join(self.tmpdir, 'f2')
@@ -246,6 +306,110 @@ class LocalFileSystemTest(unittest.TestCase):
     self.assertEqual(
         list(error.exception.exception_details.keys()), [(path1, path2)])
 
+  @parameterized.expand([('file', False), ('directory', True)])
+  def test_copy_same_path_preserves_source(self, unused_name, is_directory):
+    path = os.path.join(self.tmpdir, 'source')
+    if is_directory:
+      os.mkdir(path)
+      data_path = os.path.join(path, 'data')
+    else:
+      data_path = path
+    with open(data_path, 'w') as output:
+      output.write('original data')
+
+    with self.assertRaises(BeamIOError):
+      self.fs.copy([path], [path])
+
+    with open(data_path) as source:
+      self.assertEqual(source.read(), 'original data')
+
+  def test_copy_equivalent_path_preserves_source(self):
+    path = os.path.join(self.tmpdir, 'source')
+    alias = os.path.join(self.tmpdir, '.', 'source')
+    with open(path, 'w') as output:
+      output.write('original data')
+
+    with self.assertRaises(BeamIOError):
+      self.fs.copy([path], [alias])
+
+    with open(path) as source:
+      self.assertEqual(source.read(), 'original data')
+
+  def test_copy_hard_link_preserves_source(self):
+    path = os.path.join(self.tmpdir, 'source')
+    alias = os.path.join(self.tmpdir, 'alias')
+    with open(path, 'w') as output:
+      output.write('original data')
+    os.link(path, alias)
+
+    with self.assertRaises(BeamIOError):
+      self.fs.copy([path], [alias])
+
+    self.assertTrue(os.path.samefile(path, alias))
+    with open(path) as source:
+      self.assertEqual(source.read(), 'original data')
+
+  def test_filesystems_copy_same_file_preserves_source(self):
+    path = os.path.join(self.tmpdir, 'source')
+    with open(path, 'w') as output:
+      output.write('original data')
+
+    with self.assertRaises(BeamIOError):
+      FileSystems.copy([path], [path])
+
+    with open(path) as source:
+      self.assertEqual(source.read(), 'original data')
+
+  @parameterized.expand([('file', False), ('directory', True)])
+  def test_copy_missing_source_preserves_destination(
+      self, unused_name, is_directory):
+    source = os.path.join(self.tmpdir, 'missing')
+    destination = os.path.join(self.tmpdir, 'destination')
+    if is_directory:
+      os.mkdir(destination)
+      data_path = os.path.join(destination, 'data')
+    else:
+      data_path = destination
+    with open(data_path, 'w') as output:
+      output.write('original data')
+
+    with self.assertRaises(BeamIOError):
+      self.fs.copy([source], [destination])
+
+    with open(data_path) as existing:
+      self.assertEqual(existing.read(), 'original data')
+
+  def test_copy_overwrites_existing_file(self):
+    source = os.path.join(self.tmpdir, 'source')
+    destination = os.path.join(self.tmpdir, 'destination')
+    with open(source, 'w') as output:
+      output.write('new data')
+    with open(destination, 'w') as output:
+      output.write('old data')
+
+    self.fs.copy([source], [destination])
+
+    with open(destination) as copied:
+      self.assertEqual(copied.read(), 'new data')
+    with open(source) as original:
+      self.assertEqual(original.read(), 'new data')
+
+  def test_copy_self_failure_does_not_skip_other_pairs(self):
+    source = os.path.join(self.tmpdir, 'source')
+    destination = os.path.join(self.tmpdir, 'destination')
+    with open(source, 'w') as output:
+      output.write('original data')
+
+    with self.assertRaises(BeamIOError) as error:
+      self.fs.copy([source, source], [source, destination])
+
+    self.assertEqual(
+        list(error.exception.exception_details), [(source, source)])
+    with open(source) as original:
+      self.assertEqual(original.read(), 'original data')
+    with open(destination) as copied:
+      self.assertEqual(copied.read(), 'original data')
+
   def test_copy_directory(self):
     path_t1 = os.path.join(self.tmpdir, 't1')
     path_t2 = os.path.join(self.tmpdir, 't2')
@@ -259,6 +423,184 @@ class LocalFileSystemTest(unittest.TestCase):
 
     self.fs.copy([path_t1], [path_t2])
     self.assertTrue(filecmp.cmp(path1, path2))
+
+  @parameterized.expand([
+      ('file', False, False),
+      ('directory', True, False),
+      ('relative_directory', True, True),
+  ])
+  def test_copy_to_ancestor_preserves_tree(
+      self, unused_name, is_directory, relative):
+    tree = {
+        'source': {
+            'data': 'source data'
+        } if is_directory else 'source data',
+        'sibling': 'unrelated data'
+    }
+    root = os.path.join(self.tmpdir, 'tree')
+    self.make_tree(root, tree)
+    source = os.path.join(root, 'source')
+    with self.tmpdir_as_cwd():
+      src = os.path.relpath(source) if relative else source
+      dst = os.path.relpath(root) if relative else root
+      with self.assertRaises(BeamIOError) as error:
+        FileSystems.copy([src], [dst])
+    self.assertEqual(list(error.exception.exception_details), [(src, dst)])
+    self.check_tree(root, tree)
+
+  @parameterized.expand(['missing', 'file', 'directory'])
+  def test_copy_to_descendant_preserves_tree(self, destination_kind):
+    tree = {'data': 'source data'}
+    if destination_kind != 'missing':
+      tree['child'] = (
+          'existing data' if destination_kind == 'file' else {
+              'keep': 'existing data'
+          })
+    source = os.path.join(self.tmpdir, 'source')
+    self.make_tree(source, tree)
+    destination = os.path.join(source, 'child')
+    # Prevent runaway recursion if the containment guard regresses.
+    with mock.patch.object(shutil, 'copytree', side_effect=AssertionError):
+      with self.assertRaises(BeamIOError) as error:
+        FileSystems.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
+    self.check_tree(source, tree)
+    if destination_kind == 'missing':
+      self.assertFalse(os.path.exists(destination))
+
+  @parameterized.expand([('file', False), ('directory', True)])
+  def test_copy_resolved_source_survives_destination_removal(
+      self, unused_name, is_directory):
+    outside = os.path.join(self.tmpdir, 'outside')
+    tree = {'data': 'source data'} if is_directory else 'source data'
+    self.make_tree(outside, tree)
+    destination = os.path.join(self.tmpdir, 'destination')
+    self.make_tree(destination, {'old': 'old data'})
+    source = os.path.join(destination, 'source')
+    try:
+      os.symlink(outside, source, target_is_directory=is_directory)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Symlinks unavailable: %s' % error)
+    FileSystems.copy([source], [destination])
+    self.check_tree(outside, tree)
+    self.check_tree(destination, tree)
+
+  @parameterized.expand(['source', 'destination'])
+  def test_copy_overlapping_symlink_targets_preserves_tree(self, alias_side):
+    root = os.path.join(self.tmpdir, 'tree')
+    tree = {'child': {'data': 'source data'}, 'sibling': 'unrelated data'}
+    self.make_tree(root, tree)
+    alias = os.path.join(self.tmpdir, 'alias')
+    try:
+      os.symlink(os.path.join(root, 'child'), alias, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Directory symlinks unavailable: %s' % error)
+    source, destination = ((alias, root) if alias_side == 'source'
+                           else (root, alias))
+    with self.assertRaises(BeamIOError):
+      FileSystems.copy([source], [destination])
+    self.check_tree(root, tree)
+    self.assertTrue(os.path.islink(alias))
+
+  def test_copy_to_link_entry_inside_source_preserves_tree(self):
+    source = os.path.join(self.tmpdir, 'source')
+    tree = {'data': 'source data'}
+    self.make_tree(source, tree)
+    outside = os.path.join(self.tmpdir, 'outside')
+    self.make_tree(outside, 'outside data')
+    destination = os.path.join(source, 'child')
+    try:
+      os.symlink(outside, destination)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Symlinks unavailable: %s' % error)
+    # Removing the link would turn the output into a real source subdirectory.
+    with mock.patch.object(shutil, 'copytree', side_effect=AssertionError):
+      with self.assertRaises(BeamIOError) as error:
+        FileSystems.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
+    self.assertTrue(os.path.islink(destination))
+    self.check_tree(source, tree)
+    self.check_tree(outside, 'outside data')
+
+  @parameterized.expand([
+      'bytes',
+      'mixed_bytes_source',
+      'mixed_bytes_destination',
+      'dotdot',
+      'drive_relative',
+      'missing_parents',
+  ])
+  def test_copy_disjoint_directories(self, path_kind):
+    if path_kind == 'drive_relative' and platform.system() != 'Windows':
+      self.skipTest('Windows drive-relative paths')
+    source = os.path.join(self.tmpdir, 'source')
+    destination = os.path.join(self.tmpdir, 'source-copy')
+    tree = {'data': 'source data'}
+    self.make_tree(source, tree)
+    self.make_tree(destination, {'old': 'old data'})
+    src, dst = source, destination
+    if path_kind in ('bytes', 'mixed_bytes_source'):
+      src = os.fsencode(src)
+    if path_kind in ('bytes', 'mixed_bytes_destination'):
+      dst = os.fsencode(dst)
+    if path_kind == 'dotdot':
+      dst = os.path.join(source, '..', 'source-copy')
+    elif path_kind == 'drive_relative':
+      src = os.path.splitdrive(source)[0] + 'source'
+    elif path_kind == 'missing_parents':
+      dst = destination = os.path.join(self.tmpdir, 'missing', 'destination')
+    with self.tmpdir_as_cwd():
+      self.fs.copy([src], [dst])
+    self.check_tree(source, tree)
+    self.check_tree(destination, tree)
+    self.assertFalse(os.path.exists(os.path.join(destination, 'old')))
+
+  @unittest.skipUnless(
+      platform.system() == 'Windows', 'Windows drive-relative paths')
+  def test_copy_drive_relative_source_to_ancestor(self):
+    root = os.path.join(self.tmpdir, 'tree')
+    tree = {'inner': {'data': 'source data'}}
+    self.make_tree(root, tree)
+    with self.tmpdir_as_cwd():
+      os.chdir(root)
+      source = os.path.splitdrive(root)[0] + 'inner'
+      with self.assertRaises(BeamIOError):
+        FileSystems.copy([source], [root])
+    self.check_tree(root, tree)
+
+  @parameterized.expand(['leaf', 'parent'])
+  def test_copy_cyclic_destination_preserves_source(self, cycle_kind):
+    source = os.path.join(self.tmpdir, 'source')
+    tree = {'data': 'source data'}
+    self.make_tree(source, tree)
+    cycle = os.path.join(self.tmpdir, 'cycle')
+    try:
+      os.symlink(cycle, cycle, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+      self.skipTest('Directory symlinks unavailable: %s' % error)
+    destination = cycle if cycle_kind == 'leaf' else os.path.join(
+        cycle, 'child')
+    with self.assertRaises(BeamIOError) as error:
+      FileSystems.copy([source], [destination])
+    self.assertIsInstance(
+        error.exception.exception_details[(source, destination)], OSError)
+    self.check_tree(source, tree)
+    self.assertTrue(os.path.lexists(cycle))
+
+  def test_copy_overlap_failure_does_not_skip_other_pairs(self):
+    root = os.path.join(self.tmpdir, 'tree')
+    self.make_tree(root, {'source': 'source data'})
+    source = os.path.join(root, 'source')
+    other = os.path.join(self.tmpdir, 'other')
+    self.make_tree(other, 'other data')
+    destination = os.path.join(self.tmpdir, 'destination')
+    with self.assertRaises(BeamIOError) as error:
+      FileSystems.copy([source, other], [root, destination])
+    self.assertEqual(list(error.exception.exception_details), [(source, root)])
+    self.check_tree(source, 'source data')
+    self.check_tree(destination, 'other data')
 
   def test_rename(self):
     path1 = os.path.join(self.tmpdir, 'f1')

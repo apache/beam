@@ -17,6 +17,7 @@
 
 # pytype: skip-file
 
+from apache_beam import version as beam_version
 from apache_beam.io.aws.clients import client_options
 from apache_beam.io.aws.clients.s3 import messages
 from apache_beam.options import pipeline_options
@@ -26,6 +27,7 @@ try:
   # pylint: disable=wrong-import-order, wrong-import-position
   # pylint: disable=ungrouped-imports
   import boto3
+  from botocore.config import Config
 
 except ImportError:
   boto3 = None
@@ -55,6 +57,8 @@ class Client(object):
     self.client = session.client(
         service_name='s3',
         api_version=s3_options.s3_api_version,
+        config=Config(
+            user_agent_extra='apache-beam/%s' % beam_version.__version__),
         **client_options.get_client_kwargs(options, pipeline_options.S3Options))
 
     self._download_request = None

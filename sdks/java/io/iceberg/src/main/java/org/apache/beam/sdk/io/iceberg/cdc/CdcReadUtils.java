@@ -19,6 +19,8 @@ package org.apache.beam.sdk.io.iceberg.cdc;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,12 +30,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
 import org.apache.beam.sdk.io.iceberg.ReadUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.apache.iceberg.Accessor;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -45,7 +46,9 @@ import org.apache.iceberg.data.DeleteFilter;
 import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.DeleteCounter;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
@@ -53,10 +56,13 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.ParquetMetricsRowGroupFilter;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.NaNUtil;
 import org.apache.iceberg.util.StructLikeSet;
+import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.crypto.FileDecryptionProperties;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -144,13 +150,28 @@ public final class CdcReadUtils {
         combined);
   }
 
+  /**
+   * Wraps the table's {@link FileIO} so files in an encrypted table are decrypted on open. Returns
+   * the plain IO unchanged for unencrypted tables.
+   */
+  private static EncryptingFileIO encryptingIO(Table table) {
+    return EncryptingFileIO.combine(table.io(), table.encryption());
+  }
+
+  /** Applies Parquet decryption properties to {@code builder} if {@code decrypted} needs them. */
+  private static ParquetReadOptions.Builder withDecryption(
+      ParquetReadOptions.Builder builder, InputFile decrypted) {
+    @Nullable FileDecryptionProperties decryption = ReadUtils.parquetDecryption(decrypted);
+    return decryption == null ? builder : builder.withDecryption(decryption);
+  }
+
   /** Returns a filter that skips records marked for deletion. */
   public static DeleteFilter<Record> genericDeleteFilter(
       Table table, Schema outputSchema, String dataFilePath, List<SerializableDeleteFile> deletes) {
     return new GenericDeleteFilter(
-        table.io(),
+        encryptingIO(table),
         dataFilePath,
-        table.schema(),
+        ReadUtils.fieldLookup(table),
         outputSchema,
         deletes.stream()
             .map(sdf -> sdf.createDeleteFile(table.specs(), table.sortOrders()))
@@ -165,9 +186,9 @@ public final class CdcReadUtils {
       List<SerializableDeleteFile> deletes,
       DeleteReader.PreloadedDeletes preloadedDeletes) {
     return new GenericDeleteReader(
-        table.io(),
+        encryptingIO(table),
         dataFilePath,
-        table.schema(),
+        ReadUtils.fieldLookup(table),
         outputSchema,
         deletes.stream()
             .map(sdf -> sdf.createDeleteFile(table.specs(), table.sortOrders()))
@@ -326,10 +347,16 @@ public final class CdcReadUtils {
 
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
 
     CloseableIterable<Record> records =
         createReader(task, table, scanConfig, requiredSchema, eqResidual);
@@ -355,7 +382,7 @@ public final class CdcReadUtils {
     // 1. pre-load the position index for this data file.
     PositionDeleteIndex posIndex;
     try {
-      DeleteLoader loader = new BaseDeleteLoader(df -> table.io().newInputFile(df.location()));
+      DeleteLoader loader = new BaseDeleteLoader(encryptingIO(table)::newInputFile);
       posIndex = loader.loadPositionDeletes(posFiles, dataFilePath);
     } catch (RuntimeException e) {
       LOG.info(
@@ -396,8 +423,14 @@ public final class CdcReadUtils {
 
     try {
       long[] sortedDeletePositions = sortedDeletePositions(posIndex);
-      InputFile inputFile = table.io().newInputFile(dataFilePath);
-      try (ParquetFileReader reader = ParquetFileReader.open(asParquetInputFile(inputFile))) {
+      // decrypt via the table's encryption manager
+      InputFile decrypted =
+          encryptingIO(table).newInputFile(task.getDataFile().createDataFile(table.specs()));
+      ParquetReadOptions readOptions =
+          withDecryption(ParquetReadOptions.builder(), decrypted).build();
+      try (ParquetFileReader reader =
+          ParquetFileReader.open(
+              asParquetInputFile(ReadUtils.parquetInputFile(decrypted)), readOptions)) {
         ParquetMetadata footer = reader.getFooter();
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
 
@@ -447,10 +480,16 @@ public final class CdcReadUtils {
     // of "has position delete" + "matches eq stats"
     DeleteFilter<Record> existingDeletesFilter =
         genericDeleteFilter(table, outputSchema, dataFilePath, task.getExistingDeletes());
+    // Both filters find their columns by position, so the added deletes' extra columns go after
+    // the existing deletes' extra columns.
     DeleteReader<Record> addedDeletesReader =
-        genericDeleteReader(table, outputSchema, dataFilePath, addedDeletes, preloadedDeletes);
-    Schema requiredSchema =
-        TypeUtil.join(existingDeletesFilter.requiredSchema(), addedDeletesReader.requiredSchema());
+        genericDeleteReader(
+            table,
+            existingDeletesFilter.requiredSchema(),
+            dataFilePath,
+            addedDeletes,
+            preloadedDeletes);
+    Schema requiredSchema = addedDeletesReader.requiredSchema();
     CloseableIterable<Record> records =
         createReader(
             task,
@@ -525,7 +564,7 @@ public final class CdcReadUtils {
       return EqualityPushdownResult.notApplicable();
     }
 
-    DeleteLoader loader = new BaseDeleteLoader(df -> table.io().newInputFile(df.location()));
+    DeleteLoader loader = new BaseDeleteLoader(encryptingIO(table)::newInputFile);
     StructLikeSet set;
     try {
       set = loader.loadEqualityDeletes(eqFiles, deleteSchema);
@@ -541,6 +580,8 @@ public final class CdcReadUtils {
     if (set.size() > IN_PREDICATE_LIMIT) {
       return EqualityPushdownResult.notApplicable(preloadedSets);
     }
+    // Iceberg reads a Long literal on a nanos column as micros
+    boolean nanos = field.type().typeId() == Type.TypeID.TIMESTAMP_NANO;
     List<Object> values = new ArrayList<>(set.size());
     for (StructLike s : set) {
       @Nullable Object v = accessor.get(s);
@@ -548,7 +589,7 @@ public final class CdcReadUtils {
         // IN-expressions can't match nulls or NaNs. pushing down would drop those deletions.
         return EqualityPushdownResult.notApplicable(preloadedSets);
       }
-      values.add(v);
+      values.add(nanos ? Expressions.nanos((Long) v) : v);
     }
     if (values.isEmpty()) {
       return EqualityPushdownResult.notApplicable(preloadedSets);
@@ -617,17 +658,17 @@ public final class CdcReadUtils {
   }
 
   public static class GenericDeleteFilter extends DeleteFilter<Record> {
-    private final FileIO io;
+    private final EncryptingFileIO io;
     private final InternalRecordWrapper asStructLike;
 
     @SuppressWarnings("method.invocation")
     public GenericDeleteFilter(
-        FileIO io,
+        EncryptingFileIO io,
         String dataFilePath,
-        Schema tableSchema,
+        Function<Integer, Types.NestedField> fieldLookup,
         Schema requiredSchema,
         List<DeleteFile> deleteFiles) {
-      super(dataFilePath, deleteFiles, tableSchema, requiredSchema);
+      super(dataFilePath, deleteFiles, fieldLookup, requiredSchema, new DeleteCounter(), true);
       this.io = io;
       this.asStructLike = new InternalRecordWrapper(requiredSchema().asStruct());
     }
@@ -640,22 +681,28 @@ public final class CdcReadUtils {
     @Override
     protected InputFile getInputFile(String location) {
       return io.newInputFile(location);
+    }
+
+    /** Overridden so delete files in an encrypted table are decrypted. */
+    @Override
+    protected InputFile loadInputFile(DeleteFile deleteFile) {
+      return io.newInputFile(deleteFile);
     }
   }
 
   public static class GenericDeleteReader extends DeleteReader<Record> {
-    private final FileIO io;
+    private final EncryptingFileIO io;
     private final InternalRecordWrapper asStructLike;
 
     @SuppressWarnings("method.invocation")
     public GenericDeleteReader(
-        FileIO io,
+        EncryptingFileIO io,
         String dataFilePath,
-        Schema tableSchema,
+        Function<Integer, Types.NestedField> fieldLookup,
         Schema requiredSchema,
         List<DeleteFile> deleteFiles,
         DeleteReader.PreloadedDeletes preloadedDeletes) {
-      super(dataFilePath, deleteFiles, tableSchema, requiredSchema, true, preloadedDeletes);
+      super(dataFilePath, deleteFiles, fieldLookup, requiredSchema, true, preloadedDeletes);
       this.io = io;
       this.asStructLike = new InternalRecordWrapper(requiredSchema().asStruct());
     }
@@ -668,6 +715,12 @@ public final class CdcReadUtils {
     @Override
     protected InputFile getInputFile(String location) {
       return io.newInputFile(location);
+    }
+
+    /** Overridden so delete files in an encrypted table are decrypted. */
+    @Override
+    protected InputFile loadInputFile(DeleteFile deleteFile) {
+      return io.newInputFile(deleteFile);
     }
   }
 

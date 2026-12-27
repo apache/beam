@@ -21,6 +21,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.net.URI;
 import org.apache.beam.io.requestresponse.CallTest.Request;
 import org.apache.beam.io.requestresponse.CallTest.Response;
@@ -30,7 +31,6 @@ import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.UncheckedExecutionException;
 import org.joda.time.Duration;
 import org.junit.Rule;
 import org.junit.Test;

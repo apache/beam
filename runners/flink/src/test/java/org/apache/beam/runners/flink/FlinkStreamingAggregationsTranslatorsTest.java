@@ -18,8 +18,12 @@
 package org.apache.beam.runners.flink;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.core.Is.is;
 
+import com.google.common.collect.ImmutableList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -85,5 +89,32 @@ public class FlinkStreamingAggregationsTranslatorsTest {
         "side inputs",
         eligible(options(false, true), global, Collections.singletonList(view)),
         is(false));
+  }
+
+  @Test
+  public void concatenateAsIterableAppendsInPlaceToArrayListAccumulator() {
+    FlinkStreamingAggregationsTranslators.ConcatenateAsIterable<Integer> combineFn =
+        new FlinkStreamingAggregationsTranslators.ConcatenateAsIterable<>();
+
+    Iterable<Integer> acc = combineFn.createAccumulator();
+    Iterable<Integer> afterFirst = combineFn.addInput(acc, 1);
+    Iterable<Integer> afterSecond = combineFn.addInput(afterFirst, 2);
+    Iterable<Integer> afterThird = combineFn.addInput(afterSecond, 3);
+
+    assertThat(afterFirst, sameInstance(acc));
+    assertThat(afterThird, sameInstance(acc));
+    assertThat(combineFn.extractOutput(afterThird), contains(1, 2, 3));
+  }
+
+  @Test
+  public void concatenateAsIterableCopiesNonArrayListAccumulator() {
+    FlinkStreamingAggregationsTranslators.ConcatenateAsIterable<Integer> combineFn =
+        new FlinkStreamingAggregationsTranslators.ConcatenateAsIterable<>();
+
+    Iterable<Integer> merged =
+        combineFn.mergeAccumulators(Arrays.asList(ImmutableList.of(1, 2), ImmutableList.of(3)));
+    Iterable<Integer> updated = combineFn.addInput(merged, 4);
+
+    assertThat(combineFn.extractOutput(updated), contains(1, 2, 3, 4));
   }
 }

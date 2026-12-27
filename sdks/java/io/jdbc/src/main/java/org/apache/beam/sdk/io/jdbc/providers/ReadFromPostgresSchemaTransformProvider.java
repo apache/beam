@@ -84,6 +84,7 @@ public class ReadFromPostgresSchemaTransformProvider extends JdbcReadSchemaTrans
             .setConnectionInitSql(Collections.emptyList())
             .setDisableAutoCommit(true)
             .build();
+    configuration.validate(jdbcType());
     return new PostgresReadSchemaTransform(configuration);
   }
 

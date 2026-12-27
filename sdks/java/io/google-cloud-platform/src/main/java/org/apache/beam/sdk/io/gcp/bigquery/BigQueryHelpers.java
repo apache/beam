@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
 
 import com.google.api.client.util.BackOff;
 import com.google.api.client.util.BackOffUtils;
@@ -37,6 +37,10 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.api.services.bigquery.model.TimePartitioning;
 import com.google.cloud.hadoop.util.ApiErrorExtractor;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import java.io.IOException;
@@ -58,10 +62,6 @@ import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.options.ValueProvider.NestedValueProvider;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.FluentBackoff;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.checker.nullness.qual.PolyNull;
@@ -227,6 +227,11 @@ public class BigQueryHelpers {
         this.started = false;
         executeJob.apply(currentJobId);
       } catch (RuntimeException e) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
         LOG.warn("Job {} failed.", currentJobId.getJobId(), e);
         // It's possible that the job actually made it to BQ even though we got a failure here.
         // For example, the response from BQ may have timed out returning. getRetryJobId will
@@ -371,6 +376,11 @@ public class BigQueryHelpers {
         // or can be used to generate a retry job.
         LOG.info("job {} is failed. Checking the next job id", jobId);
       } catch (RuntimeException e) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
         LOG.info("caught exception while querying job {}", jobId);
         return new RetryJobIdResult(jobId, true);
       }
@@ -682,6 +692,9 @@ public class BigQueryHelpers {
     try {
       datasetService.getDataset(table.getProjectId(), table.getDatasetId());
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException) && errorExtractor.itemNotFound((IOException) e)) {
         throw new IllegalArgumentException(
@@ -753,6 +766,9 @@ public class BigQueryHelpers {
         throw new IOException("Table does not exist.");
       }
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException)
           && ("Table does not exist.".equals(e.getMessage())

@@ -17,10 +17,10 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ForwardingList;
 import java.util.List;
 import org.apache.beam.sdk.util.Weighted;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ForwardingList;
 
 @VisibleForTesting
 public class WeightedList<T> extends ForwardingList<T> implements Weighted {

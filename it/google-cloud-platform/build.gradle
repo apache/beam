@@ -38,7 +38,6 @@ dependencies {
     implementation library.java.google_api_services_dataflow
     implementation library.java.junit
     implementation library.java.slf4j_api
-    implementation library.java.vendored_guava_32_1_2_jre
     implementation library.java.jackson_core
     implementation library.java.jackson_databind
     implementation 'org.apache.commons:commons-lang3:3.9'

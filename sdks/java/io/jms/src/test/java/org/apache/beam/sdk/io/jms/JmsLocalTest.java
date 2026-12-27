@@ -26,6 +26,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.google.common.base.Throwables;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
 import jakarta.jms.JMSException;
@@ -48,7 +49,6 @@ import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.SerializableUtils;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Throwables;
 import org.joda.time.Duration;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -195,6 +195,40 @@ public class JmsLocalTest {
     Mockito.verify(msg, Mockito.times(1)).acknowledge();
     assertEquals(0, activeCheckpoints.get());
     assertEquals(live - 1, JmsCheckpointMark.liveCheckpointCount());
+
+    // finalizing again, through either copy, acknowledges nothing more
+    restored.finalizeCheckpoint();
+    mark.finalizeCheckpoint();
+    Mockito.verify(msg, Mockito.times(1)).acknowledge();
+  }
+
+  @Test
+  public void testFinalizeDoesNotAcknowledgeEarlierOrLaterCheckpoints() throws Exception {
+    Message msg1 = Mockito.mock(Message.class);
+    Message msg2 = Mockito.mock(Message.class);
+    JmsCheckpointMark.Preparer preparer =
+        JmsCheckpointMark.newPreparer(JmsIO.AcknowledgeMode.INDIVIDUAL_ACKNOWLEDGE);
+    AtomicInteger activeCheckpoints = new AtomicInteger(0);
+    preparer.add(msg1);
+    JmsCheckpointMark first =
+        preparer.newCheckpoint(
+            null, null, JmsIO.AcknowledgeMode.INDIVIDUAL_ACKNOWLEDGE, activeCheckpoints);
+    preparer.add(msg2);
+    JmsCheckpointMark second =
+        preparer.newCheckpoint(
+            null, null, JmsIO.AcknowledgeMode.INDIVIDUAL_ACKNOWLEDGE, activeCheckpoints);
+
+    preparer.emptyCheckpoint().finalizeCheckpoint();
+    second.finalizeCheckpoint();
+
+    Mockito.verify(msg1, Mockito.never()).acknowledge();
+    Mockito.verify(msg2, Mockito.times(1)).acknowledge();
+    assertEquals(1, activeCheckpoints.get());
+
+    first.finalizeCheckpoint();
+
+    Mockito.verify(msg1, Mockito.times(1)).acknowledge();
+    assertEquals(0, activeCheckpoints.get());
   }
 
   /** A checkpoint mark encoded by the checkpoint mark coder before marks had an id. */

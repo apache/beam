@@ -146,6 +146,10 @@ def portableValidatesRunnerTask(String name, String mode, boolean checkpointing,
   if (mode == "batch") {
     pipelineOptions += "--useDataStreamForBatch=true"
   }
+  if (mode == "batch-dataset") {
+    // Avoid Flink DataSet PIPELINED deadlocks on large single-region DAGs (FLINK-10672).
+    pipelineOptions += "--executionModeForBatch=BATCH_FORCED"
+  }
   createPortableValidatesRunnerTask(
     name: "validatesPortableRunner${name}",
     jobServerDriver: "org.apache.beam.runners.flink.FlinkJobServerDriver",

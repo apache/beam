@@ -17,14 +17,14 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.net.HostAndPort;
 import java.io.IOException;
 import java.util.Set;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream.CommitWorkStream;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream.GetDataStream;
 import org.apache.beam.runners.dataflow.worker.windmill.client.WindmillStream.GetWorkStream;
 import org.apache.beam.runners.dataflow.worker.windmill.work.WorkItemReceiver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 
 /**
  * Implementation of a WindmillServerStub which communicates with a Windmill appliance server.

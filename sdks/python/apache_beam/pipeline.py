@@ -1484,7 +1484,18 @@ class AppliedPTransform(object):
       # TODO(https://github.com/apache/beam/issues/18371): Support resource
       # hints in XLang transforms. In particular, make sure hints on composites
       # are properly propagated.
-      return self.transform.to_runner_api_transform(context, self.full_label)
+      transform_proto = self.transform.to_runner_api_transform(
+          context, self.full_label)
+      # Preserve both expansion-service annotations and local AppliedPTransform
+      # annotations (including PTransform.annotations() and transform_annotations
+      # contexts). Local annotations take precedence on key collisions.
+      if self.annotations:
+        transform_proto.annotations.update(self.annotations)
+      display_data = DisplayData.create_from(
+          self.transform, extra_items=self.display_data)
+      if display_data.items:
+        transform_proto.display_data.extend(display_data.to_proto())
+      return transform_proto
 
     def transform_to_runner_api(
         transform: Optional[ptransform.PTransform], context: 'PipelineContext'

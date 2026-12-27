@@ -17,6 +17,9 @@
  */
 package org.apache.beam.runners.flink;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -57,9 +60,6 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.java.tuple.Tuple2;
@@ -80,6 +80,10 @@ public class FlinkStreamingAggregationsTranslators {
 
     @Override
     public Iterable<T> addInput(Iterable<T> accumulator, T input) {
+      if (accumulator instanceof ArrayList) {
+        ((ArrayList<T>) accumulator).add(input);
+        return accumulator;
+      }
       ArrayList<T> arr = Lists.newArrayList(accumulator);
       arr.add(input);
       return arr;
@@ -314,7 +318,7 @@ public class FlinkStreamingAggregationsTranslators {
         new PartialReduceBundleOperator<>(
             combineFn,
             fullName,
-            context.getWindowedInputCoder(input),
+            inputKvCoder,
             mainTag,
             Collections.emptyList(),
             new DoFnOperator.MultiOutputOutputManagerFactory<>(

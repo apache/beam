@@ -18,6 +18,10 @@
 package org.apache.beam.runners.dataflow.worker.streaming;
 
 import com.google.api.services.dataflow.model.MapTask;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.PrintWriter;
 import java.util.Map;
 import java.util.Optional;
@@ -26,10 +30,6 @@ import javax.annotation.Nullable;
 import org.apache.beam.runners.dataflow.worker.util.BoundedQueueExecutor;
 import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudget;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.Instant;
 
 /**
@@ -45,7 +45,6 @@ public class ComputationState {
   private final ActiveWorkState activeWorkState;
   private final BoundedQueueExecutor executor;
   private final ConcurrentLinkedQueue<ComputationWorkExecutor> computationWorkExecutors;
-  private final String sourceBytesProcessCounterName;
 
   public ComputationState(
       String computationId,
@@ -61,8 +60,6 @@ public class ComputationState {
     this.transformUserNameToStateFamily = ImmutableMap.copyOf(transformUserNameToStateFamily);
     this.computationWorkExecutors = new ConcurrentLinkedQueue<>();
     this.activeWorkState = ActiveWorkState.create(computationStateCache);
-    this.sourceBytesProcessCounterName =
-        "dataflow_source_bytes_processed-" + mapTask.getSystemName();
   }
 
   public String getComputationId() {
@@ -164,10 +161,6 @@ public class ComputationState {
 
   public void printActiveWork(PrintWriter writer) {
     activeWorkState.printActiveWork(writer, Instant.now());
-  }
-
-  public String sourceBytesProcessCounterName() {
-    return sourceBytesProcessCounterName;
   }
 
   @VisibleForTesting

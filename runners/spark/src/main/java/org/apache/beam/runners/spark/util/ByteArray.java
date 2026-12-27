@@ -17,9 +17,9 @@
  */
 package org.apache.beam.runners.spark.util;
 
+import com.google.common.primitives.UnsignedBytes;
 import java.io.Serializable;
 import java.util.Arrays;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedBytes;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Serializable byte array. */

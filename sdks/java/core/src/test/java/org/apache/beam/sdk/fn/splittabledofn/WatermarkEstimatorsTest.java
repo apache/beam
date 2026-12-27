@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.apache.beam.sdk.transforms.splittabledofn.TimestampObservingWatermarkEstimator;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimator;
@@ -37,14 +38,14 @@ import org.junit.runners.JUnit4;
 public class WatermarkEstimatorsTest {
   @Test
   public void testThreadSafeWatermarkEstimator() throws Exception {
-    Instant[] reference = new Instant[] {GlobalWindow.TIMESTAMP_MIN_VALUE};
+    AtomicReference<Instant> reference = new AtomicReference<>(GlobalWindow.TIMESTAMP_MIN_VALUE);
     WatermarkEstimator<Instant> watermarkEstimator =
         new WatermarkEstimator<Instant>() {
           private Instant currentWatermark = GlobalWindow.TIMESTAMP_MIN_VALUE;
 
           @Override
           public Instant currentWatermark() {
-            currentWatermark = reference[0];
+            currentWatermark = reference.get();
             return currentWatermark;
           }
 
@@ -54,7 +55,7 @@ public class WatermarkEstimatorsTest {
           }
         };
     testWatermarkEstimatorSnapshotsStateWithCompetingThread(
-        WatermarkEstimators.threadSafe(watermarkEstimator), (instant) -> reference[0] = instant);
+        WatermarkEstimators.threadSafe(watermarkEstimator), reference::set);
   }
 
   @Test

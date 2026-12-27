@@ -17,8 +17,21 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Joiner;
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Stopwatch;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.cache.RemovalCause;
+import com.google.common.cache.RemovalNotification;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.io.Closeables;
+import com.google.common.primitives.UnsignedLong;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -51,19 +64,6 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.SerializableSupplier;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Stopwatch;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheLoader;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.LoadingCache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalCause;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.RemovalNotification;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Closeables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.UnsignedLong;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -487,9 +487,9 @@ abstract class ReadFromKafkaDoFn<K, V>
 
     // Stop processing current TopicPartition when it's time to stop.
     if (checkStopReadingFn != null && checkStopReadingFn.apply(topicPartition)) {
-      // Attempt to claim the last element in the restriction, such that the restriction tracker
-      // doesn't throw an exception when checkDone is called
-      tracker.tryClaim(tracker.currentRestriction().getTo() - 1);
+      // Attempt to claim the end of the restriction, such that the restriction tracker
+      // doesn't throw an exception when checkDone is called.
+      tracker.tryClaim(tracker.currentRestriction().getTo());
       return ProcessContinuation.stop();
     }
     // If there is a timestampPolicyFactory, create the TimestampPolicy for current
@@ -547,6 +547,7 @@ abstract class ReadFromKafkaDoFn<K, V>
           if (!topicPartitionExists(
               kafkaSourceDescriptor.getTopicPartition(),
               consumer.partitionsFor(kafkaSourceDescriptor.getTopic()))) {
+            tracker.tryClaim(tracker.currentRestriction().getTo());
             return ProcessContinuation.stop();
           }
           if (timestampPolicy != null) {

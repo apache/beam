@@ -42,7 +42,7 @@ env:
 jobs:
   beam_Release_Python_NightlySnapshot:
     name: ${{ matrix.job_name }}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       matrix:
         job_name: [beam_Release_Python_NightlySnapshot]
@@ -70,6 +70,6 @@ jobs:
           gradle-command: :sdks:python:buildSnapshot
       - name: Publish Python Artifacts
         run: |
-          bash sdks/python/scripts/run_snapshot_publish.sh
+          bash scripts/ci/run_snapshot_publish.sh snapshot
         env:
           WORKSPACE: ${{ github.workspace }}

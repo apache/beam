@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import abc
+import copy
 import functools
 import logging
 import os
@@ -230,6 +231,10 @@ def _dict_output_fn(
 
   result = []
   for batch_idx, item in enumerate(batch):
+    if isinstance(item, dict):
+      # Copy so the input element, which other transforms may also consume,
+      # is not modified. copy.copy keeps the type of dict subclasses.
+      item = copy.copy(item)
     for col_idx, col in enumerate(columns):
       embedding_idx = batch_idx * len(columns) + col_idx
       if isinstance(item, dict):
@@ -686,7 +691,11 @@ class _EmbeddingHandler(ModelHandler):
   def __init__(self, embeddings_manager: EmbeddingsManager):
     self.embedding_config = embeddings_manager
     self._underlying = self.embedding_config.get_model_handler()
+    self._env_vars = getattr(self._underlying, '_env_vars', None) or {}
     self.columns = self.embedding_config.get_columns_to_apply()
+
+  def set_environment_vars(self):
+    self._underlying.set_environment_vars()
 
   def load_model(self):
     model = self._underlying.load_model()
@@ -731,6 +740,9 @@ class _EmbeddingHandler(ModelHandler):
     if self.embedding_config.min_batch_size:
       batch_sizes_map['min_batch_size'] = self.embedding_config.min_batch_size
     return (self._underlying.batch_elements_kwargs() or batch_sizes_map)
+
+  def share_model_across_processes(self) -> bool:
+    return self._underlying.share_model_across_processes()
 
   def __repr__(self):
     return self._underlying.__repr__()

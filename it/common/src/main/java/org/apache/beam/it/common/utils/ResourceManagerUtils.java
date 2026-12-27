@@ -17,10 +17,11 @@
  */
 package org.apache.beam.it.common.utils;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.hash.Hashing.goodFastHash;
 import static java.lang.Math.min;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.Hashing.goodFastHash;
 
+import com.google.common.hash.HashFunction;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -28,7 +29,6 @@ import java.util.List;
 import java.util.Random;
 import java.util.regex.Pattern;
 import org.apache.beam.it.common.ResourceManager;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.hash.HashFunction;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;

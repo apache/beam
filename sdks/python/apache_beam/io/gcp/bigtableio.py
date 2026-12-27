@@ -100,6 +100,7 @@ class _BigTableWriteFn(beam.DoFn):
         'flush_count': flush_count,
         'max_row_bytes': max_row_bytes,
     }
+    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
@@ -110,6 +111,7 @@ class _BigTableWriteFn(beam.DoFn):
 
   def __setstate__(self, options):
     self.beam_options = options
+    self._client = None
     self.table = None
     self.batcher = None
     self.service_call_metric = None
@@ -141,12 +143,13 @@ class _BigTableWriteFn(beam.DoFn):
 
   def start_bundle(self):
     if self.table is None:
-      client = Client(
-          project=self.beam_options['project_id'],
-          client_info=client_info_lib.ClientInfo(
-              user_agent="apache-beam/%s (GPN:Beam)" %
-              beam_version.__version__))
-      instance = client.instance(self.beam_options['instance_id'])
+      if self._client is None:
+        self._client = Client(
+            project=self.beam_options['project_id'],
+            client_info=client_info_lib.ClientInfo(
+                user_agent="apache-beam/%s (GPN:Beam)" %
+                beam_version.__version__))
+      instance = self._client.instance(self.beam_options['instance_id'])
       self.table = instance.table(self.beam_options['table_id'])
     self.service_call_metric = self.start_service_call_metrics(
         self.beam_options['project_id'],
@@ -180,6 +183,18 @@ class _BigTableWriteFn(beam.DoFn):
           self.beam_options['project_id'],
           self.beam_options['instance_id'],
           self.beam_options['table_id'])
+
+  def teardown(self):
+    try:
+      if self._client is not None:
+        self._client.close()
+    except Exception:  # pylint: disable=broad-except
+      _LOGGER.warning(
+          'Failed to close Bigtable client during teardown.', exc_info=True)
+    finally:
+      self._client = None
+      self.table = None
+      self.batcher = None
 
   def display_data(self):
     return {

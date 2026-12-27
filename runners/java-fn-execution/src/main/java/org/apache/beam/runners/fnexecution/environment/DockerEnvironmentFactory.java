@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.fnexecution.environment;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects.firstNonNull;
+import static com.google.common.base.MoreObjects.firstNonNull;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.net.HostAndPort;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -40,9 +43,6 @@ import org.apache.beam.sdk.options.ManualDockerEnvironmentOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.RemoteEnvironmentOptions;
 import org.apache.beam.sdk.util.construction.BeamUrns;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -223,12 +223,13 @@ public class DockerEnvironmentFactory implements EnvironmentFactory {
         // If we're already running in a container, we need to use a fixed port range due to
         // non-existing host networking in Docker-for-Mac. The port range needs to be published
         // when bringing up the Docker container, see DockerEnvironmentFactory.
-        return ServerFactory.createWithUrlFactoryAndPortSupplier(
+        return ServerFactory.createWithUrlFactoryAndPortSupplierOnAllInterfaces(
             dockerUrlFactory,
             // We only use the published Docker ports 8100-8200 in a round-robin fashion
             () -> MAC_PORT.getAndUpdate(val -> val == MAC_PORT_END ? MAC_PORT_START : val + 1));
       } else {
-        return ServerFactory.createWithUrlFactory(dockerUrlFactory);
+        return ServerFactory.createWithUrlFactoryAndPortSupplierOnAllInterfaces(
+            dockerUrlFactory, () -> 0);
       }
     }
   }

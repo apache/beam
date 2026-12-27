@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl;
 
+import com.google.common.collect.ImmutableList;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
@@ -27,7 +28,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.RelDistribu
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.RelReferentialConstraint;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.Statistic;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.ImmutableBitSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 
 /** This class stores row count statistics. */
 @Internal

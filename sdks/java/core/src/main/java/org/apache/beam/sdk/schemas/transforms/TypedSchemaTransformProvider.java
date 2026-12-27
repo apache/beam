@@ -17,10 +17,10 @@
  */
 package org.apache.beam.sdk.schemas.transforms;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.schemas.annotations.DefaultSchema.DefaultSchemaProvider;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
@@ -103,12 +103,43 @@ public abstract class TypedSchemaTransformProvider<ConfigT> implements SchemaTra
   }
 
   /**
+   * Converts a typed {@code ConfigT} configuration into a canonical {@code snake_case} {@link Row}
+   * matching {@link #configurationSchema()}.
+   */
+  public final Row toConfigRow(ConfigT configuration) {
+    try {
+      return SchemaRegistry.createDefault()
+          .getToRowFunction(configurationClass())
+          .apply(configuration)
+          .sorted()
+          .toSnakeCase();
+    } catch (NoSuchSchemaException e) {
+      throw new RuntimeException(
+          "Unable to find schema for " + identifier() + " SchemaTransformProvider's configuration.",
+          e);
+    }
+  }
+
+  /**
    * Produces a {@link SchemaTransform} from a Row configuration. Row fields are expected to have
    * `snake_case` naming convention.
+   *
+   * <p>Automatically attaches this provider's {@link #identifier()} and {@code configuration} to
+   * the returned {@link SchemaTransform} (unless already set) so pipeline translation preserves its
+   * {@code SchemaTransformPayload} even without a dedicated {@link
+   * SchemaTransformTranslation.SchemaTransformPayloadTranslator}.
    */
   @Override
   public final SchemaTransform from(Row configuration) {
-    return from(configFromRow(configuration));
+    SchemaTransform transform = from(configFromRow(configuration));
+    String id = identifier();
+    if (transform != null
+        && !id.isEmpty()
+        && transform.getSchemaTransformIdentifier() == null
+        && transform.getSchemaTransformConfigurationRow() == null) {
+      transform.setTransformMetadata(id, configuration);
+    }
+    return transform;
   }
 
   @Override

@@ -18,6 +18,7 @@
 """Unit tests for the core python file."""
 # pytype: skip-file
 
+import contextlib
 import logging
 import os
 import tempfile
@@ -795,6 +796,59 @@ class CreateInferOutputSchemaTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError,
                                 "('No types found for field %s', 'a')"):
       beam.Create([beam.Row(a=None), beam.Row(a=None)]).infer_output_type(None)
+
+
+class SubprocessDoFnTest(unittest.TestCase):
+  def test_call_remote_retries_broken_process_pool_on_init(self):
+    import concurrent.futures
+    import concurrent.futures.process
+    from unittest import mock
+
+    dofn = beam.core._SubprocessDoFn(beam.core.CallableWrapperDoFn(lambda x: x))
+    dofn.setup()
+
+    broken_future = concurrent.futures.Future()
+    broken_future.set_exception(
+        concurrent.futures.process.BrokenProcessPool('init crash'))
+    ok_init_future = concurrent.futures.Future()
+    ok_init_future.set_result(None)
+    ok_proc_future = concurrent.futures.Future()
+    ok_proc_future.set_result(['ok'])
+
+    pool1 = mock.MagicMock(_processes={})
+    pool1.submit.return_value = broken_future
+    pool2 = mock.MagicMock(_processes={})
+    pool2.submit.side_effect = [ok_init_future, ok_proc_future]
+
+    with mock.patch('concurrent.futures.ProcessPoolExecutor',
+                    side_effect=[pool1, pool2]) as mock_executor:
+      self.assertEqual(dofn.process('elem'), ['ok'])
+      self.assertEqual(mock_executor.call_count, 2)
+      pool1.shutdown.assert_called_once_with(wait=False)
+      self.assertIs(dofn._pool, pool2)
+
+
+class ContextParamTest(unittest.TestCase):
+  def test_constructed_context_manager_error_names_param_class(self):
+    @contextlib.contextmanager
+    def one_shot():
+      yield
+
+    for param_cls, class_name in [
+        (beam.DoFn.BundleContextParam, 'BundleContextParam'),
+        (beam.DoFn.SetupContextParam, 'SetupContextParam')]:
+      # nullcontext() is not callable; a @contextmanager instance is callable
+      # but its __enter__ takes no arguments. Both are rejected.
+      for make_constructed in [contextlib.nullcontext, one_shot]:
+        with self.subTest(class_name, constructed=make_constructed.__name__):
+          with self.assertRaises(TypeError) as cm:
+            param_cls(make_constructed())
+          message = str(cm.exception)
+          self.assertIn(
+              f'write {class_name}(tempfile.TemporaryDirectory, args=(...)) '
+              f'rather than {class_name}(tempfile.TemporaryDirectory(...))',
+              message)
+          self.assertNotIn('{class_name}', message)
 
 
 if __name__ == '__main__':

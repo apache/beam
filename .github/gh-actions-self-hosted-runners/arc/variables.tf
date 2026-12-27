@@ -80,6 +80,19 @@ variable "runner_group" {
   default = ""
 }
 
+variable "system_pool" {
+    description = "Dedicated untainted GKE node pool for cluster system, cert-manager, and ARC controller/webhook pods"
+    type = object({
+      name = optional(string, "system-pool")
+      machine_type = optional(string, "e2-standard-4")
+      min_node_count = optional(number, 2)
+      max_node_count = optional(number, 4)
+      disk_size_gb = optional(number, 100)
+      disk_type = optional(string, "pd-balanced")
+    })
+    default = null
+}
+
 variable "main_runner" {
     type = object({
       name = string
@@ -90,6 +103,7 @@ variable "main_runner" {
       max_replicas = optional(number, 1)
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
+      scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
       enable_selector = optional(bool, false)
@@ -119,6 +133,7 @@ variable "additional_runner_pools" {
       max_replicas = optional(number, 1)
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
+      scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
       enable_selector = optional(bool, true)

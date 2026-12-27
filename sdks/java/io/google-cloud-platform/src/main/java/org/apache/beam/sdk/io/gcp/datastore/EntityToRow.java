@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.gcp.datastore;
 
 import static com.google.datastore.v1.client.DatastoreHelper.makeValue;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.datastore.v1.Entity;
 import com.google.datastore.v1.Value;
 import com.google.protobuf.util.Timestamps;
@@ -31,7 +32,6 @@ import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

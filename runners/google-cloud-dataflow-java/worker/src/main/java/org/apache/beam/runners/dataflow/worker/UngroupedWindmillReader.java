@@ -17,10 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.service.AutoService;
+import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.context.Context;
 import java.io.IOException;
 import java.io.InputStream;
@@ -45,7 +46,6 @@ import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -125,37 +125,88 @@ class UngroupedWindmillReader<T> extends NativeReader<WindowedValue<T>> {
       Instant timestampMillis =
           WindmillTimeUtils.windmillToHarnessTimestamp(message.getTimestamp());
       InputStream data = message.getData().newInput();
-      InputStream metadata = message.getMetadata().newInput();
+      int metadataSize = message.getMetadata().size();
       Collection<? extends BoundedWindow> windows;
       PaneInfo paneInfo;
-      CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
-      ValueKind valueKind = ValueKind.INSERT;
-      Context openTelemetryContext = null;
-      if (message.getMetadata().isEmpty()) {
+      if (metadataSize == 0) {
         windows = Collections.singletonList(GlobalWindow.INSTANCE);
         paneInfo = PaneInfo.NO_FIRING;
       } else {
-        windows = WindmillSink.decodeMetadataWindows(windowsCoder, message.getMetadata());
-        paneInfo = WindmillSink.decodeMetadataPane(message.getMetadata());
-        /**
-         * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced
-         * by drain happened upstream
-         */
-        if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
-          BeamFnApi.Elements.ElementMetadata elementMetadata =
-              WindmillSink.decodeAdditionalMetadata(windowsCoder, message.getMetadata());
-          drainingValueFromUpstream =
-              elementMetadata.getDrain() == BeamFnApi.Elements.DrainMode.Enum.DRAINING
-                  ? CausedByDrain.CAUSED_BY_DRAIN
-                  : CausedByDrain.NORMAL;
-          valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
-          openTelemetryContext = WindmillOpenTelemetryContextPropagator.read(elementMetadata);
+        InputStream metadataStream = message.getMetadata().newInput();
+        paneInfo = PaneInfo.PaneInfoCoder.INSTANCE.decode(metadataStream);
+        if (paneInfo.isElementMetadata()) {
+          return decodeMessageWithElementMetadata(
+              message, timestampMillis, data, metadataSize, metadataStream, paneInfo);
         }
+        windows = windowsCoder.decode(metadataStream, Coder.Context.OUTER);
       }
+      return decodePayload(
+          data,
+          metadataSize,
+          timestampMillis,
+          windows,
+          paneInfo,
+          CausedByDrain.NORMAL,
+          null,
+          ValueKind.INSERT);
+    }
+
+    private WindowedValue<T> decodeMessageWithElementMetadata(
+        Windmill.Message message,
+        Instant timestampMillis,
+        InputStream data,
+        int metadataSize,
+        InputStream metadataStream,
+        PaneInfo paneInfo)
+        throws IOException {
+      Collection<? extends BoundedWindow> windows =
+          windowsCoder.decode(metadataStream, Coder.Context.NESTED);
+      /**
+       * https://s.apache.org/beam-drain-mode - propagate drain bit if aggregation/expiry induced by
+       * drain happened upstream
+       */
+      CausedByDrain drainingValueFromUpstream = CausedByDrain.NORMAL;
+      ValueKind valueKind = ValueKind.INSERT;
+      @Nullable Context openTelemetryContext = null;
+      PaneInfo effectivePaneInfo = paneInfo;
+      if (WindowedValues.WindowedValueCoder.isMetadataSupported()) {
+        BeamFnApi.Elements.ElementMetadata elementMetadata =
+            WindmillMetadataCodec.parseTrailingElementMetadata(
+                message.getMetadata(), metadataStream);
+        drainingValueFromUpstream =
+            elementMetadata.getDrainValue() == BeamFnApi.Elements.DrainMode.Enum.DRAINING_VALUE
+                ? CausedByDrain.CAUSED_BY_DRAIN
+                : CausedByDrain.NORMAL;
+        valueKind = WindmillValueKindHelper.fromProto(elementMetadata.getValueKind());
+        openTelemetryContext = WindmillMetadataCodec.extractOpenTelemetryContext(elementMetadata);
+      } else {
+        effectivePaneInfo = paneInfo.withElementMetadata(false);
+      }
+      return decodePayload(
+          data,
+          metadataSize,
+          timestampMillis,
+          windows,
+          effectivePaneInfo,
+          drainingValueFromUpstream,
+          openTelemetryContext,
+          valueKind);
+    }
+
+    private WindowedValue<T> decodePayload(
+        InputStream data,
+        int metadataSize,
+        Instant timestampMillis,
+        Collection<? extends BoundedWindow> windows,
+        PaneInfo paneInfo,
+        CausedByDrain drainingValueFromUpstream,
+        @Nullable Context openTelemetryContext,
+        ValueKind valueKind)
+        throws IOException {
       if (valueCoder instanceof KvCoder) {
         KvCoder<?, ?> kvCoder = (KvCoder<?, ?>) valueCoder;
         InputStream key = checkNotNull(context.getSerializedKey()).newInput();
-        notifyElementRead(key.available() + data.available() + metadata.available());
+        notifyElementRead(key.available() + data.available() + metadataSize);
 
         @SuppressWarnings("unchecked")
         T result =
@@ -172,7 +223,7 @@ class UngroupedWindmillReader<T> extends NativeReader<WindowedValue<T>> {
             openTelemetryContext,
             valueKind);
       } else {
-        notifyElementRead(data.available() + metadata.available());
+        notifyElementRead(data.available() + metadataSize);
         // todo #37030 parse context from previous stage
         return WindowedValues.of(
             decode(valueCoder, data),

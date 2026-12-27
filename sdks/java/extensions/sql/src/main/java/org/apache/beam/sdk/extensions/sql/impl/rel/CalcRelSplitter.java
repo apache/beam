@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.rel;
 
+import com.google.common.base.Preconditions;
+import com.google.common.primitives.Ints;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayList;
@@ -50,8 +52,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.graph.Defa
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.graph.DefaultEdge;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.graph.DirectedGraph;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.graph.TopologicalOrderIterator;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Ints;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 

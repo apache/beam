@@ -19,6 +19,8 @@
 # Follow https://cloud.google.com/vertex-ai/docs/python-sdk/use-vertex-ai-python-sdk # pylint: disable=line-too-long
 # to install Vertex AI Python SDK.
 
+import copy
+import dataclasses
 import functools
 import logging
 from collections.abc import Callable
@@ -106,6 +108,9 @@ class _VertexAITextEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     if task_type not in TASK_TYPE_INPUTS:
       raise ValueError(
@@ -137,6 +142,11 @@ class _VertexAITextEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self) -> TextEmbeddingModel:
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = TextEmbeddingModel.from_pretrained(self.model_name)
     return model
 
@@ -214,6 +224,9 @@ class _VertexAIImageEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     self.dimension = dimension
 
@@ -235,6 +248,11 @@ class _VertexAIImageEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self):
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = MultiModalEmbeddingModel.from_pretrained(self.model_name)
     return model
 
@@ -329,6 +347,9 @@ class _VertexAIMultiModalEmbeddingHandler(RemoteModelHandler):
       credentials: Optional[Credentials] = None,
       **kwargs):
     vertexai.init(project=project, location=location, credentials=credentials)
+    self.project = project
+    self.location = location
+    self.credentials = credentials
     self.model_name = model_name
     self.dimension = dimension
 
@@ -368,6 +389,11 @@ class _VertexAIMultiModalEmbeddingHandler(RemoteModelHandler):
     return embeddings
 
   def create_client(self) -> MultiModalEmbeddingModel:
+    # vertexai.init state is per process and not pickled.
+    vertexai.init(
+        project=self.project,
+        location=self.location,
+        credentials=self.credentials)
     model = MultiModalEmbeddingModel.from_pretrained(self.model_name)
     return model
 
@@ -408,13 +434,19 @@ def _multimodal_dict_output_fn(
   results = []
   for batch_idx, item in enumerate(batch):
     mm_embedding = embeddings[batch_idx]
+    # Copy the dict and the nested objects so the input element, which other
+    # transforms may also consume, is not modified.
+    item = copy.copy(item)
     if image_column:
-      item[image_column].embedding = mm_embedding.image_embedding
+      item[image_column] = dataclasses.replace(
+          item[image_column], embedding=mm_embedding.image_embedding)
     if video_column:
-      item[video_column].embeddings = mm_embedding.video_embeddings
+      item[video_column] = dataclasses.replace(
+          item[video_column], embeddings=mm_embedding.video_embeddings)
     if text_column:
-      item[text_column].embedding = Embedding(
-          dense_embedding=mm_embedding.text_embedding)
+      item[text_column] = dataclasses.replace(
+          item[text_column],
+          embedding=Embedding(dense_embedding=mm_embedding.text_embedding))
     results.append(item)
   return results
 

@@ -35,7 +35,11 @@ configurations {
 
 dependencies {
   implementation project(":sdks:java:extensions:sql")
+  implementation project(path: ":sdks:java:core", configuration: "shadow")
+  implementation library.java.joda_time
   implementation "jline:jline:2.14.6"
+  // Draws the full-screen view of live query results. sqlline keeps using jline 2.
+  implementation "org.jline:jline:3.30.17"
   implementation "sqlline:sqlline:1.4.0"
   implementation library.java.vendored_calcite_1_40_0
   permitUnusedDeclared library.java.vendored_calcite_1_40_0
@@ -45,7 +49,7 @@ dependencies {
   testImplementation library.java.jackson_databind
   testImplementation library.java.joda_time
   testImplementation library.java.junit
-  testImplementation library.java.vendored_guava_32_1_2_jre
+  testImplementation library.java.guava
   // Depending on outputs so integrationTest can run with only test dependencies.
   // This enables us to test the JDBC jar being loaded on a custom classloader.
   integrationTest sourceSets.test.output
@@ -72,8 +76,19 @@ processResources {
 
 shadowJar {
   manifest {
-    attributes "Main-Class": "org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine"
+    attributes(
+      "Main-Class": "org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine",
+      // Lets JLine use its native terminal access without warnings on Java 24+.
+      "Enable-Native-Access": "ALL-UNNAMED",
+      // Bundled libraries keep classes for newer Java versions in META-INF/versions, which Java
+      // only reads in a Multi-Release JAR. dnsjava's DNS resolver provider only exists there, so
+      // without this, every host lookup fails on Java 18+.
+      "Multi-Release": "true"
+    )
   }
+  // Bundled libraries' module descriptors. Java would take one of them as this JAR's own on the
+  // module path, instead of its Automatic-Module-Name.
+  exclude "module-info.class", "META-INF/versions/*/module-info.class"
 }
 
 test {}

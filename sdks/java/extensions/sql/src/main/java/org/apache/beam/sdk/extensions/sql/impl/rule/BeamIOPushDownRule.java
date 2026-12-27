@@ -17,10 +17,12 @@
  */
 package org.apache.beam.sdk.extensions.sql.impl.rule;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -57,7 +59,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexUtil;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.tools.RelBuilder;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.util.Pair;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
@@ -137,7 +138,13 @@ public class BeamIOPushDownRule extends RelOptRule {
       return;
     }
 
-    FieldAccessDescriptor resolved = FieldAccessDescriptor.withFieldNames(usedFields);
+    // An IO without field reordering returns fields in table order, so request them in that order
+    // and let the Calc built by constructNodesWithPushDown reorder them.
+    List<String> fieldsToRead = new ArrayList<>(usedFields);
+    if (!beamSqlTable.supportsProjects().withFieldReordering()) {
+      fieldsToRead.sort(Comparator.comparingInt(beamSqlTable.getSchema()::indexOf));
+    }
+    FieldAccessDescriptor resolved = FieldAccessDescriptor.withFieldNames(fieldsToRead);
     resolved = resolved.resolve(beamSqlTable.getSchema());
 
     if (canDropCalc(program, beamSqlTable.supportsProjects(), tableFilter)) {

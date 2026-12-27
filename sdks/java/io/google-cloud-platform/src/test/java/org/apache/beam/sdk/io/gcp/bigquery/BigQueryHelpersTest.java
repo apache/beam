@@ -18,7 +18,10 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.google.api.client.util.Data;
 import com.google.api.services.bigquery.model.Clustering;
@@ -28,11 +31,14 @@ import com.google.api.services.bigquery.model.JobReference;
 import com.google.api.services.bigquery.model.JobStatus;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.bigquery.model.TableRow;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
@@ -40,14 +46,14 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.extensions.gcp.util.BackOffAdapter;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.PendingJob;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.PendingJobManager;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.RetryJobId;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.FluentBackoff;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.joda.time.Duration;
 import org.junit.Assert;
 import org.junit.Rule;
@@ -616,5 +622,179 @@ public class BigQueryHelpersTest {
     String jsonClusteringFields = "[\"column1\", \"column2\", \"column3\"]";
 
     assertEquals(clustering, BigQueryHelpers.clusteringFromJsonFields(jsonClusteringFields));
+  }
+
+  @Test
+  public void testPendingJobRunJobPropagatesInterrupt() throws Exception {
+    // Verify that PendingJob.runJob() re-throws immediately when the thread is interrupted,
+    // rather than swallowing the exception and entering retry logic.
+    AtomicInteger executeCallCount = new AtomicInteger(0);
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    PendingJob pendingJob =
+        new PendingJob(
+            retryId -> {
+              executeCallCount.incrementAndGet();
+              throw new RuntimeException("simulated failure");
+            },
+            retryId -> null, // pollJob - not used in this test
+            retryId -> {
+              lookupCallCount.incrementAndGet();
+              return null;
+            },
+            10,
+            "INTERRUPT_TEST");
+
+    boolean wasInterrupted = false;
+    Thread.currentThread().interrupt();
+    try {
+      pendingJob.runJob();
+      fail("Expected RuntimeException to propagate when thread is interrupted");
+    } catch (RuntimeException e) {
+      assertEquals("simulated failure", e.getMessage());
+    } finally {
+      // Clear interrupt flag for subsequent tests, even if assertions above fail.
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be preserved", wasInterrupted);
+
+    // executeJob should have been called exactly once.
+    assertEquals(1, executeCallCount.get());
+    // lookupJob should NOT have been called because the interrupt short-circuited retry.
+    assertEquals(0, lookupCallCount.get());
+  }
+
+  @Test
+  public void testGetRetryJobIdPropagatesInterrupt() {
+    // Verify that getRetryJobId() re-throws immediately when the thread is interrupted,
+    // rather than catching the exception and returning a retry result.
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    RetryJobId jobId = new RetryJobId("INTERRUPT_RETRY_TEST", 0);
+
+    boolean wasInterrupted = false;
+    Thread.currentThread().interrupt();
+    try {
+      BigQueryHelpers.getRetryJobId(
+          jobId,
+          retryId -> {
+            lookupCallCount.incrementAndGet();
+            throw new RuntimeException("simulated lookup failure");
+          });
+      fail("Expected RuntimeException to propagate when thread is interrupted");
+    } catch (RuntimeException e) {
+      assertEquals("simulated lookup failure", e.getMessage());
+    } finally {
+      // Clear interrupt flag for subsequent tests, even if assertions above fail.
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be preserved", wasInterrupted);
+
+    // lookupJob should have been called exactly once; the interrupt prevented retry.
+    assertEquals(1, lookupCallCount.get());
+  }
+
+  @Test
+  public void testPendingJobRunJobPropagatesInterruptedExceptionCause() throws Exception {
+    // Verify that runJob() re-throws when the RuntimeException wraps an InterruptedException,
+    // even if the thread's interrupt flag has been cleared by the time it reaches the catch block.
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    PendingJob pendingJob =
+        new PendingJob(
+            retryId -> {
+              throw new RuntimeException(new InterruptedException("simulated interrupt"));
+            },
+            retryId -> null,
+            retryId -> {
+              lookupCallCount.incrementAndGet();
+              return null;
+            },
+            10,
+            "INTERRUPT_CAUSE_TEST");
+
+    boolean wasInterrupted = false;
+    try {
+      pendingJob.runJob();
+      fail("Expected RuntimeException wrapping InterruptedException to propagate");
+    } catch (RuntimeException e) {
+      assertTrue(
+          "Cause should be InterruptedException", e.getCause() instanceof InterruptedException);
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be restored", wasInterrupted);
+
+    // lookupJob should NOT have been called because the InterruptedException cause
+    // short-circuited retry.
+    assertEquals(0, lookupCallCount.get());
+  }
+
+  @Test
+  public void testGetRetryJobIdPropagatesInterruptedExceptionCause() {
+    // Verify that getRetryJobId() re-throws when the RuntimeException wraps an
+    // InterruptedException, even if the thread's interrupt flag is not set at that point.
+    AtomicInteger lookupCallCount = new AtomicInteger(0);
+
+    RetryJobId jobId = new RetryJobId("INTERRUPT_CAUSE_RETRY_TEST", 0);
+
+    boolean wasInterrupted = false;
+    try {
+      BigQueryHelpers.getRetryJobId(
+          jobId,
+          retryId -> {
+            lookupCallCount.incrementAndGet();
+            throw new RuntimeException(new InterruptedException("simulated interrupt"));
+          });
+      fail("Expected RuntimeException wrapping InterruptedException to propagate");
+    } catch (RuntimeException e) {
+      assertTrue(
+          "Cause should be InterruptedException", e.getCause() instanceof InterruptedException);
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be restored", wasInterrupted);
+
+    // lookupJob should have been called exactly once; no further job ids were probed.
+    assertEquals(1, lookupCallCount.get());
+  }
+
+  @Test
+  public void testVerifyDatasetPresenceRestoresInterrupt() throws Exception {
+    DatasetService datasetService = mock(DatasetService.class);
+    when(datasetService.getDataset("my-project", "data_set"))
+        .thenThrow(new InterruptedException("simulated interrupt"));
+    TableReference table = BigQueryHelpers.parseTableSpec("my-project:data_set.table_name");
+
+    boolean wasInterrupted = false;
+    try {
+      BigQueryHelpers.verifyDatasetPresence(datasetService, table);
+      fail("Expected RuntimeException wrapping InterruptedException");
+    } catch (RuntimeException e) {
+      assertTrue(
+          "Cause should be InterruptedException", e.getCause() instanceof InterruptedException);
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be restored", wasInterrupted);
+  }
+
+  @Test
+  public void testVerifyTablePresenceRestoresInterrupt() throws Exception {
+    DatasetService datasetService = mock(DatasetService.class);
+    TableReference table = BigQueryHelpers.parseTableSpec("my-project:data_set.table_name");
+    when(datasetService.getTable(table)).thenThrow(new InterruptedException("simulated interrupt"));
+
+    boolean wasInterrupted = false;
+    try {
+      BigQueryHelpers.verifyTablePresence(datasetService, table);
+      fail("Expected RuntimeException wrapping InterruptedException");
+    } catch (RuntimeException e) {
+      assertTrue(
+          "Cause should be InterruptedException", e.getCause() instanceof InterruptedException);
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+    assertTrue("Thread interrupt flag should be restored", wasInterrupted);
   }
 }

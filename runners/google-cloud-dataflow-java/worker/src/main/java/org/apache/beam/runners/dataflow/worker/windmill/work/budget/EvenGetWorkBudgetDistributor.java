@@ -17,11 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.work.budget;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.math.LongMath.divide;
+import static com.google.common.math.LongMath.divide;
 
+import com.google.common.collect.ImmutableCollection;
 import java.math.RoundingMode;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableCollection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

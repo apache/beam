@@ -29,6 +29,7 @@ import static org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlK
 import static org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind.PLUS;
 import static org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind.TIMES;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -40,7 +41,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexLiteral;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rex.RexNode;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.SqlKind;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.sql.type.SqlTypeName;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 
 @SuppressWarnings({
   "nullness" // TODO(https://github.com/apache/beam/issues/20497)
@@ -135,7 +135,7 @@ public class BigQueryFilter implements BeamSqlTableFilter {
             numberOfInputRefs += childSupported.getRight();
           }
           // Predicate functions, where more than one field is involved are unsupported.
-          isSupported = numberOfInputRefs < 2 && childSupported.getLeft();
+          isSupported = isSupported && numberOfInputRefs < 2 && childSupported.getLeft();
         }
       }
     } else if (node instanceof RexInputRef) {

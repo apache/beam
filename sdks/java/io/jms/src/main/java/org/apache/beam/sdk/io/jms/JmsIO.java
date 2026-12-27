@@ -17,10 +17,12 @@
  */
 package org.apache.beam.sdk.io.jms;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
@@ -71,8 +73,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.initialization.qual.Initialized;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
@@ -633,6 +633,34 @@ public class JmsIO {
     T mapMessage(Message message) throws Exception;
   }
 
+  /** The first stack frames outside JmsIO, to tell which runner code path calls the reader. */
+  private static String callerOutsideJmsIO() {
+    String jmsPackage = JmsIO.class.getName().substring(0, JmsIO.class.getName().lastIndexOf('.'));
+    StringBuilder caller = new StringBuilder();
+    int frames = 0;
+    for (StackTraceElement frame : new Throwable().getStackTrace()) {
+      if (frame.getClassName().startsWith(jmsPackage)) {
+        continue;
+      }
+      if (frames > 0) {
+        caller.append(" <- ");
+      }
+      caller.append(frame.getClassName()).append('.').append(frame.getMethodName());
+      if (++frames == 3) {
+        break;
+      }
+    }
+    return caller.toString();
+  }
+
+  private static String clientId(Connection connection) {
+    try {
+      return connection.getClientID();
+    } catch (JMSException e) {
+      return "<" + e.getMessage() + ">";
+    }
+  }
+
   /** An unbounded JMS source. */
   static class UnboundedJmsSource<T> extends UnboundedSource<T, JmsCheckpointMark> {
 
@@ -661,8 +689,14 @@ public class JmsIO {
 
     @Override
     public UnboundedJmsReader<T> createReader(
-        PipelineOptions options, JmsCheckpointMark checkpointMark) {
-      return new UnboundedJmsReader<T>(this, options);
+        PipelineOptions options, @Nullable JmsCheckpointMark checkpointMark) {
+      UnboundedJmsReader<T> reader = new UnboundedJmsReader<T>(this, options);
+      LOG.debug(
+          "Created reader {} for {}, resuming from checkpoint {}",
+          reader.readerId,
+          spec.getQueue() != null ? "queue " + spec.getQueue() : "topic " + spec.getTopic(),
+          checkpointMark);
+      return reader;
     }
 
     @Override
@@ -698,10 +732,13 @@ public class JmsIO {
     // Acknowlging messages need open consumer. Tracking active checkpoints allows delayed close of
     // session and consumer.
     private final AtomicInteger activeCheckpoints = new AtomicInteger(0);
+    // Short id for logs.
+    private final String readerId;
 
     public UnboundedJmsReader(UnboundedJmsSource<T> source, PipelineOptions options) {
       this.source = source;
       this.checkpointMarkPreparer = JmsCheckpointMark.newPreparer(source.spec.getAcknowledgeMode());
+      this.readerId = JmsCheckpointMark.shortId(checkpointMarkPreparer.getReaderId());
       this.currentMessage = null;
       this.currentID = EMPTY;
       this.options = options;
@@ -773,6 +810,9 @@ public class JmsIO {
         }
         connection.start();
         this.connection = connection;
+        if (LOG.isDebugEnabled()) {
+          LOG.debug("Reader {} connected with client ID {}", readerId, clientId(connection));
+        }
         if (spec.getAutoScaler() == null) {
           this.autoScaler = new DefaultAutoscaler();
         } else {
@@ -872,6 +912,22 @@ public class JmsIO {
 
     @Override
     public CheckpointMark getCheckpointMark() {
+      JmsCheckpointMark checkpointMark = takeCheckpoint();
+      if (LOG.isDebugEnabled() && checkpointMark.getMessageCount() > 0) {
+        // The caller tells a checkpoint ending a bundle from one taken e.g. to report progress.
+        LOG.debug(
+            "Reader {} took checkpoint {} with {} message(s), {} checkpoint(s) not finalized,"
+                + " called from {}",
+            readerId,
+            checkpointMark,
+            checkpointMark.getMessageCount(),
+            activeCheckpoints.get(),
+            callerOutsideJmsIO());
+      }
+      return checkpointMark;
+    }
+
+    private JmsCheckpointMark takeCheckpoint() {
       if (checkpointMarkPreparer.isEmpty()) {
         return checkpointMarkPreparer.emptyCheckpoint();
       }
@@ -909,6 +965,8 @@ public class JmsIO {
 
     @Override
     public void close() {
+      LOG.debug(
+          "Closing reader {}, {} checkpoint(s) not finalized", readerId, activeCheckpoints.get());
       doClose();
     }
 
