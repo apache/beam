@@ -7,5 +7,9 @@
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
   "committerAssigned": true,
-  "reviewersAssignedAt": 1794132514536
+  "reviewersAssignedAt": 1794132514536,
+  "lastMissingAttestationCommentAt": 0,
+  "lastAutomatedReviewCommentAt": 0,
+  "firstAwaitingAutomatedReviewAt": 0,
+  "lastAutomatedReviewFallbackCommentAt": 0
 }
