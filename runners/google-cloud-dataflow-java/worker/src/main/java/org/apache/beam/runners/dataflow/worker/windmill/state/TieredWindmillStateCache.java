@@ -253,9 +253,6 @@ final class TieredWindmillStateCache {
     // Null if the node was only hit via get() (no put() in this session).
     @Nullable ReadIndication read;
     long readBytes;
-    // Portion of read / readBytes contributed by cells that are definitely not demoted large cells.
-    @Nullable ReadIndication nonDemotedRead;
-    long nonDemotedReadBytes;
     boolean appendOnly;
     // Non-null when only a single tag in this SmallCellGroup has been get/unchanged-put touched.
     @Nullable InternedByteString onlyTag;
@@ -908,8 +905,8 @@ final class TieredWindmillStateCache {
   // Logical time, advanced once per persisting work item.
   private long clock;
   private @Nullable ArrayList<KeyEntry> pendingIndexRemovals;
-  // Overhead of indexed keys with at least one SmallCellGroup vs large-only keys, so that the
-  // overhead of large-only keys does not count toward protected small state.
+  // Per-window overhead split between windows with a SmallCellGroup vs large-only windows, so
+  // that overhead of large-only windows does not count toward protected small state.
   private long smallKeyOverheadWeight;
   private long largeKeyOverheadWeight;
   private long evictionsSmall;
@@ -1600,8 +1597,6 @@ final class TieredWindmillStateCache {
     private @Nullable LruNode singleTouchedNode;
     private @Nullable ReadIndication singleTouchedRead;
     private long singleTouchedReadBytes;
-    private @Nullable ReadIndication singleTouchedNonDemotedRead;
-    private long singleTouchedNonDemotedReadBytes;
     private boolean singleTouchedAppendOnly;
     private @Nullable InternedByteString singleTouchedOnlyTag;
     private boolean singleTouchedMultiTag;
@@ -1635,8 +1630,6 @@ final class TieredWindmillStateCache {
       singleTouchedNode = null;
       singleTouchedRead = null;
       singleTouchedReadBytes = 0L;
-      singleTouchedNonDemotedRead = null;
-      singleTouchedNonDemotedReadBytes = 0L;
       singleTouchedAppendOnly = false;
       singleTouchedOnlyTag = null;
       singleTouchedMultiTag = false;
@@ -1773,8 +1766,6 @@ final class TieredWindmillStateCache {
       if (puts == null || puts.isEmpty()) {
         singleTouchedRead = null;
         singleTouchedReadBytes = 0L;
-        singleTouchedNonDemotedRead = null;
-        singleTouchedNonDemotedReadBytes = 0L;
         singleTouchedAppendOnly = false;
         return;
       }
@@ -1789,8 +1780,6 @@ final class TieredWindmillStateCache {
       }
       singleTouchedRead = merged;
       singleTouchedReadBytes = bytes;
-      singleTouchedNonDemotedRead = merged;
-      singleTouchedNonDemotedReadBytes = bytes;
       singleTouchedAppendOnly = app;
     }
 
@@ -1799,8 +1788,6 @@ final class TieredWindmillStateCache {
       if (puts == null || puts.isEmpty()) {
         tn.read = null;
         tn.readBytes = 0L;
-        tn.nonDemotedRead = null;
-        tn.nonDemotedReadBytes = 0L;
         tn.appendOnly = false;
         return;
       }
@@ -1815,8 +1802,6 @@ final class TieredWindmillStateCache {
       }
       tn.read = merged;
       tn.readBytes = bytes;
-      tn.nonDemotedRead = merged;
-      tn.nonDemotedReadBytes = bytes;
       tn.appendOnly = app;
     }
 
@@ -1831,8 +1816,6 @@ final class TieredWindmillStateCache {
         singleTouchedNode = node;
         singleTouchedRead = read;
         singleTouchedReadBytes = readBytes;
-        singleTouchedNonDemotedRead = read;
-        singleTouchedNonDemotedReadBytes = readBytes;
         singleTouchedAppendOnly = appendOnly;
         singleTouchedOnlyTag = tag;
         singleTouchedOnlyPutTag = tag;
@@ -1845,7 +1828,6 @@ final class TieredWindmillStateCache {
           singleTouchedAppendOnly =
               prevRead == null ? appendOnly : (singleTouchedAppendOnly && appendOnly);
           singleTouchedRead = prevRead == null ? read : prevRead.strongest(read);
-          singleTouchedNonDemotedRead = singleTouchedRead;
         } else {
           ArrayList<UnchangedSmallPut> puts = singleTouchedUnchangedPuts;
           if (puts != null) {
@@ -1870,8 +1852,6 @@ final class TieredWindmillStateCache {
               singleTouchedOnlyPutTag = tag;
               singleTouchedRead = read;
               singleTouchedReadBytes = readBytes;
-              singleTouchedNonDemotedRead = read;
-              singleTouchedNonDemotedReadBytes = readBytes;
               singleTouchedAppendOnly = appendOnly;
             } else if (sameTag(onlyPut, tag)) {
               ReadIndication prevRead = singleTouchedRead;
@@ -1879,8 +1859,6 @@ final class TieredWindmillStateCache {
                   prevRead == null ? appendOnly : (singleTouchedAppendOnly && appendOnly);
               singleTouchedRead = prevRead == null ? read : prevRead.strongest(read);
               singleTouchedReadBytes = Math.max(singleTouchedReadBytes, readBytes);
-              singleTouchedNonDemotedRead = singleTouchedRead;
-              singleTouchedNonDemotedReadBytes = singleTouchedReadBytes;
             } else {
               // Second distinct unchanged put tag on this SmallCellGroup: promote to per-tag list
               // so any later modifying put reconciles cleanly.
@@ -1913,7 +1891,6 @@ final class TieredWindmillStateCache {
         ReadIndication prevRead = tn.read;
         tn.appendOnly = prevRead == null ? appendOnly : (tn.appendOnly && appendOnly);
         tn.read = prevRead == null ? read : prevRead.strongest(read);
-        tn.nonDemotedRead = tn.read;
       } else {
         ArrayList<UnchangedSmallPut> puts = tn.unchangedSmallPuts;
         if (puts != null) {
@@ -1938,16 +1915,12 @@ final class TieredWindmillStateCache {
             tn.onlyPutTag = tag;
             tn.read = read;
             tn.readBytes = readBytes;
-            tn.nonDemotedRead = read;
-            tn.nonDemotedReadBytes = readBytes;
             tn.appendOnly = appendOnly;
           } else if (sameTag(onlyPut, tag)) {
             ReadIndication prevRead = tn.read;
             tn.appendOnly = prevRead == null ? appendOnly : (tn.appendOnly && appendOnly);
             tn.read = prevRead == null ? read : prevRead.strongest(read);
             tn.readBytes = Math.max(tn.readBytes, readBytes);
-            tn.nonDemotedRead = tn.read;
-            tn.nonDemotedReadBytes = tn.readBytes;
           } else {
             puts = new ArrayList<>(4);
             ReadIndication prevRead = tn.read != null ? tn.read : ReadIndication.NOT_READ;
@@ -1971,16 +1944,13 @@ final class TieredWindmillStateCache {
     }
 
     private void recordDirtyGroupTouch(
-        SmallCellGroup group, ReadIndication read, long readBytes, boolean fromDemotedCandidate) {
+        SmallCellGroup group, ReadIndication read, long readBytes, boolean appendOnly) {
       LruNode single = singleTouchedNode;
       if (single == null) {
         singleTouchedNode = group;
         singleTouchedRead = read;
         singleTouchedReadBytes = readBytes;
-        if (!fromDemotedCandidate) {
-          singleTouchedNonDemotedRead = read;
-          singleTouchedNonDemotedReadBytes = readBytes;
-        }
+        singleTouchedAppendOnly = appendOnly;
         singleTouchedMultiTag = true;
         singleTouchedOnlyTag = null;
         singleTouchedOnlyPutTag = null;
@@ -1989,15 +1959,11 @@ final class TieredWindmillStateCache {
         return;
       }
       if (single == group) {
-        singleTouchedRead = singleTouchedRead == null ? read : singleTouchedRead.strongest(read);
+        ReadIndication prevRead = singleTouchedRead;
+        singleTouchedAppendOnly =
+            prevRead == null ? appendOnly : (singleTouchedAppendOnly && appendOnly);
+        singleTouchedRead = prevRead == null ? read : prevRead.strongest(read);
         singleTouchedReadBytes += readBytes;
-        if (!fromDemotedCandidate) {
-          singleTouchedNonDemotedRead =
-              singleTouchedNonDemotedRead == null
-                  ? read
-                  : singleTouchedNonDemotedRead.strongest(read);
-          singleTouchedNonDemotedReadBytes += readBytes;
-        }
         singleTouchedMultiTag = true;
         singleTouchedOnlyTag = null;
         singleTouchedOnlyPutTag = null;
@@ -2007,12 +1973,10 @@ final class TieredWindmillStateCache {
         return;
       }
       TouchedNode tn = getOrCreateOverflowTouched(group);
-      tn.read = tn.read == null ? read : tn.read.strongest(read);
+      ReadIndication prevRead = tn.read;
+      tn.appendOnly = prevRead == null ? appendOnly : (tn.appendOnly && appendOnly);
+      tn.read = prevRead == null ? read : prevRead.strongest(read);
       tn.readBytes += readBytes;
-      if (!fromDemotedCandidate) {
-        tn.nonDemotedRead = tn.nonDemotedRead == null ? read : tn.nonDemotedRead.strongest(read);
-        tn.nonDemotedReadBytes += readBytes;
-      }
       tn.multiTag = true;
       tn.onlyTag = null;
       tn.onlyPutTag = null;
@@ -2074,8 +2038,7 @@ final class TieredWindmillStateCache {
           singleTouchedSuppressed = true;
           singleTouchedRead = null;
           singleTouchedReadBytes = 0L;
-          singleTouchedNonDemotedRead = null;
-          singleTouchedNonDemotedReadBytes = 0L;
+          singleTouchedAppendOnly = false;
           singleTouchedOnlyPutTag = null;
           singleTouchedUnchangedPuts = null;
         }
@@ -2086,8 +2049,7 @@ final class TieredWindmillStateCache {
         tn.suppressed = true;
         tn.read = null;
         tn.readBytes = 0L;
-        tn.nonDemotedRead = null;
-        tn.nonDemotedReadBytes = 0L;
+        tn.appendOnly = false;
         tn.onlyPutTag = null;
         tn.unchangedSmallPuts = null;
       }
@@ -2312,8 +2274,6 @@ final class TieredWindmillStateCache {
               appendOnly &= singleTouchedAppendOnly;
               singleTouchedRead = null;
               singleTouchedReadBytes = 0L;
-              singleTouchedNonDemotedRead = null;
-              singleTouchedNonDemotedReadBytes = 0L;
               singleTouchedAppendOnly = false;
               singleTouchedOnlyPutTag = null;
             }
@@ -2337,8 +2297,6 @@ final class TieredWindmillStateCache {
                 appendOnly &= tn.appendOnly;
                 tn.read = null;
                 tn.readBytes = 0L;
-                tn.nonDemotedRead = null;
-                tn.nonDemotedReadBytes = 0L;
                 tn.appendOnly = false;
                 tn.onlyPutTag = null;
               }
@@ -2464,7 +2422,7 @@ final class TieredWindmillStateCache {
         } else {
           noteGroupReadLocked(group, read);
           promoteTouchedNodeLocked(group);
-          reportGroupAccessLocked(group, read, readBytes, read, readBytes);
+          reportGroupAccessLocked(group, read, readBytes, appendOnly);
         }
       } else if (node instanceof LargeNode) {
         promoteTouchedNodeLocked(node);
@@ -2490,11 +2448,7 @@ final class TieredWindmillStateCache {
      * @param readBytes bytes of the touched cells that reported being read
      */
     private void reportGroupAccessLocked(
-        SmallCellGroup group,
-        ReadIndication read,
-        long readBytes,
-        ReadIndication nonDemotedRead,
-        long nonDemotedReadBytes) {
+        SmallCellGroup group, ReadIndication read, long readBytes, boolean appendOnly) {
       TieredCacheBonusTuner t = tuner;
       WindowEntry we = group.windowEntry;
       if (t == null || we == null || group.linkedTier == null) {
@@ -2506,8 +2460,7 @@ final class TieredWindmillStateCache {
           readBytes,
           read,
           group.nonEmptyCells == 0,
-          nonDemotedRead,
-          nonDemotedReadBytes);
+          appendOnly);
     }
 
     private void reportLargeAccessLocked(LargeNode ln, ReadIndication read, boolean appendOnly) {
@@ -2594,8 +2547,6 @@ final class TieredWindmillStateCache {
                   single,
                   singleTouchedRead,
                   singleTouchedReadBytes,
-                  singleTouchedNonDemotedRead,
-                  singleTouchedNonDemotedReadBytes,
                   singleTouchedAppendOnly,
                   singleTouchedDirtyGroup,
                   singleTouchedShrunkGroup,
@@ -2610,8 +2561,6 @@ final class TieredWindmillStateCache {
                       tn.node,
                       tn.read,
                       tn.readBytes,
-                      tn.nonDemotedRead,
-                      tn.nonDemotedReadBytes,
                       tn.appendOnly,
                       tn.dirtyGroup,
                       tn.shrunkGroup,
@@ -2704,7 +2653,7 @@ final class TieredWindmillStateCache {
       if (weight > largeCellThresholdBytes) {
         applyLargePutLocked(nsKey, tag, value, weight, read, appendOnly, maxSingleNodeWeight);
       } else {
-        applySmallPutLocked(nsKey, tag, value, weight, read);
+        applySmallPutLocked(nsKey, tag, value, weight, read, appendOnly);
       }
     }
 
@@ -2764,14 +2713,19 @@ final class TieredWindmillStateCache {
         ln.state = value;
         ln.cellWeight = weight;
       }
-      removeSmallCellLocked(w, tag, maxSingleNodeWeight);
       upsertNodeLocked(ln, Tier.LARGE, largeWeight);
+      removeSmallCellLocked(w, tag, maxSingleNodeWeight);
       reportLargeAccessLocked(ln, read, appendOnly);
       suppressTouch(ln);
     }
 
     private void applySmallPutLocked(
-        Object nsKey, InternedByteString tag, State value, long weight, ReadIndication read) {
+        Object nsKey,
+        InternedByteString tag,
+        State value,
+        long weight,
+        ReadIndication read,
+        boolean appendOnly) {
       WindowEntry w = findWindow(nsKey);
       boolean created = false;
       if (w == null) {
@@ -2788,11 +2742,12 @@ final class TieredWindmillStateCache {
       group.put(tag, value, weight);
       // Defer removing a replaced large cell until group.put succeeds (cannot throw).
       boolean wasLarge = !created && removeLargeTagLocked(w, tag);
-      // Reported even if this cache held no large cell for the tag: a cache with another bonus
-      // might, and has to learn that the cell is now small. When wasLarge is true, this cache
-      // already excludes the demoted tag's read from groupRead below, so any remaining group read
-      // belongs to a co-located small sibling and must not be suppressed in the tuner.
-      boolean anyShadowHadLarge = reportNotLargeLocked(w.hash, tag, read, !wasLarge);
+      // Reported even if this cache held no large cell for the tag: a shadow with another bonus
+      // might still track it and has to learn that the cell is now small. Always pass
+      // demotedToGroup = false because this cache strips any demoted large cell's read from
+      // groupRead below (so co-located small sibling reads are preserved directly and shadows that
+      // trimmed the large cell's ghost never inherit an inflated small-group miss).
+      boolean anyShadowHadLarge = reportNotLargeLocked(w.hash, tag, read, false);
       if (created) {
         keyEntry.putWindow(w);
         cacheWindowSlot(nsKey, w);
@@ -2811,14 +2766,17 @@ final class TieredWindmillStateCache {
       } else {
         listFor(currentTier).updateWeight(group, gw);
       }
-      // If this tag was demoted from a LargeNode in this cache, its read belonged to the large
-      // cell rather than the small-cell group.
-      ReadIndication groupRead = wasLarge ? ReadIndication.NOT_READ : read;
+      // If this tag was demoted from a LargeNode (either cached here or tracked as a large cell by
+      // any shadow), its read belonged to the large cell and was already handled by
+      // reportNotLargeLocked rather than belonging to the small-cell group.
+      boolean demotedLarge = wasLarge || anyShadowHadLarge;
+      ReadIndication groupRead = demotedLarge ? ReadIndication.NOT_READ : read;
       long groupReadBytes =
           (groupRead == ReadIndication.READ || groupRead == ReadIndication.READ_FETCHED)
               ? weight
               : 0L;
-      recordDirtyGroupTouch(group, groupRead, groupReadBytes, !wasLarge && anyShadowHadLarge);
+      boolean groupAppendOnly = !demotedLarge && appendOnly;
+      recordDirtyGroupTouch(group, groupRead, groupReadBytes, groupAppendOnly);
     }
 
     /** Removes the large cell for {@code tag}, if the window has one. */
@@ -2874,8 +2832,6 @@ final class TieredWindmillStateCache {
         LruNode node,
         @Nullable ReadIndication read,
         long readBytes,
-        @Nullable ReadIndication nonDemotedRead,
-        long nonDemotedReadBytes,
         boolean appendOnly,
         boolean dirtyGroup,
         boolean shrunkGroup,
@@ -2900,12 +2856,9 @@ final class TieredWindmillStateCache {
           return;
         }
         ReadIndication mergedRead = read != null ? read : ReadIndication.NOT_READ;
-        ReadIndication mergedNonDemoted =
-            nonDemotedRead != null ? nonDemotedRead : ReadIndication.NOT_READ;
         noteGroupReadLocked(group, mergedRead);
         upsertNodeLocked(group, smallTierFor(group, gw), gw);
-        reportGroupAccessLocked(
-            group, mergedRead, readBytes, mergedNonDemoted, nonDemotedReadBytes);
+        reportGroupAccessLocked(group, mergedRead, readBytes, appendOnly);
         return;
       }
       if (suppressed) {
@@ -2998,6 +2951,11 @@ final class TieredWindmillStateCache {
   @VisibleForTesting
   long getKeyCount() {
     return keyIndex.size();
+  }
+
+  @VisibleForTesting
+  @Nullable TieredCacheBonusTuner tunerForTesting() {
+    return tuner;
   }
 
   CacheStats getStats() {

@@ -26,7 +26,9 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -3905,6 +3907,237 @@ public class TieredWindmillStateCacheTest {
     // l2 was inserted when largeCells.size() == 2, so its held bytes charge keyOverhead() / 2.
     long expectedL2Held = unit + CELL + ke3.keyOverhead() / 2L;
     assertEquals(expectedL2Held, summaryStat(c3, "shadow0Bytes"));
+  }
+
+  private static WindmillStateCache.ForKeyAndFamily forwardPutsTo(
+      FamilySession session, long overrideWeight) {
+    WindmillStateCache.ForKeyAndFamily mockCache = mock(WindmillStateCache.ForKeyAndFamily.class);
+    doAnswer(
+            inv -> {
+              session.put(
+                  inv.getArgument(0),
+                  inv.getArgument(1),
+                  inv.getArgument(2),
+                  overrideWeight >= 0L ? overrideWeight : inv.getArgument(3));
+              return null;
+            })
+        .when(mockCache)
+        .put(any(), any(), any(), anyLong());
+    return mockCache;
+  }
+
+  @Test
+  public void testSmallBagAndCombiningAppendOnlyPreservesShadowGhostUntilRead() throws IOException {
+    long maxWeight = 120_000L;
+    TieredCacheBonusTuner probe = new TieredCacheBonusTuner(maxWeight, 0L);
+    long unit = probe.sampleUnit();
+    TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 4_096L, 0, -1L, 4);
+    WindmillStateReader reader = mock(WindmillStateReader.class);
+    InternedByteString bagTag =
+        WindmillTagEncodingV1.instance().stateTag(GLOBAL, StateTags.bag("b", StringUtf8Coder.of()));
+
+    // Find 3 keys whose GLOBAL windows are guaranteed sampled even at small weights (cut < 100B).
+    WindmillComputationKey[] keys = new WindmillComputationKey[3];
+    KeyEntry[] entries = new KeyEntry[3];
+    int found = 0;
+    for (int c = 0; found < 3 && c < 20_000; c++) {
+      WindmillComputationKey cand = key("smallBag-" + c);
+      KeyEntry ke = cache.forKey(cand, 1L, 1L);
+      long wh = TieredCachePolicy.windowHash(ke.keyHash, FAM1, GLOBAL.getCacheKey());
+      if (probe.cutFor(wh) < 100L) {
+        keys[found] = cand;
+        entries[found] = ke;
+        found++;
+      } else {
+        cache.invalidate(cand);
+      }
+    }
+    assertEquals(3, found);
+
+    // Pin all 3 keys in the real cache while churning large cells so shadows[0] evicts all 3
+    // SmallCellGroups to ghostsInCache while the real cache keeps them live.
+    FamilySession[] pins = new FamilySession[3];
+    List<WindmillBag<String>> bags = new ArrayList<>(3);
+    for (int i = 0; i < 3; i++) {
+      pins[i] = cache.openFamily(entries[i], FAM2);
+      WindmillBag<String> bag = new WindmillBag<>(GLOBAL, bagTag, FAM1, StringUtf8Coder.of(), true);
+      bag.initializeForWorkItem(reader, () -> null);
+      bag.add("init");
+      bags.add(bag);
+      FamilySession seed = cache.openFamily(entries[i], FAM1);
+      bag.persistDirectly(forwardPutsTo(seed, 100L));
+      seed.persist(Long.MAX_VALUE);
+    }
+    for (int i = 0; i < 60; i++) {
+      writeCell(cache, "sbChurn-" + i, FakeState.reporting(ReadIndication.NOT_READ), unit);
+    }
+    assertEquals(0L, summaryStat(cache, "shadow0Rounds"));
+
+    // Case A (dirty small put): growing blind append on bags[0] keeps shadow0 node a ghost until
+    // read.
+    bags.get(0).add("more");
+    FamilySession dirtyAppend = cache.openFamily(entries[0], FAM1);
+    bags.get(0).persistDirectly(forwardPutsTo(dirtyAppend, 200L));
+    dirtyAppend.persist(Long.MAX_VALUE);
+    assertEquals(0L, summaryStat(cache, "shadow0Rounds"));
+
+    bags.get(0).read();
+    FamilySession readAfterDirty = cache.openFamily(entries[0], FAM1);
+    bags.get(0).persistDirectly(forwardPutsTo(readAfterDirty, 200L));
+    readAfterDirty.persist(Long.MAX_VALUE);
+    long roundsAfterDirty = summaryStat(cache, "shadow0Rounds");
+    assertTrue("Dirty appendOnly small bag must keep ghost until read", roundsAfterDirty > 0L);
+
+    // Case B (unchanged fixed-size fast path, e.g. WindmillCombiningState): readForCompaction +
+    // clearForCompaction + add + persistDirectly resets cleared=false while keeping
+    // clearedByUser=false, so putting with identical weight hits the unchanged fast path with
+    // appendOnly=true and keeps the shadow0 node a ghost until read.
+    bags.get(1).readForCompaction();
+    bags.get(1).clearForCompaction();
+    bags.get(1).add("comp");
+    FamilySession unchangedAppend = cache.openFamily(entries[1], FAM1);
+    bags.get(1).persistDirectly(forwardPutsTo(unchangedAppend, 100L));
+    unchangedAppend.persist(Long.MAX_VALUE);
+    assertEquals(roundsAfterDirty, summaryStat(cache, "shadow0Rounds"));
+
+    bags.get(1).read();
+    FamilySession readAfterUnchanged = cache.openFamily(entries[1], FAM1);
+    bags.get(1).persistDirectly(forwardPutsTo(readAfterUnchanged, 100L));
+    readAfterUnchanged.persist(Long.MAX_VALUE);
+    long roundsAfterUnchanged = summaryStat(cache, "shadow0Rounds");
+    assertTrue(
+        "Unchanged appendOnly small combining bag must keep ghost until read",
+        roundsAfterUnchanged > roundsAfterDirty);
+
+    // Case C (user clear + add): sets clearedByUser=true (clearing appendOnly inside put()) so the
+    // ghost resurrects and subsequent read is a shadow0 hit (0 additional rounds).
+    bags.get(2).clear();
+    bags.get(2).add("over");
+    FamilySession userOverwrite = cache.openFamily(entries[2], FAM1);
+    bags.get(2).persistDirectly(forwardPutsTo(userOverwrite, 100L));
+    userOverwrite.persist(Long.MAX_VALUE);
+    bags.get(2).read();
+    FamilySession readAfterClear = cache.openFamily(entries[2], FAM1);
+    bags.get(2).persistDirectly(forwardPutsTo(readAfterClear, 100L));
+    readAfterClear.persist(Long.MAX_VALUE);
+    assertEquals(roundsAfterUnchanged, summaryStat(cache, "shadow0Rounds"));
+
+    for (FamilySession pin : pins) {
+      pin.persist(Long.MAX_VALUE);
+    }
+  }
+
+  @Test
+  public void testEvictedLargeDemotionWithAsymmetricTrimmedGhostDoesNotLeakReadToSmallGroup() {
+    for (boolean readSibling : new boolean[] {false, true}) {
+      long maxWeight = 120_000L;
+      TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+      TieredCacheBonusTuner tuner = cache.tunerForTesting();
+      assertNotNull(tuner);
+      long unit = tuner.sampleUnit();
+      int topLevel = TieredCacheBonusTuner.BONUS_LEVELS.length - 1;
+      int budgetUnits = (int) (maxWeight / unit);
+
+      // Seed half the budget with tiny proven small groups so shadows[topLevel] holds one more
+      // live node than shadows[0] (whose live large cells exceed unit by key+cell overhead), giving
+      // shadows[0] a slightly tighter ghostsGone cap so shadows[0] trims target's ghost first while
+      // shadows[topLevel] still retains it.
+      int smallCount = Math.max(2, budgetUnits / 2);
+      int seeded = 0;
+      for (int i = 0; seeded < smallCount && i < 20_000; i++) {
+        WindmillComputationKey cand = key("asymSm-" + readSibling + "-" + i);
+        KeyEntry ke = cache.forKey(cand, 1L, 1L);
+        long wh = TieredCachePolicy.windowHash(ke.keyHash, FAM1, GLOBAL.getCacheKey());
+        if (tuner.cutFor(wh) < 100L) {
+          FamilySession s = cache.openFamily(ke, FAM1);
+          s.put(GLOBAL, tag("s"), FakeState.reporting(ReadIndication.READ_FETCHED), 50L);
+          s.persist(Long.MAX_VALUE);
+          seeded++;
+        } else {
+          cache.invalidate(cand);
+        }
+      }
+      assertEquals(smallCount, seeded);
+
+      // Pick a target key whose GLOBAL window has cut < 100B (so a ~250B SmallCellGroup is sampled
+      // with a huge scaleFor multiplier if READ_FETCHED leaked to it).
+      WindmillComputationKey target = null;
+      long targetHash = 0L;
+      for (int c = 0; c < 20_000; c++) {
+        WindmillComputationKey cand = key("asymTgt-" + readSibling + "-" + c);
+        KeyEntry ke = cache.forKey(cand, 1L, 1L);
+        long wh = TieredCachePolicy.windowHash(ke.keyHash, FAM1, GLOBAL.getCacheKey());
+        if (tuner.cutFor(wh) < 100L) {
+          target = cand;
+          targetHash = wh;
+          break;
+        }
+        cache.invalidate(cand);
+      }
+      assertNotNull(target);
+
+      InternedByteString bigTag = tag("big");
+      InternedByteString sibTag = tag("sib");
+      KeyEntry initial = writeCell(cache, target, 1L, bigTag, FakeState.plain(), unit);
+
+      // Churn unit-sized large cells until target is evicted from the real cache AND one shadow
+      // (shadows[0]) has trimmed target's large ghost while another (shadows[topLevel]) still
+      // tracks it.
+      int churn = 0;
+      while (!initial.evicted || tuner.shadowTracksLarge(0, targetHash, bigTag.hashCode())) {
+        assertTrue("shadows[0] never trimmed target large ghost", churn < 600);
+        writeCell(
+            cache,
+            "asymChurn-" + readSibling + "-" + churn,
+            FakeState.reporting(ReadIndication.NOT_READ),
+            unit);
+        churn++;
+      }
+      assertTrue(
+          "Expected shadows[topLevel] to still track target while shadows[0] trimmed its ghost",
+          tuner.shadowTracksLarge(topLevel, targetHash, bigTag.hashCode()));
+
+      // Create a fresh unproven SmallCellGroup holding sibling sibTag on target (wasLarge will be
+      // false when bigTag is demoted because bigTag was evicted from the real cache).
+      FakeState sib = FakeState.reporting(ReadIndication.NOT_READ);
+      KeyEntry ke = writeCell(cache, target, 2L, sibTag, sib, 100L);
+      assertFalse(smallGroup(ke).proven);
+
+      double rounds0Before = tuner.shadowRounds(0);
+      FamilySession demote = cache.openFamily(cache.forKey(target, 1L, 3L), FAM1);
+      if (readSibling) {
+        sib.readIndication = ReadIndication.READ;
+        demote.put(GLOBAL, sibTag, sib, 100L);
+      }
+      demote.put(GLOBAL, bigTag, FakeState.reporting(ReadIndication.READ_FETCHED), 10L);
+      demote.persist(Long.MAX_VALUE);
+      if (readSibling) {
+        assertTrue(
+            "Co-located small sibling READ must still promote the group to proven",
+            smallGroup(ke).proven);
+      } else {
+        assertFalse(
+            "Demoted evicted large cell READ_FETCHED must not mark untouched small sibling proven",
+            smallGroup(ke).proven);
+        // shadows[0] (which trimmed target's ghost) must be charged 1.0 round at the large cell's
+        // scale, NOT scaleFor(smallGroupHeld) (~12x).
+        assertEquals(1.0, tuner.shadowRounds(0) - rounds0Before, 1e-9);
+      }
+    }
+  }
+
+  private static KeyEntry writeCell(
+      TieredWindmillStateCache cache,
+      WindmillComputationKey ck,
+      long workToken,
+      InternedByteString tag,
+      State state,
+      long weight) {
+    KeyEntry ke = cache.forKey(ck, 1L, workToken);
+    FamilySession s = cache.openFamily(ke, FAM1);
+    s.put(GLOBAL, tag, state, weight);
+    s.persist(Long.MAX_VALUE);
+    return ke;
   }
 
   private static void assertLabel(@Nullable State state, String expected) {
