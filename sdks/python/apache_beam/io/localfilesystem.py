@@ -19,11 +19,13 @@
 
 # pytype: skip-file
 
+import contextlib
 import errno
 import io
 import os
 import re
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
@@ -289,19 +291,40 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
+    def _remove_file(path):
+      """Remove a file, even if it is read-only on Windows."""
+      try:
+        os.remove(path)
+      except PermissionError:
+        if os.name != 'nt' or os.path.islink(path):
+          raise
+        os.chmod(path, stat.S_IWRITE)
+        os.remove(path)
+
     def _move_across_filesystems(source, destination):
-      """Move a file to a destination on a different filesystem."""
+      """Move a file or symlink like os.replace, but by copying it."""
+      destination = os.fsdecode(destination)
+      if os.path.lexists(destination):
+        # The same file can be reached through two mount points. Removing the
+        # source would then remove the only copy.
+        if os.path.samestat(os.lstat(source), os.lstat(destination)):
+          return
+        if os.path.isdir(destination) and not os.path.islink(destination):
+          raise IsADirectoryError(
+              errno.EISDIR, os.strerror(errno.EISDIR), destination)
       # Copy next to the destination first, so that a failed copy never leaves
       # a partial file at the destination.
-      temp = '%s.%s.tmp' % (destination, uuid.uuid4().hex)
+      temp = os.path.join(
+          os.path.dirname(destination), '.%s.tmp' % uuid.uuid4().hex)
       try:
-        shutil.copy2(source, temp)
+        shutil.copy2(source, temp, follow_symlinks=False)
         os.replace(temp, destination)
-      except OSError:
-        if os.path.exists(temp):
-          os.remove(temp)
+      except BaseException:
+        # Report the original error, even if the cleanup fails too.
+        with contextlib.suppress(OSError):
+          _remove_file(temp)
         raise
-      os.remove(source)
+      _remove_file(source)
 
     def _rename_file(source, destination):
       """Rename a single file object"""
@@ -310,7 +333,8 @@ class LocalFileSystem(FileSystem):
           # Unlike os.rename, this overwrites existing files on Windows too.
           os.replace(source, destination)
         except OSError as err:
-          if err.errno != errno.EXDEV or os.path.isdir(source):
+          is_directory = os.path.isdir(source) and not os.path.islink(source)
+          if err.errno != errno.EXDEV or is_directory:
             raise
           _move_across_filesystems(source, destination)
       except OSError as err:
