@@ -17,10 +17,13 @@
  */
 package org.apache.beam.sdk.fn.test;
 
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+
 import com.google.common.util.concurrent.ForwardingExecutorService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.rules.TestRule;
 import org.junit.runner.Description;
 import org.junit.runners.model.Statement;
@@ -29,9 +32,6 @@ import org.junit.runners.model.Statement;
  * A {@link TestRule} that validates that all submitted tasks finished and were completed. This
  * allows for testing that tasks have exercised the appropriate shutdown logic.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class TestExecutors {
   public static TestExecutorService from(final ExecutorService staticExecutorService) {
     return from(() -> staticExecutorService);
@@ -47,7 +47,7 @@ public class TestExecutors {
   private static class FromSupplier extends ForwardingExecutorService
       implements TestExecutorService {
     private final Supplier<ExecutorService> executorServiceSupplier;
-    private ExecutorService delegate;
+    private @Nullable ExecutorService delegate;
 
     private FromSupplier(Supplier<ExecutorService> executorServiceSupplier) {
       this.executorServiceSupplier = executorServiceSupplier;
@@ -85,7 +85,7 @@ public class TestExecutors {
 
     @Override
     protected ExecutorService delegate() {
-      return delegate;
+      return checkStateNotNull(delegate);
     }
   }
 }

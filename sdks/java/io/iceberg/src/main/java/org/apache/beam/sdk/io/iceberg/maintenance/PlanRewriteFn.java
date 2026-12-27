@@ -69,6 +69,7 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.StructLikeSet;
 import org.apache.iceberg.util.TableScanUtil;
@@ -208,12 +209,16 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
 
     List<PlannedChunk> chunks = new ArrayList<>();
     int plannedFileCount = 0;
+    int plannedDVs = 0;
     long dataBytes = 0;
     long expectedOutputFiles = 0;
     @Nullable FileScanTask largestChunkBiggestTask = null;
     long largestChunkBytes = 0;
     for (RewriteFileGroup group : groups) {
       plannedFileCount += group.fileScanTasks().size();
+      for (FileScanTask task : group.fileScanTasks()) {
+        plannedDVs += Iterables.size(Iterables.filter(task.deletes(), ContentFileUtil::isDV));
+      }
       dataBytes += dataBytes(group.fileScanTasks());
       expectedOutputFiles += group.expectedOutputFiles();
       List<List<FileScanTask>> groupChunks = cut(group, minFileSizeBytes);
@@ -246,7 +251,8 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     plannedBytes.inc(dataBytes);
     planMillis.update(millis);
     long heap = Runtime.getRuntime().maxMemory();
-    long estimate = commitHeapEstimate(copy, expectedOutputFiles, plannedFileCount, heap);
+    long estimate =
+        commitHeapEstimate(copy, expectedOutputFiles, plannedFileCount + plannedDVs, heap);
     LOG.info(
         "{}planned {} file groups of {} files and {} bytes from snapshot {} in {} ms, cut into {}"
             + " chunks for {} expected output files. {} The commit may need about {} of heap, and"
@@ -290,7 +296,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
           LongMath.divide(estimate, heap, RoundingMode.CEILING));
     }
     return new Planned(
-        SerializableTableSpec.fromTable(table, copy),
+        SerializableTableSpec.fromTable(table, copy, catalogConfig),
         chunks,
         count(table, runId, chunks.size(), plannedFileCount, startingSnapshotId));
   }
@@ -350,7 +356,6 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     }
     Schema writeSchema =
         formatVersion >= 3 ? MetadataColumns.schemaWithRowLineage(planSchema) : planSchema;
-    Set<Integer> writeFieldIds = TypeUtil.getProjectedIds(writeSchema);
     Function<Integer, Types.NestedField> fieldLookup = ReadUtils.fieldLookup(table);
     Set<String> dataFiles = new HashSet<>();
     Set<String> equalityDeletes = new HashSet<>();
@@ -372,7 +377,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
             continue;
           }
           for (int id : delete.equalityFieldIds()) {
-            if (writeFieldIds.contains(id)) {
+            if (writeSchema.asStruct().field(id) != null) {
               continue;
             }
             try {
@@ -384,7 +389,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
                       + delete.location()
                       + " deletes on field id "
                       + id
-                      + ", which no schema of the table holds as a top-level column. "
+                      + ", which no schema of the table holds as a top-level column. Iceberg"
+                      + " can apply equality deletes on a nested field to the wrong rows, and a"
+                      + " rewrite would make that permanent. "
                       + FILTER_HINT,
                   e);
             }
@@ -559,10 +566,11 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   /**
    * Estimates the heap the commit needs to hold every output file and every planned file. It counts
    * about 1.3 KB an output file, plus 0.5 KB for each column the table keeps stats on, and 1.6 KB a
-   * planned file.
+   * planned file. A planned file's deletion vector costs as much again: the commit holds it, and
+   * core keeps a copy when it removes it.
    */
   static long commitHeapEstimate(
-      Table table, long expectedOutputFiles, long plannedFiles, long heap) {
+      Table table, long expectedOutputFiles, long plannedFilesAndDVs, long heap) {
     Schema schema = table.schema();
     MetricsConfig metricsConfig = MetricsConfig.forTable(table);
     long metricColumns = 0;
@@ -575,7 +583,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     }
     long estimate =
         expectedOutputFiles * (OUTPUT_FILE_BYTES + metricColumns * METRIC_COLUMN_BYTES)
-            + plannedFiles * PLANNED_FILE_BYTES;
+            + plannedFilesAndDVs * PLANNED_FILE_BYTES;
     return heap > COMPRESSED_POINTERS_MAX_HEAP ? estimate + estimate / 4 : estimate;
   }
 
@@ -595,7 +603,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
         .build();
   }
 
-  private static String prefix(String table, String runId) {
+  static String prefix(String table, String runId) {
     return table + " run " + runId + ": ";
   }
 

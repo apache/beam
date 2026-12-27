@@ -1307,6 +1307,11 @@ class BeamModulePlugin implements Plugin<Project> {
         // Only skip checkerframework if explicitly requested
         skipCheckerFramework = project.hasProperty('enableCheckerFramework') &&
             !parseBooleanProperty(project, 'enableCheckerFramework')
+        if (isRelease(project)) {
+          // disable Checker Framework for release build (significant overhead
+          // when compiling full codes)
+          skipCheckerFramework = true
+        }
 
         // Always exclude checkerframework on tests. It's slow, and it often
         // raises erroneous error because we don't have checker annotations for
@@ -1533,6 +1538,10 @@ class BeamModulePlugin implements Plugin<Project> {
       // command-line. This is useful for pre-commit which runs spotless separately.
       def disableSpotlessCheck = project.hasProperty('disableSpotlessCheck') &&
           project.disableSpotlessCheck == 'true'
+      // skip spotlessCheck and reduce overhead in release build
+      if (isRelease(project)) {
+        disableSpotlessCheck = true
+      }
       project.spotless {
         enforceCheck !disableSpotlessCheck
         java {

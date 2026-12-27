@@ -53,6 +53,8 @@ TimestampDurationTypes = Union[int, float, 'Duration', 'Timestamp']
 _POW_10 = tuple(10**i for i in range(10))
 _EPOCH_DATETIME_UTC = datetime.datetime(1970, 1, 1, tzinfo=pytz.utc)
 _EPOCH_DATETIME_NAIVE = datetime.datetime(1970, 1, 1)
+# The Gregorian calendar repeats every 400 years.
+_MICROS_PER_400_YEARS = 146097 * 24 * 60 * 60 * 1000000
 _RFC3339_SUBMICRO_RE = re.compile(r'[0-9]{2}[.,]([0-9]{7,})')
 
 
@@ -344,6 +346,32 @@ class Timestamp(object):
     epoch = _EPOCH_DATETIME_UTC if has_tz else _EPOCH_DATETIME_NAIVE
     return epoch + datetime.timedelta(
         seconds=self._seconds, microseconds=micros_of_second)
+
+  def to_utc_isoformat(self) -> str:
+    """Returns this Timestamp in UTC in the format of ``datetime.isoformat()``.
+
+    The result is the same as ``to_utc_datetime().isoformat()``, for example
+    ``2016-03-18T23:22:59.123456``: it has no timezone, and no fraction if the
+    fraction is zero.
+
+    Unlike ``to_utc_datetime()``, this also supports timestamps outside of the
+    years 1 to 9999, which ``datetime.datetime`` cannot represent. For example,
+    ``MAX_TIMESTAMP`` is ``294247-01-10T04:00:54.775000``. The year 0 is
+    ``0000``, and the years before it have a leading ``-``, as in ``-0001``.
+
+    Raises:
+      ValueError: if this timestamp has precision above microseconds.
+    """
+    try:
+      return self.to_utc_datetime().isoformat()
+    except OverflowError:
+      # Format the date that is a whole number of 400-year cycles away and
+      # within the datetime range, then put the actual year back.
+      cycles, micros = divmod(self.micros, _MICROS_PER_400_YEARS)
+      shifted = Timestamp(micros=micros).to_utc_datetime()
+      year = shifted.year + 400 * cycles
+      return '%s%04d%s' % (
+          '-' if year < 0 else '', abs(year), shifted.isoformat()[4:])
 
   def to_rfc3339(self) -> str:
     """Returns an RFC 3339 string for this Timestamp."""

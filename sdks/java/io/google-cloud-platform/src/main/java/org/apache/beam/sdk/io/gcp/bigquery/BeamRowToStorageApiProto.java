@@ -36,7 +36,9 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -394,12 +396,12 @@ public class BeamRowToStorageApiProto {
               "Unexpected null for value type: " + fieldDescriptor.getName());
         }
 
-        return map.entrySet().stream()
-            .map(
-                (Map.Entry<Object, Object> entry) ->
-                    mapEntryToProtoValue(
-                        fieldDescriptor.getMessageType(), keyType, valueType, entry))
-            .collect(Collectors.toList());
+        List<Object> mapEntries = new ArrayList<>(map.size());
+        for (Map.Entry<Object, Object> entry : map.entrySet()) {
+          mapEntries.add(
+              mapEntryToProtoValue(fieldDescriptor.getMessageType(), keyType, valueType, entry));
+        }
+        return mapEntries;
       default:
         return scalarToProtoValue(fieldDescriptor, beamFieldType, value);
     }

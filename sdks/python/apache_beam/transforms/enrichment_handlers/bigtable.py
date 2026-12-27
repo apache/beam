@@ -18,6 +18,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 from typing import Optional
+from typing import Union
 
 from google.api_core.exceptions import NotFound
 from google.cloud import bigtable
@@ -33,7 +34,7 @@ __all__ = [
     'BigTableEnrichmentHandler',
 ]
 
-RowKeyFn = Callable[[beam.Row], bytes]
+RowKeyFn = Callable[[beam.Row], Optional[Union[bytes, str]]]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,8 +56,9 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
       See https://cloud.google.com/bigtable/docs/app-profiles for more details.
     encoding (str): encoding type to convert the string to bytes and vice-versa
       from Bigtable. Default is `utf-8`.
-    row_key_fn: a lambda function that returns a string row key from the
-      input row. It is used to build/extract the row key for Bigtable.
+    row_key_fn: a callable that returns a row key (``bytes``, ``str``, or
+      ``None``) from the input row. Returning ``None`` skips the Bigtable
+      lookup and treats the row as an empty enrichment result.
     exception_level: a `enum.Enum` value from
       ``apache_beam.transforms.enrichment_handlers.utils.ExceptionLevel``
       to set the level when an empty row is returned from the Bigtable query.
@@ -106,6 +108,16 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
         instance=self.instance,
         app_profile_id=self._app_profile_id)
 
+  def _handle_empty_row(self, row_key_str: str):
+    if self._exception_level == ExceptionLevel.WARN:
+      _LOGGER.warning(
+          'no matching row found for row_key: %s '
+          'with row_filter: %s' % (row_key_str, self._row_filter))
+    elif self._exception_level == ExceptionLevel.RAISE:
+      raise ValueError(
+          'no matching row found for row_key: %s '
+          'with row_filter=%s' % (row_key_str, self._row_filter))
+
   def __call__(self, request: beam.Row, *args, **kwargs):
     """
     Reads a row from the GCP Bigtable and returns
@@ -119,9 +131,25 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     try:
       if self._row_key_fn:
         row_key = self._row_key_fn(request)
+        if row_key is None:
+          self._handle_empty_row(str(None))
+          return request, beam.Row()
+        if isinstance(row_key, bytes):
+          row_key_str = row_key.decode(self._encoding, errors='replace')
+        else:
+          row_key_str = str(row_key)
+          row_key = row_key_str.encode(self._encoding)
       else:
         request_dict = request._asdict()
-        row_key_str = str(request_dict[self._row_key])
+        try:
+          row_key_value = request_dict[self._row_key]
+        except KeyError:
+          raise KeyError(
+              'row_key %s not found in input PCollection.' % self._row_key)
+        if row_key_value is None:
+          self._handle_empty_row(str(None))
+          return request, beam.Row()
+        row_key_str = str(row_key_value)
         row_key = row_key_str.encode(self._encoding)
       row = self._table.read_row(row_key, filter_=self._row_filter)
       if row:
@@ -135,16 +163,8 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
             else:
               response_dict[cf_id][col_id.decode(
                   self._encoding)] = col_v[0].value.decode(self._encoding)
-      elif self._exception_level == ExceptionLevel.WARN:
-        _LOGGER.warning(
-            'no matching row found for row_key: %s '
-            'with row_filter: %s' % (row_key_str, self._row_filter))
-      elif self._exception_level == ExceptionLevel.RAISE:
-        raise ValueError(
-            'no matching row found for row_key: %s '
-            'with row_filter=%s' % (row_key_str, self._row_filter))
-    except KeyError:
-      raise KeyError('row_key %s not found in input PCollection.' % row_key_str)
+      else:
+        self._handle_empty_row(row_key_str)
     except NotFound:
       raise NotFound(
           'GCP Bigtable cluster `%s:%s:%s` not found.' %
@@ -164,5 +184,10 @@ class BigTableEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
     """Returns a string formatted with row key since it is unique to
     a request made to `Bigtable`."""
     if self._row_key_fn:
-      return "row_key: %s" % str(self._row_key_fn(request))
-    return "%s: %s" % (self._row_key, request._asdict()[self._row_key])
+      return "row_key: %r" % (self._row_key_fn(request), )
+    try:
+      row_key_value = request._asdict()[self._row_key]
+    except KeyError:
+      raise KeyError(
+          'row_key %s not found in input PCollection.' % self._row_key)
+    return "%s: %r" % (self._row_key, row_key_value)

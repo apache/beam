@@ -18,7 +18,11 @@
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
 import java.io.Serializable;
+import java.util.List;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -43,8 +47,36 @@ abstract class RewriteResult implements Serializable {
   /** The snapshot the run planned from, or null when the table had none. */
   abstract @Nullable Long getStartingSnapshotId();
 
+  /** The chunk's index in its group, or null when a chunk didn't send this. */
+  abstract @Nullable Integer getChunkIndex();
+
+  /** The planned data files a chunk read, each with its DVs and the range it read. */
+  abstract List<Input> getInputs();
+
+  abstract List<DataFile> getOutputs();
+
+  /** A planned data file, its DVs and the range of it that a chunk read. */
+  @AutoValue
+  abstract static class Input implements Serializable {
+    abstract DataFile getFile();
+
+    abstract List<DeleteFile> getDvs();
+
+    abstract long getStart();
+
+    abstract long getLength();
+
+    static Input of(DataFile file, List<DeleteFile> dvs, long start, long length) {
+      return new AutoValue_RewriteResult_Input(file, dvs, start, length);
+    }
+  }
+
   static Builder builder() {
-    return new AutoValue_RewriteResult.Builder();
+    return new AutoValue_RewriteResult.Builder()
+        .setChunkCount(0)
+        .setPlannedFileCount(0)
+        .setInputs(ImmutableList.of())
+        .setOutputs(ImmutableList.of());
   }
 
   @AutoValue.Builder
@@ -60,6 +92,12 @@ abstract class RewriteResult implements Serializable {
     abstract Builder setPlannedFileCount(int plannedFileCount);
 
     abstract Builder setStartingSnapshotId(@Nullable Long startingSnapshotId);
+
+    abstract Builder setChunkIndex(@Nullable Integer chunkIndex);
+
+    abstract Builder setInputs(List<Input> inputs);
+
+    abstract Builder setOutputs(List<DataFile> outputs);
 
     abstract RewriteResult build();
   }

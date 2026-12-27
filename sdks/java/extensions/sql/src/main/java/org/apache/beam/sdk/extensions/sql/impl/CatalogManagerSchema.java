@@ -31,10 +31,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.extensions.sql.impl.parser.SqlDdlNodes;
+import org.apache.beam.sdk.extensions.sql.impl.rel.BeamEnumerableConverter;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.Catalog;
 import org.apache.beam.sdk.extensions.sql.meta.catalog.CatalogManager;
 import org.apache.beam.sdk.extensions.sql.meta.provider.TableProvider;
 import org.apache.beam.sdk.extensions.sql.meta.store.MetaStore;
+import org.apache.beam.sdk.options.PipelineOptions;
+import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.linq4j.tree.Expression;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.type.RelProtoDataType;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.schema.Function;
@@ -243,6 +246,18 @@ public class CatalogManagerSchema implements Schema {
 
   public Collection<Catalog> catalogs() {
     return catalogManager.catalogs();
+  }
+
+  /**
+   * A copy of the session's pipeline options, which the caller may change freely. The session's
+   * options are the connection's, if it has them (as it does in {@code SqlTransform}), or else the
+   * ones set with {@code SET} statements (as in the SQL shell).
+   */
+  public PipelineOptions pipelineOptions() {
+    @Nullable PipelineOptions options = connection.getPipelineOptions();
+    return options != null
+        ? PipelineOptionsTranslation.fromJson(PipelineOptionsTranslation.toJson(options))
+        : BeamEnumerableConverter.createPipelineOptions(connection.getPipelineOptionsMap());
   }
 
   public void setPipelineOption(String key, String value) {

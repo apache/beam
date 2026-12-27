@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.testing.ExpectedLogs;
@@ -58,6 +59,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.RewriteDataFiles;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.io.FileIOParser;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -91,7 +93,12 @@ public class PlanRewriteFnTest {
         .setCatalogName("name")
         .setCatalogProperties(
             ImmutableMap.of(
-                "type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP, "warehouse", warehouse.location))
+                "catalog-impl",
+                TestCatalog.class.getName(),
+                "warehouse",
+                warehouse.location,
+                TestCatalog.REFUSE_SCANS,
+                "true"))
         .build();
   }
 
@@ -363,6 +370,22 @@ public class PlanRewriteFnTest {
                   table.updateSchema().deleteColumn("metadata").commit();
                   return ImmutableList.of(deletes.location(), "field id " + source, FILTER_HINT);
                 }),
+            // Core can apply equality deletes on a nested field to the wrong rows
+            new Refusal(
+                "nested_field",
+                IllegalStateException.class,
+                name -> {
+                  Table table =
+                      warehouse.createTable(
+                          TableIdentifier.of("default", name), TestFixtures.NESTED_SCHEMA);
+                  append(table, file(name + ".parquet"));
+                  int source = table.schema().findField("metadata.source").fieldId();
+                  DeleteFile deletes =
+                      deleteFile(table.spec(), null, name + "-deletes.parquet", 10, source);
+                  table.newRowDelta().addDeletes(deletes).commit();
+                  return ImmutableList.of(
+                      deletes.location(), "field id " + source, "nested field", FILTER_HINT);
+                }),
             new Refusal(
                     "bad_filter",
                     IllegalArgumentException.class,
@@ -625,5 +648,35 @@ public class PlanRewriteFnTest {
     assertEquals(2, hugeChunks.size());
     assertEquals(512 * MIB + 5 * 1024, hugeChunks.get(0).getTasks().get(0).length());
     assertEquals(512 * MIB - 5 * 1024, hugeChunks.get(1).getTasks().get(0).length());
+  }
+
+  @Test
+  public void testSpecKeepsSecretPlaceholders() {
+    append(createTable("secrets", 2), file("secrets.parquet"));
+    String placeholder = "${type:UpperCaseTestSecret;secret:plan-token}";
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    "custom.token",
+                    placeholder))
+            .build();
+
+    PlanRewriteFn.Planned planned =
+        new PlanRewriteFn(catalogConfig, ImmutableList.of(), ImmutableList.of(), REWRITE_ALL)
+            .plan("default.secrets", REWRITE_ALL);
+
+    // The spec is output to a PCollection, so its FileIO JSON has the placeholder, not the
+    // secret. Its FileIO gets the resolved value.
+    SerializableTableSpec spec = checkStateNotNull(planned.spec);
+    String fileIoJson = spec.getFileIoJson();
+    assertEquals(placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+    assertFalse(fileIoJson, fileIoJson.contains("PLAN-TOKEN"));
+    assertEquals("PLAN-TOKEN", spec.getFileIO().properties().get("custom.token"));
   }
 }

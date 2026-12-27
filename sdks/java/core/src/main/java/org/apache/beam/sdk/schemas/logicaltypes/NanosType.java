@@ -37,7 +37,7 @@ abstract class NanosType<T> implements Schema.LogicalType<T, Row> {
   protected final Schema schema;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient Schema.@Nullable FieldType cachedBaseType;
+  private transient volatile Schema.@Nullable FieldType cachedBaseType;
 
   NanosType(String identifier) {
     this.identifier = identifier;

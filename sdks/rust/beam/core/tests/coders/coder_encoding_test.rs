@@ -20,7 +20,8 @@
 //! Golden, edge-case and malformed-input tests for primitive and composite coders.
 //!
 //! Covers standard URNs, `standard_coders.yaml` golden bytes, framing contexts, `skip_nested`,
-//! `CoderRegistry` registration, malformed wire inputs, KV, tuples, length prefix and nullable.
+//! `CoderRegistry` registration, malformed wire inputs, KV, tuples, length prefix, nullable and
+//! iterables.
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
@@ -28,7 +29,8 @@ use std::io::ErrorKind;
 use beam_core::Instant;
 use beam_core::coders::{
     BoolCoder, BytesCoder, Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder,
-    DoubleCoder, FloatCoder, LengthPrefixCoder, StringUtf8Coder, UnitCoder, VarIntCoder,
+    DoubleCoder, FloatCoder, IterableCoder, LengthPrefixCoder, StringUtf8Coder, UnitCoder,
+    VarIntCoder,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +124,7 @@ fn every_coder_reports_its_standard_urn() {
         KvCoder, LengthPrefixed, LengthPrefixedCoder, NullableCoder, TupleCoder,
     };
 
-    let cases: [(&str, &str); 14] = [
+    let cases: [(&str, &str); 15] = [
         (
             Coder::<String>::urn(&StringUtf8Coder),
             "beam:coder:string_utf8:v1",
@@ -159,6 +161,10 @@ fn every_coder_reports_its_standard_urn() {
         (
             Coder::<LengthPrefixed<i64>>::urn(&LengthPrefixedCoder::new(VarIntCoder)),
             "beam:coder:length_prefix:v1",
+        ),
+        (
+            Coder::<Vec<i64>>::urn(&IterableCoder::new(VarIntCoder)),
+            "beam:coder:iterable:v1",
         ),
     ];
     for (actual, expected) in cases {
@@ -344,6 +350,9 @@ fn an_f32_element_encodes_as_a_double() {
         assert_eq!(bytes, DefaultCoder::encode(&f64::from(value)).unwrap());
         assert_eq!(<f32 as DefaultCoder>::decode(&bytes).unwrap(), value);
     }
+    let vector = vec![1.0f32, -2.5];
+    let bytes = DefaultCoder::encode(&vector).unwrap();
+    assert_eq!(<Vec<f32> as DefaultCoder>::decode(&bytes).unwrap(), vector);
     // A double outside the `f32` range decodes as an infinity.
     let large = DefaultCoder::encode(&f64::MAX).unwrap();
     assert_eq!(
@@ -563,7 +572,7 @@ fn length_prefix_frames_a_context_free_value() {
     assert_eq!(decoded.into_inner(), 300);
 
     // Payloads of 128+ bytes need a multi-byte varint length prefix in place without corrupting
-    // earlier bytes in writer, and a failing inner coder truncates back to the initial length.
+    // earlier bytes in output, and a failing inner coder truncates back to the initial length.
     let long = "x".repeat(200);
     let mut prefixed = vec![0xAA];
     LengthPrefixed::new(long.clone())
@@ -589,13 +598,13 @@ fn length_prefix_frames_a_context_free_value() {
         fn encode(
             &self,
             _value: &(),
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             _context: Context,
         ) -> Result<(), CoderError> {
-            writer.extend_from_slice(b"partial");
+            output.extend_from_slice(b"partial");
             Err(CoderError::Format("inner failed".to_string()))
         }
-        fn decode(&self, _reader: &mut &[u8], _context: Context) -> Result<(), CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<(), CoderError> {
             unreachable!()
         }
     }
@@ -808,14 +817,14 @@ fn composite_coders_implement_clone_and_debug_without_value_bounds() {
         fn encode(
             &self,
             _value: &NoCloneDebug,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(&self, reader: &mut &[u8], context: Context) -> Result<NoCloneDebug, CoderError> {
-            UnitCoder.decode(reader, context)?;
+        fn decode(&self, input: &mut &[u8], context: Context) -> Result<NoCloneDebug, CoderError> {
+            UnitCoder.decode(input, context)?;
             Ok(NoCloneDebug)
         }
     }
@@ -823,6 +832,10 @@ fn composite_coders_implement_clone_and_debug_without_value_bounds() {
     fn assert_clone_debug<T: Clone + std::fmt::Debug>(value: &T, name: &str) {
         assert!(format!("{:?}", value.clone()).contains(name));
     }
+    assert_clone_debug(
+        &IterableCoder::<NoCloneDebug, _>::new(NoCloneDebugCoder),
+        "IterableCoder",
+    );
     assert_clone_debug(
         &beam_core::coders::KvCoder::<NoCloneDebug, NoCloneDebug, _, _>::new(
             NoCloneDebugCoder,
@@ -936,15 +949,31 @@ fn tuple_coder_encodes_skips_and_registers_nested_kv_pairs() {
 
 #[test]
 fn skip_nested_advances_past_composite_types() {
-    use beam_core::coders::LengthPrefixed;
+    use beam_core::coders::{BeamIterable, LengthPrefixed};
 
     assert_skip_then_decode(&(10i64, "left".to_string()), &(20i64, "right".to_string()));
     assert_skip_then_decode(&None::<String>, &Some("present".to_string()));
     assert_skip_then_decode(&Some("first".to_string()), &Some("second".to_string()));
     assert_skip_then_decode(
+        &vec!["a".to_string(), "b".to_string()],
+        &vec!["c".to_string()],
+    );
+    assert_skip_then_decode(
         &LengthPrefixed::new("alpha".to_string()),
         &LengthPrefixed::new("beta".to_string()),
     );
+    let mut iter_buf = Vec::new();
+    BeamIterable::from_vec(vec![1i64, 2])
+        .encode_element(&mut iter_buf)
+        .unwrap();
+    BeamIterable::from_vec(vec![3i64])
+        .encode_element(&mut iter_buf)
+        .unwrap();
+    let mut iter_reader = iter_buf.as_slice();
+    <BeamIterable<i64>>::skip_nested(&mut iter_reader).unwrap();
+    let decoded = <BeamIterable<i64>>::decode_element(&mut iter_reader).unwrap();
+    assert_eq!(decoded.into_vec().unwrap(), vec![3i64]);
+    assert!(iter_reader.is_empty());
 
     // Invalid nullable tag still fails skip_nested.
     assert!(<Option<String>>::skip_nested(&mut [0x02u8].as_slice()).is_err());
@@ -953,6 +982,35 @@ fn skip_nested_advances_past_composite_types() {
     let mut bad_utf8_frame = [0x02u8, 0xFF, 0xFE, 0x07].as_slice();
     <LengthPrefixed<String>>::skip_nested(&mut bad_utf8_frame).unwrap();
     assert_eq!(bad_utf8_frame, &[0x07]);
+
+    // Vec and BeamIterable skip_nested skip invalid UTF-8, chunked and state-backed forms
+    // without allocating elements or opening a state stream.
+    let mut chunked = (-1i32).to_be_bytes().to_vec();
+    VarIntCoder::encode_varint(2, &mut chunked).unwrap();
+    "a".to_string().encode_element(&mut chunked).unwrap();
+    "b".to_string().encode_element(&mut chunked).unwrap();
+    VarIntCoder::encode_varint(0, &mut chunked).unwrap();
+    chunked.push(0x55);
+
+    let mut state_backed = (-1i32).to_be_bytes().to_vec();
+    VarIntCoder::encode_varint(1, &mut state_backed).unwrap();
+    "a".to_string().encode_element(&mut state_backed).unwrap();
+    VarIntCoder::encode_varint(-1, &mut state_backed).unwrap();
+    VarIntCoder::encode_varint(3, &mut state_backed).unwrap();
+    state_backed.extend_from_slice(b"tok\x42");
+
+    for (bytes, sentinel) in [
+        ([0u8, 0, 0, 1, 0x02, 0xFF, 0xFE, 0x09].as_slice(), 0x09u8),
+        (chunked.as_slice(), 0x55),
+        (state_backed.as_slice(), 0x42),
+    ] {
+        let mut v = bytes;
+        <Vec<String>>::skip_nested(&mut v).unwrap();
+        assert_eq!(v, &[sentinel]);
+        let mut it = bytes;
+        <BeamIterable<String>>::skip_nested(&mut it).unwrap();
+        assert_eq!(it, &[sentinel]);
+    }
 
     // Corrupt payload inside a complete length-prefixed frame fails as Format, not EOF.
     let truncated_inner = [0x01u8, 0xAC];
@@ -1017,13 +1075,13 @@ fn tuple_resolve_field_map_reconciles_all_components() {
         fn encode(
             &self,
             _value: &T,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(&self, _reader: &mut &[u8], _context: Context) -> Result<T, CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<T, CoderError> {
             unreachable!("test only checks resolve_field_map")
         }
     }
@@ -1037,12 +1095,12 @@ fn tuple_resolve_field_map_reconciles_all_components() {
                     StubCoder(std::marker::PhantomData)
                 }
 
-                fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-                    ().encode_element(writer)
+                fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+                    ().encode_element(output)
                 }
 
-                fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-                    let () = <()>::decode_element(reader)?;
+                fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+                    let () = <()>::decode_element(input)?;
                     Ok(Self)
                 }
 
@@ -1106,7 +1164,7 @@ fn tuple_resolve_field_map_reconciles_all_components() {
     assert!(<(i64, MapErr, MapSame)>::resolve_field_map(&schema).is_err());
 
     // Sibling composites delegate resolve_field_map.
-    use beam_core::coders::LengthPrefixed;
+    use beam_core::coders::{BeamIterable, LengthPrefixed};
     assert_eq!(<(i64, i64)>::resolve_field_map(&schema).unwrap(), None);
     assert_eq!(
         <(MapSame, i64)>::resolve_field_map(&schema).unwrap(),
@@ -1130,6 +1188,14 @@ fn tuple_resolve_field_map_reconciles_all_components() {
         Some(FieldMap::Same)
     );
     assert_eq!(
+        <Vec<MapByName>>::resolve_field_map(&schema).unwrap(),
+        Some(FieldMap::ByName(Arc::from([Some(0)])))
+    );
+    assert_eq!(
+        <BeamIterable<MapSame>>::resolve_field_map(&schema).unwrap(),
+        Some(FieldMap::Same)
+    );
+    assert_eq!(
         <LengthPrefixed<MapByName>>::resolve_field_map(&schema).unwrap(),
         Some(FieldMap::ByName(Arc::from([Some(0)])))
     );
@@ -1148,6 +1214,14 @@ fn tuple_resolve_field_map_reconciles_all_components() {
         None
     );
     assert_eq!(
+        <(Vec<(MapSame, MapByName)>, MapSame)>::resolve_field_map(&schema).unwrap(),
+        None
+    );
+    assert_eq!(
+        <(BeamIterable<(MapSame, MapByName)>, MapSame)>::resolve_field_map(&schema).unwrap(),
+        None
+    );
+    assert_eq!(
         <(LengthPrefixed<(MapSame, MapByName)>, MapSame)>::resolve_field_map(&schema).unwrap(),
         None
     );
@@ -1160,7 +1234,8 @@ fn tuple_resolve_field_map_reconciles_all_components() {
 #[test]
 fn composite_coders_register_expected_urns_and_value_coders() {
     use beam_core::coders::{
-        LengthPrefixed, URN_KV, URN_LENGTH_PREFIX, URN_NULLABLE, URN_STRING_UTF8, URN_VARINT,
+        BeamIterable, LengthPrefixed, URN_ITERABLE, URN_KV, URN_LENGTH_PREFIX, URN_NULLABLE,
+        URN_STRING_UTF8, URN_VARINT,
     };
 
     let registry = RecordingRegistry::default();
@@ -1178,6 +1253,18 @@ fn composite_coders_register_expected_urns_and_value_coders() {
     assert_eq!(opt.components.len(), 1);
     assert_eq!(registry.get(&opt.components[0]).urn, URN_STRING_UTF8);
 
+    let vec_id = <Vec<i64>>::register_coder(&registry);
+    let vec_entry = registry.get(&vec_id);
+    assert_eq!(vec_entry.urn, URN_ITERABLE);
+    assert_eq!(vec_entry.components.len(), 1);
+    assert_eq!(registry.get(&vec_entry.components[0]).urn, URN_VARINT);
+
+    let iter_id = <BeamIterable<i64>>::register_coder(&registry);
+    let iter_entry = registry.get(&iter_id);
+    assert_eq!(iter_entry.urn, URN_ITERABLE);
+    assert_eq!(iter_entry.components.len(), 1);
+    assert_eq!(registry.get(&iter_entry.components[0]).urn, URN_VARINT);
+
     let lp_id = <LengthPrefixed<String>>::register_coder(&registry);
     let lp_entry = registry.get(&lp_id);
     assert_eq!(lp_entry.urn, URN_LENGTH_PREFIX);
@@ -1185,7 +1272,7 @@ fn composite_coders_register_expected_urns_and_value_coders() {
     assert_eq!(registry.get(&lp_entry.components[0]).urn, URN_STRING_UTF8);
 
     // Value-dependent registration uses each value's coder, falling back to the type coder
-    // when an Option is None.
+    // when a container is empty or None.
     struct ValueTagged(&'static str);
 
     struct ValueTaggedCoder;
@@ -1198,17 +1285,13 @@ fn composite_coders_register_expected_urns_and_value_coders() {
         fn encode(
             &self,
             _value: &ValueTagged,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
-        fn decode(
-            &self,
-            _reader: &mut &[u8],
-            _context: Context,
-        ) -> Result<ValueTagged, CoderError> {
+        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<ValueTagged, CoderError> {
             unreachable!("test only checks register_value_coder")
         }
     }
@@ -1220,11 +1303,11 @@ fn composite_coders_register_expected_urns_and_value_coders() {
             ValueTaggedCoder
         }
 
-        fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-            ().encode_element(writer)
+        fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+            ().encode_element(output)
         }
 
-        fn decode_element(_reader: &mut &[u8]) -> Result<Self, CoderError> {
+        fn decode_element(_input: &mut &[u8]) -> Result<Self, CoderError> {
             unreachable!("test only checks register_value_coder")
         }
 
@@ -1267,12 +1350,36 @@ fn composite_coders_register_expected_urns_and_value_coders() {
     assert_eq!(none_entry.urn, URN_NULLABLE);
     assert_eq!(registry.get(&none_entry.components[0]).urn, "test:type:v1");
 
+    for (id, expected_elem) in [
+        (
+            vec![ValueTagged("test:vec")].register_value_coder(&registry),
+            "test:vec",
+        ),
+        (
+            Vec::<ValueTagged>::new().register_value_coder(&registry),
+            "test:type:v1",
+        ),
+        (
+            BeamIterable::from_vec(vec![ValueTagged("test:iter")]).register_value_coder(&registry),
+            "test:iter",
+        ),
+        (
+            BeamIterable::<ValueTagged>::default().register_value_coder(&registry),
+            "test:type:v1",
+        ),
+    ] {
+        let entry = registry.get(&id);
+        assert_eq!(entry.urn, URN_ITERABLE);
+        assert_eq!(registry.get(&entry.components[0]).urn, expected_elem);
+    }
+
     let lp_val = LengthPrefixed::new(ValueTagged("test:lp")).register_value_coder(&registry);
     let lp_val = registry.get(&lp_val);
     assert_eq!(lp_val.urn, URN_LENGTH_PREFIX);
     assert_eq!(registry.get(&lp_val.components[0]).urn, "test:lp");
 
-    // Composites propagate CANONICAL_BYTES, and LengthPrefixed preserves Copy.
+    // Composites propagate CANONICAL_BYTES, iterables stay non-canonical, and LengthPrefixed
+    // preserves Copy.
     let copied = LengthPrefixed::new(42i64);
     let copy_two = copied;
     assert_eq!(copied, copy_two);
@@ -1284,19 +1391,23 @@ fn composite_coders_register_expected_urns_and_value_coders() {
     const { assert!(!<Option<f64>>::CANONICAL_BYTES) };
     const { assert!(LengthPrefixed::<i64>::CANONICAL_BYTES) };
     const { assert!(!LengthPrefixed::<f64>::CANONICAL_BYTES) };
+    const { assert!(!Vec::<i64>::CANONICAL_BYTES) };
+    const { assert!(!BeamIterable::<i64>::CANONICAL_BYTES) };
 }
 
 #[test]
 fn composites_forward_decode_context_to_components() {
     use std::sync::Arc;
 
-    use beam_core::coders::{FieldMap, LengthPrefixed, PageStream, StateStreamReader};
+    use beam_core::coders::{
+        BeamIterable, FieldMap, LengthPrefixed, PageStream, StateStreamReader,
+    };
     use beam_core::schema::Schema;
 
     struct StubStateReader;
     impl StateStreamReader for StubStateReader {
-        fn stream_runner_pages(&self, _token: &[u8]) -> Result<PageStream, String> {
-            Err("unused".to_string())
+        fn stream_runner_pages(&self, _token: &[u8]) -> Result<PageStream, CoderError> {
+            Ok(Box::new(std::iter::once(Ok(vec![0x00]))))
         }
     }
 
@@ -1318,15 +1429,15 @@ fn composites_forward_decode_context_to_components() {
         fn encode(
             &self,
             _value: &ContextProbe,
-            writer: &mut Vec<u8>,
+            output: &mut Vec<u8>,
             context: Context,
         ) -> Result<(), CoderError> {
-            UnitCoder.encode(&(), writer, context)
+            UnitCoder.encode(&(), output, context)
         }
 
         fn decode(
             &self,
-            _reader: &mut &[u8],
+            _input: &mut &[u8],
             _context: Context,
         ) -> Result<ContextProbe, CoderError> {
             unreachable!("test decodes through decode_in_context")
@@ -1340,20 +1451,20 @@ fn composites_forward_decode_context_to_components() {
             ContextProbeCoder
         }
 
-        fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-            ().encode_element(writer)
+        fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+            ().encode_element(output)
         }
 
-        fn decode_element(_reader: &mut &[u8]) -> Result<Self, CoderError> {
+        fn decode_element(_input: &mut &[u8]) -> Result<Self, CoderError> {
             unreachable!("test decodes through decode_in_context")
         }
 
         fn decode_in_context(
-            reader: &mut &[u8],
+            input: &mut &[u8],
             context: Context,
             decode_cx: &DecodeContext<'_>,
         ) -> Result<Self, CoderError> {
-            UnitCoder.decode(reader, context)?;
+            UnitCoder.decode(input, context)?;
             Ok(Self {
                 saw_schema: decode_cx.schema.is_some(),
                 saw_field_map: decode_cx.field_map.is_some(),
@@ -1370,11 +1481,10 @@ fn composites_forward_decode_context_to_components() {
     let schema = Arc::new(Schema::new(Vec::new()));
     let field_map = FieldMap::Same;
     let state_reader: Arc<dyn StateStreamReader> = Arc::new(StubStateReader);
-    let cx = DecodeContext {
-        schema: Some(&schema),
-        field_map: Some(&field_map),
-        state_reader: Some(&state_reader),
-    };
+    let cx = DecodeContext::new()
+        .with_schema(&schema)
+        .with_field_map(&field_map)
+        .with_state_reader(&state_reader);
     let expected = |whole_stream| ContextProbe {
         saw_schema: true,
         saw_field_map: true,
@@ -1420,4 +1530,55 @@ fn composites_forward_decode_context_to_components() {
     )
     .unwrap();
     assert_eq!(lp.into_inner(), expected(true));
+
+    // Vec and state-backed BeamIterable forward all three DecodeContext fields in Nested context.
+    let mut state_iter = (-1i32).to_be_bytes().to_vec();
+    VarIntCoder::encode_varint(1, &mut state_iter).unwrap();
+    state_iter.push(0x00);
+    VarIntCoder::encode_varint(-1, &mut state_iter).unwrap();
+    VarIntCoder::encode_varint(1, &mut state_iter).unwrap();
+    state_iter.push(b't');
+    assert_eq!(
+        Vec::<ContextProbe>::decode_in_context(
+            &mut state_iter.as_slice(),
+            Context::WholeStream,
+            &cx
+        )
+        .unwrap(),
+        vec![expected(false), expected(false)]
+    );
+    assert_eq!(
+        BeamIterable::<ContextProbe>::decode_in_context(
+            &mut state_iter.as_slice(),
+            Context::WholeStream,
+            &cx,
+        )
+        .unwrap()
+        .into_vec()
+        .unwrap(),
+        vec![expected(false), expected(false)]
+    );
+}
+
+#[test]
+fn varint_ten_byte_continued_at_eof_returns_invalid_data() {
+    for bytes in [
+        [0x80; 10],
+        [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81],
+    ] {
+        let mut cursor = bytes.as_slice();
+        let err = VarIntCoder::decode_varint(&mut cursor)
+            .expect_err("10-byte continued varint must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn varint_nine_byte_continued_at_eof_returns_unexpected_eof() {
+    for bytes in [[0x80; 9], [0xFF; 9]] {
+        let mut cursor = bytes.as_slice();
+        let err = VarIntCoder::decode_varint(&mut cursor)
+            .expect_err("9-byte continued varint at EOF must fail");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
 }

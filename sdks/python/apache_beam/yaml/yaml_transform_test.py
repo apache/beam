@@ -17,6 +17,7 @@
 
 import collections
 import glob
+import json
 import logging
 import os
 import shutil
@@ -26,6 +27,8 @@ import unittest
 import yaml
 
 import apache_beam as beam
+from apache_beam.runners.portability import expansion_service
+from apache_beam.runners.portability import expansion_service_test
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.utils import python_callable
@@ -446,6 +449,53 @@ class YamlTransformE2ETest(unittest.TestCase):
               config: %s
           ''' % (annotations['yaml_type'], annotations['yaml_args']))
       assert_that(result, equal_to([100, 105, 110, 115]))
+
+  def test_external_transform_annotations_preserved(self):
+    class InProcessExternalProvider(yaml_provider.ExternalProvider):
+      def available(self):
+        return True
+
+      def cache_artifacts(self):
+        return []
+
+      def to_json(self):
+        return {'type': 'InProcessExternalProvider'}
+
+    provider = InProcessExternalProvider(
+        {'Prefix': expansion_service_test.TEST_PREFIX_URN},
+        expansion_service.ExpansionServiceServicer())
+    p = beam.Pipeline(
+        options=beam.options.pipeline_options.PipelineOptions(
+            pickle_library='cloudpickle'))
+    result = p | beam.Create(['a', 'b']) | YamlTransform(
+        '''
+        type: Prefix
+        name: MyExternalPrefix
+        config:
+          data: 'pre_'
+        ''',
+        providers=yaml_provider.merge_providers([provider]))
+    assert_that(result, equal_to(['pre_a', 'pre_b']))
+
+    proto = p.to_runner_api()
+    transforms_by_name = {
+        t.unique_name: t
+        for t in proto.components.transforms.values()
+    }
+    prefix_proto = transforms_by_name['YamlTransform/MyExternalPrefix']
+    self.assertEqual(prefix_proto.annotations['yaml_type'], b'Prefix')
+    self.assertEqual(
+        json.loads(prefix_proto.annotations['yaml_args'].decode('ascii')),
+        {'data': 'pre_'})
+    self.assertEqual(
+        json.loads(prefix_proto.annotations['yaml_provider'].decode('ascii')),
+        {'type': 'InProcessExternalProvider'})
+
+    nested_proto = transforms_by_name[
+        'YamlTransform/MyExternalPrefix/TestLabel']
+    self.assertIn('python_type', nested_proto.annotations)
+
+    p.run().wait_until_finish()
 
   def test_resource_hints(self):
     t = LinearTransform(5, b=100)
