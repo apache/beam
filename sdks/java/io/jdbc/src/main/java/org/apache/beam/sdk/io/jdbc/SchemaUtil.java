@@ -196,7 +196,11 @@ public class SchemaUtil {
     }
     statement.setMaxRows(1);
     try (ResultSet resultSet = statement.executeQuery()) {
-      return toBeamSchema(resultSet.getMetaData());
+      ResultSetMetaData resultSetMetadata = resultSet.getMetaData();
+      if (resultSetMetadata == null) {
+        throw new SQLException("Could not get result set metadata");
+      }
+      return toBeamSchema(resultSetMetadata);
     }
   }
 
