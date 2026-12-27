@@ -149,6 +149,20 @@ class ClientErrorTest(unittest.TestCase):
       self.assertIsInstance(e, messages.S3ClientError)
       self.assertEqual(e.code, 400)
 
+  def test_complete_multipart_upload_no_parts(self):
+
+    object = self.test_path + 'upload_part'
+    request = messages.UploadRequest(self.test_bucket, object, None)
+    response = self.client.create_multipart_upload(request)
+
+    complete_request = messages.CompleteMultipartUploadRequest(
+        self.test_bucket, object, response.upload_id, [])
+
+    with self.assertRaises(messages.S3ClientError) as e:
+      self.client.complete_multipart_upload(complete_request)
+
+    self.assertEqual(e.exception.code, 400)
+
   def test_complete_multipart_upload_too_small(self):
 
     object = self.test_path + 'upload_part'

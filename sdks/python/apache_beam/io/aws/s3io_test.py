@@ -800,18 +800,28 @@ class TestS3IO(unittest.TestCase):
 
   def test_midsize_file(self):
     file_name = self.TEST_DATA_PATH + 'midsized'
-    file_size = 6 * 1024 * 1024
-    self._insert_random_file(self.aws.client, file_name, file_size)
+    contents = os.urandom(6 * 1024 * 1024)
+    with self.aws.open(file_name, 'w') as f:
+      f.write(contents)
+
     with self.aws.open(file_name, 'r') as f:
-      self.assertEqual(len(f.read()), file_size)
+      self.assertEqual(f.read(), contents)
+    # All data fits in one part. No empty part may follow it.
+    self.assertTrue(self.aws.checksum(file_name).endswith('-1"'))
+
+    # Clean up
     self.aws.delete(file_name)
 
   def test_zerosize_file(self):
     file_name = self.TEST_DATA_PATH + 'zerosized'
-    file_size = 0
-    self._insert_random_file(self.aws.client, file_name, file_size)
+    with self.aws.open(file_name, 'w'):
+      pass
+
+    self.assertEqual(self.aws.size(file_name), 0)
     with self.aws.open(file_name, 'r') as f:
-      self.assertEqual(len(f.read()), file_size)
+      self.assertEqual(f.read(), b'')
+
+    # Clean up
     self.aws.delete(file_name)
 
 

@@ -652,12 +652,10 @@ class S3Uploader(Uploader):
         raise
 
   def finish(self):
-    if len(self.buffer) > 0:
-      # writes with zero length or mid size files between
-      # MIN_WRITE_SIZE = 5 * 1024 * 1024
-      # MAX_WRITE_SIZE = 5 * 1024 * 1024 * 1024
-      # as we will reach this finish() with len(self.buffer) == 0
-      # which will fail
+    # The buffer is empty if put() has already uploaded all data, or if the file
+    # is empty. S3 can't complete an upload that has no parts, so an empty file
+    # needs one empty part.
+    if self.buffer or not self.parts:
       self._write_to_s3(self.buffer)
 
     if self.last_error is not None:
