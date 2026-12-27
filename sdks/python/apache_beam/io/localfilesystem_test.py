@@ -670,15 +670,11 @@ class LocalFileSystemTest(unittest.TestCase):
 
   def test_rename_across_filesystems_failed_replace(self):
     source, destination = self._files_on_two_filesystems()
-    # On Windows, the temporary copy is then read-only too.
-    os.chmod(source, stat.S_IREAD)
 
     with self._separate_filesystems(OSError(errno.EIO, 'Replace failed')):
       with self.assertRaisesRegex(BeamIOError, 'Replace failed'):
         self.fs.rename([source], [destination])
     self._assert_not_renamed(source, destination)
-    # Let tearDown remove it.
-    os.chmod(source, stat.S_IWRITE | stat.S_IREAD)
 
   def test_rename_across_filesystems_failed_cleanup(self):
     source, destination = self._files_on_two_filesystems()
@@ -709,16 +705,19 @@ class LocalFileSystemTest(unittest.TestCase):
       self.fs.rename([source], [destination])
     self.assertEqual(self._read_file(destination), 'old')
 
+  @unittest.skipIf(os.name != 'nt', 'Only Windows cannot remove such files')
   def test_rename_across_filesystems_read_only_source(self):
     source, destination = self._files_on_two_filesystems()
     os.chmod(source, stat.S_IREAD)
 
-    with self._separate_filesystems():
-      self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-    # Let tearDown remove it.
-    os.chmod(destination, stat.S_IWRITE | stat.S_IREAD)
+    try:
+      with self._separate_filesystems():
+        with self.assertRaisesRegex(BeamIOError, 'cross-device link'):
+          self.fs.rename([source], [destination])
+      self._assert_not_renamed(source, destination)
+    finally:
+      # Let tearDown remove it.
+      os.chmod(source, stat.S_IWRITE | stat.S_IREAD)
 
   def test_rename_across_filesystems_bytes_paths(self):
     source, destination = self._files_on_two_filesystems()
@@ -746,32 +745,19 @@ class LocalFileSystemTest(unittest.TestCase):
     self.assertEqual(len(copied_to), 1)
     self.assertLess(len(copied_to[0]), 50)
 
-  def test_rename_across_filesystems_symlinks(self):
+  def test_rename_across_filesystems_symlink(self):
     source, destination = self._files_on_two_filesystems()
-    targets = [
-        os.path.join(self.tmpdir, 'fs1', 'target'),
-        os.path.join(self.tmpdir, 'fs1', 'missing'),
-        os.path.join(self.tmpdir, 'fs1', 'directory'),
-    ]
-    self._write_file(targets[0], 'target')
-    self.fs.mkdirs(targets[2])
+    link = os.path.join(self.tmpdir, 'fs1', 'link')
+    try:
+      os.symlink(source, link)
+    except (NotImplementedError, OSError):
+      self.skipTest('Symlinks are unavailable')
 
-    for target in targets:
-      with self.subTest(target=os.path.basename(target)):
-        for path in (source, destination):
-          if os.path.lexists(path):
-            os.remove(path)
-        try:
-          os.symlink(target, source)
-        except (NotImplementedError, OSError):
-          self.skipTest('Symlinks are unavailable')
-        link = os.readlink(source)
-
-        with self._separate_filesystems():
-          self.fs.rename([source], [destination])
-        self.assertEqual(os.readlink(destination), link)
-        self.assertFalse(os.path.lexists(source))
-    self.assertEqual(self._read_file(targets[0]), 'target')
+    with self._separate_filesystems():
+      with self.assertRaisesRegex(BeamIOError, 'cross-device link'):
+        self.fs.rename([link], [destination])
+    self.assertTrue(os.path.islink(link))
+    self._assert_not_renamed(source, destination)
 
   def test_rename_across_filesystems_does_not_copy(self):
     source, destination = self._files_on_two_filesystems()

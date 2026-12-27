@@ -278,6 +278,8 @@ class LocalFileSystem(FileSystem):
     """Rename the files at the source list to the destination list.
     Source and destination lists should be of the same size.
     Existing destination files are overwritten.
+    Only regular files can be moved to a different filesystem, and on Windows
+    only if they aren't read-only.
 
     Args:
       source_file_names: List of file paths that need to be moved
@@ -291,18 +293,8 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
-    def _remove_file(path):
-      """Remove a file, even if it is read-only on Windows."""
-      try:
-        os.remove(path)
-      except PermissionError:
-        if os.name != 'nt' or os.path.islink(path):
-          raise
-        os.chmod(path, stat.S_IWRITE)
-        os.remove(path)
-
     def _move_across_filesystems(source, destination):
-      """Move a file or symlink like os.replace, but by copying it."""
+      """Move a regular file like os.replace, but by copying it."""
       destination = os.fsdecode(destination)
       if os.path.lexists(destination):
         # The same file can be reached through two mount points. Removing the
@@ -317,14 +309,14 @@ class LocalFileSystem(FileSystem):
       temp = os.path.join(
           os.path.dirname(destination), '.%s.tmp' % uuid.uuid4().hex)
       try:
-        shutil.copy2(source, temp, follow_symlinks=False)
+        shutil.copy2(source, temp)
         os.replace(temp, destination)
       except BaseException:
         # Report the original error, even if the cleanup fails too.
         with contextlib.suppress(OSError):
-          _remove_file(temp)
+          os.remove(temp)
         raise
-      _remove_file(source)
+      os.remove(source)
 
     def _rename_file(source, destination):
       """Rename a single file object"""
@@ -333,8 +325,13 @@ class LocalFileSystem(FileSystem):
           # Unlike os.rename, this overwrites existing files on Windows too.
           os.replace(source, destination)
         except OSError as err:
-          is_directory = os.path.isdir(source) and not os.path.islink(source)
-          if err.errno != errno.EXDEV or is_directory:
+          if err.errno != errno.EXDEV:
+            raise
+          # Only copy what can be removed afterwards. Windows can't remove
+          # read-only files.
+          mode = os.lstat(source).st_mode
+          read_only = os.name == 'nt' and not mode & stat.S_IWRITE
+          if read_only or not stat.S_ISREG(mode):
             raise
           _move_across_filesystems(source, destination)
       except OSError as err:
