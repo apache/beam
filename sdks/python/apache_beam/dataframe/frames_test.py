@@ -2322,16 +2322,68 @@ class GroupByTest(_AbstractFrameTest):
         df,
         construction_time=False)
 
-  def test_groupby_agg_function_args_categorical(self):
+  @parameterized.expand([
+      ('builtin_max_key', max, [], {
+          'key': abs
+      }),
+      ('quantile_axis', np.quantile, [.9, 0]),
+      ('std_axis', np.std, [0]),
+  ])
+  def test_groupby_agg_function_args_categorical(
+      self, _, func, args, kwargs=None):
+    # max and np.quantile don't support an empty group, but all categories have
+    # rows here.
+    kwargs = kwargs or {}
+    df = pd.DataFrame({
+        'bar': [1, 2, 3, 5],
+        'group': pd.Categorical(['a', 'a', 'b', 'c']),
+    })
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(
+            func, *args, **kwargs),
+        df,
+        nonparallel=True)
+
+  def test_groupby_agg_function_args_categorical_unobserved(self):
     df = pd.DataFrame({
         'bar': [1, 2, 3, 5],
         'group': pd.Categorical(['a', 'a', 'b', 'b'],
                                 categories=['a', 'b', 'c']),
     })
+    # The result for c is NaN, so the proxy must be a float.
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(np.max, 0),
+        df,
+        nonparallel=True)
     self._run_test(
         lambda df: df.groupby('group', observed=False).bar.agg(np.std, 0),
         df,
         nonparallel=True)
+
+    # If all categories have rows the result has integers. The proxy is still a
+    # float, like the proxy of max().
+    df['group'] = df['group'].cat.remove_unused_categories()
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(np.max, 0),
+        df,
+        nonparallel=True,
+        lenient_dtype_check=True)
+
+  @parameterized.expand([
+      ('datetime', pd.date_range('2020-01-01', periods=3)),
+      ('datetime_tz', pd.date_range('2020-01-01', periods=3, tz='UTC')),
+      ('interval', pd.interval_range(0, 3)),
+      ('period', pd.period_range('2020-01-01', periods=3, freq='D')),
+  ])
+  def test_groupby_agg_function_args_dtypes(self, _, values):
+    df = pd.DataFrame({
+        'bar': [1, 2, 3],
+        'group': ['a', 'a', 'b'],
+        'values': values,
+    })
+    self._run_test(lambda df: df.groupby('values').bar.agg(np.std, 0), df)
+    self._run_test(lambda df: df.groupby('group')['values'].agg(np.max, 0), df)
+    self._run_test(lambda df: df.groupby('group')['values'].agg(np.size, 0), df)
 
   @parameterized.expand([
       ('any_axis', np.any, [1]),

@@ -4821,9 +4821,14 @@ def _unliftable_agg(meth):
           "Series are columns of the same DataFrame, use "
           f"df.groupby(...)[[column, other_column]].{agg_name}() instead.")
 
-    # Let pandas match args to parameters. corr and cov have different
-    # parameters on a Series and on a DataFrame.
-    proxy = getattr(grouped_proxy, agg_name)(*args, **kwargs)
+    if agg_name == 'agg':
+      proxy = _function_agg_proxy(
+          project(self._ungrouped.proxy()), groupby_kwargs, args, kwargs)
+      proxy.index = grouped_proxy.size().index[:0]
+    else:
+      # Let pandas match args to parameters. corr and cov have different
+      # parameters on a Series and on a DataFrame.
+      proxy = getattr(grouped_proxy, agg_name)(*args, **kwargs)
     if agg_name == 'skew':
       # pandas keeps the integer/bool dtype of an empty input, but the skew of
       # integer/bool data is computed as float64.
@@ -4838,17 +4843,6 @@ def _unliftable_agg(meth):
       # pandas drops the names (and levels) of the group keys when describing
       # an empty input.
       proxy.index = grouped_proxy.size().index[:0]
-    elif agg_name == 'agg':
-      # pandas doesn't call the function on an empty input, so get the dtypes of
-      # the result from one row.
-      try:
-        proxy = grouped(_one_row_sample(
-            self._ungrouped.proxy())).agg(*args, **kwargs).iloc[:0]
-      except Exception:
-        # The function may still support the real values if a column has a dtype
-        # without an obvious sample value. Otherwise the arguments are invalid.
-        if _has_sample_values(project(self._ungrouped.proxy())):
-          raise
 
     post_agg = expressions.ComputedExpression(
         agg_name,
@@ -4896,44 +4890,77 @@ def _proxy_sample(proxy):
   except (TypeError, ValueError):
     return None
 
-def _columns(proxy):
-  return [proxy] if proxy.ndim == 1 else [col for _, col in proxy.items()]
-
-def _has_sample_values(proxy):
-  """Returns whether _proxy_sample supports all columns of the given proxy."""
-  return all(_proxy_sample(col) is not None for col in _columns(proxy))
-
 def _one_row_sample(proxy):
-  """Returns a one row DataFrame or Series with the dtypes and names of the
-  given proxy and its index. Columns that _proxy_sample doesn't support get an
-  empty string or the first category."""
+  """Returns a one row DataFrame or Series with the dtypes and names of the given
+  proxy. The index is a placeholder, except that categorical levels keep their
+  categories."""
   def sample_values(dtype):
     if isinstance(dtype, pd.CategoricalDtype):
       code = 0 if len(dtype.categories) else -1
       return pd.Categorical.from_codes([code], dtype=dtype)
+    if isinstance(dtype, pd.IntervalDtype):
+      breaks = pd.Series([0, 1]).astype(dtype.subtype)
+      return pd.arrays.IntervalArray.from_breaks(breaks, closed=dtype.closed)
+    if dtype == object:
+      return ['']
     sample = _proxy_sample(pd.Series(dtype=dtype))
-    return [''] if sample is None else sample.array
+    # Other extension dtypes, such as period, support a missing value.
+    return pd.array([None], dtype=dtype) if sample is None else sample.array
 
-  index = proxy.index
-  levels = [
-      sample_values(index.get_level_values(i).dtype)
-      for i in range(index.nlevels)
-  ]
-  if index.nlevels == 1:
-    sample_index = pd.Index(levels[0], name=index.name)
-  else:
-    sample_index = pd.MultiIndex.from_arrays(levels, names=index.names)
-
+  levels = [proxy.index.get_level_values(i) for i in range(proxy.index.nlevels)]
+  index = pd.MultiIndex.from_arrays([
+      sample_values(level.dtype)
+      if isinstance(level.dtype, pd.CategoricalDtype) else [0]
+      for level in levels
+  ])
   if proxy.ndim == 1:
-    return pd.Series(
-        sample_values(proxy.dtype), index=sample_index, name=proxy.name)
-  sample = pd.DataFrame({
-      i: sample_values(col.dtype)
-      for i, col in enumerate(_columns(proxy))
-  },
-                        index=sample_index)
+    return pd.Series(sample_values(proxy.dtype), index=index, name=proxy.name)
+  sample = pd.DataFrame(
+      {i: sample_values(dtype)
+       for i, dtype in enumerate(proxy.dtypes)},
+      index=index)
   sample.columns = proxy.columns
   return sample
+
+def _function_agg_proxy(ungrouped, groupby_kwargs, args, kwargs):
+  """Returns the proxy of GroupBy.agg(*args, **kwargs) for a function that has
+  arguments. pandas doesn't call the function on an empty input, so this gets the
+  dtypes from one row. The index of the result is a placeholder.
+
+  Args:
+      ungrouped: The proxy of the data, with only the group keys in its index.
+      groupby_kwargs: The keyword arguments of the groupby call.
+      args: The function and its positional arguments.
+      kwargs: The keyword arguments of the function."""
+  def agg(data, **overrides):
+    grouped = data.groupby(
+        level=list(range(data.index.nlevels)), **{
+            **groupby_kwargs, **overrides
+        })
+    return grouped.agg(*args, **kwargs).iloc[:0]
+
+  sample = _one_row_sample(ungrouped)
+  try:
+    proxy = agg(sample, observed=True)
+  except Exception:
+    columns = [ungrouped] if ungrouped.ndim == 1 else [
+        col for _, col in ungrouped.items()
+    ]
+    if all(_proxy_sample(col) is not None for col in columns):
+      # The arguments are invalid.
+      raise
+    # The function may still support the real values of the other columns.
+    return agg(ungrouped, observed=True)
+
+  try:
+    # With observed=False, all categories but one have no rows here. That can
+    # change the dtype. For example, the max of integers is then NaN, which only a
+    # float column can hold. GroupBy.max has the same dtype.
+    return agg(sample)
+  except Exception:
+    # The function doesn't support a category without rows. That only matters if
+    # the data has one.
+    return proxy
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """
