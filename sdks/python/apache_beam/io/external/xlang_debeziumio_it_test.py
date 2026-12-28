@@ -16,9 +16,11 @@
 #
 
 import logging
+import shutil
 import subprocess
 import unittest
 
+import apache_beam as beam
 from apache_beam.io.debezium import DriverClassName
 from apache_beam.io.debezium import ReadFromDebezium
 from apache_beam.options.pipeline_options import StandardOptions
@@ -138,6 +140,30 @@ class CrossLanguageDebeziumIOTest(unittest.TestCase):
         if i == retries - 1:
           logging.error('Unable to initialize DB container.')
           raise e
+
+
+@unittest.skipIf(
+    TestPipeline().get_pipeline_options().view_as(StandardOptions).runner
+    is None,
+    'Do not run this test on precommit suites.')
+@unittest.skipIf(
+    _disable_debezium_test(),
+    'Debezium test requires Java17+ in PATH or JAVA_HOME')
+class CrossLanguageDebeziumIOExpansionTest(unittest.TestCase):
+  def test_expand_all_driver_class_names(self):
+    with subprocess_server.SubprocessServer.cache_subprocesses():
+      for connector in DriverClassName:
+        with self.subTest(connector=connector):
+          p = beam.Pipeline()
+          self.addCleanup(shutil.rmtree, p.local_tempdir, ignore_errors=True)
+          _ = p | ReadFromDebezium(
+              username='user',
+              password='password',
+              host='localhost',
+              port=5432,
+              connector_class=connector,
+              connection_properties=[])
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)

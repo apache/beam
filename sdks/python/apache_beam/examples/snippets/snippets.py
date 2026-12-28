@@ -34,6 +34,7 @@ string. The tags can contain only letters, digits and _.
 import argparse
 import base64
 import json
+import typing
 from decimal import Decimal
 
 import mock
@@ -1956,3 +1957,194 @@ def bundle_finalize():
       bundle_finalizer.register(my_callback_func)
 
   # [END BundleFinalize]
+
+
+class Transaction(typing.NamedTuple):
+  bank: str
+  purchase_amount: float
+
+
+class ShippingAddress(typing.NamedTuple):
+  street_address: str
+  city: str
+  state: typing.Optional[str]
+  country: str
+  postal_code: str
+
+
+class Purchase(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+
+beam.coders.registry.register_row(Purchase)
+
+
+def schema_filter(purchases):
+  # [START schema_filter]
+  filtered = purchases | beam.Filter(
+      lambda row: row.cost_cents > 100 * 20 and row.shipping_address.country ==
+      'de')
+  # [END schema_filter]
+  return filtered
+
+
+# [START schema_add_fields]
+class PurchaseWithCurrency(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+  currency: str
+  is_high_value: bool
+
+
+beam.coders.registry.register_row(PurchaseWithCurrency)
+
+
+def add_currency(row: Purchase) -> PurchaseWithCurrency:
+  return PurchaseWithCurrency(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions,
+      currency='USD',
+      is_high_value=row.cost_cents > 100 * 60)
+
+
+def schema_add_fields(purchases):
+  augmented = purchases | 'AddFields' >> beam.Map(add_currency)
+  return augmented
+
+
+# [END schema_add_fields]
+
+
+# [START schema_drop_fields]
+class ShippingAddressWithoutStreet(typing.NamedTuple):
+  city: str
+  state: typing.Optional[str]
+  country: str
+  postal_code: str
+
+
+class PurchaseWithoutUser(typing.NamedTuple):
+  item_id: int
+  shipping_address: ShippingAddressWithoutStreet
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+
+beam.coders.registry.register_row(PurchaseWithoutUser)
+
+
+def drop_user_and_street(row: Purchase) -> PurchaseWithoutUser:
+  return PurchaseWithoutUser(
+      item_id=row.item_id,
+      shipping_address=ShippingAddressWithoutStreet(
+          city=row.shipping_address.city,
+          state=row.shipping_address.state,
+          country=row.shipping_address.country,
+          postal_code=row.shipping_address.postal_code),
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+
+def schema_drop_fields(purchases):
+  dropped = purchases | beam.Map(drop_user_and_street)
+  return dropped
+
+
+# [END schema_drop_fields]
+
+
+# [START schema_rename_fields]
+class RenamedPurchase(typing.NamedTuple):
+  user_identifier: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+
+beam.coders.registry.register_row(RenamedPurchase)
+
+
+def rename_user(row: Purchase) -> RenamedPurchase:
+  return RenamedPurchase(
+      user_identifier=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+
+def schema_rename_fields(purchases):
+  renamed = purchases | beam.Map(rename_user)
+  return renamed
+
+
+# [END schema_rename_fields]
+
+# [START schema_convert]
+import dataclasses
+
+
+class ConvertedPurchase(typing.NamedTuple):
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+
+beam.coders.registry.register_row(ConvertedPurchase)
+
+
+def to_converted_purchase(row: Purchase) -> ConvertedPurchase:
+  return ConvertedPurchase(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+
+@beam.coders.registry.register_row
+@dataclasses.dataclass
+class PurchaseRecord:
+  user_id: str
+  item_id: int
+  shipping_address: ShippingAddress
+  cost_cents: int
+  transactions: typing.Sequence[Transaction]
+
+
+def to_purchase_row(row):
+  return beam.Row(
+      user_id=row.user_id,
+      item_id=row.item_id,
+      shipping_address=row.shipping_address,
+      cost_cents=row.cost_cents,
+      transactions=row.transactions)
+
+
+def schema_convert(purchases, purchase_dataclasses):
+  converted_purchases = purchases | beam.Map(to_converted_purchase)
+  purchase_rows = purchase_dataclasses | beam.Map(to_purchase_row)
+  return converted_purchases, purchase_rows
+
+
+# [END schema_convert]
+
+
+def schema_extract_field(value_rows):
+  # [START schema_extract_field]
+  longs = value_rows | beam.Map(lambda row: row.value).with_output_types(int)
+  # [END schema_extract_field]
+  return longs
