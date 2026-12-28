@@ -44,7 +44,6 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -799,25 +798,11 @@ public final class Variant implements Serializable {
         gen.writeNumber(getLong());
         break;
       case FLOAT:
-        {
-          float f = getFloat();
-          if (Float.isFinite(f)) {
-            gen.writeNumber(f);
-          } else {
-            gen.writeString(Float.toString(f));
-          }
-          break;
-        }
+        gen.writeNumber(getFloat());
+        break;
       case DOUBLE:
-        {
-          double d = getDouble();
-          if (Double.isFinite(d)) {
-            gen.writeNumber(d);
-          } else {
-            gen.writeString(Double.toString(d));
-          }
-          break;
-        }
+        gen.writeNumber(getDouble());
+        break;
       case DECIMAL4:
       case DECIMAL8:
       case DECIMAL16:
@@ -827,7 +812,7 @@ public final class Variant implements Serializable {
         gen.writeString(getString());
         break;
       case BINARY:
-        gen.writeString(Base64.getEncoder().encodeToString(getBinary()));
+        gen.writeBinary(getBinary());
         break;
       case DATE:
         gen.writeString(getDate().toString());

@@ -26,23 +26,25 @@ import static org.apache.beam.sdk.schemas.variant.VariantEncoding.MAX_DECIMAL8_P
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.primitiveHeader;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.sizeInBytes;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.writeLittleEndian;
-import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.exc.InputCoercionException;
+import com.google.common.base.Utf8;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
+import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import org.apache.beam.sdk.util.RowJsonUtils;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -57,7 +59,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 final class VariantBuilder {
   private VariantBuilder() {}
 
-  static final JsonFactory JSON_FACTORY = new JsonFactory();
+  static final JsonFactory JSON_FACTORY =
+      RowJsonUtils.createJsonFactory(RowJsonUtils.MAX_STRING_LENGTH);
 
   // ---------------------------------------------------------------------------------------------
   // JSON -> tree
@@ -69,28 +72,31 @@ final class VariantBuilder {
       if (token == null) {
         throw new IllegalArgumentException("Cannot parse empty JSON text as a Variant");
       }
-      @Nullable Object tree = readJson(parser, token);
+      SortedSet<String> keys = new TreeSet<>(VariantEncoding::compareKeys);
+      @Nullable Object tree = readJson(parser, token, keys);
       if (parser.nextToken() != null) {
         throw new IllegalArgumentException("Unexpected trailing content after the JSON value");
       }
-      return encode(tree);
+      return encode(tree, keys);
     } catch (IOException e) {
       throw new IllegalArgumentException("Invalid JSON: " + e.getMessage(), e);
     }
   }
 
-  private static @Nullable Object readJson(JsonParser parser, JsonToken token) throws IOException {
+  private static @Nullable Object readJson(
+      JsonParser parser, JsonToken token, SortedSet<String> keys) throws IOException {
     switch (token) {
       case START_OBJECT:
         {
-          Map<String, @Nullable Object> map = new LinkedHashMap<>();
+          SortedMap<String, @Nullable Object> map = new TreeMap<>(VariantEncoding::compareKeys);
           JsonToken next;
           while ((next = parser.nextToken()) == JsonToken.FIELD_NAME) {
             String key = checkUnicode(parser.currentName());
             if (map.containsKey(key)) {
               throw new IllegalArgumentException("Duplicate key in JSON object: " + key);
             }
-            map.put(key, readJson(parser, nextValue(parser)));
+            keys.add(key);
+            map.put(key, readJson(parser, nextValue(parser), keys));
           }
           if (next != JsonToken.END_OBJECT) {
             throw new IllegalArgumentException("Unterminated JSON object");
@@ -105,7 +111,7 @@ final class VariantBuilder {
             if (next == null) {
               throw new IllegalArgumentException("Unterminated JSON array");
             }
-            list.add(readJson(parser, next));
+            list.add(readJson(parser, next, keys));
           }
           return list;
         }
@@ -169,18 +175,8 @@ final class VariantBuilder {
    * as UTF-8 would silently replace them with U+FFFD.
    */
   private static String checkUnicode(String s) {
-    for (int i = 0; i < s.length(); i++) {
-      char c = s.charAt(i);
-      if (Character.isHighSurrogate(c)) {
-        if (i + 1 >= s.length() || !Character.isLowSurrogate(s.charAt(i + 1))) {
-          throw new IllegalArgumentException(
-              String.format("Invalid Unicode in JSON string: lone surrogate U+%04X", (int) c));
-        }
-        i++;
-      } else if (Character.isLowSurrogate(c)) {
-        throw new IllegalArgumentException(
-            String.format("Invalid Unicode in JSON string: lone surrogate U+%04X", (int) c));
-      }
+    if (Utf8.encodedLength(s) < 0) {
+      throw new IllegalArgumentException("Invalid Unicode in JSON string");
     }
     return s;
   }
@@ -189,32 +185,12 @@ final class VariantBuilder {
   // Tree -> bytes
   // ---------------------------------------------------------------------------------------------
 
-  private static Variant encode(@Nullable Object tree) {
-    TreeSet<String> keys = new TreeSet<>(VariantEncoding::compareKeys);
-    collectKeys(tree, keys);
+  private static Variant encode(@Nullable Object tree, SortedSet<String> keys) {
     Map<String, Integer> ids = new HashMap<>();
     for (String key : keys) {
       ids.put(key, ids.size());
     }
     return Variant.of(encodeMetadata(new ArrayList<>(keys)), encodeValue(tree, ids));
-  }
-
-  private static void collectKeys(@Nullable Object value, TreeSet<String> keys) {
-    if (value instanceof Map) {
-      for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-        keys.add(key(entry));
-        collectKeys(entry.getValue(), keys);
-      }
-    } else if (value instanceof List) {
-      for (@Nullable Object element : (List<?>) value) {
-        collectKeys(element, keys);
-      }
-    }
-  }
-
-  /** Keys of the JSON tree are always non-null strings (they come from JSON field names). */
-  private static String key(Map.Entry<?, ?> entry) {
-    return (String) checkArgumentNotNull(entry.getKey());
   }
 
   private static byte[] encodeMetadata(List<String> sortedKeys) {
@@ -267,11 +243,9 @@ final class VariantBuilder {
       return encodeDecimal((BigDecimal) value);
     } else if (value instanceof String) {
       return encodeString((String) value);
-    } else if (value instanceof Map) {
-      TreeMap<String, @Nullable Object> sorted = new TreeMap<>(VariantEncoding::compareKeys);
-      for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-        sorted.put(key(entry), entry.getValue());
-      }
+    } else if (value instanceof SortedMap) {
+      @SuppressWarnings("unchecked")
+      SortedMap<String, @Nullable Object> sorted = (SortedMap<String, @Nullable Object>) value;
       List<byte[]> children = new ArrayList<>(sorted.size());
       for (@Nullable Object child : sorted.values()) {
         children.add(encodeValue(child, ids));
