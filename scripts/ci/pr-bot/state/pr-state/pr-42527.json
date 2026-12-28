@@ -1,13 +1,15 @@
 {
   "commentedAboutFailingChecks": false,
-  "reviewersAssignedForLabels": {},
-  "nextAction": "Author",
+  "reviewersAssignedForLabels": {
+    "python": "damccorm"
+  },
+  "nextAction": "Reviewers",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
   "committerAssigned": false,
-  "reviewersAssignedAt": 0,
+  "reviewersAssignedAt": 1798434676358,
   "lastMissingAttestationCommentAt": 0,
-  "lastAutomatedReviewCommentAt": 1798189870343,
-  "firstAwaitingAutomatedReviewAt": 1798182610933,
+  "lastAutomatedReviewCommentAt": 0,
+  "firstAwaitingAutomatedReviewAt": 0,
   "lastAutomatedReviewFallbackCommentAt": 0
 }
