@@ -47,12 +47,21 @@ users:
 ### Applying Changes
 
 After modifying the `users.yml` file, open a Pull Request (PR) to the `infra/iam` directory.
-The changes will be reviewed and when approved, they will be merged into the main branch.
+Once the PR is reviewed, approved, and merged into `master`, a GCP project admin applies the
+changes manually using Terraform (matching `.github/gh-actions-self-hosted-runners/arc/README.md`):
 
-Once the PR is merged, [the GitHub Actions workflow](../../.github/workflows/beam_UserRoles.yml)
- will automatically trigger and apply the changes to the IAM policies in the GCP project using Terraform.
+```bash
+cd infra/iam
+gcloud auth login
+gcloud auth application-default login
+terraform init
+terraform plan -out=tfplan
+# Inspect the plan output before applying
+terraform apply tfplan
+```
 
-This will update the IAM policies in the GCP project based on the changes made in the `users.yml` file.
+IAM changes are intentionally applied manually rather than from GitHub Actions so CI runners do not
+need `roles/resourcemanager.projectIamAdmin` or `roles/iam.roleAdmin`.
 
 ## Directory Structure
 
