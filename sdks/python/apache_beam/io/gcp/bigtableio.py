@@ -150,11 +150,12 @@ def _abort_delegated_data_batcher(batcher):
 
   Classic ``MutationsBatcher`` delegates to
   ``table._table_impl.mutations_batcher()``. That inner batcher registers
-  ``_on_exit`` with ``atexit``, runs a flush timer, and holds pending mutations in
-  ``_staged_entries``. Its ``close()`` always flushes (``MutateRows``), so
-  aborted-bundle teardown cannot call it. Discard staged rows, stop the
-  timer, unregister ``atexit``, and shut down executor threads without
-  scheduling a flush. No-op on 2.44-2.47 (no inner batcher) and on mocks.
+  ``_on_exit`` with ``atexit``, runs a flush timer, and holds pending
+  mutations in ``_staged_entries``. Its ``close()`` always flushes
+  (``MutateRows``), so aborted-bundle teardown cannot call it. Discard
+  staged rows, stop the timer, unregister ``atexit``, and shut down
+  executor threads without scheduling a flush. No-op on 2.44-2.47 (no
+  inner batcher) and on mocks.
   """
   inner = getattr(batcher, '_batcher', None)
   if inner is None:

@@ -408,13 +408,22 @@ class TestWriteBigTable(unittest.TestCase):
       try:
         yield mock_mutate
       finally:
+        # Mirror _BigTableWriteFn.finish_bundle(): close() already unregisters
+        # atexit and, on >=2.48, the inner data-client batcher. If close()
+        # does not complete, unregister the outer hook and abort the inner
+        # batcher so addCleanup(table._table_impl.client.close) does not leave
+        # its _on_exit hook, flush timer, or executor threads running.
         if write_fn.batcher is not None:
           batcher = write_fn.batcher
+          closed = False
           try:
             batcher.close()
+            closed = True
           except Exception:  # pylint: disable=broad-except
             pass
-          atexit.unregister(batcher.close)
+          if not closed:
+            atexit.unregister(batcher.close)
+            bigtableio._abort_delegated_data_batcher(batcher)
           write_fn.batcher = None
 
   @patch.object(bigtableio, 'MutationsBatcher', autospec=True)
@@ -1008,6 +1017,59 @@ class TestWriteBigTable(unittest.TestCase):
           write_fn.finish_bundle()
     mock_unreg.assert_called_once_with(batcher.close)
     mock_abort.assert_called_once_with(batcher)
+    self.assertIsNone(write_fn.batcher)
+
+  def test_start_bundle_helper_aborts_when_close_raises(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    ok = Status()
+    ok.code = OK
+    with patch.object(
+        bigtableio,
+        '_abort_delegated_data_batcher',
+        wraps=bigtableio._abort_delegated_data_batcher) as mock_abort:
+      with patch.object(atexit, 'unregister',
+                        wraps=atexit.unregister) as mock_unreg:
+        with self._start_bundle_with_mocked_mutate_rows(write_fn,
+                                                        return_value=[ok]):
+          batcher = write_fn.batcher
+          registered_close = batcher.close
+          inner = _real_inner_data_batcher(batcher)
+          self.addCleanup(atexit.unregister, registered_close)
+          if inner is not None:
+            self.addCleanup(atexit.unregister, inner._on_exit)
+          write_fn.process(self.generate_row(0))
+
+          def fail_close(*args, **kwargs):
+            raise RuntimeError('close failed')
+
+          batcher.close = fail_close
+        mock_unreg.assert_any_call(fail_close)
+        mock_abort.assert_called_once_with(batcher)
+        if inner is not None:
+          self.assertTrue(inner._closed.is_set())
+          self.assertEqual(inner._staged_entries, [])
+    self.assertIsNone(write_fn.batcher)
+
+  def test_start_bundle_helper_skips_abort_when_close_succeeds(self):
+    write_fn = bigtableio._BigTableWriteFn(
+        self._PROJECT_ID,
+        self._INSTANCE_ID,
+        self._TABLE_ID,
+        flush_count=1000,
+        max_row_bytes=5242880)
+    ok = Status()
+    ok.code = OK
+    with patch.object(bigtableio,
+                      '_abort_delegated_data_batcher') as mock_abort:
+      with self._start_bundle_with_mocked_mutate_rows(write_fn,
+                                                      return_value=[ok]):
+        write_fn.process(self.generate_row(0))
+      mock_abort.assert_not_called()
     self.assertIsNone(write_fn.batcher)
 
   def test_finish_bundle_successful_close_unregisters_without_abort(self):
