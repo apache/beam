@@ -35,7 +35,7 @@ function pull_image() {
     local registry="${image%%/*}"
     if [[ "${registry}" == "gcr.io" || "${registry}" == *.gcr.io || "${registry}" == *-docker.pkg.dev ]]; then
       if [[ "${configured_registries}" != *"|${registry}|"* ]]; then
-        sudo -u yarn -i gcloud auth configure-docker "${registry}" --quiet
+        sudo -u yarn -i gcloud auth configure-docker "${registry}" --quiet || return $?
         configured_registries+="|${registry}|"
       fi
     fi
