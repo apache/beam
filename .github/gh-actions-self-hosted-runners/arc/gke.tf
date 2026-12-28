@@ -48,7 +48,8 @@ resource "google_container_node_pool" "system_pool" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    service_account = data.google_service_account.service_account.email
+    # Changing service_account forces a GKE node pool replacement (-/+).
+    service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account.email
     tags            = ["actions-runner-pool"]
   }
   lifecycle {
@@ -78,7 +79,8 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    service_account = data.google_service_account.service_account.email
+    # Changing service_account forces a GKE node pool replacement (-/+).
+    service_account = var.main_runner.service_account != null ? data.google_service_account.pool_service_accounts[var.main_runner.service_account].email : data.google_service_account.service_account.email
     tags = ["actions-runner-pool"]
     labels = {
       "runner-pool" = var.main_runner.name
@@ -128,7 +130,8 @@ resource "google_container_node_pool" "additional_runner_pools" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    service_account = data.google_service_account.service_account.email
+    # Changing service_account forces a GKE node pool replacement (-/+).
+    service_account = each.value.service_account != null ? data.google_service_account.pool_service_accounts[each.value.service_account].email : data.google_service_account.service_account.email
     tags = ["actions-runner-pool"]
     labels = {
       "runner-pool" = each.value.name
@@ -169,6 +172,19 @@ resource "google_compute_ssl_policy" "actions-runner-ssl-policy" {
   min_tls_version = "TLS_1_2"
 }
 
+locals {
+  pool_service_account_overrides = toset(compact(concat(
+    var.system_pool != null ? [var.system_pool.service_account] : [],
+    [var.main_runner.service_account],
+    [for pool in var.additional_runner_pools : pool.service_account],
+  )))
+}
+
 data google_service_account "service_account" {
   account_id = var.service_account_id
+}
+
+data "google_service_account" "pool_service_accounts" {
+  for_each   = local.pool_service_account_overrides
+  account_id = each.value
 }
