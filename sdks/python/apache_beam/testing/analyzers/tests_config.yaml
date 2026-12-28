@@ -248,10 +248,11 @@ cogbk_python_batch_load_test_2GB_of_100B_records_with_a_single_key:
 
 cogbk_python_batch_load_test_2GB_of_100B_records_with_a_multiple_key:
   test_description: |
-    CoGroupByKey Python Load test - 2GB of 100B records with multiple keys
+    CoGroupByKey Python Load test - about 16.5GB of 100B records with multiple keys
+    (15GB over 38 hot keys joined with 1.5GB over 1000 hot keys)
     python | coGBK | 100B records with multiple keys
 
-    Test Link - https://github.com/apache/beam/blob/5e38decf9e723a385057131b01bbd33d8c60bda3/.test-infra/jenkins/job_LoadTests_coGBK_Python.groovy#L64
+    Test Link - https://github.com/apache/beam/blob/master/.github/workflows/load-tests-pipeline-options/python_CoGBK_Dataflow_Batch_100b_Multiple_Keys.txt
 
     Test Dashboard - https://metrics.beam.apache.org/d/fK0U4JqWz/cogbk-load-tests?orgId=1&var-processingType=batch&var-sdk=python&viewPanel=3
   metrics_table: python_dataflow_batch_cogbk_2
