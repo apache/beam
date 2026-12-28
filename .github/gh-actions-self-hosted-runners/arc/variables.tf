@@ -106,6 +106,7 @@ variable "system_pool" {
 }
 
 variable "main_runner" {
+    nullable = false
     type = object({
       name = string
       machine_type = optional(string, "e2-standard-2")
@@ -146,6 +147,7 @@ variable "main_runner" {
     }
 }
 variable "additional_runner_pools" {
+    nullable = false
     type = list(object({
       name = string
       machine_type = optional(string, "e2-standard-2")

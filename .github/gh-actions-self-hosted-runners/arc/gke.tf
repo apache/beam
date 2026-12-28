@@ -49,7 +49,7 @@ resource "google_container_node_pool" "system_pool" {
       "https://www.googleapis.com/auth/cloud-platform"
     ]
     # Changing service_account forces a GKE node pool replacement (-/+).
-    service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account.email
+    service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account[0].email
     tags            = ["actions-runner-pool"]
   }
   lifecycle {
@@ -80,7 +80,7 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
       "https://www.googleapis.com/auth/cloud-platform"
     ]
     # Changing service_account forces a GKE node pool replacement (-/+).
-    service_account = var.main_runner.service_account != null ? data.google_service_account.pool_service_accounts[var.main_runner.service_account].email : data.google_service_account.service_account.email
+    service_account = var.main_runner.service_account != null ? data.google_service_account.pool_service_accounts[var.main_runner.service_account].email : data.google_service_account.service_account[0].email
     tags = ["actions-runner-pool"]
     labels = {
       "runner-pool" = var.main_runner.name
@@ -131,7 +131,7 @@ resource "google_container_node_pool" "additional_runner_pools" {
       "https://www.googleapis.com/auth/cloud-platform"
     ]
     # Changing service_account forces a GKE node pool replacement (-/+).
-    service_account = each.value.service_account != null ? data.google_service_account.pool_service_accounts[each.value.service_account].email : data.google_service_account.service_account.email
+    service_account = each.value.service_account != null ? data.google_service_account.pool_service_accounts[each.value.service_account].email : data.google_service_account.service_account[0].email
     tags = ["actions-runner-pool"]
     labels = {
       "runner-pool" = each.value.name
@@ -178,9 +178,17 @@ locals {
     [var.main_runner.service_account],
     [for pool in var.additional_runner_pools : pool.service_account],
   )))
+
+  # Use a ternary for system_pool because HCL2 && does not short-circuit.
+  uses_default_service_account = (
+    (var.system_pool != null ? var.system_pool.service_account == null : false) ||
+    var.main_runner.service_account == null ||
+    anytrue([for pool in var.additional_runner_pools : pool.service_account == null])
+  )
 }
 
-data google_service_account "service_account" {
+data "google_service_account" "service_account" {
+  count      = local.uses_default_service_account ? 1 : 0
   account_id = var.service_account_id
 }
 
