@@ -19,13 +19,18 @@
 # configuration in /sdks/standard_expansion_services.yaml.
 # Refer to gen_xlang_wrappers.py for more info.
 #
-# Last updated on: 2026-08-15
+# Last updated on: 2026-12-28
 
 - default_service: sdks:java:io:expansion-service:shadowJar
   description: ''
   destinations:
     python: apache_beam/io
   fields:
+  - description: Whether to read ddsource, ddtags, hostname, and service from input
+      rows when no static value is configured. Defaults to false.
+    name: allow_per_row_metadata
+    nullable: true
+    type: boolean
   - description: The Datadog API key.
     name: api_key
     nullable: false
@@ -34,10 +39,25 @@
     name: batch_count
     nullable: true
     type: int32
+  - description: Optional static ddsource value applied to all events, overriding
+      any per-row value.
+    name: ddsource
+    nullable: true
+    type: str
+  - description: Optional static ddtags value applied to all events, overriding any
+      per-row value.
+    name: ddtags
+    nullable: true
+    type: str
   - description: Specifies how to handle errors.
     name: error_handling
     nullable: true
     type: Row(output=<class 'str'>)
+  - description: Optional static hostname value applied to all events, overriding
+      any per-row value.
+    name: hostname
+    nullable: true
+    type: str
   - description: The maximum buffer size in bytes.
     name: max_buffer_size
     nullable: true
@@ -50,6 +70,11 @@
     name: parallelism
     nullable: true
     type: int32
+  - description: Optional static service value applied to all events, overriding any
+      per-row value.
+    name: service
+    nullable: true
+    type: str
   - description: The Datadog API URL.
     name: url
     nullable: false
@@ -86,117 +111,8 @@
   identifier: beam:schematransform:org.apache.beam:generate_sequence:v1
   name: GenerateSequence
 - default_service: sdks:java:io:expansion-service:shadowJar
-  description: ''
-  destinations:
-    python: apache_beam/io
-  fields:
-  - description: The MongoDB collection to read from.
-    name: collection
-    nullable: false
-    type: str
-  - description: The MongoDB database to read from.
-    name: database
-    nullable: false
-    type: str
-  - description: This option specifies whether and where to output rows that failed
-      to be read.
-    name: error_handling
-    nullable: true
-    type: Row(output=<class 'str'>)
-  - description: An optional BSON filter to apply to the read. This should be a valid
-      JSON string.
-    name: filter
-    nullable: true
-    type: str
-  - description: The schema in which the data is encoded, defined with JSON-schema
-      syntax (https://json-schema.org/).
-    name: schema
-    nullable: false
-    type: str
-  - description: The connection URI for the MongoDB server.
-    name: uri
-    nullable: false
-    type: str
-  identifier: beam:schematransform:org.apache.beam:mongodb_read:v1
-  name: MongodbRead
-- default_service: sdks:java:io:expansion-service:shadowJar
-  description: ''
-  destinations:
-    python: apache_beam/io
-  fields:
-  - description: The number of documents to include in each batch write.
-    name: batch_size
-    nullable: true
-    type: int64
-  - description: The MongoDB collection to write to.
-    name: collection
-    nullable: false
-    type: str
-  - description: The MongoDB database to write to.
-    name: database
-    nullable: false
-    type: str
-  - description: 'This option specifies whether and where to output unwritable rows.
-      Note: Error handling is currently limited to data conversion failures before
-      sending to the MongoDB driver, as the underlying MongoDbIO does not yet support
-      dead-letter queues for write failures.'
-    name: error_handling
-    nullable: true
-    type: Row(output=<class 'str'>)
-  - description: The connection URI for the MongoDB server.
-    name: uri
-    nullable: false
-    type: str
-  identifier: beam:schematransform:org.apache.beam:mongodb_write:v1
-  name: MongodbWrite
-- default_service: sdks:java:io:expansion-service:shadowJar
-  description: ''
-  destinations:
-    python: apache_beam/io
-  fields:
-  - description: The number of events to batch together for each write.
-    name: batch_count
-    nullable: true
-    type: int32
-  - description: Whether to disable SSL certificate validation, e.g. for self-signed
-      certificates.
-    name: disable_certificate_validation
-    nullable: true
-    type: boolean
-  - description: Whether to log the result of each batch write.
-    name: enable_batch_logs
-    nullable: true
-    type: boolean
-  - description: Whether requests sent to the HEC endpoint should be GZIP encoded.
-      Defaults to true.
-    name: enable_gzip_http_compression
-    nullable: true
-    type: boolean
-  - description: Specifies how to handle errors.
-    name: error_handling
-    nullable: true
-    type: Row(output=<class 'str'>)
-  - description: The number of parallel requests to the HEC endpoint.
-    name: parallelism
-    nullable: true
-    type: int32
-  - description: Path to a root CA certificate used to validate the HEC endpoint.
-    name: root_ca_certificate_path
-    nullable: true
-    type: str
-  - description: The Splunk HEC authentication token.
-    name: token
-    nullable: false
-    type: str
-  - description: The Splunk HEC endpoint URL, e.g. https://splunk-host:8088.
-    name: url
-    nullable: false
-    type: str
-  identifier: beam:schematransform:org.apache.beam:splunk_write:v1
-  name: SplunkWrite
-- default_service: sdks:java:io:expansion-service:shadowJar
-  description: Reads records from an Amazon Kinesis stream and outputs Beam Rows
-    with `data` (bytes) plus stream metadata fields.
+  description: Reads records from an Amazon Kinesis stream and outputs Beam Rows with
+    `data` (bytes) plus stream metadata fields.
   destinations:
     python: apache_beam/io
   fields:
@@ -326,6 +242,115 @@
     type: boolean
   identifier: beam:schematransform:org.apache.beam:kinesis_write:v1
   name: KinesisWrite
+- default_service: sdks:java:io:expansion-service:shadowJar
+  description: ''
+  destinations:
+    python: apache_beam/io
+  fields:
+  - description: The MongoDB collection to read from.
+    name: collection
+    nullable: false
+    type: str
+  - description: The MongoDB database to read from.
+    name: database
+    nullable: false
+    type: str
+  - description: This option specifies whether and where to output rows that failed
+      to be read.
+    name: error_handling
+    nullable: true
+    type: Row(output=<class 'str'>)
+  - description: An optional BSON filter to apply to the read. This should be a valid
+      JSON string.
+    name: filter
+    nullable: true
+    type: str
+  - description: The schema in which the data is encoded, defined with JSON-schema
+      syntax (https://json-schema.org/).
+    name: schema
+    nullable: false
+    type: str
+  - description: The connection URI for the MongoDB server.
+    name: uri
+    nullable: false
+    type: str
+  identifier: beam:schematransform:org.apache.beam:mongodb_read:v1
+  name: MongodbRead
+- default_service: sdks:java:io:expansion-service:shadowJar
+  description: ''
+  destinations:
+    python: apache_beam/io
+  fields:
+  - description: The number of documents to include in each batch write.
+    name: batch_size
+    nullable: true
+    type: int64
+  - description: The MongoDB collection to write to.
+    name: collection
+    nullable: false
+    type: str
+  - description: The MongoDB database to write to.
+    name: database
+    nullable: false
+    type: str
+  - description: 'This option specifies whether and where to output unwritable rows.
+      Note: Error handling is currently limited to data conversion failures before
+      sending to the MongoDB driver, as the underlying MongoDbIO does not yet support
+      dead-letter queues for write failures.'
+    name: error_handling
+    nullable: true
+    type: Row(output=<class 'str'>)
+  - description: The connection URI for the MongoDB server.
+    name: uri
+    nullable: false
+    type: str
+  identifier: beam:schematransform:org.apache.beam:mongodb_write:v1
+  name: MongodbWrite
+- default_service: sdks:java:io:expansion-service:shadowJar
+  description: ''
+  destinations:
+    python: apache_beam/io
+  fields:
+  - description: The number of events to batch together for each write.
+    name: batch_count
+    nullable: true
+    type: int32
+  - description: Whether to disable SSL certificate validation, e.g. for self-signed
+      certificates.
+    name: disable_certificate_validation
+    nullable: true
+    type: boolean
+  - description: Whether to log the result of each batch write.
+    name: enable_batch_logs
+    nullable: true
+    type: boolean
+  - description: Whether requests sent to the HEC endpoint should be GZIP encoded.
+      Defaults to true.
+    name: enable_gzip_http_compression
+    nullable: true
+    type: boolean
+  - description: Specifies how to handle errors.
+    name: error_handling
+    nullable: true
+    type: Row(output=<class 'str'>)
+  - description: The number of parallel requests to the HEC endpoint.
+    name: parallelism
+    nullable: true
+    type: int32
+  - description: Path to a root CA certificate used to validate the HEC endpoint.
+    name: root_ca_certificate_path
+    nullable: true
+    type: str
+  - description: The Splunk HEC authentication token.
+    name: token
+    nullable: false
+    type: str
+  - description: The Splunk HEC endpoint URL, e.g. https://splunk-host:8088.
+    name: url
+    nullable: false
+    type: str
+  identifier: beam:schematransform:org.apache.beam:splunk_write:v1
+  name: SplunkWrite
 - default_service: sdks:java:io:expansion-service:shadowJar
   description: ''
   destinations:
