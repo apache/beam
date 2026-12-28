@@ -98,11 +98,14 @@ class LogAnalyzerTest(unittest.TestCase):
         self.assertEqual(cfg["sinks"][0].filter_methods, ["SetIamPolicy"])
         self.assertEqual(cfg["sinks"][0].excluded_principals, [])
 
-    def test_load_config_rejects_empty_or_null_filter_methods(self):
+    def test_load_config_rejects_invalid_filter_methods(self):
         for label, field in (
             ("null", "    filter_methods:\n"),
             ("empty", "    filter_methods: []\n"),
             ("omitted", ""),
+            ("scalar", "    filter_methods: SetIamPolicy\n"),
+            ("null_item", "    filter_methods:\n      -\n"),
+            ("blank_item", "    filter_methods:\n      - '   '\n"),
         ):
             with self.subTest(filter_methods=label):
                 yaml_text = (
@@ -111,6 +114,32 @@ class LogAnalyzerTest(unittest.TestCase):
                     "sinks:\n"
                     "  - name: bad-sink\n"
                     "    description: desc\n"
+                    f"{field}"
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:
+                    tmp.write(yaml_text)
+                    tmp_path = tmp.name
+                try:
+                    with self.assertRaises(ValueError):
+                        log_analyzer.load_config_from_yaml(tmp_path)
+                finally:
+                    os.unlink(tmp_path)
+
+    def test_load_config_rejects_invalid_excluded_principals(self):
+        for label, field in (
+            ("scalar", "    excluded_principals: ci@example.com\n"),
+            ("null_item", "    excluded_principals:\n      -\n"),
+            ("blank_item", "    excluded_principals:\n      - '   '\n"),
+        ):
+            with self.subTest(excluded_principals=label):
+                yaml_text = (
+                    "project_id: test-proj\n"
+                    "bucket_name: test-bucket\n"
+                    "sinks:\n"
+                    "  - name: bad-sink\n"
+                    "    description: desc\n"
+                    "    filter_methods:\n"
+                    "      - SetIamPolicy\n"
                     f"{field}"
                 )
                 with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:

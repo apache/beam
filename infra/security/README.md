@@ -38,7 +38,7 @@ The behavior of the log analyzer is controlled by a `config.yml` file. Here’s 
 -   `sinks`: A list of log sinks to be created. Each sink has the following properties:
     -   `name`: A unique name for the sink.
     -   `description`: A brief documentation-only description of what the sink monitors (not synced to the Cloud Logging sink resource).
-    -   `filter_methods`: A list of GCP API methods to include in the filter (e.g., `SetIamPolicy`).
+    -   `filter_methods`: A required, non-empty list of GCP API methods to include in the filter (e.g., `SetIamPolicy`).
     -   `excluded_principals`: An optional list of principal emails to exclude from monitoring (leave empty `[]` so CI/runner service accounts are also monitored).
 
 ### Example Configuration (`config.yml`)
