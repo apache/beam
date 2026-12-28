@@ -234,7 +234,7 @@ public class IcebergIOOverwriteTest {
           IcebergIO.writeRows(catalog)
               .to(TABLE_ID)
               .withDistributionMode(distributionMode)
-              .withOverwriteByRowFilter(FILTER);
+              .overwriteByFilter(FILTER);
       if (validate) {
         write = write.withValidateFromSnapshot(baseline);
       }
@@ -345,17 +345,17 @@ public class IcebergIOOverwriteTest {
     @Test
     public void appendIsTheDefault() {
       IcebergIO.WriteRows write = IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID);
-      assertNull(write.getOverwriteByRowFilter());
+      assertNull(write.getOverwriteFilter());
       assertNull(write.getValidateFromSnapshot());
       DisplayData displayData = DisplayData.from(write);
-      assertThat(displayData, not(hasDisplayItem("overwriteByRowFilter")));
+      assertThat(displayData, not(hasDisplayItem("overwriteFilter")));
       assertThat(displayData, not(hasDisplayItem("validateFromSnapshot")));
     }
 
     @Test
     public void overwriteOptionsSurviveBuilderCopies() {
       IcebergIO.WriteRows write = overwrite().withDistributionMode(DistributionMode.HASH);
-      assertEquals("id = 1", write.getOverwriteByRowFilter());
+      assertEquals("id = 1", write.getOverwriteFilter());
       assertEquals(Long.valueOf(123L), write.getValidateFromSnapshot());
     }
 
@@ -363,13 +363,13 @@ public class IcebergIOOverwriteTest {
     public void rejectsInvalidOverwriteOptions() {
       assertThrows(
           IllegalArgumentException.class,
-          () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter(null));
+          () -> IcebergIO.writeRows(VALIDATION_CATALOG).overwriteByFilter(null));
       assertThrows(
           IllegalArgumentException.class,
-          () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter(""));
+          () -> IcebergIO.writeRows(VALIDATION_CATALOG).overwriteByFilter(""));
       assertThrows(
           IllegalArgumentException.class,
-          () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter(" \t\n"));
+          () -> IcebergIO.writeRows(VALIDATION_CATALOG).overwriteByFilter(" \t\n"));
 
       assertThrows(
           IllegalArgumentException.class,
@@ -384,9 +384,7 @@ public class IcebergIOOverwriteTest {
       String filter = "event_date = DATE '2026-12-11'";
       assertEquals(
           filter,
-          IcebergIO.writeRows(VALIDATION_CATALOG)
-              .withOverwriteByRowFilter(filter)
-              .getOverwriteByRowFilter());
+          IcebergIO.writeRows(VALIDATION_CATALOG).overwriteByFilter(filter).getOverwriteFilter());
     }
 
     @Test
@@ -415,23 +413,22 @@ public class IcebergIOOverwriteTest {
     @Test
     public void displaysOverwriteFilterWithoutValidationSnapshot() {
       DisplayData displayData =
-          DisplayData.from(
-              IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter("id = 1"));
-      assertThat(displayData, hasDisplayItem("overwriteByRowFilter", "id = 1"));
+          DisplayData.from(IcebergIO.writeRows(VALIDATION_CATALOG).overwriteByFilter("id = 1"));
+      assertThat(displayData, hasDisplayItem("overwriteFilter", "id = 1"));
       assertThat(displayData, not(hasDisplayItem("validateFromSnapshot")));
     }
 
     @Test
     public void displaysOverwriteValidationSnapshot() {
       DisplayData displayData = DisplayData.from(overwrite());
-      assertThat(displayData, hasDisplayItem("overwriteByRowFilter", "id = 1"));
+      assertThat(displayData, hasDisplayItem("overwriteFilter", "id = 1"));
       assertThat(displayData, hasDisplayItem("validateFromSnapshot", 123L));
     }
 
     @Test
     public void selectsCommitterForWriteMode() {
       assertCommitter(
-          IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID).withOverwriteByRowFilter("id = 1"),
+          IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID).overwriteByFilter("id = 1"),
           OverwriteFilesToTable.class);
 
       assertCommitter(overwrite(), OverwriteFilesToTable.class);
@@ -459,13 +456,13 @@ public class IcebergIOOverwriteTest {
       assertRejected(
           boundedInput(),
           IcebergIO.writeRows(VALIDATION_CATALOG).to(TABLE_ID).withValidateFromSnapshot(123L),
-          "requires withOverwriteByRowFilter");
+          "requires overwriteByFilter");
       // Overwrite requires a fixed table rather than dynamic destinations.
       assertRejected(
           boundedInput(),
           IcebergIO.writeRows(VALIDATION_CATALOG)
               .to(DynamicDestinations.singleTable(TABLE_ID, ROW_SCHEMA, null, null))
-              .withOverwriteByRowFilter("id = 1")
+              .overwriteByFilter("id = 1")
               .withValidateFromSnapshot(123L),
           "static table identifier");
       // An unbounded collection cannot provide a complete replacement.
@@ -507,7 +504,7 @@ public class IcebergIOOverwriteTest {
     private static IcebergIO.WriteRows overwrite() {
       return IcebergIO.writeRows(VALIDATION_CATALOG)
           .to(TABLE_ID)
-          .withOverwriteByRowFilter("id = 1")
+          .overwriteByFilter("id = 1")
           .withValidateFromSnapshot(123L);
     }
 

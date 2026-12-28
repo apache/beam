@@ -452,7 +452,7 @@ public class IcebergIO {
 
     abstract @Nullable Duration getTriggeringFrequency();
 
-    abstract @Nullable String getOverwriteByRowFilter();
+    abstract @Nullable String getOverwriteFilter();
 
     abstract @Nullable Long getValidateFromSnapshot();
 
@@ -488,7 +488,7 @@ public class IcebergIO {
 
       abstract Builder setTriggeringFrequency(Duration triggeringFrequency);
 
-      abstract Builder setOverwriteByRowFilter(String filter);
+      abstract Builder setOverwriteFilter(String filter);
 
       abstract Builder setValidateFromSnapshot(Long fromSnapshotId);
 
@@ -580,17 +580,16 @@ public class IcebergIO {
      * @param filter nonblank SQL predicate selecting the replacement scope, e.g. {@code event_date
      *     = DATE '2026-12-11'}
      */
-    public WriteRows withOverwriteByRowFilter(String filter) {
+    public WriteRows overwriteByFilter(String filter) {
       Preconditions.checkArgument(
           filter != null && !filter.trim().isEmpty(),
           "Overwrite filter must not be null or blank.");
-      return toBuilder().setOverwriteByRowFilter(filter).build();
+      return toBuilder().setOverwriteFilter(filter).build();
     }
 
     /**
-     * Sets the caller-supplied conflict-validation baseline for {@link
-     * #withOverwriteByRowFilter(String)}. The snapshot must exist in the destination table's
-     * history.
+     * Sets the caller-supplied conflict-validation baseline for {@link #overwriteByFilter(String)}.
+     * The snapshot must exist in the destination table's history.
      *
      * <p>This baseline is optional and is never inferred or reset by workers. If left unset, the
      * overwrite logs a warning and skips concurrent-change validation, so intervening changes
@@ -715,8 +714,7 @@ public class IcebergIO {
     public void populateDisplayData(DisplayData.Builder builder) {
       super.populateDisplayData(builder);
       builder.addIfNotNull(
-          DisplayData.item("overwriteByRowFilter", getOverwriteByRowFilter())
-              .withLabel("Overwrite Row Filter"));
+          DisplayData.item("overwriteFilter", getOverwriteFilter()).withLabel("Overwrite Filter"));
       builder.addIfNotNull(
           DisplayData.item("validateFromSnapshot", getValidateFromSnapshot())
               .withLabel("Validation Snapshot ID"));
@@ -742,10 +740,10 @@ public class IcebergIO {
           "Must set exactly one of table identifier or dynamic destinations object.");
 
       Preconditions.checkArgument(
-          getValidateFromSnapshot() == null || getOverwriteByRowFilter() != null,
-          "withValidateFromSnapshot() requires withOverwriteByRowFilter().");
+          getValidateFromSnapshot() == null || getOverwriteFilter() != null,
+          "withValidateFromSnapshot() requires overwriteByFilter().");
       PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> committer;
-      if (getOverwriteByRowFilter() != null) {
+      if (getOverwriteFilter() != null) {
         Preconditions.checkArgument(
             getTableIdentifier() != null,
             "Overwrite requires a static table identifier; dynamic destinations are not"
@@ -779,7 +777,7 @@ public class IcebergIO {
                 getCatalogConfig(),
                 IcebergUtils.tableIdentifierToString(
                     Preconditions.checkNotNull(getTableIdentifier())),
-                Preconditions.checkNotNull(getOverwriteByRowFilter()),
+                Preconditions.checkNotNull(getOverwriteFilter()),
                 getValidateFromSnapshot(),
                 UUID.randomUUID().toString());
       } else {
@@ -796,7 +794,7 @@ public class IcebergIO {
                 getSortFields());
       }
 
-      if (getOverwriteByRowFilter() != null) {
+      if (getOverwriteFilter() != null) {
         destinations = DynamicDestinations.existingDestination(destinations);
       }
 

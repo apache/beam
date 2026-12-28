@@ -171,10 +171,32 @@ public class IcebergWriteSchemaTransformProviderTest {
   }
 
   @Test
+  public void testOverwriteModeIsRejected() {
+    IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
+    for (String mode : asList("overwrite", "OVERWRITE")) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  provider.from(
+                      Configuration.builder()
+                          .setTable("default.table")
+                          .setMode(mode)
+                          .setOverwriteFilter("id = 1")
+                          .build()));
+      assertEquals(
+          "Unknown mode '"
+              + mode
+              + "'; expected 'append', 'overwrite-by-filter', or 'merge-on-read'.",
+          error.getMessage());
+    }
+  }
+
+  @Test
   public void testOverwritePipelineValidation() {
     IcebergWriteSchemaTransformProvider provider = new IcebergWriteSchemaTransformProvider();
     Configuration.Builder requiredOptions =
-        Configuration.builder().setTable("default.table").setMode("overwrite");
+        Configuration.builder().setTable("default.table").setMode("overwrite-by-filter");
     // Overwrite requires a filter, but a baseline snapshot is optional
     assertThrows(IllegalArgumentException.class, () -> provider.from(requiredOptions.build()));
     assertNotNull(provider.from(requiredOptions.setOverwriteFilter("id = 1").build()));
@@ -185,7 +207,7 @@ public class IcebergWriteSchemaTransformProviderTest {
             provider.from(
                 Configuration.builder()
                     .setTable("default.table")
-                    .setMode("overwrite")
+                    .setMode("overwrite-by-filter")
                     .setValidateFromSnapshotId(123L)
                     .build()));
     for (String blank : asList("", " ", "\t\n")) {
@@ -249,7 +271,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable(table)
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .setValidateFromSnapshotId(123L)
                               .build()));
@@ -258,7 +280,7 @@ public class IcebergWriteSchemaTransformProviderTest {
     Configuration.Builder builder =
         Configuration.builder()
             .setTable("default.table")
-            .setMode("OVERWRITE")
+            .setMode("OVERWRITE-BY-FILTER")
             .setOverwriteFilter("id = 1")
             .setValidateFromSnapshotId(123L)
             .setDistributionMode("hash")
@@ -294,7 +316,7 @@ public class IcebergWriteSchemaTransformProviderTest {
         Row config =
             Row.withSchema(provider.configurationSchema())
                 .withFieldValue("table", "default.table")
-                .withFieldValue("mode", "overwrite")
+                .withFieldValue("mode", "overwrite-by-filter")
                 .withFieldValue("overwrite_filter", "id = 1")
                 .withFieldValue(option.getKey(), option.getValue())
                 .build();
@@ -340,7 +362,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                   .from(
                       Configuration.builder()
                           .setTable(table.getKey())
-                          .setMode("overwrite")
+                          .setMode("overwrite-by-filter")
                           .setOverwriteFilter("id = 1")
                           .setDistributionMode(distributionMode.name())
                           .build()));
@@ -370,7 +392,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"}" + suffix)
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .build()));
       assertThat(error.getCause(), Matchers.instanceOf(JsonProcessingException.class));
@@ -387,7 +409,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                     .from(
                         Configuration.builder()
                             .setTable("{\"namespace\":[\"default\"],\"name\":\"table\"")
-                            .setMode("overwrite")
+                            .setMode("overwrite-by-filter")
                             .setOverwriteFilter("id = 1")
                             .build()));
     assertThat(error.getCause(), Matchers.instanceOf(JsonParseException.class));
@@ -405,7 +427,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable("default.table")
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .setValidateFromSnapshotId(snapshot)
                               .build()));
@@ -424,7 +446,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable("default.table")
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .setTriggeringFrequencySeconds(value)
                               .build()));
@@ -438,7 +460,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable("default.table")
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .setDirectWriteByteLimit(value)
                               .build()));
@@ -451,7 +473,7 @@ public class IcebergWriteSchemaTransformProviderTest {
                       .from(
                           Configuration.builder()
                               .setTable("default.table")
-                              .setMode("overwrite")
+                              .setMode("overwrite-by-filter")
                               .setOverwriteFilter("id = 1")
                               .setUseSideInputTableCache(true)
                               .setTableCacheRefreshIntervalSeconds(value)
@@ -466,14 +488,14 @@ public class IcebergWriteSchemaTransformProviderTest {
   public void testWriteModesRejectConflictingProjections() {
     Schema schema = Schema.builder().addInt64Field("id").addStringField("extra").build();
     Row row = Row.withSchema(schema).addValues(1L, "discard").build();
-    for (String mode : asList("append", "overwrite")) {
+    for (String mode : asList("append", "overwrite-by-filter")) {
       for (Configuration.Builder projection :
           asList(
               Configuration.builder().setDrop(asList("extra")).setKeep(asList("id")),
               Configuration.builder().setDrop(asList("extra")).setOnly("extra"),
               Configuration.builder().setKeep(asList("id")).setOnly("extra"))) {
         Configuration.Builder config = projection.setTable("default.table").setMode(mode);
-        if ("overwrite".equals(mode)) {
+        if ("overwrite-by-filter".equals(mode)) {
           config.setOverwriteFilter("id = 1");
         }
         PCollectionRowTuple input =
@@ -534,7 +556,7 @@ public class IcebergWriteSchemaTransformProviderTest {
     config.put("table", identifier);
     config.put(
         "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
-    config.put("mode", "overwrite");
+    config.put("mode", "overwrite-by-filter");
     config.put("overwrite_filter", "id < 3");
     if (validate) {
       config.put("validate_from_snapshot_id", baseSnapshot);

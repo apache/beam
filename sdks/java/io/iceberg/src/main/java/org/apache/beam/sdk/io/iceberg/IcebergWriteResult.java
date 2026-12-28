@@ -41,8 +41,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * records) and {@link #getFailedRows()} (per-record poison rows) are non-null only for results
  * built by {@link #cdc}, that is, by {@code IcebergIO.writeCdcRows}, and {@code getFailedRows()}
  * additionally only when error handling was enabled. The file-writing sink ({@code
- * IcebergIO.writeRows}), in either append or overwrite mode, leaves both null rather than exposing
- * outputs that can never carry data.
+ * IcebergIO.writeRows}), in either append or overwrite-by-filter mode, leaves both null rather than
+ * exposing outputs that can never carry data.
  */
 public final class IcebergWriteResult implements POutput {
 

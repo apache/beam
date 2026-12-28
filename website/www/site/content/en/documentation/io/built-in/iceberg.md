@@ -308,7 +308,7 @@ pipeline:
         catalog_properties: *catalog_props
 {{< /highlight >}}
 
-### Replace partitions in a bounded pipeline
+### Overwrite by filter in a bounded pipeline
 
 Regular writes append by default. To rerun or backfill a partition without retaining its
 previous rows, configure an explicit overwrite filter. Optionally supply a baseline
@@ -324,22 +324,22 @@ long baselineSnapshot = table.currentSnapshot().snapshotId();
 replacementRows.apply(
     IcebergIO.writeRows(catalogConfig)
         .to(tableId)
-        .withOverwriteByRowFilter("event_date = DATE '2026-12-11'")
+        .overwriteByFilter("event_date = DATE '2026-12-11'")
         .withValidateFromSnapshot(baselineSnapshot));
 {{< /highlight >}}
 
-Managed Iceberg writes expose the same operation through `mode: overwrite`,
+Managed Iceberg writes expose the same operation through `mode: overwrite-by-filter`,
 `overwrite_filter`, and optional `validate_from_snapshot_id`. The following fields apply
 to the configuration map passed to `Managed.write(Managed.ICEBERG).withConfig(...)`,
 not to Beam YAML's `WriteToIceberg` transform, which does not yet expose these options:
 
 {{< highlight yaml >}}
-mode: overwrite
+mode: overwrite-by-filter
 overwrite_filter: "event_date = DATE '2026-12-11'"
 validate_from_snapshot_id: 123456789 # Optional: actual baseline snapshot ID for conflict validation.
 {{< /highlight >}}
 
-Beam SQL `INSERT` does not yet support overwrite mode.
+Beam SQL `INSERT` does not yet support `overwrite-by-filter` mode.
 
 The target must be an existing table. Without `withValidateFromSnapshot` or
 `validate_from_snapshot_id`, overwrite logs a warning and skips concurrent-change
@@ -356,7 +356,7 @@ within the filter since the baseline. Disjoint concurrent writes can still commi
 Neither mode pins upstream reads to a snapshot or creates a transaction covering
 upstream reads or other transforms.
 
-Overwrite mode collects all output files and commits their additions and the removal
+Overwrite-by-filter mode collects all output files and commits their additions and the removal
 of matching files in one atomic table operation. An empty replacement still removes
 the selected data. Atomicity does not extend across tables or separate write transforms.
 Only bounded, globally windowed input with the default trigger and zero allowed

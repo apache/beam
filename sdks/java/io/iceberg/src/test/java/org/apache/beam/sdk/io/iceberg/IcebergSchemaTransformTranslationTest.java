@@ -107,7 +107,7 @@ public class IcebergSchemaTransformTranslationTest {
       Row.withSchema(WRITE_PROVIDER.configurationSchema())
           .withFieldValue("table", "test_table_identifier")
           .withFieldValue("catalog_properties", CATALOG_PROPERTIES)
-          .withFieldValue("mode", "overwrite")
+          .withFieldValue("mode", "overwrite-by-filter")
           .withFieldValue("overwrite_filter", "str = 'a'")
           .withFieldValue("validate_from_snapshot_id", 123L)
           .withFieldValue("distribution_mode", "hash")
