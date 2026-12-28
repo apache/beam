@@ -119,7 +119,7 @@ runs:
       uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       with:
         cache-disabled: ${{ inputs.disable-cache }}
-        validate-wrappers: false
+        validate-wrappers: true
         cache-read-only: ${{ !(github.event_name == 'schedule' || github.event_name == 'push') }}
     - name: Install Go
       if: ${{ inputs.go-version != '' }}
