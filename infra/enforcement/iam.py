@@ -51,6 +51,8 @@ class IAMPolicyComplianceChecker:
         self.client = resourcemanager_v3.ProjectsClient()
         self.logger = logger
         self.sending_client = sending_client
+        if isinstance(excluded_users, (str, bytes)):
+            raise TypeError("'excluded_users' must be an iterable of email strings, not a single string.")
         self.excluded_users = {
             email.strip().lower()
             for email in (excluded_users or [])
@@ -362,7 +364,7 @@ class IAMPolicyComplianceChecker:
             self.logger.info("No existing IAM policy found.")
             diff = ["No existing policy found"]
 
-        if not diff or (len(diff) == 1 and "No existing policy found" not in diff[0]):
+        if not diff:
             self.logger.info("No compliance issues found, no changes will be made.")
             return
 
@@ -385,9 +387,14 @@ def config_process() -> Dict[str, Any]:
     config_res["logging_level"] = config.get("logging", {}).get("level", "INFO")
     config_res["logging_format"] = config.get("logging", {}).get("format", "[%(asctime)s] %(levelname)s: %(message)s")
     config_res["users_file"] = config.get("users_file", "../iam/users.yml")
-    excluded_users = config.get("excluded_users") or []
-    if not isinstance(excluded_users, list) or not all(isinstance(user, str) for user in excluded_users):
-        raise ValueError("'excluded_users' must be a list of email strings.")
+    excluded_users = config.get("excluded_users")
+    if excluded_users is None:
+        excluded_users = []
+    if not isinstance(excluded_users, list) or not all(
+        isinstance(user, str) and user.strip() and ":" not in user
+        for user in excluded_users
+    ):
+        raise ValueError("'excluded_users' must be a list of non-empty email strings without IAM member prefixes.")
     config_res["excluded_users"] = excluded_users
     config_res["action"] = config.get("action", "check")
 
