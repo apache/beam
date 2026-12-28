@@ -22,19 +22,7 @@ on:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
-  pull-requests: read
-  checks: read
   contents: read
-  deployments: read
-  id-token: none
-  issues: read
-  discussions: read
-  packages: read
-  pages: read
-  repository-projects: read
-  security-events: read
-  statuses: read
 
 # This allows a subsequently queued workflow run to interrupt previous runs
 concurrency:
@@ -48,9 +36,10 @@ env:
 jobs:
   beam_Publish_Docker_Snapshots:
     if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'schedule' && github.repository == 'apache/beam')
-    runs-on: [self-hosted, ubuntu-24.04, main]
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 100
     name: ${{ matrix.job_name }}
     strategy:
@@ -64,9 +53,8 @@ jobs:
         uses: ./.github/actions/setup-action
       - name: Setup environment
         uses: ./.github/actions/setup-environment-action
-      - name: Set latest tag only on master branch
-        if: github.ref == 'refs/heads/master'
-        run: echo "LATEST_TAG=,latest" >> $GITHUB_ENV
+        with:
+          disable-cache: true
       - name: GCloud Docker credential helper
         run: |
           gcloud auth configure-docker ${{ env.docker_registry }}
@@ -76,7 +64,7 @@ jobs:
           gradle-command: :runners:spark:3:job-server:container:dockerPush
           arguments: |
             -Pdocker-repository-root=gcr.io/apache-beam-testing/beam_portability \
-            -Pdocker-tag-list=${{ github.sha }}${LATEST_TAG} \
+            -Pdocker-tag-list=${{ github.sha }},latest \
             -Pdocker-pull-licenses
       - name: run Publish Docker Snapshots script for Flink 2.2
         uses: ./.github/actions/gradle-command-self-hosted-action
@@ -84,5 +72,5 @@ jobs:
           gradle-command: :runners:flink:2.2:job-server-container:dockerPush
           arguments: |
             -Pdocker-repository-root=gcr.io/apache-beam-testing/beam_portability \
-            -Pdocker-tag-list=${{ github.sha }}${LATEST_TAG} \
+            -Pdocker-tag-list=${{ github.sha }},latest \
             -Pdocker-pull-licenses
