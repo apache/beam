@@ -62,7 +62,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v2.0.0
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       - name: Setup repository
         uses: ./.github/actions/setup-action
       - name: Find Beam Version
