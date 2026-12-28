@@ -35,7 +35,7 @@ permissions:
 
 jobs:
   validate-runner-image:
-    if: github.event_name == 'pull_request' && github.repository == 'apache/beam'
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
     env:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: ubuntu-latest
