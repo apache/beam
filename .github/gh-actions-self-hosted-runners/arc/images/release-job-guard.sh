@@ -66,6 +66,7 @@ case "${workflow_ref}" in
   "apache/beam/.github/workflows/beam_IODatastoresCredentialsRotation.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_MetricsCredentialsRotation.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_Publish_Beam_SDK_Snapshots.yml@refs/heads/master"|\
+  "apache/beam/.github/workflows/beam_Publish_Docker_Snapshots.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_Release_NightlySnapshot.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/beam_Release_Python_NightlySnapshot.yml@refs/heads/master"|\
   "apache/beam/.github/workflows/build_release_candidate.yml@refs/heads/master"|\
