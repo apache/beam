@@ -303,11 +303,6 @@ def _to_json_compatible(value):
 
   Floats that are NaN or infinite become None, tuples become lists, and values
   that JSON has no type for become strings or dicts.
-
-  Streaming inserts used to convert rows by writing them with orjson and
-  reading the result back. The output here is meant to be the same, apart from
-  a few values that were written incorrectly, so that BigQuery receives what
-  it received before.
   """
   value_type = type(value)
   if value_type is str:
@@ -1688,7 +1683,7 @@ class BigQueryWrapper(object):
       rows = [_to_json_compatible(r) for r in rows]
     except (RecursionError, UnicodeError) as e:
       # A row that nests too deeply, contains itself, or holds bytes or text
-      # that are not UTF-8. These raised TypeError before as well.
+      # that are not UTF-8.
       raise TypeError('Unable to convert row to JSON: %s' % e) from e
 
     result, errors = self._insert_all_rows(
