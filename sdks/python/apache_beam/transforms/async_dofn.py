@@ -25,6 +25,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterable
 from collections.abc import Iterable
+from concurrent.futures import CancelledError
 from concurrent.futures import ThreadPoolExecutor
 from math import floor
 from threading import RLock
@@ -122,6 +123,10 @@ class AsyncWrapper(beam.DoFn):
     """
     self._sync_fn = sync_fn
     self._uuid = uuid.uuid4().hex
+    self._pending_futures = set()
+    self._pending_async_tasks = set()
+    self._owning_event_loop: Optional[asyncio.AbstractEventLoop] = None
+    self._owning_event_loop_thread: Optional[threading.Thread] = None
     self._parallelism = parallelism
     self._timeout = timeout
     self._max_wait_time = max_wait_time
@@ -149,8 +154,20 @@ class AsyncWrapper(beam.DoFn):
     asyncio.set_event_loop(loop)
     AsyncWrapper._event_loop = loop
     AsyncWrapper._loop_started.set()
-    loop.run_forever()
-    loop.close()
+    try:
+      loop.run_forever()
+    finally:
+      try:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+          task.cancel()
+        if pending:
+          loop.run_until_complete(
+              asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+      finally:
+        loop.close()
 
   @staticmethod
   def reset_state():
@@ -194,6 +211,10 @@ class AsyncWrapper(beam.DoFn):
 
   def setup(self):
     """Forwards to the wrapped dofn's setup method."""
+    self._pending_futures = set()
+    self._pending_async_tasks = set()
+    self._owning_event_loop = None
+    self._owning_event_loop_thread = None
     self._sync_fn.setup()
     with AsyncWrapper._lock:
       if self._use_asyncio and AsyncWrapper._event_loop_thread is None:
@@ -209,8 +230,42 @@ class AsyncWrapper(beam.DoFn):
         AsyncWrapper._items_in_buffer[self._uuid] = 0
 
   def teardown(self):
-    """Forwards to the wrapped dofn's teardown method."""
+    """Waits for this instance's work before tearing down the wrapped dofn."""
+    if self._use_asyncio:
+      wait_future = None
+      with AsyncWrapper._lock:
+        event_loop = self._owning_event_loop
+        event_loop_thread = self._owning_event_loop_thread
+        if event_loop is not None and event_loop is AsyncWrapper._event_loop:
+          wait_future = asyncio.run_coroutine_threadsafe(
+              self._wait_for_async_tasks(), event_loop)
+      if wait_future is not None:
+        try:
+          wait_future.result()
+        except CancelledError:
+          # The event loop was stopped concurrently (e.g., via reset_state()).
+          # Wait for the loop thread to finish draining cancelled tasks before
+          # tearing down the wrapped DoFn.
+          if (event_loop_thread is not None and
+              threading.current_thread() is not event_loop_thread):
+            event_loop_thread.join()
+      elif (event_loop_thread is not None and
+            threading.current_thread() is not event_loop_thread):
+        event_loop_thread.join()
+    else:
+      with AsyncWrapper._lock:
+        pending_futures = list(self._pending_futures)
+      for future in pending_futures:
+        try:
+          future.exception()
+        except CancelledError:
+          pass
     self._sync_fn.teardown()
+
+  async def _wait_for_async_tasks(self):
+    # Run on the loop after previously submitted work. Await the actual tasks,
+    # because cancelling their concurrent futures can precede coroutine cleanup.
+    await asyncio.gather(*self._pending_async_tasks, return_exceptions=True)
 
   def sync_fn_process(self, element, *args, **kwargs):
     """Calls the wrapped dofn's start_bundle, process and finish_bundle methods.
@@ -269,14 +324,20 @@ class AsyncWrapper(beam.DoFn):
         return list(result)
       return [result]
 
-    self._sync_fn.start_bundle()
-    process_result = await _collect(
-        self._sync_fn.process(element, *args, **kwargs))
-    bundle_result = await _collect(self._sync_fn.finish_bundle())
-    return process_result + bundle_result
+    task = asyncio.current_task()
+    self._pending_async_tasks.add(task)
+    try:
+      self._sync_fn.start_bundle()
+      process_result = await _collect(
+          self._sync_fn.process(element, *args, **kwargs))
+      bundle_result = await _collect(self._sync_fn.finish_bundle())
+      return process_result + bundle_result
+    finally:
+      self._pending_async_tasks.discard(task)
 
   def decrement_items_in_buffer(self, future):
     with AsyncWrapper._lock:
+      self._pending_futures.discard(future)
       if self._uuid in AsyncWrapper._items_in_buffer:
         AsyncWrapper._items_in_buffer[self._uuid] -= 1
 
@@ -314,15 +375,20 @@ class AsyncWrapper(beam.DoFn):
         return True
       if self.accepting_items() or ignore_buffer:
         if self._use_asyncio:
+          event_loop = AsyncWrapper._event_loop
+          event_loop_thread = AsyncWrapper._event_loop_thread
           result = asyncio.run_coroutine_threadsafe(
               self.async_fn_process(element, *args, **kwargs),
-              AsyncWrapper._event_loop,
+              event_loop,
           )
+          self._owning_event_loop = event_loop
+          self._owning_event_loop_thread = event_loop_thread
         else:
           result = AsyncWrapper._pool[self._uuid].acquire(
               AsyncWrapper.initialize_pool(self._parallelism)).submit(
                   lambda: self.sync_fn_process(element, *args, **kwargs),
               )
+          self._pending_futures.add(result)
         result.add_done_callback(self.decrement_items_in_buffer)
         AsyncWrapper._processing_elements[self._uuid][element_id] = (
             element, result)
