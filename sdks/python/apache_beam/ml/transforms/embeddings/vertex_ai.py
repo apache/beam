@@ -180,7 +180,7 @@ class VertexAITextEmbeddings(EmbeddingsManager):
   def __init__(
       self,
       model_name: str,
-      columns: list[str],
+      columns: Optional[list[str]],
       title: Optional[str] = None,
       task_type: str = DEFAULT_TASK_TYPE,
       project: Optional[str] = None,
@@ -286,7 +286,7 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
   def __init__(
       self,
       model_name: str,
-      columns: list[str],
+      columns: Optional[list[str]],
       dimension: Optional[int],
       project: Optional[str] = None,
       location: Optional[str] = None,

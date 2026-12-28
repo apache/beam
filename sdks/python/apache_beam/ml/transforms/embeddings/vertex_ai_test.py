@@ -152,12 +152,23 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
     expected = sig_params | {'inference_args'}
     self.assertEqual(vertex_ai._EMBEDDINGS_MANAGER_KWARGS, expected)
 
-  def test_remove_embeddings_manager_kwargs_preserves_handler_kwargs(self):
+  @parameterized.expand([
+      ('columns', {
+          'columns': ['text']
+      }),
+      (
+          'type_adapter',
+          {
+              'type_adapter': EmbeddingTypeAdapter(
+                  input_fn=lambda batch: batch,
+                  output_fn=lambda batch, emb: list(emb))
+          },
+      ),
+  ])
+  def test_remove_embeddings_manager_kwargs_preserves_handler_kwargs(
+      self, _name, selector_kwarg):
     original = {
-        'columns': ['text'],
-        'type_adapter': EmbeddingTypeAdapter(
-            input_fn=lambda batch: batch,
-            output_fn=lambda batch, emb: list(emb)),
+        **selector_kwarg,
         'load_model_args': {
             'device': 'cpu'
         },
@@ -171,24 +182,24 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
         'throttle_delay_secs': 5,
         'unknown_arg': 123,
     }
+    original_copy = dict(original)
     filtered = vertex_ai._remove_embeddings_manager_kwargs(original)
     self.assertEqual(
         filtered, {
             'num_retries': 3, 'throttle_delay_secs': 5, 'unknown_arg': 123
         })
-    self.assertIn('min_batch_size', original)
-    self.assertIn('columns', original)
-    self.assertIn('type_adapter', original)
+    # The helper must return a new dict without mutating the caller's kwargs.
+    self.assertEqual(original, original_copy)
 
-  def test_type_adapter_multimodal_columns_and_unknown_kwarg_errors(self):
+  def test_custom_type_adapter_is_not_forwarded_to_handler(self):
     adapter = EmbeddingTypeAdapter(
         input_fn=lambda batch: batch, output_fn=lambda batch, emb: list(emb))
     with mock.patch.object(vertex_ai.vertexai, 'init'):
       text_cfg = vertex_ai.VertexAITextEmbeddings(
           model_name='text-embedding-004', columns=None, type_adapter=adapter)
       self.assertIs(text_cfg.type_adapter, adapter)
-      text_handler = text_cfg.get_model_handler()
-      self.assertEqual(text_handler.model_name, 'text-embedding-004')
+      self.assertEqual(
+          text_cfg.get_model_handler().model_name, 'text-embedding-004')
 
       img_cfg = vertex_ai.VertexAIImageEmbeddings(
           model_name='multimodalembedding@001',
@@ -196,16 +207,28 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
           dimension=128,
           type_adapter=adapter)
       self.assertIs(img_cfg.type_adapter, adapter)
-      img_handler = img_cfg.get_model_handler()
-      self.assertEqual(img_handler.model_name, 'multimodalembedding@001')
+      self.assertEqual(
+          img_cfg.get_model_handler().model_name, 'multimodalembedding@001')
 
+  def test_multimodal_rejects_columns_and_type_adapter(self):
+    adapter = EmbeddingTypeAdapter(
+        input_fn=lambda batch: batch, output_fn=lambda batch, emb: list(emb))
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
       with self.assertRaises(TypeError):
         vertex_ai.VertexAIMultiModalEmbeddings(
             model_name='multimodalembedding@001',
             text_column='text',
             dimension=128,
             columns=['text'])
+      with self.assertRaises(TypeError):
+        vertex_ai.VertexAIMultiModalEmbeddings(
+            model_name='multimodalembedding@001',
+            text_column='text',
+            dimension=128,
+            type_adapter=adapter)
 
+  def test_unknown_kwarg_raises_in_get_model_handler(self):
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
       bad_cfg = vertex_ai.VertexAITextEmbeddings(
           model_name='text-embedding-004', columns=['text'], unknown_arg=123)
       with self.assertRaises(TypeError):
