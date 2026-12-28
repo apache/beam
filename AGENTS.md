@@ -47,6 +47,8 @@ When assisting a human contributor in this repository, you **MUST** obey every r
    Files matching the `core` label in `.github/autolabeler.yml` (`model/`, `runners/core-java/`, `runners/java-fn-execution/`, `sdks/java/core/`, `sdks/java/harness/`, `sdks/python/apache_beam/transforms|coders|typehints/`, `sdks/go/pkg/beam/core/`, `FileIO`, `GCS`) carry elevated regression risk across distributed runners. Trace callers, serialization compatibility, concurrency invariants, and edge cases thoroughly.
 5. **Never squash unreviewed changes into reviewed commits.**
    Once a PR has received review, add follow-up changes as new commits on top of the reviewed ones. Do not amend, squash, or otherwise rewrite reviewed commits, because that hides what changed between review iterations. If the branch must be updated with `master` during review, do it without folding new changes into reviewed commits.
+6. **Never check Beam-user impact checkboxes unless explicitly confirmed by the human.**
+   Only check `Beam User Impact` checkboxes in `.github/PULL_REQUEST_TEMPLATE.md` when the human author explicitly confirms they are an Apache Beam user addressing their own use case, and include their real motivation.
 
 ## PR Description Standards
 

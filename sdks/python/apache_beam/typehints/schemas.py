@@ -641,8 +641,11 @@ class SchemaTranslation(object):
 
   def option_from_runner_api(
       self, option_proto: schema_pb2.Option) -> tuple[str, Any]:
-    if not option_proto.HasField('type'):
-      return option_proto.name, None
+    if (not option_proto.HasField('type') or
+        option_proto.type.WhichOneof("type_info") is None):
+      raise ValueError(
+          f"Schema option {option_proto.name!r} is missing a FieldType "
+          "(required by schema.proto).")
 
     value = self.value_from_runner_api(option_proto.type, option_proto.value)
     return option_proto.name, value
@@ -651,9 +654,11 @@ class SchemaTranslation(object):
     name, value = option
 
     if value is None:
-      # a value of None indicates the option is just a flag.
-      # Don't set type, value
-      return schema_pb2.Option(name=name)
+      raise ValueError(
+          f"Schema option {name!r} cannot have value None because "
+          "schema.proto requires a FieldType for every Option. For flag "
+          "options that do not require additional configuration, pass a "
+          f"boolean value instead (e.g. ({name!r}, True)).")
 
     from apache_beam.typehints import trivial_inference
 

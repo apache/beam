@@ -51,6 +51,7 @@ import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.transforms.windowing.WindowFn;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -98,9 +99,10 @@ public class StreamingSideInputFetcher<InputT, W extends BoundedWindow> {
     this.timersAddr =
         StateTags.makeSystemTagInternal(
             StateTags.bag("timerV2", TimerDataCoderV2.of(mainWindowCoder)));
+    // Parked elements store raw timestamps; hold the earliest timestamp so earlier elements are
+    // not exposed to watermark advancement under END_OF_WINDOW or LATEST.
     StateTag<WatermarkHoldState> watermarkTag =
-        StateTags.watermarkStateInternal(
-            "holdForSideinput", windowingStrategy.getTimestampCombiner());
+        StateTags.watermarkStateInternal("holdForSideinput", TimestampCombiner.EARLIEST);
     this.watermarkHoldingAddr = StateTags.makeSystemTagInternal(watermarkTag);
   }
 

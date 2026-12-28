@@ -32,8 +32,8 @@ on:
   - cron: "0 6 * * *"
 env:
   docker_registry: gcr.io
-  release: "${{ github.event.inputs.RELEASE || '2.78.0' }}"
-  rc: "${{ github.event.inputs.RC || '4' }}"
+  release: "${{ github.event.inputs.RELEASE || '2.79.0' }}"
+  rc: "${{ github.event.inputs.RC || '2' }}"
 
 permissions:
   contents: read
@@ -41,7 +41,7 @@ permissions:
 jobs:
 
   build:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +108,7 @@ jobs:
           --no-parallel
 
   publish_python_wheels:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 120
     steps:
       - name: Checkout

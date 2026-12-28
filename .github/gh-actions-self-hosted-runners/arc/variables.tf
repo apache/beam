@@ -136,6 +136,10 @@ variable "additional_runner_pools" {
       scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
+      # Injects ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh.
+      # Only enable when runner_image is a beam-arc-runner image that bakes in
+      # /opt/beam/release-job-guard.sh; otherwise every job fails at hook startup.
+      enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
       requests = optional(object({
@@ -153,4 +157,15 @@ variable "additional_runner_pools" {
         })
     }))
     default = []
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        !pool.enable_release_job_guard || (
+          trimspace(pool.runner_image) != "" &&
+          !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
+        )
+      ])
+      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /opt/beam/release-job-guard.sh (cannot be used with an empty image or the upstream ghcr.io/actions-runner-controller/ default image)."
+    }
 }

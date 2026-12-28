@@ -4946,13 +4946,13 @@ __metadata:
   linkType: hard
 
 "domutils@npm:^4.0.2":
-  version: 4.0.2
-  resolution: "domutils@npm:4.0.2"
+  version: 4.1.0
+  resolution: "domutils@npm:4.1.0"
   dependencies:
     dom-serializer: ^3.0.0
     domelementtype: ^3.0.0
     domhandler: ^6.0.0
-  checksum: aac5446c2944aec1de8dcaaa6c65ce1f37fd7603e1425a3c6e883280f321e5e995e208a0e367d34e3782ca6be203839675f09030cf7b884fe822ef2e69fd8c2f
+  checksum: ba9c524a5a9da79002a46aacf0daa82f0bf95ebfeb91814218a4841eb97e043e67195fa620f9d435c7b63cb54b706f6c5b70410a3f3f529851ac1e57d64b1fc1
   languageName: node
   linkType: hard
 
