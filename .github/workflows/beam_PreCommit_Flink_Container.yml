@@ -112,6 +112,7 @@ jobs:
           echo "PYTHON_SDK_IMAGE_TAG=${TAG}" >> "$GITHUB_ENV"
           echo "HARNESS_IMAGES_TO_PULL=${HARNESS_IMAGES_TO_PULL} ${DOCKER_REPOSITORY_ROOT}/beam_python${PYTHON_VERSION}_sdk:${TAG}" >> "$GITHUB_ENV"
       - name: Build and push to registry
+        id: build_and_push
         if: ${{ github.event_name == 'pull_request' }}
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
@@ -177,6 +178,6 @@ jobs:
           ${{ github.workspace }}/.test-infra/dataproc/flink_cluster.sh delete
 
       - name: Cleanup Python SDK Container
-        if: ${{ always() && github.event_name == 'pull_request' }}
+        if: ${{ always() && github.event_name == 'pull_request' && steps.build_and_push.outcome == 'success' && env.PYTHON_SDK_IMAGE_TAG != 'latest' }}
         run: |
           gcloud container images delete ${DOCKER_REPOSITORY_ROOT}/beam_python${{ env.PYTHON_VERSION }}_sdk:${{ env.PYTHON_SDK_IMAGE_TAG }} --force-delete-tags --quiet
