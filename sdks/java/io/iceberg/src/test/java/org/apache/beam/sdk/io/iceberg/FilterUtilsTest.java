@@ -49,6 +49,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -71,6 +72,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.UnboundPredicate;
@@ -585,6 +587,36 @@ public class FilterUtilsTest {
   }
 
   @Test
+  public void testDecimalLiteralAtAnotherScale() {
+    assertEquals(new BigDecimal("3.00"), decimalLiteral("\"d\" > 3"));
+    assertEquals(new BigDecimal("2.00"), decimalLiteral("\"d\" = 2.000"));
+  }
+
+  /** Rounded down for > and <=, up for >= and <. */
+  @Test
+  public void testDecimalLiteralBetweenColumnValues() {
+    assertEquals(new BigDecimal("1.55"), decimalLiteral("\"d\" > 1.555"));
+    assertEquals(new BigDecimal("1.56"), decimalLiteral("\"d\" >= 1.555"));
+    assertEquals(Operation.FALSE, convert("\"d\" = 1.555", DECIMAL_SCHEMA).op());
+    assertEquals(Operation.NOT_NULL, convert("\"d\" <> 1.555", DECIMAL_SCHEMA).op());
+  }
+
+  /** Decided from the sign; Iceberg orders null below every value. */
+  @Test
+  public void testDecimalLiteralOutsideColumnRange() {
+    assertEquals(Operation.NOT_NULL, convert("\"d\" < 1E+1000000", DECIMAL_SCHEMA).op());
+    assertEquals(Operation.FALSE, convert("\"d\" <= -1E+1000000", DECIMAL_SCHEMA).op());
+    assertEquals(Operation.NOT_NULL, convert("\"d\" > -1E+1000000", DECIMAL_SCHEMA).op());
+  }
+
+  @Test
+  public void testDecimalInDropsLiteralsNotInColumn() {
+    UnboundPredicate<?> in = (UnboundPredicate<?>) convert("\"d\" IN (2, 2.005)", DECIMAL_SCHEMA);
+    assertEquals(1, in.literals().size());
+    assertEquals(new BigDecimal("2.00"), in.literals().get(0).value());
+  }
+
+  @Test
   public void testNotIn() {
     // string
     TestCase.expecting(notIn("field_1", Arrays.asList("xyz", "abc", "123", "foo")))
@@ -905,6 +937,14 @@ public class FilterUtilsTest {
       notEqual("field_8", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")));
   private static final Expression IN = in("field_9", Arrays.asList("xyz", "abc", "123", "foo"));
   private static final Expression NOT_IN = notIn("field_10", Arrays.asList(1, 2, 3, 4, 5));
+
+  private static final Schema DECIMAL_SCHEMA =
+      new Schema(required(1, "d", Types.DecimalType.of(9, 2)));
+
+  /** BigDecimal.equals compares the scale, where Literal.equals does not. */
+  private static Object decimalLiteral(String filter) {
+    return ((UnboundPredicate<?>) convert(filter, DECIMAL_SCHEMA)).literal().value();
+  }
 
   private static final Schema SCHEMA =
       new Schema(
