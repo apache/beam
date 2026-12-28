@@ -48,7 +48,9 @@ users:
 
 After modifying the `users.yml` file, open a Pull Request (PR) to the `infra/iam` directory.
 Once the PR is reviewed, approved, and merged into `master`, a GCP project admin applies the
-changes manually using Terraform (matching `.github/gh-actions-self-hosted-runners/arc/README.md`):
+changes manually using Terraform (matching `.github/gh-actions-self-hosted-runners/arc/README.md`).
+Requires Terraform `1.12.2` or later (declared in `infra/iam/main.tf`; avoid upgrading unnecessarily
+so you do not bump the remote state version in `gs://beam-terraform-infra-state` for other admins):
 
 ```bash
 cd infra/iam
@@ -56,8 +58,9 @@ gcloud auth login
 gcloud auth application-default login
 terraform init
 terraform plan -out=tfplan
-# Inspect the plan output before applying
+# Inspect the plan output before applying; remove tfplan even if you abort
 terraform apply tfplan
+rm -f tfplan
 ```
 
 IAM changes are intentionally applied manually rather than from GitHub Actions so CI runners do not
@@ -139,7 +142,7 @@ To modify custom roles:
 
 1. Edit the `roles_config.yaml` file to update role definitions
 2. Run `generate_roles.py` to regenerate the role YAML files
-3. Apply changes through Terraform or via pull request
+3. Open a Pull Request for review, then apply the merged changes manually via Terraform (see [Applying Changes](#applying-changes))
 
 For detailed information about custom roles management, see the [roles directory README](roles/README.md).
 
