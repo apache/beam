@@ -4794,26 +4794,61 @@ Support for joins hasn't been developed for the Go SDK yet.
 
 ##### **Filtering events**
 
-The `Filter` transform can be configured with a set of predicates, each one based one specified fields. Only records for
+Filtering keeps only the records that satisfy a predicate.
+
+{{< paragraph class="language-java">}}
+The `Filter` transform can be configured with a set of predicates, each one based on specified fields. Only records for
 which all predicates return true will pass the filter. For example the following
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, use `beam.Filter` with a predicate over the row fields. For example, the following keeps purchases made from Germany with a purchase price of greater than twenty dollars:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, use `filter.Include` (from `github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/filter`) with a predicate registered in `init()`. For example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
-purchases.apply(Filter.create()
-    .whereFieldName("costCents", c -> c > 100 * 20)
-    .whereFieldName("shippingAddress.country", c -> c.equals("de"));
+purchases.apply(Filter.<Purchase>create()
+    .whereFieldName("costCents", (Long c) -> c > 100 * 20)
+    .whereFieldName("shippingAddress.country", (String c) -> c.equals("de")));
 {{< /highlight >}}
 
-Will produce all purchases made from Germany with a purchase price of greater than twenty cents.
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_filter >}}
+{{< /highlight >}}
 
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_filter >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
+Will produce all purchases made from Germany with a purchase price of greater than twenty dollars.
+{{< /paragraph >}}
 
 ##### **Adding fields to a schema**
 
+You can extend a schema with additional fields while keeping the existing fields.
+
+{{< paragraph class="language-java">}}
 The AddFields transform can be used to extend a schema with new fields. Input rows will be extended to the new schema by
 inserting null values for the new fields, though alternate default values can be specified; if the default null value
 is used then the new field type will be marked as nullable. Nested subfields can be added using the field selection
 syntax, including nested fields inside arrays or map values.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following application
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the output keeps concrete field types instead of falling back to `Any`. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(AddFields.<PurchasePojo>create()
@@ -4822,47 +4857,133 @@ purchases.apply(AddFields.<PurchasePojo>create()
     .field("transactions.isFlagged", FieldType.BOOLEAN, false));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_add_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_add_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in a `PCollection` with an expanded schema. All of the rows and fields of the input, but also with the specified
 fields added to the schema. All resulting rows will have null values filled in for the **timeOfDaySeconds** and the
 **shippingAddress.deliveryNotes** fields, and a false value filled in for the **transactions.isFlagged** field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types for top-level fields and nested dataclasses. With a `typing.NamedTuple` input such as `Purchase` (or when rebuilding a nested `typing.NamedTuple` field from a dataclass), map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
+{{< /paragraph >}}
 
 ##### **Removing fields from a schema**
 
+You can remove top-level or nested fields from a schema.
+
+{{< paragraph class="language-java">}}
 `DropFields` allows specific fields to be dropped from a schema. Input rows will have their schemas truncated, and any
 values for dropped fields will be removed from the output. Nested fields can also be dropped using the field selection
 syntax.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following snippet
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row`, or a dataclass for top-level fields and nested dataclasses; rebuilding a nested `typing.NamedTuple` field on a dataclass still requires a target `typing.NamedTuple` to preserve concrete field types). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(DropFields.fields("userId", "shippingAddress.streetAddress"));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_drop_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_drop_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in a copy of the input with those two fields and their corresponding values removed.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+The nested `ShippingAddressWithoutStreet` rebuilds `shipping_address` without its `street_address` field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+To drop a nested field as well, define a nested target struct that omits that field and use it as the field type in the outer target struct. For example, a `ShippingAddressWithoutStreet` struct without `StreetAddress` used as the `ShippingAddress` field type in `PurchaseWithoutUser` drops `shippingAddress.streetAddress` together with `userId`.
+{{< /paragraph >}}
 
 ##### **Renaming schema fields**
 
+You can rename fields in a schema without changing their values.
+
+{{< paragraph class="language-java">}}
 `RenameFields` allows specific fields in a schema to be renamed. The field values in input rows are left unchanged, only
 the schema is modified. This transform is often used to prepare records for output to a schema-aware sink, such as an
 RDBMS, to make sure that the `PCollection` schema field names match that of the output. It can also be used to rename
 fields generated by other transforms to make them more usable (similar to SELECT AS in SQL). Nested fields can also be
 renamed using the field-selection syntax.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following snippet
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(RenameFields.<PurchasePojo>create()
   .rename("userId", "userIdentifier")
-  .rename("shippingAddress.streetAddress", "shippingAddress.street"));
+  .rename("shippingAddress.streetAddress", "street"));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_rename_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_rename_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in the same set of unmodified input elements, however the schema on the PCollection has been changed to rename
 **userId** to **userIdentifier** and **shippingAddress.streetAddress** to **shippingAddress.street**.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+Nested fields can be renamed by defining a nested `typing.NamedTuple` with the new field names and rebuilding it inside the map function.
+{{< /paragraph >}}
 
 ##### **Converting between types**
 
+You can convert records between types that have equivalent schemas (automatically via `Convert` in Java, or by mapping elements explicitly in Python and Go).
+
+{{< paragraph class="language-java">}}
 As mentioned, Beam can automatically convert between different Java types, as long as those types have equivalent
 schemas. One way to do this is by using the `Convert` transform, as follows.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). Register the dataclass with `beam.coders.registry.register_row(...)` as well so its input uses `RowCoder`. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define the target struct and use `beam.ParDo` with a named function registered in `init()` to map one struct type to another. For example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<PurchaseBean> purchaseBeans = readPurchasesAsBeans();
@@ -4870,26 +4991,59 @@ PCollection<PurchasePojo> pojoPurchases =
     purchaseBeans.apply(Convert.to(PurchasePojo.class));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_convert >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_convert >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Beam will validate that the inferred schema for `PurchasePojo` matches that of the input `PCollection`, and will
 then cast to a `PCollection<PurchasePojo>`.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 Since the `Row` class can support any schema, any `PCollection` with schema can be cast to a `PCollection` of rows, as
 follows.
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<Row> purchaseRows = purchaseBeans.apply(Convert.toRows());
 {{< /highlight >}}
 
+{{< paragraph class="language-java">}}
 If the source type is a single-field schema, Convert will also convert to the type of the field if asked, effectively
-unboxing the row. For example, give a schema with a single INT64 field, the following will convert it to a
+unboxing the row. For example, given a schema with a single INT64 field, the following will convert it to a
 `PCollection<Long>`
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, extract a single field by mapping to that field and annotating the output type. For example, if
+`value_rows` is a `PCollection` of single-field rows:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+For a schema'd struct, a `beam.ParDo` that returns a single field extracts that field, for example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_extract_field >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_extract_field >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 In all cases, type checking is done at pipeline graph construction, and if the types do not match the schema then the
 pipeline will fail to launch.
+{{< /paragraph >}}
 
 #### 6.6.3. Schemas in ParDo
 

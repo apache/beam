@@ -90,6 +90,8 @@
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
+* (Java) IcebergIO reads and writes Iceberg v3 `geometry` and `geography` columns as `Geometry` and `Geography` fields, keeping each column's CRS and edge algorithm ([#42290](https://github.com/apache/beam/pull/42290)).
+* (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).
 * pgvector enrichment handler added (Python) ([#41713](https://github.com/apache/beam/issues/41713)). `PostgresVectorSearchEnrichmentHandler` runs vector similarity search (cosine, L2 or inner product) with optional filters on PostgreSQL, AlloyDB and Cloud SQL for PostgreSQL, and reads tables written by `PostgresVectorWriterConfig`.
 * (Python) Transforms built on `FileBasedSource` and `FileBasedSink`, such as `ReadFromText`, `WriteToText`, `ReadFromAvro` and `WriteToParquet`, now accept `os.PathLike[str]` objects such as `pathlib.Path` for local file paths. The pandas-based `ReadFromCsv`, `WriteToCsv`, `ReadFromJson` and `WriteToJson`, and the `ReadAllFrom*` and `ReadAllFrom*Continuously` transforms, still need strings ([#20580](https://github.com/apache/beam/issues/20580)).
 
@@ -119,6 +121,7 @@
 * (Python) `AfterAny` and `AfterAll` now finish after their first firing. A `GroupByKey` using one of them with a non-finishing subtrigger, outside `Repeatedly`, is now rejected as a trigger that may lose data; wrap it in `Repeatedly` or set `--allow_unsafe_triggers` ([#21262](https://github.com/apache/beam/issues/21262)).
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
 * (Python) File-based sinks such as `WriteToText` now fail at construction if `num_shards` is a boolean, negative or not an `int`. `None` is accepted and means 0, the default ([#40331](https://github.com/apache/beam/pull/40331)).
+* (Python) Schema and field options encoded via `option_to_runner_api`, `named_fields_to_schema`, `RowTypeConstraint.from_fields`, or `typing_to_runner_api` no longer accept `None` values per `schema.proto`; pass a boolean value (e.g. `(name, True)`) for flag options instead. `option_from_runner_api` now also raises `ValueError` for `Option` protos missing a `FieldType` (or with an empty `FieldType`) ([#42407](https://github.com/apache/beam/pull/42407)).
 
 ### Package upgrades
 
@@ -148,6 +151,7 @@
 
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
+* (Java) `SpannerIO.readChangeStream()` now replays an aborted metadata transaction immediately. Previously it resent the aborted commit for up to a minute, which stalled the pipeline and could fail it with `DEADLINE_EXCEEDED` ([#40937](https://github.com/apache/beam/pull/40937)).
 * (Python) `WriteToBigTable` now closes the Bigtable client it creates when the writer is torn down ([#42291](https://github.com/apache/beam/issues/42291)).
 * (Python) `beam pipe` treats `*`, `?` and `[` in the `--to` path literally: such an output was listed as "Wrote 0 files" and overwritten on a re-run, and unrelated files matching the pattern blocked the command ([#40891](https://github.com/apache/beam/issues/40891)).
 * (Python) Fixed `ReadFromBigQuery(method=DIRECT_READ)` creating the read session in the table's project instead of the pipeline's `--project`, which failed for tables in other projects such as public datasets ([#42246](https://github.com/apache/beam/issues/42246)).

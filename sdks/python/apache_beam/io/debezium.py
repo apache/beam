@@ -110,7 +110,8 @@ ReadFromDebeziumSchema = NamedTuple(
      ('host', str), ('port', str), ('max_number_of_records', Optional[int]),
      ('connection_properties', list[str]),
      ('start_offset', Optional[list[str]]),
-     ('offset_storage_path', Optional[str]), ('full_metadata', Optional[bool])])
+     ('offset_storage_path', Optional[str]), ('full_metadata', Optional[bool]),
+     ('schema_change_events', Optional[bool])])
 
 
 class ReadFromDebezium(PTransform):
@@ -135,7 +136,8 @@ class ReadFromDebezium(PTransform):
       start_offset=None,
       offset_storage_path=None,
       full_metadata=None,
-      expansion_service=None):
+      expansion_service=None,
+      schema_change_events=None):
     """
         Initializes a read operation from Debezium.
 
@@ -190,6 +192,24 @@ class ReadFromDebezium(PTransform):
                               ``metadata``. Defaults to False.
         :param expansion_service: The address (host:port)
                                   of the ExpansionService.
+        :param schema_change_events: when True, adds ``databaseName``,
+                                     ``schemaName``, ``ddl``, ``ts_ms`` and
+                                     ``tableChanges`` to the schema change
+                                     records that the MySQL, Oracle, SQL
+                                     Server and Db2 connectors emit,
+                                     including during the initial snapshot.
+                                     MySQL and Oracle emit one for each DDL
+                                     statement they capture. SQL Server and
+                                     Db2 only emit a CREATE or ALTER when a
+                                     table's CDC capture instance is added or
+                                     replaced, and never a DROP. They don't
+                                     capture the DDL statement, so their
+                                     ``ddl`` is None for snapshot records and
+                                     ``"N/A"`` for live changes. The records
+                                     keep ``metadata``, ``before`` and
+                                     ``after``. Debezium emits these records
+                                     unless ``include.schema.changes=false``.
+                                     Defaults to False.
     """
 
     self.params = ReadFromDebeziumSchema(
@@ -202,7 +222,8 @@ class ReadFromDebezium(PTransform):
         connection_properties=connection_properties,
         start_offset=start_offset,
         offset_storage_path=offset_storage_path,
-        full_metadata=full_metadata)
+        full_metadata=full_metadata,
+        schema_change_events=schema_change_events)
     self.expansion_service = expansion_service or default_io_expansion_service()
 
   def expand(self, pbegin):

@@ -19,6 +19,11 @@ on:
   schedule:
     - cron: '15 12 * * *'
   workflow_dispatch:
+    inputs:
+      REF:
+        description: 'Optional branch-cut tag to publish snapshot from (e.g. v2.79.0-RC00). Leave empty for master.'
+        required: false
+        default: ''
 
 # Setting explicit permissions for the action
 permissions:
@@ -50,8 +55,29 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam')
     steps:
+      - name: Resolve checkout ref
+        id: resolve_ref
+        env:
+          INPUT_REF: ${{ inputs.REF }}
+        run: |
+          if [[ -z "${INPUT_REF}" ]]; then
+            echo "ref=" >> "${GITHUB_OUTPUT}"
+          elif [[ "${INPUT_REF}" == "master" ]]; then
+            if [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
+              echo "ref=" >> "${GITHUB_OUTPUT}"
+            else
+              echo "ref=refs/heads/master" >> "${GITHUB_OUTPUT}"
+            fi
+          elif [[ "${INPUT_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-RC00$ ]]; then
+            echo "ref=refs/tags/${INPUT_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            SAFE_REF="${INPUT_REF//[$'\r\n']/ }"
+            printf "::error::Invalid REF '%s'. Expected 'master' (or empty) or a branch-cut tag matching 'vX.Y.Z-RC00'.\n" "${SAFE_REF}"
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
+          ref: ${{ steps.resolve_ref.outputs.ref }}
           persist-credentials: false
       - name: Setup repository
         uses: ./.github/actions/setup-action
