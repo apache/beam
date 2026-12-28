@@ -324,8 +324,8 @@ def load_config_from_yaml(config_path: str) -> Dict[str, Any]:
         sink = SinkCls(
             name=sink_name,
             description=sink_config["description"],
-            filter_methods=filter_methods,
-            excluded_principals=excluded_principals
+            filter_methods=[m.strip() for m in filter_methods],
+            excluded_principals=[p.strip() for p in excluded_principals]
         )
         c["sinks"].append(sink)
 

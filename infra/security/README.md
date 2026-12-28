@@ -77,7 +77,7 @@ To preview the weekly security report locally without sending email (no SMTP con
 python log_analyzer.py --config config.yml generate-report --dry-run
 ```
 
-To generate and send the weekly security report, set the five required SMTP environment variables (`SMTP_SERVER`, `SMTP_PORT`, `EMAIL_RECIPIENT`, `EMAIL_ADDRESS`, and `EMAIL_PASSWORD`) and omit `--dry-run` (missing or blank values raise a `ValueError`):
+To generate and send the weekly security report, set the five required SMTP environment variables (`SMTP_SERVER`, `SMTP_PORT`, `EMAIL_RECIPIENT`, `EMAIL_ADDRESS`, and `EMAIL_PASSWORD`) and omit `--dry-run` (missing or blank values raise a `ValueError` when at least one event is reported):
 
 ```bash
 python log_analyzer.py --config config.yml generate-report

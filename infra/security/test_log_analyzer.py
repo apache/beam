@@ -98,6 +98,28 @@ class LogAnalyzerTest(unittest.TestCase):
         self.assertEqual(cfg["sinks"][0].filter_methods, ["SetIamPolicy"])
         self.assertEqual(cfg["sinks"][0].excluded_principals, [])
 
+    def test_load_config_strips_filter_entries(self):
+        yaml_text = (
+            "project_id: test-proj\n"
+            "bucket_name: test-bucket\n"
+            "sinks:\n"
+            "  - name: padded\n"
+            "    description: desc\n"
+            "    filter_methods:\n"
+            "      - '  SetIamPolicy  '\n"
+            "    excluded_principals:\n"
+            "      - ' ci@example.com '\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:
+            tmp.write(yaml_text)
+            tmp_path = tmp.name
+        try:
+            cfg = log_analyzer.load_config_from_yaml(tmp_path)
+        finally:
+            os.unlink(tmp_path)
+        self.assertEqual(cfg["sinks"][0].filter_methods, ["SetIamPolicy"])
+        self.assertEqual(cfg["sinks"][0].excluded_principals, ["ci@example.com"])
+
     def test_load_config_rejects_invalid_filter_methods(self):
         for label, field in (
             ("null", "    filter_methods:\n"),
