@@ -424,6 +424,58 @@ public class BigQueryAvroUtilsTest {
     }
 
     {
+      // fixed (read-only sliced ByteBuffer)
+      byte[] full = new byte[] {0, 1, 2, 3, 4, 5, 6, 7};
+      ByteBuffer sliced = ByteBuffer.wrap(full, 2, 4).slice().asReadOnlyBuffer();
+      GenericRecord record =
+          new GenericRecordBuilder(avroSchema(f -> f.type().fixed("slice4").size(4).noDefault()))
+              .set("value", sliced)
+              .build();
+      TableRow expected =
+          new TableRow().set("value", BaseEncoding.base64().encode(new byte[] {2, 3, 4, 5}));
+      TableRow row = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+      assertEquals(expected, row);
+      assertEquals(expected, row.clone());
+    }
+
+    {
+      // fixed decimal (GenericData.Fixed)
+      LogicalType lt = LogicalTypes.decimal(38, 9);
+      Schema fixedDecimalSchema = lt.addToSchema(SchemaBuilder.fixed("decimal_fixed").size(16));
+      BigDecimal bd = new BigDecimal("123456789.123456789");
+      GenericData.Fixed fixed =
+          (GenericData.Fixed)
+              new Conversions.DecimalConversion().toFixed(bd, fixedDecimalSchema, lt);
+      GenericRecord record =
+          new GenericRecordBuilder(avroSchema(f -> f.type(fixedDecimalSchema).noDefault()))
+              .set("value", fixed)
+              .build();
+      TableRow expected = new TableRow().set("value", bd.toString());
+      TableRow row = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+      assertEquals(expected, row);
+      assertEquals(expected, row.clone());
+    }
+
+    {
+      // fixed decimal (ByteBuffer)
+      LogicalType lt = LogicalTypes.decimal(38, 9);
+      Schema fixedDecimalSchema = lt.addToSchema(SchemaBuilder.fixed("decimal_fixed").size(16));
+      BigDecimal bd = new BigDecimal("-98765.432100000");
+      ByteBuffer bytes = new Conversions.DecimalConversion().toBytes(bd, fixedDecimalSchema, lt);
+      GenericRecord record =
+          new GenericRecordBuilder(avroSchema(f -> f.type(fixedDecimalSchema).noDefault()))
+              .set("value", bytes)
+              .build();
+      TableRow expected = new TableRow().set("value", bd.toString());
+      TableRow row = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+      assertEquals(expected, row);
+      assertEquals(expected, row.clone());
+    }
+
+    {
       // null
       GenericRecord record =
           new GenericRecordBuilder(avroSchema(f -> f.type().optional().booleanType())).build();
@@ -838,6 +890,18 @@ public class BigQueryAvroUtilsTest {
       // decimal -> NUMERIC
       Schema decimalType =
           LogicalTypes.decimal(38, 9).addToSchema(SchemaBuilder.builder().bytesType());
+      Schema avroSchema = avroSchema(f -> f.type(decimalType).noDefault());
+      TableSchema expected = tableSchema(f -> f.setType("NUMERIC").setMode("REQUIRED"));
+      TableSchema expectedRaw = tableSchema(f -> f.setType("BYTES").setMode("REQUIRED"));
+
+      assertEquals(expected, BigQueryAvroUtils.fromGenericAvroSchema(avroSchema));
+      assertEquals(expectedRaw, BigQueryAvroUtils.fromGenericAvroSchema(avroSchema, false));
+    }
+
+    {
+      // fixed decimal -> NUMERIC
+      Schema decimalType =
+          LogicalTypes.decimal(38, 9).addToSchema(SchemaBuilder.fixed("decimal_fixed").size(16));
       Schema avroSchema = avroSchema(f -> f.type(decimalType).noDefault());
       TableSchema expected = tableSchema(f -> f.setType("NUMERIC").setMode("REQUIRED"));
       TableSchema expectedRaw = tableSchema(f -> f.setType("BYTES").setMode("REQUIRED"));
