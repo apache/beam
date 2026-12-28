@@ -17,9 +17,9 @@
  */
 package org.apache.beam.sdk.io.solace.read;
 
+import com.google.common.collect.Ordering;
 import java.io.Serializable;
 import org.apache.beam.sdk.transforms.SerializableFunction;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Ordering;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.joda.time.Instant;

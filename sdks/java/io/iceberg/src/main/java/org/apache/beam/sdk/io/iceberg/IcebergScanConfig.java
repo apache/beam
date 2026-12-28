@@ -17,16 +17,21 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Sets.newHashSet;
 import static org.apache.beam.sdk.io.iceberg.IcebergUtils.icebergSchemaToBeamSchema;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets.newHashSet;
 import static org.apache.iceberg.types.Type.TypeID.LONG;
 import static org.apache.iceberg.types.Type.TypeID.TIMESTAMP;
+import static org.apache.iceberg.types.Type.TypeID.TIMESTAMP_NANO;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.MoreObjects;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,10 +46,6 @@ import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StructLike;
@@ -454,6 +455,8 @@ public abstract class IcebergScanConfig implements Serializable {
           param,
           fieldsSpecified);
     }
+    // so a filter that can't be converted fails here and not on the workers
+    FilterUtils.convert(getFilterString(), table.schema());
 
     // TODO(#34168, ahmedabu98): fill these gaps for the existing batch source
     if (!getUseCdc()) {
@@ -564,7 +567,9 @@ public abstract class IcebergScanConfig implements Serializable {
           error("'watermark_column' needs to be a non-nullable column: %s"),
           watermarkColumn);
       checkArgument(
-          field.type().typeId() == TIMESTAMP || field.type().typeId() == LONG,
+          field.type().typeId() == TIMESTAMP
+              || field.type().typeId() == TIMESTAMP_NANO
+              || field.type().typeId() == LONG,
           error("'watermark_column' must be a timestamp-typed column, but '%s' has type %s"),
           watermarkColumn,
           field.type().typeId());

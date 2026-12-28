@@ -93,7 +93,7 @@ dependencies {
   implementation library.java.aws_java_sdk2_regions, excludeNetty
   implementation library.java.google_cloud_core
   implementation library.java.joda_time
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation library.java.slf4j_api
 
   gradleRun project(project.path)
@@ -131,6 +131,9 @@ def getLoadTestArgs = {
   Collections.addAll(loadTestArgsList as Collection<? super Collection>, loadTestArgs.split())
 
   if (isDataflowRunner) {
+    if (!loadTestArgs.contains("--usePublicIps")) {
+      loadTestArgsList.add("--usePublicIps=false")
+    }
     if (isDataflowRunnerV2) {
       loadTestArgsList.add("--experiments=beam_fn_api,use_unified_worker,use_runner_v2,shuffle_mode=service")
       def sdkContainerImage = project.findProperty('sdkContainerImage') ?: project(":runners:google-cloud-dataflow-java").dockerJavaImageName

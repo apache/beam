@@ -20,9 +20,12 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.spark.StreamingTest;
 import org.apache.beam.runners.spark.structuredstreaming.SparkSessionRule;
 import org.apache.beam.runners.spark.structuredstreaming.SparkStructuredStreamingPipelineOptions;
@@ -33,6 +36,11 @@ import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.Timer;
 import org.apache.beam.sdk.state.TimerSpec;
@@ -40,6 +48,7 @@ import org.apache.beam.sdk.state.TimerSpecs;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.Count;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
@@ -49,7 +58,7 @@ import org.apache.beam.sdk.transforms.windowing.SlidingWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
+import org.apache.beam.sdk.values.PCollectionList;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.After;
@@ -77,6 +86,9 @@ public class WindowedGroupByKeyStreamingTest implements Serializable {
   private static final String TAG_GLOBALLY = "globally-combine";
   private static final String TAG_EXPIRY = "gbk-expiry";
   private static final String TAG_MULTI_LEAF = "gbk-multi-leaf";
+  private static final String TAG_HOT_KEY = "hot-key-fanout";
+
+  private static final AtomicInteger FANOUT_CALLS = new AtomicInteger();
 
   @After
   public void tearDown() {
@@ -87,6 +99,7 @@ public class WindowedGroupByKeyStreamingTest implements Serializable {
     TestUnboundedSource.forget(TAG_GLOBALLY);
     TestUnboundedSource.forget(TAG_EXPIRY);
     TestUnboundedSource.forget(TAG_MULTI_LEAF);
+    TestUnboundedSource.forget(TAG_HOT_KEY);
   }
 
   private SparkStructuredStreamingPipelineOptions options(String tag) throws Exception {
@@ -237,9 +250,53 @@ public class WindowedGroupByKeyStreamingTest implements Serializable {
     }
   }
 
+  @Test
+  public void testHotKeyFanout() throws Exception {
+    FANOUT_CALLS.set(0);
+    String col = StreamingTestUtils.newCollectorId(TAG_HOT_KEY);
+    Pipeline p = Pipeline.create(options(TAG_HOT_KEY));
+    PCollectionList.of(p.apply("ReadA", Read.from(new TestUnboundedSource(TAG_HOT_KEY, 1, 6))))
+        .and(p.apply("ReadB", Read.from(new TestUnboundedSource(TAG_HOT_KEY, 1, 6))))
+        .apply(Flatten.pCollections())
+        .apply(ParDo.of(new ToKvFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+        .apply(
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.standardSeconds(2)))
+                .withAllowedLateness(
+                    Duration.standardSeconds(1), Window.ClosingBehavior.FIRE_ALWAYS)
+                .discardingFiredPanes())
+        .apply(
+            Combine.<String, Integer, Long>perKey(Count.combineFn())
+                .withHotKeyFanout(k -> FANOUT_CALLS.getAndIncrement() % 3 == 0 ? 0 : 3))
+        .apply(ParDo.of(new FormatPaneFn()))
+        .apply(ParDo.of(new StreamingTestUtils.CollectDoFn<>(col)));
+
+    PipelineResult result = StreamingTestUtils.run(p);
+    assertEquals(PipelineResult.State.DONE, result.getState());
+    assertEquals(
+        ImmutableSet.of(
+            TestUnboundedSource.BASE_MILLIS + "=4#0",
+            TestUnboundedSource.BASE_MILLIS + "=0#1",
+            (TestUnboundedSource.BASE_MILLIS + 2000) + "=4#0",
+            (TestUnboundedSource.BASE_MILLIS + 2000) + "=0#1",
+            (TestUnboundedSource.BASE_MILLIS + 4000) + "=4#0"),
+        StreamingTestUtils.collected(col));
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(MetricNameFilter.named(ToKvFn.class, "seen"))
+                    .build());
+    assertEquals(12L, (long) Iterables.getOnlyElement(metrics.getCounters()).getAttempted());
+  }
+
   private static final class ToKvFn extends DoFn<String, KV<String, Integer>> {
+    private final Counter seen = Metrics.counter(ToKvFn.class, "seen");
+
     @ProcessElement
     public void process(@Element String el, OutputReceiver<KV<String, Integer>> out) {
+      seen.inc();
       out.output(KV.of("k", TestUnboundedSource.indexOf(el)));
     }
   }
@@ -268,6 +325,14 @@ public class WindowedGroupByKeyStreamingTest implements Serializable {
         @Element KV<String, Long> el, IntervalWindow w, PaneInfo pane, OutputReceiver<String> out) {
       out.output(
           w.start().getMillis() + ":" + el.getKey() + "=" + el.getValue() + ":" + pane.getTiming());
+    }
+  }
+
+  private static final class FormatPaneFn extends DoFn<KV<String, Long>, String> {
+    @ProcessElement
+    public void process(
+        @Element KV<String, Long> el, IntervalWindow w, PaneInfo pane, OutputReceiver<String> out) {
+      out.output(w.start().getMillis() + "=" + el.getValue() + "#" + pane.getIndex());
     }
   }
 

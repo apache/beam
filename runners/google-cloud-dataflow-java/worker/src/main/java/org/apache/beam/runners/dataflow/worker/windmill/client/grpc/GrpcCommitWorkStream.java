@@ -17,9 +17,11 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.EvictingQueue;
 import java.io.PrintWriter;
 import java.time.Duration;
 import java.util.HashMap;
@@ -48,8 +50,6 @@ import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.EvictingQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -153,7 +153,10 @@ final class GrpcCommitWorkStream
     try (Batcher resendBatcher = new Batcher()) {
       for (Map.Entry<Long, StreamAndRequest> entry : pending.entrySet()) {
         CommitWorkPhysicalStreamHandler requestHandler = entry.getValue().handler;
-        checkState(requestHandler != currentPhysicalStream);
+        if (requestHandler == currentPhysicalStream) {
+          checkState(!isNewStream, "Found request on newly created currentPhysicalStream.");
+          continue;
+        }
         if (requestHandler != null && closingPhysicalStreams.contains(requestHandler)) {
           LOG.debug(
               "Not resending request that is active on background half-closing physical stream.");

@@ -17,10 +17,11 @@
  */
 package org.apache.beam.sdk.io.mongodb;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.io.mongodb.FindQuery.bson2BsonDocument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.mongodb.BasicDBObject;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoBulkWriteException;
@@ -64,7 +65,6 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -731,7 +731,11 @@ public class MongoDbIO {
       BsonDocument bucketAuto = new BsonDocument("$bucketAuto", bucketAutoConfig);
       List<BsonDocument> aggregates = new ArrayList<>();
       aggregates.add(bucketAuto);
-      AggregateIterable<Document> buckets = mongoCollection.aggregate(aggregates);
+      // $bucketAuto sorts every document in the collection, and MongoDB caps an in-memory sort at
+      // 100 MB. Servers older than 6.0 fail past that cap with "Sort exceeded memory limit" unless
+      // the request allows spilling the sort to disk
+      AggregateIterable<Document> buckets =
+          mongoCollection.aggregate(aggregates).allowDiskUse(true);
 
       for (Document bucket : buckets) {
         Document filter = new Document();

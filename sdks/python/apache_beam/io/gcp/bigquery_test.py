@@ -796,6 +796,32 @@ class TestReadFromBigQuery(unittest.TestCase):
         'projects/project/datasets/catalog.namespace/tables/table')
 
   @parameterized.expand([
+      param(argv=['--project=billing'], expected_parent='projects/billing'),
+      param(argv=[], expected_parent='projects/data'),
+  ])
+  def test_direct_read_bills_the_pipeline_project(self, argv, expected_parent):
+    class DummyTable:
+      numBytes = 5
+
+    with mock.patch.object(BigQueryWrapper, '_bigquery_client'), \
+        mock.patch.object(BigQueryWrapper, 'get_table',
+                          return_value=DummyTable()), \
+        mock.patch.object(bq_storage.BigQueryReadClient,
+                          'create_read_session') as mock_create_session:
+      mock_create_session.return_value = mock.Mock(streams=[])
+      source = beam_bq._CustomBigQueryStorageSource(
+          method=ReadFromBigQuery.Method.DIRECT_READ,
+          table='data:dataset.table',
+          pipeline_options=PipelineOptions(argv))
+      self.assertEqual(list(source.split(desired_bundle_size=1 << 20)), [])
+
+    _, kwargs = mock_create_session.call_args
+    self.assertEqual(kwargs['parent'], expected_parent)
+    self.assertEqual(
+        kwargs['read_session'].table,
+        'projects/data/datasets/dataset/tables/table')
+
+  @parameterized.expand([
       # A table without storage statistics has an unknown size, not a size
       # of zero.
       param(num_bytes=None, expected_size=None),
@@ -1430,13 +1456,16 @@ class TestWriteToBigQuery(unittest.TestCase):
     # Used for testing value provider parameters.
     schema = value_provider.StaticValueProvider(str, '"a:str"')
 
+    labels = {'environment': 'test'}
     original = WriteToBigQuery(
         table=lambda _, side_input: side_input['table'],
         table_side_inputs=(table_record_pcv, ),
         schema=schema,
+        bigquery_job_labels=labels,
         schema_update_options=[
             beam_bq.BigQuerySchemaUpdateOption.ALLOW_FIELD_ADDITION
         ])
+    labels['environment'] = 'changed'
 
     # pylint: disable=expression-not-assigned
     p | beam.Create([]) | 'MyWriteToBigQuery' >> original
@@ -1480,6 +1509,34 @@ class TestWriteToBigQuery(unittest.TestCase):
         original_side_input_data.view_fn, deserialized_side_input_data.view_fn)
     self.assertEqual(
         original.schema_update_options, deserialized.schema_update_options)
+    self.assertEqual({'environment': 'test'}, deserialized.bigquery_job_labels)
+
+  def test_invalid_bigquery_job_labels(self):
+    for labels in ('env=test', [], [('env', 'test')], {1: 'test'}, {'env': 1}):
+      with self.subTest(labels=labels):
+        with self.assertRaisesRegex(ValueError, 'bigquery_job_labels'):
+          WriteToBigQuery(table='dataset.table', bigquery_job_labels=labels)
+
+  @parameterized.expand([
+      (WriteToBigQuery.Method.STREAMING_INSERTS, False),
+      (WriteToBigQuery.Method.STORAGE_WRITE_API, False),
+      (WriteToBigQuery.Method.DEFAULT, True),
+  ])
+  def test_bigquery_job_labels_require_file_loads(self, method, streaming):
+    p = TestPipeline(options=StandardOptions(streaming=streaming))
+    with self.assertRaisesRegex(ValueError, 'FILE_LOADS'):
+      _ = p | beam.Create([]) | WriteToBigQuery(
+          table='project:dataset.table',
+          method=method,
+          bigquery_job_labels={'environment': 'test'})
+
+  def test_empty_bigquery_job_labels_allow_streaming_inserts(self):
+    p = TestPipeline()
+    result = p | beam.Create([]) | WriteToBigQuery(
+        table='project:dataset.table',
+        method=WriteToBigQuery.Method.STREAMING_INSERTS,
+        bigquery_job_labels={})
+    self.assertIsInstance(result.failed_rows, beam.pvalue.PCollection)
 
   def test_schema_update_options_added_to_file_load_parameters(self):
     additional_bq_parameters = {'timePartitioning': {'type': 'DAY'}}

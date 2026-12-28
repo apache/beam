@@ -23,20 +23,26 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.StreamUtils;
 import org.apache.beam.sdk.values.KV;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -214,5 +220,50 @@ public class LengthPrefixCoderTest {
     // Next encode reuses the pooled buffer; stale bytes from the failed encode must not leak.
     byte[] encoded = CoderUtils.encodeToByteArray(coder, "ok");
     assertEquals("stale-prefix-ok", CoderUtils.decodeFromByteArray(coder, encoded));
+  }
+
+  @Test
+  public void testConcurrentEncodeAcrossManyThreadsBoundsPool() throws Exception {
+    final int numThreads = 64;
+    final int iterationsPerThread = 200;
+    LengthPrefixCoder<KV<String, Long>> coder =
+        LengthPrefixCoder.of(
+            KvCoder.of(
+                LengthPrefixCoder.of(StringUtf8Coder.of()),
+                LengthPrefixCoder.of(BigEndianLongCoder.of())));
+
+    ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+    CountDownLatch ready = new CountDownLatch(numThreads);
+    CountDownLatch start = new CountDownLatch(1);
+    try {
+      List<Future<Void>> futures = new ArrayList<>(numThreads);
+      for (int t = 0; t < numThreads; t++) {
+        final int threadId = t;
+        futures.add(
+            executor.submit(
+                (Callable<Void>)
+                    () -> {
+                      ready.countDown();
+                      start.await();
+                      for (int i = 0; i < iterationsPerThread; i++) {
+                        KV<String, Long> expected =
+                            KV.of("thread-" + threadId + "-iter-" + i, (long) threadId * 1000 + i);
+                        byte[] encoded = CoderUtils.encodeToByteArray(coder, expected);
+                        assertEquals(expected, CoderUtils.decodeFromByteArray(coder, encoded));
+                      }
+                      return null;
+                    }));
+      }
+      ready.await();
+      start.countDown();
+      for (Future<Void> f : futures) {
+        f.get();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+
+    assertTrue(
+        LengthPrefixCoder.BUFFER_POOL.pooledCount() <= LengthPrefixCoder.BUFFER_POOL.slotCount());
   }
 }

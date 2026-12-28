@@ -18,6 +18,7 @@
 package org.apache.beam.io.requestresponse;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.CaseFormat;
 import java.io.Serializable;
 import java.util.Arrays;
 import org.apache.beam.sdk.metrics.Counter;
@@ -25,7 +26,6 @@ import org.apache.beam.sdk.metrics.Metric;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.util.BackOff;
 import org.apache.beam.sdk.util.Sleeper;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.CaseFormat;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**

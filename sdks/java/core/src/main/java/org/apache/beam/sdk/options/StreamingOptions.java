@@ -17,10 +17,10 @@
  */
 package org.apache.beam.sdk.options;
 
+import com.google.common.collect.Comparators;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Comparators;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** Options used to configure streaming. */

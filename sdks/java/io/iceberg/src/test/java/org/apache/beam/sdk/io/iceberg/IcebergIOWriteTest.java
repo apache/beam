@@ -29,6 +29,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import java.io.Serializable;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -49,7 +53,11 @@ import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
@@ -69,10 +77,6 @@ import org.apache.beam.sdk.values.PCollectionList;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 import org.apache.commons.compress.utils.Lists;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogUtil;
@@ -98,6 +102,8 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.EdgeAlgorithm;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.StructLikeSet;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
@@ -490,6 +496,8 @@ public class IcebergIOWriteTest implements Serializable {
             .addNullableInt32Field("num")
             .addLogicalTypeField("ts", SqlTypes.DATETIME)
             .addByteArrayField("bin")
+            .addLogicalTypeField("ts_ns", Timestamp.NANOS)
+            .addLogicalTypeField("local_ns", DateTime.NANOS)
             .build();
     org.apache.iceberg.Schema icebergSchema = IcebergUtils.beamSchemaToIcebergSchema(schema);
     Table table =
@@ -502,17 +510,23 @@ public class IcebergIOWriteTest implements Serializable {
                 .identity("num")
                 .identity("ts")
                 .identity("bin")
-                .build());
+                .identity("ts_ns")
+                .hour("local_ns")
+                .bucket("local_ns", 4)
+                .build(),
+            ImmutableMap.of("format-version", "3"));
 
     LocalDate date = LocalDate.of(2024, 3, 1);
     LocalDateTime ts = LocalDateTime.of(2024, 3, 1, 5, 0);
     byte[] bin = {1, 2, 3};
+    java.time.Instant tsNs = java.time.Instant.parse("2024-03-01T05:00:00.123456789Z");
+    LocalDateTime localNs = LocalDateTime.parse("2024-03-01T05:00:00.123456789");
     List<Row> rows =
         ImmutableList.of(
-            Row.withSchema(schema).addValues(date, "a b/c", 5, ts, bin).build(),
-            Row.withSchema(schema).addValues(date, null, null, ts, bin).build(),
+            Row.withSchema(schema).addValues(date, "a b/c", 5, ts, bin, tsNs, localNs).build(),
+            Row.withSchema(schema).addValues(date, null, null, ts, bin, tsNs, localNs).build(),
             // has the same partition path as the null string above
-            Row.withSchema(schema).addValues(date, "null", null, ts, bin).build());
+            Row.withSchema(schema).addValues(date, "null", null, ts, bin, tsNs, localNs).build());
 
     Map<String, String> catalogProps =
         ImmutableMap.<String, String>builder()
@@ -544,6 +558,53 @@ public class IcebergIOWriteTest implements Serializable {
       tasks.forEach(task -> written.add(task.file().partition()));
     }
     assertEquals(expected, written);
+  }
+
+  /** A created table keeps each geo type's CRS, and geo values reach Parquet, also nested. */
+  @Test
+  public void testGeoTypes() {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Schema schema =
+        Schema.builder()
+            .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("place", Geography.of("EPSG:4326", Geography.EdgeAlgorithm.KARNEY))
+            .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
+            .addMapField(
+                "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
+            .build();
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+    Row row =
+        Row.withSchema(schema)
+            .addValues(point, other, Arrays.asList(point, other), ImmutableMap.of("a", other))
+            .build();
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    "table-default.format-version",
+                    "3"))
+            .build();
+
+    testPipeline
+        .apply(Create.of(row).withRowSchema(schema))
+        .apply(writeTransform(catalog, tableId));
+    testPipeline.run().waitUntilFinish();
+
+    Table table = warehouse.loadTable(tableId);
+    assertEquals(Types.GeometryType.of("EPSG:3857"), table.schema().findType("shape"));
+    assertEquals(
+        Types.GeographyType.of("EPSG:4326", EdgeAlgorithm.KARNEY),
+        table.schema().findType("place"));
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(table).build()),
+        Matchers.contains(beamRowToIcebergRecord(table.schema(), row)));
   }
 
   @Test

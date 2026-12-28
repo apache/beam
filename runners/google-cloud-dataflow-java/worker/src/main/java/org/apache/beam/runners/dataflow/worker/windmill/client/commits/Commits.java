@@ -17,9 +17,9 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.commits;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.beam.runners.dataflow.worker.streaming.WeightedSemaphore;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 
 /** Utility class for commits. */
 @Internal

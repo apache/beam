@@ -97,4 +97,18 @@ public interface Catalog {
    * Returns all the {@link TableProvider}s available to this {@link Catalog}, organized by type.
    */
   Map<String, TableProvider> tableProviders();
+
+  /**
+   * Returns the {@link Procedure} with this name in this namespace, or null if this catalog does
+   * not provide it. By default, a catalog provides no procedures.
+   *
+   * <p>The namespace is the part of a {@code CALL} statement's procedure name before the procedure
+   * itself, as written (e.g. {@code system} in {@code CALL my_catalog.system.add_files(...)}), or
+   * null if the statement doesn't give one. Each catalog decides which namespaces hold its
+   * procedures. Procedure names resolve case-insensitively, so implementations always receive a
+   * lowercase name.
+   */
+  default @Nullable Procedure loadProcedure(@Nullable String namespace, String name) {
+    return null;
+  }
 }

@@ -17,7 +17,7 @@
 --region=us-central1
 --machine_type=n1-standard-2
 --num_workers=20
---max_num_workers=250
+--max_num_workers=32
 --timeout_ms=600000
 --disk_size_gb=50
 --autoscaling_algorithm=THROUGHPUT_BASED
@@ -29,7 +29,7 @@
 --metrics_table=torch_sentiment_distilbert_base_uncased
 --input_options={}
 --influx_measurement=torch_sentiment_distilbert_base_uncased
---device=CPU
+--device=GPU
 --input_file=gs://apache-beam-ml/testing/inputs/sentences_50k.txt
 --runner=DataflowRunner
 --sdk_location=container

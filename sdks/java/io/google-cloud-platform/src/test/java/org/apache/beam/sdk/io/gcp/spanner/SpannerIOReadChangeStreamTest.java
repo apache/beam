@@ -44,6 +44,7 @@ import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.cloud.spanner.ReadOnlyTransaction;
 import com.google.cloud.spanner.ResultSet;
 import com.google.cloud.spanner.Statement;
+import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -57,7 +58,6 @@ import org.apache.beam.sdk.io.gcp.spanner.changestreams.dao.PartitionMetadataTab
 import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.util.SerializableUtils;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.joda.time.Duration;
 import org.junit.Before;
 import org.junit.Rule;
@@ -212,7 +212,7 @@ public class SpannerIOReadChangeStreamTest {
               .setMaxRpcTimeout(org.threeten.bp.Duration.ofMinutes(5))
               .build();
       assertEquals(expectedRetryableCodes, changeStreamSpannerConfig.getRetryableCodes());
-      assertEquals(expectedRetryableCodes, metadataSpannerConfig.getRetryableCodes());
+      assertEquals(ImmutableSet.of(Code.UNAVAILABLE), metadataSpannerConfig.getRetryableCodes());
       assertEquals(
           expectedRetrySettings, changeStreamSpannerConfig.getExecuteStreamingSqlRetrySettings());
       assertEquals(
@@ -416,8 +416,13 @@ public class SpannerIOReadChangeStreamTest {
       SpannerIO.ReadChangeStream sameConfig = reader();
       sameConfig =
           sameConfig.withSpannerConfig(
-              sameConfig.getSpannerConfig().withCommitDeadline(Duration.standardSeconds(60)));
-      assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+              sameConfig
+                  .getSpannerConfig()
+                  .withCommitDeadline(Duration.standardSeconds(60))
+                  .withRetryableCodes(ImmutableSet.of(Code.UNAVAILABLE)));
+      SpannerConfig sharedMetadata =
+          assertRouting(sameConfig, TEST_PROJECT, TEST_INSTANCE, TEST_DATABASE);
+      assertEquals(sameConfig.buildChangeStreamSpannerConfig(), sharedMetadata);
       assertRouting(
           reader().withMetadataDatabase(TEST_METADATA_DATABASE),
           TEST_PROJECT,

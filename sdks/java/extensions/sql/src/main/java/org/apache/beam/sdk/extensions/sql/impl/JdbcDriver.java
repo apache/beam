@@ -44,7 +44,6 @@ import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelOptPlan
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelOptRule;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.plan.RelTraitDef;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.prepare.CalciteCatalogReader;
-import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.prepare.CalcitePrepareImpl;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.RelCollationTraitDef;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.rel.rules.CoreRules;
 import org.apache.beam.vendor.calcite.v1_40_0.org.apache.calcite.runtime.CalciteException;
@@ -116,11 +115,11 @@ public class JdbcDriver extends Driver {
   /**
    * Prepares statements the way Calcite does, but runs {@link MetadataColumnResolver} on each one
    * between parsing and validation, as {@link CalciteQueryPlanner} does for statements outside
-   * JDBC.
+   * JDBC, and returns a {@code CALL} statement's rows (see {@link BeamCalcitePrepare}).
    */
   @Override
   public CalcitePrepare createPrepare() {
-    return new CalcitePrepareImpl() {
+    return new BeamCalcitePrepare() {
       @Override
       public <T> CalciteSignature<T> prepareSql(
           Context context, Query<T> query, Type elementType, long maxRowCount) {

@@ -28,6 +28,7 @@ import os
 import sys
 import tempfile
 import time
+import typing
 import unittest
 import uuid
 
@@ -64,6 +65,7 @@ from apache_beam.transforms.trigger import AfterWatermark
 from apache_beam.transforms.trigger import Repeatedly
 from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import TimestampedValue
+from apache_beam.typehints import schemas
 from apache_beam.utils.windowed_value import WindowedValue
 
 # Protect against environments where apitools library is not available.
@@ -1419,6 +1421,103 @@ class PTransformTest(unittest.TestCase):
       assert_that(lengths, equal_to([1, 2, 3]))
 
 
+class LogicalTypeTest(unittest.TestCase):
+  """Tests for the logical type examples in the programming guide."""
+  def setUp(self):
+    # Registering a logical type changes a process-wide registry, so give each
+    # test its own copy.
+    self._logical_types = schemas.LogicalType._known_logical_types
+    schemas.LogicalType._known_logical_types = self._logical_types.copy()
+
+  def tearDown(self):
+    schemas.LogicalType._known_logical_types = self._logical_types
+
+  def test_timestamp_nanos_logical_type(self):
+    # For pickling.
+    global Event  # pylint: disable=global-variable-not-assigned
+
+    # [START schema_logical_type]
+    import typing
+
+    import numpy as np
+
+    from apache_beam.typehints.schemas import LogicalType
+    from apache_beam.typehints.schemas import NoArgumentLogicalType
+
+    # The underlying schema type used to represent the logical type.
+    class TimestampNanosRepresentation(typing.NamedTuple):
+      seconds: np.int64
+      nanos: np.int32
+
+    # A logical type that uses NumPy's datetime64 as its language type.
+    @LogicalType.register_logical_type
+    class TimestampNanos(NoArgumentLogicalType[np.datetime64,
+                                               TimestampNanosRepresentation]):
+      @classmethod
+      def urn(cls):
+        # A unique identifier for this logical type.
+        return 'example:logical_type:timestamp_nanos:v1'
+
+      @classmethod
+      def language_type(cls):
+        return np.datetime64
+
+      @classmethod
+      def representation_type(cls):
+        return TimestampNanosRepresentation
+
+      # Convert a datetime64 to the underlying representation. Called by Beam
+      # when necessary.
+      def to_representation_type(self, value):
+        nanos_since_epoch = int(value.astype('datetime64[ns]').astype(np.int64))
+        seconds, nanos = divmod(nanos_since_epoch, 10**9)
+        return TimestampNanosRepresentation(seconds, nanos)
+
+      # Convert the underlying representation to a datetime64. Called by Beam
+      # when necessary.
+      def to_language_type(self, value):
+        return np.datetime64(value.seconds * 10**9 + value.nanos, 'ns')
+
+    # [END schema_logical_type]
+
+    # [START schema_logical_type_use]
+    class Event(typing.NamedTuple):
+      name: str
+      # Schema inference uses the TimestampNanos logical type for this field.
+      time: np.datetime64
+
+    # Encode Event elements as schema rows.
+    beam.coders.registry.register_row(Event)
+    # [END schema_logical_type_use]
+
+    schema = schemas.schema_from_element_type(Event)
+    self.assertEqual(
+        schema.fields[1].type.logical_type.urn, TimestampNanos.urn())
+
+    events = [
+        Event('a', np.datetime64('2026-01-02T03:04:05.123456789', 'ns')),
+        Event('b', np.datetime64('1969-12-31T23:59:59.999999999', 'ns')),
+    ]
+    coder = coders.RowCoder(schema)
+    for event in events:
+      self.assertEqual(event, coder.decode(coder.encode(event)))
+
+    def to_event(name, time):
+      return Event(name, np.datetime64(time, 'ns'))
+
+    expected = [('a', '2026-01-02T03:04:05.123456789'),
+                ('b', '1969-12-31T23:59:59.999999999')]
+    with TestPipeline() as p:
+      times = (
+          p
+          | beam.Create(expected)
+          | beam.MapTuple(to_event).with_output_types(Event)
+          # Reshuffle so that the events are encoded with the schema's coder.
+          | beam.Reshuffle()
+          | beam.Map(lambda event: (event.name, str(event.time))))
+      assert_that(times, equal_to(expected))
+
+
 class SlowlyChangingSideInputsTest(unittest.TestCase):
   """Tests for PTransform."""
   def test_side_input_slow_update(self):
@@ -1520,6 +1619,202 @@ class ValueProviderInfoTest(unittest.TestCase):
         any(expected_log_message in log for log in log_capture.output),
         f"Expected log message '{expected_log_message}' not found in logs: "
         f"{log_capture.output}")
+
+
+class SingleFieldRow(typing.NamedTuple):
+  value: int
+
+
+class SchemaTransformsTest(unittest.TestCase):
+  """Tests for the schema transform snippets in Section 6.6.2."""
+  def assert_row_coder(self, pcoll):
+    self.assertIsInstance(
+        beam.coders.registry.get_coder(pcoll.element_type),
+        beam.coders.RowCoder)
+
+  def test_schema_filter(self):
+    germany = snippets.ShippingAddress('s', 'c', None, 'de', '1')
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase('u1', 1, germany, 2500, []),
+          snippets.Purchase('u2', 2, germany, 100, []),
+          snippets.Purchase(
+              'u3',
+              3,
+              snippets.ShippingAddress('s', 'c', None, 'us', '1'),
+              3000, []),
+          snippets.Purchase('u4', 4, germany, 2000, []),
+      ])
+      filtered = snippets.schema_filter(purchases)
+      self.assertIs(filtered.element_type, snippets.Purchase)
+      self.assert_row_coder(filtered)
+      assert_that(
+          filtered, equal_to([snippets.Purchase('u1', 1, germany, 2500, [])]))
+
+  def test_schema_add_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 70.0)]
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase('u1', 1, address, 7000, transactions),
+          snippets.Purchase('u2', 2, address, 5000, transactions),
+      ])
+      augmented = snippets.schema_add_fields(purchases)
+      self.assertIs(augmented.element_type, snippets.PurchaseWithCurrency)
+      self.assert_row_coder(augmented)
+      self.assertEqual(
+          typing.get_type_hints(snippets.PurchaseWithCurrency),
+          {
+              'user_id': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+              'currency': str,
+              'is_high_value': bool,
+          })
+      assert_that(
+          augmented,
+          equal_to([
+              snippets.PurchaseWithCurrency(
+                  'u1', 1, address, 7000, transactions, 'USD', True),
+              snippets.PurchaseWithCurrency(
+                  'u2', 2, address, 5000, transactions, 'USD', False),
+          ]))
+
+  def test_schema_drop_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase('u1', 7, address, 2500, transactions),
+      ])
+      dropped = snippets.schema_drop_fields(purchases)
+      self.assertIs(dropped.element_type, snippets.PurchaseWithoutUser)
+      self.assert_row_coder(dropped)
+      self.assertEqual(
+          typing.get_type_hints(snippets.PurchaseWithoutUser),
+          {
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddressWithoutStreet,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
+      self.assertNotIn(
+          'street_address',
+          typing.get_type_hints(snippets.ShippingAddressWithoutStreet))
+      assert_that(
+          dropped,
+          equal_to([
+              snippets.PurchaseWithoutUser(
+                  7,
+                  snippets.ShippingAddressWithoutStreet(
+                      'c', 'BY', 'de', '80331'),
+                  2500,
+                  transactions),
+          ]))
+
+  def test_schema_rename_fields(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
+    with TestPipeline() as p:
+      purchases = p | beam.Create([
+          snippets.Purchase('u1', 7, address, 2500, transactions),
+      ])
+      renamed = snippets.schema_rename_fields(purchases)
+      self.assertIs(renamed.element_type, snippets.RenamedPurchase)
+      self.assert_row_coder(renamed)
+      self.assertEqual(
+          typing.get_type_hints(snippets.RenamedPurchase),
+          {
+              'user_identifier': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
+      assert_that(
+          renamed,
+          equal_to([
+              snippets.RenamedPurchase('u1', 7, address, 2500, transactions),
+          ]))
+
+  def test_schema_convert(self):
+    address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
+    transactions = [snippets.Transaction('bank', 25.0)]
+    with TestPipeline() as p:
+      purchases = p | 'CreatePurchases' >> beam.Create(
+          [snippets.Purchase('u1', 7, address, 2500, transactions)])
+      purchase_dataclasses = p | 'CreateRecords' >> beam.Create(
+          [snippets.PurchaseRecord('u1', 7, address, 2500, transactions)])
+      self.assertIs(purchase_dataclasses.element_type, snippets.PurchaseRecord)
+      self.assert_row_coder(purchase_dataclasses)
+      converted_purchases, purchase_rows = snippets.schema_convert(
+          purchases, purchase_dataclasses)
+      self.assertIs(
+          converted_purchases.element_type, snippets.ConvertedPurchase)
+      self.assert_row_coder(converted_purchases)
+      self.assertEqual(
+          typing.get_type_hints(snippets.ConvertedPurchase),
+          {
+              'user_id': str,
+              'item_id': int,
+              'shipping_address': snippets.ShippingAddress,
+              'cost_cents': int,
+              'transactions': typing.Sequence[snippets.Transaction],
+          })
+      self.assert_row_coder(purchase_rows)
+      row_fields = dict(purchase_rows.element_type._fields)
+      self.assertIs(row_fields['user_id'], str)
+      self.assertIs(row_fields['item_id'], int)
+      self.assertIs(row_fields['cost_cents'], int)
+      self.assertIs(row_fields['transactions'].inner_type, snippets.Transaction)
+      address_fields = dict(row_fields['shipping_address']._fields)
+      self.assertIs(address_fields['street_address'], str)
+      self.assertIs(address_fields['city'], str)
+      self.assertEqual(address_fields['state'], typing.Optional[str])
+      self.assertIs(address_fields['country'], str)
+      self.assertIs(address_fields['postal_code'], str)
+      assert_that(
+          converted_purchases,
+          equal_to([
+              snippets.ConvertedPurchase('u1', 7, address, 2500, transactions),
+          ]))
+      assert_that(
+          purchase_rows | beam.Reshuffle() | beam.Map(
+              lambda row: (
+                  row.user_id,
+                  row.item_id,
+                  row.shipping_address.street_address,
+                  row.shipping_address.city,
+                  row.shipping_address.state,
+                  row.shipping_address.country,
+                  row.shipping_address.postal_code,
+                  row.cost_cents,
+                  [(t.bank, t.purchase_amount) for t in row.transactions], )),
+          equal_to([(
+              'u1',
+              7,
+              's',
+              'c',
+              'BY',
+              'de',
+              '80331',
+              2500,
+              [('bank', 25.0)],
+          )]))
+
+  def test_schema_extract_field(self):
+    with TestPipeline() as p:
+      value_rows = p | beam.Create([beam.Row(value=41), beam.Row(value=42)])
+      longs = snippets.schema_extract_field(value_rows)
+      self.assertIs(longs.element_type, int)
+      assert_that(longs, equal_to([41, 42]))
+    with TestPipeline() as p:
+      named_rows = p | beam.Create([SingleFieldRow(41), SingleFieldRow(42)])
+      longs = snippets.schema_extract_field(named_rows)
+      self.assertIs(longs.element_type, int)
+      assert_that(longs, equal_to([41, 42]))
 
 
 if __name__ == '__main__':

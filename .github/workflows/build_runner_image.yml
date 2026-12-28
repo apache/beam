@@ -24,7 +24,7 @@ on:
     paths: ['.github/gh-actions-self-hosted-runners/arc/images/**','.github/workflows/build_runner_image.yml']
   pull_request:
     branches: ['master']
-    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**']
+    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**', '.github/workflows/build_runner_image.yml']
   workflow_dispatch:
 env:
   docker_registry: us-central1-docker.pkg.dev
@@ -46,6 +46,8 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         persist-credentials: false
+    - name: Run release-job-guard unit tests
+      run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
     - name: GCloud Docker credential helper
       run: |
         gcloud auth configure-docker ${{env.docker_registry}}
@@ -69,3 +71,18 @@ jobs:
         tags: |
           ${{env.docker_registry}}/${{env.docker_repo}}:latest
           ${{env.docker_registry}}/${{env.docker_repo}}:${{ github.sha }}
+    - name: Print pinned image reference
+      if: github.ref == 'refs/heads/master'
+      env:
+        IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
+        IMAGE_COMMIT: ${{ github.sha }}
+      run: |
+        if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
+          exit 1
+        fi
+        {
+          echo "Pinned image reference for \`release-runner-2404\`:"
+          echo ""
+          echo "\`${docker_registry}/${docker_repo}@${IMAGE_DIGEST}\` (commit \`${IMAGE_COMMIT}\`)"
+        } >> "$GITHUB_STEP_SUMMARY"

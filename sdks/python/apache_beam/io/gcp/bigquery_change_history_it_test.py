@@ -172,7 +172,7 @@ class CleanupTempTablesFnTest(BigQueryChangeHistoryIntegrationBase):
   """Integration tests for _CleanupTempTablesFn against real BigQuery."""
   @pytest.mark.it_postcommit
   def test_single_complete_signal_deletes_table(self):
-    """A single signal with streams_read == total deletes the temp table."""
+    """Signals for every stream index delete the temp table."""
     table_id = f'cleanup_test_{secrets.token_hex(4)}'
     table_ref = self._create_temp_table_with_data(
         table_id, [{
@@ -180,11 +180,11 @@ class CleanupTempTablesFnTest(BigQueryChangeHistoryIntegrationBase):
         }])
     table_key = bigquery_tools.get_hashable_destination(table_ref)
 
-    # Feed cleanup signal: all 5 streams read out of 5
+    # Feed one cleanup signal per stream: indices 0..4 of 5
     with beam.Pipeline(argv=self.args) as p:
       _ = (
           p
-          | beam.Create([(table_key, (5, 5))])
+          | beam.Create([(table_key, (i, 5)) for i in range(5)])
           | beam.ParDo(_CleanupTempTablesFn()))
 
     # Verify table was deleted
@@ -194,7 +194,7 @@ class CleanupTempTablesFnTest(BigQueryChangeHistoryIntegrationBase):
 
   @pytest.mark.it_postcommit
   def test_partial_signals_then_complete(self):
-    """Partial signals don't delete; final signal triggers cleanup."""
+    """Duplicate and out-of-order signals delete once all indices are seen."""
     table_id = f'cleanup_partial_{secrets.token_hex(4)}'
     table_ref = self._create_temp_table_with_data(
         table_id, [{
@@ -202,15 +202,11 @@ class CleanupTempTablesFnTest(BigQueryChangeHistoryIntegrationBase):
         }])
     table_key = bigquery_tools.get_hashable_destination(table_ref)
 
-    # Feed two partial signals: 3/10 + 7/10 = 10/10
+    # Indices 0..9 of 10 in reverse order, plus a duplicate of index 3
+    signals = [(table_key, (i, 10)) for i in reversed(range(10))]
+    signals.append((table_key, (3, 10)))
     with beam.Pipeline(argv=self.args) as p:
-      _ = (
-          p
-          | beam.Create([
-              (table_key, (3, 10)),
-              (table_key, (7, 10)),
-          ])
-          | beam.ParDo(_CleanupTempTablesFn()))
+      _ = (p | beam.Create(signals) | beam.ParDo(_CleanupTempTablesFn()))
 
     time.sleep(2)
     with self.assertRaises(Exception):
@@ -284,7 +280,7 @@ class ReadStorageStreamsSDFTest(BigQueryChangeHistoryIntegrationBase):
 
   @pytest.mark.it_postcommit
   def test_cleanup_signal_emitted(self):
-    """SDF emits cleanup signal with correct counts."""
+    """SDF emits one cleanup signal per stream, covering every index."""
     table_id = f'sdf_cleanup_{secrets.token_hex(4)}'
     now = time.time()
     now_ts = Timestamp(now)
@@ -310,8 +306,8 @@ class ReadStorageStreamsSDFTest(BigQueryChangeHistoryIntegrationBase):
           | beam.ParDo(_ReadStorageStreamsSDF()).with_outputs(
               'cleanup', main='rows'))
 
-      # Each stream split emits its own (table_key, (streams_read, total))
-      # signal; _CleanupTempTablesFn sums streams_read across them.
+      # Each stream read emits its own (table_key, (stream_index, total))
+      # signal; _CleanupTempTablesFn tracks the distinct indices.
       expected_key = bigquery_tools.get_hashable_destination(table_ref)
 
       def check_cleanup_signals(signals):
@@ -321,9 +317,9 @@ class ReadStorageStreamsSDFTest(BigQueryChangeHistoryIntegrationBase):
         totals = {total for _, (_, total) in signals}
         assert len(totals) == 1, f'Inconsistent total_streams: {totals}'
         total_streams = totals.pop()
-        streams_read = sum(count for _, (count, _) in signals)
-        assert streams_read == total_streams, (
-            f'streams_read={streams_read} != total_streams={total_streams}')
+        indices = sorted(index for _, (index, _) in signals)
+        assert indices == list(range(total_streams)), (
+            f'stream indices={indices}, total_streams={total_streams}')
 
       assert_that(
           outputs['cleanup'],

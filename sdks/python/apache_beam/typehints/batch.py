@@ -110,17 +110,17 @@ class BatchConverter(Generic[B, E]):
   def element_type(self):
     return self._element_type
 
-  def __key(self):
-    return (self._element_type, self._batch_type)
+  def _equality_key(self):
+    return (type(self), self._element_type, self._batch_type)
 
   def __eq__(self, other: 'BatchConverter') -> bool:
     if isinstance(other, BatchConverter):
-      return self.__key() == other.__key()
+      return self._equality_key() == other._equality_key()
 
     return NotImplemented
 
   def __hash__(self) -> int:
-    return hash(self.__key())
+    return hash(self._equality_key())
 
 
 class ListBatchConverter(BatchConverter):

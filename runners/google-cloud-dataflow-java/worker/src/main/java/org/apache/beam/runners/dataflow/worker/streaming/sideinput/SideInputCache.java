@@ -18,6 +18,9 @@
 package org.apache.beam.runners.dataflow.worker.streaming.sideinput;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.Weigher;
 import com.google.errorprone.annotations.CheckReturnValue;
 import java.util.Optional;
 import java.util.concurrent.Callable;
@@ -27,9 +30,6 @@ import org.apache.beam.runners.dataflow.options.DataflowStreamingPipelineOptions
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Weigher;
 
 /**
  * Wrapper around {@code Cache<SideInputId, SideInput>} that mostly delegates to the underlying

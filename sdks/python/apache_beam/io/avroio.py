@@ -149,7 +149,9 @@ class ReadFromAvro(PTransform):
       {'name': 'Alyssa', 'favorite_number': 256, 'favorite_color': None}).
 
     Args:
-      file_pattern (str): the file glob to read
+      file_pattern: the file glob to read, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only)
       min_bundle_size (int): the minimum size in bytes, to be considered when
         splitting the input into bundles.
       validate (bool): flag to verify that the files exist during the pipeline
@@ -162,7 +164,8 @@ class ReadFromAvro(PTransform):
     self._source = _FastAvroSource(
         file_pattern, min_bundle_size, validate=validate)
     if as_rows:
-      path = FileSystems.match([file_pattern], [1])[0].metadata_list[0].path
+      path = FileSystems.match([self._source._pattern.get()],
+                               [1])[0].metadata_list[0].path
       with FileSystems.open(path) as fin:
         avro_schema = fastavro.reader(fin).writer_schema
         beam_schema = avro_schema_to_beam_schema(avro_schema)
@@ -382,7 +385,9 @@ class WriteToAvro(beam.transforms.PTransform):
     """Initialize a WriteToAvro transform.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix. In most cases,
         only this argument is specified and num_shards, shard_name_template, and
@@ -390,7 +395,8 @@ class WriteToAvro(beam.transforms.PTransform):
       schema: The schema to use (dict).
       codec: The codec to use for block-level compression. Any string supported
         by the Avro specification is accepted (for example 'null').
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       num_shards: The number of files (shards) used for output. If not set, the
         service will decide on the optimal number of shards.
         Constraining the number of shards is likely to reduce

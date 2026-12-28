@@ -26,6 +26,7 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: ['v*']
+    paths: ['sdks/java/**', 'model/**', 'runners/**', 'examples/java/**', 'examples/kotlin/**', 'release/**', 'buildSrc/**', '.github/workflows/java_tests.yml']
   pull_request:
     branches: ['master', 'release-*']
     tags: ['v*']
@@ -44,6 +45,7 @@ jobs:
   java_unit_tests:
     name: 'Java Unit Tests'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -86,6 +88,7 @@ jobs:
   java_wordcount_direct_runner:
     name: 'Java Wordcount Direct Runner'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

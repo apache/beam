@@ -20,9 +20,9 @@ package org.apache.beam.it.gcp.datastore;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.cloud.datastore.Entity;
+import com.google.common.collect.ImmutableMap;
 import java.util.List;
 import org.apache.beam.it.common.TestProperties;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.junit.Test;
 
 /** Integration tests for {@link DatastoreResourceManager}. */
