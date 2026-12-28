@@ -115,10 +115,10 @@ import org.joda.time.Duration;
  * pipeline.apply(Managed.read(ICEBERG).withConfig(config));
  * }</pre>
  *
- * <p>The same works for {@link IcebergCatalogConfig}, and for {@code ICEBERG_CDC}, YAML and Python.
- * A placeholder can also be part of a value, e.g. {@code "Bearer ${type:GcpSecret;...}"}. Only
- * {@code ${...}} with a {@code type} parameter is a placeholder: other values, such as Hadoop's
- * {@code ${env.HOME}}, are left unchanged. See {@link
+ * <p>The same works for {@link IcebergCatalogConfig}, and for {@code ICEBERG_CDC}, {@code
+ * ICEBERG_ADD_FILES}, YAML and Python. A placeholder can also be part of a value, e.g. {@code
+ * "Bearer ${type:GcpSecret;...}"}. Only {@code ${...}} with a {@code type} parameter is a
+ * placeholder: other values, such as Hadoop's {@code ${env.HOME}}, are left unchanged. See {@link
  * org.apache.beam.sdk.util.Secret#resolvePlaceholders(String)} for the syntax. The secret type must
  * be available on the classpath, e.g. {@code GcpSecret} is in {@code
  * beam-sdks-java-extensions-google-cloud-platform-core}.

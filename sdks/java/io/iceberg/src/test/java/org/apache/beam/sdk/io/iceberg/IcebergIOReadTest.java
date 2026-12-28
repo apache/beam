@@ -65,6 +65,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.util.RowFilter;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
@@ -376,6 +377,7 @@ public class IcebergIOReadTest {
 
     // The warehouse is only found if the placeholder is resolved, at expansion (to read the
     // schema) and on workers (to scan the table).
+    String hadoopSecret = "read-hadoop-secret-" + UUID.randomUUID();
     IcebergCatalogConfig catalogConfig =
         IcebergCatalogConfig.builder()
             .setCatalogName("secret_catalog")
@@ -386,7 +388,8 @@ public class IcebergIOReadTest {
                     "warehouse",
                     "${type:TestSecret;secret:" + warehouse.location + "}"))
             .setConfigProperties(
-                ImmutableMap.of("beam.test.secret", "${type:TestSecret;secret:hadoop-secret}"))
+                ImmutableMap.of(
+                    "beam.test.secret", "${type:CountingTestSecret;secret:" + hadoopSecret + "}"))
             .build();
     IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig).from(tableId);
 
@@ -408,7 +411,9 @@ public class IcebergIOReadTest {
               return null;
             });
 
-    testPipeline.run();
+    testPipeline.run().waitUntilFinish();
+    // The Hadoop configuration placeholder was resolved, and fetched once in this JVM.
+    assertEquals(1, TestSecretRegistrar.fetches(hadoopSecret));
   }
 
   @Test

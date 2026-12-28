@@ -38,6 +38,7 @@ import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileIOParser;
@@ -154,6 +155,41 @@ public class IcebergCatalogConfigTest {
     // The catalog's Hadoop configuration has the resolved config properties.
     assertEquals(
         "catalog-key", ((HadoopCatalog) config.catalog()).getConf().get("fs.s3a.secret.key"));
+  }
+
+  @Test
+  public void testCatalogCanModifyItsProperties() {
+    IcebergCatalogConfig config =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    CatalogProperties.CATALOG_IMPL,
+                    PropertyModifyingCatalog.class.getName(),
+                    "token",
+                    "${type:TestSecret;secret:modifiable-token}"))
+            .build();
+
+    // Some catalog implementations modify the properties they are initialized with.
+    PropertyModifyingCatalog catalog = (PropertyModifyingCatalog) config.catalog();
+    assertEquals("modifiable-token", catalog.initProperties.get("token"));
+    assertEquals("true", catalog.initProperties.get(PropertyModifyingCatalog.ADDED_PROPERTY));
+    // The config keeps its placeholders.
+    assertEquals(
+        "${type:TestSecret;secret:modifiable-token}", config.getCatalogProperties().get("token"));
+  }
+
+  /** A catalog that adds a property to the properties it is initialized with. */
+  public static class PropertyModifyingCatalog extends InMemoryCatalog {
+    static final String ADDED_PROPERTY = "added-by-catalog";
+    Map<String, String> initProperties = ImmutableMap.of();
+
+    @Override
+    public void initialize(String name, Map<String, String> properties) {
+      properties.put(ADDED_PROPERTY, "true");
+      initProperties = properties;
+      super.initialize(name, properties);
+    }
   }
 
   @Test

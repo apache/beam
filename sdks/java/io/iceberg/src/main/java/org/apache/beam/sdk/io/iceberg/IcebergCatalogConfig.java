@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,7 +76,7 @@ public abstract class IcebergCatalogConfig implements Serializable {
   /** Added to the descriptions of catalog and Hadoop configuration properties fields. */
   static final String SECRET_PLACEHOLDERS_DESCRIPTION =
       " Values can reference secrets with placeholders such as"
-          + " ${type:GcpSecret;version_name:projects/<project>/secrets/<secret>/versions/latest},"
+          + " ${type:GcpSecret;version_name:projects/p/secrets/s/versions/latest},"
           + " which are only resolved when a catalog, FileIO or Hadoop configuration is created,"
           + " during pipeline construction or on workers.";
 
@@ -180,8 +181,10 @@ public abstract class IcebergCatalogConfig implements Serializable {
     }
     Map<String, String> catalogProps = catalogConfig.getResolvedCatalogProperties();
     Configuration config = catalogConfig.getHadoopConfiguration();
+    // Pass a mutable copy: some catalog implementations modify the properties they get.
     return new CachedCatalog(
-        CatalogUtil.buildIcebergCatalog(catalogName, catalogProps, config), catalogProps);
+        CatalogUtil.buildIcebergCatalog(catalogName, new HashMap<>(catalogProps), config),
+        catalogProps);
   }
 
   private void checkSupportsNamespaces() {
