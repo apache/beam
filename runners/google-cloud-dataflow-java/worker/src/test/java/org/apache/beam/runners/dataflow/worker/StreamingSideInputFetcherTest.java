@@ -18,9 +18,12 @@
 package org.apache.beam.runners.dataflow.worker;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
@@ -35,6 +38,10 @@ import org.apache.beam.runners.core.StateNamespaces;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputState;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateInternals;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateReader;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV1;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.TimeDomain;
@@ -180,6 +187,82 @@ public class StreamingSideInputFetcherTest {
       }
     }
     assertThat(restTimers, Matchers.contains(timer2));
+  }
+
+  @Test
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  public void testPersistSkipsUnchangedBlockedMap() throws Exception {
+    PCollectionView<String> view = createView();
+    when(stepContext.issueSideInputFetch(
+            eq(view), any(BoundedWindow.class), eq(SideInputState.UNKNOWN)))
+        .thenReturn(false);
+
+    WindmillStateReader reader = mock(WindmillStateReader.class);
+    WindmillStateCache cache = WindmillStateCache.builder().setSizeMb(16).build();
+    ByteString key = ByteString.copyFromUtf8("k");
+    WindmillComputationKey compKey = WindmillComputationKey.create("comp", key, 1L);
+
+    // Work item 1: initial blocked element writes blockedMap.
+    WindmillStateInternals<String> s1 =
+        new WindmillStateInternals<>(
+            "k",
+            "family",
+            reader,
+            true,
+            cache.forComputation("comp").forKey(compKey, 1L, 1L).forFamily("family"),
+            WindmillTagEncodingV1.instance(),
+            () -> () -> {});
+    when(stepContext.stateInternals()).thenReturn((StateInternals) s1);
+    StreamingSideInputFetcher<String, IntervalWindow> f1 = createFetcher(Arrays.asList(view));
+    assertTrue(f1.storeIfBlocked(createDatum("e1", 2)));
+    f1.persist();
+    Windmill.WorkItemCommitRequest.Builder c1 =
+        Windmill.WorkItemCommitRequest.newBuilder().setKey(key).setShardingKey(1L).setWorkToken(1L);
+    s1.persist(c1);
+    assertEquals(1, c1.build().getValueUpdatesCount());
+
+    // Work item 2: second element in the same already-blocked window skips rewriting blockedMap.
+    WindmillStateInternals<String> s2 =
+        new WindmillStateInternals<>(
+            "k",
+            "family",
+            reader,
+            false,
+            cache.forComputation("comp").forKey(compKey, 1L, 2L).forFamily("family"),
+            WindmillTagEncodingV1.instance(),
+            () -> () -> {});
+    when(stepContext.stateInternals()).thenReturn((StateInternals) s2);
+    StreamingSideInputFetcher<String, IntervalWindow> f2 = createFetcher(Arrays.asList(view));
+    assertTrue(f2.storeIfBlocked(createDatum("e2", 3)));
+    f2.persist();
+    Windmill.WorkItemCommitRequest.Builder c2 =
+        Windmill.WorkItemCommitRequest.newBuilder().setKey(key).setShardingKey(1L).setWorkToken(2L);
+    s2.persist(c2);
+    Windmill.WorkItemCommitRequest req2 = c2.build();
+    assertEquals(0, req2.getValueUpdatesCount());
+    assertEquals(1, req2.getBagUpdatesCount());
+
+    // Work item 3: releasing the last blocked window clears blockedMap.
+    WindmillStateInternals<String> s3 =
+        new WindmillStateInternals<>(
+            "k",
+            "family",
+            reader,
+            false,
+            cache.forComputation("comp").forKey(compKey, 1L, 3L).forFamily("family"),
+            WindmillTagEncodingV1.instance(),
+            () -> () -> {});
+    when(stepContext.stateInternals()).thenReturn((StateInternals) s3);
+    StreamingSideInputFetcher<String, IntervalWindow> f3 = createFetcher(Arrays.asList(view));
+    f3.releaseBlockedWindows(ImmutableList.of(createWindow(2)));
+    f3.persist();
+    Windmill.WorkItemCommitRequest.Builder c3 =
+        Windmill.WorkItemCommitRequest.newBuilder().setKey(key).setShardingKey(1L).setWorkToken(3L);
+    s3.persist(c3);
+    Windmill.WorkItemCommitRequest req3 = c3.build();
+    assertEquals(1, req3.getValueUpdatesCount());
+    assertTrue(req3.getValueUpdates(0).getValue().getData().isEmpty());
+    verifyNoInteractions(reader);
   }
 
   private StreamingSideInputFetcher<String, IntervalWindow> createFetcher(
