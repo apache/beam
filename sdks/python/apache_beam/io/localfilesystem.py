@@ -314,9 +314,9 @@ class LocalFileSystem(FileSystem):
       # a partial file at the destination.
       temp = os.path.join(
           os.path.dirname(destination), '.%s.tmp' % uuid.uuid4().hex)
+      # Keep the content private until copy2 has set the source's mode.
+      os.close(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
       try:
-        # Keep the content private until copy2 has set the source's mode.
-        os.close(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         shutil.copy2(source, temp)
         os.replace(temp, destination)
       except BaseException:

@@ -27,6 +27,7 @@ import shutil
 import stat
 import tempfile
 import unittest
+import uuid
 
 import mock
 from parameterized import param
@@ -809,6 +810,42 @@ class LocalFileSystemTest(unittest.TestCase):
         self.fs.rename([link], [destination])
     self.assertTrue(os.path.islink(link))
     self._assert_not_renamed(source, destination)
+
+  def test_rename_across_filesystems_symlink_destination(self):
+    source, destination = self._files_on_two_filesystems()
+    targets = [source]
+    if os.name != 'nt':
+      # Windows can't replace a symlink to a directory.
+      targets.append(os.path.dirname(source))
+
+    for target in targets:
+      with self.subTest(target=target):
+        self._write_file(source, 'new')
+        os.remove(destination)
+        try:
+          os.symlink(target, destination)
+        except (NotImplementedError, OSError):
+          self.skipTest('Symlinks are unavailable')
+
+        with self._separate_filesystems():
+          self.fs.rename([source], [destination])
+        self.assertFalse(os.path.islink(destination))
+        self.assertEqual(self._read_file(destination), 'new')
+        self.assertFalse(self.fs.exists(source))
+
+  def test_rename_across_filesystems_keeps_existing_temp_file(self):
+    source, destination = self._files_on_two_filesystems()
+    existing = os.path.join(os.path.dirname(destination), '.taken.tmp')
+    self._write_file(existing, 'existing')
+
+    with self._separate_filesystems():
+      with mock.patch.object(uuid, 'uuid4',
+                             return_value=mock.Mock(hex='taken')):
+        with self.assertRaisesRegex(BeamIOError, 'File exists'):
+          self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(existing), 'existing')
+    self.assertEqual(self._read_file(source), 'new')
+    self.assertEqual(self._read_file(destination), 'old')
 
   def test_rename_across_filesystems_does_not_copy(self):
     source, destination = self._files_on_two_filesystems()
