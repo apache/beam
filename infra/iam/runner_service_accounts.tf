@@ -108,9 +108,7 @@ locals {
 
   # Test clusters referenced by setup-k8s-access and stale_k8s_workload_cleaner.sh.
   # metrics (us-central1-a) is intentionally excluded and tagged no-access in
-  # runner_tags.tf; neither SA is attached to live pools yet. Before cutover,
-  # decouple beam_PreCommit_CommunityMetrics (validateConfiguration) from
-  # getClusterCredentials and migrate beam_Publish_BeamMetrics off main/gcr.io.
+  # runner_tags.tf.
   test_runner_gke_clusters = {
     io-datastores   = { location = "us-central1-a", is_zonal = true }
     kafka-workflows = { location = "us-central1", is_zonal = false }
@@ -157,11 +155,7 @@ resource "google_storage_bucket_iam_member" "release_runner_wheels_staging" {
 }
 
 # Artifact Registry does not support resource.name in IAM Allow Conditions, so
-# grants are scoped directly at the repository level. writer includes reader and
-# intentionally omits delete permissions until us/gcr.io stale-image cleanup
-# (beam_CleanUpPrebuiltSDKImages.yml) is addressed before cutover (either via
-# Artifact Registry cleanup policies or migrating gcr.io cleanup to
-# release-runner-2404 with roles/artifactregistry.repoAdmin).
+# grants are scoped directly at the repository level. writer includes reader.
 resource "google_artifact_registry_repository_iam_member" "release_runner_ar_writer" {
   for_each = {
     "us/gcr.io"                       = { location = "us", repository = "gcr.io" }
