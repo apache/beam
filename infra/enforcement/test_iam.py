@@ -126,7 +126,11 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
 
     @patch("iam.resourcemanager_v3.ProjectsClient")
     def test_init_validates_excluded_users(self, _mock_client_cls):
-        for bad in ("user@apache-beam-testing.iam.gserviceaccount.com", b"user@example.com"):
+        for bad in (
+            "user@apache-beam-testing.iam.gserviceaccount.com",
+            b"user@example.com",
+            {"user@example.com": False},
+        ):
             with self.subTest(bad_type=bad):
                 with self.assertRaises(TypeError):
                     iam.IAMPolicyComplianceChecker(

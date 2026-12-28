@@ -21,7 +21,7 @@ import sys
 import yaml
 from google.api_core import exceptions
 from google.cloud import resourcemanager_v3
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
 from sending import SendingClient
 
 CONFIG_FILE = "config.yml"
@@ -31,8 +31,8 @@ IAC_DRIFT_IAM_USER = "IAC_DRIFT_IAM_USER"
 def _normalize_excluded_users(excluded_users: Optional[Iterable[str]]) -> Set[str]:
     if excluded_users is None:
         return set()
-    if isinstance(excluded_users, (str, bytes)):
-        raise TypeError("'excluded_users' must be an iterable of email strings, not a single string.")
+    if isinstance(excluded_users, (str, bytes, Mapping)):
+        raise TypeError("'excluded_users' must be an iterable of email strings, not a string or mapping.")
     normalized: Set[str] = set()
     for email in excluded_users:
         if not isinstance(email, str) or not email.strip() or ":" in email:
