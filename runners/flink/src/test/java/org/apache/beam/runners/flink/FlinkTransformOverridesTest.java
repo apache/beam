@@ -18,22 +18,43 @@
 package org.apache.beam.runners.flink;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
+import com.google.common.collect.Iterables;
+import java.io.File;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.beam.runners.flink.FlinkStreamingPipelineTranslator.StreamingShardedWriteFactory;
+import org.apache.beam.runners.flink.adapter.FlinkKey;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.ShardedKeyCoder;
+import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.io.DynamicFileDestinations;
 import org.apache.beam.sdk.io.FileBasedSink;
 import org.apache.beam.sdk.io.FileSystems;
+import org.apache.beam.sdk.io.ShardingFunction;
+import org.apache.beam.sdk.io.TextIO;
 import org.apache.beam.sdk.io.WriteFiles;
 import org.apache.beam.sdk.io.WriteFilesResult;
 import org.apache.beam.sdk.io.fs.ResourceId;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.runners.AppliedPTransform;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.SerializableFunctions;
@@ -42,6 +63,9 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PValues;
+import org.apache.beam.sdk.values.ShardedKey;
+import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
@@ -83,6 +107,102 @@ public class FlinkTransformOverridesTest {
 
     assertThat(replacement, not(equalTo((Object) original)));
     assertThat(replacement.getNumShardsProvider().get(), is(10));
+  }
+
+  @Test
+  public void testBatchAutoBalanceSpreadsShardsEvenly() throws Exception {
+    FlinkPipelineOptions options = batchOptions();
+    int parallelism = 7;
+    int numShards = 3 * parallelism;
+    options.setParallelism(parallelism);
+    StreamExecutionEnvironment env =
+        FlinkExecutionEnvironments.createStreamExecutionEnvironment(options);
+
+    WriteFiles<?, ?, ?> write = overriddenWrite(options, w -> w.withNumShards(numShards));
+    ShardingFunction<?, ?> shardingFunction = write.getShardingFunction();
+
+    Map<Integer, Set<ShardedKey<Integer>>> shardsByWorker = new HashMap<>();
+    for (int i = 0; i < numShards; i++) {
+      ShardedKey<Integer> shard = shardingFunction.assignShardKey(null, null, numShards);
+      int worker =
+          KeyGroupRangeAssignment.assignKeyToParallelOperator(
+              FlinkKey.of(shard, ShardedKeyCoder.of(VarIntCoder.of())),
+              env.getMaxParallelism(),
+              parallelism);
+      shardsByWorker.computeIfAbsent(worker, w -> new HashSet<>()).add(shard);
+    }
+
+    assertThat(shardsByWorker.size(), is(parallelism));
+    shardsByWorker.values().forEach(shards -> assertThat(shards.size(), is(3)));
+  }
+
+  @Test
+  public void testBatchAutoBalanceIgnoresRunnerDeterminedSharding() {
+    WriteFiles<?, ?, ?> write = overriddenWrite(batchOptions(), w -> w);
+
+    assertThat(write.getShardingFunction(), nullValue());
+    assertThat(write.getNumShardsProvider(), nullValue());
+  }
+
+  @Test
+  public void testBatchAutoBalanceIsOptIn() {
+    FlinkPipelineOptions options = batchOptions();
+    options.setAutoBalanceWriteFilesShardingEnabled(false);
+
+    assertThat(
+        overriddenWrite(options, w -> w.withNumShards(4)).getShardingFunction(), nullValue());
+  }
+
+  @Test
+  public void testBatchAutoBalanceWritesAllElements() throws Exception {
+    List<String> lines =
+        IntStream.range(0, 100).mapToObj(Integer::toString).collect(Collectors.toList());
+    File output = tmpFolder.newFolder();
+
+    Pipeline p = Pipeline.create(batchOptions());
+    p.apply(Create.of(lines))
+        .apply(TextIO.write().to(new File(output, "out").getPath()).withNumShards(4));
+    p.run().waitUntilFinish();
+
+    List<String> written = new ArrayList<>();
+    File[] files = output.listFiles(File::isFile);
+    for (File file : files) {
+      written.addAll(Files.readAllLines(file.toPath()));
+    }
+    assertThat(files.length, is(4));
+    assertThat(written, containsInAnyOrder(lines.toArray()));
+  }
+
+  private static FlinkPipelineOptions batchOptions() {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setUseDataStreamForBatch(true);
+    options.setRunner(TestFlinkRunner.class);
+    options.setFlinkMaster("[auto]");
+    options.setParallelism(2);
+    options.setAutoBalanceWriteFilesShardingEnabled(true);
+    return options;
+  }
+
+  /** Returns the {@link WriteFiles} left in the pipeline after applying the default overrides. */
+  private WriteFiles<?, ?, ?> overriddenWrite(
+      FlinkPipelineOptions options, UnaryOperator<TextIO.Write> configure) {
+    Pipeline p = Pipeline.create(options);
+    TextIO.Write write = TextIO.write().to(new File(tmpFolder.getRoot(), "out").getPath());
+    p.apply(Create.of("element")).apply(configure.apply(write));
+    p.replaceAll(FlinkTransformOverrides.getDefaultOverrides(options));
+
+    List<WriteFiles<?, ?, ?>> writes = new ArrayList<>();
+    p.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            if (node.getTransform() instanceof WriteFiles) {
+              writes.add((WriteFiles<?, ?, ?>) node.getTransform());
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+        });
+    return Iterables.getOnlyElement(writes);
   }
 
   private static class TestSink extends FileBasedSink<Object, Void, Object> {

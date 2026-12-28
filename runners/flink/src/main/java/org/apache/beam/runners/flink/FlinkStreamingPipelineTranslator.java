@@ -32,7 +32,9 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.FileBasedSink;
@@ -56,6 +58,7 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.util.Preconditions;
@@ -290,6 +293,86 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
             PTransformReplacements.getSingletonMainInput(transform), replacement);
       } catch (Exception e) {
         throw new RuntimeException(e);
+      }
+    }
+
+    @Override
+    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
+        Map<TupleTag<?>, PCollection<?>> outputs, WriteFilesResult<DestinationT> newOutput) {
+      return ReplacementOutputs.tagged(outputs, newOutput);
+    }
+  }
+
+  /**
+   * Spreads the shards of batch {@link WriteFiles} evenly among workers. Writes without an explicit
+   * number of shards are left alone, because they don't group elements into shards.
+   */
+  @VisibleForTesting
+  static class BatchShardedWriteFactory<UserT, DestinationT, OutputT>
+      implements PTransformOverrideFactory<
+          PCollection<UserT>,
+          WriteFilesResult<DestinationT>,
+          WriteFiles<UserT, DestinationT, OutputT>> {
+
+    static PTransformMatcher writeFilesNeedsOverrides() {
+      return application -> {
+        if (!(application.getTransform() instanceof WriteFiles)) {
+          return false;
+        }
+        WriteFiles<?, ?, ?> write = (WriteFiles<?, ?, ?>) application.getTransform();
+        return write.getShardingFunction() == null
+            && (write.getNumShardsProvider() != null || write.getComputeNumShards() != null);
+      };
+    }
+
+    private final FlinkPipelineOptions options;
+
+    BatchShardedWriteFactory(FlinkPipelineOptions options) {
+      this.options = options;
+    }
+
+    @Override
+    public PTransformReplacement<PCollection<UserT>, WriteFilesResult<DestinationT>>
+        getReplacementTransform(
+            AppliedPTransform<
+                    PCollection<UserT>,
+                    WriteFilesResult<DestinationT>,
+                    WriteFiles<UserT, DestinationT, OutputT>>
+                transform) {
+      WriteFiles<UserT, DestinationT, OutputT> write = transform.getTransform();
+      int parallelism = options.getParallelism();
+      // Batch jobs default to maxParallelism = parallelism, see FlinkExecutionEnvironments.
+      int maxParallelism =
+          options.getMaxParallelism() > 0 ? options.getMaxParallelism() : parallelism;
+      return PTransformReplacement.of(
+          PTransformReplacements.getSingletonMainInput(transform),
+          write.withShardingFunction(
+              new FlinkAutoBalancedShardKeyShardingFunction<>(
+                  parallelism,
+                  maxParallelism,
+                  getDestinationCoder(
+                      write.getSink().getDynamicDestinations(),
+                      transform.getPipeline().getCoderRegistry()))));
+    }
+
+    /** Falls back to the coder registry when the sink has no destination coder, as WriteFiles. */
+    private static <UserT, DestinationT, OutputT> Coder<DestinationT> getDestinationCoder(
+        FileBasedSink.DynamicDestinations<UserT, DestinationT, OutputT> destinations,
+        CoderRegistry registry) {
+      Coder<DestinationT> coder = destinations.getDestinationCoder();
+      if (coder != null) {
+        return coder;
+      }
+      try {
+        return registry.getCoder(
+            TypeDescriptors.extractFromTypeParameters(
+                destinations,
+                FileBasedSink.DynamicDestinations.class,
+                new TypeDescriptors.TypeVariableExtractor<
+                    FileBasedSink.DynamicDestinations<UserT, DestinationT, OutputT>,
+                    DestinationT>() {}));
+      } catch (CannotProvideCoderException e) {
+        throw new IllegalStateException("Failed to infer the destination coder", e);
       }
     }
 

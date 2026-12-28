@@ -43,6 +43,12 @@ class FlinkTransformOverrides {
                   .writeFilesNeedsOverrides(),
               new FlinkStreamingPipelineTranslator.StreamingShardedWriteFactory(
                   checkNotNull(options))));
+    } else if (options.getUseDataStreamForBatch()
+        && options.isAutoBalanceWriteFilesShardingEnabled()) {
+      builder.add(
+          PTransformOverride.of(
+              FlinkStreamingPipelineTranslator.BatchShardedWriteFactory.writeFilesNeedsOverrides(),
+              new FlinkStreamingPipelineTranslator.BatchShardedWriteFactory(options)));
     }
     if (options.isStreaming() || options.getUseDataStreamForBatch()) {
       builder.add(
