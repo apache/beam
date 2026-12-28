@@ -24,6 +24,11 @@ on:
 permissions:
   contents: read
 
+# Prevent overlapping scheduled/manual snapshot waves without aborting an in-progress run
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: false
+
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
   docker_registry: gcr.io
@@ -82,8 +87,6 @@ jobs:
           printf 'BEAM_VERSION=%s\n' "$BEAM_VERSION" >> "$GITHUB_ENV"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: GCloud Docker credential helper
         run: |
           gcloud auth configure-docker ${{ env.docker_registry }}
@@ -101,6 +104,11 @@ jobs:
           disable-cache: true
           python-cache: false
           tox-cache: false
+      - name: Setup Go/Gradle environment
+        if: ${{ startsWith(matrix.container_task, 'go') }}
+        uses: ./.github/actions/setup-environment-action
+        with:
+          disable-cache: true
       - name: run Publish Beam SDK Snapshots script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
