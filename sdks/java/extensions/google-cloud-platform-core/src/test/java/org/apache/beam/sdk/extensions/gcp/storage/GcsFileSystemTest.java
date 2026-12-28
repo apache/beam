@@ -206,6 +206,24 @@ public class GcsFileSystemTest {
   }
 
   @Test
+  public void testMatchLiteralAsteriskWithBracketGlob() throws IOException {
+    Objects modelObjects = new Objects();
+    modelObjects.setItems(
+        ImmutableList.of(
+            createStorageObject("gs://testbucket/testdirectory/*literal.txt", 1L),
+            createStorageObject("gs://testbucket/testdirectory/otherliteral.txt", 1L)));
+    when(mockGcsUtil.listObjects(eq("testbucket"), anyString(), isNull(String.class)))
+        .thenReturn(modelObjects);
+
+    List<MatchResult> matchResults =
+        gcsFileSystem.match(ImmutableList.of("gs://testbucket/testdirectory/[*]literal.txt"));
+
+    assertEquals(Status.OK, matchResults.get(0).status());
+    assertThat(
+        toFilenames(matchResults.get(0)), contains("gs://testbucket/testdirectory/*literal.txt"));
+  }
+
+  @Test
   public void testMatchNonGlobs() throws Exception {
     List<StorageObjectOrIOException> items = new ArrayList<>();
     // Files within the directory

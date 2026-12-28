@@ -461,6 +461,19 @@ public class LocalFileSystemTest {
   }
 
   @Test
+  public void testMatchLiteralAsteriskWithBracketGlob() throws Exception {
+    File literalAsteriskFile = temporaryFolder.newFile("*literal.txt");
+    temporaryFolder.newFile("otherliteral.txt");
+
+    List<MatchResult> matchResults =
+        localFileSystem.match(
+            ImmutableList.of(
+                temporaryFolder.getRoot().toPath().resolve("[*]literal.txt").toString()));
+
+    assertThat(toFilenames(matchResults), containsInAnyOrder(literalAsteriskFile.toString()));
+  }
+
+  @Test
   public void testMatchMultipleWithSubdirectoryExpansion() throws Exception {
     File matchedSubDir = temporaryFolder.newFolder("a");
     File matchedSubDirFile = File.createTempFile("sub-dir-file", "", matchedSubDir);

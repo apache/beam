@@ -66,6 +66,7 @@
 
 ## Bugfixes
 
+* (Java) GCS file patterns now respect bracket character classes, allowing `[*]` and `[?]` to match literal wildcard characters in filenames ([#21140](https://github.com/apache/beam/issues/21140)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 

@@ -19,6 +19,8 @@ package org.apache.beam.sdk.io;
 
 import static org.apache.beam.sdk.io.FileSystemUtils.wildcardToRegexp;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -43,5 +45,13 @@ public class FileSystemUtilsTest {
     assertEquals("foo.*baz", wildcardToRegexp("foo**baz"));
     assertEquals("foo\\\\", wildcardToRegexp("foo\\"));
     assertEquals("foo/bar\\\\baz[^/]*", wildcardToRegexp("foo/bar\\baz*"));
+  }
+
+  @Test
+  public void testGlobTranslationForLiteralAsterisk() {
+    assertTrue("*literal.txt".matches(wildcardToRegexp("[*]literal.txt")));
+    assertTrue("?literal.txt".matches(wildcardToRegexp("[?]literal.txt")));
+    assertTrue("bliteral.txt".matches(wildcardToRegexp("[!a]literal.txt")));
+    assertFalse("aliteral.txt".matches(wildcardToRegexp("[!a]literal.txt")));
   }
 }

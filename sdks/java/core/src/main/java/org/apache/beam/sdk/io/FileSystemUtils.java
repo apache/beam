@@ -49,6 +49,37 @@ public class FileSystemUtils {
         case '?':
           dst.append("[^/]");
           break;
+        case '[':
+          {
+            // Keep character classes intact so wildcard characters inside them stay literal.
+            int closingBracket = i;
+            while (closingBracket < src.length && src[closingBracket] != ']') {
+              closingBracket++;
+            }
+            if (closingBracket < src.length) {
+              dst.append('[');
+              int classStart = i;
+              if (classStart < closingBracket && src[classStart] == '!') {
+                dst.append("^/");
+                classStart++;
+              }
+              for (int j = classStart; j < closingBracket; j++) {
+                char classCharacter = src[j];
+                if (classCharacter == '\\') {
+                  dst.append("\\\\");
+                } else if (j == classStart && classCharacter == '^') {
+                  dst.append("\\^");
+                } else {
+                  dst.append(classCharacter);
+                }
+              }
+              dst.append(']');
+              i = closingBracket + 1;
+            } else {
+              dst.append(c);
+            }
+            break;
+          }
         case '.':
         case '+':
         case '{':
