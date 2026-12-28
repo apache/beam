@@ -654,6 +654,9 @@ class S3Uploader(Uploader):
       else:
         logging.error('HTTP error while requesting file %s: %s', self._path, 3)
         raise
+    except BaseException as e:  # For example KeyboardInterrupt.
+      self.last_error = e
+      raise
 
   def finish(self):
     # After an error the stream stays open, so it may be closed again. Don't
@@ -666,11 +669,12 @@ class S3Uploader(Uploader):
     # needs one empty part.
     if self.buffer or not self.parts:
       self._write_to_s3(self.buffer)
+      self.buffer = b''
 
     request = messages.CompleteMultipartUploadRequest(
         self._bucket, self._name, self.upload_id, self.parts)
     try:
       self._client.complete_multipart_upload(request)
-    except messages.S3ClientError as e:
+    except BaseException as e:
       self.last_error = e
       raise

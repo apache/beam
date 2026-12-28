@@ -827,15 +827,20 @@ class TestS3IO(unittest.TestCase):
 
   def test_failed_upload_is_not_repeated(self):
     file_name = self.TEST_DATA_PATH + 'failed'
-    failures = (('upload_part', 500, messages.S3ClientError),
-                ('upload_part', 404, FileNotFoundError),
-                ('complete_multipart_upload', 500, messages.S3ClientError))
+    server_error = messages.S3ClientError('Error', 500)
+    not_found = messages.S3ClientError('Error', 404)
+    failures = (
+        ('upload_part', server_error, messages.S3ClientError),
+        ('upload_part', not_found, FileNotFoundError),
+        ('upload_part', KeyboardInterrupt(), KeyboardInterrupt),
+        ('complete_multipart_upload', server_error, messages.S3ClientError),
+        ('complete_multipart_upload', KeyboardInterrupt(), KeyboardInterrupt),
+    )
     # The stream buffers small writes, and writes its buffer again on close.
     writes = ((0, 0), (1024, 1), (6 * 1024 * 1024, 1), (64 * 1024, 96))
-    for method, code, expected_error in failures:
+    for method, error, expected_error in failures:
       for size, count in writes:
-        with self.subTest(method=method, code=code, size=size, count=count):
-          error = messages.S3ClientError('Error', code)
+        with self.subTest(method=method, error=error, size=size, count=count):
           with mock.patch.object(self.client, method,
                                  side_effect=error) as failing_method:
             f = self.aws.open(file_name, 'w')
