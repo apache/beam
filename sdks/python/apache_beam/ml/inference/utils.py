@@ -52,7 +52,7 @@ _GLOBAL_MODEL_KEY = 'WatchFilePattern'
 
 # Upper bound on the number of in-flight requests issued concurrently for a
 # single batch by request functions that send one request per input. Bounds
-# thread usage when adaptive batching produces large batches; usef
+# thread usage when adaptive batching produces large batches; use
 # max_batch_size to further limit per-batch concurrency. Also the default
 # max_batch_size for those functions: a failed request retries the whole batch,
 # so a larger batch only adds work to repeat.
