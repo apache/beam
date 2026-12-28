@@ -23,6 +23,7 @@ import os
 import random
 import time
 import unittest
+from unittest import mock
 
 from apache_beam.io.aws import s3io
 from apache_beam.io.aws.clients.s3 import fake_client
@@ -823,6 +824,24 @@ class TestS3IO(unittest.TestCase):
 
     # Clean up
     self.aws.delete(file_name)
+
+  def test_failed_upload_is_not_repeated(self):
+    file_name = self.TEST_DATA_PATH + 'failed'
+    for size in (0, 1024, 6 * 1024 * 1024):
+      for code, expected_error in ((500, messages.S3ClientError),
+                                   (404, FileNotFoundError)):
+        with self.subTest(size=size, code=code):
+          error = messages.S3ClientError('Error', code)
+          with mock.patch.object(self.client, 'upload_part',
+                                 side_effect=error) as upload_part:
+            f = self.aws.open(file_name, 'w')
+            with self.assertRaises(expected_error):
+              with f:
+                f.write(b'x' * size)
+            # The stream is still open, so this calls finish() again.
+            with self.assertRaises(expected_error):
+              f.close()
+            upload_part.assert_called_once()
 
 
 if __name__ == '__main__':
