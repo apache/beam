@@ -45,10 +45,14 @@ buildscript {
  */
 class RunnerPoolValidator {
   static final Set<String> RELEASE_POOL_ALLOWED_WORKFLOWS = [
+    'beam_IODatastoresCredentialsRotation.yml',
+    'beam_MetricsCredentialsRotation.yml',
+    'beam_Publish_Beam_SDK_Snapshots.yml',
     'beam_Publish_Docker_Snapshots.yml',
     'beam_Release_NightlySnapshot.yml',
     'beam_Release_Python_NightlySnapshot.yml',
     'build_release_candidate.yml',
+    'build_runner_image.yml',
     'build_wheels.yml',
     'deploy_release_candidate_pypi.yaml',
     'finalize_release.yml',

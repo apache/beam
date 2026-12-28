@@ -22,19 +22,7 @@ on:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
-  pull-requests: read
-  checks: read
   contents: read
-  deployments: read
-  id-token: none
-  issues: read
-  discussions: read
-  packages: read
-  pages: read
-  repository-projects: read
-  security-events: read
-  statuses: read
 
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
@@ -43,9 +31,10 @@ env:
 jobs:
   beam_Publish_Beam_SDK_Snapshots:
     if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'schedule' && github.repository == 'apache/beam')
-    runs-on: [self-hosted, ubuntu-24.04, main]
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 300
     name: ${{ matrix.job_name }} (${{ matrix.container_task }})
     strategy:
@@ -91,16 +80,8 @@ jobs:
           fi
 
           printf 'BEAM_VERSION=%s\n' "$BEAM_VERSION" >> "$GITHUB_ENV"
-      - name: Set latest tag only on master branch
-        if: github.ref == 'refs/heads/master'
-        run: echo "LATEST_TAG=,latest" >> $GITHUB_ENV
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - name: Authenticate on GCP
-        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
-        with:
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: GCloud Docker credential helper
@@ -111,18 +92,22 @@ jobs:
         uses: ./.github/actions/setup-environment-action
         with:
           java-version: default
+          disable-cache: true
       - name: Setup Python environment
         if: ${{ startsWith(matrix.container_task, 'python') }}
         uses: ./.github/actions/setup-environment-action
         with:
           python-version: default
+          disable-cache: true
+          python-cache: false
+          tox-cache: false
       - name: run Publish Beam SDK Snapshots script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:${{ matrix.container_task }}
           arguments: |
             -Pdocker-repository-root=gcr.io/apache-beam-testing/beam-sdk \
-            -Pdocker-tag-list=${{ github.sha }},${BEAM_VERSION}${LATEST_TAG} \
+            -Pdocker-tag-list=${{ github.sha }},${BEAM_VERSION},latest \
             -Pcontainer-architecture-list=arm64,amd64 \
             -Ppush-containers \
             -Pdocker-pull-licenses
