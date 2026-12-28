@@ -57,6 +57,7 @@ permissions:
 jobs:
   beam_GCP_Security_LogAnalyzer:
     name: GCP Security Log Analysis
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'apache/beam'
     runs-on: [self-hosted, ubuntu-24.04, main]
     timeout-minutes: 30
     steps:
@@ -79,6 +80,7 @@ jobs:
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Initialize Log Sinks
+        id: initialize_sinks
         if: >-
           github.repository == 'apache/beam' &&
           github.ref == 'refs/heads/master' &&
@@ -88,6 +90,16 @@ jobs:
             (inputs.action == 'initialize' || inputs.action == 'both')))
         working-directory: ./infra/security
         run: python log_analyzer.py --config config.yml initialize
+
+      - name: Warn when Initialize Log Sinks is skipped
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          (inputs.action == 'initialize' || inputs.action == 'both') &&
+          steps.initialize_sinks.outcome == 'skipped'
+        env:
+          INPUT_DRY_RUN: ${{ toJSON(inputs.dry_run) }}
+        run: |
+          echo "::warning::Skipped Initialize Log Sinks (repo=${GITHUB_REPOSITORY}, ref=${GITHUB_REF}, dry_run=${INPUT_DRY_RUN}). Live sink initialization only runs on apache/beam refs/heads/master with dry_run=false."
 
       - name: Generate Weekly Security Report
         if: >-

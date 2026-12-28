@@ -71,7 +71,13 @@ This command ensures that the log sinks are correctly configured to capture the 
 
 ### Generating Weekly Reports
 
-To generate and send the weekly security report, run this command:
+To preview the weekly security report locally without sending email (no SMTP configuration required), run with `--dry-run`:
+
+```bash
+python log_analyzer.py --config config.yml generate-report --dry-run
+```
+
+To generate and send the weekly security report, set the five required SMTP environment variables (`SMTP_SERVER`, `SMTP_PORT`, `EMAIL_RECIPIENT`, `EMAIL_ADDRESS`, and `EMAIL_PASSWORD`) and omit `--dry-run` (missing or blank values raise a `ValueError`):
 
 ```bash
 python log_analyzer.py --config config.yml generate-report

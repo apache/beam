@@ -249,7 +249,7 @@ class LogAnalyzer():
             "EMAIL_ADDRESS": os.getenv("EMAIL_ADDRESS"),
             "EMAIL_PASSWORD": os.getenv("EMAIL_PASSWORD"),
         }
-        missing = [name for name, val in required_vars.items() if not val]
+        missing = [name for name, val in required_vars.items() if not val or not val.strip()]
         if missing:
             raise ValueError(
                 f"Missing required email configuration environment variable(s): {', '.join(missing)}"
@@ -266,6 +266,11 @@ class LogAnalyzer():
         assert email is not None
         assert password is not None
 
+        smtp_server = smtp_server.strip()
+        smtp_port_str = smtp_port_str.strip()
+        recipient = recipient.strip()
+        email = email.strip()
+
         message = EmailMessage()
         message["From"] = email
         message["To"] = recipient
@@ -277,7 +282,9 @@ class LogAnalyzer():
             smtp_port = int(smtp_port_str)
             with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context, timeout=30) as server:
                 server.login(email, password)
-                server.send_message(message)
+                refused = server.send_message(message)
+                if refused:
+                    raise smtplib.SMTPRecipientsRefused(refused)
             self.logger.info(f"Successfully sent email report to {recipient}")
         except Exception as e:
             self.logger.error(f"Failed to send email report: {e}")
@@ -298,8 +305,8 @@ def load_config_from_yaml(config_path: str) -> Dict[str, Any]:
         sink = SinkCls(
             name=sink_config["name"],
             description=sink_config["description"],
-            filter_methods=sink_config.get("filter_methods", []),
-            excluded_principals=sink_config.get("excluded_principals", [])
+            filter_methods=sink_config.get("filter_methods") or [],
+            excluded_principals=sink_config.get("excluded_principals") or []
         )
         c["sinks"].append(sink)
 
