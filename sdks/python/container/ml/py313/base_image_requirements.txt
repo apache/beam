@@ -26,7 +26,7 @@ aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
 aiosignal==1.4.0
 annotated-doc==0.0.7
-annotated-types==0.8.0
+annotated-types==0.9.0
 anyio==4.16.0
 arro3-core==0.9.1
 asn1crypto==1.5.1
@@ -106,10 +106,10 @@ h5py==3.14.0
 hf-xet==1.8.2
 hpack==4.2.0
 httpcore==1.0.9
-httpcore2==2.18.2
+httpcore2==2.18.4
 httplib2==0.32.1
 httpx==0.29.0
-httpx2==2.18.2
+httpx2==2.18.4
 huggingface_hub==2.8.0
 hyperframe==6.2.1
 hypothesis==6.148.3
@@ -153,7 +153,6 @@ opentelemetry-semantic-conventions==0.67b2
 opt_einsum==3.4.0
 optree==0.20.0
 oracledb==26.2.0
-orjson==3.13.0
 packaging==26.4
 pandas==2.3.3
 parameterized==0.9.0
@@ -192,7 +191,7 @@ PyYAML==6.0.5
 qdrant-client==1.21.0
 quickjs-ng==0.18.0.2
 referencing==0.37.0
-regex==2026.12.28
+regex==2026.12.31
 requests==2.34.2
 requests-mock==1.12.1
 rich==15.0.0
@@ -225,7 +224,7 @@ torch==2.13.0+cpu
 tqdm==4.70.2
 transformers==5.20.2
 truststore==0.10.5
-typer==0.30.1
+typer==0.30.3
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
