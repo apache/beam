@@ -75,7 +75,17 @@ public class QueryablePipeline {
    * within the provided components.
    */
   public static QueryablePipeline forPrimitivesIn(Components components) {
-    return new QueryablePipeline(getPrimitiveTransformIds(components), components);
+    return forPrimitivesIn(components, false);
+  }
+
+  /**
+   * Like {@link #forPrimitivesIn(Components)}, but also sets whether fusion should break before a
+   * ParDo that requires stable input. See {@link #breakBeforeStableInput()}.
+   */
+  public static QueryablePipeline forPrimitivesIn(
+      Components components, boolean breakBeforeStableInput) {
+    return new QueryablePipeline(
+        getPrimitiveTransformIds(components), components, breakBeforeStableInput);
   }
 
   /**
@@ -92,7 +102,7 @@ public class QueryablePipeline {
    */
   public static QueryablePipeline forTransforms(
       Collection<String> transformIds, Components components) {
-    return new QueryablePipeline(transformIds, components);
+    return new QueryablePipeline(transformIds, components, false);
   }
 
   private final Components components;
@@ -110,9 +120,21 @@ public class QueryablePipeline {
    */
   private final Network<PipelineNode, PipelineEdge> pipelineNetwork;
 
-  private QueryablePipeline(Collection<String> transformIds, Components components) {
+  private final boolean breakBeforeStableInput;
+
+  private QueryablePipeline(
+      Collection<String> transformIds, Components components, boolean breakBeforeStableInput) {
     this.components = components;
+    this.breakBeforeStableInput = breakBeforeStableInput;
     this.pipelineNetwork = buildNetwork(transformIds, this.components);
+  }
+
+  /**
+   * Returns true if a ParDo that requires stable input should always start its own stage when this
+   * pipeline is fused. False by default.
+   */
+  public boolean breakBeforeStableInput() {
+    return breakBeforeStableInput;
   }
 
   /** Produces a {@link RunnerApi.Components} which contains only primitive transforms. */

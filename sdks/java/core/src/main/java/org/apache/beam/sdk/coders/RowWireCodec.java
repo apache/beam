@@ -44,6 +44,7 @@ import java.util.RandomAccess;
 import java.util.UUID;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.VarInt;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
@@ -1261,6 +1262,44 @@ public final class RowWireCodec {
     return new UUID(msb, lsb);
   }
 
+  public static void writeVariant(@Nullable Variant value, OutputStream out) throws IOException {
+    if (value == null) {
+      throw new CoderException("cannot encode a null Variant");
+    }
+    byte[] metadata;
+    byte[] valueBytes;
+    try {
+      metadata = value.metadata();
+      valueBytes = value.value();
+    } catch (IllegalArgumentException e) {
+      throw new CoderException("Failed to encode Variant", e);
+    }
+    ScratchPool pool = scratchPool();
+    byte[] buf = pool.acquire();
+    try {
+      buf[0] = 2;
+      buf[1] = 0;
+      int pos = packBytes(metadata, buf, 2, out);
+      pos = packBytes(valueBytes, buf, pos, out);
+      if (pos > 0) {
+        out.write(buf, 0, pos);
+      }
+    } finally {
+      pool.release(buf);
+    }
+  }
+
+  public static Variant readVariant(InputStream in) throws IOException {
+    try {
+      expectTwoNonNullFields(in, "Variant", false);
+      byte[] metadata = readBytes(in);
+      byte[] value = readBytes(in);
+      return Variant.of(metadata, value);
+    } catch (IllegalArgumentException e) {
+      throw new CoderException("Failed to decode Variant", e);
+    }
+  }
+
   public static int packNanosInstant(
       java.time.@Nullable Instant value, byte[] buf, int pos, OutputStream out) throws IOException {
     if (value == null) {
@@ -1972,6 +2011,11 @@ public final class RowWireCodec {
     return 2L
         + VarInt.getLength(u.getMostSignificantBits())
         + VarInt.getLength(u.getLeastSignificantBits());
+  }
+
+  public static long sizeOfVariant(Variant v) {
+    int valueLen = v.valueSize();
+    return 2L + sizeOfBytes(v.metadata()) + VarInt.getLength(valueLen) + valueLen;
   }
 
   public static long sizeOfNanosInstant(java.time.Instant i) {
