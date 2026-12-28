@@ -52,7 +52,7 @@ _GLOBAL_MODEL_KEY = 'WatchFilePattern'
 
 # Upper bound on the number of in-flight requests issued concurrently for a
 # single batch by request functions that send one request per input. Bounds
-# thread usage when adaptive batching produces large batches; use
+# thread usage when adaptive batching produces large batches; usef
 # max_batch_size to further limit per-batch concurrency. Also the default
 # max_batch_size for those functions: a failed request retries the whole batch,
 # so a larger batch only adds work to repeat.
@@ -69,9 +69,7 @@ def _fan_out(
   """Applies fn to each item concurrently and returns results in input order.
 
   The items are dispatched on a bounded thread pool, so a client used by fn has
-  to be safe to share across threads. The synchronous OpenAI, Anthropic and
-  google-genai clients are: their HTTP connection pools are thread-safe, and
-  google-genai guards credential refreshes with a lock. If any request raises,
+  to be safe to share across threads. If any request raises,
   pending requests are cancelled and the first exception (in input order) is
   propagated so Beam's retry logic can handle the batch.
   """
