@@ -73,8 +73,8 @@ env:
   HARNESS_IMAGES_TO_PULL: gcr.io/apache-beam-testing/beam-sdk/beam_go_sdk:latest
   JOB_SERVER_IMAGE: gcr.io/apache-beam-testing/beam_portability/beam_flink_job_server:latest-flink2.2
   ARTIFACTS_DIR: gs://beam-flink-cluster/beam-precommit-flink-container-${{ github.run_id }}
-  DOCKER_REGISTRY: gcr.io
-  DOCKER_REPOSITORY_ROOT: ${{ github.event_name == 'pull_request' && 'gcr.io/apache-beam-testing/beam-sdk-pr' || 'gcr.io/apache-beam-testing/beam-sdk' }}
+  DOCKER_REGISTRY: us.gcr.io
+  DOCKER_REPOSITORY_ROOT: ${{ github.event_name == 'pull_request' && 'us.gcr.io/apache-beam-testing/beam-sdk-pr' || 'gcr.io/apache-beam-testing/beam-sdk' }}
   PYTHON_VERSION: '3.11'
   PYTHON_SDK_IMAGE_TAG: latest
 
