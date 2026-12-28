@@ -15,14 +15,20 @@
 # limitations under the License.
 #
 import gc
+import multiprocessing
 import os
 import sys
+import time
 import types
 import unittest
+import uuid
 from unittest import mock
 
 import apache_beam as beam
+from apache_beam.metrics.execution import MetricsEnvironment
+from apache_beam.metrics.metricbase import MetricName
 from apache_beam.ml.inference import autoscaling_metrics
+from apache_beam.ml.inference import base
 from apache_beam.ml.inference import prefix_batching
 from apache_beam.ml.inference.autoscaling_metrics import AutoscalingMetricConfig
 from apache_beam.ml.inference.autoscaling_metrics import PrometheusNumLoadedModelsPublisher
@@ -32,6 +38,7 @@ from apache_beam.ml.inference.prefix_batching import PrefixBatchingConfig
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.utils import multi_process_shared
 
 # Protect against environments where the OpenAI python library is not
 # available. The command-construction tests below do not actually need a
@@ -100,6 +107,19 @@ def _record_start_process(commands, procs=None, envs=None):
   return start_process
 
 
+class _StubbedVLLMHandler(vllm_inference.VLLMCompletionsModelHandler):
+  """Starts the real _VLLMModelServer against a stubbed vLLM subprocess."""
+  def load_model(self):
+    vllm_inference.start_process = _record_start_process([])
+    vllm_inference.getVLLMClient = lambda port: _FakeClient()
+    return super().load_model()
+
+
+def _port_as_capacity(port):
+  """A load_signal_fn that reports the server's port as its capacity."""
+  return port
+
+
 class _RecordingVLLMHandler(vllm_inference.VLLMCompletionsModelHandler):
   """Stub VLLMCompletionsModelHandler that records batches without a server."""
   def load_model(self):
@@ -134,6 +154,12 @@ def _flag_values(cmd, flag):
 
 
 class VLLMInferenceTest(unittest.TestCase):
+  def tearDown(self):
+    for p in multiprocessing.active_children():
+      if p.is_alive():
+        p.terminate()
+        p.join(timeout=5)
+
   def _start_server(self, env=None, **handler_kwargs):
     """Loads a handler with stubbed processes; returns (commands, envs)."""
     commands, envs = [], []
@@ -395,6 +421,48 @@ class VLLMInferenceTest(unittest.TestCase):
       thread.join(timeout=5)
       self.assertFalse(thread.is_alive())
       self.assertTrue(publisher._stop_event.is_set())
+
+  def test_autoscaling_signal_is_published_in_the_worker_process(self):
+    """RunInference hosts _VLLMModelServer in the worker so metrics arrive."""
+    self.assertFalse(
+        vllm_inference.VLLMCompletionsModelHandler(
+            'test-model').should_spawn_model_process())
+    self.assertFalse(
+        vllm_inference.VLLMChatModelHandler(
+            'test-model').should_spawn_model_process())
+
+    tag = 'worker_process_' + uuid.uuid4().hex
+    cell = MetricsEnvironment.process_wide_container().get_distribution(
+        MetricName(
+            autoscaling_metrics.MODEL_MANAGER_METRICS_NAMESPACE,
+            autoscaling_metrics.NUM_LOADED_MODELS_METRIC_PREFIX + tag))
+    # addCleanup runs LIFO: stop the server/publisher before resetting cell.
+    self.addCleanup(cell.reset)
+    self.addCleanup(
+        lambda: multi_process_shared.MultiProcessShared(
+            lambda: None, tag + '0', spawn_process=False).unsafe_hard_delete())
+    handler = _StubbedVLLMHandler(
+        model_name='test-model',
+        autoscaling_config=AutoscalingMetricConfig(
+            poll_interval_secs=0.05, load_signal_fn=_port_as_capacity))
+    dofn = base._RunInferenceDoFn(
+        handler, time, metrics_namespace=None, model_tag=tag)
+    with (
+        mock.patch.object(vllm_inference,
+                          'start_process',
+                          vllm_inference.start_process),
+        mock.patch.object(vllm_inference,
+                          'getVLLMClient',
+                          vllm_inference.getVLLMClient),
+    ):
+      dofn.setup()
+
+    deadline = time.monotonic() + 10
+    while cell.get_cumulative().count == 0 and time.monotonic() < deadline:
+      time.sleep(0.05)
+    published = cell.get_cumulative()
+    self.assertGreaterEqual(published.count, 1)
+    self.assertEqual((published.min, published.max), (10001, 10001))
 
   def test_autoscaling_tag_prefers_run_inference_identifier(self):
     """The metric tag is the identifier RunInference reports (uuid or given).

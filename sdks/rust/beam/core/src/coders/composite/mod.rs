@@ -17,13 +17,16 @@
  * under the License.
  */
 
-//! Composite Beam coders: KV, tuples, length prefix and nullable.
+//! Composite Beam coders: KV, tuples, length prefix, iterable and nullable.
 
+mod iterable;
 mod kv;
 mod length_prefix;
 mod nullable;
 mod tuple;
 
+pub use iterable::IterableCoder;
+pub(super) use iterable::encode_iterable_elements;
 pub use kv::*;
 pub use length_prefix::*;
 pub use nullable::*;

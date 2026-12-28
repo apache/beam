@@ -303,7 +303,7 @@ public class PipelineTranslatorStreaming extends PipelineTranslatorCommon {
 
     if (transform instanceof Combine.PerKeyWithHotKeyFanout) {
       throw new UnsupportedOperationException(
-          "Combine.perKey().withHotKeyFanout()" + NOT_SUPPORTED);
+          "Combine.perKey().withHotKeyFanout() with a CombineFnWithContext" + NOT_SUPPORTED);
     }
 
     if (transform instanceof Combine.PerKey || transform instanceof Combine.Globally) {

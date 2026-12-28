@@ -144,8 +144,9 @@ public class RewriteChunkFnTest {
    * at its row groups. Both files get equality and position deletes, with DVs on v3. Each chunk and
    * its result go through a Java round trip. After the outputs replace the inputs, the table holds
    * the model's rows. The delete cache is on for the v2 run, since core caches position delete
-   * files but never DVs. There the equality delete file opens once in the run. On v3 it opens once
-   * per task.
+   * files but never DVs. There the equality delete file opens once in the run, and so does the
+   * position delete file that the split file's tasks share. On v3 the equality delete file opens
+   * once per task.
    */
   @Test
   public void testRewritesRowsWithDeletes() throws Exception {
@@ -210,14 +211,18 @@ public class RewriteChunkFnTest {
       }
       assertTrue(name, wholeTasks > 0 && splitTasks > 1);
       assertEquals(name, formatVersion == 3 ? wholeTasks + splitTasks : 0, tasksWithDv);
-      assertEquals(
-          name,
-          cache ? 1 : wholeTasks + splitTasks,
-          TestFileIO.OPENED.stream().filter(path -> path.endsWith(name + "-eq.parquet")).count());
+      assertEquals(name, cache ? 1 : wholeTasks + splitTasks, opened(name + "-eq.parquet"));
+      if (cache) {
+        assertEquals(name, 1, opened(name + "-pos-split.parquet"));
+      }
 
       commit(table, planned, results);
       model.check();
     }
+  }
+
+  private static long opened(String file) {
+    return TestFileIO.OPENED.stream().filter(path -> path.endsWith(file)).count();
   }
 
   /**

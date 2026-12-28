@@ -93,7 +93,12 @@ public class PlanRewriteFnTest {
         .setCatalogName("name")
         .setCatalogProperties(
             ImmutableMap.of(
-                "type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP, "warehouse", warehouse.location))
+                "catalog-impl",
+                TestCatalog.class.getName(),
+                "warehouse",
+                warehouse.location,
+                TestCatalog.REFUSE_SCANS,
+                "true"))
         .build();
   }
 

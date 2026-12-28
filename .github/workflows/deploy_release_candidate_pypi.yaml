@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   deploy_release_candidate_pypi:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     steps:
     - name: Mask PyPi id/password
       run: |

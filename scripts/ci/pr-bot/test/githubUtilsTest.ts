@@ -19,6 +19,9 @@
 var assert = require("assert");
 const {
   hasLabel,
+  isBotLogin,
+  isBotUser,
+  isCommitterOrTrustedContributor,
   requestPrReviewers,
   getPullNumberFromPayload,
   getPrActionFromPayload,
@@ -111,6 +114,75 @@ describe("githubUtils", function () {
         mockClient
       );
       assert.deepEqual(requested, [["collaboratorReviewer"]]);
+    });
+  });
+
+  describe("bot and authorization helpers", function () {
+    it("detects bot logins and bot user objects", function () {
+      assert.equal(isBotLogin("dependabot[bot]"), true);
+      assert.equal(isBotLogin("github-actions[bot]"), true);
+      assert.equal(isBotLogin("github-actions"), true);
+      assert.equal(isBotLogin("octocat"), false);
+      assert.equal(isBotUser({ login: "custom", type: "Bot" }), true);
+      assert.equal(isBotUser({ login: "octocat", type: "User" }), false);
+    });
+
+    it("authorizes trusted contributors without calling committer API", async function () {
+      let committerApiCalled = false;
+      const fakeConfig = {
+        isTrustedContributor: (u: string) => u.toLowerCase() === "trusteddev",
+      };
+      const allowed = await isCommitterOrTrustedContributor(
+        "TrustedDev",
+        fakeConfig,
+        async () => {
+          committerApiCalled = true;
+          return false;
+        }
+      );
+      assert.equal(allowed, true);
+      assert.equal(committerApiCalled, false);
+    });
+
+    it("falls back to committer check for non-trusted users", async function () {
+      const fakeConfig = { isTrustedContributor: () => false };
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "committer1",
+          fakeConfig,
+          async () => true
+        ),
+        true
+      );
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "external1",
+          fakeConfig,
+          async () => false
+        ),
+        false
+      );
+      assert.equal(
+        await isCommitterOrTrustedContributor(
+          "unknown",
+          fakeConfig,
+          async () => {
+            const err: any = new Error("Not Found");
+            err.status = 404;
+            throw err;
+          }
+        ),
+        false
+      );
+      await assert.rejects(
+        () =>
+          isCommitterOrTrustedContributor("committer1", fakeConfig, async () => {
+            const err: any = new Error("Internal Server Error");
+            err.status = 500;
+            throw err;
+          }),
+        /Internal Server Error/
+      );
     });
   });
 

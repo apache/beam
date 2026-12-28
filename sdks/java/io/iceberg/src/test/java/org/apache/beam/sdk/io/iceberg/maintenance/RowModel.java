@@ -33,6 +33,7 @@ import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableUtil;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
@@ -151,7 +152,14 @@ class RowModel {
     }
     List<Record> actual = new ArrayList<>();
     try (CloseableIterable<Record> read = IcebergGenerics.read(table).project(schema).build()) {
-      read.forEach(actual::add);
+      for (Record record : read) {
+        // Rows of a file with position deletes come back with _pos too
+        Record projected = GenericRecord.create(schema);
+        schema
+            .columns()
+            .forEach(field -> projected.setField(field.name(), record.getField(field.name())));
+        actual.add(projected);
+      }
     }
     assertThat(actual, containsInAnyOrder(expected.toArray()));
   }
