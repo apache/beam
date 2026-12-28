@@ -73,16 +73,18 @@ class LogAnalyzerTest(unittest.TestCase):
             {"iam-policy-changes", "sa-key-management"},
         )
         for sink in cfg["sinks"]:
+            self.assertTrue(sink.filter_methods)
             self.assertEqual(sink.excluded_principals, [])
 
-    def test_load_config_treats_null_lists_as_empty(self):
+    def test_load_config_treats_null_excluded_principals_as_empty(self):
         yaml_text = (
             "project_id: test-proj\n"
             "bucket_name: test-bucket\n"
             "sinks:\n"
-            "  - name: null-fields\n"
+            "  - name: null-exclusions\n"
             "    description: desc\n"
             "    filter_methods:\n"
+            "      - SetIamPolicy\n"
             "    excluded_principals:\n"
         )
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:
@@ -93,8 +95,32 @@ class LogAnalyzerTest(unittest.TestCase):
         finally:
             os.unlink(tmp_path)
         self.assertEqual(len(cfg["sinks"]), 1)
-        self.assertEqual(cfg["sinks"][0].filter_methods, [])
+        self.assertEqual(cfg["sinks"][0].filter_methods, ["SetIamPolicy"])
         self.assertEqual(cfg["sinks"][0].excluded_principals, [])
+
+    def test_load_config_rejects_empty_or_null_filter_methods(self):
+        for label, field in (
+            ("null", "    filter_methods:\n"),
+            ("empty", "    filter_methods: []\n"),
+            ("omitted", ""),
+        ):
+            with self.subTest(filter_methods=label):
+                yaml_text = (
+                    "project_id: test-proj\n"
+                    "bucket_name: test-bucket\n"
+                    "sinks:\n"
+                    "  - name: bad-sink\n"
+                    "    description: desc\n"
+                    f"{field}"
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:
+                    tmp.write(yaml_text)
+                    tmp_path = tmp.name
+                try:
+                    with self.assertRaises(ValueError):
+                        log_analyzer.load_config_from_yaml(tmp_path)
+                finally:
+                    os.unlink(tmp_path)
 
     def test_construct_filter_without_exclusions(self):
         sink = log_analyzer.SinkCls(
@@ -175,11 +201,11 @@ class LogAnalyzerTest(unittest.TestCase):
 
     def test_send_email_uses_email_message_with_utf8_and_headers(self):
         env = {
-            "SMTP_SERVER": "smtp.example.com",
-            "SMTP_PORT": "465",
-            "EMAIL_RECIPIENT": "dev@beam.apache.org",
-            "EMAIL_ADDRESS": "sender@beam.apache.org",
-            "EMAIL_PASSWORD": "secret",
+            "SMTP_SERVER": "  smtp.example.com  ",
+            "SMTP_PORT": " 465 ",
+            "EMAIL_RECIPIENT": " dev@beam.apache.org ",
+            "EMAIL_ADDRESS": " sender@beam.apache.org ",
+            "EMAIL_PASSWORD": " secret ",
         }
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch("smtplib.SMTP_SSL") as mock_smtp:
@@ -190,7 +216,7 @@ class LogAnalyzerTest(unittest.TestCase):
             mock_smtp.assert_called_once_with(
                 "smtp.example.com", 465, context=mock.ANY, timeout=30
             )
-            server.login.assert_called_once_with("sender@beam.apache.org", "secret")
+            server.login.assert_called_once_with("sender@beam.apache.org", " secret ")
             server.send_message.assert_called_once()
             msg = server.send_message.call_args[0][0]
             self.assertIsInstance(msg, EmailMessage)

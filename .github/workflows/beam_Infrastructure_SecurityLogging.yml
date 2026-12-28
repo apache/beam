@@ -118,6 +118,9 @@ jobs:
         run: |
           ARGS=(--config config.yml generate-report)
           if [[ "${GITHUB_REPOSITORY}" != "apache/beam" || "${GITHUB_REF}" != "refs/heads/master" ]]; then
+            if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN}" == "false" ]]; then
+              echo "::warning::Forcing --dry-run for Generate Weekly Security Report (repo=${GITHUB_REPOSITORY}, ref=${GITHUB_REF}). Live email delivery only runs on apache/beam refs/heads/master."
+            fi
             ARGS+=(--dry-run)
           elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN}" != "false" ]]; then
             ARGS+=(--dry-run)

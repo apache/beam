@@ -302,10 +302,16 @@ def load_config_from_yaml(config_path: str) -> Dict[str, Any]:
     }
 
     for sink_config in config.get("sinks", []):
+        sink_name = sink_config["name"]
+        filter_methods = sink_config.get("filter_methods")
+        if not filter_methods:
+            raise ValueError(
+                f"Sink '{sink_name}' must specify at least one entry in 'filter_methods'."
+            )
         sink = SinkCls(
-            name=sink_config["name"],
+            name=sink_name,
             description=sink_config["description"],
-            filter_methods=sink_config.get("filter_methods") or [],
+            filter_methods=filter_methods,
             excluded_principals=sink_config.get("excluded_principals") or []
         )
         c["sinks"].append(sink)
