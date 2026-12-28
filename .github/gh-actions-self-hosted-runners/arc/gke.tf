@@ -195,6 +195,13 @@ locals {
 data "google_service_account" "service_account" {
   count      = local.uses_default_service_account ? 1 : 0
   account_id = var.service_account_id
+
+  lifecycle {
+    precondition {
+      condition     = var.service_account_id != null ? can(regex("^[[:graph:]]+$", var.service_account_id)) : false
+      error_message = "service_account_id must be a non-empty service account identifier without whitespace when any pool omits service_account."
+    }
+  }
 }
 
 data "google_service_account" "pool_service_accounts" {
