@@ -429,6 +429,22 @@ jobs:
     runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'release' || 'main' }}"]
 ''', "exclude 'pull_request'")
 
+    expectPass('build_runner_image.yml split PR job and multi-line non-PR guard allowed', 'build_runner_image.yml', '''
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+  publish:
+    if: |
+      github.event_name != 'pull_request' &&
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
+
     expectFail('disjunctive if guard allowing pull_request rejected', 'build_wheels.yml', '''
 on:
   push:

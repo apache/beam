@@ -33,12 +33,17 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}'
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate-runner-image:
     if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
     env:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
     - name: Checkout code
@@ -62,6 +67,7 @@ jobs:
     env:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: [self-hosted, ubuntu-24.04, release]
+    timeout-minutes: 60
 
     steps:
     - name: Checkout code
