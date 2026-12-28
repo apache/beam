@@ -91,7 +91,7 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
 
             dup_entry = {
                 "username": "beam-release-runner",
-                "email": "BEAM-RELEASE-RUNNER@apache-beam-testing.iam.gserviceaccount.com",
+                "email": "beam-release-runner@APACHE-BEAM-TESTING.iam.gserviceaccount.com",
                 "member_type": "serviceAccount",
                 "permissions": [{"role": "roles/viewer"}],
             }
@@ -125,10 +125,16 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
             )
 
     @patch("iam.resourcemanager_v3.ProjectsClient")
-    def test_init_rejects_string_or_bytes_excluded_users(self, _mock_client_cls):
+    def test_init_validates_excluded_users(self, _mock_client_cls):
         for bad in ("user@apache-beam-testing.iam.gserviceaccount.com", b"user@example.com"):
-            with self.subTest(bad=bad):
+            with self.subTest(bad_type=bad):
                 with self.assertRaises(TypeError):
+                    iam.IAMPolicyComplianceChecker(
+                        self.project_id, "unused.yml", self.logger, excluded_users=bad
+                    )
+        for bad in ([123], ["   "], ["serviceAccount:user@apache-beam-testing.iam.gserviceaccount.com"]):
+            with self.subTest(bad_value=bad):
+                with self.assertRaises(ValueError):
                     iam.IAMPolicyComplianceChecker(
                         self.project_id, "unused.yml", self.logger, excluded_users=bad
                     )
@@ -158,14 +164,12 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
             checker = iam.IAMPolicyComplianceChecker(
                 self.project_id, str(users_file), self.logger, excluded_users=self.excluded
             )
-            with patch.object(checker, "_to_yaml_file") as mock_write:
-                checker.generate_compliance()
-                mock_write.assert_called_once()
-                exported = mock_write.call_args[0][0]
-                self.assertEqual(
-                    [u["email"] for u in exported],
-                    ["beam-github-actions@apache-beam-testing.iam.gserviceaccount.com"],
-                )
+            checker.generate_compliance()
+            regenerated = yaml.safe_load(users_file.read_text())
+            self.assertEqual(
+                [u["email"] for u in regenerated],
+                ["beam-github-actions@apache-beam-testing.iam.gserviceaccount.com"],
+            )
 
     def test_config_process_excluded_users_validation(self):
         with tempfile.TemporaryDirectory() as td:

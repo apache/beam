@@ -129,6 +129,15 @@ The `print` action can be used for testing notification content without actually
 
 Command-line arguments take precedence over configuration file settings.
 
+### Running Unit Tests
+
+Install dependencies and run the unit tests from `infra/enforcement`:
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -p 'test_*.py'
+```
+
 ## GitHub Actions Integration
 
 The enforcement tools are integrated with GitHub Actions to provide automated compliance monitoring. The workflow is configured to run weekly and automatically create GitHub issues and send email notifications for any policy violations.

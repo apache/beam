@@ -21,12 +21,26 @@ import sys
 import yaml
 from google.api_core import exceptions
 from google.cloud import resourcemanager_v3
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 from sending import SendingClient
-from datetime import datetime, timezone
 
 CONFIG_FILE = "config.yml"
 IAC_DRIFT_IAM_USER = "IAC_DRIFT_IAM_USER"
+
+
+def _normalize_excluded_users(excluded_users: Optional[Iterable[str]]) -> Set[str]:
+    if excluded_users is None:
+        return set()
+    if isinstance(excluded_users, (str, bytes)):
+        raise TypeError("'excluded_users' must be an iterable of email strings, not a single string.")
+    normalized: Set[str] = set()
+    for email in excluded_users:
+        if not isinstance(email, str) or not email.strip() or ":" in email:
+            raise ValueError(
+                "'excluded_users' must contain non-empty email strings without IAM member prefixes."
+            )
+        normalized.add(email.strip().lower())
+    return normalized
 
 class IAMPolicyComplianceChecker:
 
@@ -34,8 +48,10 @@ class IAMPolicyComplianceChecker:
         """
         Returns True if the email is not a service account, or if it is a service account and the email contains the project_id.
         """
-        if email and email.endswith('.gserviceaccount.com'):
-            return self.project_id in email
+        if email:
+            normalized = email.strip().lower()
+            if normalized.endswith('.gserviceaccount.com'):
+                return self.project_id.lower() in normalized
         return True
 
     def __init__(
@@ -51,13 +67,7 @@ class IAMPolicyComplianceChecker:
         self.client = resourcemanager_v3.ProjectsClient()
         self.logger = logger
         self.sending_client = sending_client
-        if isinstance(excluded_users, (str, bytes)):
-            raise TypeError("'excluded_users' must be an iterable of email strings, not a single string.")
-        self.excluded_users = {
-            email.strip().lower()
-            for email in (excluded_users or [])
-            if email and email.strip()
-        }
+        self.excluded_users = _normalize_excluded_users(excluded_users)
 
     def _parse_member(self, member: str) -> tuple[str, Optional[str], str]:
         """Parses an IAM member string to extract type, email, and a derived username.
@@ -390,11 +400,9 @@ def config_process() -> Dict[str, Any]:
     excluded_users = config.get("excluded_users")
     if excluded_users is None:
         excluded_users = []
-    if not isinstance(excluded_users, list) or not all(
-        isinstance(user, str) and user.strip() and ":" not in user
-        for user in excluded_users
-    ):
+    if not isinstance(excluded_users, list):
         raise ValueError("'excluded_users' must be a list of non-empty email strings without IAM member prefixes.")
+    _normalize_excluded_users(excluded_users)
     config_res["excluded_users"] = excluded_users
     config_res["action"] = config.get("action", "check")
 
