@@ -2460,6 +2460,12 @@ class GroupByTest(_AbstractFrameTest):
     })
     self._run_test(lambda df: df.groupby('group').date.agg(np.max, 0), df)
 
+    # pandas can't store the bool in a column of dates.
+    df['bar'] = [1, 2, 3]
+    for func in (all, any):
+      self._run_error_test(lambda df: df.groupby('group').date.agg(func), df)
+      self._run_error_test(lambda df: df.groupby('group').agg(func), df)
+
   @parameterized.expand([
       ('any_axis', np.any, [1]),
       ('builtin_all', all, [0]),
@@ -2475,6 +2481,28 @@ class GroupByTest(_AbstractFrameTest):
     self._run_error_test(
         lambda df: df.groupby('group').foo.agg(func, *args, **kwargs),
         GROUPBY_DF)
+
+  @parameterized.expand([
+      ('builtin_all', all, [0]),
+      ('quantile_no_args', np.quantile, []),
+      ('sum_min_count', np.sum, [], {
+          'min_count': 2
+      }),
+  ])
+  def test_groupby_agg_function_invalid_args_dtypes(
+      self, _, func, args, kwargs=None):
+    # The error is raised at construction even if there is also a column of
+    # strings, which has no obvious sample value.
+    kwargs = kwargs or {}
+    self._run_error_test(
+        lambda df: df.groupby('group').agg(func, *args, **kwargs), GROUPBY_DF)
+
+    df = pd.DataFrame({
+        'interval': pd.interval_range(0, 3),
+        'group': ['a', 'a', 'b'],
+    })
+    self._run_error_test(
+        lambda df: df.groupby('group').interval.agg(func, *args, **kwargs), df)
 
   @parameterized.expand(['all', 'any'])
   def test_groupby_positional_skipna(self, agg_type):

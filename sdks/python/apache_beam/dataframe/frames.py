@@ -4895,22 +4895,40 @@ def _proxy_sample(proxy):
     # pyarrow raises a NotImplementedError, for example for dates and lists.
     return None
 
+def _sample_values(dtype):
+  """Returns an array with one value of the given dtype, or None if there is no
+  obvious value."""
+  if dtype == object:
+    return None
+  if isinstance(dtype, pd.CategoricalDtype):
+    if len(dtype.categories) == 0:
+      return None
+    return pd.Categorical.from_codes([0], dtype=dtype)
+  if isinstance(dtype, pd.IntervalDtype):
+    breaks = pd.Series([0, 1]).astype(dtype.subtype)
+    return pd.arrays.IntervalArray.from_breaks(breaks, closed=dtype.closed)
+  sample = _proxy_sample(pd.Series(dtype=dtype))
+  if sample is not None:
+    return sample.array
+  if isinstance(dtype, pd.ArrowDtype):
+    # Values for dates and decimals, binary data, lists and structs.
+    for value in (0, b'', [], {}):
+      try:
+        return pd.array([value], dtype=dtype)
+      except (TypeError, ValueError, NotImplementedError):
+        pass
+  return None
+
 def _one_row_sample(proxy):
   """Returns a one row DataFrame or Series with the dtypes and names of the given
   proxy. The index is a placeholder, except that categorical levels keep their
   categories."""
   def sample_values(dtype):
-    if isinstance(dtype, pd.CategoricalDtype):
-      code = 0 if len(dtype.categories) else -1
-      return pd.Categorical.from_codes([code], dtype=dtype)
-    if isinstance(dtype, pd.IntervalDtype):
-      breaks = pd.Series([0, 1]).astype(dtype.subtype)
-      return pd.arrays.IntervalArray.from_breaks(breaks, closed=dtype.closed)
-    if dtype == object:
-      return ['']
-    sample = _proxy_sample(pd.Series(dtype=dtype))
+    values = _sample_values(dtype)
+    if values is not None:
+      return values
     # Other extension dtypes, such as period, support a missing value.
-    return pd.array([None], dtype=dtype) if sample is None else sample.array
+    return [''] if dtype == object else pd.array([None], dtype=dtype)
 
   levels = [proxy.index.get_level_values(i) for i in range(proxy.index.nlevels)]
   index = pd.MultiIndex.from_arrays([
@@ -4956,12 +4974,16 @@ def _function_agg_proxy(
   try:
     proxy = agg(sample, observed=True)
   except Exception:
-    columns = [ungrouped] if ungrouped.ndim == 1 else [
-        col for _, col in ungrouped.items()
+    dtypes = [ungrouped.dtype] if ungrouped.ndim == 1 else ungrouped.dtypes
+    columns = [
+        i for i, dtype in enumerate(dtypes) if _sample_values(dtype) is not None
     ]
-    if all(_proxy_sample(col) is not None for col in columns):
+    if len(columns) == len(dtypes):
       # The arguments are invalid.
       raise
+    if columns:
+      # Raises an error if the arguments are also invalid for these columns.
+      agg(sample.iloc[:, columns], observed=True)
     # The function may still support the real values of the other columns.
     return agg(ungrouped, observed=True)
 
