@@ -22,6 +22,21 @@ name: GCP Security Log Analyzer
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform (generate-report, initialize, or both)'
+        required: false
+        type: choice
+        options:
+          - generate-report
+          - initialize
+          - both
+        default: generate-report
+      dry_run:
+        description: 'Print report without sending email and skip live sink initialization'
+        required: false
+        type: boolean
+        default: true
   schedule:
     # Once a week at 9:00 AM on Monday
     - cron: '0 9 * * 1'
@@ -64,12 +79,21 @@ jobs:
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Initialize Log Sinks
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: >-
+          github.repository == 'apache/beam' &&
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' &&
+            toJSON(inputs.dry_run) == 'false' &&
+            (inputs.action == 'initialize' || inputs.action == 'both')))
         working-directory: ./infra/security
         run: python log_analyzer.py --config config.yml initialize
 
       - name: Generate Weekly Security Report
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: >-
+          (github.event_name == 'schedule' && github.repository == 'apache/beam') ||
+          (github.event_name == 'workflow_dispatch' &&
+           ((inputs.action || 'generate-report') == 'generate-report' || inputs.action == 'both'))
         working-directory: ./infra/security
         env:
           SMTP_SERVER: smtp.gmail.com
@@ -77,4 +101,13 @@ jobs:
           EMAIL_ADDRESS: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_PASSWORD }}
           EMAIL_RECIPIENT: "dev@beam.apache.org"
-        run: python log_analyzer.py --config config.yml generate-report
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ toJSON(inputs.dry_run) }}
+        run: |
+          ARGS=(--config config.yml generate-report)
+          if [[ "${GITHUB_REPOSITORY}" != "apache/beam" || "${GITHUB_REF}" != "refs/heads/master" ]]; then
+            ARGS+=(--dry-run)
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN}" != "false" ]]; then
+            ARGS+=(--dry-run)
+          fi
+          python log_analyzer.py "${ARGS[@]}"

@@ -19,12 +19,13 @@ import yaml
 import logging
 import smtplib
 import os
+import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from google.cloud import logging_v2
 from google.cloud import storage
 from typing import List, Dict, Any
-import argparse
 
 REPORT_SUBJECT = "Weekly IAM Security Events Report"
 REPORT_BODY_TEMPLATE = """
@@ -234,41 +235,53 @@ class LogAnalyzer():
     def send_email(self, subject: str, body: str) -> None:
         """
         Sends an email with the specified subject and body.
-        If email configuration is not fully set, it prints the email instead.
+        Raises ValueError if required SMTP configuration is missing and
+        re-raises SMTP/delivery errors so CI fails loudly.
 
         Args:
             subject (str): The subject of the email.
             body (str): The body of the email.
         """
-        smtp_server = os.getenv("SMTP_SERVER")
-        smtp_port_str = os.getenv("SMTP_PORT")
-        recipient = os.getenv("EMAIL_RECIPIENT")
-        email = os.getenv("EMAIL_ADDRESS")
-        password = os.getenv("EMAIL_PASSWORD")
+        required_vars = {
+            "SMTP_SERVER": os.getenv("SMTP_SERVER"),
+            "SMTP_PORT": os.getenv("SMTP_PORT"),
+            "EMAIL_RECIPIENT": os.getenv("EMAIL_RECIPIENT"),
+            "EMAIL_ADDRESS": os.getenv("EMAIL_ADDRESS"),
+            "EMAIL_PASSWORD": os.getenv("EMAIL_PASSWORD"),
+        }
+        missing = [name for name, val in required_vars.items() if not val]
+        if missing:
+            raise ValueError(
+                f"Missing required email configuration environment variable(s): {', '.join(missing)}"
+            )
 
-        if not all([smtp_server, smtp_port_str, recipient, email, password]):
-            self.logger.warning("Email configuration is not fully set. Printing email instead.")
-            print(f"Subject: {subject}\n")
-            print(f"Body:\n{body}")
-            return
-
+        smtp_server = required_vars["SMTP_SERVER"]
+        smtp_port_str = required_vars["SMTP_PORT"]
+        recipient = required_vars["EMAIL_RECIPIENT"]
+        email = required_vars["EMAIL_ADDRESS"]
+        password = required_vars["EMAIL_PASSWORD"]
         assert smtp_server is not None
         assert smtp_port_str is not None
         assert recipient is not None
         assert email is not None
         assert password is not None
 
-        message = f"Subject: {subject}\n\n{body}"
+        message = EmailMessage()
+        message["From"] = email
+        message["To"] = recipient
+        message["Subject"] = subject
+        message.set_content(body)
         context = ssl.create_default_context()
 
         try:
             smtp_port = int(smtp_port_str)
-            with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context) as server:
+            with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context, timeout=30) as server:
                 server.login(email, password)
-                server.sendmail(email, recipient, message)
+                server.send_message(message)
             self.logger.info(f"Successfully sent email report to {recipient}")
         except Exception as e:
             self.logger.error(f"Failed to send email report: {e}")
+            raise
 
 def load_config_from_yaml(config_path: str) -> Dict[str, Any]:
     with open(config_path, 'r') as file:

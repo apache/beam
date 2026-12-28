@@ -23,7 +23,7 @@ logging:
 # gcloud storage bucket
 bucket_name: "beam-sec-analytics-and-logging"
 
-# GCP Log sinks
+# GCP Log sinks (note: `description` is documentation-only and not synced to Cloud Logging).
 sinks:
   - name: iam-policy-changes
     description: Monitors changes to IAM policies across all principals.
