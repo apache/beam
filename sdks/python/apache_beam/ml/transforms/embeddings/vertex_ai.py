@@ -75,6 +75,8 @@ TASK_TYPE_INPUTS = [
 _BATCH_SIZE = 5  # Vertex AI limits requests to 5 at a time.
 
 _EMBEDDINGS_MANAGER_KWARGS = frozenset({
+    'columns',
+    'type_adapter',
     'load_model_args',
     'min_batch_size',
     'max_batch_size',
@@ -550,7 +552,7 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
         image_column=image_column,
         video_column=video_column,
         text_column=text_column)
-    super().__init__(type_adapter=self.type_adapter, **kwargs)
+    super().__init__(columns=None, type_adapter=self.type_adapter, **kwargs)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAIMultiModalEmbeddingHandler(

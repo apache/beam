@@ -34,6 +34,7 @@ from vertexai.vision_models import Video
 from vertexai.vision_models import VideoSegmentConfig
 
 from apache_beam.ml.transforms.base import EmbeddingsManager
+from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.embeddings import vertex_ai
 
 
@@ -125,13 +126,15 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
       config = make_config(
           min_batch_size=1,
           max_batch_size=3,
-          large_model=False,
+          large_model=True,
           load_model_args={'device': 'cpu'},
           inference_args={'auto_truncate': True},
           num_retries=2)
       handler = config.get_model_handler()
       ptransform = config.get_ptransform_for_processing()
 
+    self.assertTrue(config.large_model)
+    self.assertEqual(config.load_model_args, {'device': 'cpu'})
     self.assertEqual(handler.num_retries, 2)
     self.assertEqual(
         ptransform._model_handler.batch_elements_kwargs(), {
@@ -144,14 +147,17 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
         name
         for name, param in inspect.signature(
             EmbeddingsManager.__init__).parameters.items()
-        if param.kind != inspect.Parameter.VAR_KEYWORD and name not in (
-            'self', 'columns', 'type_adapter')
+        if param.kind != inspect.Parameter.VAR_KEYWORD and name != 'self'
     }
     expected = sig_params | {'inference_args'}
     self.assertEqual(vertex_ai._EMBEDDINGS_MANAGER_KWARGS, expected)
 
   def test_remove_embeddings_manager_kwargs_preserves_handler_kwargs(self):
     original = {
+        'columns': ['text'],
+        'type_adapter': EmbeddingTypeAdapter(
+            input_fn=lambda batch: batch,
+            output_fn=lambda batch, emb: list(emb)),
         'load_model_args': {
             'device': 'cpu'
         },
@@ -163,10 +169,47 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
         },
         'num_retries': 3,
         'throttle_delay_secs': 5,
+        'unknown_arg': 123,
     }
     filtered = vertex_ai._remove_embeddings_manager_kwargs(original)
-    self.assertEqual(filtered, {'num_retries': 3, 'throttle_delay_secs': 5})
+    self.assertEqual(
+        filtered, {
+            'num_retries': 3, 'throttle_delay_secs': 5, 'unknown_arg': 123
+        })
     self.assertIn('min_batch_size', original)
+    self.assertIn('columns', original)
+    self.assertIn('type_adapter', original)
+
+  def test_type_adapter_multimodal_columns_and_unknown_kwarg_errors(self):
+    adapter = EmbeddingTypeAdapter(
+        input_fn=lambda batch: batch, output_fn=lambda batch, emb: list(emb))
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
+      text_cfg = vertex_ai.VertexAITextEmbeddings(
+          model_name='text-embedding-004', columns=None, type_adapter=adapter)
+      self.assertIs(text_cfg.type_adapter, adapter)
+      text_handler = text_cfg.get_model_handler()
+      self.assertEqual(text_handler.model_name, 'text-embedding-004')
+
+      img_cfg = vertex_ai.VertexAIImageEmbeddings(
+          model_name='multimodalembedding@001',
+          columns=None,
+          dimension=128,
+          type_adapter=adapter)
+      self.assertIs(img_cfg.type_adapter, adapter)
+      img_handler = img_cfg.get_model_handler()
+      self.assertEqual(img_handler.model_name, 'multimodalembedding@001')
+
+      with self.assertRaises(TypeError):
+        vertex_ai.VertexAIMultiModalEmbeddings(
+            model_name='multimodalembedding@001',
+            text_column='text',
+            dimension=128,
+            columns=['text'])
+
+      bad_cfg = vertex_ai.VertexAITextEmbeddings(
+          model_name='text-embedding-004', columns=['text'], unknown_arg=123)
+      with self.assertRaises(TypeError):
+        bad_cfg.get_model_handler()
 
 
 if __name__ == '__main__':
