@@ -494,6 +494,37 @@ class YamlPubSubTest(unittest.TestCase):
               format: RAW
             '''))
 
+  def test_write_json_with_publish_time_field(self):
+    with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
+        pickle_library='cloudpickle')) as p:
+      message = PubsubMessage(
+          b'msg1', {},
+          publish_time=datetime.datetime(
+              2018, 3, 12, 13, 37, 1, 234567, tzinfo=datetime.timezone.utc))
+      with mock.patch('apache_beam.io.ReadFromPubSub',
+                      FakeReadFromPubSub(topic='my_topic', messages=[message])):
+        with mock.patch(
+            'apache_beam.io.WriteToPubSub',
+            FakeWriteToPubSub(
+                topic='my_other_topic',
+                messages=[PubsubMessage(
+                    b'{"payload": "msg1", '
+                    b'"publish_time": "2018-03-12T13:37:01.234567Z"}', {})])):
+          _ = p | YamlTransform(
+              '''
+              type: chain
+              transforms:
+                - type: ReadFromPubSub
+                  config:
+                    topic: my_topic
+                    format: STRING
+                    publish_time_field: publish_time
+                - type: WriteToPubSub
+                  config:
+                    topic: my_other_topic
+                    format: JSON
+              ''')
+
   def test_write_with_attribute(self):
     with beam.Pipeline(options=beam.options.pipeline_options.PipelineOptions(
         pickle_library='cloudpickle')) as p:
