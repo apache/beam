@@ -164,6 +164,44 @@ A     B
     self._run_read_write_test(
         'parquet', {}, {}, dict(check_index=False), ['pyarrow'])
 
+  @pytest.mark.uses_pyarrow
+  def test_write_partitioned_parquet(self):
+    data = pd.DataFrame({'region': ['east', 'west', 'east'], 'id': [1, 2, 3]})
+    output = os.path.join(self.temp_dir(), 'dataset')
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(output, partition_cols=['region'], index=False)
+    for region in ('east', 'west'):
+      self.assertTrue(os.path.isdir(os.path.join(output, 'region=' + region)))
+    rows = pd.read_parquet(output)
+    self.assertCountEqual(zip(rows.region, rows.id), zip(data.region, data.id))
+
+  @pytest.mark.uses_pyarrow
+  def test_write_nested_parquet_partitions(self):
+    data = pd.DataFrame({
+        'region': ['a/b', 'a/b', None],
+        'year': [2025, 2026, 2025],
+        'id': [1, 2, 3]
+    })
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(
+          output,
+          partition_cols=['region', 'year'],
+          num_shards=1,
+          file_naming=fileio.single_file_naming('rows.parquet'),
+          index=False)
+    for region, year, row_id in [
+        ('a%2Fb', 2025, 1), ('a%2Fb', 2026, 2),
+        ('__HIVE_DEFAULT_PARTITION__', 2025, 3)
+    ]:
+      path = os.path.join(
+          output, 'region=' + region, 'year=' + str(year), 'rows.parquet')
+      shard = pd.read_parquet(path)
+      self.assertEqual(list(shard.columns), ['id'])
+      self.assertEqual(list(shard.id), [row_id])
+
   @parameterized.expand([
       ('csv', dict(index_col=0)),
       ('csv', dict(index_col=0, splittable=True)),

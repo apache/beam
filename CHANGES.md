@@ -66,6 +66,7 @@
 
 ## Bugfixes
 
+* Python DataFrame `to_parquet` writes separate dataset directories for the columns in `partition_cols` ([#20915](https://github.com/apache/beam/issues/20915)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 

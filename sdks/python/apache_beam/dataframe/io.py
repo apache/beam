@@ -46,6 +46,7 @@ import re
 from io import BytesIO
 from io import StringIO
 from io import TextIOWrapper
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -695,6 +696,22 @@ def _split_for_shards(df, num_shards):
       yield piece
 
 
+def _parquet_partitions(df, columns):
+  import pyarrow as pa
+
+  for keys, group in df.groupby(columns, sort=False, observed=True,
+                                dropna=False):
+    if len(columns) == 1 and not isinstance(keys, tuple):
+      keys = (keys, )
+    parts = []
+    for name, value in zip(columns, keys):
+      encoded = (
+          '__HIVE_DEFAULT_PARTITION__' if pd.isna(value) else quote(
+              pa.scalar(value).cast(pa.string()).as_py(), safe=''))
+      parts.append(quote(name, safe='') + '=' + encoded)
+    yield '/'.join(parts), group.drop(columns=columns)
+
+
 class _WriteToPandas(beam.PTransform):
   def __init__(
       self, writer, path, args, kwargs, incremental=False, binary=True):
@@ -707,7 +724,10 @@ class _WriteToPandas(beam.PTransform):
 
   def expand(self, pcoll):
     kwargs = dict(self.kwargs)
-    if 'file_naming' in kwargs:
+    partitions = (
+        kwargs.pop('partition_cols', None)
+        if self.writer == 'to_parquet' else None)
+    if partitions or 'file_naming' in kwargs:
       dir, name = self.path, ''
     else:
       dir, name = io.filesystems.FileSystems.split(self.path)
@@ -726,10 +746,35 @@ class _WriteToPandas(beam.PTransform):
       write_to_files_kwargs['max_writers_per_bundle'] = max_writers_per_bundle
 
     file_naming = kwargs.pop('file_naming', fileio.default_file_naming(name))
+    sink_type = _WriteToPandasFileSink
+    if partitions:
+      pcoll = pcoll | 'GroupParquetPartitions' >> beam.FlatMap(
+          _parquet_partitions, partitions)
+      write_to_files_kwargs['destination'] = lambda record: record[0]
+      sink_type = _PartitionedParquetFileSink
+      shard_naming = file_naming
+      if 'file_naming' not in self.kwargs:
+        shard_naming = fileio.default_file_naming('part', '.parquet')
+
+      def partition_naming(
+          window, pane, shard, count, compression, destination):
+        fs = io.filesystems.FileSystems
+        directory = fs.join(dir, destination)
+        if fs.get_filesystem(directory).has_dirs():
+          try:
+            fs.mkdirs(directory)
+          except IOError:
+            if not fs.exists(directory):
+              raise
+        filename = shard_naming(
+            window, pane, shard, count, compression, destination)
+        return destination + '/' + filename
+
+      file_naming = partition_naming
     return pcoll | fileio.WriteToFiles(
         path=dir,
         file_naming=file_naming,
-        sink=lambda _: _WriteToPandasFileSink(
+        sink=lambda _: sink_type(
             self.writer, self.args, kwargs, self.incremental, self.binary),
         **write_to_files_kwargs)
 
@@ -820,6 +865,11 @@ class _WriteToPandasFileSink(fileio.FileSink):
     if self.buffer:
       self.write_to(pd.concat(self.buffer), self.file_handle)
       self.file_handle.flush()
+
+
+class _PartitionedParquetFileSink(_WriteToPandasFileSink):
+  def buffer_record(self, value):
+    super().buffer_record(value[1])
 
 
 class ReadViaPandas(beam.PTransform):
