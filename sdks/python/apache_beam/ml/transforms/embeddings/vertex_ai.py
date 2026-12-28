@@ -93,6 +93,21 @@ def _remove_embeddings_manager_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
   }
 
 
+def _warn_unsupported_manager_args(
+    class_name: str, manager: EmbeddingsManager) -> None:
+  unsupported = [
+      name for name, val in (
+          ('load_model_args', manager.load_model_args),
+          ('large_model', manager.large_model),
+          ('inference_args', manager.inference_args), ) if val
+  ]
+  if unsupported:
+    LOGGER.warning(
+        '%s ignores %s because Vertex AI remote handlers do not use them.',
+        class_name,
+        ', '.join(unsupported))
+
+
 LOGGER = logging.getLogger("VertexAIEmbeddings")
 
 
@@ -197,7 +212,8 @@ class VertexAITextEmbeddings(EmbeddingsManager):
 
     Args:
       model_name: The name of the Vertex AI Text Embedding model.
-      columns: The columns containing the text to be embedded.
+      columns: The columns containing the text to be embedded. Can be ``None``
+        if a custom ``type_adapter`` is supplied via ``**kwargs``.
       task_type: The downstream task for the embeddings. Valid values are
         RETRIEVAL_QUERY, RETRIEVAL_DOCUMENT, SEMANTIC_SIMILARITY,
         CLASSIFICATION, CLUSTERING. For more information on the task type,
@@ -216,6 +232,7 @@ class VertexAITextEmbeddings(EmbeddingsManager):
     self.task_type = task_type
     self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     super().__init__(columns=columns, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAITextEmbeddingHandler(
@@ -302,7 +319,8 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
 
     Args:
       model_name: The name of the Vertex AI Multi-Modal Embedding model.
-      columns: The columns containing the image to be embedded.
+      columns: The columns containing the image to be embedded. Can be ``None``
+        if a custom ``type_adapter`` is supplied via ``**kwargs``.
       dimension: The length of the embedding vector to generate. Must be one of
         128, 256, 512, or 1408. If not set, Vertex AI's default value is 1408.
       project: The default GCP project for API calls.
@@ -320,6 +338,7 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
           "dimension argument must be one of 128, 256, 512, or 1408")
     self.dimension = dimension
     super().__init__(columns=columns, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAIImageEmbeddingHandler(
@@ -553,6 +572,7 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
         video_column=video_column,
         text_column=text_column)
     super().__init__(columns=None, type_adapter=self.type_adapter, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAIMultiModalEmbeddingHandler(

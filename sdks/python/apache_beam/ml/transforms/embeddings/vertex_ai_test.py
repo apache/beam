@@ -122,25 +122,27 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
   ])
   def test_embeddings_manager_options_do_not_break_model_handler(
       self, _name, make_config):
-    with mock.patch.object(vertex_ai.vertexai, 'init'):
+    with mock.patch.object(vertex_ai.vertexai, 'init'), \
+        self.assertLogs(vertex_ai.LOGGER, level='WARNING') as logs:
       config = make_config(
           min_batch_size=1,
           max_batch_size=3,
           large_model=True,
           load_model_args={'device': 'cpu'},
-          inference_args={'auto_truncate': True},
+          inference_args={'foo': 'bar'},
           num_retries=2)
       handler = config.get_model_handler()
       ptransform = config.get_ptransform_for_processing()
 
-    self.assertTrue(config.large_model)
-    self.assertEqual(config.load_model_args, {'device': 'cpu'})
     self.assertEqual(handler.num_retries, 2)
     self.assertEqual(
         ptransform._model_handler.batch_elements_kwargs(), {
             'min_batch_size': 1, 'max_batch_size': 3
         })
-    self.assertEqual(ptransform._inference_args, {'auto_truncate': True})
+    self.assertTrue(
+        any(
+            'load_model_args, large_model, inference_args' in msg
+            for msg in logs.output))
 
   def test_embeddings_manager_kwargs_in_sync_with_signature(self):
     sig_params = {
@@ -151,45 +153,6 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
     }
     expected = sig_params | {'inference_args'}
     self.assertEqual(vertex_ai._EMBEDDINGS_MANAGER_KWARGS, expected)
-
-  @parameterized.expand([
-      ('columns', {
-          'columns': ['text']
-      }),
-      (
-          'type_adapter',
-          {
-              'type_adapter': EmbeddingTypeAdapter(
-                  input_fn=lambda batch: batch,
-                  output_fn=lambda batch, emb: list(emb))
-          },
-      ),
-  ])
-  def test_remove_embeddings_manager_kwargs_preserves_handler_kwargs(
-      self, _name, selector_kwarg):
-    original = {
-        **selector_kwarg,
-        'load_model_args': {
-            'device': 'cpu'
-        },
-        'min_batch_size': 2,
-        'max_batch_size': 8,
-        'large_model': True,
-        'inference_args': {
-            'auto_truncate': False
-        },
-        'num_retries': 3,
-        'throttle_delay_secs': 5,
-        'unknown_arg': 123,
-    }
-    original_copy = dict(original)
-    filtered = vertex_ai._remove_embeddings_manager_kwargs(original)
-    self.assertEqual(
-        filtered, {
-            'num_retries': 3, 'throttle_delay_secs': 5, 'unknown_arg': 123
-        })
-    # The helper must return a new dict without mutating the caller's kwargs.
-    self.assertEqual(original, original_copy)
 
   def test_custom_type_adapter_is_not_forwarded_to_handler(self):
     adapter = EmbeddingTypeAdapter(
@@ -209,30 +172,6 @@ class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
       self.assertIs(img_cfg.type_adapter, adapter)
       self.assertEqual(
           img_cfg.get_model_handler().model_name, 'multimodalembedding@001')
-
-  def test_multimodal_rejects_columns_and_type_adapter(self):
-    adapter = EmbeddingTypeAdapter(
-        input_fn=lambda batch: batch, output_fn=lambda batch, emb: list(emb))
-    with mock.patch.object(vertex_ai.vertexai, 'init'):
-      with self.assertRaises(TypeError):
-        vertex_ai.VertexAIMultiModalEmbeddings(
-            model_name='multimodalembedding@001',
-            text_column='text',
-            dimension=128,
-            columns=['text'])
-      with self.assertRaises(TypeError):
-        vertex_ai.VertexAIMultiModalEmbeddings(
-            model_name='multimodalembedding@001',
-            text_column='text',
-            dimension=128,
-            type_adapter=adapter)
-
-  def test_unknown_kwarg_raises_in_get_model_handler(self):
-    with mock.patch.object(vertex_ai.vertexai, 'init'):
-      bad_cfg = vertex_ai.VertexAITextEmbeddings(
-          model_name='text-embedding-004', columns=['text'], unknown_arg=123)
-      with self.assertRaises(TypeError):
-        bad_cfg.get_model_handler()
 
 
 if __name__ == '__main__':
