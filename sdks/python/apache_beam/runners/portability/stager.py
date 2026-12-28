@@ -732,8 +732,8 @@ class Stager(object):
       num_retries=4, retry_filter=retry_on_non_zero_exit)
   def _populate_requirements_cache(
       requirements_file, cache_dir, populate_cache_with_sdists=False):
-    # The 'pip download' command will not download again if it finds the
-    # tarball with the proper version already present.
+    # The 'pip download' command avoids re-downloading from PyPI when a
+    # matching package (wheel or sdist) is already in cache_dir (--find-links).
     # It downloads the packages listed in the requirements file into a
     # temporary directory with --no-deps before copying any new files into the
     # cache directory, and returns the set of package filenames for this run.

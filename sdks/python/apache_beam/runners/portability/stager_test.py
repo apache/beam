@@ -980,17 +980,16 @@ class StagerTest(unittest.TestCase):
     options.view_as(SetupOptions).requirements_cache = requirements_cache_dir
     options.view_as(SetupOptions).requirements_file = os.path.join(
         source_dir, stager.REQUIREMENTS_FILE)
+    expected = [f'pkg_{i:02d}.whl' for i in range(10)]
     self.create_temp_file(
         os.path.join(source_dir, stager.REQUIREMENTS_FILE),
-        'pkg_c\npkg_a\npkg_b')
-
-    expected = ['pkg_a.whl', 'pkg_b.whl', 'pkg_c.whl']
+        '\n'.join(f'pkg_{i:02d}' for i in reversed(range(10))))
 
     def populate_multiple(
         requirements_file, cache_dir, populate_cache_with_sdists=False):
       for pkg in reversed(expected):
         self.create_temp_file(os.path.join(cache_dir, pkg), pkg)
-      return {'pkg_c.whl', 'pkg_a.whl', 'pkg_b.whl'}
+      return set(reversed(expected))
 
     resources = self.stager.create_and_stage_job_resources(
         options,
