@@ -33,6 +33,7 @@ import static org.junit.Assume.assumeTrue;
 
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.io.UncheckedIOException;
@@ -534,6 +535,66 @@ public class IcebergWriteSchemaTransformProviderTest {
   @Test
   public void testOverwriteWithoutBaselineUsingManagedTransform() throws Exception {
     writeOverwriteUsingManagedTransform(null, false);
+  }
+
+  @Test
+  public void testOverwriteRejectsProjectionsRemovingFilterColumn() throws Exception {
+    for (String projection : asList("drop", "keep", "only")) {
+      String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
+      Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+      table
+          .newAppend()
+          .appendFile(
+              warehouse.writeRecords(
+                  projection + "-original.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
+          .commit();
+      long baseSnapshot = table.currentSnapshot().snapshotId();
+      Map<String, Object> config = new HashMap<>();
+      config.put("table", identifier);
+      config.put(
+          "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
+      config.put("mode", "overwrite-by-filter");
+      config.put("overwrite_filter", "id < 3");
+      config.put("validate_from_snapshot_id", baseSnapshot);
+      config.put("distribution_mode", distributionMode.name());
+
+      Row input;
+      if ("only".equals(projection)) {
+        Schema dataSchema = Schema.builder().addNullableStringField("data").build();
+        Row record = Row.withSchema(dataSchema).addValues("replacement").build();
+        Schema inputSchema =
+            Schema.builder().addInt64Field("id").addRowField("record", dataSchema).build();
+        input = Row.withSchema(inputSchema).addValues(0L, record).build();
+        config.put("only", "record");
+      } else {
+        Schema inputSchema = IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+        input = Row.withSchema(inputSchema).addValues(0L, "replacement").build();
+        config.put(projection, "drop".equals(projection) ? asList("id") : asList("data"));
+      }
+      Pipeline pipeline = Pipeline.create();
+      pipeline
+          .apply(Create.of(input).withRowSchema(input.getSchema()))
+          .apply(Managed.write(Managed.ICEBERG).withConfig(config));
+
+      RuntimeException failure =
+          assertThrows(RuntimeException.class, () -> pipeline.run().waitUntilFinish());
+      Throwable cause = Throwables.getRootCause(failure);
+      assertThat(projection, cause, Matchers.instanceOf(IllegalStateException.class));
+      assertThat(
+          projection,
+          cause.getMessage(),
+          Matchers.allOf(
+              Matchers.containsString("Beam Row schema and Iceberg schema have different sizes."),
+              Matchers.containsString("Beam Row columns: [data]"),
+              Matchers.containsString("Iceberg schema columns: [id, data]")));
+
+      table.refresh();
+      assertEquals(projection, baseSnapshot, table.currentSnapshot().snapshotId());
+      assertThat(
+          projection,
+          ImmutableList.copyOf(IcebergGenerics.read(table).build()),
+          Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+    }
   }
 
   private void writeOverwriteUsingManagedTransform(@Nullable String projection) throws Exception {

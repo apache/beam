@@ -178,6 +178,59 @@ public class IcebergIOOverwriteTest {
     }
 
     @Test
+    public void overwriteWithExistingPositionAndEqualityDeletes() throws Exception {
+      Table table =
+          warehouse.createTable(
+              TABLE_ID,
+              SCHEMA,
+              PartitionSpec.unpartitioned(),
+              ImmutableMap.of("format-version", "2"));
+      DataFile overwritten =
+          warehouse.writeRecords(
+              "overwritten.parquet",
+              SCHEMA,
+              ImmutableList.of(record(1L, "a"), record(2L, "a"), record(3L, "a")));
+      DataFile retained =
+          warehouse.writeRecords(
+              "retained.parquet",
+              SCHEMA,
+              ImmutableList.of(record(4L, "c"), record(5L, "c"), record(6L, "c")));
+      table.newAppend().appendFile(overwritten).appendFile(retained).commit();
+      Schema deleteSchema = table.schema().select("id");
+      DeleteFile equalityDeletes =
+          warehouse.writeEqualityDeletes(
+              table,
+              "equality-deletes.parquet",
+              deleteSchema,
+              null,
+              ImmutableList.of(
+                  GenericRecord.create(deleteSchema).copy("id", 2L),
+                  GenericRecord.create(deleteSchema).copy("id", 5L)));
+      table
+          .newRowDelta()
+          .addDeletes(
+              warehouse.writePositionDeletes(
+                  table, "overwritten-position-deletes.parquet", overwritten, 0L))
+          .addDeletes(
+              warehouse.writePositionDeletes(
+                  table, "retained-position-deletes.parquet", retained, 0L))
+          .addDeletes(equalityDeletes)
+          .commit();
+      assertRows(table, record(3L, "a"), record(6L, "c"));
+      long baseline = table.currentSnapshot().snapshotId();
+
+      runReplacement(
+          ImmutableList.of(
+              Row.withSchema(ROW_SCHEMA).addValues(1L, "a").build(),
+              Row.withSchema(ROW_SCHEMA).addValues(2L, "a").build(),
+              Row.withSchema(ROW_SCHEMA).addValues(10L, "a").build()),
+          baseline);
+
+      table.refresh();
+      assertRows(table, record(1L, "a"), record(2L, "a"), record(10L, "a"), record(6L, "c"));
+    }
+
+    @Test
     public void emptyReplacementClearsSelectedPartitions() throws Exception {
       Table table = initialTable();
       long baseline = table.currentSnapshot().snapshotId();
@@ -300,7 +353,12 @@ public class IcebergIOOverwriteTest {
 
     private static void assertRows(Table table, Record... expected) throws Exception {
       try (CloseableIterable<Record> records = IcebergGenerics.read(table).build()) {
-        assertThat(ImmutableList.copyOf(records), containsInAnyOrder(expected));
+        // Position-delete reads may include Iceberg's internal row-position field.
+        List<Record> actual = new ArrayList<>();
+        for (Record row : records) {
+          actual.add(record((Long) row.getField("id"), (String) row.getField("category")));
+        }
+        assertThat(actual, containsInAnyOrder(expected));
       }
     }
   }
