@@ -31,6 +31,7 @@ permissions:
 
 env:
     DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
+    BEAM_DISABLE_REMOTE_CACHE: 'true'
 
 jobs:
   beam_Release_NightlySnapshot:

@@ -60,14 +60,22 @@ develocity {
     }
 }
 
-// Match BeamModulePlugin.parseBooleanProperty semantics (-PisRelease sets empty string).
+// Match BeamModulePlugin.parseBooleanProperty semantics (-PisRelease sets empty string,
+// and Groovy String.toBoolean() trims whitespace and accepts "true", "y", and "1").
 val isRelease =
     settings.providers
         .gradleProperty("isRelease")
-        .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+        .map {
+            val trimmed = it.trim()
+            it.isEmpty() ||
+                trimmed.equals("true", ignoreCase = true) ||
+                trimmed.equals("y", ignoreCase = true) ||
+                trimmed == "1"
+        }
         .getOrElse(false)
 val disableRemoteCache =
-    isRelease || System.getenv("BEAM_DISABLE_REMOTE_CACHE") == "true"
+    isRelease ||
+        System.getenv("BEAM_DISABLE_REMOTE_CACHE")?.trim().equals("true", ignoreCase = true)
 
 buildCache {
     local {
