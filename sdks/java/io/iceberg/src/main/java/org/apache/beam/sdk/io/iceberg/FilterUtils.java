@@ -23,6 +23,7 @@ import static java.time.format.DateTimeFormatter.ISO_LOCAL_TIME;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.math.BigDecimal;
@@ -112,43 +113,6 @@ public class FilterUtils {
     }
   }
 
-  static void validateSyntax(String filter) {
-    try {
-      validateSyntax(SqlParser.create(filter).parseExpression());
-    } catch (SqlParseException exception) {
-      throw new IllegalArgumentException(
-          String.format("Encountered an error when parsing filter: '%s'", filter), exception);
-    }
-  }
-
-  private static void validateSyntax(SqlNode expression) {
-    if (expression instanceof SqlIdentifier) {
-      return;
-    }
-    checkArgument(
-        expression instanceof SqlBasicCall, "Unsupported filter expression: %s", expression);
-    SqlBasicCall call = (SqlBasicCall) expression;
-    SqlKind kind = call.getKind();
-    checkArgument(SUPPORTED_OPS.contains(kind), "Unsupported filter operation: %s", kind);
-    switch (kind) {
-      case AND:
-      case OR:
-        validateSyntax(getLeftChild(call));
-        validateSyntax(getRightChild(call));
-        break;
-      case IS_NULL:
-      case IS_NOT_NULL:
-        getOnlyChild(call);
-        break;
-      case IN:
-      case NOT_IN:
-        getLiteralList(call);
-        break;
-      default:
-        getComparisonColumn(call);
-    }
-  }
-
   private static void extractFieldNames(SqlNode node, Set<String> fieldNames) {
     if (node instanceof SqlIdentifier) {
       fieldNames.add(getFieldName((SqlIdentifier) node));
@@ -192,9 +156,9 @@ public class FilterUtils {
   private static Expression convert(SqlNode expression, Schema schema) throws SqlParseException {
     if (expression instanceof SqlIdentifier) {
       String fieldName = getFieldName((SqlIdentifier) expression);
-      Types.NestedField field = findField(fieldName, schema);
+      Types.NestedField field = schema.caseInsensitiveFindField(fieldName);
       if (field.type().equals(Types.BooleanType.get())) {
-        return Expressions.equal(schema.findColumnName(field.fieldId()), true);
+        return Expressions.equal(field.name(), true);
       }
     }
     checkArgument(
@@ -221,9 +185,9 @@ public class FilterUtils {
       throws SqlParseException {
     switch (operation) {
       case IS_NULL:
-        return Expressions.isNull(columnNameOf(getOnlyChild(call), schema));
+        return Expressions.isNull(getOnlyChildName(call));
       case NOT_NULL:
-        return Expressions.notNull(columnNameOf(getOnlyChild(call), schema));
+        return Expressions.notNull(getOnlyChildName(call));
       case LT:
         return convertFieldAndLiteral(
             Expressions::lessThan, Expressions::greaterThan, call, schema);
@@ -239,7 +203,9 @@ public class FilterUtils {
       case EQ:
         return convertFieldAndLiteral(
             (ref, lit) -> {
-              if (NaNUtil.isNaN(lit)) {
+              if (lit == null) {
+                return Expressions.isNull(ref);
+              } else if (NaNUtil.isNaN(lit)) {
                 return Expressions.isNaN(ref);
               } else {
                 return Expressions.equal(ref, lit);
@@ -250,7 +216,9 @@ public class FilterUtils {
       case NOT_EQ:
         return convertFieldAndLiteral(
             (ref, lit) -> {
-              if (NaNUtil.isNaN(lit)) {
+              if (lit == null) {
+                return Expressions.notNull(ref);
+              } else if (NaNUtil.isNaN(lit)) {
                 return Expressions.notNaN(ref);
               } else {
                 return Expressions.notEqual(ref, lit);
@@ -311,25 +279,21 @@ public class FilterUtils {
     return Expressions.and(Expressions.notNull(columnNameOf(column, schema)), converted);
   }
 
-  private static Types.NestedField findField(String name, Schema schema) {
-    return checkArgumentNotNull(
-        schema.caseInsensitiveFindField(name), "Unknown filter column: %s", name);
-  }
-
   private static String columnNameOf(SqlIdentifier column, Schema schema) {
-    Types.NestedField field = findField(getFieldName(column), schema);
+    Types.NestedField field = schema.caseInsensitiveFindField(getFieldName(column));
     return schema.findColumnName(field.fieldId());
   }
 
-  private static SqlIdentifier getOnlyChild(SqlBasicCall call) {
+  private static String getOnlyChildName(SqlBasicCall call) {
     checkArgument(
         call.operandCount() == 1,
         "Expected only 1 operand but got %s in filter: %s",
         call.getOperandList(),
         call.toString());
     SqlNode ref = call.operand(0);
-    checkArgument(ref instanceof SqlIdentifier, "Expected operand '%s' to be a reference.", ref);
-    return (SqlIdentifier) ref;
+    Preconditions.checkState(
+        ref instanceof SqlIdentifier, "Expected operand '%s' to be a reference.", ref);
+    return getFieldName((SqlIdentifier) ref);
   }
 
   private static String getFieldName(SqlIdentifier identifier) {
@@ -365,7 +329,7 @@ public class FilterUtils {
     return expr.apply(convert(left, schema), convert(right, schema));
   }
 
-  private static List<SqlNode> getLiteralList(SqlBasicCall call) {
+  private static Expression convertFieldInLiteral(Operation op, SqlBasicCall call, Schema schema) {
     checkArgument(
         call.operandCount() == 2,
         "Expected only 2 operands but got %s: %s",
@@ -379,29 +343,16 @@ public class FilterUtils {
     checkArgument(
         value instanceof SqlNodeList,
         "Expected right hand side to be a list but got " + value.getClass());
+    String caseInsensitiveName = getFieldName((SqlIdentifier) term);
+    Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
+    String name = schema.findColumnName(field.fieldId());
+    TypeID type = field.type().typeId();
     List<SqlNode> list =
         ((SqlNodeList) value)
             .getList().stream().filter(Objects::nonNull).collect(Collectors.toList());
-    checkArgument(
-        list.stream().allMatch(o -> o instanceof SqlLiteral),
-        "Expected a list of literals in filter: %s",
-        call);
-    return list;
-  }
-
-  private static Expression convertFieldInLiteral(Operation op, SqlBasicCall call, Schema schema) {
-    List<SqlNode> list = getLiteralList(call);
-    Types.NestedField field = findField(getFieldName(call.operand(0)), schema);
-    String name = schema.findColumnName(field.fieldId());
-    TypeID type = field.type().typeId();
-    // SQL NOT IN with a NULL member is never TRUE, so it selects no rows.
-    if (op == Operation.NOT_IN
-        && list.stream().anyMatch(o -> ((SqlLiteral) o).getTypeName() == SqlTypeName.NULL)) {
-      return Expressions.alwaysFalse();
-    }
+    checkArgument(list.stream().allMatch(o -> o instanceof SqlLiteral));
     List<Object> values =
         list.stream()
-            .filter(o -> ((SqlLiteral) o).getTypeName() != SqlTypeName.NULL)
             .map(o -> convertLiteral((SqlLiteral) o, name, type))
             // no row equals a value finer than its column
             .filter(v -> !isFinerThanMicros(type, v))
@@ -422,35 +373,30 @@ public class FilterUtils {
       BiFunction<String, Object, Expression> convertRL,
       SqlBasicCall call,
       Schema schema) {
-    SqlIdentifier column = getComparisonColumn(call);
-    boolean columnFirst = call.operand(0) instanceof SqlIdentifier;
-    SqlLiteral literal = call.operand(columnFirst ? 1 : 0);
-    BiFunction<String, Object, Expression> comparison = columnFirst ? convertLR : convertRL;
-    Types.NestedField field = findField(getFieldName(column), schema);
-    String name = schema.findColumnName(field.fieldId());
-    TypeID type = field.type().typeId();
-    // A comparison with SQL NULL is UNKNOWN, so it never selects a row in a WHERE filter.
-    if (literal.getTypeName() == SqlTypeName.NULL) {
-      return Expressions.alwaysFalse();
-    }
-    Object value = convertLiteral(literal, name, type);
-    return roundToMicros(comparison.apply(name, value), type, value);
-  }
-
-  private static SqlIdentifier getComparisonColumn(SqlBasicCall call) {
     SqlNode left = getLeftChild(call);
     SqlNode right = getRightChild(call);
     if (left instanceof SqlIdentifier && right instanceof SqlLiteral) {
-      return (SqlIdentifier) left;
+      String caseInsensitiveName = getFieldName((SqlIdentifier) left);
+      Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
+      String name = schema.findColumnName(field.fieldId());
+      TypeID type = field.type().typeId();
+      Object value = convertLiteral((SqlLiteral) right, name, type);
+      return roundToMicros(convertLR.apply(name, value), type, value);
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
-      return (SqlIdentifier) right;
+      String caseInsensitiveName = getFieldName((SqlIdentifier) right);
+      Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
+      String name = schema.findColumnName(field.fieldId());
+      TypeID type = field.type().typeId();
+      Object value = convertLiteral((SqlLiteral) left, name, type);
+      return roundToMicros(convertRL.apply(name, value), type, value);
+    } else {
+      throw new IllegalArgumentException("Unsupported operands for expression: " + call);
     }
-    throw new IllegalArgumentException("Unsupported operands for expression: " + call);
   }
 
   /** Whether {@code value} is a nanos literal for a micros column, which can't hold it. */
   private static boolean isFinerThanMicros(TypeID type, Object value) {
-    return (type == TypeID.TIME || type == TypeID.TIMESTAMP) && value instanceof Literal;
+    return type == TypeID.TIMESTAMP && value instanceof Literal;
   }
 
   /**
@@ -465,21 +411,15 @@ public class FilterUtils {
     }
     String name = ((UnboundPredicate<?>) comparison).ref().name();
     long below = Math.floorDiv((Long) checkStateNotNull(((Literal<?>) value).value()), 1000L);
-    // TIME cannot serialize a literal at midnight of the following day.
-    boolean atEndOfDay = type == TypeID.TIME && below == 86_399_999_999L;
     switch (comparison.op()) {
       case LT:
-        return atEndOfDay
-            ? Expressions.lessThanOrEqual(name, below)
-            : Expressions.lessThan(name, below + 1);
+        return Expressions.lessThan(name, below + 1);
       case LT_EQ:
         return Expressions.lessThanOrEqual(name, below);
       case GT:
         return Expressions.greaterThan(name, below);
       case GT_EQ:
-        return atEndOfDay
-            ? Expressions.greaterThan(name, below)
-            : Expressions.greaterThanOrEqual(name, below + 1);
+        return Expressions.greaterThanOrEqual(name, below + 1);
       case EQ:
         return Expressions.alwaysFalse();
       case NOT_EQ:
@@ -526,9 +466,6 @@ public class FilterUtils {
           time = LocalTime.parse(timeString.toString());
         } else {
           throw new IllegalArgumentException("Unexpected date type: " + literal.getTypeName());
-        }
-        if (!time.truncatedTo(ChronoUnit.MICROS).equals(time)) {
-          return Expressions.nanos(time.toNanoOfDay());
         }
         return DateTimeUtil.microsFromTime(time);
       case TIMESTAMP:

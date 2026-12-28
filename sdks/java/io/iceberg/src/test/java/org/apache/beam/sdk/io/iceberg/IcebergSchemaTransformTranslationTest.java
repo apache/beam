@@ -211,28 +211,7 @@ public class IcebergSchemaTransformTranslationTest {
 
   @Test
   public void testOverwriteWriteTransformProtoTranslation() throws IOException {
-    String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
-    org.apache.iceberg.Schema schema =
-        new org.apache.iceberg.Schema(Types.NestedField.required(1, "str", Types.StringType.get()));
-    Table table = warehouse.createTable(TableIdentifier.parse(identifier), schema);
-    table
-        .newAppend()
-        .appendFile(
-            warehouse.writeRecords(
-                "overwrite-translation.parquet",
-                schema,
-                Collections.singletonList(
-                    TestFixtures.createRecord(schema, ImmutableMap.of("str", "a")))))
-        .commit();
-    Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
-    properties.put("warehouse", warehouse.location);
-    Row configRow =
-        Row.fromRow(WRITE_OVERWRITE_CONFIG_ROW)
-            .withFieldValue("table", identifier)
-            .withFieldValue("catalog_properties", properties)
-            .withFieldValue("validate_from_snapshot_id", table.currentSnapshot().snapshotId())
-            .build();
-    assertWriteTransformProtoTranslation(configRow);
+    assertWriteTransformProtoTranslation(WRITE_OVERWRITE_CONFIG_ROW);
   }
 
   private void assertWriteTransformProtoTranslation(Row configRow) throws IOException {

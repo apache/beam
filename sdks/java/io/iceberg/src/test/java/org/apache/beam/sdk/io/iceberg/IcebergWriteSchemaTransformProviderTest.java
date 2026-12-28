@@ -26,6 +26,7 @@ import static org.apache.iceberg.util.DateTimeUtil.timestampFromMicros;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
@@ -275,33 +276,6 @@ public class IcebergWriteSchemaTransformProviderTest {
                 new IcebergWriteSchemaTransformProvider()
                     .from(builder.setUpsert(true).setNumShards(4).setSinkId("sink").build()));
     assertThat(error.getMessage(), Matchers.containsString("[upsert, num_shards, sink_id]"));
-  }
-
-  @Test
-  public void testOverwriteRejectsUnsupportedFiltersEagerly() {
-    for (String filter :
-        asList(
-            "id =",
-            "(id = 1",
-            "id IN (1, )",
-            "NOT (id = 1)",
-            "event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-07'",
-            "category LIKE 'a%'",
-            "TRUE",
-            "1 = 1",
-            "id = 1 OR category LIKE 'a%'")) {
-      assertThrows(
-          filter,
-          IllegalArgumentException.class,
-          () ->
-              new IcebergWriteSchemaTransformProvider()
-                  .from(
-                      Configuration.builder()
-                          .setTable("default.table")
-                          .setMode("overwrite")
-                          .setOverwriteFilter(filter)
-                          .build()));
-    }
   }
 
   @Test
@@ -1064,6 +1038,7 @@ public class IcebergWriteSchemaTransformProviderTest {
       Row row = input.iterator().next();
 
       assertThat(tableIds, Matchers.hasItem(row.getString("table")));
+      assertNull(row.getValue("table_identifier_string"));
       assertEquals(operation, row.getString("operation"));
       return null;
     }

@@ -59,6 +59,7 @@ import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestStream;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
@@ -70,6 +71,7 @@ import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.apache.iceberg.AppendFiles;
@@ -250,7 +252,7 @@ public class IcebergIOOverwriteTest {
               snapshots -> {
                 KV<String, SnapshotInfo> emitted = Iterables.getOnlyElement(snapshots);
                 assertEquals(IcebergUtils.tableIdentifierToString(TABLE_ID), emitted.getKey());
-                assertEquals(TABLE_ID, emitted.getValue().getTableIdentifier());
+                assertNull(emitted.getValue().getTableIdentifierString());
                 assertEquals(
                     rows.isEmpty() ? "delete" : "overwrite", emitted.getValue().getOperation());
                 assertNotNull(emitted.getValue().getSummary());
@@ -264,8 +266,7 @@ public class IcebergIOOverwriteTest {
                         .loadTable(TABLE_ID)
                         .snapshot(emitted.getValue().getSnapshotId());
                 assertNotNull(committed);
-                assertEquals(committed.operation(), emitted.getValue().getOperation());
-                assertEquals(committed.summary(), emitted.getValue().getSummary());
+                assertEquals(SnapshotInfo.fromSnapshot(committed), emitted.getValue());
                 return null;
               });
       pipeline.run().waitUntilFinish();
@@ -376,24 +377,6 @@ public class IcebergIOOverwriteTest {
       assertThrows(
           IllegalArgumentException.class,
           () -> IcebergIO.writeRows(VALIDATION_CATALOG).withValidateFromSnapshot(-1L));
-    }
-
-    @Test
-    public void rejectsUnsupportedFiltersEagerly() {
-      for (String filter :
-          Arrays.asList(
-              "id =",
-              "NOT (id = 1)",
-              "event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-07'",
-              "category LIKE 'a%'",
-              "TRUE",
-              "1 = 1",
-              "id = 1 OR category LIKE 'a%'")) {
-        assertThrows(
-            filter,
-            IllegalArgumentException.class,
-            () -> IcebergIO.writeRows(VALIDATION_CATALOG).withOverwriteByRowFilter(filter));
-      }
     }
 
     @Test
@@ -595,37 +578,6 @@ public class IcebergIOOverwriteTest {
       untouched = file(table.spec(), "b", 2);
       table.newAppend().appendFile(original).appendFile(untouched).commit();
       baseline = table.currentSnapshot().snapshotId();
-    }
-
-    @Test
-    public void nullComparisonsDoNotDeleteAnyFiles() throws IOException {
-      table.updateSchema().makeColumnOptional("category").commit();
-      Record row = GenericRecord.create(table.schema());
-      row.setField("id", 3);
-      PartitionKey partition = new PartitionKey(table.spec(), table.schema());
-      partition.partition(row);
-      DataFile nullCategory =
-          DataFiles.builder(table.spec())
-              .withPath(UUID.randomUUID() + ".parquet")
-              .withPartition(partition)
-              .withRecordCount(1)
-              .withFileSizeInBytes(100)
-              .build();
-      table.newAppend().appendFile(nullCategory).commit();
-      long validationBaseline = table.currentSnapshot().snapshotId();
-      int operation = 0;
-      for (String operator : Arrays.asList("=", "<>", "<", "<=", ">", ">=")) {
-        for (String filter :
-            Arrays.asList("category " + operator + " NULL", "NULL " + operator + " category")) {
-          OverwriteFilesToTable.commit(
-              table,
-              filter,
-              validationBaseline,
-              "null-comparison-" + operation++,
-              ImmutableList.of());
-          assertFiles(original, untouched, nullCategory);
-        }
-      }
     }
 
     @Test
@@ -1166,10 +1118,14 @@ public class IcebergIOOverwriteTest {
                       baseline,
                       "pipeline"));
       String expectedOperation = files.isEmpty() ? "delete" : "overwrite";
-      PAssert.that(output)
+      PAssert.that(output.apply(Reify.timestamps()))
           .satisfies(
               snapshots -> {
-                KV<String, SnapshotInfo> result = Iterables.getOnlyElement(snapshots);
+                TimestampedValue<KV<String, SnapshotInfo>> snapshot =
+                    Iterables.getOnlyElement(snapshots);
+                assertEquals(GlobalWindow.INSTANCE.maxTimestamp(), snapshot.getTimestamp());
+                KV<String, SnapshotInfo> result = snapshot.getValue();
+                assertNull(result.getValue().getTableIdentifierString());
                 assertEquals(IcebergUtils.tableIdentifierToString(TABLE_ID), result.getKey());
                 assertEquals(expectedOperation, result.getValue().getOperation());
                 assertEquals(

@@ -584,7 +584,6 @@ public class IcebergIO {
       Preconditions.checkArgument(
           filter != null && !filter.trim().isEmpty(),
           "Overwrite filter must not be null or blank.");
-      FilterUtils.validateSyntax(filter);
       return toBuilder().setOverwriteByRowFilter(filter).build();
     }
 

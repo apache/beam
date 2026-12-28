@@ -34,6 +34,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -95,7 +96,7 @@ class OverwriteFilesToTable
             ParDo.of(
                     new DoFn<String, KV<String, SnapshotInfo>>() {
                       @ProcessElement
-                      public void processElement(ProcessContext context) {
+                      public void processElement(ProcessContext context, BoundedWindow window) {
                         TableIdentifier identifier =
                             IcebergUtils.parseTableIdentifier(context.element());
                         Table table = catalogConfig.catalog().loadTable(identifier);
@@ -111,10 +112,9 @@ class OverwriteFilesToTable
                                 });
                         Snapshot snapshot =
                             commit(table, filter, fromSnapshotId, operationId, replacements);
-                        context.output(
-                            KV.of(
-                                context.element(),
-                                SnapshotInfo.fromSnapshot(snapshot, context.element())));
+                        context.outputWithTimestamp(
+                            KV.of(context.element(), SnapshotInfo.fromSnapshot(snapshot)),
+                            window.maxTimestamp());
                       }
                     })
                 .withSideInputs(files))

@@ -506,7 +506,6 @@ public class IcebergWriteSchemaTransformProvider
           throw new IllegalArgumentException(
               "Overwrite mode requires a nonblank overwrite_filter.");
         }
-        FilterUtils.validateSyntax(filter);
         @Nullable Long validationSnapshot = getValidateFromSnapshotId();
         if (validationSnapshot != null && validationSnapshot <= 0) {
           throw new IllegalArgumentException("validate_from_snapshot_id must be positive.");
@@ -701,6 +700,7 @@ public class IcebergWriteSchemaTransformProvider
         }
       }
 
+      // TODO: support dynamic destinations
       IcebergWriteResult result = rows.apply(writeTransform);
 
       PCollection<Row> snapshots =

@@ -339,6 +339,8 @@ overwrite_filter: "event_date = DATE '2026-12-11'"
 validate_from_snapshot_id: 123456789 # Optional: actual baseline snapshot ID for conflict validation.
 {{< /highlight >}}
 
+Beam SQL `INSERT` does not yet support overwrite mode.
+
 The target must be an existing table. Without `withValidateFromSnapshot` or
 `validate_from_snapshot_id`, overwrite logs a warning and skips concurrent-change
 validation, matching Spark's default unchecked replacement behavior. Intervening
