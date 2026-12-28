@@ -293,15 +293,21 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
-    def _move_across_filesystems(source, destination):
+    def _move_across_filesystems(source, destination, source_stat):
       """Move a regular file like os.replace, but by copying it."""
       destination = os.fsdecode(destination)
-      if os.path.lexists(destination):
+      try:
+        destination_stat = os.lstat(destination)
+      except FileNotFoundError:
+        pass
+      else:
         # The same file can be reached through two mount points. Removing the
-        # source would then remove the only copy.
-        if os.path.samestat(os.lstat(source), os.lstat(destination)):
+        # source would then remove the only copy. Some filesystems report 0
+        # for every file, which doesn't identify it.
+        if source_stat.st_ino and os.path.samestat(source_stat,
+                                                   destination_stat):
           return
-        if os.path.isdir(destination) and not os.path.islink(destination):
+        if stat.S_ISDIR(destination_stat.st_mode):
           raise IsADirectoryError(
               errno.EISDIR, os.strerror(errno.EISDIR), destination)
       # Copy next to the destination first, so that a failed copy never leaves
@@ -309,6 +315,8 @@ class LocalFileSystem(FileSystem):
       temp = os.path.join(
           os.path.dirname(destination), '.%s.tmp' % uuid.uuid4().hex)
       try:
+        # Keep the content private until copy2 has set the source's mode.
+        os.close(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         shutil.copy2(source, temp)
         os.replace(temp, destination)
       except BaseException:
@@ -329,11 +337,12 @@ class LocalFileSystem(FileSystem):
             raise
           # Only copy what can be removed afterwards. Windows can't remove
           # read-only files.
-          mode = os.lstat(source).st_mode
+          source_stat = os.lstat(source)
+          mode = source_stat.st_mode
           read_only = os.name == 'nt' and not mode & stat.S_IWRITE
           if read_only or not stat.S_ISREG(mode):
             raise
-          _move_across_filesystems(source, destination)
+          _move_across_filesystems(source, destination, source_stat)
       except OSError as err:
         raise IOError(err)
 

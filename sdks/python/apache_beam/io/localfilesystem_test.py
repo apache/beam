@@ -642,6 +642,33 @@ class LocalFileSystemTest(unittest.TestCase):
     self.assertFalse(self.fs.exists(source))
     self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
 
+  def test_rename_across_filesystems_new_destination(self):
+    source, destination = self._files_on_two_filesystems()
+    os.remove(destination)
+
+    with self._separate_filesystems():
+      self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(destination), 'new')
+    self.assertFalse(self.fs.exists(source))
+    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
+
+  @unittest.skipIf(os.name == 'nt', 'Windows has no such permissions')
+  def test_rename_across_filesystems_permissions(self):
+    source, destination = self._files_on_two_filesystems()
+    os.chmod(source, 0o640)
+    modes_during_copy = []
+    real_copy = shutil.copy2
+
+    def copy(source, target, **kwargs):
+      modes_during_copy.append(stat.S_IMODE(os.stat(target).st_mode))
+      real_copy(source, target, **kwargs)
+
+    with self._separate_filesystems():
+      with mock.patch.object(shutil, 'copy2', side_effect=copy):
+        self.fs.rename([source], [destination])
+    self.assertEqual(modes_during_copy, [0o600])
+    self.assertEqual(stat.S_IMODE(os.stat(destination).st_mode), 0o640)
+
   def test_rename_across_filesystems_failed_copy(self):
     source, destination = self._files_on_two_filesystems()
 
@@ -705,13 +732,37 @@ class LocalFileSystemTest(unittest.TestCase):
       self.fs.rename([source], [destination])
     self.assertEqual(self._read_file(destination), 'old')
 
-  @unittest.skipIf(os.name != 'nt', 'Only Windows cannot remove such files')
+  def test_rename_across_filesystems_without_file_ids(self):
+    source, destination = self._files_on_two_filesystems()
+    real_lstat = os.lstat
+
+    def lstat(path, **kwargs):
+      result = list(real_lstat(path, **kwargs))
+      result[stat.ST_INO] = result[stat.ST_DEV] = 0
+      return os.stat_result(result)
+
+    with self._separate_filesystems():
+      with mock.patch.object(os, 'lstat', side_effect=lstat):
+        self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(destination), 'new')
+    self.assertFalse(self.fs.exists(source))
+
+  @unittest.skipIf(os.name == 'nt', 'Windows cannot remove such files')
   def test_rename_across_filesystems_read_only_source(self):
     source, destination = self._files_on_two_filesystems()
     os.chmod(source, stat.S_IREAD)
 
+    with self._separate_filesystems():
+      self.fs.rename([source], [destination])
+    self.assertEqual(self._read_file(destination), 'new')
+    self.assertFalse(self.fs.exists(source))
+
+  def test_rename_across_filesystems_read_only_source_on_windows(self):
+    source, destination = self._files_on_two_filesystems()
+    os.chmod(source, stat.S_IREAD)
+
     try:
-      with self._separate_filesystems():
+      with self._separate_filesystems(), mock.patch.object(os, 'name', 'nt'):
         with self.assertRaisesRegex(BeamIOError, 'cross-device link'):
           self.fs.rename([source], [destination])
       self._assert_not_renamed(source, destination)
