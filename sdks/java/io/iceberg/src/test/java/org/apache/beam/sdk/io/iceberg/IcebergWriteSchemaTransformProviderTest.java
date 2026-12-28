@@ -538,55 +538,160 @@ public class IcebergWriteSchemaTransformProviderTest {
   }
 
   @Test
+  public void testMissingOverwriteFilterFieldsMatchesCaseAndNestedPaths() {
+    Schema schema =
+        Schema.builder()
+            .addInt64Field("Id")
+            .addRowField(
+                "Metadata",
+                Schema.builder()
+                    .addRowField("Details", Schema.builder().addStringField("Source").build())
+                    .build())
+            .build();
+    String filter = "id IN (1, 2) AND metadata.details.source = 'replacement'";
+    assertThat(
+        IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(schema, filter),
+        Matchers.empty());
+
+    for (Schema projected :
+        asList(
+            Schema.builder()
+                .addInt64Field("Id")
+                .addRowField(
+                    "Metadata",
+                    Schema.builder()
+                        .addRowField("Details", Schema.builder().addStringField("Other").build())
+                        .build())
+                .build(),
+            Schema.builder().addInt64Field("Id").addStringField("Metadata").build())) {
+      assertThat(
+          IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(projected, filter),
+          Matchers.contains("METADATA.DETAILS.SOURCE"));
+    }
+  }
+
+  @Test
+  public void testMissingOverwriteFilterFieldsMatchesLiteralDottedNames() {
+    Schema schema =
+        Schema.builder()
+            .addInt64Field("Id")
+            .addStringField("Metadata.Source")
+            .addStringField("Metadata")
+            .addRowField(
+                "Record",
+                Schema.builder().addStringField("Inner.Value").addStringField("Inner").build())
+            .build();
+    String filter =
+        "\"metadata.source\" = 'replacement' AND id > 0"
+            + " AND \"Record\".\"inner.value\" IN ('a', 'b')";
+    assertThat(
+        IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(schema, filter),
+        Matchers.empty());
+    assertThat(
+        IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(
+            Schema.builder().addInt64Field("Id").build(), filter),
+        Matchers.contains("metadata.source", "Record.inner.value"));
+  }
+
+  @Test
+  public void testMissingOverwriteFilterFieldsMatchesCollectionPaths() {
+    Schema elementSchema = Schema.builder().addInt64Field("Id").build();
+    Schema schema =
+        Schema.builder()
+            .addArrayField("Items", Schema.FieldType.row(elementSchema))
+            .addIterableField("Events", Schema.FieldType.row(elementSchema))
+            .addMapField("ByKey", Schema.FieldType.STRING, Schema.FieldType.row(elementSchema))
+            .build();
+    String filter =
+        "\"Items\".\"element\".\"Id\" = 1 AND items.id = 1"
+            + " AND \"Events\".\"element\".\"Id\" = 1 AND events.id = 1"
+            + " AND \"ByKey\".\"key\" = 'k' AND \"ByKey\".\"value\".\"Id\" = 1 AND bykey.id = 1";
+    assertThat(
+        IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(schema, filter),
+        Matchers.empty());
+    assertThat(
+        IcebergWriteSchemaTransformProvider.missingOverwriteFilterFields(
+            schema,
+            "items.missing = 1 AND bykey.\"VALUE\".missing = 1"
+                + " AND events.\"ELEMENT\".missing = 1"),
+        Matchers.contains("BYKEY.VALUE.MISSING", "EVENTS.ELEMENT.MISSING", "ITEMS.MISSING"));
+  }
+
+  @Test
   public void testOverwriteRejectsProjectionsRemovingFilterColumn() throws Exception {
     for (String projection : asList("drop", "keep", "only")) {
-      String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
-      Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
-      table
-          .newAppend()
-          .appendFile(
-              warehouse.writeRecords(
-                  projection + "-original.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
-          .commit();
-      long baseSnapshot = table.currentSnapshot().snapshotId();
-      Map<String, Object> config = new HashMap<>();
-      config.put("table", identifier);
-      config.put(
-          "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
-      config.put("mode", "overwrite-by-filter");
-      config.put("overwrite_filter", "id < 3");
-      config.put("validate_from_snapshot_id", baseSnapshot);
-      config.put("distribution_mode", distributionMode.name());
+      writeOverwriteWithMissingFilterColumn(projection, false);
+    }
+  }
 
-      Row input;
-      if ("only".equals(projection)) {
-        Schema dataSchema = Schema.builder().addNullableStringField("data").build();
-        Row record = Row.withSchema(dataSchema).addValues("replacement").build();
-        Schema inputSchema =
-            Schema.builder().addInt64Field("id").addRowField("record", dataSchema).build();
-        input = Row.withSchema(inputSchema).addValues(0L, record).build();
-        config.put("only", "record");
-      } else {
-        Schema inputSchema = IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
-        input = Row.withSchema(inputSchema).addValues(0L, "replacement").build();
-        config.put(projection, "drop".equals(projection) ? asList("id") : asList("data"));
-      }
-      Pipeline pipeline = Pipeline.create();
-      pipeline
-          .apply(Create.of(input).withRowSchema(input.getSchema()))
-          .apply(Managed.write(Managed.ICEBERG).withConfig(config));
+  @Test
+  public void testOverwriteWithEmptyProjectionsRemovingFilterColumn() throws Exception {
+    for (String projection : asList("drop", "keep", "only")) {
+      writeOverwriteWithMissingFilterColumn(projection, true);
+    }
+  }
 
+  private void writeOverwriteWithMissingFilterColumn(String projection, boolean empty)
+      throws Exception {
+    String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
+    Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
+    table
+        .newAppend()
+        .appendFile(
+            warehouse.writeRecords(
+                projection + "-original.parquet", table.schema(), TestFixtures.FILE1SNAPSHOT1))
+        .commit();
+    long baseSnapshot = table.currentSnapshot().snapshotId();
+    Map<String, Object> config = new HashMap<>();
+    config.put("table", identifier);
+    config.put(
+        "catalog_properties", ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location));
+    config.put("mode", "overwrite-by-filter");
+    config.put("overwrite_filter", "id < 3");
+    config.put("validate_from_snapshot_id", baseSnapshot);
+    config.put("distribution_mode", distributionMode.name());
+
+    Row input;
+    if ("only".equals(projection)) {
+      Schema dataSchema = Schema.builder().addNullableStringField("data").build();
+      Row record = Row.withSchema(dataSchema).addValues("replacement").build();
+      Schema inputSchema =
+          Schema.builder().addInt64Field("id").addRowField("record", dataSchema).build();
+      input = Row.withSchema(inputSchema).addValues(0L, record).build();
+      config.put("only", "record");
+    } else {
+      Schema inputSchema = IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA);
+      input = Row.withSchema(inputSchema).addValues(0L, "replacement").build();
+      config.put(projection, "drop".equals(projection) ? asList("id") : asList("data"));
+    }
+    Pipeline pipeline = Pipeline.create();
+    PCollection<Row> snapshots =
+        pipeline
+            .apply(
+                Create.of(empty ? Collections.<Row>emptyList() : Collections.singletonList(input))
+                    .withRowSchema(input.getSchema()))
+            .apply(Managed.write(Managed.ICEBERG).withConfig(config))
+            .get(SNAPSHOTS_TAG);
+
+    if (empty) {
+      PAssert.that(snapshots)
+          .satisfies(new VerifyOutputs(Collections.singletonList(identifier), "delete"));
+      pipeline.run().waitUntilFinish();
+
+      table.refresh();
+      assertEquals(projection, baseSnapshot, table.currentSnapshot().parentId().longValue());
+      assertEquals(projection, "delete", table.currentSnapshot().operation());
+      assertThat(
+          projection, ImmutableList.copyOf(IcebergGenerics.read(table).build()), Matchers.empty());
+    } else {
       RuntimeException failure =
           assertThrows(RuntimeException.class, () -> pipeline.run().waitUntilFinish());
       Throwable cause = Throwables.getRootCause(failure);
-      assertThat(projection, cause, Matchers.instanceOf(IllegalStateException.class));
-      assertThat(
+      assertThat(projection, cause, Matchers.instanceOf(IllegalArgumentException.class));
+      assertEquals(
           projection,
-          cause.getMessage(),
-          Matchers.allOf(
-              Matchers.containsString("Beam Row schema and Iceberg schema have different sizes."),
-              Matchers.containsString("Beam Row columns: [data]"),
-              Matchers.containsString("Iceberg schema columns: [id, data]")));
+          "Projected replacement rows are missing columns referenced by overwrite_filter: [ID]",
+          cause.getMessage());
 
       table.refresh();
       assertEquals(projection, baseSnapshot, table.currentSnapshot().snapshotId());

@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.io.iceberg.IcebergWriteSchemaTransformProvider.Configuration;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
@@ -35,6 +36,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import org.apache.beam.model.pipeline.v1.ExternalTransforms;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
@@ -592,6 +594,56 @@ public class IcebergWriteSchemaTransformProvider
     return getUrn(ExternalTransforms.ManagedTransforms.Urns.ICEBERG_WRITE);
   }
 
+  @VisibleForTesting
+  static Set<String> missingOverwriteFilterFields(Schema schema, String overwriteFilter) {
+    Set<String> missing = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    for (String field : FilterUtils.getReferencedFieldNames(overwriteFilter)) {
+      if (!hasProjectedField(schema, field)) {
+        missing.add(field);
+      }
+    }
+    return missing;
+  }
+
+  private static boolean hasProjectedField(Schema schema, String name) {
+    for (Schema.Field field : schema.getFields()) {
+      if (matchesProjectedField(field.getType(), field.getName(), name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean matchesProjectedField(
+      Schema.FieldType type, String fieldName, String name) {
+    String prefix = fieldName + ".";
+    return fieldName.equalsIgnoreCase(name)
+        || (name.regionMatches(true, 0, prefix, 0, prefix.length())
+            && hasProjectedField(type, name.substring(prefix.length())));
+  }
+
+  private static boolean hasProjectedField(Schema.FieldType type, String name) {
+    switch (type.getTypeName()) {
+      case ROW:
+        return hasProjectedField(checkStateNotNull(type.getRowSchema()), name);
+      case ARRAY:
+      case ITERABLE:
+        Schema.FieldType elementType = checkStateNotNull(type.getCollectionElementType());
+        // Iceberg also accepts short paths that omit "element" before row fields.
+        return matchesProjectedField(elementType, "element", name)
+            || (elementType.getTypeName() == Schema.TypeName.ROW
+                && hasProjectedField(elementType, name));
+      case MAP:
+        Schema.FieldType valueType = checkStateNotNull(type.getMapValueType());
+        return matchesProjectedField(checkStateNotNull(type.getMapKeyType()), "key", name)
+            || matchesProjectedField(valueType, "value", name)
+            || (valueType.getTypeName() == Schema.TypeName.ROW
+                && hasProjectedField(valueType, name));
+      default:
+        return false;
+    }
+  }
+
   static class IcebergWriteSchemaTransform extends SchemaTransform {
     private final Configuration configuration;
 
@@ -630,10 +682,23 @@ public class IcebergWriteSchemaTransformProvider
         if (drop != null || keep != null || only != null) {
           RowFilter filter =
               PortableIcebergDestinations.createRowFilter(rows.getSchema(), drop, keep, only);
+          Set<String> missingFields =
+              missingOverwriteFilterFields(
+                  filter.outputSchema(), checkStateNotNull(configuration.getOverwriteFilter()));
+          // Check on elements so empty replacements can still delete matching files.
           rows =
               rows.apply(
                       "Filter overwrite fields",
-                      MapElements.into(TypeDescriptors.rows()).via(filter::filter))
+                      MapElements.into(TypeDescriptors.rows())
+                          .via(
+                              (Row row) -> {
+                                checkArgument(
+                                    missingFields.isEmpty(),
+                                    "Projected replacement rows are missing columns referenced by"
+                                        + " overwrite_filter: %s",
+                                    missingFields);
+                                return filter.filter(row);
+                              }))
                   .setRowSchema(filter.outputSchema());
         }
         writeTransform =
