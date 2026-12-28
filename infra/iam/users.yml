@@ -202,6 +202,9 @@
   member_type: serviceAccount
   permissions:
   - role: roles/artifactregistry.reader
+# Dedicated least-privilege ARC runner service accounts (beam-release-runner and
+# beam-test-runner) and their bindings are managed in runner_service_accounts.tf,
+# and the project-level IAM Deny Policy guardrail lives in deny_policy.tf.
 - username: beam-github-actions
   email: beam-github-actions@apache-beam-testing.iam.gserviceaccount.com
   member_type: serviceAccount
