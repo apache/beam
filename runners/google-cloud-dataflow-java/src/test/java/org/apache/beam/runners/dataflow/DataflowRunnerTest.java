@@ -87,6 +87,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -102,6 +103,7 @@ import org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineWorkerPoolOptions;
 import org.apache.beam.runners.dataflow.util.PropertyNames;
+import org.apache.beam.runners.dataflow.util.Stager;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.Pipeline.PipelineVisitor;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
@@ -168,6 +170,7 @@ import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.ExpansionServiceClient;
 import org.apache.beam.sdk.util.construction.ExpansionServiceClientFactory;
 import org.apache.beam.sdk.util.construction.External;
+import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.PTransformTranslation.TransformPayloadTranslator;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.util.construction.SdkComponents;
@@ -2462,82 +2465,89 @@ public class DataflowRunnerTest implements Serializable {
   }
 
   @Test
-  public void testStreamingGroupIntoBatchesWithPreBatchingOverride() throws IOException {
-    PipelineOptions options = buildPipelineOptions();
-    DataflowPipelineOptions dataflowOptions = options.as(DataflowPipelineOptions.class);
-    dataflowOptions.setExperiments(
-        new ArrayList<>(ImmutableList.of("group_into_batches_pre_batching")));
-    dataflowOptions.setStreaming(true);
-    Pipeline p = Pipeline.create(options);
-    p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
-        .apply("GroupIntoBatchesPreBatched", GroupIntoBatches.<String, String>ofSize(2));
-    p.run();
+  public void testStreamingGroupIntoBatchesPreBatchingOverride() throws IOException {
+    for (boolean portable : new boolean[] {false, true}) {
+      for (boolean sharded : new boolean[] {false, true}) {
+        DataflowPipelineOptions options = buildPipelineOptions();
+        Stager stager = mock(Stager.class);
+        when(stager.stageToFile(any(byte[].class), eq(DataflowRunner.PIPELINE_FILE_NAME)))
+            .thenReturn(new DataflowPackage().setLocation("gs://valid-bucket/staged/pipeline.pb"));
+        options.setStager(stager);
+        List<String> experiments =
+            new ArrayList<>(
+                ImmutableList.of(
+                    GcpOptions.STREAMING_ENGINE_EXPERIMENT,
+                    GcpOptions.WINDMILL_SERVICE_EXPERIMENT,
+                    PreBatchedGroupIntoBatches.PRE_BATCHING_EXPERIMENT));
+        if (portable) {
+          experiments.add("use_runner_v2");
+        }
+        options.setExperiments(experiments);
+        options.setStreaming(true);
+        Pipeline p = Pipeline.create(options);
+        PCollection<KV<String, String>> input =
+            p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")));
+        GroupIntoBatches<String, String> gib = GroupIntoBatches.ofSize(2);
+        if (sharded) {
+          input.apply(gib.withShardedKey());
+        } else {
+          input.apply(gib);
+        }
+        assertEquals(0, countPreBatchTransforms(p));
+        p.run();
+        assertEquals(1, countPreBatchTransforms(p));
 
-    AtomicBoolean sawStreamingOverride = new AtomicBoolean(false);
-    AtomicBoolean sawPreBatchStep = new AtomicBoolean(false);
-    p.traverseTopologically(
+        // Check the actual portable graph, not just the Java pipeline after V1 rewrites.
+        ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
+        Mockito.verify(stager).stageToFile(bytes.capture(), eq(DataflowRunner.PIPELINE_FILE_NAME));
+        Collection<RunnerApi.PTransform> transforms =
+            RunnerApi.Pipeline.parseFrom(bytes.getValue())
+                .getComponents()
+                .getTransformsMap()
+                .values();
+        assertEquals(
+            1L, transforms.stream().filter(tr -> tr.getUniqueName().endsWith("/PreBatch")).count());
+        assertFalse(
+            transforms.stream()
+                .anyMatch(
+                    tr ->
+                        PTransformTranslation.GROUP_INTO_BATCHES_URN.equals(
+                            tr.getSpec().getUrn())));
+        assertEquals(
+            sharded,
+            transforms.stream()
+                .anyMatch(
+                    tr ->
+                        PTransformTranslation.GROUP_INTO_BATCHES_WITH_SHARDED_KEY_URN.equals(
+                            tr.getSpec().getUrn())));
+      }
+    }
+  }
+
+  private static int countPreBatchTransforms(Pipeline pipeline) {
+    List<Node> replacements = new ArrayList<>();
+    pipeline.traverseTopologically(
         new PipelineVisitor.Defaults() {
           @Override
           public CompositeBehavior enterCompositeTransform(Node node) {
-            if (node.getTransform() instanceof GroupIntoBatchesOverride.StreamingGroupIntoBatches) {
-              sawStreamingOverride.set(true);
+            if (node.getTransform() instanceof PreBatchedGroupIntoBatches) {
+              replacements.add(node);
             }
             return CompositeBehavior.ENTER_TRANSFORM;
           }
-
-          @Override
-          public void visitPrimitiveTransform(Node node) {
-            if (node.getFullName().contains("PreBatch")) {
-              sawPreBatchStep.set(true);
-            }
-          }
         });
-    assertTrue(sawStreamingOverride.get());
-    assertTrue(sawPreBatchStep.get());
+    return replacements.size();
   }
 
   @Test
-  public void testStreamingGroupIntoBatchesWithShardedKeyAndPreBatchingOverride()
-      throws IOException {
+  public void testBatchGroupIntoBatchesSkipsPreBatching() throws IOException {
     PipelineOptions options = buildPipelineOptions();
-    List<String> experiments =
-        new ArrayList<>(
-            ImmutableList.of(
-                GcpOptions.STREAMING_ENGINE_EXPERIMENT,
-                GcpOptions.WINDMILL_SERVICE_EXPERIMENT,
-                "group_into_batches_pre_batching"));
-    DataflowPipelineOptions dataflowOptions = options.as(DataflowPipelineOptions.class);
-    dataflowOptions.setExperiments(experiments);
-    dataflowOptions.setStreaming(true);
+    ExperimentalOptions.addExperiment(
+        options.as(ExperimentalOptions.class), PreBatchedGroupIntoBatches.PRE_BATCHING_EXPERIMENT);
     Pipeline p = Pipeline.create(options);
-    p.apply(Create.of(KV.of("A", "1"), KV.of("A", "2")))
-        .apply(
-            "GroupIntoBatchesShardedPreBatched",
-            GroupIntoBatches.<String, String>ofSize(2).withShardedKey());
+    p.apply(Create.of(KV.of("A", "1"))).apply(GroupIntoBatches.ofSize(2));
     p.run();
-
-    AtomicBoolean sawShardedOverride = new AtomicBoolean(false);
-    AtomicBoolean sawPreBatchStep = new AtomicBoolean(false);
-    p.traverseTopologically(
-        new PipelineVisitor.Defaults() {
-          @Override
-          public CompositeBehavior enterCompositeTransform(Node node) {
-            if (node.getTransform()
-                instanceof GroupIntoBatchesOverride.StreamingGroupIntoBatchesWithShardedKey) {
-              sawShardedOverride.set(true);
-            }
-            return CompositeBehavior.ENTER_TRANSFORM;
-          }
-
-          @Override
-          public void visitPrimitiveTransform(Node node) {
-            if (node.getFullName().contains("PreBatch")) {
-              sawPreBatchStep.set(true);
-            }
-          }
-        });
-    assertTrue(sawShardedOverride.get());
-    assertTrue(sawPreBatchStep.get());
+    assertEquals(0, countPreBatchTransforms(p));
   }
 
   @Test

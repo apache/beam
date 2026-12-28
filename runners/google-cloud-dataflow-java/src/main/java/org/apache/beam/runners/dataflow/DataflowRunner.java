@@ -684,6 +684,10 @@ public class DataflowRunner extends PipelineRunner<DataflowPipelineJob> {
               new GroupIntoBatchesOverride.StreamingGroupIntoBatchesWithShardedKeyOverrideFactory(
                   this)));
 
+      // WriteFiles and WithShardedKey can recreate stock GIB. Replace those before lowering ParDos.
+      overridesBuilder.addAll(
+          PreBatchedGroupIntoBatches.overrides(options, this::maybeRecordPCollectionPreservedKeys));
+
       overridesBuilder
           .add(
               // Streaming Bounded Read is implemented in terms of Streaming Unbounded Read, and
@@ -1325,6 +1329,14 @@ public class DataflowRunner extends PipelineRunner<DataflowPipelineJob> {
 
     if (!ExperimentalOptions.hasExperiment(options, "disable_projection_pushdown")) {
       ProjectionPushdownOptimizer.optimize(pipeline);
+    }
+    // Runner v2 never runs replaceV1Transforms. Rewrite before serializing the portable graph.
+    if (options.isStreaming()) {
+      List<PTransformOverride> preBatching =
+          PreBatchedGroupIntoBatches.overrides(options, this::maybeRecordPCollectionPreservedKeys);
+      if (!preBatching.isEmpty()) {
+        pipeline.replaceAll(preBatching);
+      }
     }
     SdkHarnessOptions sdkHarnessOptions = options.as(SdkHarnessOptions.class);
     if (ExperimentalOptions.hasExperiment(options, "enable_otel_defaults")) {

@@ -1639,6 +1639,27 @@ public class DataflowPipelineTranslatorTest implements Serializable {
   }
 
   @Test
+  public void testPreBatchedGroupIntoBatchesTranslation() throws Exception {
+    for (boolean sharded : new boolean[] {false, true}) {
+      List<String> experiments =
+          new ArrayList<>(
+              ImmutableList.of(
+                  GcpOptions.STREAMING_ENGINE_EXPERIMENT,
+                  GcpOptions.WINDMILL_SERVICE_EXPERIMENT,
+                  PreBatchedGroupIntoBatches.PRE_BATCHING_EXPERIMENT));
+      List<Step> steps =
+          runStreamingGroupIntoBatchesAndGetJobSpec(sharded, experiments).getJob().getSteps();
+      Map<String, Object> preBatch = steps.get(steps.size() - 2).getProperties();
+      assertTrue(getString(preBatch, PropertyNames.USER_NAME).endsWith("/PreBatch"));
+      assertFalse(preBatch.containsKey(PropertyNames.USES_KEYED_STATE));
+      Map<String, Object> stateful = steps.get(steps.size() - 1).getProperties();
+      assertEquals("true", getString(stateful, PropertyNames.USES_KEYED_STATE));
+      assertEquals("true", getString(stateful, PropertyNames.PRESERVES_KEYS));
+      assertEquals(sharded, stateful.containsKey(PropertyNames.ALLOWS_SHARDABLE_STATE));
+    }
+  }
+
+  @Test
   public void testStreamingGroupIntoBatchesTranslation() throws Exception {
     List<String> experiments =
         new ArrayList<>(
