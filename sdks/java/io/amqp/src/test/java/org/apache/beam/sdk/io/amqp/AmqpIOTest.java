@@ -112,8 +112,7 @@ public class AmqpIOTest {
   }
 
   @Test
-  public void testRestoredCheckpointAcknowledgesLiveTrackersAndEarlierCheckpoints()
-      throws Exception {
+  public void testRestoredCheckpointAcknowledgesOnlyItsOwnLiveTrackers() throws Exception {
     List<Tracker> accepted = new ArrayList<>();
     Messenger messenger =
         (Messenger)
@@ -145,41 +144,68 @@ public class AmqpIOTest {
             AmqpIO.read().withAddresses(Collections.singletonList(broker.getQueueUri("testCp"))));
     AmqpIO.AmqpCheckpointMark.Preparer preparer = new AmqpIO.AmqpCheckpointMark.Preparer();
     AtomicInteger activeCheckpoints = new AtomicInteger(0);
+    AtomicInteger drainedCallbacks = new AtomicInteger(0);
+    long liveBefore = AmqpIO.AmqpCheckpointMark.liveCheckpointCount();
 
     preparer.add(t1);
-    AmqpIO.AmqpCheckpointMark cp1 = preparer.newCheckpoint(messenger, activeCheckpoints, null);
+    AmqpIO.AmqpCheckpointMark cp1 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
     preparer.add(t2);
-    AmqpIO.AmqpCheckpointMark cp2 = preparer.newCheckpoint(messenger, activeCheckpoints, null);
-    AmqpIO.AmqpCheckpointMark emptyCp = preparer.newCheckpoint(messenger, activeCheckpoints, null);
+    AmqpIO.AmqpCheckpointMark cp2 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
+    AmqpIO.AmqpCheckpointMark emptyCp =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
     preparer.add(t3);
-    AmqpIO.AmqpCheckpointMark cp3 = preparer.newCheckpoint(messenger, activeCheckpoints, null);
+    AmqpIO.AmqpCheckpointMark cp3 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
 
     assertEquals(3, activeCheckpoints.get());
+    assertEquals(liveBefore + 3, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
 
-    // Restoring cp2 and finalizing it acknowledges both cp1 and cp2, without touching cp3.
+    // Restoring cp2 and finalizing it acknowledges only cp2, without touching earlier or later
+    // checkpoints.
     AmqpIO.AmqpCheckpointMark restoredCp2 = CoderUtils.clone(source.getCheckpointMarkCoder(), cp2);
     restoredCp2.finalizeCheckpoint();
-    assertEquals(2, accepted.size());
-    assertSame(t1, accepted.get(0));
-    assertSame(t2, accepted.get(1));
-    assertEquals(1, activeCheckpoints.get());
+    assertEquals(1, accepted.size());
+    assertSame(t2, accepted.get(0));
+    assertEquals(2, activeCheckpoints.get());
+    assertEquals(liveBefore + 2, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+    assertEquals(0, drainedCallbacks.get());
 
-    // Finalizing the empty checkpoint taken before cp3 does not duplicate acks or touch cp3.
+    // Finalizing an empty checkpoint does not acknowledge earlier or later checkpoints.
     emptyCp.finalizeCheckpoint();
-    assertEquals(2, accepted.size());
-    assertEquals(1, activeCheckpoints.get());
+    assertEquals(1, accepted.size());
+    assertEquals(2, activeCheckpoints.get());
 
-    // Resuming from a restored cp3 in the same JVM acknowledges cp3 as well.
+    // Resuming from a restored cp3 does not prematurely acknowledge cp1 or cp3.
     AmqpIO.AmqpCheckpointMark restoredCp3 = CoderUtils.clone(source.getCheckpointMarkCoder(), cp3);
     source.createReader(PipelineOptionsFactory.create(), restoredCp3);
+    assertEquals(1, accepted.size());
+    assertEquals(2, activeCheckpoints.get());
+    assertEquals(liveBefore + 2, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+
+    // Explicit finalization of cp1 and restored cp3 acknowledges each once and triggers drain.
+    cp1.finalizeCheckpoint();
+    assertEquals(2, accepted.size());
+    assertSame(t1, accepted.get(1));
+    assertEquals(1, activeCheckpoints.get());
+    assertEquals(0, drainedCallbacks.get());
+
+    restoredCp3.finalizeCheckpoint();
     assertEquals(3, accepted.size());
     assertSame(t3, accepted.get(2));
     assertEquals(0, activeCheckpoints.get());
+    assertEquals(liveBefore, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+    assertEquals(1, drainedCallbacks.get());
 
-    // Subsequent finalize on cp1 or cp3 is a no-op.
+    // Subsequent finalize calls on original or restored copies are no-ops.
     cp1.finalizeCheckpoint();
+    cp2.finalizeCheckpoint();
+    restoredCp2.finalizeCheckpoint();
     cp3.finalizeCheckpoint();
+    restoredCp3.finalizeCheckpoint();
     assertEquals(3, accepted.size());
+    assertEquals(1, drainedCallbacks.get());
   }
 
   private static class EmbeddedAmqpBroker extends EmbeddedActiveMQBroker {

@@ -17,7 +17,7 @@
  */
 
 const { Octokit } = require("@octokit/rest");
-const { REPO_OWNER, REPO } = require("./constants");
+const { BOT_NAME, REPO_OWNER, REPO } = require("./constants");
 
 export interface Label {
   name: string;
@@ -150,6 +150,49 @@ export async function checkIfCommitter(username: string): Promise<boolean> {
     permissionLevel.permission === "write" ||
     permissionLevel.permission === "admin"
   );
+}
+
+export function isBotLogin(username?: string): boolean {
+  if (!username) {
+    return false;
+  }
+  const lower = username.toLowerCase();
+  return lower.endsWith("[bot]") || lower === BOT_NAME.toLowerCase();
+}
+
+export function isBotUser(user?: any): boolean {
+  if (!user) {
+    return false;
+  }
+  return user.type === "Bot" || isBotLogin(user.login);
+}
+
+export async function isCommitterOrTrustedContributor(
+  username: string,
+  reviewerConfig?: any,
+  checkIfCommitterFn: (u: string) => Promise<boolean> = checkIfCommitter
+): Promise<boolean> {
+  if (!username) {
+    return false;
+  }
+  if (
+    reviewerConfig &&
+    typeof reviewerConfig.isTrustedContributor === "function" &&
+    reviewerConfig.isTrustedContributor(username)
+  ) {
+    return true;
+  }
+  try {
+    return await checkIfCommitterFn(username);
+  } catch (err) {
+    if ((err as any)?.status === 404) {
+      console.log(
+        `User ${username} not found when checking committer status, treating as non-committer: ${err}`
+      );
+      return false;
+    }
+    throw err;
+  }
 }
 
 export function getPullAuthorFromPayload(payload: any) {

@@ -45,6 +45,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.Row;
@@ -137,6 +139,10 @@ public class SchemaCoderHelpersTest {
         other);
     verifyDirectLogicalCoder(
         FieldType.logicalType(new UuidLogicalType()), UUID.randomUUID(), other);
+    verifyDirectLogicalCoder(
+        FieldType.logicalType(new VariantLogicalType()),
+        Variant.of(new byte[] {0x01, 0x00, 0x00}, new byte[] {0x0c, 42}),
+        other);
     verifyDirectLogicalCoder(
         FieldType.logicalType(new MicrosInstant()),
         Instant.ofEpochSecond(1_700_000_000L, 123_456_000),

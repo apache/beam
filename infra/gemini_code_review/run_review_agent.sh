@@ -60,8 +60,9 @@ EOF
 # trusted guide is pinned in system memory via context.fileName above.
 
 # --- Pass 1: Adversarial Hunter (high recall, free-form Markdown, no threads.json) ---
-write_gemini_settings 65
-cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g" > hunter_prompt.txt
+PASS1_MAX_TURNS=130
+write_gemini_settings "${PASS1_MAX_TURNS}"
+cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g; s|__PASS1_MAX_TURNS__|${PASS1_MAX_TURNS}|g" > hunter_prompt.txt
 You are Pass 1 (Adversarial Hunter) of an autonomous two-pass Apache Beam code
 review pipeline.
 The Apache Beam Automated Code Review Guide is pinned in your system memory
@@ -75,7 +76,7 @@ Review Pull Request #__PR_NUMBER__ (__PR_URL__) using ONLY the local files in
 - Prefer `pr_context/pr.numbered.diff` (which annotates every line with exact
   1-based `[L...|R...]` line numbers) over counting lines manually.
 - Batch independent `read_file` and `grep_search` calls in parallel within
-  each turn, and wrap up with your Markdown report well before the 65-turn
+  each turn, and wrap up with your Markdown report well before the __PASS1_MAX_TURNS__-turn
   session limit.
 - Read full modified functions/classes in `pr_context/head_files/`. For large
   untouched files in `repo/`, locate symbols with `grep_search` first and pass
@@ -101,6 +102,7 @@ Review Pull Request #__PR_NUMBER__ (__PR_URL__) using ONLY the local files in
 EOF
 
 p1_rc=0
+p1_needs_direct_review=false
 npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
   --yolo \
   --model "${GEMINI_MODEL}" \
@@ -111,6 +113,7 @@ npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
 
 if [ "${p1_rc}" -ne 0 ]; then
   if [ "${p1_rc}" -eq 53 ] || jq -e '.error.type == "FatalTurnLimitedError"' gemini_hunter_raw.json >/dev/null 2>&1; then
+    p1_needs_direct_review=true
     echo "::warning::Pass 1 (Hunter) hit maxSessionTurns (exit ${p1_rc}); continuing with direct Pass 2 review."
     echo "Pass 1 hit maxSessionTurns before completing; inspect pr_context/pr.numbered.diff, pr_context/head_files/, and repo/ directly across all 8 audit buckets." > pr_context/hunter_findings.tmp
   else
@@ -127,6 +130,7 @@ fi
 head -c 120000 pr_context/hunter_findings.tmp > pr_context/hunter_findings.md
 rm -f pr_context/hunter_findings.tmp
 if [ ! -s pr_context/hunter_findings.md ] || [ -z "$(tr -d '[:space:]' < pr_context/hunter_findings.md)" ]; then
+  p1_needs_direct_review=true
   echo "Pass 1 returned empty output; inspect pr_context/ and repo/ directly." > pr_context/hunter_findings.md
 fi
 echo "Pass 1 (Hunter) findings: $(wc -l < pr_context/hunter_findings.md) line(s), $(wc -c < pr_context/hunter_findings.md) byte(s)"
@@ -145,8 +149,13 @@ elif [ -f verifier_only/threads.json ]; then
 fi
 
 # --- Pass 2: Skeptical Verifier & JSON Formatter (high precision, strict JSON) ---
-write_gemini_settings 35
-cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g" > verifier_prompt.txt
+if [ "${p1_needs_direct_review}" = "true" ]; then
+  PASS2_MAX_TURNS=90
+else
+  PASS2_MAX_TURNS=70
+fi
+write_gemini_settings "${PASS2_MAX_TURNS}"
+cat << 'EOF' | sed "s|__PR_NUMBER__|${PR_NUMBER}|g; s|__PR_URL__|${PR_URL}|g; s|__PASS2_MAX_TURNS__|${PASS2_MAX_TURNS}|g" > verifier_prompt.txt
 You are Pass 2 (Skeptical Verifier and JSON Formatter) of an autonomous two-pass
 Apache Beam code review pipeline.
 The Apache Beam Automated Code Review Guide is pinned in your system memory
@@ -160,7 +169,7 @@ and the trusted `master` checkout in `repo/`. Remember:
   `pr_context/pr.numbered.diff` when setting `line`, `start_line`, and any
   `suggestion` replacement block — never count lines manually!
 - Batch independent `read_file` / `grep_search` calls in parallel within each
-  turn and emit your JSON response well before the 35-turn session limit.
+  turn and emit your JSON response well before the __PASS2_MAX_TURNS__-turn session limit.
 - Re-read the exact cited lines in `pr_context/head_files/` and `repo/` before
   keeping any candidate finding. If Pass 1 cited a misremembered helper name
   or shifted line number, check the underlying failure mode on the actual code
@@ -200,19 +209,37 @@ Respond with ONLY a single valid JSON object matching this exact schema (no mark
 }
 EOF
 
+p2_rc=0
+p2_hit_turn_limit=false
 npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
   --yolo \
   --model "${GEMINI_MODEL}" \
   --prompt "$(cat verifier_prompt.txt)" \
   --output-format json \
   < /dev/null \
-  > gemini_raw_output.json
+  > gemini_raw_output.json || p2_rc=$?
 
-if jq -e . gemini_raw_output.json >/dev/null 2>&1; then
+if [ "${p2_rc}" -ne 0 ]; then
+  if [ "${p2_rc}" -eq 53 ] || jq -e '.error.type == "FatalTurnLimitedError"' gemini_raw_output.json >/dev/null 2>&1; then
+    p2_hit_turn_limit=true
+    rm -f gemini_response.txt
+    echo "::warning::Pass 2 (Verifier) hit maxSessionTurns (exit ${p2_rc}); writing pr_context/gemini_turn_limited.txt so post_review.js posts an incomplete-review issue comment and updates ready-for-human."
+    cat << 'EOF' > pr_context/gemini_turn_limited.txt
+## 📋 Review Summary
+
+Automated Gemini code review reached the session turn limit on this PR before completing full verification.
+EOF
+  else
+    echo "Pass 2 (Verifier) failed with exit code ${p2_rc}."
+    exit "${p2_rc}"
+  fi
+elif jq -e . gemini_raw_output.json >/dev/null 2>&1; then
+  rm -f pr_context/gemini_turn_limited.txt
   jq -r '.response // ""' gemini_raw_output.json > gemini_response.txt
   echo "Pass 2 (Verifier) tool stats: $(jq -c '.stats.tools // {}' gemini_raw_output.json)"
   echo "Pass 2 (Verifier) model stats: $(jq -c '.stats.models // {}' gemini_raw_output.json)"
 else
+  rm -f pr_context/gemini_turn_limited.txt
   cp gemini_raw_output.json gemini_response.txt
 fi
 
@@ -244,7 +271,7 @@ validate_review_json() {
   ' "${target_file}"
 }
 
-if [ -s gemini_response.txt ] && ! validate_review_json gemini_response.txt; then
+if [ "${p2_hit_turn_limit}" != "true" ] && [ -s gemini_response.txt ] && ! validate_review_json gemini_response.txt; then
   echo "Pass 2 output failed JSON validation; running Pass 2b (JSON syntax repair)."
   cp gemini_response.txt gemini_response_broken.txt
   write_gemini_settings 4 '["read_file"]'
