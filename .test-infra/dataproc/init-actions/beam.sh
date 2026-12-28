@@ -27,6 +27,24 @@ set -euxo pipefail
 readonly BEAM_HARNESS_IMAGES_TO_PULL_METADATA_KEY="beam-sdk-harness-images-to-pull"
 readonly JOB_SERVER_IMAGE_METADATA_KEY="beam-job-server-image"
 
+configured_registries=""
+
+function pull_image() {
+  local image="$1"
+  if [[ "${image}" == */* ]]; then
+    local registry="${image%%/*}"
+    if [[ "${registry}" == "gcr.io" || "${registry}" == *.gcr.io || "${registry}" == *-docker.pkg.dev ]]; then
+      if [[ "${configured_registries}" != *"|${registry}|"* ]]; then
+        sudo -u yarn -i gcloud auth configure-docker "${registry}" --quiet
+        configured_registries+="|${registry}|"
+      fi
+    fi
+  fi
+
+  # Pull beam images with `sudo -i` so yarn reads its configured Docker auth.
+  sudo -u yarn -i docker pull "${image}"
+}
+
 function pull_images() {
 
   local beam_images_to_pull="$(/usr/share/google/get_metadata_value \
@@ -35,10 +53,7 @@ function pull_images() {
   for image in $beam_images_to_pull
   do
     echo "Pulling image: ${image}"
-
-    # Pull beam images with `sudo -i` since if pulling from GCR, yarn will be
-    # configured with GCR authorization
-    sudo -u yarn -i docker pull ${image}
+    pull_image "${image}"
   done
 }
 
@@ -47,7 +62,7 @@ function pull_job_server() {
     "attributes/${JOB_SERVER_IMAGE_METADATA_KEY}")"
 
   if [[ -n "$job_server_location" ]] ; then
-    sudo -u yarn -i docker pull ${job_server_location}
+    pull_image "${job_server_location}"
   fi
 
 }
