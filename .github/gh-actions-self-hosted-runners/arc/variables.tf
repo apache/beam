@@ -96,10 +96,7 @@ variable "system_pool" {
 
     validation {
       condition = var.system_pool == null ? true : (
-        var.system_pool.service_account == null ? true : (
-          trimspace(var.system_pool.service_account) != "" &&
-          !can(regex("\\s", var.system_pool.service_account))
-        )
+        var.system_pool.service_account == null ? true : can(regex("^[[:graph:]]+$", var.system_pool.service_account))
       )
       error_message = "system_pool.service_account must be null or a non-empty service account identifier without whitespace."
     }
@@ -139,10 +136,7 @@ variable "main_runner" {
     })
 
     validation {
-      condition = var.main_runner.service_account == null ? true : (
-        trimspace(var.main_runner.service_account) != "" &&
-        !can(regex("\\s", var.main_runner.service_account))
-      )
+      condition = var.main_runner.service_account == null ? true : can(regex("^[[:graph:]]+$", var.main_runner.service_account))
       error_message = "main_runner.service_account must be null or a non-empty service account identifier without whitespace."
     }
 }
@@ -198,10 +192,7 @@ variable "additional_runner_pools" {
     validation {
       condition = alltrue([
         for pool in var.additional_runner_pools :
-        pool.service_account == null ? true : (
-          trimspace(pool.service_account) != "" &&
-          !can(regex("\\s", pool.service_account))
-        )
+        pool.service_account == null ? true : can(regex("^[[:graph:]]+$", pool.service_account))
       ])
       error_message = "additional_runner_pools[*].service_account must be null or a non-empty service account identifier without whitespace."
     }

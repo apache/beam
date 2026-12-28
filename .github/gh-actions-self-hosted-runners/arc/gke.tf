@@ -49,6 +49,11 @@ resource "google_container_node_pool" "system_pool" {
       "https://www.googleapis.com/auth/cloud-platform"
     ]
     # Changing service_account forces a GKE node pool replacement (-/+).
+    # Because system_pool uses a static name without create_before_destroy,
+    # replacing it while runner pools are tainted performs a destroy-before-create
+    # outage of the sole untainted node pool (evicting cluster system pods,
+    # cert-manager, and the ARC controller/webhook) and requires a planned
+    # maintenance window or a temporary untainted pool during cutover.
     service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account[0].email
     tags            = ["actions-runner-pool"]
   }
