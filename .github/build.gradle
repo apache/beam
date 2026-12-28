@@ -69,7 +69,7 @@ class RunnerPoolValidator {
   static final Set<String> ALLOWED_POOL_LABELS = (NON_RELEASE_POOL_LABELS + ['release']) as Set
 
   // Workflow-level `on:` triggers permitted on workflows that contain `release`-pool jobs.
-  // `pull_request` is included solely because `build_wheels.yml` declares `on: pull_request`;
+  // `pull_request` is included because `build_wheels.yml` and `build_runner_image.yml` declare `on: pull_request`;
   // actual execution on `release` during `pull_request` is still blocked below by requiring
   // every job referencing `release` to either exclude `pull_request` in its `if:` condition
   // or route `pull_request` to a non-release pool in `runs-on`.

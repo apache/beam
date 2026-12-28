@@ -59,7 +59,7 @@ runs:
       uses: actions/setup-python@v6
       with:
         python-version: ${{ inputs.python-version == 'default' && '3.11' || inputs.python-version }}
-        cache: ${{ inputs.python-cache && 'pip' || 'none' }}
+        cache: ${{ inputs.python-cache == 'true' && 'pip' || '' }}
         cache-dependency-path: |
           sdks/python/setup.py
           sdks/python/tox.ini
