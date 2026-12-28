@@ -48,11 +48,11 @@ locals {
     "resource.name.startsWith('projects/${data.google_project.current.number}/secrets/${prefix}')"
   ])
 
-  # Strictly sorted for deterministic CEL output. Uses De Morgan's form so 6
-  # buckets take 6 logical operators (1 '!' + 5 '||') instead of 11 against
-  # GCP's 12-operator limit per IAM Condition. startsWith without a trailing '/'
-  # stays within the operator budget and conservatively excludes any bucket
-  # sharing a protected prefix.
+  # Strictly sorted for deterministic CEL output. Uses De Morgan's form so N
+  # buckets take N logical operators (1 '!' + (N - 1) '||') instead of 2N - 1
+  # (8 buckets = 8 operators, staying within GCP's 12-operator limit per IAM
+  # Condition). startsWith without a trailing '/' stays within the operator
+  # budget and conservatively excludes any bucket sharing a protected prefix.
   test_storage_exclude_condition = "!(${join(" || ", [
     for bucket in sort(tolist(local.protected_buckets)) :
     "resource.name.startsWith('projects/_/buckets/${bucket}')"

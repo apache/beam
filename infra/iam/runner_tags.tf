@@ -46,6 +46,8 @@ locals {
     "beam-terraform-infra-state"                = "us"
     "github-actions-self-hosted-tfstate"        = "us"
     "artifacts.apache-beam-testing.appspot.com" = "us"
+    "beam-sec-analytics-and-logging"            = "us"
+    "b507e468-52e9-4e72-83e5-ecbf563eda12"      = "us"
   }
 
   no_access_gke_clusters = {
@@ -111,7 +113,7 @@ resource "google_tags_location_tag_binding" "write_restricted_buckets" {
 resource "google_tags_location_tag_binding" "write_restricted_ar_repos" {
   for_each = local.write_restricted_ar_repos
 
-  parent    = "//artifactregistry.googleapis.com/projects/${var.project_id}/locations/${each.value.location}/repositories/${each.value.repository}"
+  parent    = "//artifactregistry.googleapis.com/projects/${data.google_project.current.number}/locations/${each.value.location}/repositories/${each.value.repository}"
   location  = each.value.location
   tag_value = google_tags_tag_value.write_restricted.id
 }
