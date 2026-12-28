@@ -784,6 +784,16 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     self.assertEqual(len(set(keys)), len(keys))
     self.assertEqual(handler.get_cache_key(rows), keys)
 
+    fn_config = TableFunctionQueryConfig(
+        table_id='users',
+        where_clause_template='a = :a AND b = :b',
+        where_clause_value_fn=lambda r: [r.a, r.b])
+    fn_handler = CloudSQLEnrichmentHandler(
+        connection_config=connection_config, query_config=fn_config)
+    fn_keys = [fn_handler.get_cache_key(r) for r in rows]
+    self.assertEqual(fn_keys, keys)
+    self.assertEqual(fn_handler.get_cache_key(rows), fn_keys)
+
   def test_create_row_key_missing_field_raises_key_error(self):
     """Test that create_row_key raises KeyError if row lacks join fields."""
     connection_config = ExternalSQLDBConnectionConfig(

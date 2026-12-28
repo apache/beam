@@ -372,6 +372,10 @@ class BigQueryEnrichmentHandler(EnrichmentSourceHandler[Union[Row, list[Row]],
     self.client.close()
 
   def get_cache_key(self, request: Union[beam.Row, list[beam.Row]]):
+    if self.query_fn:
+      raise NotImplementedError(
+          "Caching is not supported when using `query_fn`. "
+          "Consider using `fields` or `condition_value_fn` instead.")
     if isinstance(request, list):
       return [self.get_cache_key(req) for req in request]
     req_dict = request._asdict()
