@@ -21,7 +21,7 @@ import sys
 import yaml
 from google.api_core import exceptions
 from google.cloud import resourcemanager_v3
-from typing import Optional, List, Dict
+from typing import Any, Dict, Iterable, List, Optional
 from sending import SendingClient
 from datetime import datetime, timezone
 
@@ -38,12 +38,24 @@ class IAMPolicyComplianceChecker:
             return self.project_id in email
         return True
 
-    def __init__(self, project_id: str, users_file: str, logger: logging.Logger, sending_client: Optional[SendingClient] = None):
+    def __init__(
+        self,
+        project_id: str,
+        users_file: str,
+        logger: logging.Logger,
+        sending_client: Optional[SendingClient] = None,
+        excluded_users: Optional[Iterable[str]] = None,
+    ):
         self.project_id = project_id
         self.users_file = users_file
         self.client = resourcemanager_v3.ProjectsClient()
         self.logger = logger
         self.sending_client = sending_client
+        self.excluded_users = {
+            email.strip().lower()
+            for email in (excluded_users or [])
+            if email and email.strip()
+        }
 
     def _parse_member(self, member: str) -> tuple[str, Optional[str], str]:
         """Parses an IAM member string to extract type, email, and a derived username.
@@ -112,6 +124,9 @@ class IAMPolicyComplianceChecker:
                     if member_type == "unknown":
                         self.logger.warning(f"Skipping member {member_str} with no email address")
                         continue  # Skip if no email address is found, probably a malformed member
+                    if email_address and email_address.strip().lower() in self.excluded_users:
+                        self.logger.debug(f"Skipping excluded member: {email_address}")
+                        continue
                     members_data[member_str] = {
                         "username": username,
                         "email": email_address,
@@ -221,6 +236,12 @@ class IAMPolicyComplianceChecker:
         all_emails = set(current_users.keys()) | set(existing_users.keys())
 
         for email in sorted(list(all_emails)):
+            if email and email.strip().lower() in self.excluded_users:
+                differences.append(
+                    f"User '{email}' is listed in excluded_users and must not also be defined in {self.users_file}."
+                )
+                continue
+
             current_user = current_users.get(email)
             existing_user = existing_users.get(email)
 
@@ -351,7 +372,7 @@ class IAMPolicyComplianceChecker:
         self._to_yaml_file(current_policy, self.users_file, header_info)
         self.logger.info(f"Generated new compliance file: {self.users_file}")
 
-def config_process() -> Dict[str, str]:
+def config_process() -> Dict[str, Any]:
     with open(CONFIG_FILE, "r") as file:
         config = yaml.safe_load(file)
 
@@ -364,6 +385,10 @@ def config_process() -> Dict[str, str]:
     config_res["logging_level"] = config.get("logging", {}).get("level", "INFO")
     config_res["logging_format"] = config.get("logging", {}).get("format", "[%(asctime)s] %(levelname)s: %(message)s")
     config_res["users_file"] = config.get("users_file", "../iam/users.yml")
+    excluded_users = config.get("excluded_users") or []
+    if not isinstance(excluded_users, list) or not all(isinstance(user, str) for user in excluded_users):
+        raise ValueError("'excluded_users' must be a list of email strings.")
+    config_res["excluded_users"] = excluded_users
     config_res["action"] = config.get("action", "check")
 
     # SendingClient configuration
@@ -419,7 +444,13 @@ def main():
             return 1
 
     logger.info(f"Starting IAM policy compliance check with action: {action}")
-    iam_checker = IAMPolicyComplianceChecker(config["project_id"], config["users_file"], logger, sending_client)
+    iam_checker = IAMPolicyComplianceChecker(
+        config["project_id"],
+        config["users_file"],
+        logger,
+        sending_client,
+        excluded_users=config["excluded_users"],
+    )
 
     try:
         if action == "check":

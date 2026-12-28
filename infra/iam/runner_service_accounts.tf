@@ -25,15 +25,12 @@ data "google_project" "current" {
 }
 
 locals {
-  # Buckets excluded from beam-test-runner's conditional project-level storage role.
-  protected_buckets = toset([
-    "beam-python-nightly-snapshots",
-    "beam-wheels-staging",
-    "beam-arc-state",
-    "beam-terraform-infra-state",
-    "github-actions-self-hosted-tfstate",
-    "artifacts.apache-beam-testing.appspot.com",
-  ])
+  # Buckets excluded from beam-test-runner's conditional project-level storage role,
+  # derived from runner_tags.tf so exclusions stay in sync with Resource Manager tags.
+  protected_buckets = toset(concat(
+    keys(local.write_restricted_buckets),
+    keys(local.no_access_buckets),
+  ))
 
   # Secret Manager name prefixes created/used by Beam integration tests.
   test_secret_prefixes = [

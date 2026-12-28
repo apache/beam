@@ -33,8 +33,11 @@ locals {
   }
 
   write_restricted_ar_repos = {
-    "us/gcr.io"                        = { location = "us", repository = "gcr.io" }
-    "us-central1/beam-github-actions"  = { location = "us-central1", repository = "beam-github-actions" }
+    "us/gcr.io"                       = { location = "us", repository = "gcr.io" }
+    "us-central1/beam-github-actions" = { location = "us-central1", repository = "beam-github-actions" }
+    # Empty Python repository with no runner SA bindings in runner_service_accounts.tf;
+    # tagged write-restricted to protect against writes without granting either SA access
+    # unless a workflow adopts it.
     "us-central1/beam-postrelease-sdk" = { location = "us-central1", repository = "beam-postrelease-sdk" }
   }
 
