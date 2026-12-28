@@ -619,6 +619,9 @@ class S3Uploader(Uploader):
       raise e
 
   def put(self, data):
+    # The stream writes its buffered data again when it is closed after an error.
+    if self.last_error is not None:
+      raise self.last_error  # pylint: disable=raising-bad-type
 
     MIN_WRITE_SIZE = 5 * 1024 * 1024
     MAX_WRITE_SIZE = 5 * 1024 * 1024 * 1024
@@ -666,4 +669,8 @@ class S3Uploader(Uploader):
 
     request = messages.CompleteMultipartUploadRequest(
         self._bucket, self._name, self.upload_id, self.parts)
-    self._client.complete_multipart_upload(request)
+    try:
+      self._client.complete_multipart_upload(request)
+    except messages.S3ClientError as e:
+      self.last_error = e
+      raise

@@ -827,21 +827,26 @@ class TestS3IO(unittest.TestCase):
 
   def test_failed_upload_is_not_repeated(self):
     file_name = self.TEST_DATA_PATH + 'failed'
-    for size in (0, 1024, 6 * 1024 * 1024):
-      for code, expected_error in ((500, messages.S3ClientError),
-                                   (404, FileNotFoundError)):
-        with self.subTest(size=size, code=code):
+    failures = (('upload_part', 500, messages.S3ClientError),
+                ('upload_part', 404, FileNotFoundError),
+                ('complete_multipart_upload', 500, messages.S3ClientError))
+    # The stream buffers small writes, and writes its buffer again on close.
+    writes = ((0, 0), (1024, 1), (6 * 1024 * 1024, 1), (64 * 1024, 96))
+    for method, code, expected_error in failures:
+      for size, count in writes:
+        with self.subTest(method=method, code=code, size=size, count=count):
           error = messages.S3ClientError('Error', code)
-          with mock.patch.object(self.client, 'upload_part',
-                                 side_effect=error) as upload_part:
+          with mock.patch.object(self.client, method,
+                                 side_effect=error) as failing_method:
             f = self.aws.open(file_name, 'w')
             with self.assertRaises(expected_error):
               with f:
-                f.write(b'x' * size)
+                for _ in range(count):
+                  f.write(b'x' * size)
             # The stream is still open, so this calls finish() again.
             with self.assertRaises(expected_error):
               f.close()
-            upload_part.assert_called_once()
+            failing_method.assert_called_once()
 
 
 if __name__ == '__main__':
