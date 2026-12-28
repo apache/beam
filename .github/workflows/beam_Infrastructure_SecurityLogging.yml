@@ -26,6 +26,7 @@ on:
     # Once a week at 9:00 AM on Monday
     - cron: '0 9 * * 1'
   push:
+    branches: ['master']
     paths:
       - 'infra/security/config.yml'
 
@@ -76,4 +77,4 @@ jobs:
           EMAIL_ADDRESS: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.ISSUE_REPORT_SENDER_EMAIL_PASSWORD }}
           EMAIL_RECIPIENT: "dev@beam.apache.org"
-        run: python log_analyzer.py --config config.yml generate-report --dry-run
+        run: python log_analyzer.py --config config.yml generate-report
