@@ -74,6 +74,8 @@ need `roles/resourcemanager.projectIamAdmin` or `roles/iam.roleAdmin`.
 - **config.auto.tfvars**: Contains the configuration variables for the Terraform project.
 - **users.tf**: Processes the `users.yml` file to associate users with their respective roles.
 - **users.yml**: A YAML file that contains the IAM policies and permissions for users and roles in the Beam project.
+- **runner_service_accounts.tf**: Defines the dedicated least-privilege ARC runner service accounts (`beam-release-runner` and `beam-test-runner`) along with their project-level, conditional, and resource-level IAM bindings.
+- **deny_policy.tf**: Defines the `beam-runner-access` Resource Manager tags, tag bindings on protected resources, and the project-level IAM Deny Policy guardrail for `beam-test-runner` (applying the deny policy requires `roles/iam.denyAdmin` in addition to `roles/owner`).
 
 ### Migration and Automation
 
