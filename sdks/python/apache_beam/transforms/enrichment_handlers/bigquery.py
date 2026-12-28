@@ -379,8 +379,9 @@ class BigQueryEnrichmentHandler(EnrichmentSourceHandler[Union[Row, list[Row]],
       current_values = (
           self.condition_value_fn(request) if self.condition_value_fn else
           [req_dict[field] for field in self.fields])
-      key = ";".join(["%s"] * len(current_values))
-      return key % tuple(current_values)
+      # Use repr() on a tuple so values containing delimiters (e.g. ';') or
+      # differing only in type (e.g. 1 vs '1') cannot collide.
+      return repr(tuple(current_values))
     except KeyError as e:
       raise KeyError(
           "Make sure the values passed in `fields` are the "
