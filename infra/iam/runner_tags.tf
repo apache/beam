@@ -48,6 +48,7 @@ locals {
   no_access_gke_clusters = {
     "beam-prod-actions-runner-gke" = "us-central1-b"
     "dev-actions-runner-gke"       = "us-central1-b"
+    "metrics"                      = "us-central1-a"
   }
 
   no_access_secrets = toset([

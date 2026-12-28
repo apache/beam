@@ -51,17 +51,21 @@ locals {
     "resource.name.startsWith('projects/${data.google_project.current.number}/secrets/${prefix}')"
   ])
 
-  # Strictly sorted to keep the generated CEL expression deterministic.
-  test_storage_exclude_condition = join(" && ", [
+  # Strictly sorted for deterministic CEL output. Uses De Morgan's form so 6
+  # buckets take 6 logical operators (1 '!' + 5 '||') instead of 11 against
+  # GCP's 12-operator limit per IAM Condition. startsWith without a trailing '/'
+  # stays within the operator budget and conservatively excludes any bucket
+  # sharing a protected prefix.
+  test_storage_exclude_condition = "!(${join(" || ", [
     for bucket in sort(tolist(local.protected_buckets)) :
-    "!resource.name.startsWith('projects/_/buckets/${bucket}')"
-  ])
+    "resource.name.startsWith('projects/_/buckets/${bucket}')"
+  ])})"
 
   # Minimal project-level predefined roles exercised by beam-test-runner suites
   # (seeded from the 90-day IAM Recommender snapshot for beam-github-actions).
-  # Intentionally excludes broad admin/editor, IAM, project/instance metadata
-  # write, project-wide Secret Manager/Storage/Artifact Registry/GKE roles, and
-  # service account impersonation.
+  # Intentionally excludes broad admin/editor, project-wide IAM, project/instance
+  # metadata write, project-wide Secret Manager/Storage/Artifact Registry/GKE
+  # roles, and service account impersonation.
   test_runner_project_roles = toset([
     "roles/aiplatform.user",
     "roles/alloydb.client",
@@ -90,11 +94,10 @@ locals {
     "roles/managedkafka.client",
     "roles/monitoring.viewer",
     "roles/pubsub.editor",
-    "roles/secretmanager.viewer",
     "roles/serviceusage.serviceUsageConsumer",
+    # Required for Spanner instance create/delete integration tests (also a
+    # strict superset of roles/spanner.databaseAdmin).
     "roles/spanner.admin",
-    "roles/spanner.databaseAdmin",
-    "roles/stackdriver.resourceMetadata.writer",
   ])
 
   # Zonal clusters rotated monthly by master-only release-pool workflows.
@@ -104,6 +107,10 @@ locals {
   }
 
   # Test clusters referenced by setup-k8s-access and stale_k8s_workload_cleaner.sh.
+  # metrics (us-central1-a) is intentionally excluded and tagged no-access in
+  # runner_tags.tf; neither SA is attached to live pools yet. Before cutover,
+  # decouple beam_PreCommit_CommunityMetrics (validateConfiguration) from
+  # getClusterCredentials and migrate beam_Publish_BeamMetrics off main/gcr.io.
   test_runner_gke_clusters = {
     io-datastores   = { location = "us-central1-a", is_zonal = true }
     kafka-workflows = { location = "us-central1", is_zonal = false }
@@ -150,7 +157,11 @@ resource "google_storage_bucket_iam_member" "release_runner_wheels_staging" {
 }
 
 # Artifact Registry does not support resource.name in IAM Allow Conditions, so
-# grants are scoped directly at the repository level. writer includes reader.
+# grants are scoped directly at the repository level. writer includes reader and
+# intentionally omits delete permissions until us/gcr.io stale-image cleanup
+# (beam_CleanUpPrebuiltSDKImages.yml) is addressed before cutover (either via
+# Artifact Registry cleanup policies or migrating gcr.io cleanup to
+# release-runner-2404 with roles/artifactregistry.repoAdmin).
 resource "google_artifact_registry_repository_iam_member" "release_runner_ar_writer" {
   for_each = {
     "us/gcr.io"                       = { location = "us", repository = "gcr.io" }
