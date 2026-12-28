@@ -97,6 +97,7 @@ jobs:
       - name: Push docker images
         run: |
           ./gradlew ${{ matrix.images_to_publish.gradle_task }} \
+          --no-build-cache \
           -PisRelease \
           -PpythonVersion=3.11 \
           -Pdocker-pull-licenses \

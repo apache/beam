@@ -27,19 +27,7 @@ on:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
-  pull-requests: read
-  checks: read
   contents: read
-  deployments: read
-  id-token: none
-  issues: read
-  discussions: read
-  packages: read
-  pages: read
-  repository-projects: read
-  security-events: read
-  statuses: read
 
 env:
     DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
@@ -102,7 +90,7 @@ jobs:
           </settings>" > ${HOME}/.m2/settings.xml
       - name: run Publish script
         run: |
-          ./gradlew publish --max-workers=8 -Ppublishing -Pwith-kafka-streams-runner \
+          ./gradlew publish --no-build-cache --max-workers=8 -Ppublishing -Pwith-kafka-streams-runner \
           -PskipCheckerFramework -PdisableSpotlessCheck=true \
           -Pjava21Home=$JAVA_HOME_21_X64 \
           --continue -Dorg.gradle.jvmargs=-Xms2g -Dorg.gradle.jvmargs=-Xmx6g \

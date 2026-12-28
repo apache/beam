@@ -42,6 +42,8 @@ jobs:
       with:
         python-version: 3.11
         disable-cache: true
+        python-cache: false
+        tox-cache: false
     - name: Install dependencies
       run: |
         pip install python-dateutil

@@ -60,14 +60,24 @@ develocity {
     }
 }
 
+// Match BeamModulePlugin.parseBooleanProperty semantics (-PisRelease sets empty string).
+val isRelease =
+    settings.providers
+        .gradleProperty("isRelease")
+        .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+        .getOrElse(false)
+val disableRemoteCache =
+    isRelease || System.getenv("BEAM_DISABLE_REMOTE_CACHE") == "true"
+
 buildCache {
     local {
         isEnabled = true
     }
     remote(develocity.buildCache) {
-        isEnabled = true
+        isEnabled = !disableRemoteCache
         isPush =
-            isCi &&
+            !disableRemoteCache &&
+                isCi &&
                 (System.getenv("GITHUB_EVENT_NAME") == "schedule" ||
                     System.getenv("GITHUB_EVENT_NAME") == "push") &&
                 hasDevelocityAccessKey
