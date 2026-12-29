@@ -28,7 +28,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write
   pull-requests: read
   checks: read
   contents: read
