@@ -24,8 +24,16 @@ on:
     paths: ['.github/gh-actions-self-hosted-runners/arc/images/**','.github/workflows/build_runner_image.yml']
   pull_request:
     branches: ['master']
-    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**', '.github/workflows/build_runner_image.yml']
+    paths:
+      - '.github/gh-actions-self-hosted-runners/arc/images/**'
+      - '.github/gh-actions-self-hosted-runners/arc/scripts/**'
+      - '.github/workflows/build_runner_image.yml'
   workflow_dispatch:
+    inputs:
+      open_test_pool_bump_pr:
+        description: 'Open a PR bumping ARC test runner pools to the newly built digest (master runs only)'
+        type: boolean
+        default: true
 env:
   docker_registry: us-central1-docker.pkg.dev
   docker_repo: apache-beam-testing/beam-github-actions/beam-arc-runner
@@ -52,6 +60,8 @@ jobs:
         persist-credentials: false
     - name: Run release-job-guard unit tests
       run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
+    - name: Run test-pool digest bump unit tests
+      run: python3 -m unittest discover -s .github/gh-actions-self-hosted-runners/arc/scripts -p '*_test.py' -v
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
     - name: Build Docker image
@@ -68,6 +78,9 @@ jobs:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 60
+    outputs:
+      image_digest: ${{ steps.image_ref.outputs.digest }}
+      built_date: ${{ steps.image_ref.outputs.built_date }}
 
     steps:
     - name: Checkout code
@@ -91,6 +104,7 @@ jobs:
           ${{env.docker_registry}}/${{env.docker_repo}}:latest
           ${{env.docker_registry}}/${{env.docker_repo}}:${{ github.sha }}
     - name: Print pinned image reference
+      id: image_ref
       env:
         IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         IMAGE_COMMIT: ${{ github.sha }}
@@ -99,8 +113,147 @@ jobs:
           echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
           exit 1
         fi
+        BUILT_DATE=$(date -u +%Y-%m-%d)
+        {
+          echo "digest=${IMAGE_DIGEST}"
+          echo "built_date=${BUILT_DATE}"
+        } >> "$GITHUB_OUTPUT"
         {
           echo "Pinned image reference for \`release-runner-2404\`:"
           echo ""
           echo "\`${docker_registry}/${docker_repo}@${IMAGE_DIGEST}\` (commit \`${IMAGE_COMMIT}\`)"
         } >> "$GITHUB_STEP_SUMMARY"
+
+  open-test-pool-bump-pr:
+    needs: build-and-version-runner
+    if: |
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.open_test_pool_bump_pr != false && inputs.open_test_pool_bump_pr != 'false')) &&
+      needs.build-and-version-runner.outputs.image_digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+    - name: Checkout master
+      uses: actions/checkout@v7
+      with:
+        ref: master
+        persist-credentials: false
+    - name: Run test-pool digest bump unit tests
+      run: python3 -m unittest discover -s .github/gh-actions-self-hosted-runners/arc/scripts -p '*_test.py' -v
+    - name: Bump ARC test runner pool digests
+      id: bump
+      env:
+        IMAGE_REPO: ${{ env.docker_registry }}/${{ env.docker_repo }}
+        IMAGE_DIGEST: ${{ needs.build-and-version-runner.outputs.image_digest }}
+        IMAGE_COMMIT: ${{ github.sha }}
+        BUILT_DATE: ${{ needs.build-and-version-runner.outputs.built_date }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "ERROR: Expected sha256 digest, got '${IMAGE_DIGEST}'" >&2
+          exit 1
+        fi
+        python3 .github/gh-actions-self-hosted-runners/arc/scripts/bump_test_pool_digests.py \
+          --env-file .github/gh-actions-self-hosted-runners/arc/environments/beam.env \
+          --image-repo "${IMAGE_REPO}" \
+          --digest "${IMAGE_DIGEST}" \
+          --commit "${IMAGE_COMMIT}" \
+          --date "${BUILT_DATE}" \
+          --run-url "${RUN_URL}" \
+          --pr-body-file "${RUNNER_TEMP}/pr_body.md" \
+          --github-output "${GITHUB_OUTPUT}"
+    - name: Open or supersede test-pool digest bump PR
+      if: steps.bump.outputs.changed == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        IMAGE_DIGEST: ${{ needs.build-and-version-runner.outputs.image_digest }}
+        SHORT_DIGEST: ${{ steps.bump.outputs.short_digest }}
+        IMAGE_COMMIT: ${{ github.sha }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        MARKER="<!-- arc-test-pool-digest: ${IMAGE_DIGEST} -->"
+
+        EXISTING_PRS_JSON=$(gh pr list \
+          --repo "${GITHUB_REPOSITORY}" \
+          --state open \
+          --base master \
+          --author "app/github-actions" \
+          --limit 50 \
+          --json number,headRefName,body,isCrossRepository)
+
+        MATCHING_PR=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
+        import json, sys
+        marker = sys.argv[1]
+        prs = json.load(sys.stdin)
+        for pr in prs:
+          if pr.get("isCrossRepository"):
+            continue
+          if not pr.get("headRefName", "").startswith("bump-arc-test-runner-digests-"):
+            continue
+          if marker in (pr.get("body") or ""):
+            print(pr["number"])
+            break
+        ' "${MARKER}")
+
+        if [[ -n "${MATCHING_PR}" ]]; then
+          msg="Open PR #${MATCHING_PR} already bumps ARC test pools to \`${IMAGE_DIGEST}\`; skipping duplicate PR."
+          echo "${msg}"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        OLDER_PRS=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
+        import json, sys
+        prs = json.load(sys.stdin)
+        for pr in prs:
+          if pr.get("isCrossRepository"):
+            continue
+          if pr.get("headRefName", "").startswith("bump-arc-test-runner-digests-"):
+            print(pr["number"])
+        ')
+
+        SHORT_SHA="${IMAGE_COMMIT:0:12}"
+        BRANCH_NAME="bump-arc-test-runner-digests-${SHORT_SHA}-${RUN_ID}"
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git checkout -b "${BRANCH_NAME}"
+        git add .github/gh-actions-self-hosted-runners/arc/environments/beam.env
+        if git diff --cached --quiet; then
+          echo "No staged changes in beam.env; skipping PR creation."
+          exit 0
+        fi
+        git commit -m "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}" --quiet
+        gh auth setup-git
+        git push origin "${BRANCH_NAME}" --quiet
+
+        NEW_PR_URL=$(gh pr create \
+          --repo "${GITHUB_REPOSITORY}" \
+          --base master \
+          --head "${BRANCH_NAME}" \
+          --title "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}" \
+          --label "build" \
+          --body-file "${RUNNER_TEMP}/pr_body.md")
+        echo "Opened test-pool digest bump PR: ${NEW_PR_URL}"
+        echo "Opened test-pool digest bump PR: ${NEW_PR_URL}" >> "$GITHUB_STEP_SUMMARY"
+
+        if [[ -n "${OLDER_PRS}" ]]; then
+          while IFS= read -r old_pr; do
+            [[ -z "${old_pr}" ]] && continue
+            echo "Closing superseded PR #${old_pr}"
+            gh pr close "${old_pr}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)." \
+              --delete-branch \
+              || gh pr close "${old_pr}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)." \
+              || echo "Warning: failed to close superseded PR #${old_pr}" >&2
+          done <<< "${OLDER_PRS}"
+        fi
