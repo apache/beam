@@ -75,6 +75,25 @@ public class FileSystemUtilsTest {
     assertFalse("-literal.txt".matches(negatedHyphen));
     assertFalse("*literal.txt".matches(negatedHyphen));
 
+    String range = wildcardToRegexp("[a-c]literal.txt");
+    assertTrue("aliteral.txt".matches(range));
+    assertTrue("cliteral.txt".matches(range));
+    assertFalse("dliteral.txt".matches(range));
+
+    String separatedRanges = wildcardToRegexp("[a-cx-z]literal.txt");
+    assertTrue("aliteral.txt".matches(separatedRanges));
+    assertTrue("cliteral.txt".matches(separatedRanges));
+    assertTrue("xliteral.txt".matches(separatedRanges));
+    assertTrue("zliteral.txt".matches(separatedRanges));
+    assertFalse("mliteral.txt".matches(separatedRanges));
+
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[z-a]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[2-1]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[a-c-f]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[a-cx-f]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[a--]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[--a]literal.txt"));
+
     String intersectingClass = wildcardToRegexp("[a&&b]literal.txt");
     assertTrue("aliteral.txt".matches(intersectingClass));
     assertTrue("&literal.txt".matches(intersectingClass));

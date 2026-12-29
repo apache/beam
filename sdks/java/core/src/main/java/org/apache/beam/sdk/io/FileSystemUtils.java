@@ -95,9 +95,60 @@ public class FileSystemUtils {
     if (negated) {
       dst.append('^');
     }
+    char rangeStart = '\0';
+    boolean inRange = false;
+    boolean rangeCompleted = false;
     for (int i = classStart; i < closingBracket; i++) {
       char classCharacter = src[i];
-      boolean rangeHyphen = classCharacter == '-' && i > classStart && i < closingBracket - 1;
+
+      if (inRange) {
+        if (classCharacter < rangeStart) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        rangeStart = '\0';
+        inRange = false;
+        rangeCompleted = true;
+        if (classCharacter == '\\'
+            || classCharacter == '['
+            || classCharacter == ']'
+            || classCharacter == '&'
+            || (classCharacter == '^' && i == classStart)) {
+          dst.append('\\');
+        }
+        dst.append(classCharacter);
+        continue;
+      }
+
+      boolean rangeHyphen =
+          classCharacter == '-' && i > classStart && i < closingBracket - 1 && rangeStart != '\0';
+      if (rangeHyphen) {
+        if (rangeCompleted) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        inRange = true;
+        dst.append('-');
+        continue;
+      }
+
+      if (classCharacter == '-' && i > classStart && i < closingBracket - 1) {
+        if (rangeCompleted) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        if (i > classStart && src[i - 1] == '-') {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+      }
+
+      rangeCompleted = false;
+      rangeStart =
+          classCharacter == '-' || (classCharacter == '^' && i == classStart)
+              ? '\0'
+              : classCharacter;
+
       if (classCharacter == '\\'
           || classCharacter == '['
           || classCharacter == ']'
