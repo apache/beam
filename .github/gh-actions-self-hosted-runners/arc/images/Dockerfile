@@ -80,10 +80,46 @@ RUN curl -OL https://archive.apache.org/dist/maven/maven-3/3.9.4/binaries/apache
 ENV PATH="${PATH}:/usr/local/maven/bin"
 ENV MAVEN_HOME="/usr/local/maven"
 
-# Pre-job policy guard script used by release-runner-2404 when
-# ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh is enabled.
+# Pre-job policy guard script and ARC job-started.d drop-in wrapper used by
+# release-runner-2404 when BEAM_ENABLE_RELEASE_JOB_GUARD=true is enabled.
+# ARC's /usr/bin/startup.sh unconditionally exports
+# ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started.sh, which runs all
+# executable scripts under /etc/arc/hooks/job-started.d/.
 COPY release-job-guard.sh /opt/beam/release-job-guard.sh
-RUN chown root:root /opt/beam/release-job-guard.sh && chmod 0755 /opt/beam/release-job-guard.sh
+COPY release-job-guard-hook.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard
+RUN chown root:root /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard && \
+    chmod 0755 /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard && \
+    bash -euo pipefail -c '\
+      test -f /etc/arc/hooks/job-started.sh; \
+      grep -q "/etc/arc/hooks/job-started\\.d/\\*" /etc/arc/hooks/job-started.sh; \
+      out="$(env -i PATH="/usr/bin:/bin" RUNNER_STATUS_UPDATE_HOOK=false \
+        BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+        GITHUB_RUN_ID=1 \
+        GITHUB_REPOSITORY="apache/beam" \
+        GITHUB_EVENT_NAME="workflow_dispatch" \
+        GITHUB_REF="refs/heads/master" \
+        GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/build_wheels.yml@refs/heads/master" \
+        bash /etc/arc/hooks/job-started.sh 2>&1)"; \
+      printf "%s\n" "${out}" | grep -q "Release runner policy check passed:"; \
+      deny_status=0; \
+      deny_out="$(env -i PATH="/usr/bin:/bin" RUNNER_STATUS_UPDATE_HOOK=false \
+        BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+        GITHUB_RUN_ID=1 \
+        GITHUB_REPOSITORY="apache/beam" \
+        GITHUB_EVENT_NAME="pull_request" \
+        GITHUB_REF="refs/heads/master" \
+        GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/build_wheels.yml@refs/heads/master" \
+        bash /etc/arc/hooks/job-started.sh 2>&1)" || deny_status=$?; \
+      test "${deny_status}" -ne 0; \
+      printf "%s\n" "${deny_out}" | grep -q "Release runner policy violation:"; \
+      env -i PATH="/usr/bin:/bin" RUNNER_STATUS_UPDATE_HOOK=false \
+        GITHUB_RUN_ID=1 \
+        GITHUB_REPOSITORY="apache/beam" \
+        GITHUB_EVENT_NAME="pull_request" \
+        GITHUB_REF="refs/pull/1/merge" \
+        GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/beam_PostCommit_Java.yml@refs/pull/1/merge" \
+        bash /etc/arc/hooks/job-started.sh >/dev/null \
+    '
 
 # Needed to transfer path addtitions to runner environment
 RUN echo PATH=$PATH >> /runnertmp/.env
