@@ -133,7 +133,7 @@ def performanceLooksOutDir = "$dockerSourceDir/site/static/images/performance/lo
 task downloadPerformanceLooks(type: Exec) {
   dependsOn setupDockerContainer
 
-  def downloadProp = providers.gradleProperty("downloadPerformanceLooks").orNull
+  def downloadProp = providers.gradleProperty("enableDownloadPerformanceLooks").orNull
   def shouldDownload = downloadProp != null && (downloadProp.isEmpty() || downloadProp.trim().equalsIgnoreCase("true"))
 
   onlyIf { shouldDownload }
@@ -205,9 +205,9 @@ class BuildTaskConfiguration {
 def createBuildTask = {
   BuildTaskConfiguration config = it as BuildTaskConfiguration
   task "build${config.name}Website" (type:Exec) {
-    dependsOn setupDockerContainer
-    dependsOn downloadPerformanceLooks
-    finalizedBy stopAndRemoveDockerContainer
+    dependsOn 'setupDockerContainer'
+    dependsOn 'downloadPerformanceLooks'
+    finalizedBy 'stopAndRemoveDockerContainer'
 
     def configs = "$dockerSourceDir/site/config.toml"
     def baseUrlFlag = config.baseUrl ? "--baseURL /${config.baseUrl}" : ""
