@@ -144,10 +144,8 @@ class _PipelineContextMap(Generic[PortableObjectT]):
     elif (ignore_duplicates and id in self._id_to_proto and
           self._id_to_proto[id] != proto):
       raise ValueError(
-          'Cannot insert different protos %r and %r with the same ID %r',
-          self._id_to_proto[id],
-          proto,
-          id)
+          f'Cannot insert different protos {self._id_to_proto[id]!r} and '
+          f'{proto!r} with the same ID {id!r}')
     self._id_to_proto[id] = proto
     return id
 

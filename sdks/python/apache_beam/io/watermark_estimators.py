@@ -131,11 +131,9 @@ class ManualWatermarkEstimator(WatermarkEstimator):
       raise ValueError('set_watermark expects a Timestamp as input')
     if self._watermark and self._watermark > timestamp:
       raise ValueError(
-          'Watermark must be monotonically increasing.'
-          'Provided watermark %s is less than '
-          'current watermark %s',
-          timestamp,
-          self._watermark)
+          'Watermark must be monotonically increasing. '
+          f'Provided watermark {timestamp} is less than '
+          f'current watermark {self._watermark}')
     self._watermark = timestamp
 
   @staticmethod

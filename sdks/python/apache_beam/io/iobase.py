@@ -1162,8 +1162,8 @@ class Write(ptransform.PTransform):
   ) -> "Write":
     if ptransform.spec.urn != common_urns.composites.PUBSUB_WRITE.urn:
       raise ValueError(
-          'Write transform cannot be constructed for the given proto %r',
-          ptransform)
+          'Write transform cannot be constructed for the given proto '
+          f'{ptransform!r}')
 
     if not payload.topic:
       raise NotImplementedError(

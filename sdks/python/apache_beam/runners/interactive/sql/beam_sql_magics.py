@@ -239,7 +239,7 @@ class BeamSqlMagics(Magics):
           verbose).display_for_input()
       return None
     else:
-      raise ValueError('Unsupported runner %s.', runner)
+      raise ValueError(f'Unsupported runner {runner}.')
 
 
 @progress_indicated

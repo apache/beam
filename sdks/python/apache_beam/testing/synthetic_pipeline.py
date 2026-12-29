@@ -90,8 +90,8 @@ def get_generator(seed: Optional[int] = None, algorithm: Optional[str] = None):
     return generator
   else:
     raise ValueError(
-        'Unknown algorithm %s. Supported algorithms are "builtin" or "lcg".',
-        algorithm)
+        f'Unknown algorithm {algorithm}. Supported algorithms are '
+        '"builtin" or "lcg".')
 
 
 def parse_byte_size(s):
@@ -153,8 +153,7 @@ class SyntheticStep(beam.DoFn):
     if per_element_delay_sec and per_element_delay_sec < 1e-3:
       raise ValueError(
           'Per element sleep time must be at least 1e-3. '
-          'Received: %r',
-          per_element_delay_sec)
+          f'Received: {per_element_delay_sec!r}')
     self._per_element_delay_sec = per_element_delay_sec
     self._per_bundle_delay_sec = per_bundle_delay_sec
     self._output_records_per_input_record = output_records_per_input_record
@@ -360,8 +359,8 @@ class SyntheticSource(iobase.BoundedSource):
     if self._initial_splitting != 'const' and self._initial_splitting != 'zipf':
       raise ValueError(
           'Only const and zipf distributions are supported for determining '
-          'sizes of bundles produced by initial splitting. Received: %s',
-          self._initial_splitting)
+          'sizes of bundles produced by initial splitting. Received: '
+          f'{self._initial_splitting}')
     self._initial_splitting_num_bundles = (
         input_spec['forceNumInitialBundles']
         if 'forceNumInitialBundles' in input_spec else 0)
@@ -371,8 +370,7 @@ class SyntheticSource(iobase.BoundedSource):
       if self._initial_splitting_distribution_parameter < 1:
         raise ValueError(
             'Parameter for a Zipf distribution must be larger than 1. '
-            'Received %r.',
-            self._initial_splitting_distribution_parameter)
+            f'Received {self._initial_splitting_distribution_parameter!r}.')
     else:
       self._initial_splitting_distribution_parameter = 0
     self._dynamic_splitting = (
@@ -383,16 +381,15 @@ class SyntheticSource(iobase.BoundedSource):
       if input_spec['delayDistribution']['type'] != 'const':
         raise ValueError(
             'SyntheticSource currently only supports delay '
-            'distributions of type \'const\'. Received %s.',
-            input_spec['delayDistribution']['type'])
+            'distributions of type \'const\'. Received '
+            f'{input_spec["delayDistribution"]["type"]}.')
       self._sleep_per_input_record_sec = (
           float(input_spec['delayDistribution']['const']) / 1000)
       if (self._sleep_per_input_record_sec and
           self._sleep_per_input_record_sec < 1e-3):
         raise ValueError(
             'Sleep time per input record must be at least 1e-3.'
-            ' Received: %r',
-            self._sleep_per_input_record_sec)
+            f' Received: {self._sleep_per_input_record_sec!r}')
     else:
       self._sleep_per_input_record_sec = 0
 
@@ -400,9 +397,8 @@ class SyntheticSource(iobase.BoundedSource):
     self.gen_algo = input_spec.get('algorithm', None)
     if self.gen_algo not in (None, 'builtin', 'lcg'):
       raise ValueError(
-          'Unknown algorithm for input_spec: %s. Supported '
-          'algorithms are "builtin" and "lcg".',
-          self.gen_algo)
+          f'Unknown algorithm for input_spec: {self.gen_algo}. Supported '
+          'algorithms are "builtin" and "lcg".')
     # optimization to reduce overhead of copying bytes
     self._gen_kv_separately = (
         self.gen_algo == 'lcg' and self._key_size % 4 == 0)

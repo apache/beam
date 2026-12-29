@@ -671,7 +671,7 @@ class GcsIO(object):
     if blob:
       return blob
     else:
-      raise NotFound('Object %s not found', path)
+      raise NotFound(f'Object {path} not found')
 
   def list_files(self, path, with_metadata=False):
     """Lists files matching the prefix.
