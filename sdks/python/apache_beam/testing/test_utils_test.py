@@ -219,63 +219,195 @@ class ConfigureDockerClientTimeoutTest(unittest.TestCase):
     fake_docker = types.ModuleType('docker')
     fake_constants = types.ModuleType('docker.constants')
     fake_client = types.ModuleType('docker.client')
+    fake_api = types.ModuleType('docker.api')
+    fake_api_client = types.ModuleType('docker.api.client')
+
+    class FakeAPIClient:
+      def __init__(self, base_url=None, version=None, timeout=60):
+        self.base_url = base_url
+        self.version = version
+        self.timeout = timeout
+
     fake_constants.DEFAULT_TIMEOUT_SECONDS = 60
     fake_client.DEFAULT_TIMEOUT_SECONDS = 60
+    fake_api_client.DEFAULT_TIMEOUT_SECONDS = 60
+    fake_api_client.APIClient = FakeAPIClient
+    fake_api.client = fake_api_client
     fake_docker.constants = fake_constants
     fake_docker.client = fake_client
+    fake_docker.api = fake_api
     return {
         'docker': fake_docker,
         'docker.constants': fake_constants,
         'docker.client': fake_client,
+        'docker.api': fake_api,
+        'docker.api.client': fake_api_client,
     }
 
   def test_uses_default_timeout_when_env_unset(self):
     modules = self._fake_docker_modules()
     with mock.patch.dict(os.environ, {}, clear=False):
       os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
+      os.environ.pop('TC_TIMEOUT', None)
       with mock.patch.dict(sys.modules, modules):
-        timeout = utils.configure_docker_client_timeout(120.0)
+        timeout = utils.configure_docker_client_timeout()
     self.assertEqual(timeout, 120)
     self.assertEqual(modules['docker.constants'].DEFAULT_TIMEOUT_SECONDS, 120)
     self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 120)
+    self.assertEqual(modules['docker.api.client'].DEFAULT_TIMEOUT_SECONDS, 120)
 
-  def test_respects_higher_tc_timeout_and_floors_default_at_60(self):
+  def test_reads_tc_timeout_and_strips_whitespace(self):
     modules = self._fake_docker_modules()
-    with mock.patch.dict(os.environ, {}, clear=False):
+    with mock.patch.dict(os.environ, {'TC_TIMEOUT': '300'}, clear=False):
       os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
       with mock.patch.dict(sys.modules, modules):
-        self.assertEqual(utils.configure_docker_client_timeout(300.0), 300)
+        self.assertEqual(utils.configure_docker_client_timeout(), 300)
         self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 300)
-        self.assertEqual(utils.configure_docker_client_timeout(30.0), 60)
-        self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 60)
 
-  def test_env_var_overrides_default_timeout(self):
+    # Empty or whitespace-only DOCKER_CLIENT_TIMEOUT and TC_TIMEOUT fall back.
+    for blank in ('', '   '):
+      env = {
+          'DOCKER_CLIENT_TIMEOUT': blank,
+          'TC_TIMEOUT': blank,
+      }
+      with mock.patch.dict(os.environ, env, clear=False):
+        with mock.patch.dict(sys.modules, modules):
+          self.assertEqual(utils.configure_docker_client_timeout(), 120)
+          self.assertEqual(utils.configure_docker_client_timeout(30.0), 60)
+
+  def test_env_var_overrides_default_and_rounds_fractional_values(self):
     modules = self._fake_docker_modules()
-    with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '180'}):
+    # Explicit DOCKER_CLIENT_TIMEOUT takes precedence over malformed TC_TIMEOUT.
+    env = {
+        'DOCKER_CLIENT_TIMEOUT': '180',
+        'TC_TIMEOUT': 'not-a-number',
+    }
+    with mock.patch.dict(os.environ, env):
       with mock.patch.dict(sys.modules, modules):
-        timeout = utils.configure_docker_client_timeout(120.0)
+        timeout = utils.configure_docker_client_timeout()
     self.assertEqual(timeout, 180)
     self.assertEqual(modules['docker.constants'].DEFAULT_TIMEOUT_SECONDS, 180)
     self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 180)
+    self.assertEqual(modules['docker.api.client'].DEFAULT_TIMEOUT_SECONDS, 180)
 
-    with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '45'}):
+    # Fractional values round up with math.ceil.
+    for env_val, expected in (('45', 45), ('0.5', 1), ('120.1', 121)):
+      with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': env_val}):
+        with mock.patch.dict(sys.modules, modules):
+          self.assertEqual(
+              utils.configure_docker_client_timeout(120.0), expected)
+          self.assertEqual(
+              modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, expected)
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
       with mock.patch.dict(sys.modules, modules):
-        timeout = utils.configure_docker_client_timeout(120.0)
-    self.assertEqual(timeout, 45)
-    self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 45)
+        self.assertEqual(utils.configure_docker_client_timeout(120.5), 121)
 
-  def test_invalid_env_var_raises_value_error(self):
+  def test_invalid_timeouts_raise_value_error(self):
     modules = self._fake_docker_modules()
-    for bad_value in ('0', '-5', 'nan', 'inf'):
+    for bad_value in ('0', '-5', 'nan', 'inf', '-inf'):
       with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': bad_value}):
         with mock.patch.dict(sys.modules, modules):
           with self.assertRaises(ValueError):
             utils.configure_docker_client_timeout(120.0)
 
-  def test_missing_docker_raises_import_error(self):
-    with utils.block_imports('docker'):
-      with self.assertRaises(ImportError):
-        utils.configure_docker_client_timeout(120.0)
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
+      with mock.patch.dict(sys.modules, modules):
+        for bad_default in (0, -5, float('nan'), float('inf'), float('-inf')):
+          with self.assertRaises(ValueError):
+            utils.configure_docker_client_timeout(bad_default)
+      for bad_tc in ('0', '-5', 'nan', 'inf'):
+        with mock.patch.dict(os.environ, {'TC_TIMEOUT': bad_tc}):
+          with mock.patch.dict(sys.modules, modules):
+            with self.assertRaises(ValueError):
+              utils.configure_docker_client_timeout()
+
+  def test_api_client_wrapper_is_idempotent_and_preserves_explicit_timeout(
+      self):
+    modules = self._fake_docker_modules()
+    api_cls = modules['docker.api.client'].APIClient
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
+      with mock.patch.dict(sys.modules, modules):
+        utils.configure_docker_client_timeout(150.0)
+        wrapped_init = api_cls.__init__
+        self.assertEqual(api_cls('unix:///sock', '1.45').timeout, 150)
+        self.assertEqual(
+            api_cls(base_url='unix:///sock', timeout=15).timeout, 15)
+        self.assertEqual(api_cls('unix:///sock', '1.45', 15).timeout, 15)
+        self.assertIsNone(api_cls(timeout=None).timeout)
+
+        # Reconfiguring updates dynamically without double-wrapping.
+        utils.configure_docker_client_timeout(240.0)
+        self.assertIs(api_cls.__init__, wrapped_init)
+        self.assertEqual(api_cls().timeout, 240)
+
+  def test_missing_docker_raises_import_error_before_parsing_env(self):
+    env = {
+        'DOCKER_CLIENT_TIMEOUT': 'invalid',
+        'TC_TIMEOUT': 'invalid',
+    }
+    with mock.patch.dict(os.environ, env):
+      with utils.block_imports('docker'):
+        with self.assertRaises(ImportError):
+          utils.configure_docker_client_timeout()
+
+  def test_real_docker_py_client_uses_configured_timeout(self):
+    try:
+      import docker
+      import docker.api.client
+      import docker.client
+      import docker.constants
+    except ImportError:
+      self.skipTest('docker SDK is not installed')
+
+    orig_const = docker.constants.DEFAULT_TIMEOUT_SECONDS
+    orig_client = docker.client.DEFAULT_TIMEOUT_SECONDS
+    orig_api = docker.api.client.DEFAULT_TIMEOUT_SECONDS
+    orig_api_init = docker.api.client.APIClient.__init__
+
+    def _restore():
+      docker.constants.DEFAULT_TIMEOUT_SECONDS = orig_const
+      docker.client.DEFAULT_TIMEOUT_SECONDS = orig_client
+      docker.api.client.DEFAULT_TIMEOUT_SECONDS = orig_api
+      docker.api.client.APIClient.__init__ = orig_api_init
+
+    self.addCleanup(_restore)
+
+    with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '180'}):
+      self.assertEqual(utils.configure_docker_client_timeout(), 180)
+
+    env_client = docker.from_env(
+        version='1.45',
+        environment={'DOCKER_HOST': 'tcp://127.0.0.1:2375'},
+        use_context=False)
+    try:
+      self.assertEqual(env_client.api.timeout, 180)
+    finally:
+      env_client.close()
+
+    direct_client = docker.DockerClient(
+        base_url='http://127.0.0.1:2375', version='1.45')
+    try:
+      self.assertEqual(direct_client.api.timeout, 180)
+    finally:
+      direct_client.close()
+
+    api_client = docker.APIClient(
+        base_url='http://127.0.0.1:2375', version='1.45')
+    try:
+      self.assertEqual(api_client.timeout, 180)
+    finally:
+      api_client.close()
+
+    explicit_client = docker.APIClient(
+        base_url='http://127.0.0.1:2375', version='1.45', timeout=15)
+    try:
+      self.assertEqual(explicit_client.timeout, 15)
+    finally:
+      explicit_client.close()
 
 
 class LCGeneratorTest(unittest.TestCase):

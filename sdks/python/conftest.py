@@ -190,8 +190,7 @@ def pytest_configure(config):
   except ImportError:
     print("The testcontainers library is not installed.")
   try:
-    tc_timeout = float(os.getenv("TC_TIMEOUT") or "120")
-    docker_timeout = test_utils.configure_docker_client_timeout(tc_timeout)
+    docker_timeout = test_utils.configure_docker_client_timeout()
     print("Set docker-py DEFAULT_TIMEOUT_SECONDS=%d" % docker_timeout)
   except ImportError:
     print("The docker library is not installed.")
