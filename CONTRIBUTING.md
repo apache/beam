@@ -227,18 +227,13 @@ Execute:
 
 6. The pull request and any changes pushed to it will trigger [pre-commit
    jobs](https://cwiki.apache.org/confluence/display/BEAM/Contribution+Testing+Guide#ContributionTestingGuide-Pre-commit). If a test fails and appears unrelated to your
-   change, you can cause tests to be re-run by adding a single line comment on your
-   PR:
-    ```
-    retest this please
-    ```
-You can also start a specific test suite by changing its trigger file in `.github/trigger_files/` as part of your PR.
-The [workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md) lists the trigger file for
-each suite. Use this sparingly for post-commit tests because they consume shared development resources.
+   change, you can run its test suite again by creating or modifying its trigger file in
+   `.github/trigger_files/` and pushing that change to your PR.
 
-For detailed information about GitHub workflows, including how to trigger them
-manually and fix workflow issues, see the
-[workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md).
+   You can start other test suites the same way. Use this sparingly for post-commit tests because they consume
+   shared development resources. The [workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md)
+   lists the trigger file for each suite, and explains how committers can start workflows manually and how to fix
+   workflow issues.
 
 ### Review Process and Releases
 
