@@ -31,6 +31,8 @@ users_file: ../iam/users.yml
 excluded_users:
   - beam-release-runner@apache-beam-testing.iam.gserviceaccount.com
   - beam-test-runner@apache-beam-testing.iam.gserviceaccount.com
+  - beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com
+  - beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com
 
 # Action to perform when running the script
 # Options:

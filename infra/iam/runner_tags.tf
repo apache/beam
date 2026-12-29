@@ -100,6 +100,12 @@ resource "google_tags_tag_value" "no_access" {
   description = "Sensitive infrastructure resources beam-test-runner must never read or mutate."
 }
 
+resource "google_tags_tag_value" "impersonatable" {
+  parent      = google_tags_tag_key.beam_runner_access.id
+  short_name  = "impersonatable"
+  description = "Minimal-privilege test service accounts that beam-test-runner may impersonate for integration tests."
+}
+
 # --- write-restricted tag bindings ---
 
 resource "google_tags_location_tag_binding" "write_restricted_buckets" {
@@ -166,5 +172,13 @@ output "runner_access_tag_value_no_access" {
   value = {
     id              = google_tags_tag_value.no_access.id
     namespaced_name = google_tags_tag_value.no_access.namespaced_name
+  }
+}
+
+output "runner_access_tag_value_impersonatable" {
+  description = "Tag value ID and namespaced name for beam-runner-access=impersonatable."
+  value = {
+    id              = google_tags_tag_value.impersonatable.id
+    namespaced_name = google_tags_tag_value.impersonatable.namespaced_name
   }
 }

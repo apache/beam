@@ -47,10 +47,10 @@ def fnapiExperiments = project.hasProperty('useExecutableStage') ? 'beam_fn_api_
 //  - a temp root that only the above two accounts have access to
 //
 // Jenkins and Dataflow workers both run as GCE default service account. So we remove that account from all the above.
-def impersonateServiceAccount = project.findProperty('gcpImpersonateServiceAccount') ?: 'allows-impersonation@apache-beam-testing.iam.gserviceaccount.com'
+def impersonateServiceAccount = project.findProperty('gcpImpersonateServiceAccount') ?: 'beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com'
 def dataflowWorkerImpersonationServiceAccount = project.findProperty('dataflowWorkerImpersonationServiceAccount') ?:
-        "impersonation-dataflow-worker@apache-beam-testing.iam.gserviceaccount.com"
-def impersonationTempRoot = project.findProperty('gcpImpersonationTempRoot') ?: 'gs://impersonation-test-bucket/tmproot'
+        "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com"
+def impersonationTempRoot = project.findProperty('gcpImpersonationTempRoot') ?: 'gs://apache-beam-testing-impersonation-test/tmproot'
 
 
 /*

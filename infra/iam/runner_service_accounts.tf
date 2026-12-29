@@ -26,10 +26,12 @@ data "google_project" "current" {
 
 locals {
   # Buckets excluded from beam-test-runner's conditional project-level storage role,
-  # derived from runner_tags.tf so exclusions stay in sync with Resource Manager tags.
+  # derived from runner_tags.tf (plus the isolated impersonation test bucket in
+  # impersonation_test.tf) so exclusions stay in sync with Resource Manager tags.
   protected_buckets = toset(concat(
     keys(local.write_restricted_buckets),
     keys(local.no_access_buckets),
+    [local.impersonation_test_bucket],
   ))
 
   # Secret Manager name prefixes created/used by Beam integration tests.
@@ -50,7 +52,7 @@ locals {
 
   # Strictly sorted for deterministic CEL output. Uses De Morgan's form so N
   # buckets take N logical operators (1 '!' + (N - 1) '||') instead of 2N - 1
-  # (8 buckets = 8 operators, staying within GCP's 12-operator limit per IAM
+  # (9 buckets = 9 operators, staying within GCP's 12-operator limit per IAM
   # Condition). startsWith without a trailing '/' stays within the operator
   # budget and conservatively excludes any bucket sharing a protected prefix.
   test_storage_exclude_condition = "!(${join(" || ", [
