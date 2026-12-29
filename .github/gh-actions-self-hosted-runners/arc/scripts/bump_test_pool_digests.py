@@ -28,26 +28,30 @@ release pools (`release-runner-2404`, any pool with
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from dataclasses import dataclass
 import datetime
 from pathlib import Path
 import re
 import sys
-from typing import Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Use \Z (not $) so trailing newlines are strictly rejected.
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 # Allow registry[:port]/path/name without @digest or mutable :tag after the last '/'.
-IMAGE_REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]$")
-PIN_COMMENT_RE = re.compile(r"^(\s*)#\s*Pinned to an immutable image digest\b")
-# Matched against comment-stripped code segments, so trailing `,` and inline
-# comments (`#`, `//`, `/* ... */`) are handled uniformly.
+IMAGE_REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]\Z")
+RUN_URL_RE = re.compile(
+    r"^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/actions/runs/\d+\Z"
+)
+PIN_COMMENT_RE = re.compile(r"^([ \t]*)#\s*Pinned to an immutable image digest\b")
+# Matched against comment-stripped individual top-level attribute segments.
 STRING_ASSIGN_RE = re.compile(
-    r'^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*,?\s*$'
+    r'^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*\Z'
 )
 BOOL_ASSIGN_RE = re.compile(
-    r'^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(true|false|"(?:true|false)")\s*,?\s*$',
+    r'^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(true|false|"(?:true|false)")\s*\Z',
     re.IGNORECASE,
 )
 
@@ -69,6 +73,7 @@ class PoolBlock:
   name: Optional[str]
   runner_image_line: Optional[int]
   runner_image_indent: str
+  runner_image_can_insert_comment: bool
   runner_image_value_span: Optional[Tuple[int, int]]  # (start_col, end_col) inside quotes
   runner_image: Optional[str]
   enable_release_job_guard: bool
@@ -119,10 +124,7 @@ def validate_inputs(
   except ValueError as exc:
     raise ValueError(f"Invalid calendar --date {built_date!r}: {exc}") from exc
 
-  if run_url is not None and not re.match(
-      r"^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/actions/runs/\d+$",
-      run_url,
-  ):
+  if run_url is not None and not RUN_URL_RE.match(run_url):
     raise ValueError(
         f"Invalid --run-url {run_url!r}: expected a GitHub Actions run URL."
     )
@@ -230,6 +232,55 @@ def _slice_block_text(
   return "\n".join(parts)
 
 
+def _split_top_level_items(
+    code_seg: str,
+    struct_seg: str,
+    base_col: int,
+    brace_depth: int,
+    bracket_depth: int,
+) -> Tuple[List[Tuple[str, str, int, int, int]], int, int]:
+  """Split a line segment on commas at pool top-level (brace=1, bracket=0).
+
+  Returns `(items, end_brace_depth, end_bracket_depth)` where each item is
+  `(item_code, item_struct, item_base_col, item_start_brace_depth, item_start_bracket_depth)`.
+  """
+  items: List[Tuple[str, str, int, int, int]] = []
+  seg_start = 0
+  item_brace = brace_depth
+  item_bracket = bracket_depth
+
+  for pos, ch in enumerate(struct_seg):
+    if ch == "," and brace_depth == 1 and bracket_depth == 0:
+      items.append((
+          code_seg[seg_start:pos],
+          struct_seg[seg_start:pos],
+          base_col + seg_start,
+          item_brace,
+          item_bracket,
+      ))
+      seg_start = pos + 1
+      item_brace = brace_depth
+      item_bracket = bracket_depth
+    elif ch == "{":
+      brace_depth += 1
+    elif ch == "}":
+      brace_depth -= 1
+    elif ch == "[":
+      bracket_depth += 1
+    elif ch == "]":
+      bracket_depth -= 1
+
+  if seg_start < len(struct_seg):
+    items.append((
+        code_seg[seg_start:],
+        struct_seg[seg_start:],
+        base_col + seg_start,
+        item_brace,
+        item_bracket,
+    ))
+  return items, brace_depth, bracket_depth
+
+
 def _parse_pool_block(
     kind: str,
     lines: Sequence[str],
@@ -244,6 +295,7 @@ def _parse_pool_block(
   name: Optional[str] = None
   runner_image_line: Optional[int] = None
   runner_image_indent = ""
+  runner_image_can_insert_comment = False
   runner_image_value_span: Optional[Tuple[int, int]] = None
   runner_image: Optional[str] = None
   enable_release_job_guard = False
@@ -252,47 +304,66 @@ def _parse_pool_block(
   labels_bracket_depth = 0
 
   # Start immediately after the opening '{' at (start_line, start_col), so
-  # top-level attributes inside this pool object are at brace_depth == 1.
+  # top-level attributes inside this pool object are at brace_depth == 1,
+  # bracket_depth == 0.
   brace_depth = 1
+  bracket_depth = 0
   for idx in range(start_line, end_line + 1):
     col_lo = start_col + 1 if idx == start_line else 0
     col_hi = end_col if idx == end_line else len(lines[idx])
     code_seg = no_comments[idx][col_lo:col_hi]
     struct_seg = struct_only[idx][col_lo:col_hi]
 
-    if in_labels_list:
-      labels_parts.append(code_seg)
-      labels_bracket_depth += struct_seg.count("[") - struct_seg.count("]")
-      if labels_bracket_depth <= 0:
-        in_labels_list = False
-    elif brace_depth == 1:
-      m_str = STRING_ASSIGN_RE.match(code_seg)
+    items, brace_depth, bracket_depth = _split_top_level_items(
+        code_seg, struct_seg, col_lo, brace_depth, bracket_depth
+    )
+    for item_code, item_struct, item_col, start_bd, start_kd in items:
+      if in_labels_list:
+        labels_parts.append(item_code)
+        labels_bracket_depth += item_struct.count("[") - item_struct.count("]")
+        if labels_bracket_depth <= 0:
+          in_labels_list = False
+        continue
+
+      if start_bd != 1 or start_kd != 0:
+        continue
+
+      m_str = STRING_ASSIGN_RE.match(item_code)
       if m_str:
-        indent, key, val = m_str.group(1), m_str.group(2), m_str.group(3)
+        key, val = m_str.group(2), m_str.group(3)
         if key == "name":
           name = val
         elif key == "runner_image":
           runner_image_line = idx
-          runner_image_indent = (
-              lines[idx][: col_lo + len(indent)] if col_lo == 0 else indent
+          # Extract strictly leading horizontal whitespace (never comment text).
+          lead_ws = re.match(r"^[ \t]*", lines[idx]).group(0)
+          runner_image_indent = lead_ws
+          key_start_col = item_col + m_str.start(2)
+          # Only insert/rewrite a preceding `# Pinned ...` line when
+          # `runner_image` starts on its own line inside the block with nothing
+          # but horizontal whitespace before it (no `{`, `/* ... */`, `*/`, or
+          # prior comma-separated attribute on the same line).
+          runner_image_can_insert_comment = (
+              idx > start_line and lines[idx][:key_start_col].strip() == ""
           )
           runner_image_value_span = (
-              col_lo + m_str.start(3),
-              col_lo + m_str.end(3),
+              item_col + m_str.start(3),
+              item_col + m_str.end(3),
           )
           runner_image = val
-      else:
-        m_bool = BOOL_ASSIGN_RE.match(code_seg)
-        if m_bool and m_bool.group(2) == "enable_release_job_guard":
-          raw_bool = m_bool.group(3).strip('"').lower()
-          enable_release_job_guard = raw_bool == "true"
-        elif re.match(r"^\s*labels\s*=\s*\[", struct_seg):
-          labels_parts.append(code_seg)
-          labels_bracket_depth = struct_seg.count("[") - struct_seg.count("]")
-          if labels_bracket_depth > 0:
-            in_labels_list = True
+        continue
 
-    brace_depth += struct_seg.count("{") - struct_seg.count("}")
+      m_bool = BOOL_ASSIGN_RE.match(item_code)
+      if m_bool and m_bool.group(2) == "enable_release_job_guard":
+        raw_bool = m_bool.group(3).strip('"').lower()
+        enable_release_job_guard = raw_bool == "true"
+        continue
+
+      if re.match(r"^\s*labels\s*=\s*\[", item_struct):
+        labels_parts.append(item_code)
+        labels_bracket_depth = item_struct.count("[") - item_struct.count("]")
+        if labels_bracket_depth > 0:
+          in_labels_list = True
 
   labels: Tuple[str, ...] = ()
   if labels_parts:
@@ -312,6 +383,7 @@ def _parse_pool_block(
       name=name,
       runner_image_line=runner_image_line,
       runner_image_indent=runner_image_indent,
+      runner_image_can_insert_comment=runner_image_can_insert_comment,
       runner_image_value_span=runner_image_value_span,
       runner_image=runner_image,
       enable_release_job_guard=enable_release_job_guard,
@@ -497,8 +569,10 @@ def bump_env_text(
   )
 
   matched_test_pools = 0
-  # Collect per-line edits as (line_index, action, content) applied bottom-up.
-  edits: List[Tuple[int, str, str]] = []
+  # Group value-span replacements by line so multiple pools sharing a line compose cleanly.
+  span_replacements: Dict[int, List[Tuple[int, int, str]]] = defaultdict(list)
+  # Line-level comment edits: (line_index, "replace" | "insert_before", content).
+  comment_edits: List[Tuple[int, str, str]] = []
   updates: List[PoolUpdate] = []
 
   for block in blocks:
@@ -529,19 +603,22 @@ def bump_env_text(
 
     img_line = block.runner_image_line
     val_start, val_end = block.runner_image_value_span
-    # Replace only the value inside quotes so indentation, trailing commas, and
-    # inline comments on the runner_image line are preserved verbatim.
-    updated_img_line = (
-        lines[img_line][:val_start] + target_image + lines[img_line][val_end:]
-    )
-    edits.append((img_line, "replace", updated_img_line))
+    span_replacements[img_line].append((val_start, val_end, target_image))
 
-    prev_idx = img_line - 1
-    if prev_idx >= block.start_line and PIN_COMMENT_RE.match(lines[prev_idx]):
-      prev_indent = PIN_COMMENT_RE.match(lines[prev_idx]).group(1)
-      edits.append((prev_idx, "replace", f"{prev_indent}{comment_body}"))
-    else:
-      edits.append((img_line, "insert_before", f"{block.runner_image_indent}{comment_body}"))
+    if block.runner_image_can_insert_comment:
+      prev_idx = img_line - 1
+      prev_match = (
+          PIN_COMMENT_RE.match(lines[prev_idx])
+          if prev_idx >= block.start_line
+          else None
+      )
+      if prev_match:
+        prev_indent = prev_match.group(1)
+        comment_edits.append((prev_idx, "replace", f"{prev_indent}{comment_body}"))
+      else:
+        comment_edits.append(
+            (img_line, "insert_before", f"{block.runner_image_indent}{comment_body}")
+        )
 
   if matched_test_pools == 0:
     raise ValueError(
@@ -552,9 +629,20 @@ def bump_env_text(
     return text, []
 
   new_lines = list(lines)
-  # Apply edits in reverse line order; at the same line index, apply replace before insert_before.
+
+  # Apply span replacements right-to-left per line so indentation, trailing
+  # commas, inline comments, and multiple pools on a single line are preserved.
+  for line_idx, spans in span_replacements.items():
+    line_text = new_lines[line_idx]
+    for val_start, val_end, replacement in sorted(
+        spans, key=lambda item: item[0], reverse=True
+    ):
+      line_text = line_text[:val_start] + replacement + line_text[val_end:]
+    new_lines[line_idx] = line_text
+
+  # Apply comment edits bottom-up so earlier line indices remain valid.
   for line_idx, action, content in sorted(
-      edits,
+      comment_edits,
       key=lambda item: (item[0], 0 if item[1] == "insert_before" else 1),
       reverse=True,
   ):

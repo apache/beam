@@ -85,7 +85,7 @@ jobs:
           echo "build_image=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        PR_FILES=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename')
+        PR_FILES=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
         if printf '%s\n' "${PR_FILES}" \
           | grep -E '^(\.github/gh-actions-self-hosted-runners/arc/images/|\.github/workflows/build_runner_image\.yml$)' >/dev/null; then
           echo "build_image=true" >> "$GITHUB_OUTPUT"

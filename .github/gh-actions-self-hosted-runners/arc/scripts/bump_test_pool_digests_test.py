@@ -237,6 +237,45 @@ additional_runner_pools = [{{
         updated,
     )
 
+  def test_comma_separated_attributes_leading_block_comments_and_same_line_pools(self):
+    sample = f'''
+additional_runner_pools = [{{
+    name = "release-runner-2404", machine_type = "e2-standard-16"
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
+    name = "comma-guarded", enable_selector = true, enable_release_job_guard = true
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
+    name = "comma-release-label", enable_selector = true, labels = ["self-hosted", "release"]
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
+    name = "leading-block-comment"
+    /* multi-line note
+     */ runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{ name = "inline-1", runner_image = "{IMAGE_REPO}@{OLD_DIGEST}" }}, {{ name = "inline-2", runner_image = "{IMAGE_REPO}@{OLD_DIGEST}" }}]
+'''
+    updated, updates = bumper.bump_env_text(
+        sample,
+        image_repo=IMAGE_REPO,
+        digest=NEW_DIGEST,
+        commit=COMMIT_SHA,
+        built_date=BUILT_DATE,
+    )
+
+    self.assertEqual(
+        [u.name for u in updates],
+        ["leading-block-comment", "inline-1", "inline-2"],
+    )
+    # All 3 comma-separated protected pools remain untouched.
+    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{OLD_DIGEST}"'), 3)
+    # Both same-line pools updated without clobbering each other, and no bogus
+    # comment inserted above/inside lines with leading comment or `{`.
+    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{NEW_DIGEST}"'), 3)
+    self.assertNotIn("*/ # Pinned", updated)
+    self.assertNotIn("# Pinned to an immutable image digest", updated)
+    # Re-parsing the updated output must still succeed cleanly.
+    self.assertEqual(len(bumper.parse_pool_blocks(updated)), 6)
+
   def test_cli_writes_env_pr_body_and_github_output(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       tmp = Path(tmpdir)
@@ -375,6 +414,19 @@ additional_runner_pools = [{{
     with self.assertRaises(ValueError):
       bumper.validate_inputs(
           IMAGE_REPO, NEW_DIGEST, COMMIT_SHA, BUILT_DATE, "https://evil.example/run/1"
+      )
+    # Trailing newlines must be rejected (\Z, not $).
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(IMAGE_REPO + "\n", NEW_DIGEST, COMMIT_SHA, BUILT_DATE)
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(IMAGE_REPO, NEW_DIGEST + "\n", COMMIT_SHA, BUILT_DATE)
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(IMAGE_REPO, NEW_DIGEST, COMMIT_SHA + "\n", BUILT_DATE)
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(IMAGE_REPO, NEW_DIGEST, COMMIT_SHA, BUILT_DATE + "\n")
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(
+          IMAGE_REPO, NEW_DIGEST, COMMIT_SHA, BUILT_DATE, RUN_URL + "\n"
       )
 
   def test_errors_when_zero_test_pools_match(self):
