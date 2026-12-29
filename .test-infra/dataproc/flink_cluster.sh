@@ -114,6 +114,22 @@ function parse_ssh_pubkey() {
   echo "${entry}"
 }
 
+function _check_private_key_perms() {
+  local key_file="$1"
+  local py_bin=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_bin="python"
+  fi
+  if [[ -n "${py_bin}" ]]; then
+    if ! "${py_bin}" -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o077) == 0 else 1)' "${key_file}"; then
+      echo "Error: FLINK_SSH_KEY_FILE (${key_file}) permissions are too open; remove group/other access (e.g., chmod 600)." >&2
+      return 1
+    fi
+  fi
+}
+
 function validate_create_inputs() {
   validate_cluster_name || return 1
   if [[ "${HARNESS_IMAGES_TO_PULL:=}" == *"|"* || "${JOB_SERVER_IMAGE:=}" == *"|"* ]]; then
@@ -125,6 +141,7 @@ function validate_create_inputs() {
       echo "Error: FLINK_SSH_KEY_FILE (${FLINK_SSH_KEY_FILE}) and its .pub counterpart must both exist and be readable." >&2
       return 1
     fi
+    _check_private_key_perms "${FLINK_SSH_KEY_FILE}" || return 1
     parse_ssh_pubkey "${FLINK_SSH_KEY_FILE}.pub" >/dev/null || return 1
   elif [[ -L "${GENERATED_SSH_KEY_DIR}" || ( -e "${GENERATED_SSH_KEY_DIR}" && ! -d "${GENERATED_SSH_KEY_DIR}" ) ]]; then
     echo "Error: Refusing to use symlink or non-directory SSH key path ${GENERATED_SSH_KEY_DIR}." >&2
