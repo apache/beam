@@ -212,15 +212,12 @@
  * <p>Compacting a table while the sink writes to it can bring deleted rows back. If the sink
  * commits an equality delete in the middle of a compaction, Iceberg may drop that delete when the
  * compaction commits. You won't get an error. This is a bug in Iceberg, and there's an open fix for
- * it (<a href="https://github.com/apache/iceberg/pull/19586">Iceberg PR #19586</a>). Until that's
- * released, Spark's {@code rewrite_data_files} can hit the bug with its default options.
+ * it (<a href="https://github.com/apache/iceberg/pull/19586">Iceberg PR #19586</a>).
  *
  * <p>Iceberg only drops the delete if the table has no older data file left. So give the compaction
  * a filter that skips at least one partition with data already in it. Until the compaction is done,
- * don't let anything remove or replace that partition's files. That includes Spark's {@code
- * DELETE}, {@code UPDATE} and {@code MERGE}, which replace files by default. And run only one
- * compaction at a time, whichever engine it's on, because two at once can each replace the files
- * that the other one skipped.
+ * don't let anything remove or replace that partition's files. And run only one compaction at a
+ * time, because two at once can each replace the files that the other one skipped.
  *
  * <p>If you want to compact the whole table, or it isn't partitioned, stop the pipeline first. Or
  * you could set the compaction's {@code use-starting-sequence-number} option to {@code false}.
@@ -246,7 +243,7 @@
  *       during the rewrite. Its deletes use the old spec, and they can miss rows that have already
  *       moved to the new one.
  *   <li>Change the spec.
- *   <li>Rewrite every data file into the new spec. You could use Spark's {@code
+ *   <li>Rewrite every data file into the new spec. You could use Iceberg's {@code
  *       rewrite_data_files}, but turn on its {@code rewrite-all} option. Without it, files that are
  *       already close to the target size stay in the old spec, and the new pipeline's deletes can
  *       miss their rows.
