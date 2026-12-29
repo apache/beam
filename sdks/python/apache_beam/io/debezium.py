@@ -100,6 +100,7 @@ def default_io_expansion_service():
 class DriverClassName(Enum):
   MYSQL = 'MySQL'
   POSTGRESQL = 'PostgreSQL'
+  SQLSERVER = 'SQLServer'
   ORACLE = 'Oracle'
   DB2 = 'DB2'
 
