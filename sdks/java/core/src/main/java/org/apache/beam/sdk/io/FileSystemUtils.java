@@ -86,7 +86,7 @@ public class FileSystemUtils {
 
     boolean leadingCloseBracket = classStart < src.length && src[classStart] == ']';
     int closingBracket = findClosingBracket(src, leadingCloseBracket ? classStart + 1 : classStart);
-    if (closingBracket < 0 || (closingBracket == classStart && !leadingCloseBracket)) {
+    if (closingBracket < 0) {
       throw new PatternSyntaxException(
           "Invalid character class", globExp, originalIndex(globExp, openingBracket));
     }
@@ -114,6 +114,9 @@ public class FileSystemUtils {
 
   private static int findClosingBracket(char[] src, int start) {
     for (int i = start; i < src.length; i++) {
+      if (src[i] == '/') {
+        return -1;
+      }
       if (src[i] == ']') {
         return i;
       }

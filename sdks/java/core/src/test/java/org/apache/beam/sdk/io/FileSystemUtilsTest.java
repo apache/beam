@@ -158,6 +158,10 @@ public class FileSystemUtilsTest {
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[]literal.txt"));
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!]literal.txt"));
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("foo\\[]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("dir[]/file[0-9].txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("dir[!]/file[0-9].txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("dir[a/file[0-9].txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("dir[/]file"));
   }
 
   @Test
