@@ -52,7 +52,7 @@ jobs:
       max-parallel: 2
       matrix:
         job_name: [beam_Python_ValidatesContainer_Dataflow_ARM]
-        python_version: ['3.11','3.12','3.13','3.14']
+        python_version: ['3.14','3.11','3.12','3.13']
     if: |
       github.event_name == 'push' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam') ||
