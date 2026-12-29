@@ -1742,8 +1742,9 @@ class SchemaTransformsTest(unittest.TestCase):
   def test_schema_convert(self):
     address = snippets.ShippingAddress('s', 'c', 'BY', 'de', '80331')
     transactions = [snippets.Transaction('bank', 25.0)]
-    with TestPipeline(options=PipelineOptions(
-        exclude_infer_dataclass_field_type=False)) as p:
+    with TestPipeline(
+        options=PipelineOptions(TestPipeline.get_options_list(),
+                                exclude_infer_dataclass_field_type=False)) as p:
       purchases = p | 'CreatePurchases' >> beam.Create(
           [snippets.Purchase('u1', 7, address, 2500, transactions)])
       purchase_dataclasses = p | 'CreateRecords' >> beam.Create(
