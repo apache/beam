@@ -23,6 +23,7 @@
 
 - [Python installer](#python-installer)
 - [Stale GCS test bucket cleaner](#stale-gcs-test-bucket-cleaner)
+- [Stale prebuilt SDK container image cleaner](#stale-prebuilt-sdk-container-image-cleaner)
 
 ### Stale GCS test bucket cleaner
 
@@ -40,6 +41,65 @@ python3 stale_gcs_buckets_cleaner.py
 
 The scheduled `Clean Up GCP Resources` workflow runs the cleaner through the
 `removeStaleGcsBuckets` Gradle task, which passes the explicit `--delete` flag.
+
+### Stale prebuilt SDK container image cleaner
+
+`stale_dataflow_prebuilt_image_cleaner.sh` removes stale container images older
+than 3 days in `us.gcr.io/apache-beam-testing/` (`private` scope:
+`java-postcommit-it`, `python-postcommit-it`, `jenkins`, `github-actions`) and
+older than 6 weeks in `gcr.io/apache-beam-testing/` (`public` scope: `beam-sdk`,
+`beam-sdk-pr`, `beam_portability`, `beamgrafana`, `beammetricssyncjenkins`,
+`beammetricssyncgithub`).
+
+Pass `--scope all|private|public` (defaults to `all`), or forward it through
+Gradle with `-PcleanupScope`:
+
+```bash
+./gradlew :beam-test-tools:removeStaleSDKContainerImages -PcleanupScope=private
+```
+
+The daily `Clean Up Prebuilt SDK Images` workflow runs with
+`-PcleanupScope=private` so shared CI runners only delete from `us.gcr.io` and
+never need delete permissions on `gcr.io`.
+
+#### `gcr.io` Artifact Registry cleanup policy
+
+Retention for those six `gcr.io/apache-beam-testing/` prefixes is managed via
+`gcr_io_cleanup_policy.json` on Artifact Registry repository `gcr.io`
+(project `apache-beam-testing`, location `us`). It deletes versions older than
+42 days while keeping `latest`-prefixed tags (such as `latest` and
+`latest-flink*`), the 1 most recent version per package, and any untagged child
+manifests referenced by a kept multi-arch manifest. Other packages in `gcr.io`
+(such as `updated_released_container_images`) are not matched and remain
+untouched.
+
+Apply in dry-run mode first and inspect Artifact Registry `DATA_WRITE` audit
+logs before enabling live deletion:
+
+```bash
+gcloud artifacts repositories set-cleanup-policies gcr.io \
+  --location=us \
+  --project=apache-beam-testing \
+  --policy=.test-infra/tools/gcr_io_cleanup_policy.json \
+  --dry-run
+```
+
+Once verified, re-run with `--no-dry-run` to enforce the policy.
+
+**Retention caveats vs. `stale_dataflow_prebuilt_image_cleaner.sh`:**
+
+- **`2.*.0` tags:** The shell script exempts `2.*.0` tags, whereas Artifact
+  Registry `tagPrefixes` only supports literal prefix matching (adding `"2."`
+  would also retain `2.xx.0.dev` and `2.xx.0-SNAPSHOT` tags indefinitely).
+  Before disabling dry-run, inspect dry-run logs specifically for `2.*.0`-tagged
+  images older than 42 days (for example,
+  `beam-sdk/beam_java_expansion_service:2.72.0`) and preserve or migrate any
+  that are still needed. Note that permanent republished release images live
+  under `updated_released_container_images` (outside this policy).
+- **Prefix overlap:** `beamgrafana` and `beammetricssyncgithub` match as
+  prefixes and therefore also cover `beamgrafana-test` and
+  `beammetricssyncgithub-test`; `keepCount: 1` still preserves each package's
+  newest version.
 
 ### Python installer
 
