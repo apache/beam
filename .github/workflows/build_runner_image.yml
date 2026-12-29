@@ -25,6 +25,7 @@ on:
   pull_request:
     branches: ['master']
     paths:
+      - '.github/gh-actions-self-hosted-runners/arc/environments/beam.env'
       - '.github/gh-actions-self-hosted-runners/arc/images/**'
       - '.github/gh-actions-self-hosted-runners/arc/scripts/**'
       - '.github/workflows/build_runner_image.yml'
@@ -46,12 +47,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate-runner-image:
+  validate-arc-scripts:
     if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
-    env:
-      working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
 
     steps:
     - name: Checkout code
@@ -60,11 +59,50 @@ jobs:
         persist-credentials: false
     - name: Run release-job-guard unit tests
       run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
-    - name: Run test-pool digest bump unit tests
+    - name: Run test-pool digest bump and beam.env unit tests
       run: python3 -m unittest discover -s .github/gh-actions-self-hosted-runners/arc/scripts -p '*_test.py' -v
+
+  validate-runner-image:
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
+    env:
+      working-directory: .github/gh-actions-self-hosted-runners/arc/images/
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+    - name: Check whether runner image inputs changed
+      id: changes
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+          echo "build_image=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        PR_FILES=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename')
+        if printf '%s\n' "${PR_FILES}" \
+          | grep -E '^(\.github/gh-actions-self-hosted-runners/arc/images/|\.github/workflows/build_runner_image\.yml$)' >/dev/null; then
+          echo "build_image=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "No changes under arc/images/ or build_runner_image.yml; skipping Docker image build."
+          echo "build_image=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Checkout code
+      if: steps.changes.outputs.build_image == 'true'
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: Set up Docker Buildx
+      if: steps.changes.outputs.build_image == 'true'
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
     - name: Build Docker image
+      if: steps.changes.outputs.build_image == 'true'
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       with:
         context: ${{ env.working-directory }}
@@ -175,6 +213,7 @@ jobs:
         SHORT_DIGEST: ${{ steps.bump.outputs.short_digest }}
         IMAGE_COMMIT: ${{ github.sha }}
         RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
       run: |
         set -euo pipefail
         MARKER="<!-- arc-test-pool-digest: ${IMAGE_DIGEST} -->"
@@ -214,12 +253,14 @@ jobs:
         for pr in prs:
           if pr.get("isCrossRepository"):
             continue
-          if pr.get("headRefName", "").startswith("bump-arc-test-runner-digests-"):
-            print(pr["number"])
+          head = pr.get("headRefName", "")
+          if head.startswith("bump-arc-test-runner-digests-"):
+            num = pr["number"]
+            print(f"{num}\t{head}")
         ')
 
         SHORT_SHA="${IMAGE_COMMIT:0:12}"
-        BRANCH_NAME="bump-arc-test-runner-digests-${SHORT_SHA}-${RUN_ID}"
+        BRANCH_NAME="bump-arc-test-runner-digests-${SHORT_SHA}-${RUN_ID}-${RUN_ATTEMPT}"
 
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -244,16 +285,16 @@ jobs:
         echo "Opened test-pool digest bump PR: ${NEW_PR_URL}" >> "$GITHUB_STEP_SUMMARY"
 
         if [[ -n "${OLDER_PRS}" ]]; then
-          while IFS= read -r old_pr; do
+          while IFS=$'\t' read -r old_pr old_head; do
             [[ -z "${old_pr}" ]] && continue
             echo "Closing superseded PR #${old_pr}"
             gh pr close "${old_pr}" \
               --repo "${GITHUB_REPOSITORY}" \
               --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)." \
-              --delete-branch \
-              || gh pr close "${old_pr}" \
-                --repo "${GITHUB_REPOSITORY}" \
-                --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)." \
               || echo "Warning: failed to close superseded PR #${old_pr}" >&2
+            if [[ -n "${old_head}" ]]; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${old_head}" \
+                || echo "Warning: failed to delete superseded branch ${old_head}" >&2
+            fi
           done <<< "${OLDER_PRS}"
         fi

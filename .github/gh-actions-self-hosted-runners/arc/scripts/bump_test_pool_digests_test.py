@@ -57,6 +57,24 @@ TF_TAG_AND_DIGEST_RE = re.compile(r":[^/@]*@sha256:")
 
 class BumpTestPoolDigestsTest(unittest.TestCase):
 
+  def test_checked_in_beam_env_all_pools_are_digest_pinned(self):
+    original = REPO_BEAM_ENV.read_text(encoding="utf-8")
+    orig_blocks = bumper.parse_pool_blocks(original)
+    self.assertEqual(
+        [b.name for b in orig_blocks],
+        [
+            "main-runner-2404",
+            "small-runner-2404",
+            "highmem-runner-2404",
+            "highmem-runner-22-2404",
+            "release-runner-2404",
+        ],
+    )
+    for block in orig_blocks:
+      self.assertIsNotNone(block.runner_image)
+      self.assertRegex(block.runner_image, TF_PINNED_RE)
+      self.assertNotRegex(block.runner_image, TF_TAG_AND_DIGEST_RE)
+
   def test_bumps_repo_beam_env_test_pools_and_preserves_release_pool(self):
     original = REPO_BEAM_ENV.read_text(encoding="utf-8")
     updated, updates = bumper.bump_env_text(
@@ -182,6 +200,43 @@ additional_runner_pools = [{{
         updated,
     )
 
+  def test_hcl2_edge_cases_commas_block_comments_same_line_objects_and_label_strings(self):
+    sample = f'''
+additional_runner_pools = [{{
+    name = "guarded-comma",
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}",
+    enable_release_job_guard = true, /* trailing comma + block comment */
+    labels = ["self-hosted", "custom"]
+}}, {{
+    name = "release-runner-2404", /* trailing comma on excluded name */
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
+    name = "hash-in-label-release"
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+    labels = ["pool#1", "http://example", "release"]
+}}, {{
+    name = "block-commented-release-label",
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}", /* keep comma & comment */
+    labels = ["self-hosted", /* "release" */ "main"]
+}}]
+'''
+    updated, updates = bumper.bump_env_text(
+        sample,
+        image_repo=IMAGE_REPO,
+        digest=NEW_DIGEST,
+        commit=COMMIT_SHA,
+        built_date=BUILT_DATE,
+    )
+
+    # Only block-commented-release-label is a non-release test pool; all 3
+    # protected pools (including those after same-line `}, {`) must remain untouched.
+    self.assertEqual([u.name for u in updates], ["block-commented-release-label"])
+    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{OLD_DIGEST}"'), 3)
+    self.assertIn(
+        f'    runner_image = "{IMAGE_REPO}@{NEW_DIGEST}", /* keep comma & comment */',
+        updated,
+    )
+
   def test_cli_writes_env_pr_body_and_github_output(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       tmp = Path(tmpdir)
@@ -254,6 +309,46 @@ additional_runner_pools = [{{
       )
       self.assertEqual(out_lines_2["changed"], "false")
       self.assertEqual(out_lines_2["updated_pools"], "")
+
+  def test_cli_check_dry_run_and_exclude_pool_override(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp = Path(tmpdir)
+      env_copy = tmp / "beam.env"
+      gh_out = tmp / "github_output.txt"
+      original_text = REPO_BEAM_ENV.read_text(encoding="utf-8")
+      env_copy.write_text(original_text, encoding="utf-8")
+
+      # --check must report changed=true while leaving --env-file unmodified.
+      rc = bumper.main([
+          "--env-file",
+          str(env_copy),
+          "--image-repo",
+          IMAGE_REPO,
+          "--digest",
+          NEW_DIGEST,
+          "--commit",
+          COMMIT_SHA,
+          "--date",
+          BUILT_DATE,
+          "--exclude-pool",
+          "release-runner-2404",
+          "--exclude-pool",
+          "highmem-runner-22-2404",
+          "--github-output",
+          str(gh_out),
+          "--check",
+      ])
+      self.assertEqual(rc, 0)
+      self.assertEqual(env_copy.read_text(encoding="utf-8"), original_text)
+
+      out_lines = dict(
+          line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines()
+      )
+      self.assertEqual(out_lines["changed"], "true")
+      self.assertEqual(
+          out_lines["updated_pools"],
+          "main-runner-2404,small-runner-2404,highmem-runner-2404",
+      )
 
   def test_input_validation_rejects_malformed_values(self):
     # Registry port in host is allowed.
