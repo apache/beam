@@ -28,6 +28,10 @@
 #    FLINK_NUM_WORKERS: Number of Flink workers
 #    FLINK_TASKMANAGER_SLOTS: Number of slots per Flink task manager
 #    DETACHED_MODE: Detached mode: should the SSH tunnel run in detached mode?
+#    FLINK_SSH_KEY_FILE: Optional path to an existing SSH private key (with a matching .pub file)
+#                        to install on the cluster for the 'yarn' user. When unset, an ephemeral
+#                        per-cluster Ed25519 key pair is generated during create and removed on
+#                        delete so gcloud does not write project/instance SSH metadata.
 #
 #    Example usage:
 #    CLUSTER_NAME=flink \
@@ -57,6 +61,74 @@ function ensure_zone() {
 }
 
 MASTER_NAME="$CLUSTER_NAME-m"
+MASTER_IP=""
+
+GENERATED_SSH_KEY_DIR="${RUNNER_TEMP:-/tmp}/beam-flink-ssh-${CLUSTER_NAME}"
+GENERATED_SSH_KEY_FILE="${GENERATED_SSH_KEY_DIR}/id_ed25519"
+SSH_KEY_FILE="${FLINK_SSH_KEY_FILE:-${GENERATED_SSH_KEY_FILE}}"
+
+function ensure_master_ip() {
+  ensure_zone
+  if [[ -z "${MASTER_IP}" ]]; then
+    MASTER_IP=$(gcloud compute instances describe "${MASTER_NAME}" --zone="${GCLOUD_ZONE}" --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
+    if [[ -z "${MASTER_IP}" ]]; then
+      echo "Error: Could not determine external IP for ${MASTER_NAME} in zone ${GCLOUD_ZONE}." >&2
+      exit 1
+    fi
+  fi
+}
+
+function ensure_ssh_key() {
+  if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
+    if [[ ! -f "${FLINK_SSH_KEY_FILE}" || ! -f "${FLINK_SSH_KEY_FILE}.pub" ]]; then
+      echo "Error: FLINK_SSH_KEY_FILE (${FLINK_SSH_KEY_FILE}) and its .pub counterpart must both exist." >&2
+      exit 1
+    fi
+    return 0
+  fi
+  if [[ -z "${CLUSTER_NAME}" ]]; then
+    echo "Error: CLUSTER_NAME must be non-empty." >&2
+    exit 1
+  fi
+  mkdir -p "${GENERATED_SSH_KEY_DIR}"
+  chmod 700 "${GENERATED_SSH_KEY_DIR}"
+  rm -f "${GENERATED_SSH_KEY_FILE}" "${GENERATED_SSH_KEY_FILE}.pub"
+  ssh-keygen -t ed25519 -N "" -C "yarn" -f "${GENERATED_SSH_KEY_FILE}" -q
+  chmod 600 "${GENERATED_SSH_KEY_FILE}"
+}
+
+function ssh_master() {
+  if [[ -n "${FLINK_SSH_KEY_FILE:-}" && ! -f "${SSH_KEY_FILE}" ]]; then
+    echo "Error: FLINK_SSH_KEY_FILE (${SSH_KEY_FILE}) does not exist." >&2
+    exit 1
+  fi
+  if [[ -f "${SSH_KEY_FILE}" ]]; then
+    ensure_master_ip
+    ssh -i "${SSH_KEY_FILE}" \
+      -o BatchMode=yes \
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=15 \
+      -o ServerAliveInterval=30 \
+      "yarn@${MASTER_IP}" "$@"
+  else
+    ensure_zone
+    gcloud compute ssh --zone="${GCLOUD_ZONE}" --quiet "yarn@${MASTER_NAME}" -- "$@"
+  fi
+}
+
+function wait_for_ssh() {
+  local attempt
+  for attempt in $(seq 1 12); do
+    if ssh_master "true"; then
+      return 0
+    fi
+    echo "Waiting for SSH readiness on ${MASTER_NAME} (attempt ${attempt}/12)..."
+    sleep 5
+  done
+  echo "Error: Timed out waiting for SSH access to ${MASTER_NAME}." >&2
+  exit 1
+}
 
 # GCS properties
 INIT_ACTIONS_FOLDER_NAME="init-actions"
@@ -106,7 +178,7 @@ function get_leader() {
     application_ids[$i]=`echo $line | sed "s/ .*//"`
     application_masters[$i]=`echo $line | sed -E "s#.*(https?://)##" | sed "s/ .*//"`
     i=$((i+1))
-  done <<< $(gcloud compute ssh --zone=$GCLOUD_ZONE --quiet yarn@$MASTER_NAME --command="yarn application -list" | grep "Apache Flink")
+  done <<< $(ssh_master "yarn application -list" | grep "Apache Flink")
 
   if [ $i != 1 ]; then
     echo "Multiple applications found. Make sure that only 1 application is running on the cluster."
@@ -125,31 +197,53 @@ function get_leader() {
 
 function start_job_server() {
   ensure_zone
-  gcloud compute ssh --zone=$GCLOUD_ZONE --quiet yarn@${MASTER_NAME} --command="sudo --user yarn docker run --detach --publish 8099:8099 --publish 8098:8098 --publish 8097:8097 ${JOB_SERVER_IMAGE} --flink-master=${YARN_APPLICATION_MASTER} --artifacts-dir=${ARTIFACTS_DIR}"
+  ssh_master "sudo --user yarn docker run --detach --publish 8099:8099 --publish 8098:8098 --publish 8097:8097 ${JOB_SERVER_IMAGE} --flink-master=${YARN_APPLICATION_MASTER} --artifacts-dir=${ARTIFACTS_DIR}"
 }
 
 function start_tunnel() {
   ensure_zone
-  local job_server_config=`gcloud compute ssh --quiet --zone=$GCLOUD_ZONE yarn@$MASTER_NAME --command="curl -s \"http://$YARN_APPLICATION_MASTER/jobmanager/config\""`
+  local job_server_config
+  job_server_config="$(ssh_master "curl -s \"http://$YARN_APPLICATION_MASTER/jobmanager/config\"")"
   local key="jobmanager.rpc.port"
   local yarn_application_master_host=`echo $YARN_APPLICATION_MASTER | cut -d ":" -f1`
   local jobmanager_rpc_port=`echo $job_server_config | python -c "import sys, json; print([e['value'] for e in json.load(sys.stdin) if e['key'] == u'$key'][0])"`
 
-  local detached_mode_params=$([[ $DETACHED_MODE == "true" ]] && echo " -Nf >& /dev/null" || echo "")
+  local ssh_args=(
+    -L "${FLINK_LOCAL_PORT}:${YARN_APPLICATION_MASTER}"
+    -L "${jobmanager_rpc_port}:${yarn_application_master_host}:${jobmanager_rpc_port}"
+  )
+  if [[ -n "${JOB_SERVER_IMAGE:=}" ]]; then
+    ssh_args+=(-L 8099:localhost:8099 -L 8098:localhost:8098 -L 8097:localhost:8097)
+  fi
+  ssh_args+=(-D 1080)
 
-  local job_server_ports_forwarding=$([[ -n "${JOB_SERVER_IMAGE:=}" ]] && echo "-L 8099:localhost:8099 -L 8098:localhost:8098 -L 8097:localhost:8097" || echo "")
-
-  local tunnel_command="gcloud compute ssh --zone=$GCLOUD_ZONE --quiet yarn@${MASTER_NAME} -- -L ${FLINK_LOCAL_PORT}:${YARN_APPLICATION_MASTER} -L ${jobmanager_rpc_port}:${yarn_application_master_host}:${jobmanager_rpc_port} ${job_server_ports_forwarding} -D 1080 ${detached_mode_params}"
-
-  eval $tunnel_command
+  if [[ "${DETACHED_MODE:-false}" == "true" ]]; then
+    ssh_master -Nf "${ssh_args[@]}" >/dev/null 2>&1
+  else
+    ssh_master "${ssh_args[@]}"
+  fi
 }
 
 function create_cluster() {
-  # Use the official flink-start-yarn-session flag so Dataproc's native component starts the session
-  local metadata="flink-start-yarn-session=true"
+  ensure_ssh_key
+  local ssh_key_entry
+  ssh_key_entry="$(awk 'NF >= 2 {print $1 " " $2 " yarn"; exit}' "${SSH_KEY_FILE}.pub")"
+  if [[ ! "${ssh_key_entry}" =~ ^[A-Za-z0-9@._-]+[[:space:]][A-Za-z0-9+/=]+[[:space:]]yarn$ ]]; then
+    echo "Error: Invalid SSH public key in ${SSH_KEY_FILE}.pub." >&2
+    exit 1
+  fi
+  if [[ "${HARNESS_IMAGES_TO_PULL:=}" == *"|"* || "${JOB_SERVER_IMAGE:=}" == *"|"* ]]; then
+    echo "Error: HARNESS_IMAGES_TO_PULL and JOB_SERVER_IMAGE must not contain '|'." >&2
+    exit 1
+  fi
 
-  [[ -n "${HARNESS_IMAGES_TO_PULL:=}" ]] && metadata+=",beam-sdk-harness-images-to-pull=${HARNESS_IMAGES_TO_PULL}"
-  [[ -n "${JOB_SERVER_IMAGE:=}" ]] && metadata+=",beam-job-server-image=${JOB_SERVER_IMAGE}"
+  # Use the official flink-start-yarn-session flag so Dataproc's native component starts the session.
+  # Use '^|^' as the gcloud metadata delimiter because ssh-keys contains spaces and '='.
+  local metadata="^|^flink-start-yarn-session=true"
+
+  [[ -n "${HARNESS_IMAGES_TO_PULL}" ]] && metadata+="|beam-sdk-harness-images-to-pull=${HARNESS_IMAGES_TO_PULL}"
+  [[ -n "${JOB_SERVER_IMAGE}" ]] && metadata+="|beam-job-server-image=${JOB_SERVER_IMAGE}"
+  metadata+="|ssh-keys=yarn:${ssh_key_entry}"
 
   local image_version=$DATAPROC_VERSION
   echo "Starting dataproc cluster. Dataproc version: $image_version"
@@ -167,7 +261,7 @@ function create_cluster() {
   # TODO(11/22/2024) remove --worker-machine-type and --master-machine-type once N2 CPUs quota relaxed
   # Dataproc 2.1 uses n2-standard-2 by default but there is N2 CPUs=24 quota limit for this project
   gcloud dataproc clusters create $CLUSTER_NAME --enable-component-gateway --region=$GCLOUD_REGION --num-workers=$FLINK_NUM_WORKERS --public-ip-address \
-  --master-machine-type=${master_machine_type} --worker-machine-type=${worker_machine_type} --metadata "${metadata}", \
+  --master-machine-type=${master_machine_type} --worker-machine-type=${worker_machine_type} --metadata "${metadata}" \
   --image-version=$image_version --optional-components=FLINK,DOCKER \
   --initialization-actions="${BEAM_INIT}" \
   --properties="${FLINK_PROPS}" --quiet
@@ -178,6 +272,7 @@ function create_cluster() {
 function create() {
   upload_init_actions
   create_cluster
+  wait_for_ssh
   get_leader
   [[ -n "${JOB_SERVER_IMAGE:=}" ]] && start_job_server
   start_tunnel
@@ -202,6 +297,8 @@ function resize() {
 # Recreates a Flink cluster.
 function restart() {
   delete
+  GCLOUD_ZONE=""
+  MASTER_IP=""
   create
 }
 
@@ -210,6 +307,9 @@ function delete() {
   local rc=0
   gcloud dataproc clusters delete $CLUSTER_NAME --region=$GCLOUD_REGION --quiet || rc=$?
   gcloud storage rm --quiet "$BEAM_INIT" || true
+  if [[ -n "${CLUSTER_NAME}" ]]; then
+    rm -rf -- "${GENERATED_SSH_KEY_DIR}" || true
+  fi
   return "$rc"
 }
 
