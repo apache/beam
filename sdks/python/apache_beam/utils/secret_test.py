@@ -622,5 +622,71 @@ class SecretFactoryTest(unittest.TestCase):
     self.assertNotEqual(hsm1, gcp1)
 
 
+class SecretOptionTest(unittest.TestCase):
+  def test_gcp_secret(self):
+    secret = GcpSecret('projects/p/secrets/s/versions/1')
+    self.assertEqual(
+        'type:GcpSecret;version_name:projects/p/secrets/s/versions/1',
+        secret.to_secret_option())
+    self.assertEqual(
+        '${type:GcpSecret;version_name:projects/p/secrets/s/versions/1}',
+        secret.to_placeholder())
+    self.assertEqual(
+        secret, Secret.parse_secret_option(secret.to_secret_option()))
+
+  def test_gcp_hsm_generated_secret(self):
+    secret = GcpHsmGeneratedSecret(
+        project_id='p',
+        location_id='global',
+        key_ring_id='ring',
+        key_id='key',
+        job_name='job')
+    self.assertEqual(
+        'type:GcpHsmGeneratedSecret;project_id:p;location_id:global;'
+        'key_ring_id:ring;key_id:key;job_name:job',
+        secret.to_secret_option())
+    self.assertEqual(
+        secret, Secret.parse_secret_option(secret.to_secret_option()))
+
+  def test_aws_secret(self):
+    secret = AwsSecret('arn:aws:secretsmanager:us-east-1:123:secret:s')
+    self.assertEqual(
+        'type:AwsSecret;secret_id:arn:aws:secretsmanager:us-east-1:123:secret:s',
+        secret.to_secret_option())
+    self.assertEqual(
+        secret, Secret.parse_secret_option(secret.to_secret_option()))
+
+  def test_aws_secret_with_version_and_client_settings(self):
+    secret = AwsSecret(
+        'my-secret',
+        version_stage='AWSCURRENT',
+        region_name='us-west-2',
+        endpoint_url='https://secretsmanager.example.com')
+    self.assertEqual(
+        'type:AwsSecret;secret_id:my-secret;version_stage:AWSCURRENT;'
+        'endpoint_url:https://secretsmanager.example.com;'
+        'region_name:us-west-2',
+        secret.to_secret_option())
+    self.assertEqual(
+        secret, Secret.parse_secret_option(secret.to_secret_option()))
+
+  def test_aws_secret_with_unsupported_client_setting_raises(self):
+    secret = AwsSecret('my-secret', disable_ssl=True)
+    with self.assertRaisesRegex(ValueError, 'disable_ssl'):
+      secret.to_secret_option()
+
+  def test_raw_secret_raises(self):
+    secret = RawSecret('plain')
+    with self.assertRaises(NotImplementedError):
+      secret.to_secret_option()
+    with self.assertRaises(NotImplementedError):
+      secret.to_placeholder()
+
+  def test_value_that_cannot_be_written_raises(self):
+    for version_name in ['projects/p/secrets/s;x', 'projects/p/secrets/s}']:
+      with self.assertRaises(ValueError):
+        GcpSecret(version_name).to_secret_option()
+
+
 if __name__ == "__main__":
   unittest.main()

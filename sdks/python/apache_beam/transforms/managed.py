@@ -59,6 +59,32 @@ Simply provide the location to the file like so::
 **Note:** inputs and outputs need to be PCollection(s) of Beam
 :py:class:`apache_beam.pvalue.Row` elements.
 
+Secrets in Iceberg properties
+=============================
+For the Iceberg transforms (``ICEBERG``, ``ICEBERG_CDC`` and
+``ICEBERG_ADD_FILES``), values in ``catalog_properties`` and
+``config_properties`` can be :class:`apache_beam.utils.secret.Secret` objects
+instead of plain-text credentials::
+
+  from apache_beam.utils.secret import GcpSecret
+
+  token = GcpSecret("projects/my-project/secrets/catalog-token/versions/1")
+  results = p | beam.managed.Read(
+                    beam.managed.ICEBERG,
+                    config={"table": "db.table1",
+                            "catalog_name": "my_catalog",
+                            "catalog_properties": {
+                                "type": "rest",
+                                "uri": "https://catalog.example.com",
+                                "token": token}})
+
+Each secret is replaced with its placeholder (see
+:meth:`apache_beam.utils.secret.Secret.to_placeholder`), which the Java
+transform resolves only when it creates the catalog, so the pipeline doesn't
+contain the secret value. For a secret that is part of a value, use the
+placeholder in the string, e.g. ``f"Bearer {token.to_placeholder()}"``. The
+expansion service and the workers need access to the secrets.
+
 Runner specific features
 ========================
 Google Cloud Dataflow supports additional management features for `managed`
@@ -78,6 +104,7 @@ from apache_beam.transforms.external import MANAGED_TRANSFORM_URN_TO_JAR_TARGET_
 from apache_beam.transforms.external import BeamJarExpansionService
 from apache_beam.transforms.external import SchemaAwareExternalTransform
 from apache_beam.transforms.ptransform import PTransform
+from apache_beam.utils.secret import Secret
 
 ICEBERG = "iceberg"
 ICEBERG_CDC = "iceberg_cdc"
@@ -101,6 +128,36 @@ __all__ = [
     "Read",
     "Write",
 ]
+
+# Transforms that resolve secret placeholders in these config fields.
+_SECRET_PLACEHOLDER_TRANSFORMS = frozenset(
+    {ICEBERG, ICEBERG_CDC, ICEBERG_ADD_FILES})
+_SECRET_PLACEHOLDER_FIELDS = ('catalog_properties', 'config_properties')
+
+
+def _replace_secrets_with_placeholders(
+    transform: str, config: Optional[dict[str,
+                                          Any]]) -> Optional[dict[str, Any]]:
+  """Replaces Secret values in Iceberg property fields with placeholders.
+
+  Returns ``config`` itself if nothing is replaced, and otherwise a copy, so
+  the caller's config is not modified.
+  """
+  if not config or transform.lower() not in _SECRET_PLACEHOLDER_TRANSFORMS:
+    return config
+  replaced = None
+  for field in _SECRET_PLACEHOLDER_FIELDS:
+    properties = config.get(field)
+    if not isinstance(properties, dict) or not any(
+        isinstance(value, Secret) for value in properties.values()):
+      continue
+    if replaced is None:
+      replaced = dict(config)
+    replaced[field] = {
+        key: value.to_placeholder() if isinstance(value, Secret) else value
+        for key, value in properties.items()
+    }
+  return config if replaced is None else replaced
 
 
 class Read(PTransform):
@@ -135,7 +192,8 @@ class Read(PTransform):
     self._identifier = identifier
     self._provided_expansion_service = expansion_service
     self._underlying_identifier = identifier
-    self._yaml_config = yaml.dump(config)
+    self._yaml_config = yaml.dump(
+        _replace_secrets_with_placeholders(source, config))
     self._config_url = config_url
 
   def expand(self, input):
@@ -188,7 +246,8 @@ class Write(PTransform):
     self._identifier = identifier
     self._provided_expansion_service = expansion_service
     self._underlying_identifier = identifier
-    self._yaml_config = yaml.dump(config)
+    self._yaml_config = yaml.dump(
+        _replace_secrets_with_placeholders(sink, config))
     self._config_url = config_url
 
   def expand(self, input):

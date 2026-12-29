@@ -19,12 +19,20 @@
 
 import unittest
 
+import yaml
+
 import apache_beam as beam
 from apache_beam.portability.common_urns import ManagedTransforms
 from apache_beam.transforms.external import MANAGED_TRANSFORM_URN_TO_JAR_TARGET_MAPPING
 from apache_beam.transforms.managed import DELTA
 from apache_beam.transforms.managed import DELTA_CDC
+from apache_beam.transforms.managed import ICEBERG
+from apache_beam.transforms.managed import ICEBERG_ADD_FILES
+from apache_beam.transforms.managed import ICEBERG_CDC
+from apache_beam.transforms.managed import KAFKA
 from apache_beam.transforms.managed import Read
+from apache_beam.transforms.managed import Write
+from apache_beam.utils.secret import GcpSecret
 
 
 class ManagedTest(unittest.TestCase):
@@ -58,6 +66,62 @@ class ManagedTest(unittest.TestCase):
     self.assertIn(
         ManagedTransforms.Urns.DELTA_LAKE_CDC_READ.urn,
         MANAGED_TRANSFORM_URN_TO_JAR_TARGET_MAPPING)
+
+
+class ManagedIcebergSecretsTest(unittest.TestCase):
+  TOKEN = GcpSecret('projects/p/secrets/token/versions/1')
+  TOKEN_PLACEHOLDER = (
+      '${type:GcpSecret;version_name:projects/p/secrets/token/versions/1}')
+  KEY = GcpSecret('projects/p/secrets/key/versions/2')
+  KEY_PLACEHOLDER = (
+      '${type:GcpSecret;version_name:projects/p/secrets/key/versions/2}')
+
+  def _config(self):
+    return {
+        'table': 'db.table1',
+        'catalog_properties': {
+            'uri': 'https://catalog.example.com',
+            'token': self.TOKEN,
+            'header.Authorization': f'Bearer {self.TOKEN.to_placeholder()}',
+        },
+        'config_properties': {
+            'fs.s3a.secret.key': self.KEY
+        },
+    }
+
+  def _assert_placeholders(self, yaml_config):
+    config = yaml.safe_load(yaml_config)
+    self.assertEqual({
+        'uri': 'https://catalog.example.com',
+        'token': self.TOKEN_PLACEHOLDER,
+        'header.Authorization': f'Bearer {self.TOKEN_PLACEHOLDER}',
+    },
+                     config['catalog_properties'])
+    self.assertEqual({'fs.s3a.secret.key': self.KEY_PLACEHOLDER},
+                     config['config_properties'])
+    self.assertEqual('db.table1', config['table'])
+
+  def test_iceberg_transforms_replace_secrets_with_placeholders(self):
+    for transform in [
+        Read(ICEBERG, config=self._config()),
+        Read(ICEBERG_CDC, config=self._config()),
+        Write(ICEBERG, config=self._config()),
+        Write(ICEBERG_ADD_FILES, config=self._config()),
+    ]:
+      self._assert_placeholders(transform._yaml_config)
+
+  def test_config_is_not_modified(self):
+    config = self._config()
+    Read(ICEBERG, config=config)
+    self.assertIs(self.TOKEN, config['catalog_properties']['token'])
+    self.assertIs(self.KEY, config['config_properties']['fs.s3a.secret.key'])
+
+  def test_other_transforms_and_fields_are_unchanged(self):
+    config = {'topic': 'foo', 'catalog_properties': {'token': self.TOKEN}}
+    self.assertEqual(yaml.dump(config), Read(KAFKA, config=config)._yaml_config)
+    config = {'table': 'db.table1', 'other_properties': {'token': self.TOKEN}}
+    self.assertEqual(
+        yaml.dump(config), Read(ICEBERG, config=config)._yaml_config)
 
 
 if __name__ == '__main__':
