@@ -19,6 +19,7 @@ package org.apache.beam.runners.flink.translation.wrappers.streaming;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
+import com.google.common.io.Closer;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
@@ -61,7 +62,6 @@ import org.apache.flink.streaming.api.operators.BoundedOneInput;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
-import org.apache.flink.util.ExceptionUtils;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -341,23 +341,13 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
 
     @Override
     public void close() throws IOException {
-      IOException firstException = null;
-      if (currentSpillFile != null) {
-        try {
-          currentSpillFile.close();
-        } catch (IOException e) {
-          firstException = ExceptionUtils.firstOrSuppressed(e, firstException);
-        } finally {
-          currentSpillFile = null;
-        }
-      }
+      // Closes every file even if some fail, and throws the first failure.
+      Closer closer = Closer.create();
+      closer.register(currentSpillFile);
+      currentSpillFile = null;
       if (emittedSpills != null) {
         for (EmittedSpill emitted : emittedSpills) {
-          try {
-            emitted.file.close();
-          } catch (IOException e) {
-            firstException = ExceptionUtils.firstOrSuppressed(e, firstException);
-          }
+          closer.register(emitted.file);
         }
         emittedSpills.clear();
       }
@@ -365,9 +355,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       spilledCount = 0;
       bufferedBytes = 0;
       pending = null;
-      if (firstException != null) {
-        throw firstException;
-      }
+      closer.close();
     }
   }
 

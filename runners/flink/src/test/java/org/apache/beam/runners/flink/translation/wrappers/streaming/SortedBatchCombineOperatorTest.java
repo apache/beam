@@ -51,6 +51,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.core.KeyedWorkItem;
@@ -105,6 +106,9 @@ import org.apache.flink.api.java.typeutils.ValueTypeInfo;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.flink.core.memory.MemorySegment;
+import org.apache.flink.runtime.io.disk.iomanager.BlockChannelWriter;
+import org.apache.flink.runtime.io.disk.iomanager.FileIOChannel;
 import org.apache.flink.runtime.io.disk.iomanager.IOManagerAsync;
 import org.apache.flink.runtime.state.BackendBuildingException;
 import org.apache.flink.runtime.state.OperatorStateBackend;
@@ -901,6 +905,55 @@ public class SortedBatchCombineOperatorTest {
       }
       combiner.close();
     }
+  }
+
+  @Test
+  public void closeDeletesAllSpillsEvenIfSomeFail() throws Exception {
+    try (IOManagerAsync ioManager = new FailingToCloseIOManager(tempFolder.getRoot())) {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      List<Iterable<String>> retained = new ArrayList<>();
+      for (int i = 0; i < 3; i++) {
+        retained.add(spill(combiner, Arrays.asList("a", "b", "c")));
+      }
+      File spillDir = ioManager.getSpillingDirectories()[0];
+      assertThat(spillDir.list().length, is(retained.size()));
+
+      RuntimeException thrown = assertThrows(RuntimeException.class, combiner::close);
+
+      assertThat(thrown.getSuppressed().length, is(retained.size() - 1));
+      assertThat(spillDir.list().length, is(0));
+    }
+  }
+
+  /** Creates files that are deleted when they are closed, but then throw an exception. */
+  private static class FailingToCloseIOManager extends IOManagerAsync {
+    FailingToCloseIOManager(File directory) {
+      super(directory.getPath());
+    }
+
+    @Override
+    public BlockChannelWriter<MemorySegment> createBlockChannelWriter(
+        FileIOChannel.ID channelId, LinkedBlockingQueue<MemorySegment> returnQueue)
+        throws IOException {
+      BlockChannelWriter<MemorySegment> delegate =
+          super.createBlockChannelWriter(channelId, returnQueue);
+      return (SegmentWriter)
+          Proxy.newProxyInstance(
+              getClass().getClassLoader(),
+              new Class<?>[] {SegmentWriter.class},
+              (proxy, method, args) -> {
+                Object result = method.invoke(delegate, args);
+                if (method.getName().equals("closeAndDelete")) {
+                  throw new RuntimeException("failed to close " + channelId);
+                }
+                return result;
+              });
+    }
+
+    private interface SegmentWriter extends BlockChannelWriter<MemorySegment> {}
   }
 
   @Test
