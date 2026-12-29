@@ -19,8 +19,6 @@
 ARG py_version
 ARG BASE_IMAGE=python:${py_version}-trixie
 # Downstream builds can replace the marked sections to supply staged inputs.
-# BEGIN: EXTRA_STAGES
-# END: EXTRA_STAGES
 FROM ${BASE_IMAGE} AS beam
 LABEL Author "Apache Beam <dev@beam.apache.org>"
 ARG TARGETOS
