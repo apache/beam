@@ -118,7 +118,7 @@ def read_from_bigquery(
     row_restriction (str): Optional SQL text filtering statement, similar to a
       WHERE clause in a query. Aggregates are not supported. Restricted to a
       maximum length for 1 MB.
-    selected_fields (list[str]): Optional List of names of the fields in the
+    fields (list[str]): Optional List of names of the fields in the
       table that should be read. If empty, all fields will be read. If the
       specified field is a nested field, all the sub-fields in the field will be
       selected. The output field order is unrelated to the order of fields
@@ -356,12 +356,12 @@ def read_from_pubsub(
       output message as additional fields.  For example, if the format is `raw`
       and attributes is `["a", "b"]` then this read will produce elements of
       the form `Row(payload=..., a=..., b=...)`.
-    attribute_map: Name of a field in which to store the full set of attributes
+    attributes_map: Name of a field in which to store the full set of attributes
       associated with this message.  For example, if the format is `raw` and
-      `attribute_map` is set to `"attrs"` then this read will produce elements
+      `attributes_map` is set to `"attrs"` then this read will produce elements
       of the form `Row(payload=..., attrs=...)` where `attrs` is a Map type
       of string to string.
-      If both `attributes` and `attribute_map` are set, the overlapping
+      If both `attributes` and `attributes_map` are set, the overlapping
       attribute values will be present in both the flattened structure and the
       attribute map.
     id_attribute: The attribute on incoming Pub/Sub messages to use as a unique
@@ -473,13 +473,13 @@ def write_to_pubsub(
       `Row(any_field=..., a=..., b=...)` will result in PubSub messages whose
       payload has the contents of any_field and whose attribute will be
       populated with the values of `a` and `b`.
-    attribute_map: Name of a string-to-string map field in which to pull a set
+    attributes_map: Name of a string-to-string map field in which to pull a set
       of attributes associated with this message.  For example, if the format
-      is `raw` and `attribute_map` is set to `"attrs"` then elements of the form
+      is `raw` and `attributes_map` is set to `"attrs"` then elements of the form
       `Row(any_field=..., attrs=...)` will result in PubSub messages whose
       payload has the contents of any_field and whose attribute will be
       populated with the values from attrs.
-      If both `attributes` and `attribute_map` are set, the union of attributes
+      If both `attributes` and `attributes_map` are set, the union of attributes
       from these two sources will be used to populate the PubSub message
       attributes.
     id_attribute: If set, will set an attribute for each Cloud Pub/Sub message
