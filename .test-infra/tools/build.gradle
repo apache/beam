@@ -21,7 +21,11 @@ task cancelStaleDataflowJobs(type: Exec) {
 }
 
 task removeStaleSDKContainerImages(type: Exec) {
-  commandLine './stale_dataflow_prebuilt_image_cleaner.sh'
+  def args = ['./stale_dataflow_prebuilt_image_cleaner.sh']
+  if (project.hasProperty('cleanupScope')) {
+    args.addAll(['--scope', project.property('cleanupScope').toString()])
+  }
+  commandLine args
 }
 
 task removeStaleBqDatasets(type: Exec) {
