@@ -456,7 +456,8 @@ class TestS3IO(unittest.TestCase):
   def test_delete_logs_client_error(self):
     file_name = self.TEST_DATA_PATH + 'delete_error_file'
     # 403 is not retried, so the test does not wait on backoff sleeps.
-    error = messages.S3ClientError('Access denied', 403)
+    # Keyword arguments check that str(error) still carries the message.
+    error = messages.S3ClientError(message='Access denied', code=403)
 
     with mock.patch.object(self.aws.client, 'delete', side_effect=error):
       with self.assertLogs(level='ERROR') as logs:

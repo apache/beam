@@ -459,9 +459,9 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      Dict mapping each deleted path to its exception, where the exception
-      is None if the operation succeeded or the relevant exception if the
-      operation failed.
+      Dict mapping each deleted path to its error status, which is None if
+      the operation succeeded or the HTTP status code (int) if the blob was
+      not found. Other errors are raised.
     """
     directories, blobs = [], []
 
@@ -496,9 +496,10 @@ class BlobStorageIO(object):
             (ending with a "/").
 
     Returns:
-      List of tuples of (path, exception), where each path is a blob
-      under the given root. exception is None if the operation succeeded
-      or the relevant exception if the operation failed.
+      List of tuples of (path, error status), where each path is a blob
+      under the given root. The error status is None if the operation
+      succeeded or the HTTP status code (int) if the blob was not found.
+      Other errors are raised.
     """
     assert root.endswith('/')
 
@@ -519,9 +520,10 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      List of tuples of (path, exception) in the same order as the paths
-      argument, where exception is None if the operation succeeded or the
-      relevant exception if the operation failed.
+      List of tuples of (path, error status) in the same order as the paths
+      argument, where the error status is None if the operation succeeded or
+      the HTTP status code (int) if the blob was not found. Other errors are
+      raised.
     """
     if not paths:
       return []
