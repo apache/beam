@@ -16,6 +16,7 @@
 #
 
 import datetime
+import inspect
 import io
 import json
 import logging
@@ -35,6 +36,8 @@ from apache_beam.testing.util import equal_to
 from apache_beam.typehints import schemas as schema_utils
 from apache_beam.utils import subprocess_server
 from apache_beam.utils.timestamp import Timestamp
+from apache_beam.yaml import yaml_io
+from apache_beam.yaml import yaml_provider
 from apache_beam.yaml.yaml_transform import YamlTransform
 from apache_beam.yaml.yaml_transform import expand_pipeline
 
@@ -1058,6 +1061,23 @@ class YamlKafkaTest(unittest.TestCase):
               - name: bool
                 type: boolean
         ''')
+
+
+class YamlIoDocsTest(unittest.TestCase):
+  def test_documented_args_match_signature(self):
+    # The YAML reference docs take each parameter's description from these
+    # docstrings by name, so a documented name that is not a real parameter
+    # silently drops that description.
+    for name, fn in inspect.getmembers(yaml_io, inspect.isfunction):
+      if fn.__module__ != yaml_io.__name__ or name.startswith('_'):
+        continue
+      # ptransform_fn hides the input pcoll from the signature.
+      documented = {
+          param.arg_name
+          for param in yaml_provider.InlineProvider.get_docs(fn).params
+      } - {'pcoll'}
+      with self.subTest(function=name):
+        self.assertLessEqual(documented, set(inspect.signature(fn).parameters))
 
 
 if __name__ == '__main__':
