@@ -165,6 +165,8 @@ task downloadPerformanceLooks(type: Exec) {
       mkdir -p "\$PARENT_DIR" "\$CLOUDSDK_CONFIG"
       TMP_DIR="\$(mktemp -d "\${PARENT_DIR}/.looks.XXXXXX")"
       trap 'rm -rf "\$TMP_DIR"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
       chmod 755 "\$TMP_DIR"
       # mkdir/mktemp above run as root; ensure the target, staging, and gcloud config dirs are writable by the host uid.
       chown "\$HOST_UID:\$HOST_GID" "\$PARENT_DIR" "\$TMP_DIR"
