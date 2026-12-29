@@ -204,10 +204,19 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             iam.config_process()
 
-        # Verify the checked-in config.yml parses cleanly and excludes both runner SAs.
+        # Verify the checked-in config.yml parses cleanly and excludes all 4
+        # Terraform-managed service accounts outside users.yml.
         repo_cfg = Path(__file__).resolve().parent / "config.yml"
+        expected_repo_excluded = [
+            "beam-release-runner@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-test-runner@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com",
+        ]
         with patch.object(iam, "CONFIG_FILE", str(repo_cfg)):
-            self.assertEqual(iam.config_process()["excluded_users"], self.excluded)
+            self.assertEqual(
+                iam.config_process()["excluded_users"], expected_repo_excluded
+            )
 
 
 if __name__ == "__main__":
