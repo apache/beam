@@ -55,64 +55,113 @@ GCLOUD_ZONE=""
 
 function ensure_zone() {
   if [[ -z "${GCLOUD_ZONE}" ]]; then
-    GCLOUD_ZONE=$(gcloud dataproc clusters describe $CLUSTER_NAME --region=$GCLOUD_REGION --format="value(config.gceClusterConfig.zoneUri)" | awk -F/ '{print $NF}')
-    echo "Detected zone: $GCLOUD_ZONE"
+    local zone_uri
+    zone_uri=$(gcloud dataproc clusters describe "${CLUSTER_NAME}" --region="${GCLOUD_REGION}" --format="value(config.gceClusterConfig.zoneUri)") || return 1
+    GCLOUD_ZONE=$(echo "${zone_uri}" | awk -F/ '{print $NF}')
+    if [[ -z "${GCLOUD_ZONE}" ]]; then
+      echo "Error: Could not determine zone for cluster ${CLUSTER_NAME} in region ${GCLOUD_REGION}." >&2
+      return 1
+    fi
+    echo "Detected zone: ${GCLOUD_ZONE}" >&2
   fi
 }
 
 MASTER_NAME="$CLUSTER_NAME-m"
 MASTER_IP=""
 
-GENERATED_SSH_KEY_DIR="${RUNNER_TEMP:-/tmp}/beam-flink-ssh-${CLUSTER_NAME}"
+SSH_KEY_PARENT="${RUNNER_TEMP:-/tmp}"
+GENERATED_SSH_KEY_DIR="${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}"
 GENERATED_SSH_KEY_FILE="${GENERATED_SSH_KEY_DIR}/id_ed25519"
 SSH_KEY_FILE="${FLINK_SSH_KEY_FILE:-${GENERATED_SSH_KEY_FILE}}"
+SSH_COMMON_OPTS=()
 
-function ensure_master_ip() {
-  ensure_zone
-  if [[ -z "${MASTER_IP}" ]]; then
-    MASTER_IP=$(gcloud compute instances describe "${MASTER_NAME}" --zone="${GCLOUD_ZONE}" --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
-    if [[ -z "${MASTER_IP}" ]]; then
-      echo "Error: Could not determine external IP for ${MASTER_NAME} in zone ${GCLOUD_ZONE}." >&2
-      exit 1
-    fi
+function validate_cluster_name() {
+  if [[ ! "${CLUSTER_NAME}" =~ ^[a-zA-Z0-9._-]+$ || "${CLUSTER_NAME}" == "." || "${CLUSTER_NAME}" == ".." ]]; then
+    echo "Error: CLUSTER_NAME (${CLUSTER_NAME}) must be a single safe path component." >&2
+    return 1
   fi
 }
 
-function ensure_ssh_key() {
+function parse_ssh_pubkey() {
+  local pub_file="$1"
+  local entry
+  entry="$(awk 'NF >= 2 {print $1 " " $2 " yarn"; exit}' "${pub_file}")"
+  if [[ ! "${entry}" =~ ^[A-Za-z0-9@._-]+[[:space:]][A-Za-z0-9+/=]+[[:space:]]yarn$ ]]; then
+    echo "Error: Invalid SSH public key in ${pub_file}." >&2
+    return 1
+  fi
+  echo "${entry}"
+}
+
+function validate_create_inputs() {
+  validate_cluster_name || return 1
+  if [[ "${HARNESS_IMAGES_TO_PULL:=}" == *"|"* || "${JOB_SERVER_IMAGE:=}" == *"|"* ]]; then
+    echo "Error: HARNESS_IMAGES_TO_PULL and JOB_SERVER_IMAGE must not contain '|'." >&2
+    return 1
+  fi
   if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
     if [[ ! -f "${FLINK_SSH_KEY_FILE}" || ! -f "${FLINK_SSH_KEY_FILE}.pub" ]]; then
       echo "Error: FLINK_SSH_KEY_FILE (${FLINK_SSH_KEY_FILE}) and its .pub counterpart must both exist." >&2
-      exit 1
+      return 1
     fi
-    return 0
+    parse_ssh_pubkey "${FLINK_SSH_KEY_FILE}.pub" >/dev/null || return 1
+  elif [[ -L "${GENERATED_SSH_KEY_DIR}" || ( -e "${GENERATED_SSH_KEY_DIR}" && ! -d "${GENERATED_SSH_KEY_DIR}" ) ]]; then
+    echo "Error: Refusing to use symlink or non-directory SSH key path ${GENERATED_SSH_KEY_DIR}." >&2
+    return 1
   fi
-  if [[ -z "${CLUSTER_NAME}" ]]; then
-    echo "Error: CLUSTER_NAME must be non-empty." >&2
-    exit 1
-  fi
-  mkdir -p "${GENERATED_SSH_KEY_DIR}"
-  chmod 700 "${GENERATED_SSH_KEY_DIR}"
-  rm -f "${GENERATED_SSH_KEY_FILE}" "${GENERATED_SSH_KEY_FILE}.pub"
-  ssh-keygen -t ed25519 -N "" -C "yarn" -f "${GENERATED_SSH_KEY_FILE}" -q
-  chmod 600 "${GENERATED_SSH_KEY_FILE}"
 }
 
-function ssh_master() {
+function ensure_master_ip() {
+  ensure_zone || return 1
+  if [[ -z "${MASTER_IP}" ]]; then
+    MASTER_IP=$(gcloud compute instances describe "${MASTER_NAME}" --zone="${GCLOUD_ZONE}" --format="get(networkInterfaces[0].accessConfigs[0].natIP)") || return 1
+    if [[ -z "${MASTER_IP}" ]]; then
+      echo "Error: Could not determine external IP for ${MASTER_NAME} in zone ${GCLOUD_ZONE}." >&2
+      return 1
+    fi
+  fi
+}
+
+function _check_explicit_ssh_key() {
   if [[ -n "${FLINK_SSH_KEY_FILE:-}" && ! -f "${SSH_KEY_FILE}" ]]; then
     echo "Error: FLINK_SSH_KEY_FILE (${SSH_KEY_FILE}) does not exist." >&2
-    exit 1
+    return 1
   fi
+}
+
+function _init_ssh_common_opts() {
+  SSH_COMMON_OPTS=(
+    -i "${SSH_KEY_FILE}"
+    -o IdentitiesOnly=yes
+    -o BatchMode=yes
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o ConnectTimeout=15
+    -o ServerAliveInterval=30
+  )
+}
+
+function ssh_master_cmd() {
+  local remote_cmd="$1"
+  _check_explicit_ssh_key || return 1
   if [[ -f "${SSH_KEY_FILE}" ]]; then
-    ensure_master_ip
-    ssh -i "${SSH_KEY_FILE}" \
-      -o BatchMode=yes \
-      -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null \
-      -o ConnectTimeout=15 \
-      -o ServerAliveInterval=30 \
-      "yarn@${MASTER_IP}" "$@"
+    ensure_master_ip || return 1
+    _init_ssh_common_opts
+    ssh "${SSH_COMMON_OPTS[@]}" "yarn@${MASTER_IP}" -- "${remote_cmd}"
   else
-    ensure_zone
+    ensure_zone || return 1
+    gcloud compute ssh --zone="${GCLOUD_ZONE}" --quiet "yarn@${MASTER_NAME}" --command="${remote_cmd}"
+  fi
+}
+
+function ssh_master_tunnel() {
+  _check_explicit_ssh_key || return 1
+  if [[ -f "${SSH_KEY_FILE}" ]]; then
+    ensure_master_ip || return 1
+    _init_ssh_common_opts
+    ssh "${SSH_COMMON_OPTS[@]}" "$@" "yarn@${MASTER_IP}"
+  else
+    ensure_zone || return 1
     gcloud compute ssh --zone="${GCLOUD_ZONE}" --quiet "yarn@${MASTER_NAME}" -- "$@"
   fi
 }
@@ -120,14 +169,16 @@ function ssh_master() {
 function wait_for_ssh() {
   local attempt
   for attempt in $(seq 1 12); do
-    if ssh_master "true"; then
+    if ssh_master_cmd "true"; then
       return 0
     fi
-    echo "Waiting for SSH readiness on ${MASTER_NAME} (attempt ${attempt}/12)..."
-    sleep 5
+    if [[ "${attempt}" -lt 12 ]]; then
+      echo "Waiting for SSH readiness on ${MASTER_NAME} (attempt ${attempt}/12)..." >&2
+      sleep 5
+    fi
   done
   echo "Error: Timed out waiting for SSH access to ${MASTER_NAME}." >&2
-  exit 1
+  return 1
 }
 
 # GCS properties
@@ -178,7 +229,7 @@ function get_leader() {
     application_ids[$i]=`echo $line | sed "s/ .*//"`
     application_masters[$i]=`echo $line | sed -E "s#.*(https?://)##" | sed "s/ .*//"`
     i=$((i+1))
-  done <<< $(ssh_master "yarn application -list" | grep "Apache Flink")
+  done <<< $(ssh_master_cmd "yarn application -list" | grep "Apache Flink")
 
   if [ $i != 1 ]; then
     echo "Multiple applications found. Make sure that only 1 application is running on the cluster."
@@ -197,18 +248,19 @@ function get_leader() {
 
 function start_job_server() {
   ensure_zone
-  ssh_master "sudo --user yarn docker run --detach --publish 8099:8099 --publish 8098:8098 --publish 8097:8097 ${JOB_SERVER_IMAGE} --flink-master=${YARN_APPLICATION_MASTER} --artifacts-dir=${ARTIFACTS_DIR}"
+  ssh_master_cmd "sudo --user yarn docker run --detach --publish 8099:8099 --publish 8098:8098 --publish 8097:8097 ${JOB_SERVER_IMAGE} --flink-master=${YARN_APPLICATION_MASTER} --artifacts-dir=${ARTIFACTS_DIR}"
 }
 
 function start_tunnel() {
   ensure_zone
   local job_server_config
-  job_server_config="$(ssh_master "curl -s \"http://$YARN_APPLICATION_MASTER/jobmanager/config\"")"
+  job_server_config="$(ssh_master_cmd "curl -s \"http://$YARN_APPLICATION_MASTER/jobmanager/config\"")"
   local key="jobmanager.rpc.port"
   local yarn_application_master_host=`echo $YARN_APPLICATION_MASTER | cut -d ":" -f1`
   local jobmanager_rpc_port=`echo $job_server_config | python -c "import sys, json; print([e['value'] for e in json.load(sys.stdin) if e['key'] == u'$key'][0])"`
 
   local ssh_args=(
+    -o ExitOnForwardFailure=yes
     -L "${FLINK_LOCAL_PORT}:${YARN_APPLICATION_MASTER}"
     -L "${jobmanager_rpc_port}:${yarn_application_master_host}:${jobmanager_rpc_port}"
   )
@@ -218,27 +270,35 @@ function start_tunnel() {
   ssh_args+=(-D 1080)
 
   if [[ "${DETACHED_MODE:-false}" == "true" ]]; then
-    ssh_master -Nf "${ssh_args[@]}" >/dev/null 2>&1
+    ssh_master_tunnel -Nf "${ssh_args[@]}" >/dev/null 2>&1
   else
-    ssh_master "${ssh_args[@]}"
+    ssh_master_tunnel "${ssh_args[@]}"
   fi
 }
 
 function create_cluster() {
-  ensure_ssh_key
-  local ssh_key_entry
-  ssh_key_entry="$(awk 'NF >= 2 {print $1 " " $2 " yarn"; exit}' "${SSH_KEY_FILE}.pub")"
-  if [[ ! "${ssh_key_entry}" =~ ^[A-Za-z0-9@._-]+[[:space:]][A-Za-z0-9+/=]+[[:space:]]yarn$ ]]; then
-    echo "Error: Invalid SSH public key in ${SSH_KEY_FILE}.pub." >&2
-    exit 1
+  validate_create_inputs
+  local tmp_key_dir=""
+  local pub_key_file
+  if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
+    pub_key_file="${FLINK_SSH_KEY_FILE}.pub"
+  else
+    # Generate into a fresh 0700 temp directory so a failed create (e.g.
+    # ALREADY_EXISTS) never overwrites an active cluster's private key.
+    tmp_key_dir="$(mktemp -d "${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}.tmp.XXXXXX")"
+    ssh-keygen -t ed25519 -N "" -C "yarn" -f "${tmp_key_dir}/id_ed25519" -q
+    chmod 600 "${tmp_key_dir}/id_ed25519"
+    pub_key_file="${tmp_key_dir}/id_ed25519.pub"
   fi
-  if [[ "${HARNESS_IMAGES_TO_PULL:=}" == *"|"* || "${JOB_SERVER_IMAGE:=}" == *"|"* ]]; then
-    echo "Error: HARNESS_IMAGES_TO_PULL and JOB_SERVER_IMAGE must not contain '|'." >&2
-    exit 1
+
+  local ssh_key_entry
+  if ! ssh_key_entry="$(parse_ssh_pubkey "${pub_key_file}")"; then
+    [[ -n "${tmp_key_dir}" ]] && rm -rf -- "${tmp_key_dir}"
+    return 1
   fi
 
   # Use the official flink-start-yarn-session flag so Dataproc's native component starts the session.
-  # Use '^|^' as the gcloud metadata delimiter because ssh-keys contains spaces and '='.
+  # Use '^|^' as the gcloud metadata entry delimiter instead of ',' to avoid conflicts with commas in values.
   local metadata="^|^flink-start-yarn-session=true"
 
   [[ -n "${HARNESS_IMAGES_TO_PULL}" ]] && metadata+="|beam-sdk-harness-images-to-pull=${HARNESS_IMAGES_TO_PULL}"
@@ -260,16 +320,40 @@ function create_cluster() {
   # This is why flink init action is invoked last.
   # TODO(11/22/2024) remove --worker-machine-type and --master-machine-type once N2 CPUs quota relaxed
   # Dataproc 2.1 uses n2-standard-2 by default but there is N2 CPUs=24 quota limit for this project
+  local create_rc=0
   gcloud dataproc clusters create $CLUSTER_NAME --enable-component-gateway --region=$GCLOUD_REGION --num-workers=$FLINK_NUM_WORKERS --public-ip-address \
   --master-machine-type=${master_machine_type} --worker-machine-type=${worker_machine_type} --metadata "${metadata}" \
   --image-version=$image_version --optional-components=FLINK,DOCKER \
   --initialization-actions="${BEAM_INIT}" \
-  --properties="${FLINK_PROPS}" --quiet
+  --properties="${FLINK_PROPS}" --quiet || create_rc=$?
+
+  if [[ "${create_rc}" -ne 0 ]]; then
+    [[ -n "${tmp_key_dir}" ]] && rm -rf -- "${tmp_key_dir}"
+    return "${create_rc}"
+  fi
+
+  if [[ -n "${tmp_key_dir}" ]]; then
+    if [[ -L "${GENERATED_SSH_KEY_DIR}" || ( -e "${GENERATED_SSH_KEY_DIR}" && ! -d "${GENERATED_SSH_KEY_DIR}" ) ]]; then
+      echo "Error: Refusing to overwrite symlink or non-directory SSH key path ${GENERATED_SSH_KEY_DIR}." >&2
+      rm -rf -- "${tmp_key_dir}"
+      return 1
+    fi
+    if [[ -d "${GENERATED_SSH_KEY_DIR}" ]]; then
+      if [[ ! -O "${GENERATED_SSH_KEY_DIR}" ]]; then
+        echo "Error: Refusing to replace SSH key directory ${GENERATED_SSH_KEY_DIR} not owned by current user." >&2
+        rm -rf -- "${tmp_key_dir}"
+        return 1
+      fi
+      rm -rf -- "${GENERATED_SSH_KEY_DIR}"
+    fi
+    mv "${tmp_key_dir}" "${GENERATED_SSH_KEY_DIR}"
+  fi
 }
 
 # Runs init actions for Docker, Portability framework (Beam) and Flink cluster
 # and opens an SSH tunnel to connect with Flink easily and run Beam jobs.
 function create() {
+  validate_create_inputs
   upload_init_actions
   create_cluster
   wait_for_ssh
@@ -280,6 +364,9 @@ function create() {
 
 # Connects to an existing Flink cluster and opens an SSH tunnel.
 function tunnel() {
+  if [[ -f "${SSH_KEY_FILE}" ]]; then
+    ensure_master_ip
+  fi
   get_leader
   start_tunnel
 }
@@ -307,7 +394,7 @@ function delete() {
   local rc=0
   gcloud dataproc clusters delete $CLUSTER_NAME --region=$GCLOUD_REGION --quiet || rc=$?
   gcloud storage rm --quiet "$BEAM_INIT" || true
-  if [[ -n "${CLUSTER_NAME}" ]]; then
+  if validate_cluster_name && [[ ! -L "${GENERATED_SSH_KEY_DIR}" && -d "${GENERATED_SSH_KEY_DIR}" && -O "${GENERATED_SSH_KEY_DIR}" ]]; then
     rm -rf -- "${GENERATED_SSH_KEY_DIR}" || true
   fi
   return "$rc"
