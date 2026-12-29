@@ -114,8 +114,8 @@ Run automatically on PRs. To run locally:
 ```
 
 ### Post-commit Tests
-Run after merge. Trigger phrases in PR comments start specific test suites.
-See [trigger phrase catalog](https://github.com/apache/beam/blob/master/.test-infra/jenkins/README.md).
+Run on a schedule against master. To run a specific suite on a PR, change its trigger file in `.github/trigger_files/`.
+See the [workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md) for the list of trigger files.
 
 ## Formatting
 

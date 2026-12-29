@@ -170,9 +170,9 @@ Execute:
     $ git fetch --all
     ```
 
-   Get or Update all the Go SDK dependencies:
+   Download the Go SDK dependencies:
     ```
-    $ go get -u ./...
+    $ go -C sdks mod download
     ```
 
 4. Check the environment was set up correctly.
@@ -186,7 +186,7 @@ Execute:
    **Option 2**: Run independent checks:
   - For **Go development**:
       ```
-      export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=ignore./gradlew :sdks:go:examples:wordCount
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT=ignore ./gradlew :sdks:go:examples:wordCount
       ```
   - For **Python development**:
       ```
@@ -232,8 +232,9 @@ Execute:
     ```
     retest this please
     ```
-Pull request template has a link to a [catalog of trigger phrases](https://github.com/apache/beam/blob/master/.test-infra/jenkins/README.md)
-that start various post-commit tests suites. Use these sparingly because post-commit tests consume shared development resources.
+You can also start a specific test suite by changing its trigger file in `.github/trigger_files/` as part of your PR.
+The [workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md) lists the trigger file for
+each suite. Use this sparingly for post-commit tests because they consume shared development resources.
 
 For detailed information about GitHub workflows, including how to trigger them
 manually and fix workflow issues, see the
