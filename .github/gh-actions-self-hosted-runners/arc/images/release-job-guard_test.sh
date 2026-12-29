@@ -484,19 +484,19 @@ pass_count=$((pass_count + 1))
 # 4. Verify Dockerfile and arc_deployment.tpl wire the ARC job-started.d drop-in
 #    hook (rather than pod-level ACTIONS_RUNNER_HOOK_JOB_STARTED, which ARC's
 #    /usr/bin/startup.sh unconditionally overwrites).
-if ! grep -Fq 'COPY release-job-guard.sh /opt/beam/release-job-guard.sh' "${DOCKERFILE}"; then
+if ! grep -Eq '^[[:space:]]*COPY release-job-guard\.sh /opt/beam/release-job-guard\.sh[[:space:]]*$' "${DOCKERFILE}"; then
   echo "FAIL: Dockerfile missing COPY for /opt/beam/release-job-guard.sh" >&2
   exit 1
 fi
-if ! grep -Fq 'COPY release-job-guard-hook.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard' "${DOCKERFILE}"; then
+if ! grep -Eq '^[[:space:]]*COPY release-job-guard-hook\.sh /etc/arc/hooks/job-started\.d/00-beam-release-job-guard[[:space:]]*$' "${DOCKERFILE}"; then
   echo "FAIL: Dockerfile missing COPY for /etc/arc/hooks/job-started.d/00-beam-release-job-guard" >&2
   exit 1
 fi
 if ! awk '
-  /^[[:space:]]*%\{\~ if enable_release_job_guard == true \~\}[[:space:]]*$/ { state = 1; next }
+  /^[[:space:]]*%\{~ if enable_release_job_guard == true ~\}[[:space:]]*$/ { state = 1; next }
   state == 1 && /^[[:space:]]*- name: BEAM_ENABLE_RELEASE_JOB_GUARD[[:space:]]*$/ { state = 2; next }
   state == 2 && /^[[:space:]]*value: "true"[[:space:]]*$/ { state = 3; next }
-  state == 3 && /^[[:space:]]*%\{\~ endif \~\}[[:space:]]*$/ { found = 1; state = 0; next }
+  state == 3 && /^[[:space:]]*%\{~ endif ~\}[[:space:]]*$/ { found = 1; state = 0; next }
   { state = 0 }
   END { exit(found ? 0 : 1) }
 ' "${ARC_TEMPLATE}"; then
