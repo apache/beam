@@ -426,7 +426,7 @@ impl SchemaOption {
 
 /// A value together with its schema type: the value of a [`SchemaOption`], or the argument
 /// of a logical type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,
     /// The value in the proto form, so that a value from another SDK round-trips unchanged.

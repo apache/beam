@@ -25,7 +25,6 @@
 mod error;
 mod proto;
 mod row;
-mod typed_value;
 mod types;
 
 pub use error::*;

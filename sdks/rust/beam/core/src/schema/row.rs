@@ -17,7 +17,6 @@
  * under the License.
  */
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -58,7 +57,7 @@ pub enum FieldValue {
 
 impl FieldValue {
     /// Returns the short Beam type label for this value variant.
-    pub(super) fn type_name(&self) -> &'static str {
+    fn type_name(&self) -> &'static str {
         match self {
             Self::Byte(_) => "BYTE",
             Self::Int16(_) => "INT16",
@@ -111,8 +110,8 @@ pub struct Row {
     values: Vec<Option<FieldValue>>,
 }
 
-// Checks Arc::ptr_eq before walking the schema, matching Row::get_row, RowBuilder::build,
-// and TypedValue::new (including schemas with NaN options).
+// Checks Arc::ptr_eq before walking the schema, matching check_value (including schemas with
+// NaN options).
 impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool {
         (Arc::ptr_eq(&self.schema, &other.schema) || self.schema == other.schema)
@@ -123,14 +122,37 @@ impl PartialEq for Row {
 impl Row {
     /// Creates a row from `schema` and `values` in schema order.
     ///
-    /// Checks only that `values.len()` matches `schema.num_fields()`. Use [`RowBuilder`] to
-    /// check field types and nullability.
+    /// Checks value count, field types, and nullability, including nested collections and row
+    /// schemas.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::ValueCountMismatch`] if `values.len()` differs from
-    /// `schema.num_fields()`.
+    /// - [`SchemaError::ValueCountMismatch`] if `values.len()` differs from
+    ///   `schema.num_fields()`.
+    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field or nested element holds null.
+    /// - [`SchemaError::TypeMismatch`] if a value does not match its schema field type,
+    ///   including nested collections and row schemas.
     pub fn new(schema: Arc<Schema>, values: Vec<Option<FieldValue>>) -> Result<Self, SchemaError> {
+        if values.len() != schema.num_fields() {
+            return Err(SchemaError::ValueCountMismatch {
+                expected: schema.num_fields(),
+                actual: values.len(),
+            });
+        }
+        for (field, value) in schema.fields.iter().zip(&values) {
+            check_field(field, value.as_ref())?;
+        }
+        Ok(Self { schema, values })
+    }
+
+    /// Creates a row from values already checked against `schema`.
+    ///
+    /// Checks only value count so crate-internal decoders and builders do not re-walk checked
+    /// values.
+    pub(crate) fn from_checked_values(
+        schema: Arc<Schema>,
+        values: Vec<Option<FieldValue>>,
+    ) -> Result<Self, SchemaError> {
         if values.len() != schema.num_fields() {
             return Err(SchemaError::ValueCountMismatch {
                 expected: schema.num_fields(),
@@ -140,9 +162,14 @@ impl Row {
         Ok(Self { schema, values })
     }
 
-    /// Starts a [`RowBuilder`] for `schema`.
-    pub fn builder(schema: Arc<Schema>) -> RowBuilder {
-        RowBuilder::new(schema)
+    /// Starts a [`PositionalRowBuilder`] for `schema`.
+    pub fn builder(schema: Arc<Schema>) -> PositionalRowBuilder {
+        PositionalRowBuilder::new(schema)
+    }
+
+    /// Starts a [`NamedRowBuilder`] for `schema`.
+    pub fn named_builder(schema: Arc<Schema>) -> NamedRowBuilder {
+        NamedRowBuilder::new(schema)
     }
 
     /// Returns the schema of this row.
@@ -180,13 +207,16 @@ impl Row {
         name: &str,
         expected: &str,
         matches_type: impl FnOnce(&TypeInfo) -> bool,
-        extract: impl FnOnce(&TypeInfo, &'a FieldValue) -> Option<T>,
+        extract: impl FnOnce(&'a FieldValue) -> Option<T>,
     ) -> Result<Option<T>, SchemaError> {
-        let index = self
+        let (field, slot) = self
             .schema
-            .field_index(name)
+            .fields
+            .iter()
+            .zip(&self.values)
+            .find(|(field, _)| field.name == name)
             .ok_or_else(|| SchemaError::FieldNotFound(name.to_string()))?;
-        let field_type = &self.schema.fields[index].field_type;
+        let field_type = &field.field_type;
         let underlying = underlying_type_info(field_type);
         if !matches_type(underlying) {
             return Err(SchemaError::TypeMismatch {
@@ -195,16 +225,14 @@ impl Row {
                 actual: field_type.to_string(),
             });
         }
-        match &self.values[index] {
-            Some(val) => {
-                extract(underlying, val)
-                    .map(Some)
-                    .ok_or_else(|| SchemaError::TypeMismatch {
-                        field: name.to_string(),
-                        expected: underlying.to_string(),
-                        actual: val.type_name().to_string(),
-                    })
-            }
+        match slot {
+            Some(val) => extract(val)
+                .map(Some)
+                .ok_or_else(|| SchemaError::TypeMismatch {
+                    field: name.to_string(),
+                    expected: underlying.to_string(),
+                    actual: val.type_name().to_string(),
+                }),
             None if field_type.nullable => Ok(None),
             None => Err(SchemaError::UnexpectedNull {
                 expected: format!("{field_type} (field '{name}')"),
@@ -218,7 +246,7 @@ impl Row {
             name,
             "STRING",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::String)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::String(s) => Some(s.as_str()),
                 _ => None,
             },
@@ -231,9 +259,9 @@ impl Row {
             name,
             "INT64 or INT32",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int64 | AtomicType::Int32)),
-            |t, v| match (t, v) {
-                (TypeInfo::Atomic(AtomicType::Int64), FieldValue::Int64(n)) => Some(*n),
-                (TypeInfo::Atomic(AtomicType::Int32), FieldValue::Int32(n)) => Some(i64::from(*n)),
+            |v| match v {
+                FieldValue::Int64(n) => Some(*n),
+                FieldValue::Int32(n) => Some(i64::from(*n)),
                 _ => None,
             },
         )
@@ -245,7 +273,7 @@ impl Row {
             name,
             "INT32",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int32)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Int32(n) => Some(*n),
                 _ => None,
             },
@@ -258,7 +286,7 @@ impl Row {
             name,
             "INT16",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Int16)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Int16(n) => Some(*n),
                 _ => None,
             },
@@ -271,7 +299,7 @@ impl Row {
             name,
             "BYTE",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Byte)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Byte(n) => Some(*n),
                 _ => None,
             },
@@ -284,9 +312,9 @@ impl Row {
             name,
             "DOUBLE or FLOAT",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Double | AtomicType::Float)),
-            |t, v| match (t, v) {
-                (TypeInfo::Atomic(AtomicType::Double), FieldValue::Double(n)) => Some(*n),
-                (TypeInfo::Atomic(AtomicType::Float), FieldValue::Float(n)) => Some(f64::from(*n)),
+            |v| match v {
+                FieldValue::Double(n) => Some(*n),
+                FieldValue::Float(n) => Some(f64::from(*n)),
                 _ => None,
             },
         )
@@ -298,7 +326,7 @@ impl Row {
             name,
             "FLOAT",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Float)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Float(n) => Some(*n),
                 _ => None,
             },
@@ -311,7 +339,7 @@ impl Row {
             name,
             "BOOLEAN",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Boolean)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Boolean(b) => Some(*b),
                 _ => None,
             },
@@ -324,7 +352,7 @@ impl Row {
             name,
             "BYTES",
             |t| matches!(t, TypeInfo::Atomic(AtomicType::Bytes)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Bytes(b) => Some(b.as_slice()),
                 _ => None,
             },
@@ -337,12 +365,8 @@ impl Row {
             name,
             "ROW",
             |t| matches!(t, TypeInfo::Row(_)),
-            |t, v| match (t, v) {
-                (TypeInfo::Row(schema), FieldValue::Row(r))
-                    if Arc::ptr_eq(r.schema(), schema) || r.schema() == schema =>
-                {
-                    Some(r)
-                }
+            |v| match v {
+                FieldValue::Row(r) => Some(r),
                 _ => None,
             },
         )
@@ -354,20 +378,20 @@ impl Row {
             name,
             "ARRAY or ITERABLE",
             |t| matches!(t, TypeInfo::Array(_) | TypeInfo::Iterable(_)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Array(items) => Some(items.as_slice()),
                 _ => None,
             },
         )
     }
 
-    /// Reads the entries of a `MAP` field value in row order.
+    /// Reads the entries of a `MAP` field value in entry order.
     pub fn get_map(&self, name: &str) -> Result<Option<&[MapEntry]>, SchemaError> {
         self.get_typed(
             name,
             "MAP",
             |t| matches!(t, TypeInfo::Map(_, _)),
-            |_, v| match v {
+            |v| match v {
                 FieldValue::Map(entries) => Some(entries.as_slice()),
                 _ => None,
             },
@@ -383,107 +407,144 @@ fn underlying_type_info(mut field_type: &FieldType) -> &TypeInfo {
     &field_type.type_info
 }
 
-/// Builds a [`Row`] from values in schema order, or from values by field name.
+/// Builds a [`Row`] from values in schema order.
 ///
-/// Use one form for each row: [`build`](Self::build) rejects a builder that mixes them. An
-/// empty builder builds in positional mode.
+/// Each setter checks bounds, nullability, and value types on push and keeps the first error
+/// for [`build`](Self::build).
 #[derive(Debug)]
-pub struct RowBuilder {
+#[must_use = "call build() to finish the row"]
+pub struct PositionalRowBuilder {
     schema: Arc<Schema>,
-    values: BuilderValues,
+    values: Result<Vec<Option<FieldValue>>, SchemaError>,
 }
 
-/// The values that a [`RowBuilder`] collects.
-#[derive(Debug)]
-enum BuilderValues {
-    /// Values in schema order. A new builder starts empty in this state.
-    Positional(Vec<Option<FieldValue>>),
-    Named(HashMap<String, Option<FieldValue>>),
-    /// The builder got both positional and named values.
-    Mixed,
-}
-
-impl RowBuilder {
-    /// Creates an empty row builder for `schema`.
+impl PositionalRowBuilder {
+    /// Creates an empty positional row builder for `schema`.
     pub fn new(schema: Arc<Schema>) -> Self {
+        let values = Vec::with_capacity(schema.num_fields());
         Self {
             schema,
-            values: BuilderValues::Positional(Vec::new()),
+            values: Ok(values),
         }
     }
 
     fn push(mut self, value: Option<FieldValue>) -> Self {
-        self.values = match self.values {
-            BuilderValues::Positional(mut values) => {
-                values.push(value);
-                BuilderValues::Positional(values)
+        if let Ok(values) = &mut self.values {
+            let index = values.len();
+            if let Some(field) = self.schema.fields.get(index) {
+                match check_field(field, value.as_ref()) {
+                    Ok(()) => values.push(value),
+                    Err(err) => self.values = Err(err),
+                }
+            } else {
+                self.values = Err(SchemaError::ValueCountMismatch {
+                    expected: self.schema.num_fields(),
+                    actual: index + 1,
+                });
             }
-            BuilderValues::Named(_) | BuilderValues::Mixed => BuilderValues::Mixed,
-        };
+        }
         self
     }
 
-    /// Appends a field value. Positional values follow the schema order.
+    /// Appends a field value in schema order.
     pub fn with_value(self, value: impl Into<FieldValue>) -> Self {
         self.push(Some(value.into()))
     }
 
-    /// Appends a null field value.
+    /// Appends a null field value in schema order.
     pub fn with_null(self) -> Self {
         self.push(None)
     }
 
-    /// Sets a field by name. A field with no named value is null.
-    pub fn with_named(
-        mut self,
-        name: impl Into<String>,
-        value: Option<impl Into<FieldValue>>,
-    ) -> Self {
-        let mut named = match self.values {
-            BuilderValues::Positional(values) if values.is_empty() => HashMap::new(),
-            BuilderValues::Named(named) => named,
-            BuilderValues::Positional(_) | BuilderValues::Mixed => {
-                self.values = BuilderValues::Mixed;
-                return self;
-            }
-        };
-        named.insert(name.into(), value.map(Into::into));
-        self.values = BuilderValues::Named(named);
-        self
-    }
-
-    /// Builds the row after checking field count, names, nullability, and value types.
+    /// Finishes the row after checking that every schema field has a value.
     ///
     /// # Errors
     ///
-    /// - [`SchemaError::MixedRowBuilder`] if the builder mixes positional and named setters.
-    /// - [`SchemaError::FieldNotFound`] if a named value does not exist in the schema.
-    /// - [`SchemaError::ValueCountMismatch`] if the positional count differs from the schema.
-    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field or nested element holds null,
-    ///   or a non-nullable field has no named value.
-    /// - [`SchemaError::TypeMismatch`] if a value does not match its schema field type,
-    ///   including nested collections and rows.
+    /// - [`SchemaError::ValueCountMismatch`] if the pushed value count differs from the schema
+    ///   field count.
+    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field or nested element receives null.
+    /// - [`SchemaError::TypeMismatch`] if a value does not match its schema field type, including
+    ///   nested collections and row schemas.
     pub fn build(self) -> Result<Row, SchemaError> {
-        let Self { schema, values } = self;
-        match values {
-            BuilderValues::Positional(values) => {
-                if values.len() != schema.num_fields() {
-                    return Err(SchemaError::ValueCountMismatch {
-                        expected: schema.num_fields(),
-                        actual: values.len(),
-                    });
-                }
-                for (field, value) in schema.fields.iter().zip(&values) {
-                    check_field(field, value.as_ref())?;
-                }
-                Row::new(schema, values)
-            }
-            BuilderValues::Named(named) => {
-                let values = named_values(&schema, named)?;
-                Row::new(schema, values)
-            }
-            BuilderValues::Mixed => Err(SchemaError::MixedRowBuilder),
+        Row::from_checked_values(self.schema, self.values?)
+    }
+}
+
+/// Builds a [`Row`] from values keyed by field name.
+///
+/// Each setter checks field names, nullability, and value types on call and keeps the first
+/// error for [`build`](Self::build). Omitted nullable fields default to null.
+#[derive(Debug)]
+#[must_use = "call build() to finish the row"]
+pub struct NamedRowBuilder {
+    schema: Arc<Schema>,
+    values: Result<Vec<Option<FieldValue>>, SchemaError>,
+}
+
+impl NamedRowBuilder {
+    /// Creates an empty named row builder for `schema`.
+    pub fn new(schema: Arc<Schema>) -> Self {
+        let values = vec![None; schema.num_fields()];
+        Self {
+            schema,
+            values: Ok(values),
         }
+    }
+
+    fn set(mut self, name: &str, value: Option<FieldValue>) -> Self {
+        if let Ok(values) = &mut self.values {
+            let Some((field, slot)) = self
+                .schema
+                .fields
+                .iter()
+                .zip(values.iter_mut())
+                .find(|(field, _)| field.name == name)
+            else {
+                self.values = Err(SchemaError::FieldNotFound(name.to_string()));
+                return self;
+            };
+            match check_field(field, value.as_ref()) {
+                Ok(()) => *slot = value,
+                Err(err) => self.values = Err(err),
+            }
+        }
+        self
+    }
+
+    /// Sets the field named `name` to `value`.
+    pub fn with_field(self, name: &str, value: impl Into<FieldValue>) -> Self {
+        self.set(name, Some(value.into()))
+    }
+
+    /// Sets the field named `name` to null.
+    pub fn with_null(self, name: &str) -> Self {
+        self.set(name, None)
+    }
+
+    /// Sets the field named `name` to `value`, or null when `value` is `None`.
+    pub fn with_optional_field(self, name: &str, value: Option<impl Into<FieldValue>>) -> Self {
+        self.set(name, value.map(Into::into))
+    }
+
+    /// Finishes the row after checking that every non-nullable field has a value.
+    ///
+    /// # Errors
+    ///
+    /// - [`SchemaError::FieldNotFound`] if a field name does not exist in the schema.
+    /// - [`SchemaError::UnexpectedNull`] if a non-nullable field or nested element receives null,
+    ///   or a non-nullable field has no value.
+    /// - [`SchemaError::TypeMismatch`] if a value does not match its schema field type, including
+    ///   nested collections and row schemas.
+    pub fn build(self) -> Result<Row, SchemaError> {
+        let values = self.values?;
+        for (field, value) in self.schema.fields.iter().zip(&values) {
+            if value.is_none() && !field.field_type.nullable {
+                return Err(SchemaError::UnexpectedNull {
+                    expected: format!("{} (field '{}')", field.field_type, field.name),
+                });
+            }
+        }
+        Row::from_checked_values(self.schema, values)
     }
 }
 
@@ -497,7 +558,7 @@ fn check_nullable_value(
     value: Option<&FieldValue>,
 ) -> Result<(), SchemaError> {
     match value {
-        Some(value) => check_value(field_name, field_type, value),
+        Some(val) => check_value(field_name, field_type, val),
         None if field_type.nullable => Ok(()),
         None => Err(SchemaError::UnexpectedNull {
             expected: format!("{field_type} (field '{field_name}')"),
@@ -538,11 +599,7 @@ fn check_value(
         },
         TypeInfo::Row(schema) => match value {
             FieldValue::Row(row) if Arc::ptr_eq(row.schema(), schema) || row.schema() == schema => {
-                schema
-                    .fields
-                    .iter()
-                    .zip(row.values())
-                    .try_for_each(|(field, val)| check_field(field, val.as_ref()))
+                Ok(())
             }
             _ => Err(mismatch()),
         },
@@ -562,30 +619,6 @@ fn atomic_matches(atomic: AtomicType, value: &FieldValue) -> bool {
         AtomicType::Boolean => matches!(value, FieldValue::Boolean(_)),
         AtomicType::Bytes => matches!(value, FieldValue::Bytes(_)),
     }
-}
-
-/// Orders named values by schema fields, rejecting unknown names first.
-fn named_values(
-    schema: &Schema,
-    mut named: HashMap<String, Option<FieldValue>>,
-) -> Result<Vec<Option<FieldValue>>, SchemaError> {
-    // Check unknown names before missing fields so typos report FieldNotFound deterministically.
-    if let Some(unknown) = named
-        .keys()
-        .filter(|name| schema.field_index(name).is_none())
-        .min()
-    {
-        return Err(SchemaError::FieldNotFound(unknown.clone()));
-    }
-    schema
-        .fields
-        .iter()
-        .map(|field| {
-            let value = named.remove(&field.name).flatten();
-            check_field(field, value.as_ref())?;
-            Ok(value)
-        })
-        .collect()
 }
 
 impl From<String> for FieldValue {

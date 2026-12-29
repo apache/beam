@@ -63,6 +63,29 @@ fn row_new_rejects_too_few_and_too_many_values() {
 }
 
 #[test]
+fn row_new_checks_field_types_and_nullability() {
+    let schema = id_and_name();
+    assert_eq!(
+        Row::new(
+            Arc::clone(&schema),
+            vec![Some(FieldValue::from("bad")), None]
+        ),
+        Err(type_mismatch("id", "INT64", "STRING"))
+    );
+    assert_eq!(
+        Row::new(
+            Arc::clone(&schema),
+            vec![Some(FieldValue::Int64(1)), Some(FieldValue::Int32(2))]
+        ),
+        Err(type_mismatch("name", "STRING?", "INT32"))
+    );
+    assert_eq!(
+        Row::new(schema, vec![None, None]),
+        Err(unexpected_null("INT64 (field 'id')"))
+    );
+}
+
+#[test]
 fn typed_getters_read_all_supported_field_types() {
     let inner_schema = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
     let inner_row = Row::builder(Arc::clone(&inner_schema))
@@ -251,6 +274,18 @@ fn typed_getters_reject_unknown_field_and_mismatched_values() {
         Err(type_mismatch("text", "INT64 or INT32", "STRING"))
     );
     assert_eq!(
+        row.get_bool("text"),
+        Err(type_mismatch("text", "BOOLEAN", "STRING"))
+    );
+    assert_eq!(
+        row.get_bytes("text"),
+        Err(type_mismatch("text", "BYTES", "STRING"))
+    );
+    assert_eq!(
+        row.get_row("text"),
+        Err(type_mismatch("text", "ROW", "STRING"))
+    );
+    assert_eq!(
         row.get_array("map"),
         Err(type_mismatch(
             "map",
@@ -261,7 +296,7 @@ fn typed_getters_reject_unknown_field_and_mismatched_values() {
 }
 
 #[test]
-fn typed_getters_check_schema_type_even_when_slot_holds_some() {
+fn typed_getters_read_logical_field_through_representation_type() {
     let logical_ts = FieldType::logical(
         "beam:logical_type:millis_instant:v1",
         Vec::new(),
@@ -273,137 +308,25 @@ fn typed_getters_check_schema_type_even_when_slot_holds_some() {
             .field("ts", logical_ts)
             .build(),
     );
-    let mismatched = Row::new(
-        Arc::clone(&schema),
-        vec![
-            Some(FieldValue::from("oops")),
-            Some(FieldValue::Int64(1_000)),
-        ],
-    )
-    .expect("Row::new checks count only");
+    let row = Row::builder(schema)
+        .with_value(42i64)
+        .with_value(1_000i64)
+        .build()
+        .expect("row builds");
+
+    assert_eq!(row.get_i64("ts"), Ok(Some(1_000)));
     assert_eq!(
-        mismatched.get_string("id"),
-        Err(type_mismatch("id", "STRING", "INT64?"))
-    );
-    assert_eq!(
-        mismatched.get_i64("id"),
-        Err(type_mismatch("id", "INT64", "STRING"))
-    );
-    assert_eq!(mismatched.get_i64("ts"), Ok(Some(1_000)));
-    assert_eq!(
-        mismatched.get_string("ts"),
+        row.get_string("ts"),
         Err(type_mismatch(
             "ts",
             "STRING",
             "LOGICAL<beam:logical_type:millis_instant:v1>"
         ))
     );
-
-    let narrowed_int = Row::new(
-        schema,
-        vec![Some(FieldValue::Int32(42)), Some(FieldValue::Int64(0))],
-    )
-    .expect("Row::new checks count only");
     assert_eq!(
-        narrowed_int.get_i32("id"),
+        row.get_i32("id"),
         Err(type_mismatch("id", "INT32", "INT64?"))
     );
-}
-
-#[test]
-fn widening_getters_reject_cross_mismatched_schema_and_value_variants() {
-    let schema = Arc::new(
-        Schema::builder()
-            .field("i32_col", FieldType::int32())
-            .field("i64_col", FieldType::int64())
-            .field("f32_col", FieldType::float())
-            .field("f64_col", FieldType::double())
-            .build(),
-    );
-    let swapped = Row::new(
-        schema,
-        vec![
-            Some(FieldValue::Int64(i64::MAX)),
-            Some(FieldValue::Int32(7)),
-            Some(FieldValue::Double(1e300)),
-            Some(FieldValue::Float(1.5)),
-        ],
-    )
-    .expect("Row::new checks count only");
-    assert_eq!(
-        swapped.get_i64("i32_col"),
-        Err(type_mismatch("i32_col", "INT32", "INT64"))
-    );
-    assert_eq!(
-        swapped.get_i64("i64_col"),
-        Err(type_mismatch("i64_col", "INT64", "INT32"))
-    );
-    assert_eq!(
-        swapped.get_f64("f32_col"),
-        Err(type_mismatch("f32_col", "FLOAT", "DOUBLE"))
-    );
-    assert_eq!(
-        swapped.get_f64("f64_col"),
-        Err(type_mismatch("f64_col", "DOUBLE", "FLOAT"))
-    );
-}
-
-#[test]
-fn typed_getters_reject_null_in_non_nullable_field_from_row_new() {
-    let corrupt = Row::new(id_and_name(), vec![None, None]).expect("Row::new checks count only");
-    assert_eq!(
-        corrupt.get_i64("id"),
-        Err(unexpected_null("INT64 (field 'id')"))
-    );
-    assert_eq!(corrupt.get_string("name"), Ok(None));
-}
-
-#[test]
-fn get_row_checks_nested_schema_by_pointer_and_structural_equality() {
-    let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
-    let outer = Arc::new(
-        Schema::builder()
-            .field("child", FieldType::row(Arc::clone(&inner)))
-            .build(),
-    );
-
-    let equal_child = Row::builder(Arc::new((*inner).clone()))
-        .with_value(7i32)
-        .build()
-        .expect("equal child");
-    let ok_outer = Row::new(
-        Arc::clone(&outer),
-        vec![Some(FieldValue::Row(equal_child.clone()))],
-    )
-    .expect("Row::new");
-    assert_eq!(ok_outer.get_row("child"), Ok(Some(&equal_child)));
-
-    let other = Arc::new(Schema::builder().field("y", FieldType::string()).build());
-    let wrong_child = Row::builder(other).with_value("bad").build().expect("row");
-    let bad_outer = Row::new(outer, vec![Some(FieldValue::Row(wrong_child))]).expect("Row::new");
-    assert_eq!(
-        bad_outer.get_row("child"),
-        Err(type_mismatch(
-            "child",
-            &FieldType::row(inner).type_info.to_string(),
-            "ROW"
-        ))
-    );
-
-    let nan_inner = nan_option_schema();
-    let nan_outer = Arc::new(
-        Schema::builder()
-            .field("child", FieldType::row(Arc::clone(&nan_inner)))
-            .build(),
-    );
-    let nan_child = Row::builder(nan_inner)
-        .with_value(9i64)
-        .build()
-        .expect("row");
-    let nan_row =
-        Row::new(nan_outer, vec![Some(FieldValue::Row(nan_child.clone()))]).expect("Row::new");
-    assert_eq!(nan_row, nan_row);
-    assert_eq!(nan_row.get_row("child"), Ok(Some(&nan_child)));
 }
 
 #[test]
