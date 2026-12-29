@@ -51,7 +51,7 @@ public class FileSystemUtils {
           dst.append("[^/]");
           break;
         case '[':
-          i = appendCharacterClass(dst, src, i - 1);
+          i = appendCharacterClass(dst, src, i - 1, globExp);
           break;
         case '.':
         case '+':
@@ -76,7 +76,8 @@ public class FileSystemUtils {
     return dst.toString();
   }
 
-  private static int appendCharacterClass(StringBuilder dst, char[] src, int openingBracket) {
+  private static int appendCharacterClass(
+      StringBuilder dst, char[] src, int openingBracket, String globExp) {
     int classStart = openingBracket + 1;
     boolean negated = classStart < src.length && src[classStart] == '!';
     if (negated) {
@@ -90,22 +91,17 @@ public class FileSystemUtils {
     int contentStart = leadingCloseBracket ? classStart + 1 : classStart;
     int closingBracket = findClosingBracket(src, contentStart);
     if (closingBracket < 0 || (closingBracket == contentStart && !leadingCloseBracket)) {
-      throw new PatternSyntaxException("Invalid character class", new String(src), openingBracket);
+      throw new PatternSyntaxException(
+          "Invalid character class", globExp, originalIndex(globExp, openingBracket));
     }
 
     char[] classCharacters = new char[closingBracket - classStart];
-    boolean[] escapedCharacters = new boolean[classCharacters.length];
     int characterCount = 0;
     if (leadingCloseBracket) {
       classCharacters[characterCount++] = ']';
     }
     for (int i = contentStart; i < closingBracket; i++) {
-      if (src[i] == '\\') {
-        classCharacters[characterCount] = src[++i];
-        escapedCharacters[characterCount++] = true;
-      } else {
-        classCharacters[characterCount++] = src[i];
-      }
+      classCharacters[characterCount++] = src[i];
     }
 
     dst.append("[[^/]&&[");
@@ -114,8 +110,7 @@ public class FileSystemUtils {
     }
     for (int i = 0; i < characterCount; i++) {
       char classCharacter = classCharacters[i];
-      boolean rangeHyphen =
-          classCharacter == '-' && !escapedCharacters[i] && i > 0 && i < characterCount - 1;
+      boolean rangeHyphen = classCharacter == '-' && i > 0 && i < characterCount - 1;
       if (classCharacter == '\\'
           || classCharacter == '['
           || classCharacter == ']'
@@ -132,13 +127,35 @@ public class FileSystemUtils {
 
   private static int findClosingBracket(char[] src, int start) {
     for (int i = start; i < src.length; i++) {
-      if (src[i] == '\\') {
-        i++;
-      } else if (src[i] == ']') {
+      if (src[i] == ']') {
         return i;
       }
     }
     return -1;
+  }
+
+  private static int originalIndex(String globExp, int normalizedIndex) {
+    int originalPosition = 0;
+    int normalizedPosition = 0;
+    while (originalPosition < globExp.length()) {
+      if (globExp.startsWith("**/*", originalPosition)) {
+        if (normalizedPosition == normalizedIndex) {
+          return originalPosition;
+        }
+        if (normalizedPosition + 1 == normalizedIndex) {
+          return originalPosition + 1;
+        }
+        originalPosition += 4;
+        normalizedPosition += 2;
+      } else {
+        if (normalizedPosition == normalizedIndex) {
+          return originalPosition;
+        }
+        originalPosition++;
+        normalizedPosition++;
+      }
+    }
+    return originalPosition;
   }
 
   private static int doubleSlashes(StringBuilder dst, char[] src, int i) {

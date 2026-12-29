@@ -213,7 +213,7 @@ public class GcsFileSystemTest {
             createStorageObject("gs://testbucket/testdirectory/*literal.txt", 1L),
             createStorageObject("gs://testbucket/testdirectory/aliteral.txt", 1L),
             createStorageObject("gs://testbucket/testdirectory/otherliteral.txt", 1L)));
-    when(mockGcsUtil.listObjects(eq("testbucket"), anyString(), isNull(String.class)))
+    when(mockGcsUtil.listObjects(eq("testbucket"), eq("testdirectory/"), isNull(String.class)))
         .thenReturn(modelObjects);
 
     List<MatchResult> matchResults =

@@ -89,6 +89,27 @@ public class FileSystemUtilsTest {
     String escapedLetter = wildcardToRegexp("[\\d]literal.txt");
     assertTrue("dliteral.txt".matches(escapedLetter));
     assertFalse("5literal.txt".matches(escapedLetter));
+    assertTrue("\\literal.txt".matches(escapedLetter));
+
+    String literalBackslash = wildcardToRegexp("[\\]literal.txt");
+    assertTrue("\\literal.txt".matches(literalBackslash));
+
+    String letterOrBackslash = wildcardToRegexp("[a\\]literal.txt");
+    assertTrue("aliteral.txt".matches(letterOrBackslash));
+    assertTrue("\\literal.txt".matches(letterOrBackslash));
+
+    String adjacentClasses = wildcardToRegexp("[*][?]literal.txt");
+    assertTrue("*?literal.txt".matches(adjacentClasses));
+    assertFalse("a?literal.txt".matches(adjacentClasses));
+
+    String trailingHyphen = wildcardToRegexp("[a-]literal.txt");
+    assertTrue("aliteral.txt".matches(trailingHyphen));
+    assertTrue("-literal.txt".matches(trailingHyphen));
+    assertFalse("bliteral.txt".matches(trailingHyphen));
+
+    String singleHyphen = wildcardToRegexp("[-]literal.txt");
+    assertTrue("-literal.txt".matches(singleHyphen));
+    assertFalse("aliteral.txt".matches(singleHyphen));
 
     String leadingBracket = wildcardToRegexp("[[]literal.txt");
     assertTrue("[literal.txt".matches(leadingBracket));
@@ -114,5 +135,17 @@ public class FileSystemUtilsTest {
   public void testEmptyGlobCharacterClassesAreRejected() {
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[]"));
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!]"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("["));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[abc"));
+  }
+
+  @Test
+  public void testInvalidClassReportsOriginalPatternAndIndex() {
+    PatternSyntaxException exception =
+        assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("**/*/foo["));
+
+    assertEquals("**/*/foo[", exception.getPattern());
+    assertEquals(8, exception.getIndex());
   }
 }
