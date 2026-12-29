@@ -451,7 +451,7 @@ public class IcebergEncryptionTest implements Serializable {
     return writeDataFileWithIceberg(table, ImmutableList.copyOf(records));
   }
 
-  private static DataFile writeDataFileWithIceberg(Table table, List<Record> records)
+  public static DataFile writeDataFileWithIceberg(Table table, List<Record> records)
       throws IOException {
     OutputFileFactory fileFactory =
         OutputFileFactory.builderFor(table, 1, 1).format(FileFormat.PARQUET).build();
@@ -546,7 +546,7 @@ public class IcebergEncryptionTest implements Serializable {
    * <p>The footer is unreadable without a key, and reading it with the key from {@code
    * key_metadata} reports an encrypted footer.
    */
-  private static void assertDataFileIsEncrypted(Table table, ContentFile<?> dataFile)
+  public static void assertDataFileIsEncrypted(Table table, ContentFile<?> dataFile)
       throws IOException {
     assertThrows(
         "data file " + dataFile.location() + " is readable without a key",

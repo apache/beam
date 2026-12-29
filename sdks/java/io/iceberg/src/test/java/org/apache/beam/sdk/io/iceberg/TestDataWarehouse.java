@@ -242,16 +242,14 @@ public class TestDataWarehouse extends ExternalResource {
             .mapToInt(Types.NestedField::fieldId)
             .sorted()
             .toArray();
+    String path = table.locationProvider().newDataLocation(filename);
     EqualityDeleteWriter<Record> writer =
         new GenericFileWriterFactory.Builder(table)
             .equalityFieldIds(fieldIds)
             .equalityDeleteRowSchema(deleteSchema)
             .build()
             .newEqualityDeleteWriter(
-                EncryptedFiles.plainAsEncryptedOutput(
-                    table.io().newOutputFile(table.locationProvider().newDataLocation(filename))),
-                spec,
-                partition);
+                table.encryption().encrypt(table.io().newOutputFile(path)), spec, partition);
     try (EqualityDeleteWriter<Record> closing = writer) {
       closing.write(deletes);
     }

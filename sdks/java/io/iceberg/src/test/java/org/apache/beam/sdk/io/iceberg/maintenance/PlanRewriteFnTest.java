@@ -28,9 +28,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.primitives.Ints;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,7 +51,6 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.RewriteDataFiles;
@@ -80,10 +77,8 @@ public class PlanRewriteFnTest {
   private static final long MIB = 1024L * 1024;
   private static final Pattern RUN_ID =
       Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
-  private static final ByteBuffer KEY_METADATA = ByteBuffer.wrap(new byte[] {1, 2, 3, 4});
   private static final Map<String, String> REWRITE_ALL =
       ImmutableMap.of(SizeBasedFileRewritePlanner.REWRITE_ALL, "true");
-  private static final Schema ID_SCHEMA = SCHEMA.select("id");
   private static final String UNSUPPORTED =
       "this version of RewriteDataFilesAction doesn't support ";
   private static final String FILTER_HINT =
@@ -183,13 +178,6 @@ public class PlanRewriteFnTest {
     }
   }
 
-  private DataFile encrypted(DataFile file) {
-    return DataFiles.builder(PartitionSpec.unpartitioned())
-        .copy(file)
-        .withEncryptionKeyMetadata(KEY_METADATA)
-        .build();
-  }
-
   /** How refusal messages spell a format: ORC and Avro. */
   private static String spelling(FileFormat format) {
     return format == FileFormat.AVRO ? "Avro" : format.name();
@@ -265,59 +253,8 @@ public class PlanRewriteFnTest {
                               TableProperties.ENCRYPTION_TABLE_KEY,
                               "k")),
                       file(name + ".parquet"));
-                  return ImmutableList.of(UNSUPPORTED + "encrypted tables");
-                }),
-            new Refusal(
-                "encrypted_data_file",
-                UnsupportedOperationException.class,
-                name -> {
-                  DataFile file = encrypted(file(name + ".parquet"));
-                  append(createTable(name, 2), file);
-                  return ImmutableList.of(file.location(), "encrypted", FILTER_HINT);
-                }),
-            new Refusal(
-                "encrypted_delete_file",
-                UnsupportedOperationException.class,
-                name -> {
-                  Table table = createTable(name, 2);
-                  append(table, file(name + ".parquet"));
-                  DeleteFile deletes =
-                      warehouse.writeEqualityDeletes(
-                          table,
-                          name + "-deletes.parquet",
-                          ID_SCHEMA,
-                          null,
-                          ImmutableList.of(
-                              TestFixtures.createRecord(ID_SCHEMA, ImmutableMap.of("id", 1L))));
-                  table
-                      .newRowDelta()
-                      .addDeletes(
-                          FileMetadata.deleteFileBuilder(table.spec())
-                              .copy(deletes)
-                              // copy() leaves out the equality field ids
-                              .ofEqualityDeletes(Ints.toArray(deletes.equalityFieldIds()))
-                              .withEncryptionKeyMetadata(KEY_METADATA)
-                              .build())
-                      .commit();
-                  return ImmutableList.of(deletes.location(), "encrypted", FILTER_HINT);
-                }),
-            new Refusal(
-                "encrypted_dv",
-                UnsupportedOperationException.class,
-                name -> {
-                  Table table = createTable(name, 3);
-                  DataFile file = file(name + ".parquet");
-                  append(table, file);
-                  DeleteFile dv = warehouse.writeDeletionVector(table, file, 0L);
-                  table
-                      .newRowDelta()
-                      .addDeletes(
-                          FileMetadata.deleteFileBuilder(table.spec())
-                              .copy(dv)
-                              .withEncryptionKeyMetadata(KEY_METADATA)
-                              .build())
-                      .commit();
-                  return ImmutableList.of(dv.location(), "encrypted", FILTER_HINT);
+                  return ImmutableList.of(
+                      "the table is encrypted, but its catalog doesn't set up encryption");
                 }),
             formatTableRefusal("orc_table", FileFormat.ORC),
             formatFileRefusal("orc_data_file", FileFormat.ORC),

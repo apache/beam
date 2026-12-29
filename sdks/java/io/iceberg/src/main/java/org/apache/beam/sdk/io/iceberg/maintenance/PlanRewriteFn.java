@@ -19,6 +19,7 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -65,6 +66,7 @@ import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
+import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.TypeUtil;
@@ -173,7 +175,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     long startingSnapshotId = start.snapshotId();
 
     validate(prefix, copy);
-    Map<String, String> summary = start.summary();
+    // summary() returns null for a snapshot saved without one
+    Map<String, String> summary =
+        MoreObjects.firstNonNull(start.summary(), ImmutableMap.<String, String>of());
     LOG.info(
         "{}planning from snapshot {}, which has {} data files and {} delete files",
         prefix,
@@ -309,7 +313,8 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
 
   /**
    * Refuses a table this version can't rewrite: format version 1, a format version newer than
-   * maintenance supports, encryption, or an ORC or Avro write format. None of these needs a plan.
+   * maintenance supports, encryption that the catalog doesn't set up, or an ORC or Avro write
+   * format. None of these needs a plan.
    */
   private static void validate(String prefix, Table table) {
     if (TableUtil.formatVersion(table) == 1) {
@@ -318,9 +323,10 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
               + "this version of RewriteDataFilesAction doesn't support format version 1 tables.");
     }
     MaintenanceChecks.checkFormatVersionSupported(table, "rewrite data files");
-    if (table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)) {
+    if (table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
+        && table.encryption() instanceof PlaintextEncryptionManager) {
       throw new UnsupportedOperationException(
-          prefix + "this version of RewriteDataFilesAction doesn't support encrypted tables.");
+          prefix + "the table is encrypted, but its catalog doesn't set up encryption.");
     }
     FileFormat writeFormat =
         FileFormat.fromString(
@@ -339,9 +345,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
 
   /**
    * Refuses a plan this version can't rewrite: a file group that may move rows to another
-   * partition, an encrypted, ORC or Avro data or delete file, a data file the plan holds twice, or
-   * an equality delete on a field that no schema of the table holds as a top-level column. Returns
-   * whether any planned task has an equality delete.
+   * partition, an ORC or Avro data or delete file, a data file the plan holds twice, or an equality
+   * delete on a field that no schema of the table holds as a top-level column. Returns whether any
+   * planned task has an equality delete.
    */
   private static boolean validatePlan(
       String prefix,
@@ -410,15 +416,6 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   }
 
   private static void checkFile(String prefix, String kind, ContentFile<?> file) {
-    if (file.keyMetadata() != null) {
-      throw new UnsupportedOperationException(
-          prefix
-              + kind
-              + " "
-              + file.location()
-              + " is encrypted, which this version of RewriteDataFilesAction doesn't support. "
-              + FILTER_HINT);
-    }
     if (file.format() == FileFormat.ORC || file.format() == FileFormat.AVRO) {
       throw new UnsupportedOperationException(
           prefix

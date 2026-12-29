@@ -18,6 +18,10 @@
 package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static java.util.stream.Collectors.toList;
+import static org.apache.beam.sdk.io.iceberg.IcebergEncryptionTest.assertDataFileIsEncrypted;
+import static org.apache.beam.sdk.io.iceberg.IcebergEncryptionTest.writeDataFileWithIceberg;
+import static org.apache.beam.sdk.io.iceberg.TestFixtures.FILE1SNAPSHOT1;
+import static org.apache.beam.sdk.io.iceberg.TestFixtures.FILE1SNAPSHOT2;
 import static org.apache.beam.sdk.io.iceberg.TestFixtures.SCHEMA;
 import static org.apache.beam.sdk.io.iceberg.maintenance.CommitRewriteFnTest.assertRewrote;
 import static org.apache.beam.sdk.io.iceberg.maintenance.CommitRewriteFnTest.locations;
@@ -28,6 +32,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -55,7 +60,10 @@ import java.util.Set;
 import java.util.stream.LongStream;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.io.iceberg.EncryptedTestCatalog;
+import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
+import org.apache.beam.sdk.io.iceberg.TestKms;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -64,9 +72,12 @@ import org.apache.beam.sdk.transforms.resourcehints.ResourceHints;
 import org.apache.beam.sdk.values.Row;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
@@ -439,6 +450,56 @@ public class RewriteDataFilesActionTest {
         planned,
         true);
     model.check();
+  }
+
+  /** M33 on a table whose data files, DV and equality delete are all encrypted. */
+  @Test
+  public void testEncryptedTable() throws IOException {
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    CatalogProperties.CATALOG_IMPL,
+                    EncryptedTestCatalog.class.getName(),
+                    CatalogProperties.WAREHOUSE_LOCATION,
+                    warehouse.location,
+                    CatalogProperties.ENCRYPTION_KMS_IMPL,
+                    TestKms.class.getName()))
+            .build();
+    TableIdentifier id = TableIdentifier.of("default", "encrypted");
+    Table table =
+        catalogConfig
+            .catalog()
+            .buildTable(id, SCHEMA)
+            .withProperty(TableProperties.FORMAT_VERSION, "3")
+            .withProperty(TableProperties.ENCRYPTION_TABLE_KEY, TestKms.MASTER_KEY_ID)
+            .create();
+    RowModel model = new RowModel(warehouse, table);
+    DataFile first = model.append(writeDataFileWithIceberg(table, FILE1SNAPSHOT1), FILE1SNAPSHOT1);
+    DataFile second = model.append(writeDataFileWithIceberg(table, FILE1SNAPSHOT2), FILE1SNAPSHOT2);
+    DeleteFile deletes = model.deleteIds("encrypted-eq.parquet", 4);
+    DeleteFile dv = model.deletePositions("encrypted-dv", first, 1);
+    for (ContentFile<?> input : ImmutableList.of(first, second, deletes, dv)) {
+      assertNotNull(input.location(), input.keyMetadata());
+    }
+
+    List<DataFile> planned = dataFiles(table);
+    Row row =
+        run(
+            RewriteDataFilesAction.of(catalogConfig, "default.encrypted")
+                .withOptions(options(REWRITE_ALL, "true")));
+    Snapshot snapshot = assertRewrote(table, row, planned, true);
+    model.check();
+    assertDataFileIsEncrypted(table, Iterables.getOnlyElement(snapshot.addedDataFiles(table.io())));
+    assertTrue(
+        ((HasTableOperations) table)
+            .operations().current().encryptionKeys().stream()
+                .anyMatch(key -> key.keyId().equals(snapshot.keyId())));
+    Table withoutKms = warehouse.loadTable(id);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ImmutableList.copyOf(IcebergGenerics.read(withoutKms).build()));
   }
 
   /**
