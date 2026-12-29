@@ -166,3 +166,21 @@ impl DefaultCoder for EmptyElem {
         unreachable!()
     }
 }
+
+/// Test double whose encoder pops a byte from `output` to exercise truncation guards.
+pub(super) struct TruncatingCoder;
+
+impl Coder<()> for TruncatingCoder {
+    fn urn(&self) -> &'static str {
+        "test:truncating:v1"
+    }
+
+    fn encode(&self, _: &(), output: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
+        output.pop();
+        Ok(())
+    }
+
+    fn decode(&self, _: &mut &[u8], _: Context) -> Result<(), CoderError> {
+        unreachable!()
+    }
+}

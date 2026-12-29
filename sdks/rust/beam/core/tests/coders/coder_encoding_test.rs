@@ -33,6 +33,8 @@ use beam_core::coders::{
     VarIntCoder,
 };
 
+use super::common::TruncatingCoder;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RegisteredCoder {
     urn: String,
@@ -615,24 +617,6 @@ fn length_prefix_frames_a_context_free_value() {
     ));
     assert_eq!(buf, vec![0xBB]);
 
-    struct TruncatingCoder;
-    impl Coder<()> for TruncatingCoder {
-        fn urn(&self) -> &'static str {
-            UnitCoder.urn()
-        }
-        fn encode(
-            &self,
-            _value: &(),
-            output: &mut Vec<u8>,
-            _context: Context,
-        ) -> Result<(), CoderError> {
-            output.pop();
-            Ok(())
-        }
-        fn decode(&self, _input: &mut &[u8], _context: Context) -> Result<(), CoderError> {
-            unreachable!()
-        }
-    }
     let mut trunc_buf = vec![0xBB];
     assert!(matches!(
         LengthPrefixCoder::new(TruncatingCoder).encode(&(), &mut trunc_buf, Context::Nested),

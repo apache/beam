@@ -330,17 +330,8 @@ class CargoWorkspaceTest {
     '''
 
     CargoWorkspace ws = CargoWorkspace.fromMetadataJson(json)
-    assertTrue(ws.hasFeatureLibrary('crate-feat-lib'))
-    assertTrue(ws.hasFeatureLibrary('crate-feat-nodoc'))
-    assertTrue(ws.hasFeatureLibrary('crate-feat-cdylib'))
-    assertTrue(ws.hasFeatureLibrary('crate-feat-macro'))
     assertFalse(ws.hasDoctests('crate-feat-nodoc'))
     assertFalse(ws.hasDoctests('crate-feat-cdylib'))
-    assertFalse(ws.hasFeatureLibrary('crate-empty-features'))
-    assertFalse(ws.hasFeatureLibrary('crate-missing-features'))
-    assertFalse(ws.hasFeatureLibrary('crate-feat-bin'))
-    assertFalse(ws.hasFeatureLibrary('crate-feat-example'))
-    assertFalse(ws.hasFeatureLibrary('external-feat-lib'))
     assertEquals(
         ['crate-feat-cdylib', 'crate-feat-lib', 'crate-feat-macro', 'crate-feat-nodoc'],
         ws.featureLibraryPackages([]))

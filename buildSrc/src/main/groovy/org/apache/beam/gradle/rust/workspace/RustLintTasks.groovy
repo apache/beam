@@ -51,10 +51,14 @@ class RustLintTasks {
   ] as Set<String>)
 
   /**
-   * Lints allowed in integration tests and benchmarks.
+   * Lints allowed in Pass 2 ({@code --tests --benches}) targets.
    *
-   * <p>{@code clippy.toml} exempts {@code #[cfg(test)]} unit tests, but integration test crates
-   * under {@code tests/} and benchmark crates compile without {@code cfg(test)}.
+   * <p>{@code clippy.toml} exempts {@code unwrap_used}, {@code expect_used}, and {@code panic}
+   * inside {@code #[test]} functions and {@code #[cfg(test)]} blocks, but shared helpers under
+   * {@code tests/} and {@code harness = false} benchmarks fall outside those attributes. Pass 2
+   * also relaxes {@code missing_panics_doc}, test cast lints, and {@code allow_attributes} (for
+   * shared {@code tests/common/} re-exports; {@code allow_attributes_without_reason} still requires
+   * a reason).
    */
   private static final List<String> TEST_CLIPPY_ALLOWS = [
     'unwrap_used',

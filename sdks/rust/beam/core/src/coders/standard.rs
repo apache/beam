@@ -72,13 +72,19 @@ pub(super) fn read_varint_len(input: &mut &[u8]) -> Result<usize, CoderError> {
     usize::try_from(len).map_err(|_| CoderError::Format(format!("Negative length: {len}")))
 }
 
+/// Converts `len` to the signed 64-bit varint wire length, returning a format error on overflow.
+pub(super) fn checked_wire_len_i64(len: usize) -> Result<i64, CoderError> {
+    i64::try_from(len).map_err(|_| wire_len_i64_error(len))
+}
+
+fn wire_len_i64_error(len: usize) -> CoderError {
+    CoderError::Format(format!("length {len} exceeds the i64 wire limit"))
+}
+
 /// Writes a byte payload, with a varint length prefix in `Nested` context.
 fn write_bytes(value: &[u8], output: &mut Vec<u8>, context: Context) -> Result<(), CoderError> {
     if context == Context::Nested {
-        let len = i64::try_from(value.len()).map_err(|_| {
-            CoderError::Format(format!("length {} exceeds the i64 wire limit", value.len()))
-        })?;
-        VarIntCoder::encode_varint(len, output)?;
+        VarIntCoder::encode_varint(checked_wire_len_i64(value.len())?, output)?;
     }
     output.write_all(value)?;
     Ok(())

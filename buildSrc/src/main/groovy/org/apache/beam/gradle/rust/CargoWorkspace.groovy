@@ -79,11 +79,6 @@ class CargoWorkspace {
     return doctestPackages.any { String pkg -> !(pkg in excluded) }
   }
 
-  /** Returns whether {@code pkg} is a library crate with at least one Cargo feature. */
-  boolean hasFeatureLibrary(String pkg) {
-    return pkg in featureLibPackages
-  }
-
   /** Returns sorted library crates outside {@code excluded} that define at least one Cargo feature. */
   List<String> featureLibraryPackages(Collection<String> excluded) {
     return packages.findAll { String pkg -> (pkg in featureLibPackages) && !(pkg in excluded) }

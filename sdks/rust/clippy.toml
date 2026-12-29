@@ -35,4 +35,5 @@ disallowed-methods = [
 disallowed-types = [
     { path = "std::cell::UnsafeCell", reason = "avoid UnsafeCell outside documented FFI or sync primitives" },
     { path = "std::mem::ManuallyDrop", reason = "restrict ManuallyDrop to documented FFI boundaries" },
+    { path = "std::mem::MaybeUninit", reason = "restrict MaybeUninit to documented FFI boundaries" },
 ]

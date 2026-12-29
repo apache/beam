@@ -401,6 +401,7 @@ impl SchemaBuilder {
     }
 
     /// Finishes the builder and returns the constructed [`Schema`].
+    #[must_use]
     pub fn build(self) -> Schema {
         Schema {
             id: self.id,

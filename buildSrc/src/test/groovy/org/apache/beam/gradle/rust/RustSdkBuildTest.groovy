@@ -400,6 +400,18 @@ class RustSdkBuildTest {
         checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
     assertTrue(checkFeaturesAfter.containsAll(
         ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
+    // No feature crates in ws: doLast runs no cargo commands without needing a real rustDir.
+    checkFeaturesTask.actions.each { it.execute(checkFeaturesTask) }
+
+    CargoWorkspace featWs = new CargoWorkspace(
+        ['crate-feat': new File(repo, 'sdks/rust/crate-feat')],
+        ['crate-feat'],
+        ['crate-feat'])
+    RustSdkBuild excludedFeatBuild = createWorkspaceBuild(
+        tempDir.newFolder('excluded-feat-repo'), [:], featWs, ['crate-feat'])
+    Task excludedCheckFeatures = excludedFeatBuild.project.tasks.named('checkFeatures').get()
+    // Benchmark crates are excluded from checkFeatures, so doLast runs no cargo commands.
+    excludedCheckFeatures.actions.each { it.execute(excludedCheckFeatures) }
 
     Task buildTask = project.tasks.named('buildWorkspace').get()
     Set<String> buildAfter = buildTask.mustRunAfter.getDependencies(buildTask).collect { Task t -> t.name } as Set
