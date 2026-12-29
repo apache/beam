@@ -23,6 +23,7 @@ import os
 import random
 import time
 import unittest
+from unittest import mock
 
 from apache_beam.io.aws import s3io
 from apache_beam.io.aws.clients.s3 import fake_client
@@ -451,6 +452,17 @@ class TestS3IO(unittest.TestCase):
     # Delete the file and check that it was deleted
     self.aws.delete(file_name)
     self.assertFalse(self.aws.exists(file_name))
+
+  def test_delete_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'delete_error_file'
+    error = messages.S3ClientError('Internal server error', 500)
+
+    with mock.patch.object(self.aws.client, 'delete', side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          self.aws.delete(file_name)
+
+    self.assertIn('Internal server error', logs.output[0])
 
   def test_delete_files(self, *unused_args):
     file_name_pattern = self.TEST_DATA_PATH + 'delete_batch/%d'

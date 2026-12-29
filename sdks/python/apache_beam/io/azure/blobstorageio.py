@@ -491,7 +491,7 @@ class BlobStorageIO(object):
     directory.
 
     Args:
-      path: Azure Blob Storage file path pattern in the form
+      root: Azure Blob Storage file path pattern in the form
             azfs://<storage-account>/<container>/[name]
             (ending with a "/").
 
