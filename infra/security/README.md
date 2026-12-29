@@ -25,7 +25,7 @@ This document describes the implementation of a security analyzer for Google Clo
 
 1.  **Log Sinks**: The system uses [GCP Log Sinks](https://cloud.google.com/logging/docs/export/configure_export_v2) to capture specific security-related log entries. These sinks are configured to filter for events like IAM policy changes or service account key creation.
 2.  **Log Storage**: The filtered logs are routed to a dedicated Google Cloud Storage (GCS) bucket for persistence and analysis.
-3.  **Report Generation**: A scheduled job runs weekly, executing the `log_analyzer.py` script.
+3.  **Report Generation**: A project administrator runs the `log_analyzer.py` script locally on demand.
 4.  **Email Alerts**: The script analyzes the logs from the past week, compiles a summary of security events, and sends a report to a configured email address.
 
 ## Configuration
@@ -58,7 +58,15 @@ sinks:
 
 ## Usage
 
-The `log_analyzer.py` script provides two main commands for managing the security analyzer.
+The `log_analyzer.py` script is intended to be run manually by a project administrator with appropriate GCP credentials (it is not run from automated CI workflows, avoiding granting shared CI runners write access to the security logging bucket or log sinks).
+
+First, authenticate with `gcloud auth application-default login` and install dependencies from this directory:
+
+```bash
+pip install -r requirements.txt
+```
+
+The script provides two main commands for managing the security analyzer.
 
 ### Initializing Sinks
 
@@ -75,10 +83,10 @@ This command ensures that the log sinks are correctly configured to capture the 
 To generate and send the weekly security report, run this command:
 
 ```bash
-python log_analyzer.py --config config.yml generate-report
+python log_analyzer.py --config config.yml generate-report --dry-run
 ```
 
-This is typically run as a scheduled job (GitHub Action) to automate the delivery of weekly security reports.
+Omit `--dry-run` to send the email report instead of logging it locally.
 
 
 
