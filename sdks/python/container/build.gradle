@@ -38,6 +38,12 @@ goBuild {
   outputLocation = './build/target/launcher/${GOOS}_${GOARCH}/boot'
 }
 
+def testContainerScripts = tasks.register("testContainerScripts", Exec) {
+  commandLine "bash", "container_scripts_test.sh"
+}
+
+check.dependsOn testContainerScripts
+
 tasks.register("buildAll") {
   for(int ver=min_python_version; ver<=max_python_version; ++ver) {
       dependsOn ':sdks:python:container:py3' + ver + ':docker'

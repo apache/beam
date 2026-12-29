@@ -66,6 +66,13 @@ def copyDockerfileDependencies = tasks.register("copyDockerfileDependencies", Co
   }
 }
 
+def copyContainerScripts = tasks.register("copyContainerScripts", Copy) {
+  from("../../scripts") {
+    include "*.sh"
+  }
+  into "build/target/container_scripts"
+}
+
 def copyLicenseScripts = tasks.register("copyLicenseScripts", Copy){
   from ("../../license_scripts")
   into "build/target/license_scripts"
@@ -107,6 +114,7 @@ docker {
 
 dockerPrepare.dependsOn copyLauncherDependencies
 dockerPrepare.dependsOn copyDockerfileDependencies
+dockerPrepare.dependsOn copyContainerScripts
 dockerPrepare.dependsOn copyLicenseScripts
 
 if (project.rootProject.hasProperty("docker-pull-licenses")) {
