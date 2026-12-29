@@ -50,7 +50,7 @@ REPO_BEAM_ENV = SCRIPT_DIR.parent / "environments" / "beam.env"
 
 # Mirrors the Terraform regex in arc/variables.tf.
 TF_PINNED_RE = re.compile(
-    r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$"
+    r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}\Z"
 )
 TF_TAG_AND_DIGEST_RE = re.compile(r":[^/@]*@sha256:")
 

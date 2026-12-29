@@ -247,11 +247,23 @@ jobs:
           exit 0
         fi
 
+        gh pr list \
+          --repo "${GITHUB_REPOSITORY}" \
+          --state merged \
+          --base master \
+          --author "app/github-actions" \
+          --search 'in:title "[CI] Bump ARC test runner pools to @sha256:"' \
+          --limit 20 \
+          --json number,headRefName,isCrossRepository \
+          > "${RUNNER_TEMP}/merged_prs.json"
+
         NEWER_PR=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
         import json, re, sys
         cur_run_id = int(sys.argv[1])
         pat = re.compile(r"^bump-arc-test-runner-digests-[0-9a-f]{12}-([0-9]+)(?:-[0-9]+)?\Z")
-        prs = json.load(sys.stdin)
+        with open(sys.argv[2], encoding="utf-8") as fh:
+          merged_prs = json.load(fh)
+        prs = json.load(sys.stdin) + merged_prs
         for pr in prs:
           if pr.get("isCrossRepository"):
             continue
@@ -259,10 +271,10 @@ jobs:
           if m and int(m.group(1)) > cur_run_id:
             print(pr["number"])
             break
-        ' "${RUN_ID}")
+        ' "${RUN_ID}" "${RUNNER_TEMP}/merged_prs.json")
 
         if [[ -n "${NEWER_PR}" ]]; then
-          msg="Open PR #${NEWER_PR} was opened by a newer workflow run than ${RUN_ID}; skipping stale PR creation."
+          msg="PR #${NEWER_PR} (open or merged) was created by a newer workflow run than ${RUN_ID}; skipping stale PR creation."
           echo "${msg}"
           echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
           exit 0
