@@ -99,7 +99,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
       with:
-        persist-credentials: true
+        persist-credentials: false
     - name: Mask PyPi password
       run: |
         # Workaround for Actions bug - https://github.com/actions/runner/issues/643
@@ -120,6 +120,8 @@ jobs:
       with:
         python-version: 3.11
         disable-cache: true
+        python-cache: false
+        tox-cache: false
     - name: Install dependencies
       run: |
         sudo apt-get update --yes

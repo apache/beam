@@ -35,7 +35,7 @@ Please find below the summary of IAM security events for the past week:
 {event_summary}
 
 Best Regards,
-Automated GitHub Action
+GCP Security Log Analyzer
 """
 
 @dataclass

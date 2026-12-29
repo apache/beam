@@ -453,7 +453,7 @@ jobs:
       - name: Checkout code on master branch
         uses: actions/checkout@v7
         with:
-          persist-credentials: true
+          persist-credentials: false
           submodules: recursive
       - name: Branch commit
         run: |

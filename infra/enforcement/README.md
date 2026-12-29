@@ -77,6 +77,7 @@ The `config.yml` file supports the following parameters for IAM policies:
 
 - `project_id`: GCP project ID to check (default: `apache-beam-testing`)
 - `users_file`: Path to the YAML file containing expected IAM policies (default: `../iam/users.yml`)
+- `excluded_users`: Optional list of email addresses excluded from `users.yml` compliance checks (for example, service accounts managed in dedicated Terraform files such as `../iam/runner_service_accounts.tf`)
 - `action`: Default action to perform (`check`, `announce`, `print`, or `generate`)
 - `logging`: Logging configuration (level and format)
 
@@ -127,6 +128,15 @@ Each user entry includes:
 The `print` action can be used for testing notification content without actually creating GitHub issues or sending emails.
 
 Command-line arguments take precedence over configuration file settings.
+
+### Running Unit Tests
+
+Install dependencies and run the unit tests from `infra/enforcement`:
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -p 'test_*.py'
+```
 
 ## Manual Execution
 

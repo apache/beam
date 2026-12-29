@@ -92,6 +92,52 @@ import org.joda.time.Duration;
  * Please check the <a href="https://beam.apache.org/documentation/io/managed-io/">Managed IO
  * configuration page</a>
  *
+ * <h3>Secret Placeholders</h3>
+ *
+ * <p>Instead of writing secrets such as a REST catalog token, a JDBC catalog password or storage
+ * keys in plain text, values in {@code catalog_properties} and {@code config_properties} can
+ * reference secrets in a secret manager with a placeholder such as {@code
+ * ${type:GcpSecret;version_name:<secret version>}}, for example:
+ *
+ * <pre>{@code
+ * String tokenVersion = "projects/my-project/secrets/catalog-token/versions/latest";
+ * String s3KeyVersion = "projects/my-project/secrets/s3-key/versions/1";
+ * Map<String, Object> config = Map.of(
+ *         "table", "db.table1",
+ *         "catalog_name", "my_catalog",
+ *         "catalog_properties", Map.of(
+ *                 "type", "rest",
+ *                 "uri", "https://catalog.example.com",
+ *                 "token", "${type:GcpSecret;version_name:" + tokenVersion + "}"),
+ *         "config_properties", Map.of(
+ *                 "fs.s3a.secret.key", "${type:GcpSecret;version_name:" + s3KeyVersion + "}"));
+ *
+ * pipeline.apply(Managed.read(ICEBERG).withConfig(config));
+ * }</pre>
+ *
+ * <p>The same works for {@link IcebergCatalogConfig}, and for {@code ICEBERG_CDC}, {@code
+ * ICEBERG_ADD_FILES}, YAML and Python. A placeholder can also be part of a value, e.g. {@code
+ * "Bearer ${type:GcpSecret;...}"}. Only {@code ${...}} with a {@code type} parameter is a
+ * placeholder: other values, such as Hadoop's {@code ${env.HOME}}, are left unchanged. See {@link
+ * org.apache.beam.sdk.util.Secret#resolvePlaceholders(String)} for the syntax. The secret type must
+ * be available on the classpath, e.g. {@code GcpSecret} is in {@code
+ * beam-sdks-java-extensions-google-cloud-platform-core}.
+ *
+ * <p>When placeholders are resolved:
+ *
+ * <ul>
+ *   <li>The pipeline only keeps the placeholders, never the secret values. Placeholders are
+ *       resolved in memory only when a catalog, a table's {@code FileIO} or a Hadoop configuration
+ *       is created.
+ *   <li>That happens on workers, and also when the pipeline is constructed or expanded, e.g. to
+ *       read the table's schema. Both the environment that submits or expands the pipeline (such as
+ *       an expansion service) and the workers need access to the secrets.
+ *   <li>Each secret is fetched once per JVM and then cached. A rotated secret is picked up when
+ *       workers restart, so use a secret version that stays valid while the pipeline runs.
+ *   <li>A malformed placeholder or an unknown secret type fails with an {@link
+ *       IllegalArgumentException} when the catalog or configuration is created.
+ * </ul>
+ *
  * <h3>Beam Rows</h3>
  *
  * <p>Being a Managed transform, this IO exclusively writes and reads using Beam {@link Row}s.
