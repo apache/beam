@@ -76,7 +76,7 @@ To create or update the log sinks in GCP based on your `config.yml` file, run th
 python log_analyzer.py --config config.yml initialize
 ```
 
-This command ensures that the log sinks are correctly configured to capture the desired security events.
+This command ensures that the log sinks are correctly configured to capture the desired security events. Because `config.yml` is no longer synced automatically on push, a project administrator must re-run `initialize` after updating `config.yml` for sink changes to take effect in GCP (note: `initialize` creates new sinks and updates `filter_methods`/`excluded_principals` on existing ones; it does not delete removed sinks or change an existing sink's destination/description).
 
 ### Generating Weekly Reports
 
