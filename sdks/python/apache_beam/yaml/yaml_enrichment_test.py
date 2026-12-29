@@ -257,9 +257,37 @@ class BigQueryVectorSearchTest(unittest.TestCase):
          'must be a list'),
         ({'embedding': 'query_embedding', 'metadata': ''}, 'must be a list'),
         ({'embedding': 'missing'}, 'not in the input'),
+        ({'embedding': 'query_embedding', 'metadata': ['missing']},
+         'not in the input'),
     ]:
       with self.subTest(input_fields=input_fields):
         self.config['input_fields'] = input_fields
+        with self.assertRaisesRegex(ValueError, error):
+          self._expand(self._pipeline())
+
+  def test_null_metadata(self):
+    self.config['input_fields']['metadata'] = None
+    self._run(
+        lambda sql: [],
+        [Row(**row._asdict(), enrichment_data=[]) for row in self.rows])
+
+  def test_non_vector_embedding(self):
+    for embedding in ('123', b'12', {'0': 0.1}):
+      with self.subTest(embedding=embedding):
+        self.rows = [Row(query_embedding=embedding)]
+        with self.assertRaisesRegex(Exception, "'query_embedding' must hold"):
+          self._run(lambda sql: [], [])
+
+  def test_invalid_restriction_template(self):
+    self.config['input_fields']['metadata'] = ['language']
+    for template, error in [
+        ("source = '{source}'", r"refers to \['source'\]"),
+        ("source = '{source[0]}'", r"refers to \['source'\]"),
+        ("language = '{}'", r"refers to \[''\]"),
+        (5, 'must be a string'),
+    ]:
+      with self.subTest(template=template):
+        self.config['metadata_restriction_template'] = template
         with self.assertRaisesRegex(ValueError, error):
           self._expand(self._pipeline())
 

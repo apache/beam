@@ -15,6 +15,9 @@
 # limitations under the License.
 #
 
+import re
+import string
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from typing import Optional
@@ -58,6 +61,11 @@ class _RowItem(EmbeddableItem):
 
 def _row_to_item(row, embedding_field: str, metadata_fields: list[str]):
   embedding = getattr(row, embedding_field)
+  if isinstance(embedding, (str, bytes, bytearray, Mapping)):
+    # These are iterable, so list() could turn them into a wrong vector.
+    raise TypeError(
+        f"Input field '{embedding_field}' must hold a list of numbers to be "
+        f"used as an embedding, got {type(embedding).__name__}.")
   if embedding is not None:
     # The handler needs a list, but the field may hold a numpy array.
     embedding = list(embedding)
@@ -103,6 +111,27 @@ def _parse_input_fields(input_fields: Any,
   return embedding, metadata
 
 
+def _check_restriction_template(template: Any, metadata_fields: list[str]):
+  """Checks that a template only refers to the given metadata fields."""
+  if template is None:
+    return
+  if not isinstance(template, str):
+    raise ValueError(
+        "metadata_restriction_template must be a string, got "
+        f"{type(template).__name__}.")
+  # A placeholder may access part of a field, such as {field.x} or {field[x]}.
+  names = {
+      re.split(r'[.\[]', placeholder)[0]
+      for _, placeholder, _, _ in string.Formatter().parse(template)
+      if placeholder is not None
+  }
+  missing = sorted(names - set(metadata_fields))
+  if missing:
+    raise ValueError(
+        f"metadata_restriction_template refers to {missing}, which must be "
+        "listed in 'metadata' in input_fields.")
+
+
 def _bigquery_vector_search(
     pcoll, handler_config: dict[str, Any], timeout: Optional[float]):
   """Applies BigQueryVectorSearchEnrichmentHandler to a PCollection of Rows.
@@ -120,6 +149,8 @@ def _bigquery_vector_search(
   config = dict(handler_config)
   embedding_field, metadata_fields = _parse_input_fields(
       config.pop('input_fields', None), available)
+  _check_restriction_template(
+      config.get('metadata_restriction_template'), metadata_fields)
   # A null batch size means the handler's default.
   batch_sizes = {
       name: config.pop(name, None)
