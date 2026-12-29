@@ -2083,8 +2083,13 @@ class DeferredSeries(DeferredDataFrameOrSeries):
       # produces a single element Series.
       base_func = func[0] if isinstance(func, list) else func
 
+      # mean and std support datetimes and timedeltas, except with level=, which
+      # is deferred to groupby.
+      supports_datetimelike = (
+          base_func in ('mean', 'std') and 'level' not in kwargs)
       if (_is_numeric(base_func) and
-          not pd.core.dtypes.common.is_numeric_dtype(self.dtype)):
+          not pd.core.dtypes.common.is_numeric_dtype(self.dtype) and
+          not (supports_datetimelike and _is_datetimelike(self.dtype))):
         warnings.warn(
             f"Performing a numeric aggregation, {base_func!r}, on "
             f"Series {self._expr.proxy().name!r} with non-numeric type "
