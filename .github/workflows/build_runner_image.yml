@@ -123,6 +123,7 @@ jobs:
       uses: actions/checkout@v7
       with:
         ref: master
+        persist-credentials: false
     - name: Bump test runner pool digests and open or update PR
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -140,9 +141,29 @@ jobs:
           exit 1
         fi
 
+        LATEST_IMAGE_SHA=$(gh api \
+          "repos/${GITHUB_REPOSITORY}/commits?sha=master&path=.github/gh-actions-self-hosted-runners/arc/images&per_page=1" \
+          --jq '.[0].sha // empty')
+        if [[ -n "${LATEST_IMAGE_SHA}" && "${LATEST_IMAGE_SHA}" != "${GITHUB_SHA}" ]]; then
+          COMPARE_STATUS=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${LATEST_IMAGE_SHA}" \
+            --jq '.status // empty')
+          if [[ "${COMPARE_STATUS}" == "ahead" ]]; then
+            echo "Newer runner image commit (${LATEST_IMAGE_SHA}) already on master; skipping stale digest bump."
+            exit 0
+          fi
+        fi
+
         sed -i -E \
-          "s|^([[:space:]]*runner_image[[:space:]]*=[[:space:]]*\")[^\"]+(\"[[:space:]]*# auto-bump-test-runner-image)$|\1${NEW_IMAGE}\2|" \
+          "s|^([[:space:]]*runner_image[[:space:]]*=[[:space:]]*\")[^\"]+(\"[[:space:]]*# auto-bump-test-runner-image[[:space:]]*)$|\1${NEW_IMAGE}\2|" \
           "${ENV_FILE}"
+
+        MARKER_COUNT=$(grep -Fc '# auto-bump-test-runner-image' "${ENV_FILE}" || true)
+        UPDATED_COUNT=$(grep -E '^[[:space:]]*runner_image[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*# auto-bump-test-runner-image[[:space:]]*$' "${ENV_FILE}" | grep -Fc "\"${NEW_IMAGE}\"" || true)
+        if [[ "${MARKER_COUNT}" -eq 0 || "${UPDATED_COUNT}" -ne "${MARKER_COUNT}" ]]; then
+          echo "ERROR: Expected all ${MARKER_COUNT} '# auto-bump-test-runner-image' lines in ${ENV_FILE} to pin ${NEW_IMAGE}, matched ${UPDATED_COUNT}." >&2
+          exit 1
+        fi
 
         if git diff --quiet -- "${ENV_FILE}"; then
           echo "ARC test runner pools already pinned to ${IMAGE_DIGEST}; no PR needed."
@@ -154,6 +175,7 @@ jobs:
         git checkout -B "${BRANCH}"
         git add "${ENV_FILE}"
         git commit -m "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
+        gh auth setup-git
         git push --force origin "HEAD:${BRANCH}"
 
         TITLE="[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
@@ -164,8 +186,8 @@ jobs:
           --state open \
           --base master \
           --head "${BRANCH}" \
-          --json number \
-          --jq '.[0].number // empty')
+          --json number,isCrossRepository \
+          --jq '[.[] | select(.isCrossRepository | not)] | .[0].number // empty')
         if [[ -n "${EXISTING_PR}" ]]; then
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/pulls/${EXISTING_PR}" \
             -f title="${TITLE}" \
@@ -174,7 +196,7 @@ jobs:
           gh pr create \
             --repo "${GITHUB_REPOSITORY}" \
             --base master \
-            --head "${BRANCH}" \
+            --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
             --title "${TITLE}" \
             --body "${BODY}"
         fi
