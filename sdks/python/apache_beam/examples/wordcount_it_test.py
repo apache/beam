@@ -71,13 +71,13 @@ class WordCountIT(unittest.TestCase):
       auth._Credentials._credentials_init = False
     try:
       ACCOUNT_TO_IMPERSONATE = (
-          'allows-impersonation@apache-'
+          'beam-impersonation-test@apache-'
           'beam-testing.iam.gserviceaccount.com')
       RUNNER_ACCOUNT = (
-          'impersonation-dataflow-worker@'
+          'beam-impersonation-worker@'
           'apache-beam-testing.iam.gserviceaccount.com')
-      TEMP_DIR = 'gs://impersonation-test-bucket/temp-it'
-      STAGING_LOCATION = 'gs://impersonation-test-bucket/staging-it'
+      TEMP_DIR = 'gs://apache-beam-testing-impersonation-test/temp-it'
+      STAGING_LOCATION = 'gs://apache-beam-testing-impersonation-test/staging-it'
       extra_options = {
           'impersonate_service_account': ACCOUNT_TO_IMPERSONATE,
           'service_account_email': RUNNER_ACCOUNT,
