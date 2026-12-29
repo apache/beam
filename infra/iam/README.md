@@ -76,7 +76,7 @@ need `roles/resourcemanager.projectIamAdmin` or `roles/iam.roleAdmin`.
 - **users.yml**: A YAML file that contains the IAM policies and permissions for users and roles in the Beam project.
 - **runner_service_accounts.tf**: Defines the dedicated least-privilege ARC runner service accounts (`beam-release-runner` and `beam-test-runner`) along with their project-level, conditional, and resource-level IAM bindings.
 - **runner_tags.tf**: Defines the `beam-runner-access` Resource Manager tag key, tag values, and tag bindings on protected release and infrastructure resources, plus outputs for an organization-managed IAM Deny Policy (the deny policy itself requires org-level `roles/iam.denyAdmin` and is managed outside this module).
-- **impersonation_test.tf**: Defines the isolated, least-privilege Dataflow impersonation integration test service accounts (`beam-impersonation-test` and `beam-impersonation-worker`) and staging bucket (`apache-beam-testing-impersonation-test`) along with their resource-level IAM and `impersonatable`/`no-access` Resource Manager tag bindings.
+- **impersonation_test.tf**: Defines the isolated, least-privilege Dataflow impersonation integration test service accounts (`beam-impersonation-test` and `beam-impersonation-worker`) and staging bucket (`apache-beam-testing-impersonation-test`) along with their project-level and resource-level IAM bindings and `impersonatable`/`no-access` Resource Manager tag bindings.
 
 ### Migration and Automation
 
