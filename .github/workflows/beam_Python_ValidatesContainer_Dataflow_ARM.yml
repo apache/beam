@@ -52,6 +52,7 @@ jobs:
       max-parallel: 2
       matrix:
         job_name: [beam_Python_ValidatesContainer_Dataflow_ARM]
+        # Start 3.14 first (LPT) under max-parallel: 2 (300m vs 120m timeout).
         python_version: ['3.14','3.11','3.12','3.13']
     if: |
       github.event_name == 'push' ||
