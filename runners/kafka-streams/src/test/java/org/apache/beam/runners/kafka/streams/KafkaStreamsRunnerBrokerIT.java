@@ -33,6 +33,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.sdk.Pipeline;
@@ -354,12 +356,16 @@ public class KafkaStreamsRunnerBrokerIT {
     assertThat(groups, is(1L));
   }
 
+  private static final AtomicBoolean RELEASE_TERMINAL = new AtomicBoolean();
+  private static final AtomicInteger PRE_TERMINAL_GROUPS = new AtomicInteger();
+  private static final AtomicInteger PRE_TERMINAL_TOTAL = new AtomicInteger();
+  private static final AtomicInteger PRE_TERMINAL_FINISHED_BUNDLES = new AtomicInteger();
+
   /**
    * Emits three keyed elements spaced further apart than {@code maxBundleTimeMs} while holding the
-   * watermark fixed at {@code 0L}, so every stage's open bundle must be closed and committed by a
-   * flush marker rather than a watermark (#39633). After an idle soak with periodic flushes, it
-   * advances to {@link BoundedWindow#TIMESTAMP_MAX_VALUE} so {@link KafkaStreamsPipelineRunner#run}
-   * completes.
+   * watermark at {@link BoundedWindow#TIMESTAMP_MIN_VALUE}, so {@code forwardWatermarkIfAdvanced}
+   * emits no watermark at all until {@link #RELEASE_TERMINAL} is set. Every stage's open bundle
+   * must therefore close and commit on a flush marker (#39633).
    */
   private static class SparseUnboundedSource
       extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark> {
@@ -367,7 +373,6 @@ public class KafkaStreamsRunnerBrokerIT {
     private static final List<KV<String, Integer>> ELEMENTS =
         Arrays.asList(KV.of("a", 1), KV.of("a", 2), KV.of("b", 3));
     private static final long ELEMENT_SPACING_MILLIS = 350L;
-    private static final long FLUSH_SOAK_MILLIS = 3_000L;
 
     @Override
     public List<? extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark>>
@@ -381,7 +386,6 @@ public class KafkaStreamsRunnerBrokerIT {
       return new UnboundedReader<KV<String, Integer>>() {
         private int index = -1;
         private long nextEmitAtMs;
-        private long activeUntilMs = Long.MAX_VALUE;
 
         @Override
         public boolean start() {
@@ -396,12 +400,7 @@ public class KafkaStreamsRunnerBrokerIT {
             return false;
           }
           index++;
-          long now = System.currentTimeMillis();
-          if (index + 1 == ELEMENTS.size()) {
-            activeUntilMs = now + FLUSH_SOAK_MILLIS;
-          } else {
-            nextEmitAtMs = now + ELEMENT_SPACING_MILLIS;
-          }
+          nextEmitAtMs = System.currentTimeMillis() + ELEMENT_SPACING_MILLIS;
           return true;
         }
 
@@ -420,11 +419,11 @@ public class KafkaStreamsRunnerBrokerIT {
 
         @Override
         public Instant getWatermark() {
-          // Hold the watermark at 0L throughout element emission and the flush soak so bundles
-          // can only close on maxBundleTimeMs flush markers, never on watermark advances.
-          return System.currentTimeMillis() >= activeUntilMs
+          // Return TIMESTAMP_MIN_VALUE until the test has already observed all flush-closed
+          // outputs downstream; only then release TIMESTAMP_MAX_VALUE so the runner exits.
+          return RELEASE_TERMINAL.get()
               ? BoundedWindow.TIMESTAMP_MAX_VALUE
-              : new Instant(0L);
+              : BoundedWindow.TIMESTAMP_MIN_VALUE;
         }
 
         @Override
@@ -492,16 +491,29 @@ public class KafkaStreamsRunnerBrokerIT {
       if (count > 0) {
         groups.inc();
         total.inc(sum);
+        PRE_TERMINAL_GROUPS.incrementAndGet();
+        PRE_TERMINAL_TOTAL.addAndGet(sum);
       }
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      PRE_TERMINAL_FINISHED_BUNDLES.incrementAndGet();
     }
   }
 
   @Test
-  public void chainedGroupByKeysWithUnboundedSourceAndMaxBundleTimeMs() {
+  public void chainedGroupByKeysWithUnboundedSourceAndMaxBundleTimeMs() throws Exception {
     // Exercises #39633's failure shape against a real broker: three elements emitted 350ms apart
-    // (> maxBundleTimeMs=200) while the watermark stays stalled at 0L, paired with early firing
-    // so Stage 1, toSingleKey, and countGroups all hold open bundles closed by flush markers under
-    // exactly_once_v2 across four partitions.
+    // (> maxBundleTimeMs=200) while the watermark stays at TIMESTAMP_MIN_VALUE, so zero watermarks
+    // are forwarded until RELEASE_TERMINAL is set. Asserting all 3 groups (sum 6) finish closing
+    // downstream before releasing TIMESTAMP_MAX_VALUE proves this fails if maxBundleTimeMs=0 or if
+    // flush markers are dropped at any stage across the four partitions under exactly_once_v2.
+    RELEASE_TERMINAL.set(false);
+    PRE_TERMINAL_GROUPS.set(0);
+    PRE_TERMINAL_TOTAL.set(0);
+    PRE_TERMINAL_FINISHED_BUNDLES.set(0);
+
     KafkaStreamsPipelineOptions options = options(4);
     options.setMaxBundleTimeMs(200);
     Pipeline pipeline = Pipeline.create(options);
@@ -519,10 +531,36 @@ public class KafkaStreamsRunnerBrokerIT {
         .apply("groupAll", GroupByKey.create())
         .apply("countGroups", ParDo.of(new CountNonEmptyGroupsFn()));
 
-    PipelineResult result = runPipeline(pipeline, options);
-    assertThat(result.getState(), is(PipelineResult.State.DONE));
-    assertThat(counterValue(result), is(3L));
-    assertThat(counterValue(result, "total"), is(6L));
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<PipelineResult> running = executor.submit(() -> runPipeline(pipeline, options));
+
+      // Wait until all 3 elements have traversed both GroupByKeys and at least one downstream
+      // bundle has closed while the watermark is still held at TIMESTAMP_MIN_VALUE.
+      long deadline = System.currentTimeMillis() + TIMEOUT.getMillis();
+      while (System.currentTimeMillis() < deadline
+          && (PRE_TERMINAL_GROUPS.get() < 3 || PRE_TERMINAL_FINISHED_BUNDLES.get() < 1)) {
+        Thread.sleep(100L);
+      }
+      assertThat(PRE_TERMINAL_GROUPS.get(), is(3));
+      assertThat(PRE_TERMINAL_TOTAL.get(), is(6));
+      assertThat(PRE_TERMINAL_FINISHED_BUNDLES.get() >= 1, is(true));
+
+      // Keep running for 2 seconds of additional flush ticks with watermark still held to catch
+      // duplicate emissions under exactly_once_v2.
+      Thread.sleep(2_000L);
+      assertThat(PRE_TERMINAL_GROUPS.get(), is(3));
+      assertThat(PRE_TERMINAL_TOTAL.get(), is(6));
+
+      RELEASE_TERMINAL.set(true);
+      PipelineResult result = running.get(TIMEOUT.getMillis(), TimeUnit.MILLISECONDS);
+      assertThat(result.getState(), is(PipelineResult.State.DONE));
+      assertThat(counterValue(result), is(3L));
+      assertThat(counterValue(result, "total"), is(6L));
+    } finally {
+      RELEASE_TERMINAL.set(true);
+      executor.shutdownNow();
+    }
   }
 
   /**

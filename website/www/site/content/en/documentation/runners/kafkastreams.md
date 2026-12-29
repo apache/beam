@@ -233,7 +233,7 @@ than a decision, and each is tracked:
 A Beam pipeline arrives as a proto and is translated into a Kafka Streams `Topology`. Fused stages
 of user code become processors that execute that code in an SDK harness over the Fn API; a
 `GroupByKey` becomes a repartition topic plus a stateful processor; and the elements flowing between
-them carry either data or a watermark report.
+them carry data, a watermark report, or a flush marker.
 
 Watermarks are the part with no direct Kafka Streams equivalent. Kafka Streams tracks stream-time,
 which only advances when data arrives, whereas Beam needs a watermark that can advance on an idle

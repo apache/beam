@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.kafka.streams.KafkaStreamsPipelineOptions;
 import org.apache.beam.runners.kafka.streams.KafkaStreamsTestRunner;
@@ -628,7 +629,9 @@ public class UnboundedReadTest {
     }
   }
 
-  /** Emits two elements on poll 1 and then reports the terminal watermark. */
+  private static final AtomicBoolean EXHAUST_SOURCE = new AtomicBoolean();
+
+  /** Emits two elements on poll 1, stays active until {@link #EXHAUST_SOURCE} is set, then ends. */
   private static class ExhaustingUnboundedSource
       extends UnboundedSource<Long, UnboundedSource.CheckpointMark> {
 
@@ -674,7 +677,7 @@ public class UnboundedReadTest {
 
         @Override
         public Instant getWatermark() {
-          return emitted >= 2 ? BoundedWindow.TIMESTAMP_MAX_VALUE : new Instant(1_000L);
+          return EXHAUST_SOURCE.get() ? BoundedWindow.TIMESTAMP_MAX_VALUE : new Instant(1_000L);
         }
 
         @Override
@@ -710,6 +713,7 @@ public class UnboundedReadTest {
 
   @Test
   public void exhaustedSourceStopsEmittingFlushMarkers() {
+    EXHAUST_SOURCE.set(false);
     KafkaStreamsPipelineOptions options =
         KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
     options.setMaxBundleSize(100);
@@ -755,16 +759,23 @@ public class UnboundedReadTest {
     try (TopologyTestDriver driver =
         new TopologyTestDriver(
             context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
-      // First poll drains both records and advances to TIMESTAMP_MAX_VALUE, exhausting the source.
+      // Poll 1 drains both records and anchors the flush timer while still active.
       driver.advanceWallClockTime(Duration.ofMillis(50));
       assertThat(RECEIVED.size(), is(2));
       assertThat(flushCount.get(), is(0));
 
-      // Subsequent ticks past maxBundleTimeMs must emit no flush markers.
+      // One active interval emits a flush marker, proving the probe observes readNode flushes.
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(flushCount.get(), is(1));
+
+      // Exhaust the source and verify subsequent ticks past maxBundleTimeMs emit no more flushes.
+      EXHAUST_SOURCE.set(true);
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(flushCount.get(), is(1));
       driver.advanceWallClockTime(Duration.ofMillis(200));
       driver.advanceWallClockTime(Duration.ofMillis(200));
       driver.advanceWallClockTime(Duration.ofMillis(200));
-      assertThat(flushCount.get(), is(0));
+      assertThat(flushCount.get(), is(1));
     }
   }
 
@@ -829,7 +840,8 @@ public class UnboundedReadTest {
       assertThat(DOWNSTREAM_FINISHED_BUNDLES.get(), is(1));
       assertThat(downstreamFlushes.get(), is(0));
 
-      // Poll 2 fires pane 2 with a stalled watermark, leaving downstream bundle 2 open.
+      // Poll 2 emits element 2 with a stalled watermark, leaving the upstream stage's bundle open
+      // until the flush closes it, triggers pane 2 in GroupByKey, and closes downstream bundle 2.
       driver.advanceWallClockTime(Duration.ofMillis(50));
       assertThat(DOWNSTREAM_FINISHED_BUNDLES.get(), is(1));
       assertThat(downstreamFlushes.get(), is(0));
