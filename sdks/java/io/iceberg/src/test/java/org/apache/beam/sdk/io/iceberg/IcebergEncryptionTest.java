@@ -189,6 +189,24 @@ public class IcebergEncryptionTest implements Serializable {
     }
   }
 
+  /** With the cache, workers rebuild the table from a side input and set up its encryption. */
+  @Test
+  public void testWritesWithSideInputTableCacheAreEncrypted() throws IOException {
+    createEncryptedTable(TestFixtures.SCHEMA);
+    writePipeline
+        .apply(Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+        .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
+        .apply(IcebergIO.writeRows(catalogConfig).to(tableId).withSideInputTableCache());
+    writePipeline.run().waitUntilFinish();
+
+    Table table = loadTable();
+    for (DataFile dataFile : table.currentSnapshot().addedDataFiles(table.io())) {
+      assertDataFileIsEncrypted(table, dataFile);
+    }
+    List<Record> records = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+    assertThat(records, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
+  }
+
   /**
    * Spec: manifests and manifest lists in an encrypted table are encrypted, and the snapshot
    * records the key ID used for its manifest list.
