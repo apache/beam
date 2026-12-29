@@ -186,6 +186,8 @@ async function setNextActionAuthor(
   await nextActionAuthor(pull.number, existingLabels);
   let prState = await stateClient.getPrState(pull.number);
   prState.nextAction = AUTHOR_ACTION;
+  prState.firstAwaitingAutomatedReviewAt = 0;
+  prState.lastAutomatedReviewFallbackCommentAt = 0;
   await stateClient.writePrState(pull.number, prState);
 }
 
@@ -290,11 +292,14 @@ async function processPrUpdate() {
         console.log("Processing ready_for_review action");
         // If reviewers are already assigned, shift attention back to them.
         // Otherwise, try to assign initial reviewers immediately (e.g. when a draft
-        // PR with passing checks is marked ready for review) instead of waiting for cron.
+        // PR with passing checks is marked ready for review) instead of waiting for cron,
+        // resetting the Gate 2 grace timer so automatic Gemini review has 2 hours to run.
         if (await areReviewersAssigned(pull, stateClient)) {
           await setNextActionReviewers(payload, pull, stateClient);
         } else {
-          await processPull(pull, reviewerConfig, stateClient);
+          await processPull(pull, reviewerConfig, stateClient, {
+            resetAutomatedReviewGraceTimer: true,
+          });
         }
       }
       // TODO(damccorm) - it would be good to eventually handle the following events here, even though they're not part of the normal workflow

@@ -89,11 +89,21 @@ variable "system_pool" {
       max_node_count = optional(number, 4)
       disk_size_gb = optional(number, 100)
       disk_type = optional(string, "pd-balanced")
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
     })
     default = null
+
+    validation {
+      condition = var.system_pool == null ? true : (
+        var.system_pool.service_account == null ? true : can(regex("^[[:graph:]]+$", var.system_pool.service_account))
+      )
+      error_message = "system_pool.service_account must be null or a non-empty service account identifier without whitespace."
+    }
 }
 
 variable "main_runner" {
+    nullable = false
     type = object({
       name = string
       machine_type = optional(string, "e2-standard-2")
@@ -108,6 +118,8 @@ variable "main_runner" {
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
       enable_selector = optional(bool, false)
       enable_taint = optional(bool, false)
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
       requests = optional(object({
         cpu = string
         memory = string
@@ -122,8 +134,14 @@ variable "main_runner" {
             memory = ""
         })
     })
+
+    validation {
+      condition = var.main_runner.service_account == null ? true : can(regex("^[[:graph:]]+$", var.main_runner.service_account))
+      error_message = "main_runner.service_account must be null or a non-empty service account identifier without whitespace."
+    }
 }
 variable "additional_runner_pools" {
+    nullable = false
     type = list(object({
       name = string
       machine_type = optional(string, "e2-standard-2")
@@ -136,8 +154,14 @@ variable "additional_runner_pools" {
       scale_up_adjustment = optional(number, 0)
       runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
+      # Injects ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh.
+      # Only enable when runner_image is a beam-arc-runner image that bakes in
+      # /opt/beam/release-job-guard.sh; otherwise every job fails at hook startup.
+      enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
       requests = optional(object({
         cpu = string
         memory = string
@@ -153,4 +177,23 @@ variable "additional_runner_pools" {
         })
     }))
     default = []
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        !pool.enable_release_job_guard || (
+          trimspace(pool.runner_image) != "" &&
+          !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
+        )
+      ])
+      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /opt/beam/release-job-guard.sh (cannot be used with an empty image or the upstream ghcr.io/actions-runner-controller/ default image)."
+    }
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        pool.service_account == null ? true : can(regex("^[[:graph:]]+$", pool.service_account))
+      ])
+      error_message = "additional_runner_pools[*].service_account must be null or a non-empty service account identifier without whitespace."
+    }
 }

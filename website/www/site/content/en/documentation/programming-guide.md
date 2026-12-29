@@ -4794,26 +4794,61 @@ Support for joins hasn't been developed for the Go SDK yet.
 
 ##### **Filtering events**
 
-The `Filter` transform can be configured with a set of predicates, each one based one specified fields. Only records for
+Filtering keeps only the records that satisfy a predicate.
+
+{{< paragraph class="language-java">}}
+The `Filter` transform can be configured with a set of predicates, each one based on specified fields. Only records for
 which all predicates return true will pass the filter. For example the following
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, use `beam.Filter` with a predicate over the row fields. For example, the following keeps purchases made from Germany with a purchase price of greater than twenty dollars:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, use `filter.Include` (from `github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/filter`) with a predicate registered in `init()`. For example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
-purchases.apply(Filter.create()
-    .whereFieldName("costCents", c -> c > 100 * 20)
-    .whereFieldName("shippingAddress.country", c -> c.equals("de"));
+purchases.apply(Filter.<Purchase>create()
+    .whereFieldName("costCents", (Long c) -> c > 100 * 20)
+    .whereFieldName("shippingAddress.country", (String c) -> c.equals("de")));
 {{< /highlight >}}
 
-Will produce all purchases made from Germany with a purchase price of greater than twenty cents.
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_filter >}}
+{{< /highlight >}}
 
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_filter >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
+Will produce all purchases made from Germany with a purchase price of greater than twenty dollars.
+{{< /paragraph >}}
 
 ##### **Adding fields to a schema**
 
+You can extend a schema with additional fields while keeping the existing fields.
+
+{{< paragraph class="language-java">}}
 The AddFields transform can be used to extend a schema with new fields. Input rows will be extended to the new schema by
 inserting null values for the new fields, though alternate default values can be specified; if the default null value
 is used then the new field type will be marked as nullable. Nested subfields can be added using the field selection
 syntax, including nested fields inside arrays or map values.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following application
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, add fields by mapping each row to a new output `typing.NamedTuple` class whose fields include the added ones. Annotating the map function's return type (or calling `.with_output_types(...)`) tells Beam the output schema, so the output keeps concrete field types instead of falling back to `Any`. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct with the additional fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(AddFields.<PurchasePojo>create()
@@ -4822,47 +4857,133 @@ purchases.apply(AddFields.<PurchasePojo>create()
     .field("transactions.isFlagged", FieldType.BOOLEAN, false));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_add_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_add_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in a `PCollection` with an expanded schema. All of the rows and fields of the input, but also with the specified
 fields added to the schema. All resulting rows will have null values filled in for the **timeOfDaySeconds** and the
 **shippingAddress.deliveryNotes** fields, and a false value filled in for the **transactions.isFlagged** field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+When the input is already a `PCollection` of `beam.Row` (for example, produced by `beam.Row` or `beam.Select`) or a dataclass, mapping to `beam.Row(...)` with explicit keyword arguments also preserves the inferred field types for top-level fields and nested dataclasses. With a `typing.NamedTuple` input such as `Purchase` (or when rebuilding a nested `typing.NamedTuple` field from a dataclass), map to a target `NamedTuple` as above, because attribute access on a `NamedTuple` is inferred as `Any`.
+{{< /paragraph >}}
 
 ##### **Removing fields from a schema**
 
+You can remove top-level or nested fields from a schema.
+
+{{< paragraph class="language-java">}}
 `DropFields` allows specific fields to be dropped from a schema. Input rows will have their schemas truncated, and any
 values for dropped fields will be removed from the output. Nested fields can also be dropped using the field selection
 syntax.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following snippet
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, drop fields by mapping each row to a new output `typing.NamedTuple` that omits the dropped fields (or to a `beam.Row` with explicit keyword arguments when the input is already a `beam.Row`, or a dataclass for top-level fields and nested dataclasses; rebuilding a nested `typing.NamedTuple` field on a dataclass still requires a target `typing.NamedTuple` to preserve concrete field types). Register the output `typing.NamedTuple` class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct without the dropped fields and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(DropFields.fields("userId", "shippingAddress.streetAddress"));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_drop_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_drop_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in a copy of the input with those two fields and their corresponding values removed.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+The nested `ShippingAddressWithoutStreet` rebuilds `shipping_address` without its `street_address` field.
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+To drop a nested field as well, define a nested target struct that omits that field and use it as the field type in the outer target struct. For example, a `ShippingAddressWithoutStreet` struct without `StreetAddress` used as the `ShippingAddress` field type in `PurchaseWithoutUser` drops `shippingAddress.streetAddress` together with `userId`.
+{{< /paragraph >}}
 
 ##### **Renaming schema fields**
 
+You can rename fields in a schema without changing their values.
+
+{{< paragraph class="language-java">}}
 `RenameFields` allows specific fields in a schema to be renamed. The field values in input rows are left unchanged, only
 the schema is modified. This transform is often used to prepare records for output to a schema-aware sink, such as an
 RDBMS, to make sure that the `PCollection` schema field names match that of the output. It can also be used to rename
 fields generated by other transforms to make them more usable (similar to SELECT AS in SQL). Nested fields can also be
 renamed using the field-selection syntax.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 For example, the following snippet
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, rename fields by mapping each row to a new output `typing.NamedTuple` that uses the new field names. Register the output class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. For example:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define a struct whose fields carry the new schema names and use `beam.ParDo` with a named function registered in `init()` to map each `Purchase` to it:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 purchases.apply(RenameFields.<PurchasePojo>create()
   .rename("userId", "userIdentifier")
-  .rename("shippingAddress.streetAddress", "shippingAddress.street"));
+  .rename("shippingAddress.streetAddress", "street"));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_rename_fields >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_rename_fields >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Results in the same set of unmodified input elements, however the schema on the PCollection has been changed to rename
 **userId** to **userIdentifier** and **shippingAddress.streetAddress** to **shippingAddress.street**.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+Nested fields can be renamed by defining a nested `typing.NamedTuple` with the new field names and rebuilding it inside the map function.
+{{< /paragraph >}}
 
 ##### **Converting between types**
 
+You can convert records between types that have equivalent schemas (automatically via `Convert` in Java, or by mapping elements explicitly in Python and Go).
+
+{{< paragraph class="language-java">}}
 As mentioned, Beam can automatically convert between different Java types, as long as those types have equivalent
 schemas. One way to do this is by using the `Convert` transform, as follows.
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+The Python SDK has no `Convert` transform and does not implicitly convert between distinct `typing.NamedTuple` classes, even when they have the same fields. To convert to another `NamedTuple`, map elements to the target class with a return-type annotation or `.with_output_types(...)`, and register the target class with `beam.coders.registry.register_row(...)` (nested row types are encoded through the outer class's schema; register a nested class separately if you use it directly as a `PCollection` element type) so Beam uses `RowCoder` (instead of the pickle fallback) for the output. To get a row representation with concrete field types, map a dataclass to `beam.Row` with explicit keyword arguments; mapping from a `NamedTuple` leaves the fields as `Any` (use a target `NamedTuple` when concrete field types matter). Register the dataclass with `beam.coders.registry.register_row(...)` as well so its input uses `RowCoder`. For example, if `purchase_dataclasses` is a `PCollection` of `PurchaseRecord` dataclasses:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+In the Go SDK, define the target struct and use `beam.ParDo` with a named function registered in `init()` to map one struct type to another. For example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<PurchaseBean> purchaseBeans = readPurchasesAsBeans();
@@ -4870,26 +4991,59 @@ PCollection<PurchasePojo> pojoPurchases =
     purchaseBeans.apply(Convert.to(PurchasePojo.class));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_convert >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_convert >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 Beam will validate that the inferred schema for `PurchasePojo` matches that of the input `PCollection`, and will
 then cast to a `PCollection<PurchasePojo>`.
+{{< /paragraph >}}
 
+{{< paragraph class="language-java">}}
 Since the `Row` class can support any schema, any `PCollection` with schema can be cast to a `PCollection` of rows, as
 follows.
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<Row> purchaseRows = purchaseBeans.apply(Convert.toRows());
 {{< /highlight >}}
 
+{{< paragraph class="language-java">}}
 If the source type is a single-field schema, Convert will also convert to the type of the field if asked, effectively
-unboxing the row. For example, give a schema with a single INT64 field, the following will convert it to a
+unboxing the row. For example, given a schema with a single INT64 field, the following will convert it to a
 `PCollection<Long>`
+{{< /paragraph >}}
+
+{{< paragraph class="language-py" >}}
+In the Python SDK, extract a single field by mapping to that field and annotating the output type. For example, if
+`value_rows` is a `PCollection` of single-field rows:
+{{< /paragraph >}}
+
+{{< paragraph class="language-go" >}}
+For a schema'd struct, a `beam.ParDo` that returns a single field extracts that field, for example:
+{{< /paragraph >}}
 
 {{< highlight java >}}
 PCollection<Long> longs = rows.apply(Convert.to(TypeDescriptors.longs()));
 {{< /highlight >}}
 
+{{< highlight py >}}
+{{< code_sample "sdks/python/apache_beam/examples/snippets/snippets.py" schema_extract_field >}}
+{{< /highlight >}}
+
+{{< highlight go >}}
+{{< code_sample "sdks/go/examples/snippets/06schemas.go" schema_extract_field >}}
+{{< /highlight >}}
+
+{{< paragraph class="language-java">}}
 In all cases, type checking is done at pipeline graph construction, and if the types do not match the schema then the
 pipeline will fail to launch.
+{{< /paragraph >}}
 
 #### 6.6.3. Schemas in ParDo
 
@@ -8283,6 +8437,51 @@ p.apply("Read",
     .withExtraPackages(ImmutableList.of("my_python_package")))
 ```
 
+In a Go pipeline, you can similarly invoke Python transforms by their fully qualified name using [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) with [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) and the URN `"beam:transforms:python:fully_qualified_named"`:
+
+```go
+type readKwargs struct {
+    FilePattern string `beam:"file_pattern"`
+    Validate    bool   `beam:"validate"`
+}
+
+pet := python.NewExternalTransform[struct{}, readKwargs]("apache_beam.io.ReadFromText")
+pet.WithKwargs(readKwargs{FilePattern: inputFile, Validate: false})
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(python.ExpansionServiceModule)
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    nil,
+    beam.UnnamedOutput(typex.New(reflectx.String)))
+lines := res[beam.UnnamedOutputTag()]
+```
+
+If your transform exists in an external PyPI package, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) to install the extra PyPI packages into the local expansion-time virtual environment. If the Python transform requires an explicit output coder request so the Go SDK can decode its output, tag the output type with [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) instead of `beam.UnnamedOutput`:
+
+```go
+pet := python.NewExternalTransform[struct{}, struct{}]("my_python_package.BeamReadPTransform")
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(
+    python.ExpansionServiceModule,
+    xlangx.AddExtraPackages([]string{"my_python_package"}))
+outputType := map[string]typex.FullType{xlang.SetOutputCoder: typex.New(reflectx.String)}
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    nil,
+    outputType)
+lines := res[beam.UnnamedOutputTag()]
+```
+
+> **Note:** Unlike Java's `PythonExternalTransform.withExtraPackages`, Go's `xlangx.AddExtraPackages` **only** installs packages into the local expansion-time virtual environment and does **not** stage or distribute them to execution-time Python SDK harness workers. Unless those packages are also available at execution time, Python workers fail with `ModuleNotFoundError`. To supply runtime dependencies to Python workers, either include the packages in a custom Python SDK harness container image or start `apache_beam.runners.portability.expansion_service_main` manually (from an environment that already has the package installed for expansion) with `--requirements_file` for PyPI packages or `--extra_package` for a local or GCS `.tar`, `.tar.gz`, `.whl`, or `.zip` package archive.
+
+See [Using cross-language transforms in a Go pipeline](#1323-using-cross-language-transforms-in-a-go-pipeline) for full import paths, `xlang.SetOutputCoder` limitations, and additional examples.
+
 Alternatively, you may want to create a Python module that registers an existing Python transform as a cross-language transform for use with the Python expansion service and calls into that existing transform to perform its intended operation. A registered URN can be used later in an expansion request for indicating an expansion target.
 
 **Defining the Python module**
@@ -8506,21 +8705,28 @@ Beam's expansion service in which case an expansion service will be auto-started
 
 #### 13.2.3. Using cross-language transforms in a Go pipeline
 
-If a Go-specific wrapper for a cross-language is available, use that. Otherwise, you have to use the
-lower-level [CrossLanguage](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage)
-function to access the transform.
+Users have three options to use cross-language transforms in a Go pipeline. At the highest level of abstraction, some popular Java and Python transforms are accessible through dedicated Go wrapper packages. For example, the Go SDK provides Java I/O wrappers such as [`kafkaio`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/io/xlang/kafkaio) as well as Python wrappers such as [`dataframe`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe) (which uses the Python SDK's `DataframeTransform`) and [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) (which uses the Python SDK's `RunInference`). When an SDK-specific wrapper is not available for a target Python transform, you can use [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) with [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) by specifying the fully qualified name of the Python transform. If you want to use external transforms from SDKs other than Python, or Python transforms registered under a custom URN (whose third colon-separated segment must be `python`; see **Using the CrossLanguage function** below), you can also use the lower-level [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) function directly.
 
 **Expansion Services**
 
-The Go SDK supports automatically starting Java expansion services if an expansion address is not provided, although this is slower than
-providing a persistent expansion service. Many wrapped Java transforms manage perform this automatically; if you wish to do this manually, use the `xlangx` package's
-[UseAutomatedJavaExpansionService()](https://pkg.go.dev/github.com/apache/beam/sdks/v2@v2.40.0/go/pkg/beam/core/runtime/xlangx#UseAutomatedJavaExpansionService) function. In order to use Python cross-language transforms, you must manually start any necessary expansion
-services on your local machine and ensure they are accessible to your code during pipeline construction.
+The Go SDK supports automatically starting both Java and Python expansion services if an expansion address is not provided, although this is slower than providing a persistent expansion service. Many wrapped Java and Python transforms do this automatically when no expansion address is specified. If you want to configure an automated expansion service directly:
+
+* For Java transforms, use [`xlangx.UseAutomatedJavaExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedJavaExpansionService) (with optional [`xlangx.AddClasspaths`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddClasspaths)).
+* For Python transforms, use [`xlangx.UseAutomatedPythonExpansionService`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#UseAutomatedPythonExpansionService) with [`python.ExpansionServiceModule`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#ExpansionServiceModule), and optional [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to install extra PyPI packages into the local expansion-time virtual environment. Automated Python expansion requires a local Python installation (configured via `PYTHON_PATH`, or `python`/`python3` on your `PATH`). Note that `xlangx.AddExtraPackages` does not stage packages to execution-time Python SDK harness workers; runtime dependencies must be pre-installed in a custom Python SDK harness container image or staged via a manually started expansion service (running in an environment that already has the packages installed for expansion) using `--requirements_file` for PyPI packages or `--extra_package` for local or GCS `.tar`, `.tar.gz`, `.whl`, or `.zip` package archives.
+
+Alternatively, you can start a persistent Python expansion service manually and pass its address (such as `"localhost:<PORT>"`) to the wrapper's `WithExpansionAddr` option or directly to `beam.CrossLanguage`:
+
+{{< highlight >}}
+$ python -m apache_beam.runners.portability.expansion_service_main -p <PORT> --fully_qualified_name_glob="*"
+{{< /highlight >}}
+
+> **Note:** `expansion_service_main` listens with an insecure, unauthenticated gRPC server on `0.0.0.0:<PORT>` (also serving `ArtifactRetrievalService`). Do **not** expose it on untrusted networks: scoping `--fully_qualified_name_glob` (for example, to `'my_python_package.*'` instead of `'*'`) restricts which transform constructors can be expanded, but does **not** prevent arbitrary Python execution from untrusted clients because `beam:logical_type:python_callable:v1` (`python.CallableSource`) payload fields are evaluated during `RowCoder.decode` before the glob filter runs, and broad prefixes such as `'apache_beam.*'` also permit callable-accepting transforms. Restrict network access (for example, via firewall rules or loopback-only access) in addition to narrowing `--fully_qualified_name_glob`.
 
 **Using an SDK wrapper**
 
-To use a cross-language transform through an SDK wrapper, import the package for the SDK wrapper
-and call it from your pipeline as shown in the example:
+To use a cross-language transform through an SDK wrapper, import the package for the SDK wrapper and call it from your pipeline.
+
+For example, to use the Java `KafkaIO` wrapper:
 
 ```go
 import (
@@ -8537,11 +8743,100 @@ kafkaRecords := kafkaio.Read(
     kafkaio.ConsumerConfigs(map[string]string{"auto.offset.reset": "earliest"}))
 ```
 
+To use a Python cross-language transform wrapper such as [`dataframe.Transform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe#Transform):
+
+```go
+import (
+    "reflect"
+
+    "github.com/apache/beam/sdks/v2/go/pkg/beam"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/dataframe"
+)
+
+type MyRow struct {
+    A int64 `beam:"a"`
+    B int32 `beam:"b"`
+}
+
+func init() {
+    beam.RegisterType(reflect.TypeOf((*MyRow)(nil)).Elem())
+}
+
+// Dataframe Transform using an automated Python expansion service.
+// Pass dataframe.WithExpansionAddr("localhost:<PORT>") to use a pre-started service.
+outCol := dataframe.Transform(
+    s,
+    "lambda df: df.groupby('a').sum()",
+    input,
+    reflect.TypeOf((*MyRow)(nil)).Elem(),
+    dataframe.WithIndexes())
+```
+
+Similarly, you can run scikit-learn inference through the [`inference`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference) wrapper, which automatically installs `scikit-learn` and `pandas` into the automated Python expansion service virtual environment via `xlangx.AddExtraPackages` when no expansion address is provided:
+
+```go
+import (
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/inference"
+)
+
+predictions := inference.SklearnModel(modelURI).RunInference(s, input)
+```
+
+**Using the python.NewExternalTransform function**
+
+When an SDK-specific wrapper is not available for a Python transform, you can access it by specifying its fully qualified name and constructor arguments with [`python.NewExternalTransform`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#NewExternalTransform) and passing the encoded payload to [`beam.CrossLanguage`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam#CrossLanguage) with the URN `"beam:transforms:python:fully_qualified_named"`.
+
+The generic type parameters `[A, K]` specify the Go struct types for positional arguments (`WithArgs`) and keyword arguments (`WithKwargs`), respectively; use `struct{}` when none are needed. Use `beam:"..."` struct tags so keyword argument names match the Python constructor parameters, and use [`python.CallableSource`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python#CallableSource) for Python callable arguments such as lambdas or function definitions.
+
+```go
+import (
+    "reflect"
+
+    "github.com/apache/beam/sdks/v2/go/pkg/beam"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/core/typex"
+    "github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang/python"
+)
+
+type dfKwargs struct {
+    Func           python.CallableSource `beam:"func"`
+    IncludeIndexes bool                  `beam:"include_indexes"`
+}
+
+pet := python.NewExternalTransform[struct{}, dfKwargs](
+    "apache_beam.dataframe.transforms.DataframeTransform")
+pet.WithKwargs(dfKwargs{
+    Func:           python.CallableSource("lambda df: df.groupby('a').sum()"),
+    IncludeIndexes: true,
+})
+
+pl := beam.CrossLanguagePayload(pet)
+expansionAddr := xlangx.UseAutomatedPythonExpansionService(python.ExpansionServiceModule)
+outputType := beam.UnnamedOutput(typex.New(reflect.TypeOf((*MyRow)(nil)).Elem()))
+res := beam.CrossLanguage(
+    s,
+    "beam:transforms:python:fully_qualified_named",
+    pl,
+    expansionAddr,
+    beam.UnnamedInput(input),
+    outputType)
+outCol := res[beam.UnnamedOutputTag()]
+```
+
+If the target Python transform depends on additional PyPI packages, pass [`xlangx.AddExtraPackages`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/xlangx#AddExtraPackages) to `xlangx.UseAutomatedPythonExpansionService` to install them into the local expansion-time virtual environment. As noted in **Expansion Services** above, `xlangx.AddExtraPackages` does not stage packages to execution-time Python workers; provide runtime dependencies via a custom Python SDK harness container image or a manually started expansion service (from an environment with those packages installed for expansion) using `--requirements_file` for PyPI packages or `--extra_package` for local or GCS `.tar`, `.tar.gz`, `.whl`, or `.zip` package archives.
+
+If the Python expansion service requires an explicit output coder request so the Go SDK can decode the output `PCollection` (as in the [`inference`](https://github.com/apache/beam/blob/master/sdks/go/pkg/beam/transforms/xlang/inference/inference.go) wrapper, which maps an input type to a distinct output `reflect.Type` such as `outputT`), import `"github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang"` and pass `map[string]typex.FullType{xlang.SetOutputCoder: typex.New(outputT)}` using [`xlang.SetOutputCoder`](https://pkg.go.dev/github.com/apache/beam/sdks/v2/go/pkg/beam/transforms/xlang#SetOutputCoder) as the output types argument to `beam.CrossLanguage`; the output is still retrieved via `res[beam.UnnamedOutputTag()]`.
+
+Note two current SDK limitations when using `xlang.SetOutputCoder`:
+
+* **Single unnamed output only:** `xlang.SetOutputCoder` supports only one unnamed output. When `xlang.SetOutputCoder` is present, the Go SDK uses only that entry and replaces the output map with `beam.UnnamedOutputTag()` (dropping any other output tags), and the Python expansion service rejects multiple output coder requests with `ValueError`.
+* **Output coder must differ from input coders and their component coders:** Due to a known Go SDK coder-namespacing issue, if the requested output type has the same coder as an input `PCollection` (for example, `string` to `string`) or any component coder of an input `PCollection` (for example, `[]string` to `string`), the un-namespaced coder ID is missing from the expansion request components and expansion fails in the Python expansion service when `element_type_from_coder_id` falls back to unpickling the coder ID (for example, `binascii.Error: Incorrect padding` or `OSError: Invalid data stream`).
+
 **Using the CrossLanguage function**
 
-When an SDK-specific wrapper isn't available, you will have to access the cross-language transform through the `beam.CrossLanguage` function.
+When an SDK-specific wrapper isn't available and you are calling a transform registered by URN, access the cross-language transform directly through the `beam.CrossLanguage` function. When targeting the Python expansion service with a custom URN from Go, the URN's third colon-separated segment must currently be `python` (for example, `beam:transforms:python:<custom_name>`) so the Go SDK adds the synthetic input producers required by Python's expansion service and registers output coders for `xlang.SetOutputCoder`.
 
-1. Make sure you have the appropriate expansion service running. See the expansion service section for details.
+1. Make sure you have the appropriate expansion service running, or configure an automated expansion service address. See the **Expansion Services** section for details.
 2. Make sure the transform you're trying to use is available and can be used by the expansion service.
    Refer to [Creating cross-language transforms](#create-x-lang-transforms) for details.
 3. Use the `beam.CrossLanguage` function in your pipeline as appropriate. Reference the URN, payload,
@@ -8553,8 +8848,14 @@ When an SDK-specific wrapper isn't available, you will have to access the cross-
    functions as shortcuts for single, unnamed inputs/outputs or define a map for named ones.
 
    ```go
+   import (
+       "github.com/apache/beam/sdks/v2/go/pkg/beam"
+       "github.com/apache/beam/sdks/v2/go/pkg/beam/core/typex"
+       "github.com/apache/beam/sdks/v2/go/pkg/beam/core/util/reflectx"
+   )
+
    type prefixPayload struct {
-      Data string `beam:"data"`
+       Data string `beam:"data"`
    }
    urn := "beam:transforms:xlang:test:prefix"
    payload := beam.CrossLanguagePayload(prefixPayload{Data: prefix})
@@ -8563,8 +8864,8 @@ When an SDK-specific wrapper isn't available, you will have to access the cross-
    res := beam.CrossLanguage(s, urn, payload, expansionAddr, beam.UnnamedInput(inputPCol), outT)
    ```
 
-4. After the job has been submitted to the Beam runner, shutdown the expansion service by
-   terminating the expansion service process.
+4. If you started an expansion service manually, shut it down after the job has been submitted to
+   the Beam runner by terminating the expansion service process.
 
 #### 13.2.4. Using cross-language transforms in a Typescript pipeline
 
