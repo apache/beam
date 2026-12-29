@@ -696,9 +696,29 @@ def _split_for_shards(df, num_shards):
       yield piece
 
 
-def _parquet_partitions(df, columns):
+def _normalize_partition_cols(columns):
+  if columns is None:
+    return []
+  if isinstance(columns, str):
+    return [columns]
+  if (not isinstance(columns, (list, tuple)) or
+      not all(isinstance(name, str) for name in columns)):
+    raise TypeError('partition_cols must be a column name or sequence of names')
+  if len(columns) != len(set(columns)):
+    raise ValueError('partition_cols contains duplicate column names')
+  return list(columns)
+
+
+def _parquet_partitions(df, columns, index, num_shards):
   import pyarrow as pa
 
+  index_levels = [name for name in columns if name not in df.columns]
+  for name in index_levels:
+    if index is False or name not in df.index.names:
+      raise ValueError(
+          f'partition_cols contains an unavailable field: {name!r}')
+  if index_levels:
+    df = df.reset_index(level=index_levels)
   for keys, group in df.groupby(columns, sort=False, observed=True,
                                 dropna=False):
     if len(columns) == 1 and not isinstance(keys, tuple):
@@ -709,7 +729,31 @@ def _parquet_partitions(df, columns):
           '__HIVE_DEFAULT_PARTITION__' if pd.isna(value) else quote(
               pa.scalar(value).cast(pa.string()).as_py(), safe=''))
       parts.append(quote(name, safe='') + '=' + encoded)
-    yield '/'.join(parts), group.drop(columns=columns)
+    destination = '/'.join(parts)
+    group = group.drop(columns=columns)
+    if num_shards and num_shards > 1:
+      for piece in _split_for_shards(group, num_shards):
+        yield destination, piece
+    else:
+      yield destination, group
+
+
+def _partition_file_naming(root, shard_naming):
+  def naming(window, pane, shard, count, compression, destination):
+    filename = shard_naming(
+        window, pane, shard, count, compression, destination)
+    relative_path = destination + '/' + filename
+    filesystem = io.filesystems.FileSystems.get_filesystem(root)
+    if filesystem.has_dirs():
+      parent, _ = filesystem.split(filesystem.join(root, relative_path))
+      try:
+        filesystem.mkdirs(parent)
+      except IOError:
+        if not filesystem.exists(parent):
+          raise
+    return relative_path
+
+  return naming
 
 
 class _WriteToPandas(beam.PTransform):
@@ -725,7 +769,7 @@ class _WriteToPandas(beam.PTransform):
   def expand(self, pcoll):
     kwargs = dict(self.kwargs)
     partitions = (
-        kwargs.pop('partition_cols', None)
+        _normalize_partition_cols(kwargs.pop('partition_cols', None))
         if self.writer == 'to_parquet' else None)
     if partitions or 'file_naming' in kwargs:
       dir, name = self.path, ''
@@ -739,38 +783,24 @@ class _WriteToPandas(beam.PTransform):
       write_to_files_kwargs['max_writers_per_bundle'] = 0
       # WriteToFiles assigns shards per element, and each element here is a
       # whole DataFrame batch, so split the batches to fill every shard.
-      if num_shards > 1:
+      if num_shards > 1 and not partitions:
         pcoll = pcoll | 'SplitForShards' >> beam.FlatMap(
             _split_for_shards, num_shards)
     elif max_writers_per_bundle is not None:
       write_to_files_kwargs['max_writers_per_bundle'] = max_writers_per_bundle
 
-    file_naming = kwargs.pop('file_naming', fileio.default_file_naming(name))
     sink_type = _WriteToPandasFileSink
     if partitions:
       pcoll = pcoll | 'GroupParquetPartitions' >> beam.FlatMap(
-          _parquet_partitions, partitions)
+          _parquet_partitions, partitions, kwargs.get('index'), num_shards)
       write_to_files_kwargs['destination'] = lambda record: record[0]
       sink_type = _PartitionedParquetFileSink
-      shard_naming = file_naming
-      if 'file_naming' not in self.kwargs:
+      shard_naming = kwargs.pop('file_naming', None)
+      if shard_naming is None:
         shard_naming = fileio.default_file_naming('part', '.parquet')
-
-      def partition_naming(
-          window, pane, shard, count, compression, destination):
-        fs = io.filesystems.FileSystems
-        directory = fs.join(dir, destination)
-        if fs.get_filesystem(directory).has_dirs():
-          try:
-            fs.mkdirs(directory)
-          except IOError:
-            if not fs.exists(directory):
-              raise
-        filename = shard_naming(
-            window, pane, shard, count, compression, destination)
-        return destination + '/' + filename
-
-      file_naming = partition_naming
+      file_naming = _partition_file_naming(dir, shard_naming)
+    else:
+      file_naming = kwargs.pop('file_naming', fileio.default_file_naming(name))
     return pcoll | fileio.WriteToFiles(
         path=dir,
         file_naming=file_naming,

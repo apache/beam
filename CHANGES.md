@@ -66,7 +66,6 @@
 
 ## Bugfixes
 
-* Python DataFrame `to_parquet` writes separate dataset directories for the columns in `partition_cols` ([#20915](https://github.com/apache/beam/issues/20915)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
@@ -150,6 +149,7 @@
 
 ## Bugfixes
 
+* (Python) DataFrame `to_parquet` writes separate dataset directories for the columns in `partition_cols` ([#20915](https://github.com/apache/beam/issues/20915)).
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
 * (Java) `SpannerIO.readChangeStream()` now replays an aborted metadata transaction immediately. Previously it resent the aborted commit for up to a minute, which stalled the pipeline and could fail it with `DEADLINE_EXCEEDED` ([#40937](https://github.com/apache/beam/pull/40937)).
