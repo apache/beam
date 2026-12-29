@@ -32,19 +32,7 @@ env:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
-  pull-requests: read
-  checks: read
   contents: read
-  deployments: read
-  id-token: none
-  issues: read
-  discussions: read
-  packages: read
-  pages: read
-  repository-projects: read
-  security-events: read
-  statuses: read
 
 jobs:
   beam_CleanUpPrebuiltSDKImages:
@@ -69,9 +57,9 @@ jobs:
           disable-cache: true
       - name: GCloud Docker credential helper
         run: |
-          gcloud auth configure-docker gcr.io && \
           gcloud auth configure-docker us.gcr.io
       - name: run remove stale sdk container images
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :beam-test-tools:removeStaleSDKContainerImages
+          arguments: -PcleanupScope=private

@@ -31,6 +31,7 @@ on:
   schedule:
   - cron: "0 6 * * *"
 env:
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
   docker_registry: gcr.io
   release: "${{ github.event.inputs.RELEASE || '2.79.0' }}"
   rc: "${{ github.event.inputs.RC || '2' }}"
@@ -97,6 +98,7 @@ jobs:
       - name: Push docker images
         run: |
           ./gradlew ${{ matrix.images_to_publish.gradle_task }} \
+          --no-build-cache \
           -PisRelease \
           -PpythonVersion=3.11 \
           -Pdocker-pull-licenses \

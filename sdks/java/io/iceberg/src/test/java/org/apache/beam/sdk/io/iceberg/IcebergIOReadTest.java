@@ -65,6 +65,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.util.RowFilter;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
@@ -362,6 +363,57 @@ public class IcebergIOReadTest {
             required(2, "data", StructType.of(required(4, "value", StringType.get()))),
             required(5, "metadata", StringType.get()));
     assertTrue(projectDrop.sameSchema(expectedDrop));
+  }
+
+  @Test
+  public void testScanWithSecretPlaceholders() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default", "secret_table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Table simpleTable = warehouse.createTable(tableId, schemaForMode(TestFixtures.SCHEMA, 1));
+    final Schema schema = icebergSchemaToBeamSchema(simpleTable.schema());
+
+    List<List<Record>> expectedRecords = warehouse.commitData(simpleTable);
+
+    // The warehouse is only found if the placeholder is resolved, at expansion (to read the
+    // schema) and on workers (to scan the table).
+    String hadoopSecret = "read-hadoop-secret-" + UUID.randomUUID();
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("secret_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    "${type:TestSecret;secret:" + warehouse.location + "}"))
+            .setConfigProperties(
+                ImmutableMap.of(
+                    "beam.test.secret", "${type:CountingTestSecret;secret:" + hadoopSecret + "}"))
+            .build();
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig).from(tableId);
+
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(simpleTable.currentSnapshot().snapshotId());
+    }
+    final List<Row> expectedRows =
+        expectedRecords.stream()
+            .flatMap(List::stream)
+            .map(record -> IcebergUtils.icebergRecordToBeamRow(schema, record))
+            .collect(Collectors.toList());
+
+    PCollection<Row> output = testPipeline.apply(read);
+
+    PAssert.that(output)
+        .satisfies(
+            (Iterable<Row> rows) -> {
+              assertThat(rows, containsInAnyOrder(expectedRows.toArray()));
+              return null;
+            });
+
+    testPipeline.run().waitUntilFinish();
+    // The Hadoop configuration placeholder was resolved, and fetched once in this JVM.
+    assertEquals(1, TestSecretRegistrar.fetches(hadoopSecret));
   }
 
   @Test

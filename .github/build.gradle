@@ -45,11 +45,15 @@ buildscript {
  */
 class RunnerPoolValidator {
   static final Set<String> RELEASE_POOL_ALLOWED_WORKFLOWS = [
+    'beam_IODatastoresCredentialsRotation.yml',
+    'beam_MetricsCredentialsRotation.yml',
+    'beam_Publish_Beam_SDK_Snapshots.yml',
     'beam_Publish_BeamMetrics.yml',
     'beam_Publish_Docker_Snapshots.yml',
     'beam_Release_NightlySnapshot.yml',
     'beam_Release_Python_NightlySnapshot.yml',
     'build_release_candidate.yml',
+    'build_runner_image.yml',
     'build_wheels.yml',
     'deploy_release_candidate_pypi.yaml',
     'finalize_release.yml',
@@ -66,7 +70,7 @@ class RunnerPoolValidator {
   static final Set<String> ALLOWED_POOL_LABELS = (NON_RELEASE_POOL_LABELS + ['release']) as Set
 
   // Workflow-level `on:` triggers permitted on workflows that contain `release`-pool jobs.
-  // `pull_request` is included solely because `build_wheels.yml` declares `on: pull_request`;
+  // `pull_request` is included because `build_wheels.yml` and `build_runner_image.yml` declare `on: pull_request`;
   // actual execution on `release` during `pull_request` is still blocked below by requiring
   // every job referencing `release` to either exclude `pull_request` in its `if:` condition
   // or route `pull_request` to a non-release pool in `runs-on`.
@@ -425,6 +429,22 @@ jobs:
   build:
     runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'release' || 'main' }}"]
 ''', "exclude 'pull_request'")
+
+    expectPass('build_runner_image.yml split PR job and multi-line non-PR guard allowed', 'build_runner_image.yml', '''
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+  publish:
+    if: |
+      github.event_name != 'pull_request' &&
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, ubuntu-24.04, release]
+''')
 
     expectFail('disjunctive if guard allowing pull_request rejected', 'build_wheels.yml', '''
 on:
