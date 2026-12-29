@@ -1245,8 +1245,10 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby('B', observed=False).ngroups,
         df,
         nonparallel=True)
+    # 'A' first so the categorical key sits at level 1: a check that only
+    # looked at level 0 would pass otherwise.
     self._run_test(
-        lambda df: df.groupby(['B', 'A'], observed=False).ngroups,
+        lambda df: df.groupby(['A', 'B'], observed=False).ngroups,
         df,
         nonparallel=True)
 
@@ -2075,6 +2077,15 @@ class GroupByTest(_AbstractFrameTest):
         lambda df: df.groupby('group').ngroups / df.groupby('bool').ngroups,
         GROUPBY_DF)
     self._run_test(lambda df: df.foo / df.groupby('group').ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_empty(self):
+    self._run_test(lambda df: df.groupby('group').ngroups, GROUPBY_DF.iloc[:0])
+
+  def test_groupby_ngroups_all_nan_key(self):
+    df = GROUPBY_DF.copy()
+    df['group'] = np.nan
+    self._run_test(lambda df: df.groupby('group').ngroups, df)
+    self._run_test(lambda df: df.groupby('group', dropna=False).ngroups, df)
 
   def test_groupby_user_guide(self):
     # Example from https://pandas.pydata.org/docs/user_guide/groupby.html
