@@ -27,6 +27,7 @@ import time
 import pytest
 
 from apache_beam.options import pipeline_options
+from apache_beam.testing import test_utils
 from apache_beam.testing.test_pipeline import TestPipeline
 
 MAX_SUPPORTED_PYTHON_VERSION = (3, 14)
@@ -188,6 +189,12 @@ def pytest_configure(config):
     _configure_testcontainers_timeouts()
   except ImportError:
     print("The testcontainers library is not installed.")
+  try:
+    tc_timeout = float(os.getenv("TC_TIMEOUT") or "120")
+    docker_timeout = test_utils.configure_docker_client_timeout(tc_timeout)
+    print("Set docker-py DEFAULT_TIMEOUT_SECONDS=%d" % docker_timeout)
+  except ImportError:
+    print("The docker library is not installed.")
 
   TestPipeline.pytest_test_pipeline_options = config.getoption(
       'test_pipeline_options', default='')

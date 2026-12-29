@@ -26,6 +26,7 @@ import contextlib
 import hashlib
 import importlib
 import importlib.abc
+import math
 import os
 import shutil
 import struct
@@ -186,6 +187,47 @@ def block_imports(*packages):
   finally:
     sys.meta_path.remove(blocker)
     sys.modules.update(hidden_modules)
+
+
+def configure_docker_client_timeout(default_timeout=120.0):
+  """Configures docker-py's default HTTP socket timeout for tests.
+
+  ``docker-py`` hardcodes ``DEFAULT_TIMEOUT_SECONDS = 60`` inside
+  ``docker.client.DockerClient.from_env()`` / ``from_context()`` and does not
+  read ``TC_TIMEOUT`` or ``DOCKER_CLIENT_TIMEOUT``. Under concurrent CI load,
+  Docker daemon API calls (such as creating ``testcontainers-ryuk`` or
+  force-removing containers during teardown) can exceed 60s and raise
+  ``UnixHTTPConnectionPool`` ``ReadTimeout``.
+
+  Reads ``DOCKER_CLIENT_TIMEOUT`` if set; otherwise uses at least 60s or
+  ``default_timeout`` (typically ``TC_TIMEOUT``). Updates both
+  ``docker.constants.DEFAULT_TIMEOUT_SECONDS`` and
+  ``docker.client.DEFAULT_TIMEOUT_SECONDS``.
+
+  Returns:
+    The configured timeout in seconds.
+  """
+  import docker.client
+  import docker.constants
+
+  raw_timeout = os.getenv('DOCKER_CLIENT_TIMEOUT')
+  if raw_timeout and raw_timeout.strip():
+    parsed = float(raw_timeout)
+    if not math.isfinite(parsed) or parsed <= 0:
+      raise ValueError(
+          'DOCKER_CLIENT_TIMEOUT must be a positive finite number, '
+          f'got {raw_timeout!r}')
+    docker_timeout = max(1, math.ceil(parsed))
+  else:
+    if not math.isfinite(default_timeout):
+      raise ValueError(
+          'default_timeout must be a finite number, '
+          f'got {default_timeout!r}')
+    docker_timeout = max(60, math.ceil(default_timeout))
+
+  docker.constants.DEFAULT_TIMEOUT_SECONDS = docker_timeout
+  docker.client.DEFAULT_TIMEOUT_SECONDS = docker_timeout
+  return docker_timeout
 
 
 def require_linux_docker():

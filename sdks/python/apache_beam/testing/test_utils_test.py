@@ -214,6 +214,70 @@ class RequireLinuxDockerTest(unittest.TestCase):
         docker_client.client.api.headers['x-tc-sid'], fake_tc_labels.SESSION_ID)
 
 
+class ConfigureDockerClientTimeoutTest(unittest.TestCase):
+  def _fake_docker_modules(self):
+    fake_docker = types.ModuleType('docker')
+    fake_constants = types.ModuleType('docker.constants')
+    fake_client = types.ModuleType('docker.client')
+    fake_constants.DEFAULT_TIMEOUT_SECONDS = 60
+    fake_client.DEFAULT_TIMEOUT_SECONDS = 60
+    fake_docker.constants = fake_constants
+    fake_docker.client = fake_client
+    return {
+        'docker': fake_docker,
+        'docker.constants': fake_constants,
+        'docker.client': fake_client,
+    }
+
+  def test_uses_default_timeout_when_env_unset(self):
+    modules = self._fake_docker_modules()
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
+      with mock.patch.dict(sys.modules, modules):
+        timeout = utils.configure_docker_client_timeout(120.0)
+    self.assertEqual(timeout, 120)
+    self.assertEqual(modules['docker.constants'].DEFAULT_TIMEOUT_SECONDS, 120)
+    self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 120)
+
+  def test_respects_higher_tc_timeout_and_floors_default_at_60(self):
+    modules = self._fake_docker_modules()
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
+      with mock.patch.dict(sys.modules, modules):
+        self.assertEqual(utils.configure_docker_client_timeout(300.0), 300)
+        self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 300)
+        self.assertEqual(utils.configure_docker_client_timeout(30.0), 60)
+        self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 60)
+
+  def test_env_var_overrides_default_timeout(self):
+    modules = self._fake_docker_modules()
+    with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '180'}):
+      with mock.patch.dict(sys.modules, modules):
+        timeout = utils.configure_docker_client_timeout(120.0)
+    self.assertEqual(timeout, 180)
+    self.assertEqual(modules['docker.constants'].DEFAULT_TIMEOUT_SECONDS, 180)
+    self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 180)
+
+    with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '45'}):
+      with mock.patch.dict(sys.modules, modules):
+        timeout = utils.configure_docker_client_timeout(120.0)
+    self.assertEqual(timeout, 45)
+    self.assertEqual(modules['docker.client'].DEFAULT_TIMEOUT_SECONDS, 45)
+
+  def test_invalid_env_var_raises_value_error(self):
+    modules = self._fake_docker_modules()
+    for bad_value in ('0', '-5', 'nan', 'inf'):
+      with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': bad_value}):
+        with mock.patch.dict(sys.modules, modules):
+          with self.assertRaises(ValueError):
+            utils.configure_docker_client_timeout(120.0)
+
+  def test_missing_docker_raises_import_error(self):
+    with utils.block_imports('docker'):
+      with self.assertRaises(ImportError):
+        utils.configure_docker_client_timeout(120.0)
+
+
 class LCGeneratorTest(unittest.TestCase):
   Generator = utils.LCGenerator
 
