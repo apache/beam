@@ -261,10 +261,13 @@ class GcsUtilV2 {
     storageOptionsBuilder.setStorageRetryStrategy(
         StorageRetryStrategy.getUniformStorageRetryStrategy());
 
-    // Let an attempt that hit the read timeout be retried.
+    // Let an attempt that hit the read timeout be retried. Without a read timeout, allow as much
+    // time as with the default one.
     RetrySettings defaultRetrySettings = ServiceOptions.getDefaultRetrySettings();
     Duration retryBudget =
-        Duration.ofMillis((long) RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER * readTimeoutMillis);
+        Duration.ofMillis(
+            (long) RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER
+                * (readTimeoutMillis > 0 ? readTimeoutMillis : DEFAULT_HTTP_READ_TIMEOUT_MILLIS));
     if (retryBudget.compareTo(defaultRetrySettings.getTotalTimeoutDuration()) > 0) {
       storageOptionsBuilder.setRetrySettings(
           defaultRetrySettings.toBuilder().setTotalTimeoutDuration(retryBudget).build());

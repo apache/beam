@@ -394,10 +394,15 @@ public class GcsUtilV2Test {
 
     options.setGcsHttpRequestReadTimeout(10_000);
     assertEquals(defaults, retrySettingsOf(options));
+  }
 
-    // No read timeout, so no attempt can run into it.
+  /** Disabling the read timeout must not leave less room for retries than the default timeout. */
+  @Test
+  public void testRetryBudgetWithoutReadTimeoutMatchesDefaultReadTimeout() {
+    GcsOptions options = gcsOptions();
     options.setGcsHttpRequestReadTimeout(0);
-    assertEquals(defaults, retrySettingsOf(options));
+
+    assertEquals(retrySettingsOf(gcsOptions()), retrySettingsOf(options));
   }
 
   // ---------------------------------------------------------------------------------------------
