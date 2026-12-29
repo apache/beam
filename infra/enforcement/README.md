@@ -87,7 +87,7 @@ When using the `announce` action, the following environment variables are requir
 - `GITHUB_TOKEN`: GitHub personal access token for creating issues
 - `GITHUB_REPOSITORY`: Repository in format `owner/repo` (default: `apache/beam`)
 - `SMTP_SERVER`: SMTP server for email notifications
-- `SMTP_PORT`: SMTP port (default: 587)
+- `SMTP_PORT`: SMTP port (`sending.py` uses `smtplib.SMTP_SSL`, so set an implicit-TLS port such as `465` rather than the `587` fallback)
 - `EMAIL_ADDRESS`: Email address for sending notifications
 - `EMAIL_PASSWORD`: Email password for authentication
 - `EMAIL_RECIPIENT`: Email address to receive notifications
@@ -132,7 +132,7 @@ Command-line arguments take precedence over configuration file settings.
 
 The enforcement scripts are intended to be run manually by a project administrator with appropriate GCP IAM read permissions rather than from an automated GitHub Actions workflow. This avoids granting shared CI runners project-wide IAM policy read access (such as `resourcemanager.projects.getIamPolicy`), matching how `infra/iam/` Terraform applies are run manually.
 
-First, authenticate with `gcloud auth application-default login` and install dependencies from this directory:
+First, authenticate with `gcloud auth application-default login` (and run `gcloud auth application-default set-quota-project apache-beam-testing` if no default `gcloud` project is configured or your active project does not have `cloudresourcemanager.googleapis.com` enabled) and install dependencies from this directory:
 
 ```bash
 cd infra/enforcement
@@ -148,4 +148,4 @@ python iam.py --action check
 python iam.py --action print
 ```
 
-To create/update GitHub issues and send email alerts using `--action announce`, export `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `SMTP_SERVER`, `SMTP_PORT`, `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, and `EMAIL_RECIPIENT` (for example, `dev@beam.apache.org` using `smtp.gmail.com` on port `465`).
+To create/update GitHub issues and send email alerts using `--action announce`, export `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `SMTP_SERVER`, `SMTP_PORT`, `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, and `EMAIL_RECIPIENT`. Note that `sending.py` connects with `smtplib.SMTP_SSL` (implicit TLS), so explicitly set `SMTP_PORT=465` (e.g., for `smtp.gmail.com`) rather than relying on the `587` default, and note that `config.yml` defaults `action` to `check` (still pass `--action` explicitly to be sure).
