@@ -33,7 +33,7 @@ require (
 	cloud.google.com/go/spanner v1.96.2
 	cloud.google.com/go/storage v1.72.0
 	github.com/aws/aws-sdk-go-v2 v1.51.2
-	github.com/aws/aws-sdk-go-v2/config v1.34.2
+	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.41
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
