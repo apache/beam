@@ -66,7 +66,7 @@ public class FileSystemUtils {
           dst.append('\\').append(c);
           break;
         case '\\':
-          i = doubleSlashes(dst, src, i);
+          dst.append("\\\\");
           break;
         default:
           dst.append(c);
@@ -84,38 +84,25 @@ public class FileSystemUtils {
       classStart++;
     }
 
-    boolean leadingCloseBracket =
-        classStart < src.length
-            && src[classStart] == ']'
-            && findClosingBracket(src, classStart + 1) >= 0;
-    int contentStart = leadingCloseBracket ? classStart + 1 : classStart;
-    int closingBracket = findClosingBracket(src, contentStart);
-    if (closingBracket < 0 || (closingBracket == contentStart && !leadingCloseBracket)) {
+    boolean leadingCloseBracket = classStart < src.length && src[classStart] == ']';
+    int closingBracket = findClosingBracket(src, leadingCloseBracket ? classStart + 1 : classStart);
+    if (closingBracket < 0 || (closingBracket == classStart && !leadingCloseBracket)) {
       throw new PatternSyntaxException(
           "Invalid character class", globExp, originalIndex(globExp, openingBracket));
-    }
-
-    char[] classCharacters = new char[closingBracket - classStart];
-    int characterCount = 0;
-    if (leadingCloseBracket) {
-      classCharacters[characterCount++] = ']';
-    }
-    for (int i = contentStart; i < closingBracket; i++) {
-      classCharacters[characterCount++] = src[i];
     }
 
     dst.append("[[^/]&&[");
     if (negated) {
       dst.append('^');
     }
-    for (int i = 0; i < characterCount; i++) {
-      char classCharacter = classCharacters[i];
-      boolean rangeHyphen = classCharacter == '-' && i > 0 && i < characterCount - 1;
+    for (int i = classStart; i < closingBracket; i++) {
+      char classCharacter = src[i];
+      boolean rangeHyphen = classCharacter == '-' && i > classStart && i < closingBracket - 1;
       if (classCharacter == '\\'
           || classCharacter == '['
           || classCharacter == ']'
           || classCharacter == '&'
-          || (classCharacter == '^' && i == 0)
+          || (classCharacter == '^' && i == classStart)
           || (classCharacter == '-' && !rangeHyphen)) {
         dst.append('\\');
       }
@@ -156,19 +143,5 @@ public class FileSystemUtils {
       }
     }
     return originalPosition;
-  }
-
-  private static int doubleSlashes(StringBuilder dst, char[] src, int i) {
-    // Emit the next character without special interpretation
-    dst.append('\\');
-    if ((i + 1) < src.length) {
-      dst.append('\\');
-      dst.append(src[i]);
-      i++;
-    } else {
-      // A backslash at the very end is treated like an escaped backslash
-      dst.append('\\');
-    }
-    return i;
   }
 }

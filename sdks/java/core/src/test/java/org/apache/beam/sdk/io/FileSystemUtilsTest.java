@@ -93,10 +93,14 @@ public class FileSystemUtilsTest {
 
     String literalBackslash = wildcardToRegexp("[\\]literal.txt");
     assertTrue("\\literal.txt".matches(literalBackslash));
+    assertFalse("aliteral.txt".matches(literalBackslash));
+    assertFalse("/literal.txt".matches(literalBackslash));
 
     String letterOrBackslash = wildcardToRegexp("[a\\]literal.txt");
     assertTrue("aliteral.txt".matches(letterOrBackslash));
     assertTrue("\\literal.txt".matches(letterOrBackslash));
+    assertFalse("bliteral.txt".matches(letterOrBackslash));
+    assertFalse("/literal.txt".matches(letterOrBackslash));
 
     String adjacentClasses = wildcardToRegexp("[*][?]literal.txt");
     assertTrue("*?literal.txt".matches(adjacentClasses));
@@ -110,6 +114,19 @@ public class FileSystemUtilsTest {
     String singleHyphen = wildcardToRegexp("[-]literal.txt");
     assertTrue("-literal.txt".matches(singleHyphen));
     assertFalse("aliteral.txt".matches(singleHyphen));
+
+    String backslashBeforeClass = wildcardToRegexp("foo\\[*]literal.txt");
+    assertTrue("foo\\*literal.txt".matches(backslashBeforeClass));
+    assertFalse("foo\\aliteral.txt".matches(backslashBeforeClass));
+    assertFalse("foo/*literal.txt".matches(backslashBeforeClass));
+
+    String twoBackslashesBeforeClass = wildcardToRegexp("foo\\\\[*]literal.txt");
+    assertTrue("foo\\\\*literal.txt".matches(twoBackslashesBeforeClass));
+    assertFalse("foo\\*literal.txt".matches(twoBackslashesBeforeClass));
+
+    String backslashBeforeNegatedClass = wildcardToRegexp("foo\\[!a]literal.txt");
+    assertTrue("foo\\bliteral.txt".matches(backslashBeforeNegatedClass));
+    assertFalse("foo\\aliteral.txt".matches(backslashBeforeNegatedClass));
 
     String leadingBracket = wildcardToRegexp("[[]literal.txt");
     assertTrue("[literal.txt".matches(leadingBracket));
@@ -138,6 +155,9 @@ public class FileSystemUtilsTest {
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("["));
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!"));
     assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[abc"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!]literal.txt"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("foo\\[]literal.txt"));
   }
 
   @Test

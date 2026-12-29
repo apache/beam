@@ -149,7 +149,7 @@
 
 ## Bugfixes
 
-* (Java) File glob character classes across GCS, S3, Azure Blob Storage, and Iceberg path matching now match literal `*` and `?`, treat leading `!` as negation, treat leading `^` literally, exclude `/`, and reject empty classes `[]` and `[!]` ([#21140](https://github.com/apache/beam/issues/21140)).
+* (Java) File glob character classes across GCS, S3, Azure Blob Storage, and Iceberg path matching now match literal `*` and `?`, treat leading `!` as negation while continuing to treat leading `^` literally, exclude `/`, and reject empty classes `[]` and `[!]` ([#21140](https://github.com/apache/beam/issues/21140)).
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
 * (Java) `SpannerIO.readChangeStream()` now replays an aborted metadata transaction immediately. Previously it resent the aborted commit for up to a minute, which stalled the pipeline and could fail it with `DEADLINE_EXCEEDED` ([#40937](https://github.com/apache/beam/pull/40937)).
