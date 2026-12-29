@@ -139,7 +139,7 @@ runs:
         set -euo pipefail
         toolchain="${RUST_VERSION_INPUT}"
         if [[ "${toolchain}" == "default" ]]; then
-          toolchain="1.98.1"
+          toolchain="1.100.1"
         fi
         if [[ ! "${toolchain}" =~ ^[A-Za-z0-9._-]+$ ]]; then
           echo "Invalid rust-version: ${toolchain}" >&2
@@ -156,6 +156,57 @@ runs:
         echo "${cargo_bin}" >> "${GITHUB_PATH}"
         rustc --version
         cargo --version
+    - name: Install cargo-nextest (Rust)
+      if: ${{ inputs.rust-version != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="0.9.154"
+        cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+        mkdir -p "${cargo_bin}"
+        if [[ -x "${cargo_bin}/cargo-nextest" ]]; then
+          installed="$("${cargo_bin}/cargo-nextest" nextest --version 2>/dev/null || true)"
+          case $'\n'"${installed}"$'\n' in
+            *$'\n'"release: ${version}"$'\n'*)
+              printf '%s\n' "${installed}"
+              exit 0
+              ;;
+          esac
+        fi
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}:${arch}" in
+          Linux:x86_64)
+            target="x86_64-unknown-linux-gnu"
+            sha="4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+            ;;
+          Linux:aarch64|Linux:arm64)
+            target="aarch64-unknown-linux-gnu"
+            sha="991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80"
+            ;;
+          Darwin:*)
+            target="universal-apple-darwin"
+            sha="0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"
+            ;;
+          *)
+            # Windows and other platforms skip prebuilt download; :sdks:rust:testWorkspace falls back to cargo test.
+            echo "Skipping cargo-nextest install on unsupported platform ${os}:${arch}" >&2
+            exit 0
+            ;;
+        esac
+        tmp_dir="$(mktemp -d "${cargo_bin}/.cargo-nextest.XXXXXX")"
+        trap 'rm -rf "${tmp_dir}"' EXIT
+        archive="${tmp_dir}/cargo-nextest.tar.gz"
+        url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}/cargo-nextest-${version}-${target}.tar.gz"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "${archive}" "${url}"
+        if command -v sha256sum > /dev/null 2>&1; then
+          echo "${sha}  ${archive}" | sha256sum -c -
+        else
+          echo "${sha}  ${archive}" | shasum -a 256 -c -
+        fi
+        tar -xzf "${archive}" -C "${tmp_dir}" cargo-nextest
+        mv -f "${tmp_dir}/cargo-nextest" "${cargo_bin}/cargo-nextest"
+        "${cargo_bin}/cargo-nextest" nextest --version
     - name: Install protoc (Rust)
       if: ${{ inputs.rust-version != '' }}
       uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0

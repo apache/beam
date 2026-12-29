@@ -390,6 +390,9 @@ _MAVEN_VERSION = '3.9.6'
 _MAVEN_SHADE_PLUGIN_VERSION = '3.5.1'
 _DEFAULT_ICEBERG_VERSION = '1.12.0'
 _DEFAULT_BIGDATAOSS_GCS_CONNECTOR_VERSION = '4.0.4'
+# IcebergIO moved from Hadoop 3.3.6 to 3.4.3 (and bigdataoss 4.x) in Beam 2.80.0.
+_ICEBERG_BIGDATAOSS4_MIN_BEAM_VERSION = (2, 80, 0)
+_SEMVER_PREFIX_RE = re.compile(r'^(\d+)\.(\d+)(?:\.(\d+))?')
 _APACHE_SNAPSHOT_REPOSITORY_URL = (
     'https://repository.apache.org/content/repositories/snapshots/')
 _MAVEN_WRAPPER_JAR_URL = (
@@ -531,6 +534,16 @@ def _dep_xml(group_id: str, artifact_id: str, version_expr: str) -> str:
       '</dependency>')
 
 
+def _beam_version_at_least(
+    version: str, min_version: tuple[int, int, int]) -> bool:
+  """Returns True if `version` (e.g. '2.80.0-SNAPSHOT') >= `min_version`."""
+  match = _SEMVER_PREFIX_RE.match(str(version).strip())
+  if not match:
+    return False
+  parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+  return parsed >= min_version
+
+
 def _render_pom(version, runner_key, ios):
   """Generates the `pom.xml` used to shade `BeamSqlLine` and selected IOs."""
   iceberg_ver = xml_escape(
@@ -543,6 +556,9 @@ def _render_pom(version, runner_key, ios):
   deps = []
   # IO dependencies precede `beam-sdks-java-extensions-sql-jdbc` so connector
   # classes take precedence during shading (matching `scripts/beam-sql.sh`).
+  pin_bigdataoss_for_iceberg = _beam_version_at_least(
+      version, _ICEBERG_BIGDATAOSS4_MIN_BEAM_VERSION)
+  added_bigdataoss = False
   for io_name in ios:
     deps.append(
         _dep_xml(
@@ -555,8 +571,6 @@ def _render_pom(version, runner_key, ios):
               'org.apache.beam',
               'beam-sdks-java-extensions-sql-delta',
               '${beam.version}'))
-      for gcs_art in ('gcs-connector', 'util-hadoop', 'gcsio', 'util'):
-        deps.append(_dep_xml('com.google.cloud.bigdataoss', gcs_art, gcs_ver))
     elif io_name == 'iceberg':
       deps.append(
           _dep_xml(
@@ -565,6 +579,12 @@ def _render_pom(version, runner_key, ios):
               '${beam.version}'))
       for ice_art in ('iceberg-aws', 'iceberg-aws-bundle', 'iceberg-gcp'):
         deps.append(_dep_xml('org.apache.iceberg', ice_art, iceberg_ver))
+    if (io_name == 'delta' or
+        (io_name == 'iceberg' and
+         pin_bigdataoss_for_iceberg)) and not added_bigdataoss:
+      for gcs_art in ('gcs-connector', 'util-hadoop', 'gcsio', 'util'):
+        deps.append(_dep_xml('com.google.cloud.bigdataoss', gcs_art, gcs_ver))
+      added_bigdataoss = True
 
   deps.append(
       _dep_xml(

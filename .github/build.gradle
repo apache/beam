@@ -48,6 +48,7 @@ class RunnerPoolValidator {
     'beam_IODatastoresCredentialsRotation.yml',
     'beam_MetricsCredentialsRotation.yml',
     'beam_Publish_Beam_SDK_Snapshots.yml',
+    'beam_Publish_BeamMetrics.yml',
     'beam_Publish_Docker_Snapshots.yml',
     'beam_Release_NightlySnapshot.yml',
     'beam_Release_Python_NightlySnapshot.yml',
