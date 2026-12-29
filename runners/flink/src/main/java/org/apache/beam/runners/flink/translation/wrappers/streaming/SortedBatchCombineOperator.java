@@ -425,6 +425,9 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
         try {
           Iterable<InputT> accumulator = serializer.deserialize(inView);
           remaining--;
+          if (remaining == 0) {
+            file.finishReading();
+          }
           return accumulator;
         } catch (IOException e) {
           throw new RuntimeException("Failed to read spilled GroupByKey record", e);

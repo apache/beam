@@ -53,6 +53,7 @@ final class SpillFile implements Closeable {
   private final SegmentOutputStream outputStream = new SegmentOutputStream();
   private final DataOutputView output = new DataOutputViewStreamWrapper(outputStream);
   private @Nullable FileChannel readChannel;
+  private int activeReaders;
   private boolean closed;
 
   /** Allocates write buffers, which can be reused once {@link #finishWriting} was called. */
@@ -81,7 +82,7 @@ final class SpillFile implements Closeable {
 
   /**
    * Returns a view that reads the file from its start. The last segment is written as a whole, so
-   * readers have to know how much to read.
+   * readers have to know how much to read, and call {@link #finishReading} afterwards.
    */
   DataInputView newReader() throws IOException {
     checkNotClosed();
@@ -91,8 +92,21 @@ final class SpillFile implements Closeable {
           FileChannel.open(writer.getChannelID().getPathFile().toPath(), StandardOpenOption.READ);
       readChannel = channel;
     }
+    activeReaders++;
     return new DataInputViewStreamWrapper(
         new BufferedInputStream(new PositionalInputStream(channel), SEGMENT_SIZE));
+  }
+
+  /**
+   * Closes the file handle once every reader has finished. Otherwise it would stay open until the
+   * file is deleted, and many spilled groups could exhaust the file handles of the process.
+   */
+  void finishReading() throws IOException {
+    activeReaders--;
+    if (activeReaders == 0 && readChannel != null) {
+      readChannel.close();
+      readChannel = null;
+    }
   }
 
   void checkNotClosed() {

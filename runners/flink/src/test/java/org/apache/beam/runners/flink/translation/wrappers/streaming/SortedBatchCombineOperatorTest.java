@@ -26,17 +26,22 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.emptyIterable;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.core.Is.is;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.sun.management.UnixOperatingSystemMXBean;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.OperatingSystemMXBean;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -110,7 +115,9 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.joda.time.Instant;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
@@ -121,6 +128,8 @@ import org.junit.runners.JUnit4;
   "unchecked"
 })
 public class SortedBatchCombineOperatorTest {
+
+  @Rule public final TemporaryFolder tempFolder = new TemporaryFolder();
 
   private static final String STEP = "stepName";
 
@@ -859,6 +868,38 @@ public class SortedBatchCombineOperatorTest {
     } finally {
       ioManager.close();
       Files.deleteIfExists(spillDir.toPath());
+    }
+  }
+
+  @Test
+  public void fullyReadSpillsDoNotKeepTheirFilesOpen() throws Exception {
+    OperatingSystemMXBean system = ManagementFactory.getOperatingSystemMXBean();
+    assumeTrue(system instanceof UnixOperatingSystemMXBean);
+    UnixOperatingSystemMXBean unix = (UnixOperatingSystemMXBean) system;
+    int numSpills = 200;
+    List<String> values = Arrays.asList("a", "b", "c");
+
+    try (IOManagerAsync ioManager = new IOManagerAsync(tempFolder.getRoot().getPath())) {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      long openBefore = unix.getOpenFileDescriptorCount();
+      List<Iterable<String>> retained = new ArrayList<>();
+      for (int i = 0; i < numSpills; i++) {
+        Iterable<String> spilled = spill(combiner, values);
+        assertThat(Lists.newArrayList(spilled), is(values));
+        retained.add(spilled);
+      }
+      // Other threads may open a few files in the meantime.
+      assertThat(unix.getOpenFileDescriptorCount() - openBefore, lessThan(numSpills / 2L));
+
+      // The values can still be read again.
+      for (Iterable<String> spilled : retained) {
+        assertThat(Lists.newArrayList(spilled), is(values));
+      }
+      combiner.close();
     }
   }
 
