@@ -114,7 +114,7 @@ variable "main_runner" {
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
       scale_up_adjustment = optional(number, 0)
-      runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
+      runner_image = string
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
       enable_selector = optional(bool, false)
       enable_taint = optional(bool, false)
@@ -136,6 +136,15 @@ variable "main_runner" {
     })
 
     validation {
+      condition = (
+        var.main_runner.runner_image != null &&
+        !endswith(lower(trimspace(var.main_runner.runner_image)), ":latest") &&
+        can(regex("^[^[:space:]]+@sha256:[0-9a-f]{64}$", trimspace(var.main_runner.runner_image)))
+      )
+      error_message = "main_runner.runner_image must be pinned to an immutable @sha256 digest (do not use :latest or mutable tags)."
+    }
+
+    validation {
       condition = var.main_runner.service_account == null ? true : can(regex("^[[:graph:]]+$", var.main_runner.service_account))
       error_message = "main_runner.service_account must be null or a non-empty service account identifier without whitespace."
     }
@@ -152,7 +161,7 @@ variable "additional_runner_pools" {
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
       scale_up_adjustment = optional(number, 0)
-      runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
+      runner_image = string
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
       # Injects ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh.
       # Only enable when runner_image is a beam-arc-runner image that bakes in
@@ -181,7 +190,18 @@ variable "additional_runner_pools" {
     validation {
       condition = alltrue([
         for pool in var.additional_runner_pools :
+        pool.runner_image != null &&
+        !endswith(lower(trimspace(pool.runner_image)), ":latest") &&
+        can(regex("^[^[:space:]]+@sha256:[0-9a-f]{64}$", trimspace(pool.runner_image)))
+      ])
+      error_message = "additional_runner_pools[*].runner_image must be pinned to an immutable @sha256 digest (do not use :latest or mutable tags)."
+    }
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
         !pool.enable_release_job_guard || (
+          pool.runner_image != null &&
           trimspace(pool.runner_image) != "" &&
           !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
         )
