@@ -133,6 +133,15 @@ class SlidingStdevTest(unittest.TestCase):
     t.push(5)
     self.assertEqual(t.get(), 0.7071067811865476)
 
+  @parameterized.expand([SimpleSlidingStdevTracker, IncSlidingStdevTracker])
+  def test_equal_values_after_spike(self, tracker):
+    # When the spike leaves the window, rounding can make the incremental sum
+    # of squared differences slightly negative.
+    t = tracker(2)
+    for v in [0.1, 20.1, 0.1, 0.1]:
+      t.push(v)
+    self.assertEqual(t.get(), 0.0)
+
   def test_accuracy_fuzz(self):
     seed = int(time.time())
     rng = random.Random(seed)

@@ -170,6 +170,7 @@
 * (Python) DataFrame API: grouping by a categorical column with `observed=False` no longer returns duplicate groups with null values. Like grouping by a categorical index level, it now requires Singleton partitioning, so it raises `NonParallelOperation` unless non-parallel operations are allowed ([#41321](https://github.com/apache/beam/issues/41321)).
 * (Python) Model Handlers for Remote Inference such as `OpenAIModelHandler`, `AnthropicModelHandler`, `GeminiModelHandler` and `VertexAIModelHandlerJSON`, now accept `env_vars` ([#41712](https://github.com/apache/beam/issues/41712)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Python) Fixed `ZScore` anomaly detection failing with `ValueError: math domain error` when rounding made the incremental variance slightly negative ([#42592](https://github.com/apache/beam/issues/42592)).
 
 ## Security Fixes
 

@@ -134,7 +134,8 @@ class IncStdevTracker(WindowedTracker, StdevTracker):
       # keep it consistent with numpy
       return float("nan")
     dof = self._n - 1
-    return math.sqrt(self._m2 / dof)
+    # Rounding can leave _m2 slightly below zero after values leave the window.
+    return math.sqrt(max(self._m2, 0) / dof)
 
 
 @specifiable
