@@ -91,6 +91,7 @@ expect_deny_env() {
 ALLOWLISTED_WORKFLOWS=(
   "beam_IODatastoresCredentialsRotation.yml"
   "beam_MetricsCredentialsRotation.yml"
+  "beam_Publish_BeamMetrics.yml"
   "beam_Publish_Beam_SDK_Snapshots.yml"
   "beam_Publish_Docker_Snapshots.yml"
   "beam_Release_NightlySnapshot.yml"
