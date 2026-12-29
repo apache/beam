@@ -41,6 +41,7 @@ zone = "europe-west3-c"                                       # GCP zone for the
 main_runner = {
     name = "main-runner"                                      # Main runner pool name
     machine_type = "e2-standard-16"                           # Main runner pool machine type
+    runner_image = "gcr.io/someimage@sha256:<64-hex-digest>"  # Required digest-pinned image (no :latest or mutable tags)
     min_node_count = "1"                                      # Main runner pool minimal node count
     max_node_count = "5"                                      # Main runner pool maximal node count
     min_replicas = "5"                                        # Min number of runner PODs in the main pool . Do not confuse with Nodes
@@ -116,9 +117,9 @@ terraform plan -var-file=environments/environment_name.env
 terraform apply -var-file=environments/environment_name.env
 ```
 
-## Updating the Pinned Release Runner Image
+## Updating Pinned Runner Images
 
-Unlike the other ARC pools (which track `beam-arc-runner:latest`), `release-runner-2404` pins `runner_image` in `environments/beam.env` to an immutable Artifact Registry digest (`@sha256:...`). To roll it forward to a newer runner image:
+All ARC runner pools (both `release-runner-2404` and the test pools) pin `runner_image` in `environments/beam.env` to an immutable Artifact Registry digest (`@sha256:...`). To roll a pool forward to a newer runner image (for example, `release-runner-2404`):
 
 1. Obtain the target image digest either from the `Print pinned image reference` summary of a `master` run of `.github/workflows/build_runner_image.yml`, or by querying the audited `<COMMIT_SHA>` tag directly (avoiding `:latest` so the recorded source commit and digest cannot drift out of sync):
 ```
@@ -127,8 +128,8 @@ gcloud artifacts docker images describe \
   --project=apache-beam-testing \
   --format='value(image_summary.fully_qualified_digest)'
 ```
-2. Open a PR updating `runner_image` (and the accompanying source-commit comment) for `release-runner-2404` in `environments/beam.env`.
-3. After the PR is merged, run a targeted `terraform plan` and `terraform apply` for the release deployment so unrelated state drift is not touched, then verify new pods run the expected digest:
+2. Open a PR updating `runner_image` (and the accompanying source-commit comment) for the target pool(s) in `environments/beam.env`.
+3. After the PR is merged, run a targeted `terraform plan` and `terraform apply` for the updated deployment(s) so unrelated state drift is not touched (for `main-runner-2404`, target `kubectl_manifest.arc_deployment`), then verify new pods run the expected digest:
 ```
 terraform plan -var-file=environments/beam.env \
   -target='kubectl_manifest.arc_deployment_additional["release-runner-2404"]'
@@ -138,7 +139,7 @@ kubectl -n arc get pods -l runner-deployment-name=release-runner-2404 \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[?(@.name=="runner")].image}{"\n"}{end}'
 ```
 
-> **Note:** If Artifact Registry cleanup policies are enabled on `beam-github-actions` in the future, ensure the currently pinned release digest is exempted from deletion so scale-up pods can always pull it.
+> **Note:** If Artifact Registry cleanup policies are enabled on `beam-github-actions` in the future, ensure all currently pinned runner digests (both release and test pools) are exempted from deletion so scale-up pods can always pull them.
 
 # Maintanance
 
