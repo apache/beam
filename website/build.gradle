@@ -129,28 +129,13 @@ task setupDockerContainer(type: Exec) {
 }
 
 def performanceLooksOutDir = "$dockerSourceDir/site/static/images/performance/looks"
-def gcpCredsInContainer = "/tmp/gcp-key.json"
-
-task copyGcpCredsToContainer(type: Exec) {
-  dependsOn setupDockerContainer
-
-  def gcpCredsHost = providers.gradleProperty("gcpCredsFile").orNull
-
-  onlyIf { gcpCredsHost != null }
-
-  doFirst {
-    commandLine 'docker', 'cp',
-      gcpCredsHost,
-      "${->startDockerContainer.containerId()}:${gcpCredsInContainer}"
-  }
-}
 
 task downloadPerformanceLooks(type: Exec) {
-  dependsOn setupDockerContainer, copyGcpCredsToContainer
+  dependsOn setupDockerContainer
 
-  def gcpCredsHost = providers.gradleProperty("gcpCredsFile").orNull
+  def shouldDownload = providers.gradleProperty("downloadPerformanceLooks").orNull == "true"
 
-  onlyIf { gcpCredsHost != null }
+  onlyIf { shouldDownload }
 
   doFirst {
     // The website container is started as the host uid, which has no
@@ -173,16 +158,15 @@ task downloadPerformanceLooks(type: Exec) {
 
       export HOME=/tmp
       export CLOUDSDK_CONFIG=/tmp/gcloud
-      export GOOGLE_APPLICATION_CREDENTIALS="${gcpCredsInContainer}"
+      export CLOUDSDK_AUTH_DISABLE_CREDENTIALS=true
 
       mkdir -p "\$OUT_DIR"
       # mkdir above runs as root. The leaf directory must be writable by the host uid.
       chown -R "\$HOST_UID:\$HOST_GID" "\$(dirname "\$OUT_DIR")"
 
-      echo "[performance_looks] Syncing looks..."
+      echo "[performance_looks] Syncing looks anonymously..."
 
-      if gosu "\$HOST_UID:\$HOST_GID" gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS" --no-user-output-enabled \
-        && gosu "\$HOST_UID:\$HOST_GID" gcloud storage rsync -r "\$SRC" "\$OUT_DIR"; then
+      if gosu "\$HOST_UID:\$HOST_GID" gcloud storage rsync -r "\$SRC" "\$OUT_DIR"; then
         echo "[performance_looks] Download completed successfully"
       else
         echo "[performance_looks][WARNING] Failed to sync looks from GCS"
