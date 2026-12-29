@@ -29,17 +29,17 @@ locals {
   }
 
   impersonation_bucket_roles = {
-    caller_object_admin = {
+    caller_object_user = {
       member = google_service_account.beam_impersonation_test.member
-      role   = "roles/storage.objectAdmin"
+      role   = "roles/storage.objectUser"
     }
     caller_bucket_reader = {
       member = google_service_account.beam_impersonation_test.member
       role   = "roles/storage.legacyBucketReader"
     }
-    worker_object_admin = {
+    worker_object_user = {
       member = google_service_account.beam_impersonation_worker.member
-      role   = "roles/storage.objectAdmin"
+      role   = "roles/storage.objectUser"
     }
     worker_bucket_reader = {
       member = google_service_account.beam_impersonation_worker.member
@@ -68,6 +68,10 @@ resource "google_storage_bucket" "beam_impersonation_test" {
   location                    = "US"
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
+
+  soft_delete_policy {
+    retention_duration_seconds = 0
+  }
 
   lifecycle_rule {
     condition {

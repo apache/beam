@@ -241,7 +241,7 @@ resource "google_project_iam_member" "test_runner_storage_non_protected" {
 
   condition {
     title       = "exclude-protected-buckets"
-    description = "Exclude release, Terraform state, and legacy GCR buckets from test runner storage access."
+    description = "Exclude release, Terraform state, legacy GCR, and isolated impersonation test buckets from test runner storage access."
     expression  = local.test_storage_exclude_condition
   }
 }
