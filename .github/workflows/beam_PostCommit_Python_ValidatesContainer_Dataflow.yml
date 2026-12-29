@@ -45,6 +45,8 @@ concurrency:
 
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
+  # Shared CI test runners omit Cloud Build IAM roles; local Docker prebuilding remains covered.
+  BEAM_SKIP_CLOUD_BUILD_TESTS: 'true'
 
 jobs:
   beam_PostCommit_Python_ValidatesContainer_Dataflow:
