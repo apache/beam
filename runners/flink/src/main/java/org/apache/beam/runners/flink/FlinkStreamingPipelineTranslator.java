@@ -347,7 +347,7 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
       return PTransformReplacement.of(
           PTransformReplacements.getSingletonMainInput(transform),
           write.withShardingFunction(
-              new FlinkAutoBalancedShardKeyShardingFunction<>(
+              new BatchAutoBalancedShardKeyShardingFunction<>(
                   parallelism,
                   maxParallelism,
                   getDestinationCoder(
@@ -464,6 +464,10 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
       return cache.getIfPresent(destinationKey).get(shardNumber);
     }
 
+    int getTargetPartition(int shard, int shardCount, int parallelism) {
+      return shard % parallelism;
+    }
+
     private Map<Integer, ShardedKey<Integer>> generateShardedKeys(int key, int shardCount) {
 
       Map<Integer, ShardedKey<Integer>> shardedKeys = new HashMap<>();
@@ -477,7 +481,7 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
                 "Failed to find sharded key in [ " + Integer.MAX_VALUE + " ] iterations");
           }
           ShardedKey<Integer> shk = ShardedKey.of(Objects.hash(key, salt), shard);
-          int targetPartition = shard % parallelism;
+          int targetPartition = getTargetPartition(shard, shardCount, parallelism);
 
           // create effective key in the same way Beam/Flink will do so we can see if it gets
           // allocated to the partition we want
@@ -495,6 +499,27 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
       }
 
       return shardedKeys;
+    }
+  }
+
+  /**
+   * Spreads workers with an extra shard over the whole parallelism range. Flink places neighbouring
+   * subtasks on the same TaskManager, so giving the extra shards to the first subtasks would
+   * overload some TaskManagers.
+   *
+   * <p>Only used in batch, because different shard keys would break restoring streaming state.
+   */
+  private static class BatchAutoBalancedShardKeyShardingFunction<UserT, DestinationT>
+      extends FlinkAutoBalancedShardKeyShardingFunction<UserT, DestinationT> {
+
+    BatchAutoBalancedShardKeyShardingFunction(
+        int parallelism, int maxParallelism, Coder<DestinationT> destinationCoder) {
+      super(parallelism, maxParallelism, destinationCoder);
+    }
+
+    @Override
+    int getTargetPartition(int shard, int shardCount, int parallelism) {
+      return (int) ((long) shard * parallelism / shardCount);
     }
   }
 }

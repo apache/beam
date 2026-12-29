@@ -29,11 +29,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -65,7 +61,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PValues;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
-import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
@@ -110,30 +105,18 @@ public class FlinkTransformOverridesTest {
   }
 
   @Test
-  public void testBatchAutoBalanceSpreadsShardsEvenly() throws Exception {
-    FlinkPipelineOptions options = batchOptions();
-    int parallelism = 7;
-    int numShards = 3 * parallelism;
-    options.setParallelism(parallelism);
-    StreamExecutionEnvironment env =
-        FlinkExecutionEnvironments.createStreamExecutionEnvironment(options);
+  public void testBatchAutoBalanceSpreadsShardsEvenlyAmongWorkers() throws Exception {
+    assertThat(shardsPerWorker(7, 21), is(new int[] {3, 3, 3, 3, 3, 3, 3}));
+  }
 
-    WriteFiles<?, ?, ?> write = overriddenWrite(options, w -> w.withNumShards(numShards));
-    ShardingFunction<?, ?> shardingFunction = write.getShardingFunction();
+  @Test
+  public void testBatchAutoBalanceSpreadsExtraShardsAmongNeighbouringWorkers() throws Exception {
+    assertThat(shardsPerWorker(8, 12), is(new int[] {2, 1, 2, 1, 2, 1, 2, 1}));
+  }
 
-    Map<Integer, Set<ShardedKey<Integer>>> shardsByWorker = new HashMap<>();
-    for (int i = 0; i < numShards; i++) {
-      ShardedKey<Integer> shard = shardingFunction.assignShardKey(null, null, numShards);
-      int worker =
-          KeyGroupRangeAssignment.assignKeyToParallelOperator(
-              FlinkKey.of(shard, ShardedKeyCoder.of(VarIntCoder.of())),
-              env.getMaxParallelism(),
-              parallelism);
-      shardsByWorker.computeIfAbsent(worker, w -> new HashSet<>()).add(shard);
-    }
-
-    assertThat(shardsByWorker.size(), is(parallelism));
-    shardsByWorker.values().forEach(shards -> assertThat(shards.size(), is(3)));
+  @Test
+  public void testBatchAutoBalanceWithFewerShardsThanWorkers() throws Exception {
+    assertThat(shardsPerWorker(8, 4), is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
   }
 
   @Test
@@ -171,6 +154,24 @@ public class FlinkTransformOverridesTest {
     }
     assertThat(files.length, is(4));
     assertThat(written, containsInAnyOrder(lines.toArray()));
+  }
+
+  private int[] shardsPerWorker(int parallelism, int numShards) throws Exception {
+    FlinkPipelineOptions options = batchOptions();
+    options.setParallelism(parallelism);
+    int maxParallelism =
+        FlinkExecutionEnvironments.createStreamExecutionEnvironment(options).getMaxParallelism();
+    ShardingFunction<?, ?> shardingFunction =
+        overriddenWrite(options, w -> w.withNumShards(numShards)).getShardingFunction();
+
+    int[] shardsPerWorker = new int[parallelism];
+    for (int i = 0; i < numShards; i++) {
+      ShardedKey<Integer> shard = shardingFunction.assignShardKey(null, null, numShards);
+      FlinkKey key = FlinkKey.of(shard, ShardedKeyCoder.of(VarIntCoder.of()));
+      shardsPerWorker[
+          KeyGroupRangeAssignment.assignKeyToParallelOperator(key, maxParallelism, parallelism)]++;
+    }
+    return shardsPerWorker;
   }
 
   private static FlinkPipelineOptions batchOptions() {
