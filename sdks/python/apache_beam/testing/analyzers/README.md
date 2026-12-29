@@ -149,8 +149,7 @@ This dry run logs candidate changes without reading or writing BigQuery issue
 history or contacting GitHub. The same candidate may appear on successive
 dry runs. BigQuery remains the default source when the flag is omitted.
 
-Scheduled and manual runs on apache/beam master start in dry-run mode for Go.
-Set the repository variable `PUBLISH_GO_PERF_ALERTS` to `true` to enable
-`--save_alert_metadata`, which checks BigQuery history, creates or updates
-GitHub issues, and records the reported changes. Unset the variable to return
-to dry runs. Pull requests run the fetcher tests without InfluxDB credentials.
+Scheduled and manual runs on apache/beam master automatically check
+BigQuery issue history, create or update GitHub issues, and record
+reported changes. Pull requests run the fetcher tests without
+InfluxDB credentials.

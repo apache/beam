@@ -78,15 +78,12 @@ jobs:
         working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
         env:
-          # Same internal endpoint as test-arguments-action.
           INFLUXDB_HOST: http://10.128.0.96:8086
           INFLUXDB_USER: ${{ secrets.INFLUXDB_USER }}
           INFLUXDB_USER_PASSWORD: ${{ secrets.INFLUXDB_USER_PASSWORD }}
-          GITHUB_TOKEN: ${{ vars.PUBLISH_GO_PERF_ALERTS == 'true' && secrets.GITHUB_TOKEN || '' }}
-          PUBLISH_GO_ALERTS: ${{ vars.PUBLISH_GO_PERF_ALERTS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          args=(--metrics_source=influxdb --config_file_path=./go_tests_config.yaml)
-          if [[ "$PUBLISH_GO_ALERTS" == "true" ]]; then
-            args+=(--save_alert_metadata)
-          fi
-          python perf_analysis.py "${args[@]}"
+          python perf_analysis.py \
+            --metrics_source=influxdb \
+            --config_file_path=./go_tests_config.yaml \
+            --save_alert_metadata
