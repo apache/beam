@@ -150,8 +150,14 @@ resource "google_storage_bucket_iam_member" "impersonation_test_bucket_access" {
   member = each.value.member
 }
 
-# Python wordcount_it_test writes --output under the shared IT scratch bucket
-# while keeping temp_location and staging_location in beam_impersonation_test.
+# Python wordcount_it_test writes --output shards under the shared IT scratch
+# bucket (from beam-impersonation-worker) while keeping temp_location and
+# staging_location in beam_impersonation_test. Both accounts need objectUser
+# until the follow-up test-cutover PR redirects --output into
+# beam_impersonation_test: unittest doCleanups() calls FileSystems.delete(),
+# which re-uses FileSystems._pipeline_options (retaining
+# impersonate_service_account after auth._Credentials._credentials_init is
+# reset) and therefore deletes shards as beam-impersonation-test.
 resource "google_storage_bucket_iam_member" "impersonation_shared_it_output" {
   for_each = local.impersonation_accounts
 

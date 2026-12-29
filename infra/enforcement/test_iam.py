@@ -214,9 +214,22 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
             "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com",
         ]
         with patch.object(iam, "CONFIG_FILE", str(repo_cfg)):
+            repo_config = iam.config_process()
             self.assertEqual(
-                iam.config_process()["excluded_users"], expected_repo_excluded
+                repo_config["excluded_users"], expected_repo_excluded
             )
+
+        # Ensure none of the Terraform-managed excluded_users also appear in
+        # the checked-in users.yml (case-insensitively).
+        repo_users_path = (repo_cfg.parent / repo_config["users_file"]).resolve()
+        repo_users = yaml.safe_load(repo_users_path.read_text()) or []
+        repo_user_emails = {
+            entry["email"].strip().lower()
+            for entry in repo_users
+            if isinstance(entry, dict) and isinstance(entry.get("email"), str)
+        }
+        for excluded_email in expected_repo_excluded:
+            self.assertNotIn(excluded_email.lower(), repo_user_emails)
 
 
 if __name__ == "__main__":
