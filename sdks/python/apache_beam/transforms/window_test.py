@@ -410,11 +410,9 @@ class WindowTest(unittest.TestCase):
     windowing = Windowing(FixedWindows(10), allowed_lateness=100)
     self.assertEqual(100, WindowInto(windowing).windowing.allowed_lateness)
     self.assertEqual(
-        5,
-        WindowInto(windowing, allowed_lateness=5).windowing.allowed_lateness)
+        5, WindowInto(windowing, allowed_lateness=5).windowing.allowed_lateness)
     self.assertEqual(
-        0,
-        WindowInto(windowing, allowed_lateness=0).windowing.allowed_lateness)
+        0, WindowInto(windowing, allowed_lateness=0).windowing.allowed_lateness)
     self.assertEqual(0, WindowInto(FixedWindows(10)).windowing.allowed_lateness)
 
   def test_window_into_runner_api_keeps_allowed_lateness(self):
@@ -430,9 +428,8 @@ class WindowTest(unittest.TestCase):
       events = (
           TestStream().advance_watermark_to(0).add_elements([
               TimestampedValue(('k', 1), 1)
-          ]).advance_watermark_to(15).add_elements([
-              TimestampedValue(('k', 10), 2)
-          ]).advance_watermark_to_infinity())
+          ]).advance_watermark_to(15).add_elements(
+              [TimestampedValue(('k', 10), 2)]).advance_watermark_to_infinity())
       result = (
           p
           | events
