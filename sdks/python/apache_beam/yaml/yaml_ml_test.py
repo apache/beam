@@ -107,6 +107,63 @@ def _fake_openai_module():
       del sys.modules['openai']
 
 
+class _FakeGenAI:
+  """A stand-in for google.genai.Client, which answers requests locally."""
+  clients: list['_FakeGenAI'] = []
+  requests: list[dict[str, Any]] = []
+  http_options_calls: list[dict[str, Any]] = []
+
+  def __init__(self, **kwargs):
+    self.kwargs = kwargs
+    _FakeGenAI.clients.append(self)
+    self.models = types.SimpleNamespace(generate_content=self._generate_content)
+
+  def _generate_content(self, **kwargs):
+    _FakeGenAI.requests.append(kwargs)
+    prompt = kwargs['contents']
+    if prompt == '__EMPTY__':
+      return types.SimpleNamespace(text=None)
+    config = kwargs.get('config') or {}
+    prefix = f'{config["system_instruction"]} ' if 'system_instruction' in config else ''  # pylint: disable=line-too-long
+    return types.SimpleNamespace(text=f'{kwargs["model"]}: {prefix}{prompt}')
+
+
+@contextlib.contextmanager
+def _fake_genai_module():
+  """Replaces google.genai with a fake module whose Client is _FakeGenAI."""
+  _FakeGenAI.clients = []
+  _FakeGenAI.requests = []
+  _FakeGenAI.http_options_calls = []
+
+  def _fake_http_options(**kwargs):
+    _FakeGenAI.http_options_calls.append(kwargs)
+    return types.SimpleNamespace(**kwargs)
+
+  fake_types = types.ModuleType('google.genai.types')
+  fake_types.HttpOptions = _fake_http_options
+  fake_genai = types.ModuleType('google.genai')
+  fake_genai.Client = _FakeGenAI
+  fake_genai.types = fake_types
+  with test_utils.block_imports('google.genai'):
+    google_pkg = sys.modules.get('google')
+    had_attr = google_pkg is not None and hasattr(google_pkg, 'genai')
+    prev_attr = getattr(google_pkg, 'genai', None) if had_attr else None
+    sys.modules['google.genai'] = fake_genai
+    sys.modules['google.genai.types'] = fake_types
+    if google_pkg is not None:
+      setattr(google_pkg, 'genai', fake_genai)
+    try:
+      yield
+    finally:
+      sys.modules.pop('google.genai', None)
+      sys.modules.pop('google.genai.types', None)
+      if google_pkg is not None:
+        if had_attr:
+          setattr(google_pkg, 'genai', prev_attr)
+        elif hasattr(google_pkg, 'genai'):
+          delattr(google_pkg, 'genai')
+
+
 def _ml_options():
   return beam.options.pipeline_options.PipelineOptions(
       pickle_library='cloudpickle', yaml_experimental_features=['ML'])
@@ -542,6 +599,246 @@ class OpenAIModelHandlerTest(unittest.TestCase):
             ''')
 
 
+class GeminiModelHandlerTest(unittest.TestCase):
+  def test_vertex_ai_generate_content(self):
+    with _fake_genai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {id: 1, prompt: "What is Beam?"}
+                    - {id: 2, prompt: "What is YAML?"}
+              - type: RunInference
+                config:
+                  inference_args:
+                    config:
+                      system_instruction: "Be brief."
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      project: my-project
+                      location: us-central1
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+        self.assertIn(('inference', Optional[str]),
+                      named_fields_from_element_type(result.element_type))
+        assert_that(
+            result | beam.Map(lambda row: (row.id, row.inference)),
+            equal_to([
+                (1, 'gemini-2.5-flash: Be brief. What is Beam?'),
+                (2, 'gemini-2.5-flash: Be brief. What is YAML?'),
+            ]))
+    self.assertTrue(_FakeGenAI.clients)
+    self.assertEqual(
+        {(c.kwargs['vertexai'], c.kwargs['project'], c.kwargs['location'])
+         for c in _FakeGenAI.clients}, {(True, 'my-project', 'us-central1')})
+
+  def test_vertex_ai_flex_api(self):
+    with _fake_genai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      project: my-project
+                      location: us-central1
+                      use_vertex_flex_api: true
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+        assert_that(
+            result | beam.Map(lambda row: row.inference),
+            equal_to(['gemini-2.5-flash: Hello']))
+    self.assertTrue(_FakeGenAI.http_options_calls)
+    self.assertEqual(
+        _FakeGenAI.http_options_calls[0],
+        {
+            'api_version': 'v1',
+            'headers': {
+                'X-Vertex-AI-LLM-Request-Type': 'flex'
+            },
+            'timeout': 600000,
+        })
+
+  def test_api_key_secret(self):
+    with _fake_genai_module(), mock.patch.object(
+        GcpSecret, 'get_secret_bytes', return_value=b'gemini-secret\n'):
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  inference_tag: completion
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      api_key_secret: projects/my-project/secrets/gemini-key/versions/2
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+        self.assertIn(('completion', Optional[str]),
+                      named_fields_from_element_type(result.element_type))
+        assert_that(
+            result | beam.Map(lambda row: row.completion),
+            equal_to(['gemini-2.5-flash: Hello']))
+    self.assertTrue(_FakeGenAI.clients)
+    self.assertEqual({c.kwargs['api_key']
+                      for c in _FakeGenAI.clients}, {'gemini-secret'})
+
+  def test_empty_postprocess_uses_default(self):
+    with _fake_genai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      project: my-project
+                      location: us-central1
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+                      postprocess: {}
+            ''')
+        self.assertIn(('inference', Optional[str]),
+                      named_fields_from_element_type(result.element_type))
+        assert_that(
+            result | beam.Map(lambda row: row.inference),
+            equal_to(['gemini-2.5-flash: Hello']))
+
+  def test_custom_postprocess_and_none_text(self):
+    with _fake_genai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "__EMPTY__"}
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      project: my-project
+                      location: us-central1
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+                      postprocess:
+                        callable: 'lambda res: res.inference.text or "FALLBACK"'
+            ''')
+        self.assertIn(('inference', Any),
+                      named_fields_from_element_type(result.element_type))
+        assert_that(
+            result | beam.Map(lambda row: row.inference),
+            equal_to(['FALLBACK', 'gemini-2.5-flash: Hello']))
+
+  def test_none_response_text_with_default_postprocess(self):
+    with _fake_genai_module():
+      with beam.Pipeline(options=_ml_options()) as p:
+        result = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "__EMPTY__"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      project: my-project
+                      location: us-central1
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+        assert_that(
+            result | beam.Map(lambda row: row.inference), equal_to([None]))
+
+  def test_rejects_flex_api_with_api_key_secret(self):
+    with self.assertRaisesRegex(ValueError,
+                                'use_vertex_flex_api cannot be combined'):
+      with beam.Pipeline(options=_ml_options()) as p:
+        _ = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      api_key_secret: projects/my-project/secrets/gemini-key
+                      use_vertex_flex_api: true
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+
+  def test_rejects_missing_auth_params(self):
+    with self.assertRaisesRegex(ValueError, 'project and location must both'):
+      with beam.Pipeline(options=_ml_options()) as p:
+        _ = p | YamlTransform(
+            '''
+            type: chain
+            transforms:
+              - type: Create
+                config:
+                  elements:
+                    - {prompt: "Hello"}
+              - type: RunInference
+                config:
+                  model_handler:
+                    type: GeminiModelHandler
+                    config:
+                      model_name: gemini-2.5-flash
+                      preprocess:
+                        callable: 'lambda row: row.prompt'
+            ''')
+
+
 class OpenAITextEmbeddingsTest(unittest.TestCase):
   def test_openai_text_embeddings(self):
     with tempfile.TemporaryDirectory() as tempdir:
@@ -722,6 +1019,42 @@ class RunInferenceJobSubmissionTest(unittest.TestCase):
             pipeline.to_runner_api(), pipeline.runner, pipeline.options)
     self.assertEqual(attempted_imports, [])
     get_secret_bytes.assert_not_called()
+
+  def test_gemini_model_handler_does_not_use_google_genai(self):
+    # google-genai should only be needed when executing the pipeline (for
+    # example, on the workers), not for constructing and submitting it.
+    # Similarly, the API key secret should only be read by the workers.
+    for auth_config in (
+        'project: my-project\n                          location: us-central1',
+        'api_key_secret: projects/my-project/secrets/gemini-key',
+    ):
+      with self.subTest(auth_config=auth_config):
+        with mock.patch.object(GcpSecret,
+                               'get_secret_bytes') as get_secret_bytes:
+          with test_utils.block_imports('google.genai') as attempted_imports:
+            pipeline = beam.Pipeline(options=_ml_options())
+            _ = pipeline | YamlTransform(
+                f'''
+                type: chain
+                transforms:
+                  - type: Create
+                    config:
+                      elements:
+                        - {{prompt: "What is Apache Beam?"}}
+                  - type: RunInference
+                    config:
+                      model_handler:
+                        type: GeminiModelHandler
+                        config:
+                          model_name: gemini-2.5-flash
+                          {auth_config}
+                          preprocess:
+                            callable: 'lambda row: row.prompt'
+                ''')
+            beam.Pipeline.from_runner_api(
+                pipeline.to_runner_api(), pipeline.runner, pipeline.options)
+        self.assertEqual(attempted_imports, [])
+        get_secret_bytes.assert_not_called()
 
 
 if __name__ == '__main__':

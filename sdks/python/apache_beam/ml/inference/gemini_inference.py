@@ -15,27 +15,36 @@
 # limitations under the License.
 #
 
+# Support forward references
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import Optional
 from typing import TypeVar
 from typing import Union
 from typing import cast
 
-from google import genai
-from google.genai import errors
-from google.genai.types import HttpOptions
-from google.genai.types import Part
-from PIL.Image import Image
-
 from apache_beam.ml.inference import utils
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.ml.inference.base import RemoteModelHandler
 from apache_beam.ml.inference.base import _validate_batching_args
+from apache_beam.utils.secret import Secret
+
+# google-genai and Pillow are intentionally not imported at module import time.
+# They are only needed when executing the pipeline (for example, on the
+# workers), and should not be required for constructing and submitting
+# pipelines.
+if TYPE_CHECKING:
+  from google import genai
+  from google.genai.types import Part
+  from PIL.Image import Image
 
 LOGGER = logging.getLogger("GeminiModelHandler")
 
@@ -65,9 +74,55 @@ def _retry_on_appropriate_service_error(exception: Exception) -> bool:
     boolean indication whether or not the exception is a ServerError (5xx) or
       a 429 error.
   """
+  try:
+    import google.genai.errors as errors
+  except ImportError:
+    # Gemini API errors can only be raised if google-genai is installed.
+    return False
   if not isinstance(exception, errors.APIError):
     return False
   return exception.code == 429 or exception.code >= 500
+
+
+def _import_genai() -> ModuleType:
+  """Returns the google.genai module, importing it lazily."""
+  try:
+    import google.genai as genai
+  except ImportError as e:
+    raise ImportError(
+        'google-genai is required to send requests to Gemini, e.g. for '
+        'GeminiModelHandler. Please install it using '
+        '`pip install google-genai` in the environment where the pipeline is '
+        'executed (for example, on the workers).') from e
+  return genai
+
+
+def _parse_api_key_secret(
+    api_key: Optional[str],
+    api_key_secret: Optional[Union[str, Secret]]) -> Optional[Secret]:
+  """Validates the API key arguments and returns the API key Secret, if any.
+
+  The value of the secret is not fetched here, i.e. when constructing the
+  pipeline, but by _get_api_key() when the client is created on the workers.
+  """
+  if api_key_secret is None:
+    return None
+  if api_key:
+    raise ValueError('Only one of api_key and api_key_secret can be set.')
+  return utils._parse_secret(api_key_secret, 'api_key_secret')
+
+
+def _get_api_key(api_key: Optional[str],
+                 api_key_secret: Optional[Secret]) -> Optional[str]:
+  """Returns the API key, reading it from api_key_secret if that is set."""
+  if api_key_secret is None:
+    return api_key
+  # Secret values often end with a newline, e.g. when created using
+  # `echo $KEY | gcloud secrets create ...`, which is not part of the key.
+  resolved = api_key_secret.get_str().strip()
+  if not resolved:
+    raise ValueError('api_key_secret resolved to an empty string.')
+  return resolved
 
 
 def _fan_out(fn: Callable[[_InputT], _OutputT],
@@ -150,8 +205,12 @@ def generate_image_from_strings_and_images(
       batch)
 
 
-class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
-                                            genai.Client]):
+# Unlike annotations, generic base class arguments are evaluated when the class
+# is defined, so genai.Client is quoted (as a forward reference) to avoid
+# importing google.genai. Type checkers resolve it via the TYPE_CHECKING import.
+class GeminiModelHandler(RemoteModelHandler[Any,
+                                            PredictionResult,
+                                            'genai.Client']):
   def __init__(
       self,
       model_name: str,
@@ -162,6 +221,7 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
       location: Optional[str] = None,
       use_vertex_flex_api: Optional[bool] = False,
       *,
+      api_key_secret: Optional[Union[str, Secret]] = None,
       min_batch_size: Optional[int] = None,
       max_batch_size: Optional[int] = None,
       max_batch_duration_secs: Optional[int] = None,
@@ -178,6 +238,10 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
     the arguments provided. As written, this model handler operates solely on
     string input.
 
+    The ``google-genai`` package is only needed where the pipeline is executed
+    (for example, on the workers), not for constructing and submitting the
+    pipeline.
+
     Args:
       model_name: the Gemini model to send the request to
       request_fn: the function to use to send the request. Should take the
@@ -186,14 +250,17 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
         The class will handle bundling the inputs and responses together.
       api_key: the Gemini Developer API key to use for the requests. Setting
         this parameter sends requests for this job to the Gemini Developer API.
-        If this paramter is provided, do not set the project or location
-        parameters.
+        The key is serialized with the pipeline; use api_key_secret to avoid
+        that. If this parameter is provided, do not set the project, location,
+        or api_key_secret parameters.
       project: the GCP project to use for Vertex AI requests. Setting this
-        parameter routes requests to Vertex AI. If this paramter is provided,
-        location must also be provided and api_key should not be set.
-      location: the GCP project to use for Vertex AI requests. Setting this
-        parameter routes requests to Vertex AI. If this paramter is provided,
-        project must also be provided and api_key should not be set.
+        parameter routes requests to Vertex AI. If this parameter is provided,
+        location must also be provided and api_key/api_key_secret should not
+        be set.
+      location: the GCP region to use for Vertex AI requests. Setting this
+        parameter routes requests to Vertex AI. If this parameter is provided,
+        project must also be provided and api_key/api_key_secret should not
+        be set.
       use_vertex_flex_api: if true, use the Vertex Flex API. This is a
         cost-effective option for accessing Gemini models if you can tolerate
         longer response times and throttling. This is often beneficial for
@@ -201,6 +268,18 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
         than live serving paths. See
         https://docs.cloud.google.com/vertex-ai/generative-ai/docs/flex-paygo
         for more details.
+      api_key_secret: optional secret that contains the Gemini Developer API
+        key. The key is read from the secret when the client is created on the
+        workers, so it is not stored in the pipeline. This can be the resource
+        name of a Google Cloud Secret Manager secret version (e.g.
+        'projects/<project>/secrets/<secret>/versions/<version>'), or of a
+        secret to use its latest version (e.g.
+        'projects/<project>/secrets/<secret>'). The service account of the
+        workers needs access to the secret, e.g. through the Secret Manager
+        Secret Accessor role (roles/secretmanager.secretAccessor). A Beam
+        secret string (e.g. 'type:GcpSecret;version_name:...') or an
+        apache_beam.utils.secret.Secret is also accepted. Cannot be combined
+        with api_key, project, or location.
       min_batch_size: optional. the minimum batch size to use when batching
         inputs.
       max_batch_size: optional. the maximum batch size to use when batching
@@ -258,16 +337,23 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
 
     self.model_name = model_name
     self.request_fn = request_fn
+    parsed_api_key_secret = _parse_api_key_secret(api_key, api_key_secret)
 
-    if api_key:
+    if api_key or parsed_api_key_secret is not None:
       if project or location:
-        raise ValueError("project and location must be None if api_key is set")
+        raise ValueError(
+            "project and location must be None if api_key or api_key_secret "
+            "is set")
       self.api_key = api_key
+      self.api_key_secret = parsed_api_key_secret
       self.use_vertex = False
     else:
       if project is None or location is None:
         raise ValueError(
-            "project and location must both be provided if api_key is None")
+            "project and location must both be provided if neither api_key "
+            "nor api_key_secret is set")
+      self.api_key = None
+      self.api_key_secret = None
       self.project = project
       self.location = location
       self.use_vertex = True
@@ -287,13 +373,14 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
     the Vertex AI API or the Gemini Developer API based on the arguments
     provided when the GeminiModelHandler class is instantiated.
     """
+    genai = _import_genai()
     if self.use_vertex:
       if self.use_vertex_flex_api:
         return genai.Client(
             vertexai=True,
             project=self.project,
             location=self.location,
-            http_options=HttpOptions(
+            http_options=genai.types.HttpOptions(
                 api_version="v1",
                 headers={"X-Vertex-AI-LLM-Request-Type": "flex"},
                 # Set timeout in the unit of millisecond.
@@ -301,7 +388,8 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
       else:
         return genai.Client(
             vertexai=True, project=self.project, location=self.location)
-    return genai.Client(api_key=self.api_key)
+    api_key = _get_api_key(self.api_key, self.api_key_secret)
+    return genai.Client(api_key=api_key)
 
   def request(
       self,
