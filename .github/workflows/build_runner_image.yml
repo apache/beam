@@ -115,6 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
       pull-requests: write
 
@@ -141,17 +142,13 @@ jobs:
           exit 1
         fi
 
-        LATEST_IMAGE_SHA=$(gh api \
-          "repos/${GITHUB_REPOSITORY}/commits?sha=master&path=.github/gh-actions-self-hosted-runners/arc/images&per_page=1" \
-          --jq '.[0].sha // empty')
-        if [[ -n "${LATEST_IMAGE_SHA}" && "${LATEST_IMAGE_SHA}" != "${GITHUB_SHA}" ]]; then
-          COMPARE_STATUS=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${LATEST_IMAGE_SHA}" \
-            --jq '.status // empty')
-          if [[ "${COMPARE_STATUS}" == "ahead" ]]; then
-            echo "Newer runner image commit (${LATEST_IMAGE_SHA}) already on master; skipping stale digest bump."
-            exit 0
-          fi
+        NEWER_RUN=$(gh api \
+          "repos/${GITHUB_REPOSITORY}/actions/workflows/build_runner_image.yml/runs?branch=master&status=success&per_page=30" \
+          | jq -r --arg repo "${GITHUB_REPOSITORY}" --argjson rn "${GITHUB_RUN_NUMBER}" \
+          '[.workflow_runs[] | select(.event != "pull_request" and .head_repository.full_name == $repo and .run_number > $rn)][0].id // empty')
+        if [[ -n "${NEWER_RUN}" ]]; then
+          echo "Newer successful build_runner_image.yml run (${NEWER_RUN}) already completed on master; skipping stale digest bump."
+          exit 0
         fi
 
         sed -i -E \
@@ -165,7 +162,21 @@ jobs:
           exit 1
         fi
 
+        EXISTING_PR=$(gh pr list \
+          --repo "${GITHUB_REPOSITORY}" \
+          --state open \
+          --base master \
+          --head "${BRANCH}" \
+          --json number,isCrossRepository \
+          --jq '[.[] | select(.isCrossRepository | not)] | .[0].number // empty')
+
         if git diff --quiet -- "${ENV_FILE}"; then
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr close "${EXISTING_PR}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --delete-branch \
+              --comment "Closing as obsolete: \`${ENV_FILE}\` on \`master\` is already pinned to \`${IMAGE_DIGEST}\`."
+          fi
           echo "ARC test runner pools already pinned to ${IMAGE_DIGEST}; no PR needed."
           exit 0
         fi
@@ -181,13 +192,6 @@ jobs:
         TITLE="[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
         BODY="Updates the ARC test runner pools tagged \`# auto-bump-test-runner-image\` in \`${ENV_FILE}\` to \`${NEW_IMAGE}\` (built from \`${GITHUB_SHA}\` in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). \`release-runner-2404\` is intentionally left manually pinned."
 
-        EXISTING_PR=$(gh pr list \
-          --repo "${GITHUB_REPOSITORY}" \
-          --state open \
-          --base master \
-          --head "${BRANCH}" \
-          --json number,isCrossRepository \
-          --jq '[.[] | select(.isCrossRepository | not)] | .[0].number // empty')
         if [[ -n "${EXISTING_PR}" ]]; then
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/pulls/${EXISTING_PR}" \
             -f title="${TITLE}" \

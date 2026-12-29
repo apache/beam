@@ -189,10 +189,12 @@ variable "additional_runner_pools" {
     validation {
       condition = alltrue([
         for pool in var.additional_runner_pools :
-        pool.runner_image != null ? (
-          can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", pool.runner_image)) &&
-          !can(regex(":[^/@]*@sha256:", pool.runner_image))
-        ) : false
+        pool == null ? false : (
+          pool.runner_image != null ? (
+            can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", pool.runner_image)) &&
+            !can(regex(":[^/@]*@sha256:", pool.runner_image))
+          ) : false
+        )
       ])
       error_message = "additional_runner_pools[*].runner_image must be pinned to an immutable @sha256 digest without surrounding whitespace, :latest, or mutable tags."
     }
@@ -200,11 +202,13 @@ variable "additional_runner_pools" {
     validation {
       condition = alltrue([
         for pool in var.additional_runner_pools :
-        pool.enable_release_job_guard != true ? true : (
-          pool.runner_image != null ? (
-            trimspace(pool.runner_image) != "" &&
-            !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
-          ) : false
+        pool == null ? false : (
+          pool.enable_release_job_guard != true ? true : (
+            pool.runner_image != null ? (
+              trimspace(pool.runner_image) != "" &&
+              !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
+            ) : false
+          )
         )
       ])
       error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /opt/beam/release-job-guard.sh (cannot be used with an empty image or an upstream ghcr.io/actions-runner-controller/ image)."
@@ -213,7 +217,9 @@ variable "additional_runner_pools" {
     validation {
       condition = alltrue([
         for pool in var.additional_runner_pools :
-        pool.service_account == null ? true : can(regex("^[[:graph:]]+$", pool.service_account))
+        pool == null ? false : (
+          pool.service_account == null ? true : can(regex("^[[:graph:]]+$", pool.service_account))
+        )
       ])
       error_message = "additional_runner_pools[*].service_account must be null or a non-empty service account identifier without whitespace."
     }
