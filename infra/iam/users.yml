@@ -204,34 +204,6 @@
   member_type: serviceAccount
   permissions:
   - role: roles/cloudfunctions.invoker
-- username: beam-wheels-github
-  email: beam-wheels-github@apache-beam-testing.iam.gserviceaccount.com
-  member_type: serviceAccount
-  permissions:
-  - role: roles/aiplatform.user
-  - role: roles/artifactregistry.admin
-  - role: roles/artifactregistry.createOnPushWriter
-  - role: roles/bigquery.admin
-  - role: roles/bigquery.dataEditor
-  - role: roles/bigtable.admin
-  - role: roles/bigtable.user
-  - role: roles/cloudkms.admin
-  - role: roles/cloudkms.autokeyAdmin
-  - role: roles/cloudkms.cryptoKeyDecrypter
-  - role: roles/cloudkms.cryptoKeyEncrypter
-  - role: roles/cloudkms.cryptoOperator
-  - role: roles/container.admin
-  - role: roles/dataflow.admin
-  - role: roles/healthcare.fhirResourceEditor
-  - role: roles/healthcare.fhirStoreAdmin
-  - role: roles/iam.serviceAccountTokenCreator
-  - role: roles/iam.serviceAccountUser
-  - role: roles/pubsub.admin
-  - role: roles/secretmanager.admin
-  - role: roles/spanner.admin
-  - role: roles/storage.admin
-  - role: roles/storage.folderAdmin
-  - role: roles/viewer
 - username: bigquery-admin
   email: bigquery-admin@apache-beam-testing.iam.gserviceaccount.com
   member_type: serviceAccount
