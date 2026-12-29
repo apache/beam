@@ -37,6 +37,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -96,13 +97,18 @@ import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.flink.api.java.typeutils.ValueTypeInfo;
+import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.runtime.io.disk.iomanager.IOManagerAsync;
+import org.apache.flink.runtime.state.BackendBuildingException;
+import org.apache.flink.runtime.state.OperatorStateBackend;
+import org.apache.flink.runtime.state.hashmap.HashMapStateBackend;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -666,6 +672,62 @@ public class SortedBatchCombineOperatorTest {
     // Closing the operator releases the spilled values.
     harness.close();
     assertThrows(IllegalStateException.class, () -> groups.get(0).getValue().iterator());
+  }
+
+  @Test
+  public void failedCleanupDoesNotHideTheOriginalExceptionOnClose() throws Exception {
+    RuntimeException original = new RuntimeException("operator state failed to close");
+    IOException cleanupFailure = new IOException("combiner failed to close");
+    SortedBatchCombineOperator<Long, Iterable<String>, Iterable<String>> operator =
+        sortedOperator(
+            new SortedBatchCombineOperator.BufferingCombiner<String>() {
+              @Override
+              public void close() throws IOException {
+                throw cleanupFailure;
+              }
+            },
+            TimestampCombiner.END_OF_WINDOW,
+            options());
+    OneInputStreamOperatorTestHarness<
+            WindowedValue<KV<Long, Iterable<String>>>, WindowedValue<KV<Long, Iterable<String>>>>
+        harness = new OneInputStreamOperatorTestHarness<>(operator);
+    harness.setStateBackend(new FailingToCloseStateBackend(original));
+    harness.open();
+
+    Exception thrown = assertThrows(Exception.class, operator::close);
+
+    assertThat(thrown, sameInstance(original));
+    assertThat(Arrays.asList(thrown.getSuppressed()), contains(cleanupFailure));
+  }
+
+  /** Creates operator state that throws the given exception when an operator closes. */
+  private static class FailingToCloseStateBackend extends HashMapStateBackend {
+    private final RuntimeException failure;
+
+    FailingToCloseStateBackend(RuntimeException failure) {
+      this.failure = failure;
+    }
+
+    @Override
+    public HashMapStateBackend configure(ReadableConfig config, ClassLoader classLoader) {
+      return this;
+    }
+
+    @Override
+    public OperatorStateBackend createOperatorStateBackend(
+        OperatorStateBackendParameters parameters) throws BackendBuildingException {
+      OperatorStateBackend delegate = super.createOperatorStateBackend(parameters);
+      return (OperatorStateBackend)
+          Proxy.newProxyInstance(
+              getClass().getClassLoader(),
+              new Class<?>[] {OperatorStateBackend.class},
+              (proxy, method, args) -> {
+                if (method.getName().equals("dispose")) {
+                  throw failure;
+                }
+                return method.invoke(delegate, args);
+              });
+    }
   }
 
   /** Values that exceed the write buffers of a {@link SpillFile}. */
