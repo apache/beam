@@ -32,7 +32,7 @@
 set -euo pipefail
 
 case "${BEAM_ENABLE_RELEASE_JOB_GUARD:-false}" in
-  false|"")
+  false)
     exit 0
     ;;
   true)

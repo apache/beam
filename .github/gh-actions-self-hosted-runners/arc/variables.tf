@@ -189,7 +189,7 @@ variable "additional_runner_pools" {
           !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
         )
       ])
-      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /opt/beam/release-job-guard.sh (cannot be used with an empty image or the upstream ghcr.io/actions-runner-controller/ default image)."
+      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /etc/arc/hooks/job-started.d/00-beam-release-job-guard and /opt/beam/release-job-guard.sh (cannot be used with an empty image or the upstream ghcr.io/actions-runner-controller/ default image)."
     }
 
     validation {

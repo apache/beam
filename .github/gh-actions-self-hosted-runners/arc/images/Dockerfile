@@ -88,8 +88,19 @@ ENV MAVEN_HOME="/usr/local/maven"
 COPY release-job-guard.sh /opt/beam/release-job-guard.sh
 COPY release-job-guard-hook.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard
 RUN chown root:root /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard && \
-    chmod 0755 /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard && \
-    bash -euo pipefail -c '\
+    chmod 0755 /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard
+
+# Needed to transfer path addtitions to runner environment
+RUN echo PATH=$PATH >> /runnertmp/.env
+RUN echo USE_GKE_GCLOUD_AUTH_PLUGIN=$USE_GKE_GCLOUD_AUTH_PLUGIN >> /runnertmp/.env
+USER runner
+
+# Verify as the unprivileged runner user that ARC's startup.sh and job-started.sh
+# still wire /etc/arc/hooks/job-started.d/* and that our drop-in guard allows
+# valid release jobs, rejects disallowed jobs, and is a no-op on test pools.
+RUN bash -euo pipefail -c '\
+      test -f /usr/bin/startup.sh; \
+      grep -Fq "ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started.sh" /usr/bin/startup.sh; \
       test -f /etc/arc/hooks/job-started.sh; \
       grep -q "/etc/arc/hooks/job-started\\.d/\\*" /etc/arc/hooks/job-started.sh; \
       out="$(env -i PATH="/usr/bin:/bin" RUNNER_STATUS_UPDATE_HOOK=false \
@@ -120,8 +131,3 @@ RUN chown root:root /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/
         GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/beam_PostCommit_Java.yml@refs/pull/1/merge" \
         bash /etc/arc/hooks/job-started.sh >/dev/null \
     '
-
-# Needed to transfer path addtitions to runner environment
-RUN echo PATH=$PATH >> /runnertmp/.env
-RUN echo USE_GKE_GCLOUD_AUTH_PLUGIN=$USE_GKE_GCLOUD_AUTH_PLUGIN >> /runnertmp/.env
-USER runner
