@@ -622,6 +622,72 @@ class TestModelManagerEviction(unittest.TestCase):
     self.manager.release_model("A", model_a)
     self.manager.release_model("C", model_c)
 
+  def test_eviction_spawn_updates_active_accounting(self):
+    self.manager._estimator.set_initial_estimate("A", 8000)
+    self.manager._estimator.set_initial_estimate("B", 8000)
+
+    model_a = self.manager.acquire_model("A", self.create_loader("A", 8000))
+    self.manager.release_model("A", model_a)
+
+    # Acquiring B requires evicting idle A.
+    model_b = self.manager.acquire_model("B", self.create_loader("B", 8000))
+    self.assertTrue(model_a.deleted)
+    self.assertEqual(self.manager._total_active_jobs, 1)
+    self.assertEqual(self.manager._active_counts["B"], 1)
+    self.assertEqual(self.manager._pending_reservations, 0.0)
+
+    self.manager.release_model("B", model_b)
+    self.assertEqual(self.manager._total_active_jobs, 0)
+    self.assertEqual(self.manager._active_counts["B"], 0)
+
+  def test_eviction_spawn_load_failure_preserves_accounting(self):
+    self.manager._estimator.set_initial_estimate("A", 8000)
+    self.manager._estimator.set_initial_estimate("B", 8000)
+
+    model_a = self.manager.acquire_model("A", self.create_loader("A", 8000))
+    self.manager.release_model("A", model_a)
+
+    def failing_loader():
+      raise RuntimeError("load failed after eviction")
+
+    with self.assertRaises(RuntimeError):
+      self.manager.acquire_model("B", failing_loader)
+
+    self.assertEqual(self.manager._total_active_jobs, 0)
+    self.assertEqual(self.manager._active_counts["B"], 0)
+    self.assertEqual(self.manager._pending_reservations, 0.0)
+
+  def test_eviction_spawn_protected_from_isolation_flush(self):
+    self.manager._estimator.set_initial_estimate("A", 8000)
+    self.manager._estimator.set_initial_estimate("B", 8000)
+
+    model_a = self.manager.acquire_model("A", self.create_loader("A", 8000))
+    self.manager.release_model("A", model_a)
+
+    # Acquiring B evicts idle A; B is now actively in use.
+    model_b = self.manager.acquire_model("B", self.create_loader("B", 8000))
+    self.assertTrue(model_a.deleted)
+
+    # An unknown model must wait for active B to be released before flushing.
+    unknown_loaded = threading.Event()
+
+    def acquire_unknown():
+      m = self.manager.acquire_model(
+          "unknown_model", self.create_loader("unknown_model", 2000))
+      unknown_loaded.set()
+      return m
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+      future = executor.submit(acquire_unknown)
+      self.assertFalse(unknown_loaded.wait(timeout=0.3))
+      self.assertFalse(model_b.deleted)
+
+      self.manager.release_model("B", model_b)
+      model_u = future.result(timeout=2.0)
+
+    self.assertTrue(model_b.deleted)
+    self.manager.release_model("unknown_model", model_u)
+
   def test_unknown_model_clears_memory(self):
     self.manager._estimator.set_initial_estimate("A", 2000)
     model_a = self.manager.acquire_model("A", self.create_loader("A", 2000))
