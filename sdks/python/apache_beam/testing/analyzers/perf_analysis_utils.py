@@ -25,7 +25,6 @@ from typing import Union
 import pandas as pd
 import yaml
 from google.api_core import exceptions
-from signal_processing_algorithms.energy_statistics.energy_statistics import e_divisive
 
 from apache_beam.testing.analyzers import constants
 from apache_beam.testing.load_tests import load_test_metrics_utils
@@ -193,6 +192,8 @@ def validate_config(keys):
 
 
 def find_change_points(metric_values: list[Union[float, int]]):
+  # Fetching metrics and testing the CLI do not require the optional detector.
+  from signal_processing_algorithms.energy_statistics.energy_statistics import e_divisive
   return e_divisive(metric_values)
 
 

@@ -280,9 +280,8 @@ def run(
           check_issue_history=check_issue_history)
 
 
-if __name__ == '__main__':
-  logging.basicConfig(level=logging.INFO)
-
+def main(argv=None):
+  """Run the analyzer with the selected metrics source."""
   parser = argparse.ArgumentParser()
   parser.add_argument(
       '--config_file_path',
@@ -304,7 +303,7 @@ if __name__ == '__main__':
       choices=['bigquery', 'influxdb'],
       default='bigquery',
       help='Source of the metrics for all tests in the config file.')
-  known_args, unknown_args = parser.parse_known_args()
+  known_args, unknown_args = parser.parse_known_args(argv)
 
   if unknown_args:
     logging.warning('Discarding unknown arguments : %s ' % unknown_args)
@@ -312,14 +311,21 @@ if __name__ == '__main__':
   fetcher: MetricsFetcher
   if known_args.metrics_source == 'influxdb':
     fetcher = InfluxDBMetricsFetcher(
-        host=os.environ['INFLUXDB_HOST'],
-        user=os.environ['INFLUXDB_USER'],
-        password=os.environ['INFLUXDB_USER_PASSWORD'])
+        host=os.environ.get('INFLUXDB_HOST', ''),
+        user=os.environ.get('INFLUXDB_USER', ''),
+        password=os.environ.get('INFLUXDB_USER_PASSWORD', ''))
   else:
     fetcher = BigQueryMetricsFetcher()
 
   run(
       config_file_path=known_args.config_file_path,
       big_query_metrics_fetcher=fetcher,
-      check_issue_history=known_args.metrics_source != 'influxdb',
+      check_issue_history=(
+          known_args.save_alert_metadata or
+          known_args.metrics_source != 'influxdb'),
       save_alert_metadata=known_args.save_alert_metadata)
+
+
+if __name__ == '__main__':
+  logging.basicConfig(level=logging.INFO)
+  main()

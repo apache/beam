@@ -25,7 +25,6 @@ on:
     - cron: '5 22 * * *'
   pull_request:
     branches: ['master']
-    tags: 'v*'
     paths: ['sdks/python/apache_beam/testing/**']
 jobs:
   python_run_change_point_analysis:
@@ -43,6 +42,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install Apache Beam and dependencies
+        id: install_beam
         working-directory: ./sdks/python
         # signal-processing-algorithms pins numpy<2.0.0, while pyarrow>=26 requires NumPy 2
         # at runtime without declaring a numpy version constraint in its package metadata.
@@ -72,9 +72,11 @@ jobs:
 
       - name: Analyze Go load tests
         if: >-
+          ${{ !cancelled() &&
+          steps.install_beam.outcome == 'success' &&
           github.repository == 'apache/beam' &&
           github.ref == 'refs/heads/master' &&
-          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
         env:

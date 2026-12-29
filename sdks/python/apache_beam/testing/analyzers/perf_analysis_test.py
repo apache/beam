@@ -27,6 +27,8 @@ import pandas as pd
 
 # pylint: disable=ungrouped-imports
 try:
+  from signal_processing_algorithms.energy_statistics.energy_statistics import e_divisive
+
   import apache_beam.testing.analyzers.perf_analysis as analysis
   from apache_beam.io.filesystems import FileSystems
   from apache_beam.testing.analyzers import constants
@@ -34,7 +36,6 @@ try:
   from apache_beam.testing.analyzers.perf_analysis_utils import BigQueryMetricsFetcher
   from apache_beam.testing.analyzers.perf_analysis_utils import MetricContainer
   from apache_beam.testing.analyzers.perf_analysis_utils import TestConfigContainer
-  from apache_beam.testing.analyzers.perf_analysis_utils import e_divisive
   from apache_beam.testing.analyzers.perf_analysis_utils import filter_change_points_by_median_threshold
   from apache_beam.testing.analyzers.perf_analysis_utils import find_change_points
   from apache_beam.testing.analyzers.perf_analysis_utils import find_latest_change_point_index

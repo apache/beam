@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+
 """Read tagged load test metrics from the InfluxDB 1.x query API."""
 
 import logging
@@ -31,19 +32,22 @@ from apache_beam.testing.analyzers.perf_analysis_utils import TestConfigContaine
 
 class InfluxDBMetricsFetcher(MetricsFetcher):
   """Read the value field for one measurement and exact metric tag."""
-
   def __init__(self, host: str, user: str, password: str):
-    if not host or not user or not password:
+    if not all(isinstance(s, str) and s.strip()
+               for s in (host, user, password)):
       raise ValueError('InfluxDB host and credentials are required.')
-    self._url = host.rstrip('/') + '/query'
-    self._auth = (user, password)
+    self._url = host.strip().rstrip('/') + '/query'
+    self._auth = (user.strip(), password)
 
   def fetch_metric_data(
       self, *, test_config: TestConfigContainer) -> MetricContainer:
     measurement = test_config.metrics_table
     metric = test_config.metric_name
-    if not all(
-        re.fullmatch(r'[a-zA-Z0-9_]+', name) for name in (measurement, metric)):
+    database = test_config.metrics_dataset
+    if not isinstance(database, str) or not database.strip():
+      raise ValueError('InfluxDB database is required.')
+    if not all(isinstance(name, str) and re.fullmatch(r'[a-zA-Z0-9_]+', name)
+               for name in (measurement, metric)):
       raise ValueError('Invalid InfluxDB measurement or metric name.')
 
     limit = constants._NUM_DATA_POINTS_TO_RUN_CHANGE_POINT_ANALYSIS
@@ -53,11 +57,17 @@ class InfluxDBMetricsFetcher(MetricsFetcher):
         f'ORDER BY time DESC LIMIT {limit}')
     response = requests.get(
         self._url,
-        params={'db': test_config.metrics_dataset, 'q': query},
+        params={
+            'db': database.strip(),
+            'q': query,
+        },
         auth=self._auth,
         timeout=(5, 30),
         allow_redirects=False)
     response.raise_for_status()
+    if 300 <= response.status_code < 400:
+      raise RuntimeError(
+          f'Unexpected HTTP redirect ({response.status_code}) from InfluxDB.')
     payload = response.json()
     if 'error' in payload:
       raise RuntimeError(payload['error'])
@@ -67,15 +77,22 @@ class InfluxDBMetricsFetcher(MetricsFetcher):
 
     timestamps = []
     values = []
-    for series in result.get('series', []):
+    for series in result.get('series') or []:
+      rows = series.get('values')
+      if not rows:
+        continue
       columns = series['columns']
+      if 'time' not in columns:
+        raise ValueError('Missing timestamp for %s' % measurement)
       time_index = columns.index('time')
       value_index = columns.index('value')
-      for row in series['values']:
-        value = row[value_index]
-        if value is None or not math.isfinite(value):
+      for row in rows:
+        value = row[value_index] if value_index < len(row) else None
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+            not math.isfinite(value)):
           continue
-        timestamp = pd.to_datetime(row[time_index], utc=True)
+        timestamp = pd.to_datetime(
+            row[time_index] if time_index < len(row) else None, utc=True)
         if pd.isna(timestamp):
           raise ValueError('Missing timestamp for %s' % measurement)
         timestamps.append(timestamp)

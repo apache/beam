@@ -17,7 +17,7 @@
     under the License.
 -->
 
-# Performance alerts for Beam Python performance and load tests
+# Performance alerts for Beam Python and Go tests
 
 ## Alerts
 
@@ -38,7 +38,9 @@ update already created GitHub issue or ignore performance alert by not creating 
 The yaml defines the structure to run change point analysis on a given test. To add a test config to the yaml file,
 please follow the below structure.
 
-**NOTE**: The Change point analysis only supports reading the metric data from `BigQuery` only.
+The analyzer reads metrics from BigQuery by default. Use
+`--metrics_source=influxdb` to read from InfluxDB 1.x instead.
+Both sources use BigQuery for issue history when publishing alerts.
 
 ```
 test_1: # a unique id for each test config.
@@ -85,7 +87,7 @@ If a new test needs to be registered for the performance alerting tool,
 
 ## Integrating the Perf Alert Tool with a Custom BigQuery Schema
 
-By default, the Perf Alert Tool retrieves metrics from the `apache-beam-testing` BigQuery projects. All performance and load tests within Beam utilize a standard [schema](https://github.com/apache/beam/blob/a7e12db9b5977c4a7b13554605c0300389a3d6da/sdks/python/apache_beam/testing/load_tests/load_test_metrics_utils.py#L70) for metrics publication. The tool inherently recognizes and operates with this schema when extracting metrics from BigQuery tables.
+By default, the Perf Alert Tool retrieves metrics from the `apache-beam-testing` BigQuery projects. The default BigQuery fetcher expects a standard [schema](https://github.com/apache/beam/blob/a7e12db9b5977c4a7b13554605c0300389a3d6da/sdks/python/apache_beam/testing/load_tests/load_test_metrics_utils.py#L70) for metrics publication. The tool inherently recognizes and operates with this schema when extracting metrics from BigQuery tables.
 
 To fetch the data from a BigQuery dataset that is not a default setting of the Apache Beam's setting, One can inherit the `MetricsFetcher` class and implement the abstract method `fetch_metric_data`. This method should return a tuple of desired metric values and timestamps of the metric values of when it was published.
 
