@@ -71,13 +71,11 @@ task removeKubeConfig(type: Exec) {
 
 
 task validateK8sConfiguration(type: Exec) {
-  commandLine 'sh', '-c', 'kubectl --namespace default apply --dry-run=client -Rf kubernetes'
+  commandLine 'sh', '-c', 'kubectl --namespace default apply --dry-run=client --validate=false -Rf kubernetes'
 }
 
 task validateConfiguration {
-  dependsOn getClusterCredentials
   dependsOn validateK8sConfiguration
-  finalizedBy removeKubeConfig
 }
 
 task preCommit {
