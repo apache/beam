@@ -17,10 +17,11 @@
 
 import re
 import string
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from typing import Optional
+
+import numpy as np
 
 import apache_beam as beam
 from apache_beam.ml.rag.types import Content
@@ -61,17 +62,16 @@ class _RowItem(EmbeddableItem):
 
 def _row_to_item(row, embedding_field: str, metadata_fields: list[str]):
   embedding = getattr(row, embedding_field)
-  if isinstance(embedding, (str, bytes, bytearray, Mapping)):
-    # These are iterable, so list() could turn them into a wrong vector.
-    raise TypeError(
-        f"Input field '{embedding_field}' must hold a list of numbers to be "
-        f"used as an embedding, got {type(embedding).__name__}.")
-  if embedding is not None:
-    # The handler needs a list, but the field may hold a numpy array.
-    embedding = list(embedding)
+  if isinstance(embedding, np.ndarray) and embedding.ndim == 1:
+    embedding = embedding.tolist()
+  # Other iterables, such as str or set, could silently give a wrong vector.
+  if not isinstance(embedding, (list, tuple)) or not embedding:
+    raise ValueError(
+        f"Input field '{embedding_field}' must hold a non-empty list of "
+        f"numbers to be used as an embedding, got {type(embedding).__name__}.")
   return _RowItem(
       content=Content(),
-      embedding=Embedding(dense_embedding=embedding),
+      embedding=Embedding(dense_embedding=list(embedding)),
       metadata={name: getattr(row, name)
                 for name in metadata_fields},
       row=row)

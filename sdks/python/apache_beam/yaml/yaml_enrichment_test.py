@@ -271,12 +271,39 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         lambda sql: [],
         [Row(**row._asdict(), enrichment_data=[]) for row in self.rows])
 
-  def test_non_vector_embedding(self):
-    for embedding in ('123', b'12', {'0': 0.1}):
+  def test_invalid_embedding(self):
+    # Called directly, since not all of these values can be encoded in a Row.
+    for embedding in [
+        None,
+        [],
+        0.5,
+        '123',
+        b'12',
+        memoryview(b'12'),
+        {'0': 0.1},
+        {0.1, 0.2},
+        np.array(0.5),
+        np.array([]),
+        np.array([[0.1, 0.2]]),
+    ]:
       with self.subTest(embedding=embedding):
-        self.rows = [Row(query_embedding=embedding)]
-        with self.assertRaisesRegex(Exception, "'query_embedding' must hold"):
-          self._run(lambda sql: [], [])
+        with self.assertRaisesRegex(ValueError, "'query_embedding' must hold"):
+          yaml_enrichment._row_to_item(
+              Row(query_embedding=embedding), 'query_embedding', [])
+
+  def test_restriction_on_nested_field(self):
+    self.config['metadata_restriction_template'] = "language = '{meta.lang}'"
+    self.config['input_fields']['metadata'] = ['meta']
+    self.rows = [Row(query_embedding=[0.1, 0.2], meta=Row(lang='en'))]
+    queries = self._run(
+        lambda sql: [],
+        [
+            Row(
+                query_embedding=[0.1, 0.2],
+                meta=Row(lang='en'),
+                enrichment_data=[])
+        ])
+    self.assertIn("WHERE language = 'en'", queries[0])
 
   def test_invalid_restriction_template(self):
     self.config['input_fields']['metadata'] = ['language']
