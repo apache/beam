@@ -26,6 +26,12 @@ logging:
 # Working users file
 users_file: ../iam/users.yml
 
+# Service accounts whose bindings are managed in dedicated Terraform files
+# (e.g., ../iam/runner_service_accounts.tf) rather than users.yml.
+excluded_users:
+  - beam-release-runner@apache-beam-testing.iam.gserviceaccount.com
+  - beam-test-runner@apache-beam-testing.iam.gserviceaccount.com
+
 # Action to perform when running the script
 # Options:
 #   - check: Check compliance and report issues (default)
