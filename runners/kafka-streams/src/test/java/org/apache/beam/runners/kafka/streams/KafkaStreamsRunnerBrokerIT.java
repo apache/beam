@@ -21,8 +21,11 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
 import com.google.common.collect.Iterables;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -34,15 +37,20 @@ import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricQueryResults;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.PortablePipelineOptions;
 import org.apache.beam.sdk.testing.CrashingRunner;
@@ -50,12 +58,17 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.KV;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -337,6 +350,127 @@ public class KafkaStreamsRunnerBrokerIT {
       groups += counterValue(result);
     }
     assertThat(groups, is(1L));
+  }
+
+  /**
+   * Emits three keyed elements once, stays active with a watermark past the window end for several
+   * seconds so periodic flush markers traverse the real broker without terminating, and then
+   * advances to {@link BoundedWindow#TIMESTAMP_MAX_VALUE} so {@link KafkaStreamsPipelineRunner#run}
+   * completes (#39633).
+   */
+  private static class SparseUnboundedSource
+      extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark> {
+
+    private static final List<KV<String, Integer>> ELEMENTS =
+        Arrays.asList(KV.of("a", 1), KV.of("a", 2), KV.of("b", 3));
+    private static final long FLUSH_SOAK_MILLIS = 8_000L;
+
+    @Override
+    public List<? extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark>>
+        split(int desiredNumSplits, PipelineOptions options) {
+      return Collections.singletonList(this);
+    }
+
+    @Override
+    public UnboundedReader<KV<String, Integer>> createReader(
+        PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
+      return new UnboundedReader<KV<String, Integer>>() {
+        private int index = -1;
+        private long activeUntilMs = Long.MAX_VALUE;
+
+        @Override
+        public boolean start() {
+          index = 0;
+          return true;
+        }
+
+        @Override
+        public boolean advance() {
+          if (index + 1 < ELEMENTS.size()) {
+            index++;
+            if (index + 1 == ELEMENTS.size()) {
+              activeUntilMs = System.currentTimeMillis() + FLUSH_SOAK_MILLIS;
+            }
+            return true;
+          }
+          return false;
+        }
+
+        @Override
+        public KV<String, Integer> getCurrent() {
+          return ELEMENTS.get(index);
+        }
+
+        @Override
+        public Instant getCurrentTimestamp() {
+          return new Instant(100L);
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public Instant getWatermark() {
+          if (index + 1 < ELEMENTS.size()) {
+            return new Instant(0L);
+          }
+          return System.currentTimeMillis() >= activeUntilMs
+              ? BoundedWindow.TIMESTAMP_MAX_VALUE
+              : new Instant(1_000L);
+        }
+
+        @Override
+        public UnboundedSource.CheckpointMark getCheckpointMark() {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+
+        @Override
+        public UnboundedSource<KV<String, Integer>, ?> getCurrentSource() {
+          return SparseUnboundedSource.this;
+        }
+      };
+    }
+
+    @Override
+    public Coder<UnboundedSource.CheckpointMark> getCheckpointMarkCoder() {
+      return new AtomicCoder<UnboundedSource.CheckpointMark>() {
+        @Override
+        public void encode(UnboundedSource.CheckpointMark value, OutputStream outStream) {}
+
+        @Override
+        public UnboundedSource.CheckpointMark decode(InputStream inStream) {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+      };
+    }
+
+    @Override
+    public Coder<KV<String, Integer>> getOutputCoder() {
+      return KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of());
+    }
+  }
+
+  @Test
+  public void chainedGroupByKeysWithUnboundedSourceAndMaxBundleTimeMs() {
+    // Exercises #39633's failure shape against a real broker: an active unbounded source with
+    // maxBundleTimeMs > 0 feeding two chained GroupByKeys across four partitions.
+    // KafkaStreamsPipelineRunner#run blocks until the terminal watermark arrives, so the source
+    // keeps flushing at 200ms intervals for 8 seconds before terminating.
+    KafkaStreamsPipelineOptions options = options(4);
+    options.setMaxBundleTimeMs(200);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(new SparseUnboundedSource()))
+        .apply("window", Window.into(FixedWindows.of(Duration.millis(500))))
+        .apply("groupPerKey", GroupByKey.create())
+        .apply("toSingleKey", ParDo.of(new ToSingleKeyFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+        .apply("groupAll", GroupByKey.create())
+        .apply("countGroups", ParDo.of(new CountGroupsFn()));
+
+    PipelineResult result = runPipeline(pipeline, options);
+    assertThat(result.getState(), is(PipelineResult.State.DONE));
+    assertThat(counterValue(result), is(1L));
   }
 
   /**

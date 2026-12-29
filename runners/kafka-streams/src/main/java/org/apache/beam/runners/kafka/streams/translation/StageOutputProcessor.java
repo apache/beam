@@ -82,7 +82,7 @@ class StageOutputProcessor
       return;
     }
     if (!payload.isWatermark()) {
-      // Data for this output: forward unchanged.
+      // Data and flush markers for this output: forward unchanged.
       ctx.forward(record);
       return;
     }

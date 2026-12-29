@@ -151,15 +151,14 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
     this.checkpointStore = context.getStateStore(stateStoreName);
     terminationReporter.init(context);
     this.scheduledPunctuator =
-        context.schedule(
-            POLL_INTERVAL, PunctuationType.WALL_CLOCK_TIME, timestamp -> poll(timestamp));
+        context.schedule(POLL_INTERVAL, PunctuationType.WALL_CLOCK_TIME, timestamp -> poll());
   }
 
   @Override
   public void process(Record<byte[], byte[]> record) {
     // The bootstrap topic carries no real data; a record arriving on it is just another chance to
     // poll. The reader's own position decides what is actually emitted.
-    poll(checkInitialized(context).currentSystemTimeMs());
+    poll();
   }
 
   /**
@@ -176,7 +175,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
    * again the moment it returns and runs instead of the tasks beneath it, which shows up as a
    * pipeline that reads steadily and emits nothing.
    */
-  private void poll(long nowMs) {
+  private void poll() {
     if (exhausted) {
       return;
     }
@@ -206,7 +205,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         if (emitted > 0) {
           storeCheckpoint(currentReader);
         }
-        maybeEmitFlush(ctx, nowMs);
+        maybeEmitFlush(ctx);
         return;
       }
       if (System.currentTimeMillis() >= deadline) {
@@ -214,13 +213,13 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         // punctuation carries on rather than this one running the thread out from under the rest
         // of the topology.
         storeCheckpoint(currentReader);
-        maybeEmitFlush(ctx, nowMs);
+        maybeEmitFlush(ctx);
         return;
       }
     }
     // Yielded on the batch bound rather than on an empty source, so record the position reached.
     storeCheckpoint(currentReader);
-    maybeEmitFlush(ctx, nowMs);
+    maybeEmitFlush(ctx);
   }
 
   /**
@@ -231,10 +230,11 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
    * stages still flush when a {@link WindowedGroupByKeyProcessor} or {@link FlattenProcessor} holds
    * back its watermark, or when multi-partition shuffles deliver flush markers out of order.
    */
-  private void maybeEmitFlush(ProcessorContext<byte[], KStreamsPayload<?>> ctx, long nowMs) {
+  private void maybeEmitFlush(ProcessorContext<byte[], KStreamsPayload<?>> ctx) {
     if (maxBundleTimeMs <= 0) {
       return;
     }
+    long nowMs = ctx.currentSystemTimeMs();
     if (nextFlushAtMs == UNINITIALIZED_FLUSH_TIME) {
       nextFlushAtMs = nowMs + maxBundleTimeMs;
       return;

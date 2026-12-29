@@ -217,6 +217,11 @@ than a decision, and each is tracked:
   ([#39626](https://github.com/apache/beam/issues/39626)). A source is split into exactly one part
   and read by a single reader. A source that insists on splitting further is rejected at
   translation rather than having its extra splits silently dropped.
+* **Time-bounded bundles** ([#39633](https://github.com/apache/beam/issues/39633)).
+  `maxBundleTimeMs` now emits periodic data-driven flush markers from active unbounded sources,
+  avoiding wall-clock punctuators on downstream stages. A 4-partition chained `GroupByKey` test
+  passes against a real Kafka broker (`brokerIntegrationTest`), though subtopology 0 still flushes
+  synchronously from the source's punctuator and multi-instance sustained load has not been tested.
 * **`finalizeCheckpoint`** ([#39634](https://github.com/apache/beam/issues/39634)) is not called on
   an unbounded source's checkpoint mark,
   so sources that rely on finalization to acknowledge data will not see it.

@@ -20,6 +20,7 @@ package org.apache.beam.runners.kafka.streams.translation;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.List;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -104,5 +105,22 @@ public class StageOutputProcessorTest {
         ctx.forwarded();
     assertThat(forwarded.size(), is(1));
     assertThat(forwarded.get(0).record().value(), is(data));
+  }
+
+  @Test
+  public void flushMarkerIsForwardedUnchanged() {
+    MockProcessorContext<byte[], KStreamsPayload<?>> ctx = new MockProcessorContext<>();
+    StageOutputProcessor processor = new StageOutputProcessor(RELAY_ID, new TerminationTracker());
+    processor.init(ctx);
+
+    KStreamsPayload<?> flush = KStreamsPayload.flush(ImmutableSet.of(0));
+    processor.process(new Record<>(new byte[0], flush, 0L));
+
+    List<CapturedForward<? extends byte[], ? extends KStreamsPayload<?>>> forwarded =
+        ctx.forwarded();
+    assertThat(forwarded.size(), is(1));
+    assertThat(forwarded.get(0).record().value().isFlush(), is(true));
+    assertThat(
+        forwarded.get(0).record().value().asFlush().getTargetPartitions(), is(ImmutableSet.of(0)));
   }
 }

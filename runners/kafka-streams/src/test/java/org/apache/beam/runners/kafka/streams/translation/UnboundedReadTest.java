@@ -48,7 +48,9 @@ import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.kafka.streams.TopologyTestDriver;
@@ -613,13 +615,75 @@ public class UnboundedReadTest {
     }
   }
 
-  private static class NoOpGroupFn extends DoFn<KV<String, Iterable<Long>>, Void> {
+  private static final AtomicInteger DOWNSTREAM_FINISHED_BUNDLES = new AtomicInteger();
+
+  private static class RecordGroupBundleFn extends DoFn<KV<String, Iterable<Long>>, Void> {
     @ProcessElement
     public void processElement() {}
+
+    @FinishBundle
+    public void finishBundle() {
+      DOWNSTREAM_FINISHED_BUNDLES.incrementAndGet();
+    }
+  }
+
+  @Test
+  public void exhaustedSourceStopsEmittingFlushMarkers() {
+    KafkaStreamsPipelineOptions options =
+        KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
+    options.setMaxBundleSize(100);
+    options.setMaxBundleTimeMs(200);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(CountingSource.unbounded()).withMaxNumRecords(2))
+        .apply("record", ParDo.of(new RecordFn()));
+
+    KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+    AtomicInteger flushCount = new AtomicInteger();
+    String readNode =
+        context.getTopology().describe().subtopologies().stream()
+            .flatMap(subtopology -> subtopology.nodes().stream())
+            .filter(node -> node.name().startsWith("read") && !node.name().endsWith("-source"))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("read processor not found"))
+            .name();
+    context
+        .getTopology()
+        .addProcessor(
+            "exhausted-flush-probe",
+            () ->
+                new Processor<byte[], KStreamsPayload<?>, Void, Void>() {
+                  @Override
+                  public void init(ProcessorContext<Void, Void> ctx) {}
+
+                  @Override
+                  public void process(Record<byte[], KStreamsPayload<?>> record) {
+                    if (record.value() != null && record.value().isFlush()) {
+                      flushCount.incrementAndGet();
+                    }
+                  }
+                },
+            readNode);
+
+    try (TopologyTestDriver driver =
+        new TopologyTestDriver(
+            context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+      // First poll drains both records and advances to TIMESTAMP_MAX_VALUE, exhausting the source.
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(RECEIVED.size(), is(2));
+      assertThat(flushCount.get(), is(0));
+
+      // Subsequent ticks past maxBundleTimeMs must emit no flush markers.
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(flushCount.get(), is(0));
+    }
   }
 
   @Test
   public void flushPropagatesAcrossGroupByKeyRepartitionTopic() {
+    DOWNSTREAM_FINISHED_BUNDLES.set(0);
     KafkaStreamsPipelineOptions options =
         KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
     options.setMaxBundleSize(100);
@@ -627,11 +691,16 @@ public class UnboundedReadTest {
     Pipeline pipeline = Pipeline.create(options);
     pipeline
         .apply("read", Read.from(new TwoElementStalledWatermarkSource()))
-        .apply("window", Window.into(FixedWindows.of(org.joda.time.Duration.standardSeconds(10))))
+        .apply(
+            "window",
+            Window.<Long>into(FixedWindows.of(org.joda.time.Duration.standardSeconds(10)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(org.joda.time.Duration.ZERO)
+                .discardingFiredPanes())
         .apply("toKv", ParDo.of(new ToKvFn()))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), VarLongCoder.of()))
         .apply("gbk", GroupByKey.create())
-        .apply("downstream", ParDo.of(new NoOpGroupFn()));
+        .apply("downstream", ParDo.of(new RecordGroupBundleFn()));
 
     KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
     AtomicInteger downstreamFlushes = new AtomicInteger();
@@ -668,15 +737,21 @@ public class UnboundedReadTest {
     try (TopologyTestDriver driver =
         new TopologyTestDriver(
             context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
-      // Poll 1 advances the watermark; poll 2 keeps the watermark stalled.
+      // Poll 1 fires pane 1 and advances the watermark, closing downstream bundle 1.
       driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(DOWNSTREAM_FINISHED_BUNDLES.get(), is(1));
+      assertThat(downstreamFlushes.get(), is(0));
+
+      // Poll 2 fires pane 2 with a stalled watermark, leaving downstream bundle 2 open.
       driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(DOWNSTREAM_FINISHED_BUNDLES.get(), is(1));
       assertThat(downstreamFlushes.get(), is(0));
 
       // Advancing past maxBundleTimeMs must propagate the flush across Shuffle -> repartition ->
-      // GroupByKey to downstream.
+      // GroupByKey and close downstream bundle 2.
       driver.advanceWallClockTime(Duration.ofMillis(200));
       assertThat(downstreamFlushes.get(), is(1));
+      assertThat(DOWNSTREAM_FINISHED_BUNDLES.get(), is(2));
     }
   }
 }
