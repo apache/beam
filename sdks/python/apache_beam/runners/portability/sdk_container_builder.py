@@ -212,9 +212,11 @@ class _SdkContainerImageCloudBuilder(SdkContainerImageBuilder):
     self._storage_client = create_storage_client(
         options, not self._google_cloud_options.no_auth)
 
+    import google.auth.credentials
     from google.cloud.devtools.cloudbuild_v1.services import cloud_build
     self._cloudbuild_client = cloud_build.CloudBuildClient(
-        credentials=credentials)
+        credentials=credentials or
+        google.auth.credentials.AnonymousCredentials())
     if not self._docker_registry_push_url:
       self._docker_registry_push_url = (
           'gcr.io/%s/prebuilt_beam_sdk' % self._google_cloud_options.project)

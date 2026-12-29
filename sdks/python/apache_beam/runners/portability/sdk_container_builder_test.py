@@ -23,6 +23,7 @@ import datetime
 import gc
 import json
 import logging
+import ntpath
 import os
 import tarfile
 import tempfile
@@ -36,6 +37,7 @@ from apache_beam.runners.portability import sdk_container_builder
 try:
   from google.api_core import operation as api_operation
   from google.api_core import operations_v1
+  from google.auth import credentials as google_auth_credentials
   from google.cloud import storage
   from google.cloud.devtools import cloudbuild_v1
   from google.cloud.devtools.cloudbuild_v1.services import cloud_build
@@ -209,6 +211,27 @@ class SdkContainerBuilderTest(unittest.TestCase):
     mock_create_storage.assert_called_once_with(auth_options, True)
     mock_cb_cls.assert_called_once_with(credentials=mock_creds)
 
+    with unittest.mock.patch.object(sdk_container_builder,
+                                    'get_service_credentials',
+                                    autospec=True,
+                                    return_value=None) as mock_get_creds:
+      with unittest.mock.patch(
+          'apache_beam.io.gcp.gcsio.create_storage_client',
+          autospec=True,
+          return_value=mock_storage_client) as mock_create_storage:
+        with unittest.mock.patch(
+            'google.cloud.devtools.cloudbuild_v1.services.cloud_build.'
+            'CloudBuildClient',
+            autospec=True,
+            return_value=mock_cloudbuild_client) as mock_cb_cls:
+          sdk_container_builder._SdkContainerImageCloudBuilder(auth_options)
+    mock_get_creds.assert_called_once_with(auth_options)
+    mock_create_storage.assert_called_once_with(auth_options, True)
+    mock_cb_cls.assert_called_once()
+    self.assertIsInstance(
+        mock_cb_cls.call_args.kwargs['credentials'],
+        google_auth_credentials.AnonymousCredentials)
+
     no_auth_options = pipeline_options.PipelineOptions([
         '--project=test-project',
         '--temp_location=gs://test-bucket/temp',
@@ -230,7 +253,10 @@ class SdkContainerBuilderTest(unittest.TestCase):
           sdk_container_builder._SdkContainerImageCloudBuilder(no_auth_options)
     mock_get_creds.assert_not_called()
     mock_create_storage.assert_called_once_with(no_auth_options, False)
-    mock_cb_cls.assert_called_once_with(credentials=None)
+    mock_cb_cls.assert_called_once()
+    self.assertIsInstance(
+        mock_cb_cls.call_args.kwargs['credentials'],
+        google_auth_credentials.AnonymousCredentials)
 
   @unittest.skipIf(
       cloudbuild_v1 is None, 'GCP Cloud Build dependencies are not installed')
@@ -319,15 +345,32 @@ class SdkContainerBuilderTest(unittest.TestCase):
         cloud_build_types.Build(status=cloud_build_types.Build.Status.SUCCESS),
     ]
 
-    with unittest.mock.patch.object(builder,
-                                    '_prepare_dependencies',
-                                    side_effect=populate_dependencies):
-      with unittest.mock.patch.object(sdk_container_builder.uuid,
-                                      'uuid4',
-                                      return_value='t123'):
-        with unittest.mock.patch.object(sdk_container_builder.time,
-                                        'sleep') as mock_sleep:
-          returned_image = builder._build()
+    # On POSIX, os.path is posixpath, so wrap sdk_container_builder.os without
+    # mutating posixpath.join; any regression back to os.path.join fails here.
+    real_os = sdk_container_builder.os
+    real_os_path = real_os.path
+    real_os_path_join = real_os_path.join
+
+    def windows_gcs_os_path_join(path, *paths):
+      if isinstance(path, str) and path.startswith('gs://'):
+        return ntpath.join(path, *paths)
+      return real_os_path_join(path, *paths)
+
+    fake_os_path = unittest.mock.MagicMock(wraps=real_os_path)
+    fake_os_path.join.side_effect = windows_gcs_os_path_join
+    fake_os = unittest.mock.MagicMock(wraps=real_os)
+    fake_os.path = fake_os_path
+
+    with unittest.mock.patch.object(sdk_container_builder, 'os', fake_os):
+      with unittest.mock.patch.object(builder,
+                                      '_prepare_dependencies',
+                                      side_effect=populate_dependencies):
+        with unittest.mock.patch.object(sdk_container_builder.uuid,
+                                        'uuid4',
+                                        return_value='t123'):
+          with unittest.mock.patch.object(sdk_container_builder.time,
+                                          'sleep') as mock_sleep:
+            returned_image = builder._build()
 
     self.assertEqual(returned_image, image_name)
     mock_storage_client.get_bucket.assert_called_once_with('test-bucket')
