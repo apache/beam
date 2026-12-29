@@ -142,4 +142,18 @@ public class ExecutableStageProcessorWatermarkTest {
 
     assertThat(onlyForwarded(ctx).asWatermark().getWatermarkMillis(), is(maxMillis));
   }
+
+  @Test
+  public void flushMarkerIsForwardedImmediatelyWithoutWaitingForAllPartitions() {
+    MockProcessorContext<byte[], KStreamsPayload<?>> ctx = new MockProcessorContext<>();
+    ExecutableStageProcessor processor = newProcessor();
+    processor.init(ctx);
+
+    KStreamsPayload<?> flush = KStreamsPayload.flush(ImmutableSet.of(0));
+    processor.process(new Record<>(new byte[0], flush, 0L));
+
+    KStreamsPayload<?> out = onlyForwarded(ctx);
+    assertThat(out.isFlush(), is(true));
+    assertThat(out.asFlush().getTargetPartitions(), is(ImmutableSet.of(0)));
+  }
 }

@@ -126,6 +126,7 @@ class ReadTranslator implements PTransformTranslator {
     int maxElementsPerPoll = context.getPipelineOptions().getReadMaxElementsPerPoll();
     int checkpointEveryNPolls = context.getPipelineOptions().getReadCheckpointNumBundles();
     int maxPollTimeMs = context.getPipelineOptions().getReadMaxPollTimeMs();
+    int maxBundleTimeMs = context.getPipelineOptions().getMaxBundleTimeMs();
 
     topology.addSource(
         sourceNodeName,
@@ -146,6 +147,7 @@ class ReadTranslator implements PTransformTranslator {
                 maxElementsPerPoll,
                 checkpointEveryNPolls,
                 maxPollTimeMs,
+                maxBundleTimeMs,
                 context.getTerminationTracker()),
         sourceNodeName);
     topology.addStateStore(

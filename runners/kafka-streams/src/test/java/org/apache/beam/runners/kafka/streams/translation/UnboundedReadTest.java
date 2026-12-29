@@ -24,14 +24,20 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.runners.kafka.streams.KafkaStreamsPipelineOptions;
 import org.apache.beam.runners.kafka.streams.KafkaStreamsTestRunner;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.CountingSource;
 import org.apache.beam.sdk.io.CountingSource.CounterMark;
 import org.apache.beam.sdk.io.Read;
@@ -41,6 +47,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.kafka.streams.TopologyTestDriver;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -65,9 +72,13 @@ public class UnboundedReadTest {
   /** Elements the pipeline has seen, recorded in order. */
   private static final List<Long> RECEIVED = Collections.synchronizedList(new ArrayList<>());
 
+  /** Completed bundle count recorded from {@code @FinishBundle}. */
+  private static final AtomicInteger FINISHED_BUNDLES = new AtomicInteger();
+
   @Before
   public void reset() {
     RECEIVED.clear();
+    FINISHED_BUNDLES.set(0);
   }
 
   private static class RecordFn extends DoFn<Long, Long> {
@@ -75,6 +86,11 @@ public class UnboundedReadTest {
     public void processElement(@Element Long element, OutputReceiver<Long> out) {
       RECEIVED.add(element);
       out.output(element);
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      FINISHED_BUNDLES.incrementAndGet();
     }
   }
 
@@ -259,5 +275,148 @@ public class UnboundedReadTest {
             .flatMap(subtopology -> subtopology.nodes().stream())
             .anyMatch(node -> node.name().contains("read"));
     assertThat(hasReadProcessor, is(true));
+  }
+
+  /** Emits one element per poll on the first two polls while keeping the watermark fixed. */
+  private static class TwoElementStalledWatermarkSource
+      extends UnboundedSource<Long, UnboundedSource.CheckpointMark> {
+
+    @Override
+    public List<? extends UnboundedSource<Long, UnboundedSource.CheckpointMark>> split(
+        int desiredNumSplits, PipelineOptions options) {
+      return Collections.singletonList(this);
+    }
+
+    @Override
+    public UnboundedReader<Long> createReader(
+        PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
+      return new UnboundedReader<Long>() {
+        private int emitted;
+        private boolean yieldedFirst;
+
+        @Override
+        public boolean start() {
+          emitted = 1;
+          return true;
+        }
+
+        @Override
+        public boolean advance() {
+          if (emitted == 1 && !yieldedFirst) {
+            // Pause after the first element so the initial watermark advances and closes bundle 1;
+            // the second element then opens bundle 2 while the watermark stays stalled.
+            yieldedFirst = true;
+            return false;
+          }
+          if (emitted == 1) {
+            emitted = 2;
+            return true;
+          }
+          return false;
+        }
+
+        @Override
+        public Long getCurrent() {
+          return (long) emitted;
+        }
+
+        @Override
+        public Instant getCurrentTimestamp() {
+          return new Instant(1_000L);
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public Instant getWatermark() {
+          return new Instant(1_000L);
+        }
+
+        @Override
+        public UnboundedSource.CheckpointMark getCheckpointMark() {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+
+        @Override
+        public UnboundedSource<Long, ?> getCurrentSource() {
+          return TwoElementStalledWatermarkSource.this;
+        }
+      };
+    }
+
+    @Override
+    public Coder<UnboundedSource.CheckpointMark> getCheckpointMarkCoder() {
+      return new AtomicCoder<UnboundedSource.CheckpointMark>() {
+        @Override
+        public void encode(UnboundedSource.CheckpointMark value, OutputStream outStream) {}
+
+        @Override
+        public UnboundedSource.CheckpointMark decode(InputStream inStream) {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+      };
+    }
+
+    @Override
+    public Coder<Long> getOutputCoder() {
+      return VarLongCoder.of();
+    }
+  }
+
+  private static Pipeline sparsePipelineWithBundleTime(int maxBundleTimeMs) {
+    KafkaStreamsPipelineOptions options =
+        KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
+    options.setMaxBundleSize(100);
+    options.setMaxBundleTimeMs(maxBundleTimeMs);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(new TwoElementStalledWatermarkSource()))
+        .apply("record", ParDo.of(new RecordFn()));
+    return pipeline;
+  }
+
+  @Test
+  public void sparseStreamClosesBundleOnceMaxBundleTimeMsElapses() {
+    Pipeline pipeline = sparsePipelineWithBundleTime(200);
+    KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+
+    try (TopologyTestDriver driver =
+        new TopologyTestDriver(
+            context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+      // Poll 1 emits element 1 and advances the watermark from -inf to 1000, closing bundle 1.
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(FINISHED_BUNDLES.get(), is(1));
+
+      // Poll 2 emits element 2 with the same watermark; bundle 2 must stay open until flush.
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(FINISHED_BUNDLES.get(), is(1));
+
+      // Advance past maxBundleTimeMs without new elements or a newer watermark.
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(FINISHED_BUNDLES.get(), is(2));
+      assertThat(RECEIVED, is(Arrays.asList(1L, 2L)));
+
+      // Idle turns after the flush must not emit repeated empty flushes.
+      driver.advanceWallClockTime(Duration.ofMillis(500));
+      assertThat(FINISHED_BUNDLES.get(), is(2));
+    }
+  }
+
+  @Test
+  public void nonPositiveMaxBundleTimeMsDisablesFlushMarkers() {
+    Pipeline pipeline = sparsePipelineWithBundleTime(0);
+    KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+
+    try (TopologyTestDriver driver =
+        new TopologyTestDriver(
+            context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+      // Poll 1 closes bundle 1 on the initial watermark advance; poll 2 leaves bundle 2 open.
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(FINISHED_BUNDLES.get(), is(1));
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      driver.advanceWallClockTime(Duration.ofSeconds(1));
+      assertThat(FINISHED_BUNDLES.get(), is(1));
+    }
   }
 }

@@ -21,6 +21,7 @@ import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -29,11 +30,15 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.WindowingStrategy;
+import org.apache.kafka.streams.processor.api.MockProcessorContext;
+import org.apache.kafka.streams.processor.api.Record;
 import org.junit.Test;
 
 /**
@@ -89,5 +94,30 @@ public class GroupByKeyTest {
       assertThat(groups.size(), is(2));
       assertThat(groups, hasItems("a=[1, 2]", "b=[3]"));
     }
+  }
+
+  @Test
+  public void forwardsFlushMarkerDownstreamWithoutCrashing() {
+    MockProcessorContext<byte[], KStreamsPayload<?>> ctx = new MockProcessorContext<>();
+    WindowedGroupByKeyProcessor<String, Integer, ?> processor =
+        new WindowedGroupByKeyProcessor<>(
+            "state",
+            "holds",
+            "timers",
+            "timer-index",
+            "gbk",
+            ImmutableSet.of("upstream"),
+            StringUtf8Coder.of(),
+            VarIntCoder.of(),
+            WindowingStrategy.globalDefault(),
+            PipelineOptionsFactory.create(),
+            new TerminationTracker());
+    processor.init(ctx);
+
+    KStreamsPayload<?> flush = KStreamsPayload.flush(ImmutableSet.of(0));
+    processor.process(new Record<>(new byte[0], flush, 0L));
+
+    assertThat(ctx.forwarded().size(), is(1));
+    assertThat(ctx.forwarded().get(0).record().value().isFlush(), is(true));
   }
 }

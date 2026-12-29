@@ -17,8 +17,10 @@
  */
 package org.apache.beam.runners.kafka.streams.translation;
 
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Set;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
@@ -77,6 +79,12 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   /** Elements read between two checks of whether the turn is out of time. */
   private static final int ELEMENTS_BETWEEN_DEADLINE_CHECKS = 64;
 
+  /**
+   * Placeholder target set for in-process flush markers; {@link ShuffleByKeyProcessor} replaces it
+   * with the real downstream targets before a repartition topic.
+   */
+  private static final Set<Integer> SINGLE_FLUSH_TARGET = ImmutableSet.of(0);
+
   private final UnboundedSource<T, CheckpointT> source;
   private final SerializablePipelineOptions options;
   // See ReadProcessor: a source produces decoded objects, but the downstream stage's harness input
@@ -89,12 +97,16 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   private final int maxElementsPerPoll;
   private final int checkpointEveryNPolls;
   private final int maxPollTimeMs;
+  private final int maxBundleTimeMs;
 
   private @Nullable ProcessorContext<byte[], KStreamsPayload<?>> context;
   private @Nullable KeyValueStore<String, byte[]> checkpointStore;
   private @Nullable UnboundedReader<T> reader;
   private boolean readerStarted;
+  private boolean bundleMayBeOpen;
+  private long nextFlushAtMs;
   private Instant lastForwardedWatermark = BoundedWindow.TIMESTAMP_MIN_VALUE;
+
   /** Set once the source's watermark reaches the end of time; it will produce nothing more. */
   private boolean exhausted;
 
@@ -115,6 +127,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
       int maxElementsPerPoll,
       int checkpointEveryNPolls,
       int maxPollTimeMs,
+      int maxBundleTimeMs,
       TerminationTracker terminationTracker) {
     this.terminationReporter = new TerminationReporter(terminationTracker, transformId);
     this.source = source;
@@ -127,22 +140,26 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
     this.maxElementsPerPoll = maxElementsPerPoll;
     this.checkpointEveryNPolls = checkpointEveryNPolls;
     this.maxPollTimeMs = maxPollTimeMs;
+    this.maxBundleTimeMs = maxBundleTimeMs;
   }
 
   @Override
   public void init(ProcessorContext<byte[], KStreamsPayload<?>> context) {
     this.context = context;
     this.checkpointStore = context.getStateStore(stateStoreName);
+    this.nextFlushAtMs =
+        maxBundleTimeMs > 0 ? context.currentSystemTimeMs() + maxBundleTimeMs : Long.MAX_VALUE;
     terminationReporter.init(context);
     this.scheduledPunctuator =
-        context.schedule(POLL_INTERVAL, PunctuationType.WALL_CLOCK_TIME, timestamp -> poll());
+        context.schedule(
+            POLL_INTERVAL, PunctuationType.WALL_CLOCK_TIME, timestamp -> poll(timestamp));
   }
 
   @Override
   public void process(Record<byte[], byte[]> record) {
     // The bootstrap topic carries no real data; a record arriving on it is just another chance to
     // poll. The reader's own position decides what is actually emitted.
-    poll();
+    poll(checkInitialized(context).currentSystemTimeMs());
   }
 
   /**
@@ -159,7 +176,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
    * again the moment it returns and runs instead of the tasks beneath it, which shows up as a
    * pipeline that reads steadily and emits nothing.
    */
-  private void poll() {
+  private void poll(long nowMs) {
     if (exhausted) {
       return;
     }
@@ -168,8 +185,13 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
     long deadline = System.currentTimeMillis() + maxPollTimeMs;
     for (int batch = 0; batch < checkpointEveryNPolls; batch++) {
       int emitted = readBatch(ctx, currentReader, deadline);
+      if (emitted > 0) {
+        bundleMayBeOpen = true;
+      }
       Instant watermark = currentReader.getWatermark();
-      forwardWatermarkIfAdvanced(ctx, watermark);
+      if (forwardWatermarkIfAdvanced(ctx, watermark)) {
+        nextFlushAtMs = maxBundleTimeMs > 0 ? nowMs + maxBundleTimeMs : Long.MAX_VALUE;
+      }
       if (!watermark.isBefore(BoundedWindow.TIMESTAMP_MAX_VALUE)) {
         // The source has declared it will produce nothing further, so stop polling it. Store the
         // final position first, since the loop will not come back to it.
@@ -189,6 +211,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         if (emitted > 0) {
           storeCheckpoint(currentReader);
         }
+        maybeEmitFlush(ctx, nowMs);
         return;
       }
       if (System.currentTimeMillis() >= deadline) {
@@ -196,11 +219,28 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         // punctuation carries on rather than this one running the thread out from under the rest
         // of the topology.
         storeCheckpoint(currentReader);
+        maybeEmitFlush(ctx, nowMs);
         return;
       }
     }
     // Yielded on the batch bound rather than on an empty source, so record the position reached.
     storeCheckpoint(currentReader);
+    maybeEmitFlush(ctx, nowMs);
+  }
+
+  /**
+   * Emits a data-driven flush marker once {@link #maxBundleTimeMs} has elapsed with unclosed
+   * elements downstream, so bundles are bounded in time without closing them from a punctuator.
+   */
+  private void maybeEmitFlush(ProcessorContext<byte[], KStreamsPayload<?>> ctx, long nowMs) {
+    if (maxBundleTimeMs <= 0 || !bundleMayBeOpen || nowMs < nextFlushAtMs) {
+      return;
+    }
+    ctx.forward(
+        new Record<byte[], KStreamsPayload<?>>(
+            new byte[0], KStreamsPayload.flush(SINGLE_FLUSH_TARGET), 0L));
+    bundleMayBeOpen = false;
+    nextFlushAtMs = nowMs + maxBundleTimeMs;
   }
 
   /**
@@ -246,16 +286,18 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   }
 
   /** Publishes the reader's watermark, which is what lets downstream windows close. */
-  private void forwardWatermarkIfAdvanced(
+  private boolean forwardWatermarkIfAdvanced(
       ProcessorContext<byte[], KStreamsPayload<?>> ctx, Instant watermark) {
     if (!watermark.isAfter(lastForwardedWatermark)) {
-      return;
+      return false;
     }
     lastForwardedWatermark = watermark;
     ctx.forward(
         new Record<byte[], KStreamsPayload<?>>(
             new byte[0], KStreamsPayload.watermark(watermark.getMillis(), transformId, 0, 1), 0L));
     terminationReporter.watermarkEmitted(ctx, watermark.getMillis());
+    bundleMayBeOpen = false;
+    return true;
   }
 
   /** Creates the reader on first use, resuming from the stored checkpoint mark if there is one. */

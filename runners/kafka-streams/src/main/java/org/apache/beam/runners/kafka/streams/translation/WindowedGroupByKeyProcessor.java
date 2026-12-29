@@ -156,6 +156,10 @@ class WindowedGroupByKeyProcessor<K, V, W extends BoundedWindow>
       processData(record, payload);
       return;
     }
+    if (payload.isFlush()) {
+      checkInitialized(context).forward(record);
+      return;
+    }
     watermarkAggregator.observe(payload.asWatermark());
     Instant advanced = watermarkAggregator.advance();
     if (advanced.isAfter(inputWatermark)) {

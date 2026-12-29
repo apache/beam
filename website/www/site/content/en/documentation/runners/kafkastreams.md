@@ -43,9 +43,8 @@ It is also aimed squarely at streaming. A pipeline over bounded data will run, b
 efficient choices for batch work; this runner exists for pipelines that do not end.
 
 It is **not part of a Beam release, and not part of the default build**. It is developed in the open
-so that people can build it, use it and work on it, but it is not ready to be released: there are
-known bugs, not only missing features — bundles are not yet closed after a bounded time
-([#39633](https://github.com/apache/beam/issues/39633)), for one. Building it takes an opt-in flag:
+so that people can build it, use it and work on it, but it is not ready to be released. Building it
+takes an opt-in flag:
 
 ```
 ./gradlew -Pwith-kafka-streams-runner :runners:kafka-streams:build
@@ -166,7 +165,7 @@ Named as Java spells them below; from Python the same options are in snake case,
 | `internalParallelism` | `1` | Partitions for the internal topics the runner creates, which is the parallelism the shuffled parts of a pipeline can reach. |
 | `topicReplicationFactor` | `1` | Replication factor for those topics. |
 | `maxBundleSize` | `1000` | Elements per bundle. |
-| `maxBundleTimeMs` | `1000` | Intended cap on how long a bundle may stay open. **Not applied yet** — see below. |
+| `maxBundleTimeMs` | `1000` | Interval in milliseconds at which an unbounded source emits a flush marker when elements are waiting without a newer watermark (`<= 0` disables it). |
 | `readMaxElementsPerPoll` | `1000` | Elements an unbounded source may take per poll. Separate from `maxBundleSize`, so a pipeline can have small bundles without throttling its source. |
 | `readMaxPollTimeMs` | `10` | How long one turn of reading an unbounded source may take before it yields the Kafka Streams thread. A source is polled every 50ms and shares its thread with the rest of the topology, so a turn that overruns that interval leaves the stages below it unscheduled; a bound on elements alone cannot bound the time. |
 | `readCheckpointNumBundles` | `10` | Polls of an unbounded source between stores of its checkpoint mark. Larger values replay more after a restart. |
@@ -218,10 +217,6 @@ than a decision, and each is tracked:
   ([#39626](https://github.com/apache/beam/issues/39626)). A source is split into exactly one part
   and read by a single reader. A source that insists on splitting further is rejected at
   translation rather than having its extra splits silently dropped.
-* **A time bound on bundles** ([#39633](https://github.com/apache/beam/issues/39633)).
-  `maxBundleTimeMs` is accepted but has no effect:
-  closing a bundle from a wall-clock punctuator duplicated output against a real broker, and the
-  cause is not yet understood. Bundles are bounded by element count and closed on watermarks.
 * **`finalizeCheckpoint`** ([#39634](https://github.com/apache/beam/issues/39634)) is not called on
   an unbounded source's checkpoint mark,
   so sources that rely on finalization to acknowledge data will not see it.
