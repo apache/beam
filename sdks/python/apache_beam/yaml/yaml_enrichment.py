@@ -19,6 +19,8 @@ from typing import Any
 from typing import Optional
 
 import apache_beam as beam
+from apache_beam.typehints.row_type import RowTypeConstraint
+from apache_beam.typehints.schemas import named_fields_from_element_type
 from apache_beam.yaml import options
 
 try:
@@ -36,6 +38,94 @@ try:
   from apache_beam.transforms.enrichment_handlers.feast_feature_store import FeastFeatureStoreEnrichmentHandler
 except ImportError:
   FeastFeatureStoreEnrichmentHandler = None  # type: ignore
+
+try:
+  from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchEnrichmentHandler
+  from apache_beam.ml.rag.enrichment.bigquery_vector_search import BigQueryVectorSearchParameters
+  from apache_beam.ml.rag.types import Content
+  from apache_beam.ml.rag.types import EmbeddableItem
+  from apache_beam.ml.rag.types import Embedding
+except ImportError:
+  BigQueryVectorSearchEnrichmentHandler = None  # type: ignore
+  BigQueryVectorSearchParameters = None  # type: ignore
+
+_ENRICHMENT_DATA = 'enrichment_data'
+# Metadata key that carries the input Row through the vector search.
+_INPUT_ROW = '__beam_input_row'
+
+
+def _row_to_embeddable_item(
+    row, embedding_field: str, metadata_fields: list[str]):
+  metadata = {name: getattr(row, name) for name in metadata_fields}
+  metadata[_INPUT_ROW] = row
+  return EmbeddableItem(
+      content=Content(),
+      embedding=Embedding(dense_embedding=getattr(row, embedding_field)),
+      metadata=metadata)
+
+
+def _embeddable_item_to_row(item) -> beam.Row:
+  # The handler returns an empty dict for an item without matches.
+  matches = item.metadata[_ENRICHMENT_DATA].get('chunks', [])
+  return beam.Row(
+      **item.metadata[_INPUT_ROW]._asdict(), **{_ENRICHMENT_DATA: matches})
+
+
+def _parse_input_fields(input_fields: Any,
+                        available: list[str]) -> tuple[str, list[str]]:
+  """Validates input_fields, returning the embedding and metadata fields."""
+  if not isinstance(input_fields, dict) or not input_fields.get('embedding'):
+    raise ValueError(
+        "BigQueryVectorSearch requires 'input_fields' in handler_config, with "
+        "'embedding' set to the input field that holds the query embedding.")
+  unknown = sorted(set(input_fields) - {'embedding', 'metadata'})
+  if unknown:
+    raise ValueError(
+        f"Unknown keys in input_fields: {unknown}. Supported keys are "
+        "'embedding' and 'metadata'.")
+  embedding = input_fields['embedding']
+  metadata = input_fields.get('metadata') or []
+  if not isinstance(metadata, list):
+    raise ValueError("'metadata' in input_fields must be a list of fields.")
+  missing = [name for name in [embedding, *metadata] if name not in available]
+  if missing:
+    raise ValueError(
+        f"input_fields refers to fields that are not in the input: {missing}. "
+        f"Available fields: {available}.")
+  return embedding, metadata
+
+
+def _bigquery_vector_search(
+    pcoll, handler_config: dict[str, Any], timeout: Optional[float]):
+  """Applies BigQueryVectorSearchEnrichmentHandler to a PCollection of Rows.
+
+  The handler takes and returns EmbeddableItems, so Rows are converted before
+  and after the search.
+  """
+  schema = named_fields_from_element_type(pcoll.element_type)
+  available = [name for name, _ in schema]
+  if _ENRICHMENT_DATA in available:
+    raise ValueError(
+        f"The input already has a field named '{_ENRICHMENT_DATA}', which "
+        "BigQueryVectorSearch adds to its output.")
+
+  config = dict(handler_config)
+  embedding_field, metadata_fields = _parse_input_fields(
+      config.pop('input_fields', None), available)
+  batching = {
+      name: config.pop(name)
+      for name in ('min_batch_size', 'max_batch_size') if name in config
+  }
+  handler = BigQueryVectorSearchEnrichmentHandler(
+      BigQueryVectorSearchParameters(**config), **batching)
+
+  return (
+      pcoll
+      | 'ToEmbeddableItem' >> beam.Map(
+          _row_to_embeddable_item, embedding_field, metadata_fields)
+      | Enrichment(source_handler=handler, timeout=timeout)
+      | 'ToRow' >> beam.Map(_embeddable_item_to_row).with_output_types(
+          RowTypeConstraint.from_fields([*schema, (_ENRICHMENT_DATA, Any)])))
 
 
 @beam.ptransform.ptransform_fn
@@ -63,18 +153,44 @@ def enrichment_transform(
               row_key: 'product_id'
             timeout: 30
 
+    Example using BigQueryVectorSearch: ::
+
+        - type: Enrichment
+          config:
+            enrichment_handler: 'BigQueryVectorSearch'
+            handler_config:
+              project: 'my-project'
+              table_name: 'my-project.my_dataset.embeddings'
+              embedding_column: 'embedding'
+              columns: ['content']
+              neighbor_count: 5
+              metadata_restriction_template: "language = '{language}'"
+              input_fields:
+                embedding: 'query_embedding'
+                metadata: ['language']
+
+    For BigQueryVectorSearch, `input_fields` selects the input fields to use:
+    `embedding` is the field with the query embedding, and `metadata` lists the
+    fields that `metadata_restriction_template` can refer to. The other
+    parameters are those of BigQueryVectorSearchParameters, plus the optional
+    `min_batch_size` and `max_batch_size`. The output is the input row with an
+    `enrichment_data` field added, which holds a list with one dictionary for
+    each match, or an empty list if there are none.
+
     For more information on Enrichment, see the [Beam docs](
     https://beam.apache.org/documentation/transforms/python/elementwise/enrichment/).
 
     Args:
         enrichment_handler (str): Specifies the source from where data needs
           to be extracted into the pipeline for enriching data. One of
-          "BigQuery", "BigTable", "FeastFeatureStore" or "VertexAIFeatureStore".
+          "BigQuery", "BigQueryVectorSearch", "BigTable", "FeastFeatureStore" or
+          "VertexAIFeatureStore".
         handler_config (str): Specifies the parameters for the respective
           enrichment_handler in a YAML/JSON format. To see the full set of
           handler_config parameters, see their corresponding doc pages:
 
             - [BigQueryEnrichmentHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.transforms.enrichment_handlers.bigquery.html#apache_beam.transforms.enrichment_handlers.bigquery.BigQueryEnrichmentHandler)
+            - [BigQueryVectorSearchParameters](https://beam.apache.org/releases/pydoc/current/apache_beam.ml.rag.enrichment.bigquery_vector_search.html#apache_beam.ml.rag.enrichment.bigquery_vector_search.BigQueryVectorSearchParameters)
             - [BigTableEnrichmentHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.transforms.enrichment_handlers.bigtable.html#apache_beam.transforms.enrichment_handlers.bigtable.BigTableEnrichmentHandler)
             - [FeastFeatureStoreEnrichmentHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.transforms.enrichment_handlers.feast_feature_store.html#apache_beam.transforms.enrichment_handlers.feast_feature_store.FeastFeatureStoreEnrichmentHandler)
             - [VertexAIFeatureStoreEnrichmentHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.transforms.enrichment_handlers.vertex_ai_feature_store.html#apache_beam.transforms.enrichment_handlers.vertex_ai_feature_store.VertexAIFeatureStoreEnrichmentHandler)
@@ -93,6 +209,13 @@ def enrichment_transform(
     raise ValueError(
         "FeastFeatureStore handler requires 'feast' package to be installed. " +
         "Please install using 'pip install feast[gcp]' and try again.")
+
+  if enrichment_handler == 'BigQueryVectorSearch':
+    if not BigQueryVectorSearchEnrichmentHandler:
+      raise ValueError(
+          "gcp dependencies not installed. Cannot use BigQueryVectorSearch "
+          "handler. Please install using 'pip install apache-beam[gcp]'.")
+    return _bigquery_vector_search(pcoll, handler_config, timeout)
 
   handler_map = {
       'BigQuery': BigQueryEnrichmentHandler,

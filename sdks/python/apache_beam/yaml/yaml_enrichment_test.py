@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import json
 import logging
 import unittest
 
@@ -22,10 +23,16 @@ import mock
 
 import apache_beam as beam
 from apache_beam import Row
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.yaml import yaml_provider
 from apache_beam.yaml.yaml_transform import YamlTransform
+
+try:
+  from google.cloud import bigquery
+except ImportError:
+  bigquery = None  # type: ignore
 
 
 class FakeEnrichmentTransform:
@@ -71,6 +78,137 @@ class EnrichmentTransformTest(unittest.TestCase):
                         handler_config: {config}
                     ''')
         assert_that(result, equal_to(input_data))
+
+
+@unittest.skipIf(bigquery is None, 'GCP dependencies are not installed')
+class BigQueryVectorSearchTest(unittest.TestCase):
+  def setUp(self):
+    # Other tests may have cached a mocked Enrichment provider.
+    yaml_provider.standard_providers.cache_clear()
+    self.config = {
+        'project': 'my-project',
+        'table_name': 'my-project.my_dataset.embeddings',
+        'embedding_column': 'embedding',
+        'columns': ['content'],
+        'neighbor_count': 2,
+        'input_fields': {
+            'embedding': 'query_embedding'
+        },
+    }
+    self.rows = [
+        Row(question='q0', language='en', query_embedding=[0.1, 0.2]),
+        Row(question='q1', language='fr', query_embedding=[0.3, 0.4]),
+    ]
+
+  def _expand(self, p, extra=''):
+    return (
+        p | beam.Create(self.rows) | YamlTransform(
+            f'''
+            type: chain
+            transforms:
+              - type: Enrichment
+                config:
+                  enrichment_handler: BigQueryVectorSearch
+                  handler_config: {json.dumps(self.config)}
+              {extra}
+            '''))
+
+  def _pipeline(self):
+    # Use an in-process runner so that the mocked client is visible to workers.
+    return beam.Pipeline(
+        'FnApiRunner',
+        options=PipelineOptions(yaml_experimental_features=['Enrichment']))
+
+  def _run(self, search, expected, extra=''):
+    """Runs the pipeline, with search(query) giving the BigQuery results."""
+    queries = []
+
+    def query(sql):
+      queries.append(sql)
+      return mock.Mock(result=lambda: search(sql))
+
+    with mock.patch.object(bigquery, 'Client') as client:
+      client.return_value.query.side_effect = query
+      with self._pipeline() as p:
+        assert_that(self._expand(p, extra), equal_to(expected))
+    return queries
+
+  def test_adds_matches_to_row(self):
+    # One element per batch, so that each query is for a single row.
+    self.config['max_batch_size'] = 1
+
+    def search(sql):
+      # The second row has no matches.
+      if '[0.1, 0.2]' in sql:
+        return [{'idx': 0, 'chunks': [{'content': 'a'}, {'content': 'b'}]}]
+      return []
+
+    self._run(
+        search,
+        [
+            Row(
+                question='q0',
+                language='en',
+                query_embedding=[0.1, 0.2],
+                enrichment_data=[{
+                    'content': 'a'
+                }, {
+                    'content': 'b'
+                }]),
+            Row(
+                question='q1',
+                language='fr',
+                query_embedding=[0.3, 0.4],
+                enrichment_data=[]),
+        ])
+
+  def test_metadata_fields_are_used_in_restriction(self):
+    self.config['metadata_restriction_template'] = "language = '{language}'"
+    self.config['input_fields']['metadata'] = ['language']
+    queries = self._run(
+        lambda sql: [],
+        [Row(**row._asdict(), enrichment_data=[]) for row in self.rows])
+    sql = ' '.join(queries)
+    self.assertIn("WHERE language = 'en'", sql)
+    self.assertIn("WHERE language = 'fr'", sql)
+
+  def test_output_can_be_used_by_downstream_transforms(self):
+    self.rows = self.rows[:1]
+    self._run(
+        lambda sql: [{
+            'idx': 0, 'chunks': [{
+                'content': 'a'
+            }]
+        }], [Row(question='q0', top='a')],
+        extra='''
+              - type: MapToFields
+                config:
+                  language: python
+                  fields:
+                    question: question
+                    top:
+                      callable: "lambda row: row.enrichment_data[0]['content']"
+                      output_type: string
+        ''')
+
+  def test_invalid_input_fields(self):
+    for input_fields, error in [
+        (None, "requires 'input_fields'"),
+        ({'metadata': ['language']}, "requires 'input_fields'"),
+        ({'embedding': 'query_embedding', 'id': 'x'}, 'Unknown keys'),
+        ({'embedding': 'query_embedding', 'metadata': 'language'},
+         'must be a list'),
+        ({'embedding': 'missing'}, 'not in the input'),
+    ]:
+      with self.subTest(input_fields=input_fields):
+        self.config['input_fields'] = input_fields
+        with self.assertRaisesRegex(ValueError, error):
+          self._expand(self._pipeline())
+
+  def test_existing_enrichment_data_field(self):
+    self.rows = [Row(query_embedding=[0.1], enrichment_data='x')]
+    with self.assertRaisesRegex(ValueError, 'already has a field'):
+      self._expand(self._pipeline())
 
 
 if __name__ == '__main__':
