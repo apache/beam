@@ -311,6 +311,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     @Override
     public Iterable<InputT> finish(PipelineOptions options) throws IOException {
       bufferedBytes = 0;
+      releaseUnreachableSpills();
       if (currentSpillFile != null) {
         SpillFile file = currentSpillFile;
         file.finishWriting();
@@ -327,6 +328,9 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     }
 
     private void releaseUnreachableSpills() throws IOException {
+      if (emittedSpills == null || emittedSpills.isEmpty() || unreachableIterables == null) {
+        return;
+      }
       Reference<?> reference;
       while ((reference = unreachableIterables.poll()) != null) {
         EmittedSpill emitted = (EmittedSpill) reference;
