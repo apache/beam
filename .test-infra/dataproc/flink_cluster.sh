@@ -74,6 +74,27 @@ GENERATED_SSH_KEY_DIR="${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}"
 GENERATED_SSH_KEY_FILE="${GENERATED_SSH_KEY_DIR}/id_ed25519"
 SSH_KEY_FILE="${FLINK_SSH_KEY_FILE:-${GENERATED_SSH_KEY_FILE}}"
 SSH_COMMON_OPTS=()
+TMP_SSH_KEY_DIR=""
+TMP_TUNNEL_ERR=""
+
+function _cleanup_tmp_key_dir() {
+  if [[ -n "${TMP_SSH_KEY_DIR}" ]]; then
+    rm -rf -- "${TMP_SSH_KEY_DIR}" || true
+    TMP_SSH_KEY_DIR=""
+  fi
+}
+
+function _cleanup_temp_paths() {
+  _cleanup_tmp_key_dir
+  if [[ -n "${TMP_TUNNEL_ERR}" ]]; then
+    rm -f -- "${TMP_TUNNEL_ERR}" || true
+    TMP_TUNNEL_ERR=""
+  fi
+}
+
+trap _cleanup_temp_paths EXIT
+trap '_cleanup_temp_paths; exit 130' INT
+trap '_cleanup_temp_paths; exit 143' TERM
 
 function validate_cluster_name() {
   if [[ ! "${CLUSTER_NAME}" =~ ^[a-zA-Z0-9._-]+$ || "${CLUSTER_NAME}" == "." || "${CLUSTER_NAME}" == ".." ]]; then
@@ -85,8 +106,8 @@ function validate_cluster_name() {
 function parse_ssh_pubkey() {
   local pub_file="$1"
   local entry
-  entry="$(awk 'NF >= 2 {print $1 " " $2 " yarn"; exit}' "${pub_file}")"
-  if [[ ! "${entry}" =~ ^[A-Za-z0-9@._-]+[[:space:]][A-Za-z0-9+/=]+[[:space:]]yarn$ ]]; then
+  entry="$(awk 'NF >= 2 {print $1 " " $2 " yarn"; exit}' < "${pub_file}")"
+  if [[ ! "${entry}" =~ ^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-sha2-)[A-Za-z0-9@._-]+[[:space:]][A-Za-z0-9+/=]+[[:space:]]yarn$ ]] || ! ssh-keygen -lf - <<< "${entry}" >/dev/null 2>&1; then
     echo "Error: Invalid SSH public key in ${pub_file}." >&2
     return 1
   fi
@@ -100,8 +121,8 @@ function validate_create_inputs() {
     return 1
   fi
   if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
-    if [[ ! -f "${FLINK_SSH_KEY_FILE}" || ! -f "${FLINK_SSH_KEY_FILE}.pub" ]]; then
-      echo "Error: FLINK_SSH_KEY_FILE (${FLINK_SSH_KEY_FILE}) and its .pub counterpart must both exist." >&2
+    if [[ ! -f "${FLINK_SSH_KEY_FILE}" || ! -r "${FLINK_SSH_KEY_FILE}" || ! -f "${FLINK_SSH_KEY_FILE}.pub" || ! -r "${FLINK_SSH_KEY_FILE}.pub" ]]; then
+      echo "Error: FLINK_SSH_KEY_FILE (${FLINK_SSH_KEY_FILE}) and its .pub counterpart must both exist and be readable." >&2
       return 1
     fi
     parse_ssh_pubkey "${FLINK_SSH_KEY_FILE}.pub" >/dev/null || return 1
@@ -126,9 +147,19 @@ function ensure_master_ip() {
 }
 
 function _check_explicit_ssh_key() {
-  if [[ -n "${FLINK_SSH_KEY_FILE:-}" && ! -f "${SSH_KEY_FILE}" ]]; then
-    echo "Error: FLINK_SSH_KEY_FILE (${SSH_KEY_FILE}) does not exist." >&2
+  if [[ -n "${FLINK_SSH_KEY_FILE:-}" && ( ! -f "${SSH_KEY_FILE}" || ! -r "${SSH_KEY_FILE}" ) ]]; then
+    echo "Error: FLINK_SSH_KEY_FILE (${SSH_KEY_FILE}) does not exist or is not readable." >&2
     return 1
+  fi
+}
+
+function _use_ssh_key_file() {
+  if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
+    [[ -f "${SSH_KEY_FILE}" && -r "${SSH_KEY_FILE}" ]]
+  else
+    validate_cluster_name >/dev/null 2>&1 &&
+      [[ ! -L "${GENERATED_SSH_KEY_DIR}" && -d "${GENERATED_SSH_KEY_DIR}" && -O "${GENERATED_SSH_KEY_DIR}" ]] &&
+      [[ ! -L "${GENERATED_SSH_KEY_FILE}" && -f "${GENERATED_SSH_KEY_FILE}" && -r "${GENERATED_SSH_KEY_FILE}" && -O "${GENERATED_SSH_KEY_FILE}" ]]
   fi
 }
 
@@ -147,7 +178,7 @@ function _init_ssh_common_opts() {
 function ssh_master_cmd() {
   local remote_cmd="$1"
   _check_explicit_ssh_key || return 1
-  if [[ -f "${SSH_KEY_FILE}" ]]; then
+  if _use_ssh_key_file; then
     ensure_master_ip || return 1
     _init_ssh_common_opts
     ssh "${SSH_COMMON_OPTS[@]}" -- "yarn@${MASTER_IP}" "${remote_cmd}"
@@ -159,7 +190,7 @@ function ssh_master_cmd() {
 
 function ssh_master_tunnel() {
   _check_explicit_ssh_key || return 1
-  if [[ -f "${SSH_KEY_FILE}" ]]; then
+  if _use_ssh_key_file; then
     ensure_master_ip || return 1
     _init_ssh_common_opts
     ssh "${SSH_COMMON_OPTS[@]}" "$@" -- "yarn@${MASTER_IP}"
@@ -275,7 +306,17 @@ function start_tunnel() {
   ssh_args+=(-D 1080)
 
   if [[ "${DETACHED_MODE:-false}" == "true" ]]; then
-    ssh_master_tunnel -Nf "${ssh_args[@]}" >/dev/null 2>&1
+    local tunnel_rc=0
+    TMP_TUNNEL_ERR="$(mktemp "${SSH_KEY_PARENT}/beam-flink-tunnel.XXXXXX")"
+    ssh_master_tunnel -Nf "${ssh_args[@]}" >/dev/null 2>"${TMP_TUNNEL_ERR}" || tunnel_rc=$?
+    if [[ "${tunnel_rc}" -ne 0 ]]; then
+      cat -- "${TMP_TUNNEL_ERR}" >&2
+      rm -f -- "${TMP_TUNNEL_ERR}"
+      TMP_TUNNEL_ERR=""
+      return "${tunnel_rc}"
+    fi
+    rm -f -- "${TMP_TUNNEL_ERR}"
+    TMP_TUNNEL_ERR=""
   else
     ssh_master_tunnel "${ssh_args[@]}"
   fi
@@ -283,24 +324,23 @@ function start_tunnel() {
 
 function create_cluster() {
   validate_create_inputs
-  local tmp_key_dir=""
   local pub_key_file
   if [[ -n "${FLINK_SSH_KEY_FILE:-}" ]]; then
     pub_key_file="${FLINK_SSH_KEY_FILE}.pub"
   else
     # Generate into a fresh 0700 temp directory so a failed create (e.g.
     # ALREADY_EXISTS) never overwrites an active cluster's private key.
-    tmp_key_dir="$(mktemp -d "${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}.tmp.XXXXXX")"
-    if ! ssh-keygen -t ed25519 -N "" -C "yarn" -f "${tmp_key_dir}/id_ed25519" -q || ! chmod 600 "${tmp_key_dir}/id_ed25519"; then
-      rm -rf -- "${tmp_key_dir}"
+    TMP_SSH_KEY_DIR="$(mktemp -d "${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}.tmp.XXXXXX")"
+    if ! ssh-keygen -t ed25519 -N "" -C "yarn" -f "${TMP_SSH_KEY_DIR}/id_ed25519" -q || ! chmod 600 "${TMP_SSH_KEY_DIR}/id_ed25519"; then
+      _cleanup_tmp_key_dir
       return 1
     fi
-    pub_key_file="${tmp_key_dir}/id_ed25519.pub"
+    pub_key_file="${TMP_SSH_KEY_DIR}/id_ed25519.pub"
   fi
 
   local ssh_key_entry
   if ! ssh_key_entry="$(parse_ssh_pubkey "${pub_key_file}")"; then
-    [[ -n "${tmp_key_dir}" ]] && rm -rf -- "${tmp_key_dir}"
+    _cleanup_tmp_key_dir
     return 1
   fi
 
@@ -335,25 +375,26 @@ function create_cluster() {
   --properties="${FLINK_PROPS}" --quiet || create_rc=$?
 
   if [[ "${create_rc}" -ne 0 ]]; then
-    [[ -n "${tmp_key_dir}" ]] && rm -rf -- "${tmp_key_dir}"
+    _cleanup_tmp_key_dir
     return "${create_rc}"
   fi
 
-  if [[ -n "${tmp_key_dir}" ]]; then
+  if [[ -n "${TMP_SSH_KEY_DIR}" ]]; then
     if [[ -L "${GENERATED_SSH_KEY_DIR}" || ( -e "${GENERATED_SSH_KEY_DIR}" && ! -d "${GENERATED_SSH_KEY_DIR}" ) ]]; then
       echo "Error: Refusing to overwrite symlink or non-directory SSH key path ${GENERATED_SSH_KEY_DIR}." >&2
-      rm -rf -- "${tmp_key_dir}"
+      _cleanup_tmp_key_dir
       return 1
     fi
     if [[ -d "${GENERATED_SSH_KEY_DIR}" ]]; then
       if [[ ! -O "${GENERATED_SSH_KEY_DIR}" ]]; then
         echo "Error: Refusing to replace SSH key directory ${GENERATED_SSH_KEY_DIR} not owned by current user." >&2
-        rm -rf -- "${tmp_key_dir}"
+        _cleanup_tmp_key_dir
         return 1
       fi
       rm -rf -- "${GENERATED_SSH_KEY_DIR}"
     fi
-    mv "${tmp_key_dir}" "${GENERATED_SSH_KEY_DIR}"
+    mv -- "${TMP_SSH_KEY_DIR}" "${GENERATED_SSH_KEY_DIR}"
+    TMP_SSH_KEY_DIR=""
   fi
 }
 
@@ -372,7 +413,7 @@ function create() {
 # Connects to an existing Flink cluster and opens an SSH tunnel.
 function tunnel() {
   _check_explicit_ssh_key
-  if [[ -f "${SSH_KEY_FILE}" ]]; then
+  if _use_ssh_key_file; then
     ensure_master_ip
   fi
   get_leader
