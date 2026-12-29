@@ -39,11 +39,11 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 # Use \Z (not $) so trailing newlines are strictly rejected.
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 # Allow registry[:port]/path/name without @digest or mutable :tag after the last '/'.
 IMAGE_REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]\Z")
 RUN_URL_RE = re.compile(
-    r"^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/actions/runs/\d+\Z"
+    r"^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/actions/runs/[0-9]+\Z"
 )
 PIN_COMMENT_RE = re.compile(r"^([ \t]*)#\s*Pinned to an immutable image digest\b")
 # Matched against comment-stripped individual top-level attribute segments.
@@ -132,22 +132,26 @@ def validate_inputs(
 
 def _strip_comments(
     lines: Sequence[str],
-) -> Tuple[List[str], List[str]]:
-  """Return column-preserving (no_comments, struct_only) views of HCL2 lines.
+) -> Tuple[List[str], List[str], List[bool]]:
+  """Return column-preserving (no_comments, struct_only, starts_in_block_comment) views.
 
   - `no_comments` replaces `#`, `//`, and `/* ... */` comments outside string
     literals with spaces while preserving string literals verbatim.
   - `struct_only` additionally replaces characters inside string literals with
     spaces so structural scanning for `{`, `}`, `[`, `]` never matches braces
     or brackets inside strings or comments.
+  - `starts_in_block_comment[i]` is True when line `i` begins inside an open
+    multi-line `/* ... */` block comment.
 
-  Both returned views preserve exact 1-to-1 line and column indices with `lines`.
+  All returned views preserve exact 1-to-1 line and column indices with `lines`.
   """
   no_comments: List[str] = []
   struct_only: List[str] = []
+  starts_in_block_comment: List[bool] = []
   in_block_comment = False
 
   for line in lines:
+    starts_in_block_comment.append(in_block_comment)
     nc_out: List[str] = []
     st_out: List[str] = []
     i = 0
@@ -212,7 +216,7 @@ def _strip_comments(
 
   if in_block_comment:
     raise ValueError("Unterminated /* ... */ block comment.")
-  return no_comments, struct_only
+  return no_comments, struct_only, starts_in_block_comment
 
 
 def _slice_block_text(
@@ -333,7 +337,8 @@ def _parse_pool_block(
         key, val = m_str.group(2), m_str.group(3)
         if key == "name":
           name = val
-        elif key == "runner_image":
+          continue
+        if key == "runner_image":
           runner_image_line = idx
           # Extract strictly leading horizontal whitespace (never comment text).
           lead_ws = re.match(r"^[ \t]*", lines[idx]).group(0)
@@ -351,7 +356,7 @@ def _parse_pool_block(
               item_col + m_str.end(3),
           )
           runner_image = val
-        continue
+          continue
 
       m_bool = BOOL_ASSIGN_RE.match(item_code)
       if m_bool and m_bool.group(2) == "enable_release_job_guard":
@@ -394,7 +399,7 @@ def _parse_pool_block(
 def parse_pool_blocks(text: str) -> List[PoolBlock]:
   """Parse `main_runner` and `additional_runner_pools` blocks from an ARC .env file."""
   lines = text.splitlines()
-  no_comments, struct_only = _strip_comments(lines)
+  no_comments, struct_only, _ = _strip_comments(lines)
 
   blocks: List[PoolBlock] = []
   i = 0
@@ -550,6 +555,7 @@ def bump_env_text(
     raise ValueError("No runner pool blocks found in environment file.")
 
   lines = text.splitlines()
+  _, _, starts_in_block_comment = _strip_comments(lines)
   trailing_newline = text.endswith("\n")
 
   excluded_snapshots = [
@@ -610,6 +616,7 @@ def bump_env_text(
       prev_match = (
           PIN_COMMENT_RE.match(lines[prev_idx])
           if prev_idx >= block.start_line
+          and not starts_in_block_comment[prev_idx]
           else None
       )
       if prev_match:

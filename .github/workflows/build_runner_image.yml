@@ -247,17 +247,41 @@ jobs:
           exit 0
         fi
 
+        NEWER_PR=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
+        import json, re, sys
+        cur_run_id = int(sys.argv[1])
+        pat = re.compile(r"^bump-arc-test-runner-digests-[0-9a-f]{12}-([0-9]+)(?:-[0-9]+)?\Z")
+        prs = json.load(sys.stdin)
+        for pr in prs:
+          if pr.get("isCrossRepository"):
+            continue
+          m = pat.match(pr.get("headRefName", ""))
+          if m and int(m.group(1)) > cur_run_id:
+            print(pr["number"])
+            break
+        ' "${RUN_ID}")
+
+        if [[ -n "${NEWER_PR}" ]]; then
+          msg="Open PR #${NEWER_PR} was opened by a newer workflow run than ${RUN_ID}; skipping stale PR creation."
+          echo "${msg}"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
         OLDER_PRS=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
-        import json, sys
+        import json, re, sys
+        cur_run_id = int(sys.argv[1])
+        pat = re.compile(r"^bump-arc-test-runner-digests-[0-9a-f]{12}-([0-9]+)(?:-[0-9]+)?\Z")
         prs = json.load(sys.stdin)
         for pr in prs:
           if pr.get("isCrossRepository"):
             continue
           head = pr.get("headRefName", "")
-          if head.startswith("bump-arc-test-runner-digests-"):
+          m = pat.match(head)
+          if m and int(m.group(1)) <= cur_run_id:
             num = pr["number"]
             print(f"{num}\t{head}")
-        ')
+        ' "${RUN_ID}")
 
         SHORT_SHA="${IMAGE_COMMIT:0:12}"
         BRANCH_NAME="bump-arc-test-runner-digests-${SHORT_SHA}-${RUN_ID}-${RUN_ATTEMPT}"
@@ -288,13 +312,15 @@ jobs:
           while IFS=$'\t' read -r old_pr old_head; do
             [[ -z "${old_pr}" ]] && continue
             echo "Closing superseded PR #${old_pr}"
-            gh pr close "${old_pr}" \
+            if gh pr close "${old_pr}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)." \
-              || echo "Warning: failed to close superseded PR #${old_pr}" >&2
-            if [[ -n "${old_head}" ]]; then
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${old_head}" \
-                || echo "Warning: failed to delete superseded branch ${old_head}" >&2
+              --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)."; then
+              if [[ -n "${old_head}" ]]; then
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${old_head}" \
+                  || echo "Warning: failed to delete superseded branch ${old_head}" >&2
+              fi
+            else
+              echo "Warning: failed to close superseded PR #${old_pr}" >&2
             fi
           done <<< "${OLDER_PRS}"
         fi

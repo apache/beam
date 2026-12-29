@@ -249,6 +249,15 @@ additional_runner_pools = [{{
     name = "comma-release-label", enable_selector = true, labels = ["self-hosted", "release"]
     runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
 }}, {{
+    name = "quoted-bool-guarded"
+    enable_release_job_guard = "true"
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
+    name = "block-comment-looks-like-pin"
+    /* multi-line comment ending on line resembling a pin comment:
+    # Pinned to an immutable image digest (fake inside block comment) */
+    runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
+}}, {{
     name = "leading-block-comment"
     /* multi-line note
      */ runner_image = "{IMAGE_REPO}@{OLD_DIGEST}"
@@ -264,17 +273,22 @@ additional_runner_pools = [{{
 
     self.assertEqual(
         [u.name for u in updates],
-        ["leading-block-comment", "inline-1", "inline-2"],
+        ["block-comment-looks-like-pin", "leading-block-comment", "inline-1", "inline-2"],
     )
-    # All 3 comma-separated protected pools remain untouched.
-    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{OLD_DIGEST}"'), 3)
-    # Both same-line pools updated without clobbering each other, and no bogus
-    # comment inserted above/inside lines with leading comment or `{`.
-    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{NEW_DIGEST}"'), 3)
+    # All 4 protected pools (including quoted enable_release_job_guard = "true") remain untouched.
+    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{OLD_DIGEST}"'), 4)
+    # All 4 test pools updated without clobbering each other; block-comment closing
+    # `*/` is preserved intact and a fresh `# Pinned` line is inserted after it.
+    self.assertEqual(updated.count(f'"{IMAGE_REPO}@{NEW_DIGEST}"'), 4)
+    self.assertIn(
+        "# Pinned to an immutable image digest (fake inside block comment) */\n"
+        f"    # Pinned to an immutable image digest (source commit: {COMMIT_SHA}, built {BUILT_DATE}).\n"
+        f'    runner_image = "{IMAGE_REPO}@{NEW_DIGEST}"',
+        updated,
+    )
     self.assertNotIn("*/ # Pinned", updated)
-    self.assertNotIn("# Pinned to an immutable image digest", updated)
     # Re-parsing the updated output must still succeed cleanly.
-    self.assertEqual(len(bumper.parse_pool_blocks(updated)), 6)
+    self.assertEqual(len(bumper.parse_pool_blocks(updated)), 8)
 
   def test_cli_writes_env_pr_body_and_github_output(self):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -427,6 +441,17 @@ additional_runner_pools = [{{
     with self.assertRaises(ValueError):
       bumper.validate_inputs(
           IMAGE_REPO, NEW_DIGEST, COMMIT_SHA, BUILT_DATE, RUN_URL + "\n"
+      )
+    # Non-ASCII Unicode decimal digits must be rejected.
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(IMAGE_REPO, NEW_DIGEST, COMMIT_SHA, "\u0662\u0660\u0662\u0666-12-30")
+    with self.assertRaises(ValueError):
+      bumper.validate_inputs(
+          IMAGE_REPO,
+          NEW_DIGEST,
+          COMMIT_SHA,
+          BUILT_DATE,
+          "https://github.com/apache/beam/actions/runs/\u0661\u0662\u0663",
       )
 
   def test_errors_when_zero_test_pools_match(self):
