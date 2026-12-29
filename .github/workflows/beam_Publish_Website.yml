@@ -49,8 +49,8 @@ jobs:
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    timeout-minutes: 30
     name: beam_Publish_Website
     steps:
       - uses: actions/checkout@v7
@@ -59,7 +59,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment-action
         with:
-          java-version: default
           disable-cache: true
       - name: run PostCommit Website Publish script
         uses: ./.github/actions/gradle-command-self-hosted-action
