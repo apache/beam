@@ -21,6 +21,7 @@ import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonList;
 import static org.apache.beam.runners.flink.translation.wrappers.streaming.StreamRecordStripper.stripStreamRecordFromWindowedValue;
+import static org.apache.beam.sdk.values.WindowedValues.timestampedValueInGlobalWindow;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -68,6 +69,7 @@ import org.apache.beam.runners.flink.translation.types.LengthPrefixedCoderTypeSe
 import org.apache.beam.runners.flink.translation.wrappers.streaming.DoFnOperator.MultiOutputOutputManagerFactory;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.IterableCoder;
@@ -822,7 +824,7 @@ public class SortedBatchCombineOperatorTest {
   }
 
   @Test
-  public void onlySpilledGroupsAreSharedInsteadOfCopied() throws Exception {
+  public void copiesOfSpilledGroupsShareOnlyTheirValues() throws Exception {
     File spillDir = Files.createTempDirectory("sorted-batch-combine-copy-test").toFile();
     IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());
     try {
@@ -830,19 +832,26 @@ public class SortedBatchCombineOperatorTest {
           new SortedBatchCombineOperator.BufferingCombiner<>(
               IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
       combiner.open(ioManager);
-      CoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+      CoderTypeSerializer<WindowedValue<KV<byte[], Iterable<String>>>> serializer =
           new CoderTypeSerializer<>(
               WindowedValues.getFullCoder(
-                  KvCoder.of(VarLongCoder.of(), IterableCoder.of(StringUtf8Coder.of())),
+                  KvCoder.of(ByteArrayCoder.of(), IterableCoder.of(StringUtf8Coder.of())),
                   GlobalWindow.Coder.INSTANCE),
               false);
+      byte[] key = {1, 2, 3};
+      Iterable<String> spilled = spill(combiner, largeValues("a"));
+      Iterable<String> inMemory = singletonList("b");
 
-      WindowedValue<KV<Long, Iterable<String>>> spilled =
-          element(1L, spill(combiner, largeValues("a")), 0);
-      assertThat(serializer.copy(spilled), sameInstance(spilled));
+      WindowedValue<KV<byte[], Iterable<String>>> spilledCopy =
+          serializer.copy(timestampedValueInGlobalWindow(KV.of(key, spilled), new Instant(5)));
+      WindowedValue<KV<byte[], Iterable<String>>> inMemoryCopy =
+          serializer.copy(timestampedValueInGlobalWindow(KV.of(key, inMemory), new Instant(5)));
 
-      WindowedValue<KV<Long, Iterable<String>>> inMemory = element(1L, singletonList("b"), 0);
-      assertThat(serializer.copy(inMemory), not(sameInstance(inMemory)));
+      assertThat(spilledCopy.getValue().getKey(), is(key));
+      assertThat(spilledCopy.getValue().getKey(), not(sameInstance(key)));
+      assertThat(spilledCopy.getValue().getValue(), sameInstance(spilled));
+      assertThat(spilledCopy.getTimestamp(), is(new Instant(5)));
+      assertThat(inMemoryCopy.getValue().getValue(), not(sameInstance(inMemory)));
       combiner.close();
     } finally {
       ioManager.close();

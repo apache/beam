@@ -26,9 +26,11 @@ import org.apache.beam.runners.flink.translation.wrappers.DataInputViewWrapper;
 import org.apache.beam.runners.flink.translation.wrappers.DataOutputViewWrapper;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues.WindowedValueCoder;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
 import org.apache.flink.core.memory.DataInputView;
@@ -104,10 +106,13 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
 
   @Override
   public T copy(T t) {
-    if (fasterCopy || hasDiskBackedValues(t)) {
+    if (fasterCopy) {
       return t;
     }
     try {
+      if (hasDiskBackedValues(t)) {
+        return (T) copyKeyOnly((WindowedValue) t);
+      }
       return CoderUtils.clone(coder, t);
     } catch (CoderException e) {
       throw new RuntimeException("Could not clone.", e);
@@ -121,6 +126,20 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
     }
     Object value = ((WindowedValue<?>) record).getValue();
     return value instanceof KV && ((KV<?, ?>) value).getValue() instanceof DiskBackedIterable;
+  }
+
+  /** Copies the key of a record whose values are on disk, and shares the values. */
+  private WindowedValue<?> copyKeyOnly(WindowedValue<KV<?, ?>> record) throws CoderException {
+    if (!(coder instanceof WindowedValueCoder)) {
+      return record;
+    }
+    Coder<?> valueCoder = ((WindowedValueCoder<?>) coder).getValueCoder();
+    if (!(valueCoder instanceof KvCoder)) {
+      return record;
+    }
+    Coder keyCoder = ((KvCoder<?, ?>) valueCoder).getKeyCoder();
+    KV<?, ?> kv = record.getValue();
+    return record.withValue(KV.of(CoderUtils.clone(keyCoder, kv.getKey()), kv.getValue()));
   }
 
   @Override
