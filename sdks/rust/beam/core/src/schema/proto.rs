@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use beam_model::pipeline as proto;
 use proto::atomic_type_value::Value as ProtoAtomic;
-use proto::field_value::FieldValue as ProtoValue;
 
 use super::error::SchemaError;
 use super::types::{AtomicType, Field, FieldType, Schema, SchemaOption, TypeInfo, TypedValue};
@@ -329,29 +328,10 @@ fn options_from_proto(options: Vec<proto::Option>) -> Result<Vec<SchemaOption>, 
     options.into_iter().map(SchemaOption::try_from).collect()
 }
 
-pub(super) fn proto_opt_value_eq(
-    left: Option<&proto::FieldValue>,
-    right: Option<&proto::FieldValue>,
+pub(super) fn proto_atomic_eq(
+    left: &proto::AtomicTypeValue,
+    right: &proto::AtomicTypeValue,
 ) -> bool {
-    match (
-        left.and_then(|v| v.field_value.as_ref()),
-        right.and_then(|v| v.field_value.as_ref()),
-    ) {
-        (None, None) => true,
-        (Some(l), Some(r)) => proto_value_eq(l, r),
-        (Some(_), None) | (None, Some(_)) => false,
-    }
-}
-
-fn proto_slice_eq(left: &[proto::FieldValue], right: &[proto::FieldValue]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(l, r)| proto_opt_value_eq(Some(l), Some(r)))
-}
-
-fn proto_atomic_eq(left: &proto::AtomicTypeValue, right: &proto::AtomicTypeValue) -> bool {
     let proto::AtomicTypeValue { value: left } = left;
     let proto::AtomicTypeValue { value: right } = right;
     match left {
@@ -371,48 +351,5 @@ fn proto_atomic_eq(left: &proto::AtomicTypeValue, right: &proto::AtomicTypeValue
             | ProtoAtomic::Boolean(_)
             | ProtoAtomic::Bytes(_),
         ) => left == right,
-    }
-}
-
-fn proto_value_eq(left: &ProtoValue, right: &ProtoValue) -> bool {
-    match left {
-        ProtoValue::AtomicValue(l) => {
-            matches!(right, ProtoValue::AtomicValue(r) if proto_atomic_eq(l, r))
-        }
-        ProtoValue::ArrayValue(proto::ArrayTypeValue { element: l }) => matches!(
-            right,
-            ProtoValue::ArrayValue(proto::ArrayTypeValue { element: r }) if proto_slice_eq(l, r)
-        ),
-        ProtoValue::IterableValue(proto::IterableTypeValue { element: l }) => matches!(
-            right,
-            ProtoValue::IterableValue(proto::IterableTypeValue { element: r })
-                if proto_slice_eq(l, r)
-        ),
-        ProtoValue::MapValue(proto::MapTypeValue { entries: l }) => matches!(
-            right,
-            ProtoValue::MapValue(proto::MapTypeValue { entries: r })
-                if l.len() == r.len()
-                    && l.iter().zip(r).all(|(
-                        proto::MapTypeEntry { key: lk, value: lv },
-                        proto::MapTypeEntry { key: rk, value: rv },
-                    )| {
-                        proto_opt_value_eq(lk.as_ref(), rk.as_ref())
-                            && proto_opt_value_eq(lv.as_ref(), rv.as_ref())
-                    })
-        ),
-        ProtoValue::RowValue(proto::Row { values: l }) => matches!(
-            right,
-            ProtoValue::RowValue(proto::Row { values: r }) if proto_slice_eq(l, r)
-        ),
-        ProtoValue::LogicalTypeValue(l) => {
-            let proto::LogicalTypeValue { value: l } = l.as_ref();
-            matches!(
-                right,
-                ProtoValue::LogicalTypeValue(r) if {
-                    let proto::LogicalTypeValue { value: r } = r.as_ref();
-                    proto_opt_value_eq(l.as_deref(), r.as_deref())
-                }
-            )
-        }
     }
 }

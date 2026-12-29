@@ -57,7 +57,7 @@ pub enum FieldValue {
 
 impl FieldValue {
     /// Returns the short Beam type label for this value variant.
-    fn type_name(&self) -> &'static str {
+    pub(super) fn type_name(&self) -> &'static str {
         match self {
             Self::Byte(_) => "BYTE",
             Self::Int16(_) => "INT16",

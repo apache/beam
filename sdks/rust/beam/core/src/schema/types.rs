@@ -24,7 +24,6 @@ use beam_model::pipeline as proto;
 use prost::Message;
 
 use super::error::SchemaError;
-use super::proto::proto_opt_value_eq;
 
 /// Primitive (atomic) types of a Beam schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -429,7 +428,8 @@ impl SchemaOption {
 /// of a logical type.
 ///
 /// Equality compares the schema type and raw proto value structurally, treating all `NaN`
-/// floats as equal (`-0.0 == +0.0`) and treating an absent or empty proto value as null.
+/// floats as equal (`-0.0 == +0.0`) and treating absent, empty, or nullable logical null
+/// proto values as null.
 #[derive(Debug, Clone)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,
@@ -437,15 +437,6 @@ pub struct TypedValue {
     /// `None` is null.
     pub(super) value: Option<proto::FieldValue>,
 }
-
-impl PartialEq for TypedValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.field_type == other.field_type
-            && proto_opt_value_eq(self.value.as_ref(), other.value.as_ref())
-    }
-}
-
-impl Eq for TypedValue {}
 
 impl TypedValue {
     /// Returns the schema [`FieldType`] of this value.
