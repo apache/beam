@@ -462,7 +462,9 @@ public class LocalFileSystemTest {
 
   @Test
   public void testMatchLiteralAsteriskWithBracketGlob() throws Exception {
+    assumeFalse(SystemUtils.IS_OS_WINDOWS);
     File literalAsteriskFile = temporaryFolder.newFile("*literal.txt");
+    temporaryFolder.newFile("aliteral.txt");
     temporaryFolder.newFile("otherliteral.txt");
 
     List<MatchResult> matchResults =

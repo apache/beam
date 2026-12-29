@@ -211,6 +211,7 @@ public class GcsFileSystemTest {
     modelObjects.setItems(
         ImmutableList.of(
             createStorageObject("gs://testbucket/testdirectory/*literal.txt", 1L),
+            createStorageObject("gs://testbucket/testdirectory/aliteral.txt", 1L),
             createStorageObject("gs://testbucket/testdirectory/otherliteral.txt", 1L)));
     when(mockGcsUtil.listObjects(eq("testbucket"), anyString(), isNull(String.class)))
         .thenReturn(modelObjects);

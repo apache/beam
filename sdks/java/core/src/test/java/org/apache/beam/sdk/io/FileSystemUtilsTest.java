@@ -20,8 +20,10 @@ package org.apache.beam.sdk.io;
 import static org.apache.beam.sdk.io.FileSystemUtils.wildcardToRegexp;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.regex.PatternSyntaxException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -34,8 +36,8 @@ public class FileSystemUtilsTest {
     assertEquals("foo", wildcardToRegexp("foo"));
     assertEquals("fo[^/]*o", wildcardToRegexp("fo*o"));
     assertEquals("f[^/]*o\\.[^/]", wildcardToRegexp("f*o.?"));
-    assertEquals("foo-[0-9][^/]*", wildcardToRegexp("foo-[0-9]*"));
-    assertEquals("foo-[0-9].*", wildcardToRegexp("foo-[0-9]**"));
+    assertEquals("foo-[[^/]&&[0-9]][^/]*", wildcardToRegexp("foo-[0-9]*"));
+    assertEquals("foo-[[^/]&&[0-9]].*", wildcardToRegexp("foo-[0-9]**"));
     assertEquals(".*foo", wildcardToRegexp("**/*foo"));
     assertEquals(".*foo", wildcardToRegexp("**foo"));
     assertEquals("foo/[^/]*", wildcardToRegexp("foo/*"));
@@ -48,10 +50,69 @@ public class FileSystemUtilsTest {
   }
 
   @Test
-  public void testGlobTranslationForLiteralAsterisk() {
-    assertTrue("*literal.txt".matches(wildcardToRegexp("[*]literal.txt")));
-    assertTrue("?literal.txt".matches(wildcardToRegexp("[?]literal.txt")));
-    assertTrue("bliteral.txt".matches(wildcardToRegexp("[!a]literal.txt")));
-    assertFalse("aliteral.txt".matches(wildcardToRegexp("[!a]literal.txt")));
+  public void testGlobTranslationForCharacterClasses() {
+    String literalAsterisk = wildcardToRegexp("[*]literal.txt");
+    assertTrue("*literal.txt".matches(literalAsterisk));
+    assertFalse("aliteral.txt".matches(literalAsterisk));
+
+    String literalQuestionMark = wildcardToRegexp("[?]literal.txt");
+    assertTrue("?literal.txt".matches(literalQuestionMark));
+    assertFalse("aliteral.txt".matches(literalQuestionMark));
+
+    String negatedClass = wildcardToRegexp("[!a]literal.txt");
+    assertTrue("bliteral.txt".matches(negatedClass));
+    assertFalse("aliteral.txt".matches(negatedClass));
+    assertFalse("/literal.txt".matches(negatedClass));
+
+    String leadingHyphen = wildcardToRegexp("[!-a]literal.txt");
+    assertTrue("Aliteral.txt".matches(leadingHyphen));
+    assertTrue("5literal.txt".matches(leadingHyphen));
+    assertFalse("-literal.txt".matches(leadingHyphen));
+    assertFalse("aliteral.txt".matches(leadingHyphen));
+
+    String negatedHyphen = wildcardToRegexp("[!-*]literal.txt");
+    assertTrue("bliteral.txt".matches(negatedHyphen));
+    assertFalse("-literal.txt".matches(negatedHyphen));
+    assertFalse("*literal.txt".matches(negatedHyphen));
+
+    String intersectingClass = wildcardToRegexp("[a&&b]literal.txt");
+    assertTrue("aliteral.txt".matches(intersectingClass));
+    assertTrue("&literal.txt".matches(intersectingClass));
+    assertTrue("bliteral.txt".matches(intersectingClass));
+    assertFalse("cliteral.txt".matches(intersectingClass));
+
+    String literalCaret = wildcardToRegexp("[^a]literal.txt");
+    assertTrue("^literal.txt".matches(literalCaret));
+    assertTrue("aliteral.txt".matches(literalCaret));
+    assertFalse("bliteral.txt".matches(literalCaret));
+
+    String escapedLetter = wildcardToRegexp("[\\d]literal.txt");
+    assertTrue("dliteral.txt".matches(escapedLetter));
+    assertFalse("5literal.txt".matches(escapedLetter));
+
+    String leadingBracket = wildcardToRegexp("[[]literal.txt");
+    assertTrue("[literal.txt".matches(leadingBracket));
+    assertFalse("aliteral.txt".matches(leadingBracket));
+
+    String leadingCloseBracket = wildcardToRegexp("[]*]literal.txt");
+    assertTrue("]literal.txt".matches(leadingCloseBracket));
+    assertTrue("*literal.txt".matches(leadingCloseBracket));
+    assertFalse("aliteral.txt".matches(leadingCloseBracket));
+
+    String negatedCloseBracket = wildcardToRegexp("[!]]literal.txt");
+    assertTrue("bliteral.txt".matches(negatedCloseBracket));
+    assertFalse("]literal.txt".matches(negatedCloseBracket));
+    assertFalse("/literal.txt".matches(negatedCloseBracket));
+
+    String slashInRange = wildcardToRegexp("[.-0]literal.txt");
+    assertTrue(".literal.txt".matches(slashInRange));
+    assertTrue("0literal.txt".matches(slashInRange));
+    assertFalse("/literal.txt".matches(slashInRange));
+  }
+
+  @Test
+  public void testEmptyGlobCharacterClassesAreRejected() {
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[]"));
+    assertThrows(PatternSyntaxException.class, () -> wildcardToRegexp("[!]"));
   }
 }
