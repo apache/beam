@@ -97,7 +97,9 @@ locals {
     "roles/spanner.admin",
   ])
 
-  # Zonal clusters rotated monthly by master-only release-pool workflows.
+  # Zonal clusters managed by master-only release-pool workflows (monthly
+  # credential rotation on io-datastores and metrics, plus daily metrics
+  # deployment via beam_Publish_BeamMetrics.yml).
   release_managed_gke_clusters = {
     io-datastores = "us-central1-a"
     metrics       = "us-central1-a"
@@ -120,7 +122,7 @@ resource "google_service_account" "beam_release_runner" {
   project      = var.project_id
   account_id   = "beam-release-runner"
   display_name = "Beam Release ARC Runner"
-  description  = "Least-privilege GKE node SA for the release-runner-2404 ARC pool (master-only release, snapshot, and credential-rotation workflows)."
+  description  = "Least-privilege GKE node SA for the release-runner-2404 ARC pool (master-only release, snapshot, metrics-deploy, and credential-rotation workflows)."
 }
 
 resource "google_project_iam_member" "release_runner_node_baseline" {
@@ -168,7 +170,10 @@ resource "google_artifact_registry_repository_iam_member" "release_runner_ar_wri
 
 # Strictly scoped to io-datastores and metrics Cluster API operations (never
 # beam-prod-actions-runner-gke). Intentionally omits resource.type != Cluster
-# so this binding never falls open onto Kubernetes API calls on other clusters.
+# so this binding never falls open onto Kubernetes API calls on other clusters;
+# in-cluster kubectl permissions required by beam_Publish_BeamMetrics.yml
+# (deployment/beamgrafana in the default namespace) must be granted via
+# in-cluster Kubernetes RBAC solely inside the metrics cluster before cutover.
 resource "google_project_iam_member" "release_runner_gke_cluster_admin" {
   for_each = local.release_managed_gke_clusters
 
