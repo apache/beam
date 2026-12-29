@@ -1,20 +1,17 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
 #
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 #
 name: Build and Version Runner Docker Image
 
@@ -24,17 +21,8 @@ on:
     paths: ['.github/gh-actions-self-hosted-runners/arc/images/**','.github/workflows/build_runner_image.yml']
   pull_request:
     branches: ['master']
-    paths:
-      - '.github/gh-actions-self-hosted-runners/arc/environments/beam.env'
-      - '.github/gh-actions-self-hosted-runners/arc/images/**'
-      - '.github/gh-actions-self-hosted-runners/arc/scripts/**'
-      - '.github/workflows/build_runner_image.yml'
+    paths: ['.github/gh-actions-self-hosted-runners/arc/images/**', '.github/workflows/build_runner_image.yml']
   workflow_dispatch:
-    inputs:
-      open_test_pool_bump_pr:
-        description: 'Open a PR bumping ARC test runner pools to the newly built digest (master runs only)'
-        type: boolean
-        default: true
 env:
   docker_registry: us-central1-docker.pkg.dev
   docker_repo: apache-beam-testing/beam-github-actions/beam-arc-runner
@@ -47,10 +35,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate-arc-scripts:
+  validate-runner-image:
     if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
+    env:
+      working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
 
     steps:
     - name: Checkout code
@@ -59,50 +49,9 @@ jobs:
         persist-credentials: false
     - name: Run release-job-guard unit tests
       run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh
-    - name: Run test-pool digest bump and beam.env unit tests
-      run: python3 -m unittest discover -s .github/gh-actions-self-hosted-runners/arc/scripts -p '*_test.py' -v
-
-  validate-runner-image:
-    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.repository == 'apache/beam'
-    env:
-      working-directory: .github/gh-actions-self-hosted-runners/arc/images/
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      pull-requests: read
-
-    steps:
-    - name: Check whether runner image inputs changed
-      id: changes
-      env:
-        EVENT_NAME: ${{ github.event_name }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        if [[ "${EVENT_NAME}" != "pull_request" ]]; then
-          echo "build_image=true" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        PR_FILES=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
-        if printf '%s\n' "${PR_FILES}" \
-          | grep -E '^(\.github/gh-actions-self-hosted-runners/arc/images/|\.github/workflows/build_runner_image\.yml$)' >/dev/null; then
-          echo "build_image=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "No changes under arc/images/ or build_runner_image.yml; skipping Docker image build."
-          echo "build_image=false" >> "$GITHUB_OUTPUT"
-        fi
-    - name: Checkout code
-      if: steps.changes.outputs.build_image == 'true'
-      uses: actions/checkout@v7
-      with:
-        persist-credentials: false
     - name: Set up Docker Buildx
-      if: steps.changes.outputs.build_image == 'true'
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
     - name: Build Docker image
-      if: steps.changes.outputs.build_image == 'true'
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       with:
         context: ${{ env.working-directory }}
@@ -112,13 +61,12 @@ jobs:
       github.event_name != 'pull_request' &&
       github.repository == 'apache/beam' &&
       github.ref == 'refs/heads/master'
+    outputs:
+      image_digest: ${{ steps.print_digest.outputs.digest }}
     env:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 60
-    outputs:
-      image_digest: ${{ steps.image_ref.outputs.digest }}
-      built_date: ${{ steps.image_ref.outputs.built_date }}
 
     steps:
     - name: Checkout code
@@ -142,7 +90,7 @@ jobs:
           ${{env.docker_registry}}/${{env.docker_repo}}:latest
           ${{env.docker_registry}}/${{env.docker_repo}}:${{ github.sha }}
     - name: Print pinned image reference
-      id: image_ref
+      id: print_digest
       env:
         IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         IMAGE_COMMIT: ${{ github.sha }}
@@ -151,11 +99,7 @@ jobs:
           echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
           exit 1
         fi
-        BUILT_DATE=$(date -u +%Y-%m-%d)
-        {
-          echo "digest=${IMAGE_DIGEST}"
-          echo "built_date=${BUILT_DATE}"
-        } >> "$GITHUB_OUTPUT"
+        echo "digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
         {
           echo "Pinned image reference for \`release-runner-2404\`:"
           echo ""
@@ -167,7 +111,6 @@ jobs:
     if: |
       github.repository == 'apache/beam' &&
       github.ref == 'refs/heads/master' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.open_test_pool_bump_pr != false && inputs.open_test_pool_bump_pr != 'false')) &&
       needs.build-and-version-runner.outputs.image_digest != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -180,159 +123,58 @@ jobs:
       uses: actions/checkout@v7
       with:
         ref: master
-        persist-credentials: false
-    - name: Run test-pool digest bump unit tests
-      run: python3 -m unittest discover -s .github/gh-actions-self-hosted-runners/arc/scripts -p '*_test.py' -v
-    - name: Bump ARC test runner pool digests
-      id: bump
+    - name: Bump test runner pool digests and open or update PR
       env:
-        IMAGE_REPO: ${{ env.docker_registry }}/${{ env.docker_repo }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         IMAGE_DIGEST: ${{ needs.build-and-version-runner.outputs.image_digest }}
-        IMAGE_COMMIT: ${{ github.sha }}
-        BUILT_DATE: ${{ needs.build-and-version-runner.outputs.built_date }}
-        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        NEW_IMAGE: ${{ env.docker_registry }}/${{ env.docker_repo }}@${{ needs.build-and-version-runner.outputs.image_digest }}
       run: |
+        set -euo pipefail
+        ENV_FILE=".github/gh-actions-self-hosted-runners/arc/environments/beam.env"
+        BRANCH="bump-arc-test-runner-digests"
+        SHORT_DIGEST="${IMAGE_DIGEST#sha256:}"
+        SHORT_DIGEST="${SHORT_DIGEST:0:12}"
+
         if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
           echo "ERROR: Expected sha256 digest, got '${IMAGE_DIGEST}'" >&2
           exit 1
         fi
-        python3 .github/gh-actions-self-hosted-runners/arc/scripts/bump_test_pool_digests.py \
-          --env-file .github/gh-actions-self-hosted-runners/arc/environments/beam.env \
-          --image-repo "${IMAGE_REPO}" \
-          --digest "${IMAGE_DIGEST}" \
-          --commit "${IMAGE_COMMIT}" \
-          --date "${BUILT_DATE}" \
-          --run-url "${RUN_URL}" \
-          --pr-body-file "${RUNNER_TEMP}/pr_body.md" \
-          --github-output "${GITHUB_OUTPUT}"
-    - name: Open or supersede test-pool digest bump PR
-      if: steps.bump.outputs.changed == 'true'
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        IMAGE_DIGEST: ${{ needs.build-and-version-runner.outputs.image_digest }}
-        SHORT_DIGEST: ${{ steps.bump.outputs.short_digest }}
-        IMAGE_COMMIT: ${{ github.sha }}
-        RUN_ID: ${{ github.run_id }}
-        RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: |
-        set -euo pipefail
-        MARKER="<!-- arc-test-pool-digest: ${IMAGE_DIGEST} -->"
 
-        EXISTING_PRS_JSON=$(gh pr list \
-          --repo "${GITHUB_REPOSITORY}" \
-          --state open \
-          --base master \
-          --author "app/github-actions" \
-          --limit 50 \
-          --json number,headRefName,body,isCrossRepository)
+        sed -i -E \
+          "s|^([[:space:]]*runner_image[[:space:]]*=[[:space:]]*\")[^\"]+(\"[[:space:]]*# auto-bump-test-runner-image)$|\1${NEW_IMAGE}\2|" \
+          "${ENV_FILE}"
 
-        MATCHING_PR=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
-        import json, sys
-        marker = sys.argv[1]
-        prs = json.load(sys.stdin)
-        for pr in prs:
-          if pr.get("isCrossRepository"):
-            continue
-          if not pr.get("headRefName", "").startswith("bump-arc-test-runner-digests-"):
-            continue
-          if marker in (pr.get("body") or ""):
-            print(pr["number"])
-            break
-        ' "${MARKER}")
-
-        if [[ -n "${MATCHING_PR}" ]]; then
-          msg="Open PR #${MATCHING_PR} already bumps ARC test pools to \`${IMAGE_DIGEST}\`; skipping duplicate PR."
-          echo "${msg}"
-          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+        if git diff --quiet -- "${ENV_FILE}"; then
+          echo "ARC test runner pools already pinned to ${IMAGE_DIGEST}; no PR needed."
           exit 0
         fi
-
-        gh pr list \
-          --repo "${GITHUB_REPOSITORY}" \
-          --state merged \
-          --base master \
-          --author "app/github-actions" \
-          --search 'sort:created-desc in:title "Bump ARC test runner pools"' \
-          --limit 50 \
-          --json number,headRefName,isCrossRepository \
-          > "${RUNNER_TEMP}/merged_prs.json"
-
-        NEWER_PR=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
-        import json, re, sys
-        cur_run_id = int(sys.argv[1])
-        pat = re.compile(r"^bump-arc-test-runner-digests-[0-9a-f]{12}-([0-9]+)(?:-[0-9]+)?\Z")
-        with open(sys.argv[2], encoding="utf-8") as fh:
-          merged_prs = json.load(fh)
-        prs = json.load(sys.stdin) + merged_prs
-        for pr in prs:
-          if pr.get("isCrossRepository"):
-            continue
-          m = pat.match(pr.get("headRefName", ""))
-          if m and int(m.group(1)) > cur_run_id:
-            print(pr["number"])
-            break
-        ' "${RUN_ID}" "${RUNNER_TEMP}/merged_prs.json")
-
-        if [[ -n "${NEWER_PR}" ]]; then
-          msg="PR #${NEWER_PR} (open or merged) was created by a newer workflow run than ${RUN_ID}; skipping stale PR creation."
-          echo "${msg}"
-          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
-          exit 0
-        fi
-
-        OLDER_PRS=$(printf '%s' "${EXISTING_PRS_JSON}" | python3 -c '
-        import json, re, sys
-        cur_run_id = int(sys.argv[1])
-        pat = re.compile(r"^bump-arc-test-runner-digests-[0-9a-f]{12}-([0-9]+)(?:-[0-9]+)?\Z")
-        prs = json.load(sys.stdin)
-        for pr in prs:
-          if pr.get("isCrossRepository"):
-            continue
-          head = pr.get("headRefName", "")
-          m = pat.match(head)
-          if m and int(m.group(1)) <= cur_run_id:
-            num = pr["number"]
-            print(f"{num}\t{head}")
-        ' "${RUN_ID}")
-
-        SHORT_SHA="${IMAGE_COMMIT:0:12}"
-        BRANCH_NAME="bump-arc-test-runner-digests-${SHORT_SHA}-${RUN_ID}-${RUN_ATTEMPT}"
 
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git checkout -b "${BRANCH_NAME}"
-        git add .github/gh-actions-self-hosted-runners/arc/environments/beam.env
-        if git diff --cached --quiet; then
-          echo "No staged changes in beam.env; skipping PR creation."
-          exit 0
-        fi
-        git commit -m "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}" --quiet
-        gh auth setup-git
-        git push origin "${BRANCH_NAME}" --quiet
+        git checkout -B "${BRANCH}"
+        git add "${ENV_FILE}"
+        git commit -m "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
+        git push --force origin "HEAD:${BRANCH}"
 
-        NEW_PR_URL=$(gh pr create \
+        TITLE="[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
+        BODY="Updates the ARC test runner pools tagged \`# auto-bump-test-runner-image\` in \`${ENV_FILE}\` to \`${NEW_IMAGE}\` (built from \`${GITHUB_SHA}\` in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). \`release-runner-2404\` is intentionally left manually pinned."
+
+        EXISTING_PR=$(gh pr list \
           --repo "${GITHUB_REPOSITORY}" \
+          --state open \
           --base master \
-          --head "${BRANCH_NAME}" \
-          --title "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}" \
-          --label "build" \
-          --body-file "${RUNNER_TEMP}/pr_body.md")
-        echo "Opened test-pool digest bump PR: ${NEW_PR_URL}"
-        echo "Opened test-pool digest bump PR: ${NEW_PR_URL}" >> "$GITHUB_STEP_SUMMARY"
-
-        if [[ -n "${OLDER_PRS}" ]]; then
-          while IFS=$'\t' read -r old_pr old_head; do
-            [[ -z "${old_pr}" ]] && continue
-            echo "Closing superseded PR #${old_pr}"
-            if gh pr close "${old_pr}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --comment "Superseded by ${NEW_PR_URL} (\`${IMAGE_DIGEST}\`)."; then
-              if [[ -n "${old_head}" ]]; then
-                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${old_head}" \
-                  || echo "Warning: failed to delete superseded branch ${old_head}" >&2
-              fi
-            else
-              echo "Warning: failed to close superseded PR #${old_pr}" >&2
-            fi
-          done <<< "${OLDER_PRS}"
+          --head "${BRANCH}" \
+          --json number \
+          --jq '.[0].number // empty')
+        if [[ -n "${EXISTING_PR}" ]]; then
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/pulls/${EXISTING_PR}" \
+            -f title="${TITLE}" \
+            -f body="${BODY}" >/dev/null
+        else
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base master \
+            --head "${BRANCH}" \
+            --title "${TITLE}" \
+            --body "${BODY}"
         fi

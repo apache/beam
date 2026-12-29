@@ -121,8 +121,8 @@ terraform apply -var-file=environments/environment_name.env
 
 All ARC runner pools (both `release-runner-2404` and the test pools) pin `runner_image` in `environments/beam.env` to an immutable Artifact Registry digest (`@sha256:...`).
 
-- **Test pools (`main-runner-2404`, `small-runner-2404`, `highmem-runner-2404`, `highmem-runner-22-2404`):** When `.github/workflows/build_runner_image.yml` publishes a new `beam-arc-runner` image from `master`, its `open-test-pool-bump-pr` job automatically runs `scripts/bump_test_pool_digests.py` and opens a PR updating the 4 test-pool digests in `environments/beam.env` (superseding any older unmerged automated bump PR). After merging, apply the targeted Terraform commands listed in the PR description.
-- **Release pool (`release-runner-2404`):** Intentionally excluded from automated bump PRs (by pool name, `enable_release_job_guard = true`, and `"release"` label) and rolled forward manually:
+- **Test pools (`main-runner-2404`, `small-runner-2404`, `highmem-runner-2404`, `highmem-runner-22-2404`):** Marked with `# auto-bump-test-runner-image` in `environments/beam.env`. When `.github/workflows/build_runner_image.yml` publishes a new `beam-arc-runner` image from `master`, its `open-test-pool-bump-pr` job updates those 4 lines and opens/updates a PR on branch `bump-arc-test-runner-digests`. After merging, apply the updated deployments via targeted `terraform apply`.
+- **Release pool (`release-runner-2404`):** Intentionally unmarked and rolled forward manually:
 
 1. Obtain the target image digest either from the `Print pinned image reference` summary of a `master` run of `.github/workflows/build_runner_image.yml`, or by querying the audited `<COMMIT_SHA>` tag directly (avoiding `:latest` so the recorded source commit and digest cannot drift out of sync):
 ```
