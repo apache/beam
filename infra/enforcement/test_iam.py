@@ -228,6 +228,10 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
             for entry in repo_users
             if isinstance(entry, dict) and isinstance(entry.get("email"), str)
         }
+        self.assertTrue(
+            repo_user_emails,
+            f"Expected at least one user email in {repo_users_path}",
+        )
         for excluded_email in expected_repo_excluded:
             self.assertNotIn(excluded_email.lower(), repo_user_emails)
 

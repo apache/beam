@@ -238,7 +238,7 @@ resource "google_project_iam_member" "test_runner_test_secret_roles" {
 
 # Tests create and tear down temporary buckets, so storage.admin is granted
 # strictly on buckets outside protected_buckets (also tagged via runner_tags.tf
-# for the organization-managed IAM Deny Policy).
+# and impersonation_test.tf for the organization-managed IAM Deny Policy).
 resource "google_project_iam_member" "test_runner_storage_non_protected" {
   project = var.project_id
   role    = "roles/storage.admin"
