@@ -79,6 +79,9 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   /** Elements read between two checks of whether the turn is out of time. */
   private static final int ELEMENTS_BETWEEN_DEADLINE_CHECKS = 64;
 
+  /** Sentinel indicating the periodic flush timer has not yet been anchored to a poll timestamp. */
+  private static final long UNINITIALIZED_FLUSH_TIME = Long.MIN_VALUE;
+
   /**
    * Placeholder target set for in-process flush markers; {@link ShuffleByKeyProcessor} replaces it
    * with the real downstream targets before a repartition topic.
@@ -103,8 +106,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   private @Nullable KeyValueStore<String, byte[]> checkpointStore;
   private @Nullable UnboundedReader<T> reader;
   private boolean readerStarted;
-  private boolean bundleMayBeOpen;
-  private long nextFlushAtMs;
+  private long nextFlushAtMs = UNINITIALIZED_FLUSH_TIME;
   private Instant lastForwardedWatermark = BoundedWindow.TIMESTAMP_MIN_VALUE;
 
   /** Set once the source's watermark reaches the end of time; it will produce nothing more. */
@@ -147,8 +149,6 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   public void init(ProcessorContext<byte[], KStreamsPayload<?>> context) {
     this.context = context;
     this.checkpointStore = context.getStateStore(stateStoreName);
-    this.nextFlushAtMs =
-        maxBundleTimeMs > 0 ? context.currentSystemTimeMs() + maxBundleTimeMs : Long.MAX_VALUE;
     terminationReporter.init(context);
     this.scheduledPunctuator =
         context.schedule(
@@ -185,13 +185,8 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
     long deadline = System.currentTimeMillis() + maxPollTimeMs;
     for (int batch = 0; batch < checkpointEveryNPolls; batch++) {
       int emitted = readBatch(ctx, currentReader, deadline);
-      if (emitted > 0) {
-        bundleMayBeOpen = true;
-      }
       Instant watermark = currentReader.getWatermark();
-      if (forwardWatermarkIfAdvanced(ctx, watermark)) {
-        nextFlushAtMs = maxBundleTimeMs > 0 ? nowMs + maxBundleTimeMs : Long.MAX_VALUE;
-      }
+      forwardWatermarkIfAdvanced(ctx, watermark);
       if (!watermark.isBefore(BoundedWindow.TIMESTAMP_MAX_VALUE)) {
         // The source has declared it will produce nothing further, so stop polling it. Store the
         // final position first, since the loop will not come back to it.
@@ -229,17 +224,27 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   }
 
   /**
-   * Emits a data-driven flush marker once {@link #maxBundleTimeMs} has elapsed with unclosed
-   * elements downstream, so bundles are bounded in time without closing them from a punctuator.
+   * Emits a periodic data-driven flush marker while the source is active, avoiding wall-clock
+   * punctuators on downstream stage processors.
+   *
+   * <p>Emitting periodically rather than gating on a source-local open flag ensures downstream
+   * stages still flush when a {@link WindowedGroupByKeyProcessor} or {@link FlattenProcessor} holds
+   * back its watermark, or when multi-partition shuffles deliver flush markers out of order.
    */
   private void maybeEmitFlush(ProcessorContext<byte[], KStreamsPayload<?>> ctx, long nowMs) {
-    if (maxBundleTimeMs <= 0 || !bundleMayBeOpen || nowMs < nextFlushAtMs) {
+    if (maxBundleTimeMs <= 0) {
+      return;
+    }
+    if (nextFlushAtMs == UNINITIALIZED_FLUSH_TIME) {
+      nextFlushAtMs = nowMs + maxBundleTimeMs;
+      return;
+    }
+    if (nowMs < nextFlushAtMs) {
       return;
     }
     ctx.forward(
         new Record<byte[], KStreamsPayload<?>>(
             new byte[0], KStreamsPayload.flush(SINGLE_FLUSH_TARGET), 0L));
-    bundleMayBeOpen = false;
     nextFlushAtMs = nowMs + maxBundleTimeMs;
   }
 
@@ -286,18 +291,16 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   }
 
   /** Publishes the reader's watermark, which is what lets downstream windows close. */
-  private boolean forwardWatermarkIfAdvanced(
+  private void forwardWatermarkIfAdvanced(
       ProcessorContext<byte[], KStreamsPayload<?>> ctx, Instant watermark) {
     if (!watermark.isAfter(lastForwardedWatermark)) {
-      return false;
+      return;
     }
     lastForwardedWatermark = watermark;
     ctx.forward(
         new Record<byte[], KStreamsPayload<?>>(
             new byte[0], KStreamsPayload.watermark(watermark.getMillis(), transformId, 0, 1), 0L));
     terminationReporter.watermarkEmitted(ctx, watermark.getMillis());
-    bundleMayBeOpen = false;
-    return true;
   }
 
   /** Creates the reader on first use, resuming from the stored checkpoint mark if there is one. */

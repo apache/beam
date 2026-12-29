@@ -165,7 +165,7 @@ Named as Java spells them below; from Python the same options are in snake case,
 | `internalParallelism` | `1` | Partitions for the internal topics the runner creates, which is the parallelism the shuffled parts of a pipeline can reach. |
 | `topicReplicationFactor` | `1` | Replication factor for those topics. |
 | `maxBundleSize` | `1000` | Elements per bundle. |
-| `maxBundleTimeMs` | `1000` | Interval in milliseconds at which an unbounded source emits a flush marker when elements are waiting without a newer watermark (`<= 0` disables it). |
+| `maxBundleTimeMs` | `1000` | Interval in milliseconds at which an active unbounded source emits a flush marker (`<= 0` disables it). |
 | `readMaxElementsPerPoll` | `1000` | Elements an unbounded source may take per poll. Separate from `maxBundleSize`, so a pipeline can have small bundles without throttling its source. |
 | `readMaxPollTimeMs` | `10` | How long one turn of reading an unbounded source may take before it yields the Kafka Streams thread. A source is polled every 50ms and shares its thread with the rest of the topology, so a turn that overruns that interval leaves the stages below it unscheduled; a bound on elements alone cannot bound the time. |
 | `readCheckpointNumBundles` | `10` | Polls of an unbounded source between stores of its checkpoint mark. Larger values replay more after a restart. |

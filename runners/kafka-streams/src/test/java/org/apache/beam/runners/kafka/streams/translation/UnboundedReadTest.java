@@ -37,6 +37,8 @@ import org.apache.beam.runners.kafka.streams.KafkaStreamsTestRunner;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.CountingSource;
 import org.apache.beam.sdk.io.CountingSource.CounterMark;
@@ -44,8 +46,15 @@ import org.apache.beam.sdk.io.Read;
 import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.values.KV;
 import org.apache.kafka.streams.TopologyTestDriver;
+import org.apache.kafka.streams.processor.api.Processor;
+import org.apache.kafka.streams.processor.api.ProcessorContext;
+import org.apache.kafka.streams.processor.api.Record;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.junit.Before;
@@ -396,27 +405,278 @@ public class UnboundedReadTest {
       driver.advanceWallClockTime(Duration.ofMillis(200));
       assertThat(FINISHED_BUNDLES.get(), is(2));
       assertThat(RECEIVED, is(Arrays.asList(1L, 2L)));
+    }
+  }
 
-      // Idle turns after the flush must not emit repeated empty flushes.
-      driver.advanceWallClockTime(Duration.ofMillis(500));
-      assertThat(FINISHED_BUNDLES.get(), is(2));
+  @Test
+  public void activeSourceEmitsPeriodicFlushesEvenWhileIdle() {
+    Pipeline pipeline = sparsePipelineWithBundleTime(200);
+    KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+    AtomicInteger flushCount = new AtomicInteger();
+    // Attach a probe directly to the source node to observe emitted flush markers even when no
+    // downstream bundle is open (which covers GroupByKey watermark holds and Flatten).
+    String readNode =
+        context.getTopology().describe().subtopologies().stream()
+            .flatMap(subtopology -> subtopology.nodes().stream())
+            .filter(node -> node.name().startsWith("read") && !node.name().endsWith("-source"))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("read processor not found"))
+            .name();
+    context
+        .getTopology()
+        .addProcessor(
+            "flush-probe",
+            () ->
+                new Processor<byte[], KStreamsPayload<?>, Void, Void>() {
+                  @Override
+                  public void init(ProcessorContext<Void, Void> ctx) {}
+
+                  @Override
+                  public void process(Record<byte[], KStreamsPayload<?>> record) {
+                    if (record.value() != null && record.value().isFlush()) {
+                      flushCount.incrementAndGet();
+                    }
+                  }
+                },
+            readNode);
+
+    try (TopologyTestDriver driver =
+        new TopologyTestDriver(
+            context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+      // Poll 1 advances the watermark before the first flush interval elapses.
+      driver.advanceWallClockTime(Duration.ofMillis(50));
+      assertThat(flushCount.get(), is(0));
+
+      // While idle, periodic flush markers keep firing every maxBundleTimeMs.
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(flushCount.get(), is(1));
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(flushCount.get(), is(2));
+    }
+  }
+
+  /** Emits no elements after startup while advancing its watermark on every poll. */
+  private static class AdvancingWatermarkSource
+      extends UnboundedSource<Long, UnboundedSource.CheckpointMark> {
+
+    @Override
+    public List<? extends UnboundedSource<Long, UnboundedSource.CheckpointMark>> split(
+        int desiredNumSplits, PipelineOptions options) {
+      return Collections.singletonList(this);
+    }
+
+    @Override
+    public UnboundedReader<Long> createReader(
+        PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
+      return new UnboundedReader<Long>() {
+        private long watermarkMs = 1_000L;
+
+        @Override
+        public boolean start() {
+          return false;
+        }
+
+        @Override
+        public boolean advance() {
+          return false;
+        }
+
+        @Override
+        public Long getCurrent() {
+          throw new IllegalStateException("no element emitted");
+        }
+
+        @Override
+        public Instant getCurrentTimestamp() {
+          throw new IllegalStateException("no element emitted");
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public Instant getWatermark() {
+          watermarkMs += 10L;
+          return new Instant(watermarkMs);
+        }
+
+        @Override
+        public UnboundedSource.CheckpointMark getCheckpointMark() {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+
+        @Override
+        public UnboundedSource<Long, ?> getCurrentSource() {
+          return AdvancingWatermarkSource.this;
+        }
+      };
+    }
+
+    @Override
+    public Coder<UnboundedSource.CheckpointMark> getCheckpointMarkCoder() {
+      return new AtomicCoder<UnboundedSource.CheckpointMark>() {
+        @Override
+        public void encode(UnboundedSource.CheckpointMark value, OutputStream outStream) {}
+
+        @Override
+        public UnboundedSource.CheckpointMark decode(InputStream inStream) {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+      };
+    }
+
+    @Override
+    public Coder<Long> getOutputCoder() {
+      return VarLongCoder.of();
+    }
+  }
+
+  @Test
+  public void advancingWatermarksDoNotStarvePeriodicFlushes() {
+    KafkaStreamsPipelineOptions options =
+        KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
+    options.setMaxBundleSize(100);
+    options.setMaxBundleTimeMs(200);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(new AdvancingWatermarkSource()))
+        .apply("record", ParDo.of(new RecordFn()));
+
+    KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+    AtomicInteger flushCount = new AtomicInteger();
+    String readNode =
+        context.getTopology().describe().subtopologies().stream()
+            .flatMap(subtopology -> subtopology.nodes().stream())
+            .filter(node -> node.name().startsWith("read") && !node.name().endsWith("-source"))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("read processor not found"))
+            .name();
+    context
+        .getTopology()
+        .addProcessor(
+            "watermark-starvation-flush-probe",
+            () ->
+                new Processor<byte[], KStreamsPayload<?>, Void, Void>() {
+                  @Override
+                  public void init(ProcessorContext<Void, Void> ctx) {}
+
+                  @Override
+                  public void process(Record<byte[], KStreamsPayload<?>> record) {
+                    if (record.value() != null && record.value().isFlush()) {
+                      flushCount.incrementAndGet();
+                    }
+                  }
+                },
+            readNode);
+
+    try (TopologyTestDriver driver =
+        new TopologyTestDriver(
+            context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+      // Advance the watermark every 100ms (faster than maxBundleTimeMs=200). If watermark
+      // advances reset nextFlushAtMs, no flush marker would ever be emitted, starving downstream
+      // stages behind Flatten or GroupByKey watermark holds.
+      driver.advanceWallClockTime(Duration.ofMillis(100));
+      assertThat(flushCount.get(), is(0));
+      driver.advanceWallClockTime(Duration.ofMillis(100));
+      assertThat(flushCount.get(), is(0));
+      driver.advanceWallClockTime(Duration.ofMillis(100));
+      assertThat(flushCount.get(), is(1));
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(flushCount.get(), is(2));
     }
   }
 
   @Test
   public void nonPositiveMaxBundleTimeMsDisablesFlushMarkers() {
-    Pipeline pipeline = sparsePipelineWithBundleTime(0);
+    for (int disabledValue : Arrays.asList(0, -1)) {
+      FINISHED_BUNDLES.set(0);
+      Pipeline pipeline = sparsePipelineWithBundleTime(disabledValue);
+      KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+
+      try (TopologyTestDriver driver =
+          new TopologyTestDriver(
+              context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
+        // Poll 1 closes bundle 1 on the initial watermark advance; poll 2 leaves bundle 2 open.
+        driver.advanceWallClockTime(Duration.ofMillis(50));
+        assertThat(FINISHED_BUNDLES.get(), is(1));
+        driver.advanceWallClockTime(Duration.ofMillis(50));
+        driver.advanceWallClockTime(Duration.ofSeconds(1));
+        assertThat(FINISHED_BUNDLES.get(), is(1));
+      }
+    }
+  }
+
+  private static class ToKvFn extends DoFn<Long, KV<String, Long>> {
+    @ProcessElement
+    public void processElement(@Element Long element, OutputReceiver<KV<String, Long>> out) {
+      out.output(KV.of("k", element));
+    }
+  }
+
+  private static class NoOpGroupFn extends DoFn<KV<String, Iterable<Long>>, Void> {
+    @ProcessElement
+    public void processElement() {}
+  }
+
+  @Test
+  public void flushPropagatesAcrossGroupByKeyRepartitionTopic() {
+    KafkaStreamsPipelineOptions options =
+        KafkaStreamsTestRunner.testOptions().as(KafkaStreamsPipelineOptions.class);
+    options.setMaxBundleSize(100);
+    options.setMaxBundleTimeMs(200);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(new TwoElementStalledWatermarkSource()))
+        .apply("window", Window.into(FixedWindows.of(org.joda.time.Duration.standardSeconds(10))))
+        .apply("toKv", ParDo.of(new ToKvFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarLongCoder.of()))
+        .apply("gbk", GroupByKey.create())
+        .apply("downstream", ParDo.of(new NoOpGroupFn()));
+
     KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
+    AtomicInteger downstreamFlushes = new AtomicInteger();
+    String gbkNode =
+        context.getTopology().describe().subtopologies().stream()
+            .flatMap(subtopology -> subtopology.nodes().stream())
+            .filter(
+                node ->
+                    node.name().startsWith("gbk")
+                        && !node.name().endsWith(GroupByKeyTranslator.SHUFFLE_SUFFIX)
+                        && !node.name().endsWith(GroupByKeyTranslator.SINK_SUFFIX)
+                        && !node.name().endsWith(GroupByKeyTranslator.SOURCE_SUFFIX))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("gbk processor not found"))
+            .name();
+    context
+        .getTopology()
+        .addProcessor(
+            "gbk-flush-probe",
+            () ->
+                new Processor<byte[], KStreamsPayload<?>, Void, Void>() {
+                  @Override
+                  public void init(ProcessorContext<Void, Void> ctx) {}
+
+                  @Override
+                  public void process(Record<byte[], KStreamsPayload<?>> record) {
+                    if (record.value() != null && record.value().isFlush()) {
+                      downstreamFlushes.incrementAndGet();
+                    }
+                  }
+                },
+            gbkNode);
 
     try (TopologyTestDriver driver =
         new TopologyTestDriver(
             context.getTopology(), KafkaStreamsTestRunner.streamsConfig(pipeline))) {
-      // Poll 1 closes bundle 1 on the initial watermark advance; poll 2 leaves bundle 2 open.
+      // Poll 1 advances the watermark; poll 2 keeps the watermark stalled.
       driver.advanceWallClockTime(Duration.ofMillis(50));
-      assertThat(FINISHED_BUNDLES.get(), is(1));
       driver.advanceWallClockTime(Duration.ofMillis(50));
-      driver.advanceWallClockTime(Duration.ofSeconds(1));
-      assertThat(FINISHED_BUNDLES.get(), is(1));
+      assertThat(downstreamFlushes.get(), is(0));
+
+      // Advancing past maxBundleTimeMs must propagate the flush across Shuffle -> repartition ->
+      // GroupByKey to downstream.
+      driver.advanceWallClockTime(Duration.ofMillis(200));
+      assertThat(downstreamFlushes.get(), is(1));
     }
   }
 }

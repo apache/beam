@@ -149,11 +149,20 @@ public class ExecutableStageProcessorWatermarkTest {
     ExecutableStageProcessor processor = newProcessor();
     processor.init(ctx);
 
+    processor.process(watermark(300L, 0, 3));
+    assertThat(ctx.forwarded().isEmpty(), is(true));
+
     KStreamsPayload<?> flush = KStreamsPayload.flush(ImmutableSet.of(0));
     processor.process(new Record<>(new byte[0], flush, 0L));
 
     KStreamsPayload<?> out = onlyForwarded(ctx);
     assertThat(out.isFlush(), is(true));
     assertThat(out.asFlush().getTargetPartitions(), is(ImmutableSet.of(0)));
+
+    processor.process(watermark(100L, 1, 3));
+    processor.process(watermark(500L, 2, 3));
+    assertThat(ctx.forwarded().size(), is(2));
+    KStreamsPayload<?> wmOut = ctx.forwarded().get(1).record().value();
+    assertThat(wmOut.asWatermark().getWatermarkMillis(), is(100L));
   }
 }

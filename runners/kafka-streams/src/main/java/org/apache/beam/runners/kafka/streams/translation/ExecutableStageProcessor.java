@@ -64,7 +64,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>A bundle is also bounded by {@code --maxBundleSize}, checked as elements arrive, and by {@code
  * --maxBundleTimeMs} via data-driven {@link KStreamsPayload#isFlush() flush} markers emitted by
- * unbounded sources so bundles are closed inside {@code process()} rather than from a punctuator.
+ * unbounded sources, avoiding wall-clock punctuators on downstream stage processors.
  *
  * <p>Closing a bundle asks Kafka Streams to commit, so the elements consumed and the records
  * produced commit together and a restart replays all of a bundle or none. This aligns commits to

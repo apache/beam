@@ -88,10 +88,9 @@ public interface KafkaStreamsPipelineOptions extends PortablePipelineOptions {
   void setSessionTimeoutMs(int sessionTimeoutMs);
 
   @Description(
-      "Interval in milliseconds at which an unbounded source emits a data-driven flush marker"
-          + " when elements have been emitted without a newer watermark, closing open bundles"
-          + " downstream during record processing. Set to 0 or a negative value to disable."
-          + " See https://github.com/apache/beam/issues/39633.")
+      "Interval in milliseconds at which an active unbounded source emits a data-driven flush"
+          + " marker, closing open bundles downstream during record processing. Set to 0 or a"
+          + " negative value to disable. See https://github.com/apache/beam/issues/39633.")
   @Default.Integer(1000)
   int getMaxBundleTimeMs();
 
