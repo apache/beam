@@ -46,7 +46,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 final class SpillFile implements Closeable {
 
-  private static final int SEGMENT_SIZE = 32 * 1024;
+  static final int SEGMENT_SIZE = 32 * 1024;
   private static final int NUM_SEGMENTS = 16;
 
   private final BlockChannelWriter<MemorySegment> writer;

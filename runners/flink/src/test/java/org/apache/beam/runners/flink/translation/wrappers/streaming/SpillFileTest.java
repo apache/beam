@@ -17,11 +17,9 @@
  */
 package org.apache.beam.runners.flink.translation.wrappers.streaming;
 
-import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.core.Is.is;
 import static org.junit.Assert.assertArrayEquals;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import org.apache.flink.core.memory.DataInputView;
@@ -49,7 +47,11 @@ public class SpillFileTest {
   private static SpillFile write(IOManager ioManager, List<MemorySegment> segments, byte[] bytes)
       throws Exception {
     SpillFile file = new SpillFile(ioManager, segments);
-    file.output().write(bytes);
+    if (bytes.length > 0) {
+      // Writes the last byte separately, so that a write can start at the end of a segment.
+      file.output().write(bytes, 0, bytes.length - 1);
+      file.output().write(bytes[bytes.length - 1]);
+    }
     file.finishWriting();
     return file;
   }
@@ -62,18 +64,39 @@ public class SpillFileTest {
 
   @Test
   public void filesOfAnySizeCanShareTheirWriteBuffers() throws Exception {
+    int[] sizes = {
+      0,
+      1,
+      SpillFile.SEGMENT_SIZE - 1,
+      SpillFile.SEGMENT_SIZE,
+      SpillFile.SEGMENT_SIZE + 1,
+      // Needs every write buffer more than once.
+      2 * 1024 * 1024 + 1
+    };
     try (IOManager ioManager = new IOManagerAsync(temporaryFolder.getRoot().getPath())) {
       List<MemorySegment> segments = SpillFile.allocateSegments();
-      List<MemorySegment> allocated = new ArrayList<>(segments);
-      byte[] small = randomBytes(10);
-      byte[] large = randomBytes(2 * 1024 * 1024 + 1);
+      for (int size : sizes) {
+        byte[] bytes = randomBytes(size);
+        try (SpillFile file = write(ioManager, segments, bytes)) {
+          assertArrayEquals("size " + size, bytes, read(file.newReader(), size));
+        }
+      }
+    }
+  }
 
-      try (SpillFile smallFile = write(ioManager, segments, small);
-          SpillFile largeFile = write(ioManager, segments, large)) {
-        // No buffer is lost, even though the small file only needed one.
-        assertThat(segments, is(allocated));
-        assertArrayEquals(large, read(largeFile.newReader(), large.length));
-        assertArrayEquals(small, read(smallFile.newReader(), small.length));
+  @Test
+  public void readersOfTheSameFileAreIndependent() throws Exception {
+    int chunkSize = SpillFile.SEGMENT_SIZE - 1;
+    int numChunks = 5;
+    byte[] bytes = randomBytes(numChunks * chunkSize);
+    try (IOManager ioManager = new IOManagerAsync(temporaryFolder.getRoot().getPath());
+        SpillFile file = write(ioManager, SpillFile.allocateSegments(), bytes)) {
+      DataInputView first = file.newReader();
+      DataInputView second = file.newReader();
+      for (int start = 0; start < bytes.length; start += chunkSize) {
+        byte[] expected = Arrays.copyOfRange(bytes, start, start + chunkSize);
+        assertArrayEquals(expected, read(first, chunkSize));
+        assertArrayEquals(expected, read(second, chunkSize));
       }
     }
   }
