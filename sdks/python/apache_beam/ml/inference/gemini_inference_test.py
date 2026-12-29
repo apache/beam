@@ -95,11 +95,12 @@ def _fake_genai_module():
     finally:
       sys.modules.pop('google.genai', None)
       sys.modules.pop('google.genai.types', None)
-      if google_pkg is not None:
+      current_google = sys.modules.get('google')
+      if current_google is not None:
         if had_attr:
-          setattr(google_pkg, 'genai', prev_attr)
-        elif hasattr(google_pkg, 'genai'):
-          delattr(google_pkg, 'genai')
+          setattr(current_google, 'genai', prev_attr)
+        elif hasattr(current_google, 'genai'):
+          delattr(current_google, 'genai')
 
 
 def _make_response(text):
@@ -535,6 +536,7 @@ class GeminiModelHandlerRequestTest(unittest.TestCase):
       self._handler(request_fn).request(['p0', 'p1', 'p2'], None)
 
 
+@unittest.skipIf(errors is None, _GEMINI_NOT_INSTALLED)
 class GeminiModelHandlerPipelineTest(unittest.TestCase):
   def test_every_input_gets_its_own_result(self):
     handler = GeminiModelHandler(
