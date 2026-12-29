@@ -2020,6 +2020,15 @@ class GroupByTest(_AbstractFrameTest):
         GROUPBY_DF,
         check_proxy=False)
 
+  def test_groupby_ngroups(self):
+    self._run_test(lambda df: df.groupby('group').ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_series(self):
+    self._run_test(lambda df: df.groupby(df.group).ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_multiple_keys(self):
+    self._run_test(lambda df: df.groupby(['group', 'bool']).ngroups, GROUPBY_DF)
+
   def test_groupby_user_guide(self):
     # Example from https://pandas.pydata.org/docs/user_guide/groupby.html
     arrays = [['bar', 'bar', 'baz', 'baz', 'foo', 'foo', 'qux', 'qux'],

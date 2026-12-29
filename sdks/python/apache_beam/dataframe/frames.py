@@ -4381,6 +4381,46 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         self._group_keys,
         projection=name)
 
+  @property  # type: ignore
+  @frame_base.with_docs_from(DataFrameGroupBy)
+  def ngroups(self):
+    to_group = self._ungrouped.proxy().index
+    # With observed=True a partition reports only the categories it holds, so
+    # counting groups per-partition and summing is safe. Otherwise every
+    # partition reports every category and the sum over-counts.
+    only_observed_categories = self._kwargs.get('observed') is True
+    is_categorical_grouping = not only_observed_categories and any(
+        isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
+        for i in range(to_group.nlevels))
+    group_keys = self._group_keys
+    groupby_kwargs = self._kwargs
+
+    with expressions.allow_non_parallel_operations(True):
+      counts = expressions.ComputedExpression(
+          'get_group_counts',
+          # Wrap scalar results in a Series for easier concatenation later
+          lambda df: pd.Series(
+              df.groupby(
+                  level=list(range(df.index.nlevels)),
+                  group_keys=group_keys,
+                  **groupby_kwargs).ngroups),
+          [self._ungrouped],
+          requires_partition_by=(
+              partitionings.Singleton(
+                  reason=(
+                      "ngroups grouped by a categorical column is not "
+                      "currently parallelizable "
+                      "(https://github.com/apache/beam/issues/21827)."))
+              if is_categorical_grouping else partitionings.Index()),
+          preserves_partition_by=partitionings.Singleton())
+
+      return frame_base.DeferredFrame.wrap(
+          expressions.ComputedExpression(
+              'sum_group_counts',
+              lambda counts: counts.sum(), [counts],
+              requires_partition_by=partitionings.Singleton(),
+              preserves_partition_by=partitionings.Singleton()))
+
   @frame_base.with_docs_from(DataFrameGroupBy)
   def agg(self, fn=None, *args, **kwargs):
     if fn is None:
