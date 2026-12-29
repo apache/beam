@@ -134,6 +134,12 @@ class PytorchNoBatchModelHandler(PytorchModelHandlerKeyedTensor):
     &#34;&#34;&#34;Limit batch size to 1 for inference&#34;&#34;&#34;
     return {&#34;max_batch_size&#34;: 1}
 
+  def validate_inference_args(self, inference_args):
+    if inference_args:
+      raise ValueError(
+          &#34;inference_args were provided, but should be None because &#34;
+          &#34;hdbscan.approximate_predict does not accept extra arguments.&#34;)
+
   # run_inference can be removed once: https://github.com/apache/beam/issues/22572 is fixed
   def run_inference(self, batch, model, inference_args=None):
     &#34;&#34;&#34;Runs inferences on a batch of numpy arrays.
@@ -148,7 +154,7 @@ class PytorchNoBatchModelHandler(PytorchModelHandlerKeyedTensor):
         Returns:
           An Iterable of type PredictionResult.
         &#34;&#34;&#34;
-    _validate_inference_args(inference_args)
+    self.validate_inference_args(inference_args)
     vectorized_batch = np.vstack(batch)
     predictions = hdbscan.approximate_predict(model, vectorized_batch)
     return [PredictionResult(x, y) for x, y in zip(batch, predictions)]</code></pre></div></div><p>After getting the model predictions, decode the output from <code>RunInference</code> into a dictionary. Next, store the prediction in a BigQuery table for analysis, update the HDBSCAN model, and send an email alert if the prediction is an anomaly.</p><div class=snippet><div class="notebook-skip code-snippet without_switcher"><a class=copy type=button data-bs-toggle=tooltip data-bs-placement=bottom title="Copy to clipboard"><img src=/images/copy-icon.svg></a><pre tabindex=0><code>    _ = (

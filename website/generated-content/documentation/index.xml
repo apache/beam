@@ -1228,6 +1228,11 @@ model_uri=cfg.CLUSTERING_MODEL_PATH, model_file_type=ModelFileType.JOBLIB
 def batch_elements_kwargs(self):
 &amp;#34;&amp;#34;&amp;#34;Limit batch size to 1 for inference&amp;#34;&amp;#34;&amp;#34;
 return {&amp;#34;max_batch_size&amp;#34;: 1}
+def validate_inference_args(self, inference_args):
+if inference_args:
+raise ValueError(
+&amp;#34;inference_args were provided, but should be None because &amp;#34;
+&amp;#34;hdbscan.approximate_predict does not accept extra arguments.&amp;#34;)
 # run_inference can be removed once: https://github.com/apache/beam/issues/22572 is fixed
 def run_inference(self, batch, model, inference_args=None):
 &amp;#34;&amp;#34;&amp;#34;Runs inferences on a batch of numpy arrays.
@@ -1240,7 +1245,7 @@ inference_args: Any additional arguments for an inference.
 Returns:
 An Iterable of type PredictionResult.
 &amp;#34;&amp;#34;&amp;#34;
-_validate_inference_args(inference_args)
+self.validate_inference_args(inference_args)
 vectorized_batch = np.vstack(batch)
 predictions = hdbscan.approximate_predict(model, vectorized_batch)
 return [PredictionResult(x, y) for x, y in zip(batch, predictions)]&lt;/code>&lt;/pre>
