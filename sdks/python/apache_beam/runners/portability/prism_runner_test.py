@@ -20,6 +20,7 @@ import argparse
 import ipaddress
 import logging
 import os.path
+import platform
 import queue
 import shlex
 import socket
@@ -499,6 +500,39 @@ class PrismJobServerTest(unittest.TestCase):
             mock_zipfile_init.assert_not_called()
           else:
             mock_zipfile_init.assert_called_once()
+
+  def test_install_from_source_binary_name(self):
+    expected_names = {
+        'Linux': 'prism',
+        'Darwin': 'prism',
+        'Windows': 'prism.exe',
+    }
+    system_name = platform.system()
+    if system_name not in expected_names:
+      self.skipTest(f'Unsupported platform: {system_name}')
+    expected_name = expected_names[system_name]
+
+    def fake_go_install(cmd, env=None, **_kwargs):
+      self.assertEqual(cmd[:2], ['go', 'install'])
+      gobin = env['GOBIN']
+      self.assertEqual(
+          os.path.normpath(gobin), os.path.normpath(self.cache_dir))
+      with open(os.path.join(gobin, expected_name), 'wb') as f:
+        f.write(b'prism-binary-bytes')
+      return mock.Mock(returncode=0, stdout=b'')
+
+    with mock.patch.object(prism_runner.PrismJobServer,
+                           'BIN_CACHE',
+                           self.cache_dir):
+      with mock.patch('subprocess.run', side_effect=fake_go_install):
+        job_server = prism_runner.PrismJobServer(
+            options=PipelineOptions(['--prism_beam_version_override=v2.dev']))
+        exe_path = job_server._get_executable_path()
+
+    expected_path = os.path.normpath(
+        os.path.join(self.cache_dir, expected_name))
+    self.assertEqual(exe_path, expected_path)
+    self.assertTrue(os.path.isfile(expected_path))
 
 
 class PrismRunnerSingletonTest(unittest.TestCase):

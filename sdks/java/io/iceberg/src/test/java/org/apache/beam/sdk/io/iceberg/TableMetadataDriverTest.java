@@ -28,6 +28,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -66,6 +67,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
@@ -207,6 +209,54 @@ public class TableMetadataDriverTest implements Serializable {
               assertEquals(realTable.schema().asStruct(), spec.getSchema().asStruct());
               assertEquals(realTable.spec(), spec.getPartitionSpec());
               assertNotNull(spec.getFileIO());
+              return null;
+            });
+
+    pipeline.run();
+  }
+
+  @Test
+  public void testSpecOutputKeepsSecretPlaceholders() {
+    getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
+    String placeholder = "${type:UpperCaseTestSecret;secret:driver-token}";
+    IcebergCatalogConfig secretConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("hadoop")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type", "hadoop", "warehouse", warehouseLocation, "custom.token", placeholder))
+            .build();
+
+    PCollection<Row> input =
+        pipeline
+            .apply(
+                Create.of(
+                    Row.withSchema(BEAM_SCHEMA)
+                        .withFieldValue("id", 1L)
+                        .withFieldValue("data", "val")
+                        .withFieldValue("dest", null)
+                        .build()))
+            .setCoder(RowCoder.of(BEAM_SCHEMA));
+
+    PCollection<KV<String, @Nullable SerializableTableSpec>> specs =
+        input.apply(
+            TableMetadataDriver.builder()
+                .setCatalogConfig(secretConfig)
+                .setDynamicDestinations(SINGLE_TABLE_DYNAMIC_DESTINATIONS)
+                .build());
+
+    // The specs are output to a PCollection, so their FileIO JSON has the placeholder, not the
+    // secret. Their FileIO gets the resolved value.
+    PAssert.that(specs)
+        .satisfies(
+            elements -> {
+              SerializableTableSpec spec =
+                  checkNotNull(Iterables.getOnlyElement(elements).getValue());
+              String fileIoJson = spec.getFileIoJson();
+              assertEquals(
+                  placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+              assertFalse(fileIoJson, fileIoJson.contains("DRIVER-TOKEN"));
+              assertEquals("DRIVER-TOKEN", spec.getFileIO().properties().get("custom.token"));
               return null;
             });
 
@@ -1291,60 +1341,71 @@ public class TableMetadataDriverTest implements Serializable {
   }
 
   @Test
-  public void testMapMergerFnCommutativeAndTimestampAware() {
+  public void testLatestSnapshotCombineFnKeepsHighestVersionOutOfOrder() {
     TableIdentifier tableIdA = TableIdentifier.of("default", "merge_table_a");
     Table realTableA = getCatalog().createTable(tableIdA, ICEBERG_SCHEMA);
-    SerializableTableSpec baseA = SerializableTableSpec.fromTable(tableIdA, realTableA);
+    SerializableTableSpec baseA = TestFixtures.tableSpec(tableIdA, realTableA);
     SerializableTableSpec specAOld = baseA.toBuilder().setLastUpdatedMillis(1000L).build();
     SerializableTableSpec specANew = baseA.toBuilder().setLastUpdatedMillis(2000L).build();
 
     TableIdentifier tableIdB = TableIdentifier.of("default", "merge_table_b");
     Table realTableB = getCatalog().createTable(tableIdB, ICEBERG_SCHEMA);
-    SerializableTableSpec baseB = SerializableTableSpec.fromTable(tableIdB, realTableB);
+    SerializableTableSpec baseB = TestFixtures.tableSpec(tableIdB, realTableB);
     SerializableTableSpec specB = baseB.toBuilder().setLastUpdatedMillis(1500L).build();
 
-    TableMetadataDriver.MapMergerFn fn = new TableMetadataDriver.MapMergerFn();
+    TableMetadataDriver.LatestSnapshotCombineFn fn =
+        new TableMetadataDriver.LatestSnapshotCombineFn();
 
-    Map<String, SerializableTableSpec> map1 = ImmutableMap.of("tableA", specAOld, "tableB", specB);
-    Map<String, SerializableTableSpec> map2 = ImmutableMap.of("tableA", specANew);
+    assertTrue(fn.defaultValue().isEmpty());
 
-    // Left has old, right has new: right wins for tableA
-    Map<String, SerializableTableSpec> merged1 = fn.apply(map1, map2);
-    assertEquals(2, merged1.size());
-    assertEquals(2000L, merged1.get("tableA").getLastUpdatedMillis());
-    assertEquals(1500L, merged1.get("tableB").getLastUpdatedMillis());
+    KV<Long, Map<String, SerializableTableSpec>> v1 =
+        KV.of(1L, ImmutableMap.of("tableA", specAOld));
+    KV<Long, Map<String, SerializableTableSpec>> v2 =
+        KV.of(2L, ImmutableMap.of("tableA", specAOld, "tableB", specB));
+    // Version 3 evicts tableB and updates tableA.
+    KV<Long, Map<String, SerializableTableSpec>> v3 =
+        KV.of(3L, ImmutableMap.of("tableA", specANew));
 
-    // Commutativity: left has new, right has old: left wins for tableA
-    Map<String, SerializableTableSpec> merged2 = fn.apply(map2, map1);
-    assertEquals(2, merged2.size());
-    assertEquals(2000L, merged2.get("tableA").getLastUpdatedMillis());
-    assertEquals(1500L, merged2.get("tableB").getLastUpdatedMillis());
+    // Out-of-order arrival: v2 then stale v1 keeps v2 (tableB is not lost).
+    KV<Long, Map<String, SerializableTableSpec>> accum = fn.createAccumulator();
+    accum = fn.addInput(accum, v2);
+    accum = fn.addInput(accum, v1);
+    assertEquals(v2.getValue(), fn.extractOutput(accum));
 
-    // Identical results in both merge directions
-    assertEquals(merged1, merged2);
+    // Newer eviction snapshot v3 replaces v2 even though v3 has fewer keys.
+    accum = fn.addInput(accum, v3);
+    assertEquals(v3.getValue(), fn.extractOutput(accum));
+
+    // Stale pre-eviction v2 arriving late cannot resurrect tableB.
+    accum = fn.addInput(accum, v2);
+    assertEquals(v3.getValue(), fn.extractOutput(accum));
+
+    // Commutative mergeAccumulators picks the highest version regardless of input order.
+    Map<String, SerializableTableSpec> mergedForward =
+        fn.extractOutput(fn.mergeAccumulators(ImmutableList.of(v1, v2, v3)));
+    Map<String, SerializableTableSpec> mergedReverse =
+        fn.extractOutput(fn.mergeAccumulators(ImmutableList.of(v3, v2, v1)));
+    assertEquals(v3.getValue(), mergedForward);
+    assertEquals(mergedForward, mergedReverse);
   }
 
   @Test
-  public void testMapMergerFnTieBreaksBySchemaIdCommutatively() {
+  public void testIsNewerComparesTimestampAndSchemaId() {
     TableIdentifier tableId = TableIdentifier.of("default", "tie_break_table");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA);
-    SerializableTableSpec baseSpec = SerializableTableSpec.fromTable(tableId, realTable);
-    SerializableTableSpec specSchema0 =
+    SerializableTableSpec baseSpec = TestFixtures.tableSpec(tableId, realTable);
+    SerializableTableSpec specT1S0 =
         baseSpec.toBuilder().setLastUpdatedMillis(1000L).setSchemaId(0).build();
-    SerializableTableSpec specSchema1 =
+    SerializableTableSpec specT1S1 =
         baseSpec.toBuilder().setLastUpdatedMillis(1000L).setSchemaId(1).build();
+    SerializableTableSpec specT2S0 =
+        baseSpec.toBuilder().setLastUpdatedMillis(2000L).setSchemaId(0).build();
 
-    TableMetadataDriver.MapMergerFn fn = new TableMetadataDriver.MapMergerFn();
-
-    Map<String, SerializableTableSpec> mapA = ImmutableMap.of("table", specSchema0);
-    Map<String, SerializableTableSpec> mapB = ImmutableMap.of("table", specSchema1);
-
-    Map<String, SerializableTableSpec> mergedAB = fn.apply(mapA, mapB);
-    Map<String, SerializableTableSpec> mergedBA = fn.apply(mapB, mapA);
-
-    assertEquals(1, mergedAB.get("table").getSchemaId());
-    assertEquals(1, mergedBA.get("table").getSchemaId());
-    assertEquals(mergedAB, mergedBA);
+    assertTrue(TableMetadataDriver.isNewer(specT2S0, specT1S1));
+    assertFalse(TableMetadataDriver.isNewer(specT1S1, specT2S0));
+    assertTrue(TableMetadataDriver.isNewer(specT1S1, specT1S0));
+    assertFalse(TableMetadataDriver.isNewer(specT1S0, specT1S1));
+    assertFalse(TableMetadataDriver.isNewer(specT1S0, specT1S0));
   }
 
   @Test

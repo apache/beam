@@ -16,3 +16,7 @@ rules:
       - label_prs.yml
       - pr-bot-pr-updates.yml
       - self-assign.yml
+  dependabot-cooldown:
+    # Beam relies on GitHub's default Dependabot behavior and release voting rather than
+    # enforcing a repo-wide cooldown that slows down patch pickup (see #41684).
+    disable: true

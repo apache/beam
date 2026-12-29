@@ -94,6 +94,42 @@ pub struct DecodeContext<'a> {
     pub state_reader: Option<&'a Arc<dyn super::iterable::StateStreamReader>>,
 }
 
+impl<'a> DecodeContext<'a> {
+    /// Creates an empty decode context with no schema, field map or state reader.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            schema: None,
+            field_map: None,
+            state_reader: None,
+        }
+    }
+
+    /// Attaches a writer schema to this decode context.
+    #[must_use]
+    pub const fn with_schema(mut self, schema: &'a Arc<crate::schema::Schema>) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    /// Attaches a pre-resolved field map to this decode context.
+    #[must_use]
+    pub const fn with_field_map(mut self, field_map: &'a FieldMap) -> Self {
+        self.field_map = Some(field_map);
+        self
+    }
+
+    /// Attaches a runner state stream reader to this decode context.
+    #[must_use]
+    pub const fn with_state_reader(
+        mut self,
+        state_reader: &'a Arc<dyn super::iterable::StateStreamReader>,
+    ) -> Self {
+        self.state_reader = Some(state_reader);
+        self
+    }
+}
+
 impl fmt::Debug for DecodeContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodeContext")
@@ -109,11 +145,16 @@ pub trait Coder<T>: Send + Sync + 'static {
     /// Returns the Runner API coder URN, standard or custom.
     fn urn(&self) -> &'static str;
 
-    /// Encodes `value` into `writer` using the framing rules of `context`.
-    fn encode(&self, value: &T, writer: &mut Vec<u8>, context: Context) -> Result<(), CoderError>;
+    /// Encodes `value` into `output` using the framing rules of `context`.
+    fn encode(&self, value: &T, output: &mut Vec<u8>, context: Context) -> Result<(), CoderError>;
 
-    /// Decodes a value from `reader` using the framing rules of `context`.
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<T, CoderError>;
+    /// Decodes a value from `input` using the framing rules of `context`.
+    ///
+    /// Return [`CoderError::Io`] with [`std::io::ErrorKind::UnexpectedEof`] only when `input`
+    /// runs out of bytes mid-element. Paged state streams append more pages and retry on
+    /// `UnexpectedEof`. Map bounded frame or nested state EOF to [`CoderError::Format`] or
+    /// [`CoderError::StateStream`].
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<T, CoderError>;
 }
 
 /// Records coders in the Runner API pipeline components.
@@ -176,37 +217,41 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
     /// schema or state context.
     const CANONICAL_BYTES: bool = false;
 
-    /// Encodes this value to `writer` in the element context of the type.
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError>;
+    /// Encodes this value to `output` in the element context of the type.
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError>;
 
-    /// Decodes an element from `reader` in the element context of the type.
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError>;
+    /// Decodes an element from `input` in the element context of the type.
+    ///
+    /// Follow the [`Coder::decode`] `UnexpectedEof` contract.
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError>;
 
-    /// Decodes a value from `reader` in `context` with optional schema, field map and state
+    /// Decodes a value from `input` in `context` with optional schema, field map and state
     /// stream context.
     ///
-    /// Override this for a type that uses a schema, reads state-backed iterables or wraps one,
-    /// and pass `decode_cx` on to component decoders.
+    /// Override for schema- or state-aware types, forward `decode_cx`, and follow the
+    /// [`Coder::decode`] `UnexpectedEof` contract.
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         context: Context,
         _decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         match context {
-            Context::Nested => Self::decode_element(reader),
-            Context::WholeStream => Self::coder().decode(reader, Context::WholeStream),
+            Context::Nested => Self::decode_element(input),
+            Context::WholeStream => Self::coder().decode(input, Context::WholeStream),
         }
     }
 
-    /// Advances `reader` past one encoded value in element context without allocating when
+    /// Advances `input` past one encoded value in element context without allocating when
     /// possible. Callers that must check the bytes (such as UTF-8) decode on a cache miss.
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        Self::decode_element(reader).map(|_| ())
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        Self::decode_element(input).map(|_| ())
     }
 
     /// Builds a [`FieldMap`] for decoding rows written with `schema`.
     ///
     /// Returns `Ok(None)` when the type does not map row fields by name.
+    // Composite wrappers that delegate to inner `DefaultCoder` types must also override
+    // `resolve_field_map_state` so nested conflicts propagate.
     fn resolve_field_map(
         _schema: &crate::schema::Schema,
     ) -> Result<Option<FieldMap>, crate::schema::SchemaError> {
@@ -215,6 +260,9 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
 
     /// Recursive helper behind [`Self::resolve_field_map`] that preserves conflicts across
     /// nested composites.
+    ///
+    /// Composite wrappers that delegate to inner [`DefaultCoder`] types must override this
+    /// method alongside [`Self::resolve_field_map`] so nested conflicts propagate.
     #[doc(hidden)]
     fn resolve_field_map_state(
         schema: &crate::schema::Schema,

@@ -945,8 +945,11 @@ tasks.register("checkSetup") {
 
 // if not disabled make spotlessApply dependency of compileJava and compileTestJava
 val disableSpotlessCheck: String by project
+val isRelease = project.findProperty("isRelease")?.let {
+  it == "" || it.toString().toBoolean()
+} ?: false
 val isSpotlessDisabled = (project.hasProperty("disableSpotlessCheck") &&
-        disableSpotlessCheck == "true") || project.hasProperty("disableSpotlessApply")
+        disableSpotlessCheck == "true") || project.hasProperty("disableSpotlessApply") || isRelease
 if (!isSpotlessDisabled) {
   subprojects {
     afterEvaluate {

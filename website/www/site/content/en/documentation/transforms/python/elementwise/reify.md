@@ -19,7 +19,7 @@ limitations under the License.
 Transforms for converting between explicit and implicit form of various Beam values.
 
 ## Examples
-See [Issue 19528](https://github.com/apache/beam/issues/19528) for updates.
+See [Issue 42109](https://github.com/apache/beam/issues/42109) for updates.
 
 ## Related transforms
 * [WithTimestamps](/documentation/transforms/python/elementwise/withtimestamps) assigns timestamps to all the elements of a collection.

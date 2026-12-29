@@ -50,6 +50,7 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Sessions;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -172,9 +173,12 @@ public class PipelineTranslatorStreamingTest implements Serializable {
       },
       {
         kv("hk")
-            .apply(Combine.<String, Integer, Integer>perKey(Sum.ofIntegers()).withHotKeyFanout(2))
+            .apply(
+                Combine.<String, Integer, Integer>perKey(
+                        CombineFnUtil.toFnWithContext(Sum.ofIntegers()))
+                    .withHotKeyFanout(2))
             .getPipeline(),
-        "withHotKeyFanout()"
+        "Combine.perKey().withHotKeyFanout() with a CombineFnWithContext"
       }
     };
 

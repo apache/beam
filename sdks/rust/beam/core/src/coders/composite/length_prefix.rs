@@ -66,30 +66,30 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C>
         URN_LENGTH_PREFIX
     }
 
-    fn encode(&self, value: &T, writer: &mut Vec<u8>, _context: Context) -> Result<(), CoderError> {
-        // Reserve 1 byte for the common short varint length, then encode directly into writer.
-        let start = writer.len();
-        writer.push(0);
-        if let Err(err) = self.inner.encode(value, writer, Context::WholeStream) {
-            writer.truncate(start);
+    fn encode(&self, value: &T, output: &mut Vec<u8>, _context: Context) -> Result<(), CoderError> {
+        // Reserve 1 byte for the common short varint length, then encode directly into output.
+        let start = output.len();
+        output.push(0);
+        if let Err(err) = self.inner.encode(value, output, Context::WholeStream) {
+            output.truncate(start);
             return Err(err);
         }
-        let payload_len = writer.len() - start - 1;
+        let payload_len = output.len() - start - 1;
         let mut len_bytes = [0u8; 10];
         let len_size = VarIntCoder::encode_varint_bytes(payload_len as i64, &mut len_bytes);
         if len_size == 1 {
-            writer[start] = len_bytes[0];
+            output[start] = len_bytes[0];
         } else {
             let extra = len_size - 1;
-            writer.resize(writer.len() + extra, 0);
-            writer.copy_within(start + 1..start + 1 + payload_len, start + len_size);
-            writer[start..start + len_size].copy_from_slice(&len_bytes[..len_size]);
+            output.resize(output.len() + extra, 0);
+            output.copy_within(start + 1..start + 1 + payload_len, start + len_size);
+            output[start..start + len_size].copy_from_slice(&len_bytes[..len_size]);
         }
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<T, CoderError> {
-        let mut frame = read_length_prefixed_frame(reader)?;
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<T, CoderError> {
+        let mut frame = read_length_prefixed_frame(input)?;
         self.inner
             .decode(&mut frame, Context::WholeStream)
             .map_err(map_inner_eof)
@@ -162,26 +162,22 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<LengthPrefixed<T>> for LengthP
     fn encode(
         &self,
         value: &LengthPrefixed<T>,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        self.0.encode(&value.0, writer, context)
+        self.0.encode(&value.0, output, context)
     }
 
-    fn decode(
-        &self,
-        reader: &mut &[u8],
-        context: Context,
-    ) -> Result<LengthPrefixed<T>, CoderError> {
-        let val = self.0.decode(reader, context)?;
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<LengthPrefixed<T>, CoderError> {
+        let val = self.0.decode(input, context)?;
         Ok(LengthPrefixed(val))
     }
 }
 
 /// Reads a length-prefixed payload. A negative length is an error, not a huge `usize`.
-fn read_length_prefixed_frame<'a>(reader: &mut &'a [u8]) -> Result<&'a [u8], CoderError> {
-    let len = read_varint_len(reader)?;
-    Ok(take_bytes(reader, len)?)
+fn read_length_prefixed_frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CoderError> {
+    let len = read_varint_len(input)?;
+    Ok(take_bytes(input, len)?)
 }
 
 /// Converts EOF inside a complete frame to a format error so page streams do not buffer more
@@ -203,25 +199,25 @@ impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
         LengthPrefixedCoder::new(T::coder())
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        Self::coder().encode(self, writer, Context::Nested)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        Self::coder().encode(self, output, Context::Nested)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        read_length_prefixed_frame(reader).map(|_| ())
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        read_length_prefixed_frame(input).map(|_| ())
     }
 
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         _context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         // The frame has the same bytes in each context.
-        let mut frame = read_length_prefixed_frame(reader)?;
+        let mut frame = read_length_prefixed_frame(input)?;
         T::decode_in_context(&mut frame, Context::WholeStream, decode_cx)
             .map(LengthPrefixed)
             .map_err(map_inner_eof)

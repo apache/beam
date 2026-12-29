@@ -85,6 +85,7 @@ excluded_patterns=(
     '*_it.py'
     '*_pb2.py'
     '*_py3[0-9]*.py'
+    '*_benchmark.py'
     '*_test.py'
     '*_test_common.py'
     '*_test_py3.py'
