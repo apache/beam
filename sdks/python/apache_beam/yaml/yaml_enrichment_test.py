@@ -18,14 +18,17 @@
 import json
 import logging
 import unittest
+from dataclasses import dataclass
 
 import mock
+import numpy as np
 
 import apache_beam as beam
 from apache_beam import Row
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.yaml import yaml_enrichment
 from apache_beam.yaml import yaml_provider
 from apache_beam.yaml.yaml_transform import YamlTransform
 
@@ -80,7 +83,14 @@ class EnrichmentTransformTest(unittest.TestCase):
         assert_that(result, equal_to(input_data))
 
 
-@unittest.skipIf(bigquery is None, 'GCP dependencies are not installed')
+@dataclass
+class Question:
+  question: str
+  query_embedding: list[float]
+
+
+@unittest.skipIf(
+    yaml_enrichment.Enrichment is None, 'GCP dependencies are not installed')
 class BigQueryVectorSearchTest(unittest.TestCase):
   def setUp(self):
     # Other tests may have cached a mocked Enrichment provider.
@@ -162,6 +172,53 @@ class BigQueryVectorSearchTest(unittest.TestCase):
                 enrichment_data=[]),
         ])
 
+  def test_matches_are_aligned_within_a_batch(self):
+    self.config.update(min_batch_size=2, max_batch_size=2)
+    queries = self._run(
+        # Results are not in the order of the inputs.
+        lambda sql: [{
+            'idx': 1, 'chunks': [{
+                'content': 'b'
+            }]
+        }, {
+            'idx': 0, 'chunks': [{
+                'content': 'a'
+            }]
+        }],
+        [
+            Row(**self.rows[0]._asdict(), enrichment_data=[{
+                'content': 'a'
+            }]),
+            Row(**self.rows[1]._asdict(), enrichment_data=[{
+                'content': 'b'
+            }]),
+        ])
+    self.assertEqual(len(queries), 1)
+
+  def test_null_batch_sizes_use_defaults(self):
+    self.config.update(min_batch_size=None, max_batch_size=None)
+    self._run(
+        lambda sql: [],
+        [Row(**row._asdict(), enrichment_data=[]) for row in self.rows])
+
+  def test_numpy_embedding(self):
+    self.rows = [Row(question='q0', query_embedding=np.array([0.5, 0.25]))]
+    queries = self._run(
+        lambda sql: [], [Row(question='q0')],
+        extra='''
+              - type: MapToFields
+                config:
+                  fields:
+                    question: question
+        ''')
+    self.assertIn('[0.5, 0.25]', queries[0])
+
+  def test_dataclass_input(self):
+    self.rows = [Question('q0', [0.1, 0.2])]
+    self._run(
+        lambda sql: [],
+        [Row(question='q0', query_embedding=[0.1, 0.2], enrichment_data=[])])
+
   def test_metadata_fields_are_used_in_restriction(self):
     self.config['metadata_restriction_template'] = "language = '{language}'"
     self.config['input_fields']['metadata'] = ['language']
@@ -198,6 +255,7 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         ({'embedding': 'query_embedding', 'id': 'x'}, 'Unknown keys'),
         ({'embedding': 'query_embedding', 'metadata': 'language'},
          'must be a list'),
+        ({'embedding': 'query_embedding', 'metadata': ''}, 'must be a list'),
         ({'embedding': 'missing'}, 'not in the input'),
     ]:
       with self.subTest(input_fields=input_fields):
