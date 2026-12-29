@@ -27,9 +27,12 @@ ext {
   cluster = 'metrics'
   zone='us-central1-a'
   projectName='apache-beam-testing'
-  // Pinned ghcr.io/yannh/kubeconform:v0.8.0 image digest and Kubernetes version matching `metrics`.
+  // Pinned ghcr.io/yannh/kubeconform:v0.8.0 image digest, Kubernetes version
+  // matching `metrics`, and immutable yannh/kubernetes-json-schema commit SHA.
   kubeconformImage = 'ghcr.io/yannh/kubeconform@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e'
   kubernetesVersion = '1.35.0'
+  kubeconformSchemaCommit = 'd1c4696e4196b30341bd6831f1eaead0585ce936'
+  kubeconformSchemaLocation = "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${kubeconformSchemaCommit}/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 }
 
 applyGroovyNature()
@@ -78,6 +81,7 @@ task validateK8sConfiguration(type: Exec) {
     kubeconformImage,
     '-strict', '-summary',
     '-kubernetes-version', kubernetesVersion,
+    '-schema-location', kubeconformSchemaLocation,
     '/manifests'
 }
 
