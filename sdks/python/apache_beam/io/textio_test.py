@@ -1265,7 +1265,8 @@ class TextSourceTest(unittest.TestCase):
       self.assertEqual(read_data, expected_data)
 
   def test_read_with_custom_delimiter_around_split_point(self):
-    for delimiter in (b'\n', b'\r\n', b'@#', b'abc'):
+    # A 7-byte bundle ends inside the first delimiter in b'line0<record>'.
+    for delimiter in (b'\n', b'\r\n', b'@#', b'abc', b'<record>'):
       file_name, expected_data = write_data(
         20,
         eol=EOL.CUSTOM_DELIMITER,

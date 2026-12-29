@@ -199,15 +199,10 @@ class _TextSource(filebasedsource.FileBasedSource):
           self._process_header(file_to_read, read_buffer))
       start_offset = max(start_offset, position_after_processing_header_lines)
       if start_offset > position_after_processing_header_lines:
-        # Seeking to one delimiter length before the start index and ignoring
-        # the current line. If start_position is at beginning of the line, that
-        # line belongs to the current bundle, hence ignoring that is incorrect.
-        # Seeking to one delimiter before prevents that.
-
-        if self._delimiter is not None and start_offset >= len(self._delimiter):
-          required_position = start_offset - len(self._delimiter)
-        else:
-          required_position = start_offset - 1
+        # Look back one delimiter so we find it even if the bundle starts
+        # inside it or immediately after it.
+        delimiter_len = len(self._delimiter or b'\n')
+        required_position = max(0, start_offset - delimiter_len)
 
         if self._escapechar is not None:
           # Need more bytes to check if the delimiter is escaped.
