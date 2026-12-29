@@ -63,25 +63,34 @@ class _RowItem(EmbeddableItem):
   row: Any = None
 
 
-def _is_vector(value: Any) -> bool:
-  """Whether value is a non-empty list, tuple or 1D array of finite numbers."""
-  if isinstance(value, np.ndarray):
+def _to_vector(value: Any) -> Optional[list[float]]:
+  """Converts a list, tuple or 1D array of finite numbers to a list of floats.
+
+  Returns None for any other value, and if there are no numbers.
+  """
+  if isinstance(value, np.ndarray) and value.ndim == 1:
     value = value.tolist()
-  return isinstance(value, (list, tuple)) and len(value) > 0 and all(
-      isinstance(x, numbers.Real) and not isinstance(x, bool) and
-      math.isfinite(x) for x in value)
+  # float() would also accept strings and booleans.
+  if not isinstance(value, (list, tuple)) or not all(
+      isinstance(x, numbers.Real) and not isinstance(x, bool) for x in value):
+    return None
+  try:
+    vector = [float(x) for x in value]
+  except OverflowError:
+    return None
+  return vector if vector and all(map(math.isfinite, vector)) else None
 
 
 def _row_to_item(row, embedding_field: str, metadata_fields: list[str]):
   embedding = getattr(row, embedding_field)
-  # The handler calls float() on each element, which would accept strings.
-  if not _is_vector(embedding):
+  vector = _to_vector(embedding)
+  if vector is None:
     raise ValueError(
         f"Input field '{embedding_field}' must hold a non-empty list of finite "
         f"numbers to be used as an embedding, got {reprlib.repr(embedding)}.")
   return _RowItem(
       content=Content(),
-      embedding=Embedding(dense_embedding=list(embedding)),
+      embedding=Embedding(dense_embedding=vector),
       metadata={name: getattr(row, name)
                 for name in metadata_fields},
       row=row)
@@ -226,7 +235,9 @@ def enrichment_transform(
     parameters are those of BigQueryVectorSearchParameters, plus the optional
     `min_batch_size` and `max_batch_size`. The output is the input row with an
     `enrichment_data` field added, which holds a list with one dictionary for
-    each match, or an empty list if there are none.
+    each match, or an empty list if there are none. This field has no portable
+    type, so use a Python `MapToFields` to extract typed fields from it, or to
+    drop it, before a cross-language transform such as `Sql`.
 
     For more information on Enrichment, see the [Beam docs](
     https://beam.apache.org/documentation/transforms/python/elementwise/enrichment/).

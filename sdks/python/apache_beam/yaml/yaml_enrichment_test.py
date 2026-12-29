@@ -290,7 +290,11 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         [0.1, None],
         ['0.1', '0.2'],
         [True, False],
+        np.array([True, False]),
+        [np.bool_(True)],
         [float('nan')],
+        [float('-inf')],
+        [10**400],
     ]:
       with self.subTest(embedding=embedding):
         with self.assertRaisesRegex(ValueError, "'query_embedding' must hold"):
@@ -308,7 +312,8 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         item = yaml_enrichment._row_to_item(
             Row(query_embedding=embedding), 'query_embedding', [])
         self.assertEqual(item.dense_embedding, [0.5, 1])
-        self.assertIsInstance(item.dense_embedding, list)
+        self.assertEqual([type(x) for x in item.dense_embedding],
+                         [float, float])
 
   def test_restriction_on_nested_field(self):
     self.config['metadata_restriction_template'] = "language = '{meta.lang}'"
