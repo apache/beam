@@ -17,7 +17,7 @@
 
 # To learn more about GitHub Actions in Apache Beam check the CI.md
 
-name: Performance alerting tool on Python load/performance/benchmark tests.
+name: Performance alerting tool on Python and Go load/performance/benchmark tests.
 
 on:
   workflow_dispatch:
@@ -66,6 +66,27 @@ jobs:
       - name: Run change point analysis tests.
         working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
-        run: pytest perf_analysis_test.py
+        run: pytest perf_analysis_test.py influxdb_metrics_fetcher_test.py
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Analyze Go load tests
+        if: >-
+          github.repository == 'apache/beam' &&
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        working-directory: ./sdks/python/apache_beam/testing/analyzers
+        shell: bash
+        env:
+          # Same internal endpoint as test-arguments-action.
+          INFLUXDB_HOST: http://10.128.0.96:8086
+          INFLUXDB_USER: ${{ secrets.INFLUXDB_USER }}
+          INFLUXDB_USER_PASSWORD: ${{ secrets.INFLUXDB_USER_PASSWORD }}
+          GITHUB_TOKEN: ${{ vars.PUBLISH_GO_PERF_ALERTS == 'true' && secrets.GITHUB_TOKEN || '' }}
+          PUBLISH_GO_ALERTS: ${{ vars.PUBLISH_GO_PERF_ALERTS }}
+        run: |
+          args=(--metrics_source=influxdb --config_file_path=./go_tests_config.yaml)
+          if [[ "$PUBLISH_GO_ALERTS" == "true" ]]; then
+            args+=(--save_alert_metadata)
+          fi
+          python perf_analysis.py "${args[@]}"
