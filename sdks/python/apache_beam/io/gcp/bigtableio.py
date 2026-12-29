@@ -198,17 +198,30 @@ def _abort_delegated_data_batcher(batcher):
       pass
   on_exit = getattr(inner, '_on_exit', None)
   if callable(on_exit):
-    atexit.unregister(on_exit)
-  flush_jobs = getattr(inner, '_flush_jobs', None)
-  if flush_jobs:
     try:
-      for job in list(flush_jobs):
-        try:
-          job.cancel()
-        except Exception:  # pylint: disable=broad-except
-          pass
+      atexit.unregister(on_exit)
     except Exception:  # pylint: disable=broad-except
       pass
+  flush_jobs = getattr(inner, '_flush_jobs', None)
+  if flush_jobs:
+    # google-cloud-bigtable >=2.48 stores in-flight flush futures in a set
+    # mutated by done-callbacks. list() can raise RuntimeError if the set
+    # changes size; retry a bounded snapshot so remaining jobs still cancel.
+    jobs = ()
+    for _ in range(3):
+      try:
+        jobs = list(flush_jobs)
+        break
+      except RuntimeError:
+        continue
+      except Exception:  # pylint: disable=broad-except
+        jobs = ()
+        break
+    for job in jobs:
+      try:
+        job.cancel()
+      except Exception:  # pylint: disable=broad-except
+        pass
   for executor_attr in ('_sync_flush_executor', '_sync_rpc_executor'):
     executor = getattr(inner, executor_attr, None)
     if executor is None:
@@ -344,7 +357,10 @@ class _BigTableWriteFn(beam.DoFn):
         # raises before that, unregister atexit and abort the inner batcher
         # (its close() always flushes, so abort discards leftover rows).
         if not closed:
-          atexit.unregister(batcher.close)
+          try:
+            atexit.unregister(batcher.close)
+          except Exception:  # pylint: disable=broad-except
+            pass
           _abort_delegated_data_batcher(batcher)
 
   def teardown(self):
@@ -360,7 +376,10 @@ class _BigTableWriteFn(beam.DoFn):
     self.table = None
     self.service_call_metric = None
     if batcher is not None:
-      atexit.unregister(batcher.close)
+      try:
+        atexit.unregister(batcher.close)
+      except Exception:  # pylint: disable=broad-except
+        pass
       _abort_delegated_data_batcher(batcher)
 
   def display_data(self):
