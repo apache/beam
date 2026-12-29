@@ -99,8 +99,8 @@ class WordCountIT(unittest.TestCase):
 
   @pytest.mark.it_validatescontainer
   @unittest.skipIf(
-      os.environ.get('BEAM_SKIP_CLOUD_BUILD_TESTS', '').strip().lower() in
-      ('1', 'true', 'yes'),
+      os.environ.get('BEAM_SKIP_CLOUD_BUILD_TESTS', '').strip().lower()
+      in ('1', 'true', 'yes'),
       'Skipped when BEAM_SKIP_CLOUD_BUILD_TESTS is set (shared CI test '
       'runners omit Cloud Build IAM roles; local_docker prebuilding is '
       'covered by '
