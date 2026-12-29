@@ -19,18 +19,17 @@
 the anomaly_detection pipeline."""
 import json
 
-import numpy as np
-
-import apache_beam as beam
 import config as cfg
 import hdbscan
+import numpy as np
 import torch
 import yagmail
-from apache_beam.ml.inference.base import PredictionResult
-from apache_beam.ml.inference.sklearn_inference import SklearnModelHandlerNumpy
-from apache_beam.ml.inference.sklearn_inference import _validate_inference_args
 from transformers import AutoTokenizer
 from transformers import DistilBertModel
+
+import apache_beam as beam
+from apache_beam.ml.inference.base import PredictionResult
+from apache_beam.ml.inference.sklearn_inference import SklearnModelHandlerNumpy
 
 # [START tokenization]
 Tokenizer = AutoTokenizer.from_pretrained(cfg.TOKENIZER_NAME)
@@ -98,6 +97,12 @@ class CustomSklearnModelHandlerNumpy(SklearnModelHandlerNumpy):
     """Limit batch size to 1 for inference"""
     return {"max_batch_size": 1}
 
+  def validate_inference_args(self, inference_args):
+    if inference_args:
+      raise ValueError(
+          "inference_args were provided, but should be None because "
+          "hdbscan.approximate_predict does not accept extra arguments.")
+
   # run_inference can be removed once: https://github.com/apache/beam/issues/22572 is fixed
   def run_inference(self, batch, model, inference_args=None):
     """Runs inferences on a batch of numpy arrays.
@@ -112,7 +117,7 @@ class CustomSklearnModelHandlerNumpy(SklearnModelHandlerNumpy):
         Returns:
           An Iterable of type PredictionResult.
         """
-    _validate_inference_args(inference_args)
+    self.validate_inference_args(inference_args)
     vectorized_batch = np.vstack(batch)
     predictions = hdbscan.approximate_predict(model, vectorized_batch)
     return [PredictionResult(x, y) for x, y in zip(batch, predictions)]
