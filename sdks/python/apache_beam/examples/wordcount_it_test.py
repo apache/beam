@@ -98,13 +98,13 @@ class WordCountIT(unittest.TestCase):
         prebuild_sdk_container_engine='local_docker')
 
   @pytest.mark.it_validatescontainer
-  @pytest.mark.skipif(
-      os.environ.get('BEAM_SKIP_CLOUD_BUILD_TESTS', '').lower() == 'true',
-      reason=(
-          'Skipped when BEAM_SKIP_CLOUD_BUILD_TESTS=true (shared CI test '
-          'runners omit Cloud Build IAM roles; local_docker prebuilding is '
-          'covered by '
-          'test_wordcount_it_with_prebuilt_sdk_container_local_docker).'))
+  @unittest.skipIf(
+      os.environ.get('BEAM_SKIP_CLOUD_BUILD_TESTS', '').strip().lower() in
+      ('1', 'true', 'yes'),
+      'Skipped when BEAM_SKIP_CLOUD_BUILD_TESTS is set (shared CI test '
+      'runners omit Cloud Build IAM roles; local_docker prebuilding is '
+      'covered by '
+      'test_wordcount_it_with_prebuilt_sdk_container_local_docker).')
   def test_wordcount_it_with_prebuilt_sdk_container_cloud_build(self):
     self._run_wordcount_it(
         wordcount.run,
