@@ -17,6 +17,7 @@
 #    limitations under the License.
 #
 
+import datetime
 import json
 import os
 from pathlib import Path
@@ -63,13 +64,13 @@ class TestStaleDataflowPrebuiltImageCleaner(unittest.TestCase):
         cls.public_repos = _parse_bash_array(cls.script_text, "PUBLIC_REPOSITORIES")
         cls.private_repos = _parse_bash_array(cls.script_text, "PRIVATE_REPOSITORIES")
 
-    def _run_script(self, args):
+    def _run_script(self, args, extra_gcloud=""):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             log_path = tmp_path / "gcloud.log"
             fake_gcloud = tmp_path / "gcloud"
             fake_gcloud.write_text(
-                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log_path))}\n",
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log_path))}\n{extra_gcloud}",
                 encoding="utf-8",
             )
             fake_gcloud.chmod(0o755)
@@ -204,6 +205,57 @@ class TestStaleDataflowPrebuiltImageCleaner(unittest.TestCase):
                 self.assertEqual(listed, expected_repos)
                 self.assertEqual(list_tags, expected_repos)
                 self.assertEqual(len(calls), len(listed) + len(list_tags))
+
+    def test_private_scope_recurses_and_uses_private_cutoff(self):
+        parent_repo = f"us.gcr.io/apache-beam-testing/{self.private_repos[0]}"
+        child_repo = f"{parent_repo}/nested"
+        extra_gcloud = (
+            f'if [[ "$*" == "container images list --repository={parent_repo} "* ]]; then\n'
+            f'  printf "%s\\n" "{child_repo}"\n'
+            'elif [[ "$*" == *"--limit=1"* ]]; then\n'
+            '  printf "sha256:newest\\n"\n'
+            "fi\n"
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        result, calls = self._run_script(["--scope", "private"], extra_gcloud=extra_gcloud)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        expected_repos = [
+            f"us.gcr.io/apache-beam-testing/{repo}" for repo in self.private_repos
+        ] + [child_repo]
+        listed = [
+            line.split("--repository=", 1)[1].split(" ", 1)[0]
+            for line in calls
+            if line.startswith("container images list --repository=")
+        ]
+        latest_queries = [
+            line.split(" ", 4)[3]
+            for line in calls
+            if line.startswith("container images list-tags ") and "--limit=1" in line
+        ]
+        stale_calls = [
+            line
+            for line in calls
+            if line.startswith("container images list-tags ")
+            and "timestamp.datetime < " in line
+        ]
+        stale_targets = [line.split(" ", 4)[3] for line in stale_calls]
+
+        self.assertEqual(listed, expected_repos)
+        self.assertEqual(latest_queries, expected_repos)
+        self.assertEqual(stale_targets, expected_repos)
+        self.assertEqual(
+            len(calls), len(listed) + len(latest_queries) + len(stale_calls)
+        )
+
+        for line in stale_calls:
+            match = re.search(r"timestamp\.datetime < ([^\s\"]+)", line)
+            self.assertIsNotNone(match, msg=f"Missing cutoff timestamp in: {line}")
+            cutoff = datetime.datetime.fromisoformat(match.group(1))
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
+            age_days = (now - cutoff.astimezone(datetime.timezone.utc)).total_seconds() / 86400.0
+            self.assertTrue(2.5 < age_days < 3.5, msg=f"Expected ~3d private cutoff, got {age_days:.2f}d ({line})")
 
 
 if __name__ == "__main__":
