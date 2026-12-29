@@ -73,6 +73,23 @@ manifests referenced by a kept multi-arch manifest. Other packages in `gcr.io`
 (such as `updated_released_container_images`) are not matched and remain
 untouched.
 
+Before applying the policy:
+
+1. Verify that Data Access `DATA_WRITE` audit logs are enabled for
+   `artifactregistry.googleapis.com` in project `apache-beam-testing`. Dry-run
+   evaluations only emit Cloud Audit Log entries when `DATA_WRITE` logging is
+   enabled; otherwise dry-run silently produces no log entries and can appear
+   to match nothing.
+2. List any pre-existing cleanup policies on `gcr.io`, because
+   `set-cleanup-policies` **replaces all** existing cleanup policies on the
+   repository rather than updating them additively:
+
+   ```bash
+   gcloud artifacts repositories list-cleanup-policies gcr.io \
+     --location=us \
+     --project=apache-beam-testing
+   ```
+
 Apply in dry-run mode first and inspect Artifact Registry `DATA_WRITE` audit
 logs before enabling live deletion:
 
@@ -96,8 +113,9 @@ Once verified, re-run with `--no-dry-run` to enforce the policy.
   `beam-sdk/beam_java_expansion_service:2.72.0`) and preserve or migrate any
   that are still needed. Note that permanent republished release images live
   under `updated_released_container_images` (outside this policy).
-- **Prefix overlap:** `beamgrafana` and `beammetricssyncgithub` match as
-  prefixes and therefore also cover `beamgrafana-test` and
+- **Prefix overlap:** `beamgrafana`, `beammetricssyncjenkins`, and
+  `beammetricssyncgithub` lack trailing `/` and match as prefixes, so they also
+  cover suffixed packages such as `beamgrafana-test` and
   `beammetricssyncgithub-test`; `keepCount: 1` still preserves each package's
   newest version.
 

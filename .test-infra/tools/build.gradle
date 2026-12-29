@@ -20,7 +20,12 @@ task cancelStaleDataflowJobs(type: Exec) {
   commandLine './stale_dataflow_jobs_cleaner.sh'
 }
 
+task testStaleDataflowPrebuiltImageCleaner(type: Exec) {
+  commandLine 'python3', '-m', 'unittest', 'test_stale_dataflow_prebuilt_image_cleaner.py'
+}
+
 task removeStaleSDKContainerImages(type: Exec) {
+  dependsOn tasks.testStaleDataflowPrebuiltImageCleaner
   def args = ['./stale_dataflow_prebuilt_image_cleaner.sh']
   if (project.hasProperty('cleanupScope')) {
     args.addAll(['--scope', project.property('cleanupScope').toString()])
