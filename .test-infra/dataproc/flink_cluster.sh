@@ -108,6 +108,9 @@ function validate_create_inputs() {
   elif [[ -L "${GENERATED_SSH_KEY_DIR}" || ( -e "${GENERATED_SSH_KEY_DIR}" && ! -d "${GENERATED_SSH_KEY_DIR}" ) ]]; then
     echo "Error: Refusing to use symlink or non-directory SSH key path ${GENERATED_SSH_KEY_DIR}." >&2
     return 1
+  elif [[ -d "${GENERATED_SSH_KEY_DIR}" && ! -O "${GENERATED_SSH_KEY_DIR}" ]]; then
+    echo "Error: Refusing to replace SSH key directory ${GENERATED_SSH_KEY_DIR} not owned by current user." >&2
+    return 1
   fi
 }
 
@@ -147,7 +150,7 @@ function ssh_master_cmd() {
   if [[ -f "${SSH_KEY_FILE}" ]]; then
     ensure_master_ip || return 1
     _init_ssh_common_opts
-    ssh "${SSH_COMMON_OPTS[@]}" "yarn@${MASTER_IP}" -- "${remote_cmd}"
+    ssh "${SSH_COMMON_OPTS[@]}" -- "yarn@${MASTER_IP}" "${remote_cmd}"
   else
     ensure_zone || return 1
     gcloud compute ssh --zone="${GCLOUD_ZONE}" --quiet "yarn@${MASTER_NAME}" --command="${remote_cmd}"
@@ -159,7 +162,7 @@ function ssh_master_tunnel() {
   if [[ -f "${SSH_KEY_FILE}" ]]; then
     ensure_master_ip || return 1
     _init_ssh_common_opts
-    ssh "${SSH_COMMON_OPTS[@]}" "$@" "yarn@${MASTER_IP}"
+    ssh "${SSH_COMMON_OPTS[@]}" "$@" -- "yarn@${MASTER_IP}"
   else
     ensure_zone || return 1
     gcloud compute ssh --zone="${GCLOUD_ZONE}" --quiet "yarn@${MASTER_NAME}" -- "$@"
@@ -222,6 +225,8 @@ function get_leader() {
   local i=0
   local application_ids
   local application_masters
+  local flink_apps
+  flink_apps="$(ssh_master_cmd "yarn application -list" | grep "Apache Flink")"
 
   echo "Yarn Applications"
   while read line; do
@@ -229,7 +234,7 @@ function get_leader() {
     application_ids[$i]=`echo $line | sed "s/ .*//"`
     application_masters[$i]=`echo $line | sed -E "s#.*(https?://)##" | sed "s/ .*//"`
     i=$((i+1))
-  done <<< $(ssh_master_cmd "yarn application -list" | grep "Apache Flink")
+  done <<< "${flink_apps}"
 
   if [ $i != 1 ]; then
     echo "Multiple applications found. Make sure that only 1 application is running on the cluster."
@@ -286,8 +291,10 @@ function create_cluster() {
     # Generate into a fresh 0700 temp directory so a failed create (e.g.
     # ALREADY_EXISTS) never overwrites an active cluster's private key.
     tmp_key_dir="$(mktemp -d "${SSH_KEY_PARENT}/beam-flink-ssh-${CLUSTER_NAME}.tmp.XXXXXX")"
-    ssh-keygen -t ed25519 -N "" -C "yarn" -f "${tmp_key_dir}/id_ed25519" -q
-    chmod 600 "${tmp_key_dir}/id_ed25519"
+    if ! ssh-keygen -t ed25519 -N "" -C "yarn" -f "${tmp_key_dir}/id_ed25519" -q || ! chmod 600 "${tmp_key_dir}/id_ed25519"; then
+      rm -rf -- "${tmp_key_dir}"
+      return 1
+    fi
     pub_key_file="${tmp_key_dir}/id_ed25519.pub"
   fi
 
@@ -364,6 +371,7 @@ function create() {
 
 # Connects to an existing Flink cluster and opens an SSH tunnel.
 function tunnel() {
+  _check_explicit_ssh_key
   if [[ -f "${SSH_KEY_FILE}" ]]; then
     ensure_master_ip
   fi
