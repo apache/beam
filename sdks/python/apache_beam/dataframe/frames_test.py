@@ -1245,6 +1245,10 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby('B', observed=False).ngroups,
         df,
         nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby(['B', 'A'], observed=False).ngroups,
+        df,
+        nonparallel=True)
 
   def test_categorical_groupby_observed(self):
     # With observed=True a partition emits only the categories it holds, so
@@ -2054,6 +2058,23 @@ class GroupByTest(_AbstractFrameTest):
 
   def test_groupby_ngroups_series(self):
     self._run_test(lambda df: df.foo.groupby(df.group).ngroups, GROUPBY_DF)
+
+  def test_groupby_len_wont_implement(self):
+    with self.assertRaisesRegex(frame_base.WontImplementError,
+                                r"groupby\.ngroups"):
+      len(
+          frame_base.DeferredFrame.wrap(
+              expressions.ConstantExpression(GROUPBY_DF)).groupby('group'))
+
+  def test_groupby_ngroups_arithmetic(self):
+    # ngroups is a deferred scalar, so it has to survive binary ops against
+    # floats, other deferred scalars and deferred series.
+    self._run_test(lambda df: df.groupby('group').ngroups + 1.5, GROUPBY_DF)
+    self._run_test(lambda df: df.groupby('group').ngroups / df.size, GROUPBY_DF)
+    self._run_test(
+        lambda df: df.groupby('group').ngroups / df.groupby('bool').ngroups,
+        GROUPBY_DF)
+    self._run_test(lambda df: df.foo / df.groupby('group').ngroups, GROUPBY_DF)
 
   def test_groupby_user_guide(self):
     # Example from https://pandas.pydata.org/docs/user_guide/groupby.html

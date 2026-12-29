@@ -4423,7 +4423,7 @@ class DeferredGroupBy(frame_base.DeferredFrame):
       return frame_base.DeferredFrame.wrap(
           expressions.ComputedExpression(
               'sum_group_counts',
-              lambda counts: int(counts.sum()), [counts],
+              lambda counts: counts.sum(), [counts],
               requires_partition_by=partitionings.Singleton(),
               preserves_partition_by=partitionings.Singleton()))
 
