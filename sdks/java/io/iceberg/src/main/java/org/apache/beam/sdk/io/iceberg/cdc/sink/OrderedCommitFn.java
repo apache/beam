@@ -379,8 +379,8 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
         LOG.warn(
             "CDC sink '{}' committed window-end {} ms for table '{}' with files from partition "
                 + "specs {} and {}, so some equality deletes may miss rows. Cancel the pipeline, "
-                + "run rewrite_data_files on the table, then restart from the last committed "
-                + "change (snapshot summary key {}).",
+                + "run rewrite_data_files with rewrite-all on the table, then restart from the "
+                + "last committed change (snapshot summary key {}).",
             sinkId,
             wc.getWindowEndMs(),
             dest,
