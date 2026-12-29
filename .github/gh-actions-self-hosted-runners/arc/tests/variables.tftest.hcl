@@ -216,3 +216,100 @@ run "allow_upstream_ghcr_image_without_guard" {
     ]
   }
 }
+
+run "reject_main_empty_tag" {
+  command = plan
+  variables {
+    main_runner = {
+      name         = "main-runner"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner:@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+  expect_failures = [var.main_runner]
+}
+
+run "reject_main_trailing_slash" {
+  command = plan
+  variables {
+    main_runner = {
+      name         = "main-runner"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+  expect_failures = [var.main_runner]
+}
+
+run "reject_main_short_digest" {
+  command = plan
+  variables {
+    main_runner = {
+      name         = "main-runner"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    }
+  }
+  expect_failures = [var.main_runner]
+}
+
+run "reject_main_uppercase_digest" {
+  command = plan
+  variables {
+    main_runner = {
+      name         = "main-runner"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+  expect_failures = [var.main_runner]
+}
+
+run "reject_additional_multi_pool_one_invalid_image" {
+  command = plan
+  variables {
+    additional_runner_pools = [
+      {
+        name         = "valid-runner"
+        runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      {
+        name         = "invalid-runner"
+        runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner:@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+    ]
+  }
+  expect_failures = [var.additional_runner_pools]
+}
+
+run "reject_additional_multi_pool_one_invalid_guard" {
+  command = plan
+  variables {
+    additional_runner_pools = [
+      {
+        name                     = "valid-release"
+        runner_image             = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        enable_release_job_guard = true
+      },
+      {
+        name                     = "invalid-release"
+        runner_image             = "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        enable_release_job_guard = true
+      },
+    ]
+  }
+  expect_failures = [var.additional_runner_pools]
+}
+
+run "reject_additional_whitespace_and_multiple_at" {
+  command = plan
+  variables {
+    additional_runner_pools = [
+      {
+        name         = "space-runner"
+        runner_image = " us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      {
+        name         = "at-runner"
+        runner_image = "foo@bar@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+    ]
+  }
+  expect_failures = [var.additional_runner_pools]
+}

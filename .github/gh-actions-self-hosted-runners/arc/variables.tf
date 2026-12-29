@@ -137,8 +137,8 @@ variable "main_runner" {
 
     validation {
       condition = var.main_runner.runner_image != null ? (
-        can(regex("^[^[:space:]@]+@sha256:[0-9a-f]{64}$", var.main_runner.runner_image)) &&
-        !can(regex(":[^/@]+@sha256:", var.main_runner.runner_image))
+        can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", var.main_runner.runner_image)) &&
+        !can(regex(":[^/@]*@sha256:", var.main_runner.runner_image))
       ) : false
       error_message = "main_runner.runner_image must be pinned to an immutable @sha256 digest without surrounding whitespace, :latest, or mutable tags."
     }
@@ -190,8 +190,8 @@ variable "additional_runner_pools" {
       condition = alltrue([
         for pool in var.additional_runner_pools :
         pool.runner_image != null ? (
-          can(regex("^[^[:space:]@]+@sha256:[0-9a-f]{64}$", pool.runner_image)) &&
-          !can(regex(":[^/@]+@sha256:", pool.runner_image))
+          can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", pool.runner_image)) &&
+          !can(regex(":[^/@]*@sha256:", pool.runner_image))
         ) : false
       ])
       error_message = "additional_runner_pools[*].runner_image must be pinned to an immutable @sha256 digest without surrounding whitespace, :latest, or mutable tags."

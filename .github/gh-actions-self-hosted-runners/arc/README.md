@@ -141,6 +141,15 @@ kubectl -n arc get pods -l runner-deployment-name=release-runner-2404 \
 
 > **Note:** If Artifact Registry cleanup policies are enabled on `beam-github-actions` in the future, ensure all currently pinned runner digests (both release and test pools) are exempted from deletion so scale-up pods can always pull them.
 
+### Validating Variable Constraints Locally
+
+With Terraform `>= 1.7.0` (required for `mock_provider`), run the variable-validation test suite from this directory without GCP credentials:
+
+```
+terraform init -backend=false
+terraform test
+```
+
 # Maintanance
 
 - To access the ARC k8s cluster call the `get_kubeconfig_command` terraform output and run the command
