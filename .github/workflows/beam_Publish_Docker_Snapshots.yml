@@ -31,6 +31,7 @@ concurrency:
 
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
   docker_registry: gcr.io
 
 jobs:
@@ -63,6 +64,7 @@ jobs:
         with:
           gradle-command: :runners:spark:3:job-server:container:dockerPush
           arguments: |
+            --no-build-cache \
             -Pdocker-repository-root=gcr.io/apache-beam-testing/beam_portability \
             -Pdocker-tag-list=${{ github.sha }},latest \
             -Pdocker-pull-licenses
@@ -71,6 +73,7 @@ jobs:
         with:
           gradle-command: :runners:flink:2.2:job-server-container:dockerPush
           arguments: |
+            --no-build-cache \
             -Pdocker-repository-root=gcr.io/apache-beam-testing/beam_portability \
             -Pdocker-tag-list=${{ github.sha }},latest \
             -Pdocker-pull-licenses
