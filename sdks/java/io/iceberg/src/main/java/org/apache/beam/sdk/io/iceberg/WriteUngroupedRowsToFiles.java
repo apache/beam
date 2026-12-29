@@ -75,15 +75,7 @@ class WriteUngroupedRowsToFiles
   private final long maxBytesPerFile;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
-
-  WriteUngroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
-  }
+  private final @Nullable String branch;
 
   WriteUngroupedRowsToFiles(
       IcebergCatalogConfig catalogConfig,
@@ -92,12 +84,31 @@ class WriteUngroupedRowsToFiles
       long maxBytesPerFile,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteUngroupedRowsToFiles(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      String filePrefix,
+      long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
     this.catalogConfig = catalogConfig;
     this.dynamicDestinations = dynamicDestinations;
     this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   @Override
@@ -112,7 +123,8 @@ class WriteUngroupedRowsToFiles
                     DEFAULT_MAX_WRITERS_PER_BUNDLE,
                     maxBytesPerFile,
                     writeProperties,
-                    metadataView))
+                    metadataView,
+                    branch))
             .withOutputTags(
                 WRITTEN_FILES_TAG,
                 TupleTagList.of(ImmutableList.of(WRITTEN_ROWS_TAG, SPILLED_ROWS_TAG)));
@@ -216,6 +228,7 @@ class WriteUngroupedRowsToFiles
     private final IcebergCatalogConfig catalogConfig;
     private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+    private final @Nullable String branch;
     private transient @Nullable RecordWriterManager recordWriterManager;
     private int spilledShardNumber;
 
@@ -233,6 +246,7 @@ class WriteUngroupedRowsToFiles
           maximumWritersPerBundle,
           maxFileSize,
           writeProperties,
+          null,
           null);
     }
 
@@ -243,7 +257,8 @@ class WriteUngroupedRowsToFiles
         int maximumWritersPerBundle,
         long maxFileSize,
         @Nullable Map<String, String> writeProperties,
-        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+        @Nullable String branch) {
       this.catalogConfig = catalogConfig;
       this.dynamicDestinations = dynamicDestinations;
       this.filename = filename;
@@ -251,13 +266,20 @@ class WriteUngroupedRowsToFiles
       this.maxFileSize = maxFileSize;
       this.writeProperties = writeProperties;
       this.metadataView = metadataView;
+      this.branch = branch;
     }
 
     @StartBundle
     public void startBundle() {
       recordWriterManager =
           new RecordWriterManager(
-              catalogConfig, filename, maxFileSize, maxWritersPerBundle, writeProperties);
+              catalogConfig,
+              filename,
+              maxFileSize,
+              maxWritersPerBundle,
+              writeProperties,
+              null,
+              branch);
       this.spilledShardNumber = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
     }
 

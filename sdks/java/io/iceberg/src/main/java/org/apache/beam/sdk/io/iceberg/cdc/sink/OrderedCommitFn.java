@@ -35,6 +35,7 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.SerializableDataFile;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
 import org.apache.beam.sdk.io.iceberg.SnapshotInfo;
@@ -90,6 +91,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   private final IcebergCatalogConfig catalogConfig;
   private final String sinkId;
+  private final @Nullable String branch;
   private final String runId;
   private final Map<String, String> snapshotProperties;
   private final CommitToken token;
@@ -144,7 +146,9 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
       Map<String, String> snapshotProperties,
       long heartbeatMillis,
       Clock clock,
-      boolean streaming) {
+      boolean streaming,
+      @Nullable String branch) {
+    this.branch = branch;
     this.catalogConfig = catalogConfig;
     this.sinkId = sinkId;
     this.runId = runId;
@@ -153,7 +157,8 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     this.clock = clock;
     this.streaming = streaming;
     this.token =
-        new CommitToken(sinkId, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry);
+        new CommitToken(
+            sinkId, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry, branch);
     this.pendingSpec = StateSpecs.bag(CommitDeltas.windowedCommitCoder());
   }
 
@@ -469,7 +474,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     token.writeTo(op, windowEndMs, files.maxSequenceNumber, stampSpecId);
     // Parallelize manifest scanning on Iceberg's process-global worker pool.
     op.scanManifestsWith(ThreadPools.getWorkerPool());
-    op.commit();
+    IcebergUtils.commitToBranch(table, op, branch);
   }
 
   /** Records a successful commit's volume/latency/liveness metrics, from data already in hand. */
@@ -651,7 +656,7 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
       @Nullable Integer pin = runId.equals(pinnedRunId.read()) ? pinnedSpecId.read() : null;
       long maxCommittedSeq = firstNonNull(lastMaxSeq.read(), Long.MIN_VALUE);
       token.writeHeartbeatTo(append, lastCommitted, maxCommittedSeq, pin);
-      append.commit();
+      IcebergUtils.commitToBranch(table, append, branch);
 
       metrics.heartbeatCommits.inc();
       LOG.info(

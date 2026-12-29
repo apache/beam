@@ -191,7 +191,7 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
           Types.NestedField.optional(2, "name", Types.StringType.get()),
           Types.NestedField.optional(3, "data", Types.StringType.get()));
 
-  private static final Schema DATA_SCHEMA =
+  static final Schema DATA_SCHEMA =
       Schema.builder()
           .addInt32Field("id")
           .addNullableField("name", Schema.FieldType.STRING)
@@ -294,7 +294,7 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
   }
 
   /** A uniquely named unpartitioned table over {@link #ICEBERG_SCHEMA} (PK = {@code id}). */
-  private TableIdentifier createCanonicalTable(String prefix, int formatVersion) {
+  TableIdentifier createCanonicalTable(String prefix, int formatVersion) {
     return createTable(
         prefix, ICEBERG_SCHEMA, ImmutableSet.of(1), formatVersion, PartitionSpec.unpartitioned());
   }
@@ -335,7 +335,7 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
    * A second, independently constructed pipeline for the restart cases; enforcement is switched off
    * because it is built and run inline, outside the {@code @Rule} machinery.
    */
-  private static TestPipeline restartPipeline() {
+  static TestPipeline restartPipeline() {
     return restartPipeline(TestPipeline.testingPipelineOptions());
   }
 
@@ -626,6 +626,10 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
    */
   private static void foreignAppend(Table table, int id, String name, String data)
       throws IOException {
+    table.newAppend().appendFile(writeDataFile(table, id, name, data)).commit();
+  }
+
+  static DataFile writeDataFile(Table table, int id, String name, String data) throws IOException {
     GenericRecord record = GenericRecord.create(table.schema());
     record.setField("id", id);
     record.setField("name", name);
@@ -647,7 +651,7 @@ public abstract class IcebergCdcWriteBaseIT implements Serializable {
     } finally {
       writer.close();
     }
-    table.newAppend().appendFile(writer.toDataFile()).commit();
+    return writer.toDataFile();
   }
 
   /**

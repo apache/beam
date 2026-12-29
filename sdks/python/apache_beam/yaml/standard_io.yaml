@@ -696,6 +696,7 @@
     mappings:
       'ReadFromIcebergCDC':
         table: 'table'
+        branch: 'branch'
         catalog_name: 'catalog_name'
         catalog_properties: 'catalog_properties'
         config_properties: 'config_properties'
@@ -725,6 +726,7 @@
     mappings:
       'IcebergAddFiles':
         table: 'table'
+        branch: 'branch'
         path_pattern: 'path_pattern'
         catalog_properties: 'catalog_properties'
         config_properties: 'config_properties'

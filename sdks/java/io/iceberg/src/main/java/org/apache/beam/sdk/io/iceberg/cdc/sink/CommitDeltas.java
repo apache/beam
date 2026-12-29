@@ -67,6 +67,7 @@ class CommitDeltas
 
   private final IcebergCatalogConfig catalogConfig;
   private final String sinkId;
+  private final @Nullable String branch;
   private final Map<String, String> snapshotProperties;
   private final long heartbeatMillis;
 
@@ -100,6 +101,17 @@ class CommitDeltas
       @Nullable Map<String, String> snapshotProperties,
       @Nullable Long tokenHeartbeatMillis,
       String runId) {
+    this(catalogConfig, sinkId, snapshotProperties, tokenHeartbeatMillis, runId, null);
+  }
+
+  CommitDeltas(
+      IcebergCatalogConfig catalogConfig,
+      String sinkId,
+      @Nullable Map<String, String> snapshotProperties,
+      @Nullable Long tokenHeartbeatMillis,
+      String runId,
+      @Nullable String branch) {
+    this.branch = branch;
     this.catalogConfig = catalogConfig;
     this.sinkId = sinkId;
     this.snapshotProperties =
@@ -137,7 +149,8 @@ class CommitDeltas
                     snapshotProperties,
                     heartbeatMillis,
                     clock,
-                    streaming)))
+                    streaming,
+                    branch)))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), snapshotInfoCoder()));
   }
 

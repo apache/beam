@@ -170,6 +170,23 @@ public class TableMetadataDriverTest implements Serializable {
   }
 
   @Test
+  public void rejectsMissingBranchBeforePublishingCachedSpec() {
+    getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
+    Row row = Row.withSchema(BEAM_SCHEMA).addValues(1L, "data", null).build();
+    pipeline
+        .apply(Create.of(row))
+        .setRowSchema(BEAM_SCHEMA)
+        .apply(
+            TableMetadataDriver.builder()
+                .setCatalogConfig(catalogConfig)
+                .setBranch("audit")
+                .setDynamicDestinations(SINGLE_TABLE_DYNAMIC_DESTINATIONS)
+                .build());
+    Exception error = assertThrows(Exception.class, () -> pipeline.run().waitUntilFinish());
+    assertThat(error.getMessage(), Matchers.containsString("audit"));
+  }
+
+  @Test
   public void testSingleTableExtractionAndSpecOutput() {
     Table realTable = getCatalog().createTable(TABLE_ID, ICEBERG_SCHEMA);
 

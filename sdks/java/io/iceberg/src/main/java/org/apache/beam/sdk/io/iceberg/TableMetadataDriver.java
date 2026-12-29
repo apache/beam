@@ -119,6 +119,8 @@ public abstract class TableMetadataDriver
 
   public abstract DynamicDestinations getDynamicDestinations();
 
+  abstract @Nullable String getBranch();
+
   public abstract @Nullable Integer getMaximumCacheSize();
 
   public abstract @Nullable Duration getRefreshInterval();
@@ -140,6 +142,8 @@ public abstract class TableMetadataDriver
     public abstract Builder setCatalogConfig(IcebergCatalogConfig catalogConfig);
 
     public abstract Builder setDynamicDestinations(DynamicDestinations dynamicDestinations);
+
+    abstract Builder setBranch(@Nullable String branch);
 
     public abstract Builder setMaximumCacheSize(@Nullable Integer maximumCacheSize);
 
@@ -305,7 +309,9 @@ public abstract class TableMetadataDriver
 
     PCollection<KV<String, @Nullable SerializableTableSpec>> specs =
         pollingTableIds
-            .apply("PollTableMetadata", ParDo.of(new CatalogPollingDoFn(getCatalogConfig())))
+            .apply(
+                "PollTableMetadata",
+                ParDo.of(new CatalogPollingDoFn(getCatalogConfig(), getBranch())))
             .setCoder(
                 KvCoder.of(
                     StringUtf8Coder.of(), NullableCoder.of(SerializableTableSpec.getCoder())));
@@ -434,8 +440,11 @@ public abstract class TableMetadataDriver
 
     private final IcebergCatalogConfig catalogConfig;
 
-    CatalogPollingDoFn(IcebergCatalogConfig catalogConfig) {
+    private final @Nullable String branch;
+
+    CatalogPollingDoFn(IcebergCatalogConfig catalogConfig, @Nullable String branch) {
       this.catalogConfig = catalogConfig;
+      this.branch = branch;
     }
 
     @ProcessElement
@@ -465,6 +474,9 @@ public abstract class TableMetadataDriver
         TABLES_SKIPPED_MISSING_COUNTER.inc();
         out.output(KV.of(tableIdString, null));
         return;
+      }
+      if (!IcebergUtils.isMainBranch(branch)) {
+        IcebergUtils.branchHead(table, branch);
       }
       SerializableTableSpec spec;
       try {

@@ -183,6 +183,57 @@ public class AddFilesDynamicDestinationsTest {
     assertEquals(1, rowCount(TableIdentifier.of("lake", "events")));
   }
 
+  @Test
+  public void eachDestinationNeedsItsOwnBranch() throws IOException {
+    catalog.createNamespace(Namespace.of("lake"));
+    Table orders = catalog.createTable(TableIdentifier.of("lake", "orders"), ORDERS);
+    Table events = catalog.createTable(TableIdentifier.of("lake", "events"), ORDERS);
+    for (Table table : Arrays.asList(orders, events)) {
+      table.newFastAppend().commit();
+      table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    }
+    Schema original = new Schema(required(1, "id", Types.LongType.get()));
+    Table tagged = catalog.createTable(TableIdentifier.of("lake", "tagged"), original);
+    tagged.newFastAppend().commit();
+    tagged.manageSnapshots().createTag("audit", tagged.currentSnapshot().snapshotId()).commit();
+
+    AddFiles addFiles =
+        addFiles("lake.{tbl}", null, evolution())
+            .withBranch("audit")
+            .withPathPattern(root + "export/{tbl}/**");
+    PCollectionRowTuple output =
+        pipeline
+            .apply(
+                Create.of(
+                    write("export/orders/a.parquet", ORDERS, order(1, "a")),
+                    write("export/events/b.parquet", ORDERS, order(2, "b")),
+                    write("export/tagged/c.parquet", ORDERS, order(3, "c")),
+                    write("export/missing/d.parquet", ORDERS, order(4, "d"))))
+            .apply(addFiles);
+    PAssert.that(output.get(AddFiles.ERROR_TAG))
+        .satisfies(
+            rows -> {
+              Set<String> refused = new HashSet<>();
+              for (Row row : rows) {
+                refused.add(row.getString("table"));
+              }
+              assertEquals(new HashSet<>(Arrays.asList("lake.tagged", "lake.missing")), refused);
+              return null;
+            });
+    pipeline.run().waitUntilFinish();
+
+    for (Table table : Arrays.asList(orders, events)) {
+      table.refresh();
+      assertEquals(
+          Long.valueOf(table.currentSnapshot().snapshotId()), table.snapshot("audit").parentId());
+      assertEquals(
+          1L, table.snapshot("audit").addedDataFiles(table.io()).iterator().next().recordCount());
+    }
+    tagged.refresh();
+    assertEquals(original.asStruct(), tagged.schema().asStruct());
+    assertFalse(catalog.tableExists(TableIdentifier.of("lake", "missing")));
+  }
+
   /** A path that matches nothing is an error row, and does not stop the others. */
   @Test
   public void anUnmatchedPathDoesNotStopTheRest() throws Exception {

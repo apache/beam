@@ -68,12 +68,16 @@ public class CommitTokenTest {
             ImmutableSet.of(1),
             2,
             PartitionSpec.unpartitioned());
-    token =
-        new CommitToken(
-            SINK_ID,
-            RUN_ID,
-            Metrics.counter(CommitTokenTest.class, "tokenParseFailures"),
-            Metrics.counter(CommitTokenTest.class, "suspectedTokenExpiry"));
+    token = tokenFor(null);
+  }
+
+  private static CommitToken tokenFor(@Nullable String branch) {
+    return new CommitToken(
+        SINK_ID,
+        RUN_ID,
+        Metrics.counter(CommitTokenTest.class, "tokenParseFailures"),
+        Metrics.counter(CommitTokenTest.class, "suspectedTokenExpiry"),
+        branch);
   }
 
   /** Commits an empty snapshot carrying a full token. */
@@ -92,7 +96,7 @@ public class CommitTokenTest {
     CommitToken.Recovered recovered = token.recoverFrom(table, DEST);
     assertThat(recovered.committedThroughMs, equalTo(Long.MIN_VALUE));
     assertThat(recovered.maxCommittedSeq, equalTo(Long.MIN_VALUE));
-    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID), nullValue());
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), nullValue());
   }
 
   @Test
@@ -103,8 +107,33 @@ public class CommitTokenTest {
     CommitToken.Recovered recovered = token.recoverFrom(table, DEST);
     assertThat(recovered.committedThroughMs, equalTo(2_000L));
     assertThat(recovered.maxCommittedSeq, equalTo(9L));
-    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID), equalTo(3));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), equalTo(3));
     assertThat(currentSummary().get(CommitToken.SINK_ID_KEY), equalTo(SINK_ID));
+  }
+
+  @Test
+  public void recoveryFollowsTheBranchAncestryPastOtherWriters() {
+    table.newAppend().commit();
+    table
+        .manageSnapshots()
+        .createBranch("audit", checkStateNotNull(table.currentSnapshot()).snapshotId())
+        .commit();
+    CommitToken audit = tokenFor("audit");
+    AppendFiles op = table.newAppend().toBranch("audit");
+    audit.writeTo(op, 1_000L, 5L, 3);
+    op.commit();
+    long auditId = checkStateNotNull(table.snapshot("audit")).snapshotId();
+    table.newAppend().toBranch("audit").commit();
+    commitToken(1_000L, 8L, 4);
+    commitToken(2_000L, 10L, 4);
+
+    CommitToken.Recovered recovered = audit.recoverFrom(table, DEST);
+    assertThat(recovered.committedThroughMs, equalTo(1_000L));
+    assertThat(recovered.maxCommittedSeq, equalTo(5L));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, "audit"), equalTo(3));
+    assertThat(
+        audit.findRecentlyCommittedTokenSnapshot(table, DEST, 1_000L).snapshotId(),
+        equalTo(auditId));
   }
 
   @Test
@@ -130,8 +159,8 @@ public class CommitTokenTest {
         .commit();
 
     assertThat(token.recoverFrom(table, DEST).committedThroughMs, equalTo(Long.MIN_VALUE));
-    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID), nullValue());
-    assertThat(CommitToken.readRunSpec(table, SINK_ID, "run-2"), equalTo(4));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), nullValue());
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, "run-2", null), equalTo(4));
   }
 
   @Test

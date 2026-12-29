@@ -44,15 +44,7 @@ class WriteGroupedRowsToFiles
   private final String filePrefix;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
-
-  WriteGroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      String filePrefix,
-      long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
-  }
+  private final @Nullable String branch;
 
   WriteGroupedRowsToFiles(
       IcebergCatalogConfig catalogConfig,
@@ -61,12 +53,31 @@ class WriteGroupedRowsToFiles
       long maxBytesPerFile,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteGroupedRowsToFiles(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      String filePrefix,
+      long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
     this.catalogConfig = catalogConfig;
     this.dynamicDestinations = dynamicDestinations;
     this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   @Override
@@ -80,7 +91,8 @@ class WriteGroupedRowsToFiles
                 maxBytesPerFile,
                 filePrefix,
                 writeProperties,
-                metadataView));
+                metadataView,
+                branch));
     if (metadataView != null) {
       parDo = parDo.withSideInputs(metadataView);
     }
@@ -96,6 +108,7 @@ class WriteGroupedRowsToFiles
     private final long maxFileSize;
     private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+    private final @Nullable String branch;
 
     WriteGroupedRowsToFilesDoFn(
         IcebergCatalogConfig catalogConfig,
@@ -103,7 +116,8 @@ class WriteGroupedRowsToFiles
         long maxFileSize,
         String filePrefix,
         @Nullable Map<String, String> writeProperties) {
-      this(catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null);
+      this(
+          catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null, null);
     }
 
     WriteGroupedRowsToFilesDoFn(
@@ -112,13 +126,15 @@ class WriteGroupedRowsToFiles
         long maxFileSize,
         String filePrefix,
         @Nullable Map<String, String> writeProperties,
-        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+        @Nullable String branch) {
       this.catalogConfig = catalogConfig;
       this.dynamicDestinations = dynamicDestinations;
       this.filePrefix = filePrefix;
       this.maxFileSize = maxFileSize;
       this.writeProperties = writeProperties;
       this.metadataView = metadataView;
+      this.branch = branch;
     }
 
     @ProcessElement
@@ -143,7 +159,8 @@ class WriteGroupedRowsToFiles
               maxFileSize,
               Integer.MAX_VALUE,
               writeProperties,
-              sideInputs)) {
+              sideInputs,
+              branch)) {
         writer = openWriter;
         for (Row e : element.getValue()) {
           writer.write(windowedDestination, e);

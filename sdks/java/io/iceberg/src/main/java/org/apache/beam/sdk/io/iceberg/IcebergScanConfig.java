@@ -431,6 +431,10 @@ public abstract class IcebergScanConfig implements Serializable {
 
   @SuppressWarnings("ReturnValueIgnored")
   void validate(Table table) {
+    IcebergUtils.validateBranchName(getBranch());
+    if (getBranch() != null) {
+      IcebergUtils.branchHead(table, getBranch());
+    }
     @Nullable List<String> keep = getKeepFields();
     @Nullable List<String> drop = getDropFields();
     if (keep != null || drop != null) {
@@ -533,6 +537,14 @@ public abstract class IcebergScanConfig implements Serializable {
             error("configured end snapshot does not exist: '%s'"),
             toSnapshotId);
       }
+      if (getBranch() != null) {
+        checkArgument(
+            getFromSnapshotInclusive() == null || toTimestamp == null || toSnapshotId != null,
+            error("'from_snapshot' was committed after 'to_timestamp'"));
+        checkArgument(
+            getToSnapshot() == null || fromTimestamp == null || fromSnapshotId != null,
+            error("'to_snapshot' was committed before 'from_timestamp'"));
+      }
       if (fromSnapshotId != null && toSnapshotId != null) {
         checkArgument(
             SnapshotUtil.isAncestorOf(table, toSnapshotId, fromSnapshotId),
@@ -540,7 +552,7 @@ public abstract class IcebergScanConfig implements Serializable {
             fromSnapshotId,
             toSnapshotId);
       } else if (fromSnapshotId != null) {
-        @Nullable Snapshot current = table.currentSnapshot();
+        @Nullable Snapshot current = IcebergUtils.branchHead(table, getBranch());
         checkArgument(
             current != null
                 && SnapshotUtil.isAncestorOf(table, current.snapshotId(), fromSnapshotId),

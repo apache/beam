@@ -207,6 +207,7 @@ class RecordWriterManager implements AutoCloseable {
 
   private final IcebergCatalogConfig catalogConfig;
   private final String filePrefix;
+  private final @Nullable String branch;
   private final long maxFileSize;
   private final int maxNumWriters;
   private final @Nullable Map<String, String> writeProperties;
@@ -242,6 +243,25 @@ class RecordWriterManager implements AutoCloseable {
       int maxNumWriters,
       @Nullable Map<String, String> writeProperties,
       @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs) {
+    this(
+        catalogConfig,
+        filePrefix,
+        maxFileSize,
+        maxNumWriters,
+        writeProperties,
+        sideInputTableSpecs,
+        null);
+  }
+
+  RecordWriterManager(
+      IcebergCatalogConfig catalogConfig,
+      String filePrefix,
+      long maxFileSize,
+      int maxNumWriters,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable Map<String, SerializableTableSpec> sideInputTableSpecs,
+      @Nullable String branch) {
+    this.branch = branch;
     this.catalogConfig = catalogConfig;
     this.filePrefix = filePrefix;
     this.maxFileSize = maxFileSize;
@@ -278,6 +298,14 @@ class RecordWriterManager implements AutoCloseable {
       if (spec != null) {
         return new SideInputTable(spec, catalogConfig);
       }
+    }
+    if (branch != null && !IcebergUtils.isMainBranch(branch)) {
+      Table table = TableCache.getAndRefreshIfStale(catalogConfig, identifier);
+      if (!table.refs().containsKey(branch)) {
+        table = TableCache.getRefreshed(catalogConfig, identifier);
+      }
+      IcebergUtils.branchHead(table, branch);
+      return table;
     }
     return TableCache.getAndRefreshIfStale(
         catalogConfig, identifier, () -> loadOrCreateTable(destination, dataSchema));

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.io.iceberg.IcebergScanConfig;
+import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.io.iceberg.ReadUtils;
 import org.apache.beam.sdk.io.iceberg.SnapshotInfo;
 import org.apache.beam.sdk.io.iceberg.TableCache;
@@ -113,7 +114,7 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
     // A to_timestamp end is checked as snapshots arrive (see process), because snapshots committed
     // before it can still arrive until it passes.
     long toSnapshotExclusiveSeq = POLL_FOREVER;
-    @Nullable Long toSnapshotId = scanConfig.getToSnapshot();
+    @Nullable Long toSnapshotId = ReadUtils.getExplicitToSnapshot(table, scanConfig);
     if (toSnapshotId != null) {
       toSnapshotExclusiveSeq =
           Preconditions.checkStateNotNull(
@@ -124,11 +125,11 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
               + 1;
     }
 
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, scanConfig.getBranch());
     @Nullable Long fromSnapshotInclusiveId = ReadUtils.getFromSnapshotInclusive(table, scanConfig);
     long fromSnapshotInclusiveSeq;
     if (fromSnapshotInclusiveId == null) {
       // when from_timestamp is later than every commit, start with the next one
-      @Nullable Snapshot current = table.currentSnapshot();
       fromSnapshotInclusiveSeq =
           scanConfig.getFromTimestamp() != null && current != null
               ? current.sequenceNumber() + 1
@@ -143,7 +144,8 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
 
       boolean sameLineage =
           toSnapshotId == null
-              ? SnapshotUtil.isAncestorOf(table, fromSnapshotInclusiveId)
+              ? current != null
+                  && SnapshotUtil.isAncestorOf(table, current.snapshotId(), fromSnapshotInclusiveId)
               : SnapshotUtil.isAncestorOf(table, toSnapshotId, fromSnapshotInclusiveId);
       checkArgument(
           sameLineage,
@@ -177,7 +179,7 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
       return toSnapshot == null ? DEFAULT_STARTING_SEQ : toSnapshot.sequenceNumber() + 1;
     }
 
-    @Nullable Snapshot current = table.currentSnapshot();
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, scanConfig.getBranch());
     return current == null ? DEFAULT_STARTING_SEQ : current.sequenceNumber() + 1;
   }
 
@@ -213,10 +215,10 @@ class WatchForSnapshotsSdf extends DoFn<String, Long> {
     Table table =
         TableCache.getRefreshed(scanConfig.getCatalogConfig(), scanConfig.getTableIdentifier());
 
-    @Nullable Long userToSnapshotId = scanConfig.getToSnapshot();
+    @Nullable Long userToSnapshotId = ReadUtils.getExplicitToSnapshot(table, scanConfig);
     boolean bounded = userToSnapshotId != null;
 
-    @Nullable Snapshot current = table.currentSnapshot();
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, scanConfig.getBranch());
     if (current == null) {
       // no snapshots yet.
       LOG.debug("Skipping scan: table is empty with no snapshots yet");

@@ -50,19 +50,22 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
   private final boolean autoSharding;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable String branch;
 
   WriteToPartitions(
       IcebergCatalogConfig catalogConfig,
       DynamicDestinations dynamicDestinations,
       @Nullable Duration triggeringFrequency,
       boolean autoSharding,
-      @Nullable Map<String, String> writeProperties) {
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
     this(
         catalogConfig,
         dynamicDestinations,
         triggeringFrequency,
         autoSharding,
         writeProperties,
+        metadataView,
         null);
   }
 
@@ -72,7 +75,8 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
       @Nullable Duration triggeringFrequency,
       boolean autoSharding,
       @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
@@ -81,6 +85,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     this.autoSharding = autoSharding;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   private PCollection<KV<Row, Iterable<Row>>> groupByPartition(PCollection<KV<Row, Row>> input) {
@@ -119,7 +124,12 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     PCollection<FileWriteResult> writtenFiles =
         groupedRows.apply(
             new WritePartitionedRowsToFiles(
-                catalogConfig, dynamicDestinations, filePrefix, writeProperties, metadataView));
+                catalogConfig,
+                dynamicDestinations,
+                filePrefix,
+                writeProperties,
+                metadataView,
+                branch));
 
     if (IcebergUtils.isUnbounded(input) && triggeringFrequency != null) {
       writtenFiles =
@@ -135,7 +145,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix, branch));
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }

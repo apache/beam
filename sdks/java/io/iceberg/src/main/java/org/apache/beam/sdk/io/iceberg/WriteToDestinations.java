@@ -63,19 +63,22 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
   private final @Nullable Integer directWriteByteLimit;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable String branch;
 
   WriteToDestinations(
       IcebergCatalogConfig catalogConfig,
       DynamicDestinations dynamicDestinations,
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties) {
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
     this(
         catalogConfig,
         dynamicDestinations,
         triggeringFrequency,
         directWriteByteLimit,
         writeProperties,
+        metadataView,
         null);
   }
 
@@ -85,13 +88,15 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
       @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
     this.directWriteByteLimit = directWriteByteLimit;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
     // single unique prefix per write transform
     this.filePrefix = UUID.randomUUID().toString();
   }
@@ -111,7 +116,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix, branch));
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }
@@ -140,7 +145,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
             filePrefix,
             DEFAULT_MAX_BYTES_PER_FILE,
             writeProperties,
-            metadataView));
+            metadataView,
+            branch));
   }
 
   private PCollection<FileWriteResult> applyUserTriggering(PCollection<FileWriteResult> input) {
@@ -190,7 +196,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
                 filePrefix,
                 DEFAULT_MAX_BYTES_PER_FILE,
                 writeProperties,
-                metadataView));
+                metadataView,
+                branch));
 
     PCollection<FileWriteResult> groupedFileWrites = groupAndWriteRecords(smallBatches);
 
@@ -227,7 +234,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
                 filePrefix,
                 DEFAULT_MAX_BYTES_PER_FILE,
                 writeProperties,
-                metadataView));
+                metadataView,
+                branch));
 
     // Then write the rest by shuffling on the destination
     PCollection<FileWriteResult> writeGroupedResult =
@@ -242,7 +250,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
                     filePrefix,
                     DEFAULT_MAX_BYTES_PER_FILE,
                     writeProperties,
-                    metadataView));
+                    metadataView,
+                    branch));
 
     return PCollectionList.of(writeUngroupedResult.getWrittenFiles())
         .and(writeGroupedResult)

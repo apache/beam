@@ -92,6 +92,11 @@ import org.joda.time.Duration;
  * Please check the <a href="https://beam.apache.org/documentation/io/managed-io/">Managed IO
  * configuration page</a>
  *
+ * <h3>Branches</h3>
+ *
+ * <p>Set {@code branch} alongside {@code table} to read from or write to an existing Iceberg
+ * branch. The default is {@code main}. For dynamic writes, the branch must exist on each table.
+ *
  * <h3>Beam Rows</h3>
  *
  * <p>Being a Managed transform, this IO exclusively writes and reads using Beam {@link Row}s.
@@ -468,6 +473,8 @@ public class IcebergIO {
 
     abstract @Nullable TableIdentifier getTableIdentifier();
 
+    abstract @Nullable String getBranch();
+
     abstract @Nullable DynamicDestinations getDynamicDestinations();
 
     abstract @Nullable Duration getTriggeringFrequency();
@@ -500,6 +507,8 @@ public class IcebergIO {
 
       abstract Builder setTableIdentifier(TableIdentifier identifier);
 
+      abstract Builder setBranch(@Nullable String branch);
+
       abstract Builder setDynamicDestinations(DynamicDestinations destinations);
 
       abstract Builder setTriggeringFrequency(Duration triggeringFrequency);
@@ -525,6 +534,12 @@ public class IcebergIO {
       abstract Builder setTableCachePollingBuckets(@Nullable Integer pollingBuckets);
 
       abstract WriteRows build();
+    }
+
+    /** Writes to an existing branch on each destination table. Defaults to {@code main}. */
+    public WriteRows withBranch(@Nullable String branch) {
+      IcebergUtils.validateBranchName(branch);
+      return toBuilder().setBranch(branch).build();
     }
 
     public WriteRows to(TableIdentifier identifier) {
@@ -658,6 +673,7 @@ public class IcebergIO {
     @Override
     public void populateDisplayData(DisplayData.Builder builder) {
       super.populateDisplayData(builder);
+      builder.addIfNotNull(DisplayData.item("branch", getBranch()).withLabel("Iceberg branch"));
       builder.add(
           DisplayData.item("useSideInputTableCache", getUseSideInputTableCache())
               .withLabel("Using Side-Input Table Cache"));
@@ -711,6 +727,7 @@ public class IcebergIO {
         TableMetadataDriver.Builder driverBuilder =
             TableMetadataDriver.builder()
                 .setCatalogConfig(getCatalogConfig())
+                .setBranch(getBranch())
                 .setDynamicDestinations(destinations);
 
         if (getMaximumTableCacheSize() != null) {
@@ -741,7 +758,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      getBranch()));
         case HASH:
           return input
               .apply(
@@ -756,7 +774,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getAutoSharding(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      getBranch()));
         default:
           throw new UnsupportedOperationException(
               "Unsupported distribution mode: " + getDistributionMode());
@@ -782,6 +801,8 @@ public class IcebergIO {
     abstract IcebergCatalogConfig getCatalogConfig();
 
     abstract @Nullable TableIdentifier getTableIdentifier();
+
+    abstract @Nullable String getBranch();
 
     abstract boolean getUseCdc();
 
@@ -818,6 +839,8 @@ public class IcebergIO {
       abstract Builder setCatalogConfig(IcebergCatalogConfig config);
 
       abstract Builder setTableIdentifier(TableIdentifier identifier);
+
+      abstract Builder setBranch(@Nullable String branch);
 
       abstract Builder setUseCdc(boolean useCdc);
 
@@ -856,6 +879,15 @@ public class IcebergIO {
 
     public ReadRows from(TableIdentifier tableIdentifier) {
       return toBuilder().setTableIdentifier(tableIdentifier).build();
+    }
+
+    /**
+     * Reads from an existing branch. Defaults to {@code main}. CDC reads follow the branch's
+     * history, including snapshots it shares with other branches.
+     */
+    public ReadRows withBranch(@Nullable String branch) {
+      IcebergUtils.validateBranchName(branch);
+      return toBuilder().setBranch(branch).build();
     }
 
     public ReadRows fromSnapshot(@Nullable Long fromSnapshot) {
@@ -928,7 +960,10 @@ public class IcebergIO {
       TableIdentifier tableId =
           checkStateNotNull(getTableIdentifier(), "Must set a table to read from.");
 
-      Table table = TableCache.get(getCatalogConfig(), tableId);
+      Table table =
+          getBranch() == null
+              ? TableCache.get(getCatalogConfig(), tableId)
+              : TableCache.getRefreshed(getCatalogConfig(), tableId);
 
       @Nullable String updateCompatibilityVersion =
           input
@@ -942,6 +977,7 @@ public class IcebergIO {
               .setCatalogConfig(getCatalogConfig())
               .setScanType(IcebergScanConfig.ScanType.TABLE)
               .setTableIdentifier(tableId)
+              .setBranch(getBranch())
               .setSchema(
                   IcebergUtils.icebergSchemaToBeamSchema(
                       table.schema(), updateCompatibilityVersion))

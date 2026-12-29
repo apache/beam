@@ -17,6 +17,8 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.iceberg.util.SnapshotUtil.ancestorsOf;
 
@@ -183,18 +185,42 @@ public class ReadUtils {
     // 2. fetch from from_timestamp
     @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
     if (fromTimestamp != null) {
-      @Nullable Snapshot snapshot = SnapshotUtil.oldestAncestorAfter(table, fromTimestamp);
+      @Nullable Snapshot snapshot = firstSnapshotAtOrAfter(table, scanConfig, fromTimestamp);
       return snapshot != null ? snapshot.snapshotId() : null;
     }
     // 3. get current snapshot if starting_strategy is LATEST
     if (fromSnapshot == null && startingStrategy.equals(StartingStrategy.LATEST)) {
-      @Nullable Snapshot currentSnapshot = table.currentSnapshot();
+      @Nullable Snapshot currentSnapshot = IcebergUtils.branchHead(table, scanConfig.getBranch());
       if (currentSnapshot != null) {
         fromSnapshot = currentSnapshot.snapshotId();
       }
     }
 
     return fromSnapshot;
+  }
+
+  private static @Nullable Snapshot firstSnapshotAtOrAfter(
+      Table table, IcebergScanConfig scanConfig, long timestamp) {
+    if (scanConfig.getBranch() == null) {
+      return SnapshotUtil.oldestAncestorAfter(table, timestamp);
+    }
+    @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
+    if (head == null) {
+      return null;
+    }
+    @Nullable Snapshot first = null;
+    for (Snapshot snapshot : ancestorsOf(head.snapshotId(), table::snapshot)) {
+      if (snapshot.timestampMillis() < timestamp) {
+        return first;
+      }
+      first = snapshot;
+    }
+    checkState(
+        first == null || first.parentId() == null || first.timestampMillis() == timestamp,
+        "Cannot determine the first snapshot at or after %s on branch '%s': earlier snapshots have expired",
+        timestamp,
+        scanConfig.getBranch());
+    return first;
   }
 
   public static @Nullable Long getFromSnapshotExclusive(Table table, IcebergScanConfig scanConfig) {
@@ -227,10 +253,16 @@ public class ReadUtils {
       return false;
     }
     @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
-    @Nullable Snapshot first =
-        fromTimestamp != null
-            ? SnapshotUtil.oldestAncestorAfter(table, fromTimestamp)
-            : SnapshotUtil.oldestAncestor(table);
+    @Nullable Snapshot first;
+    if (fromTimestamp != null) {
+      first = firstSnapshotAtOrAfter(table, scanConfig, fromTimestamp);
+    } else {
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
+      if (head == null || toTimestamp == null) {
+        return head == null;
+      }
+      first = SnapshotUtil.oldestAncestorOf(table, head.snapshotId());
+    }
     return first == null || (toTimestamp != null && first.timestampMillis() > toTimestamp);
   }
 
@@ -246,9 +278,36 @@ public class ReadUtils {
   public static @Nullable Long getToSnapshot(Table table, IcebergScanConfig scanConfig) {
     @Nullable Long toTimestamp = scanConfig.getToTimestamp();
     if (toTimestamp != null) {
-      return SnapshotUtil.nullableSnapshotIdAsOfTime(table, toTimestamp);
+      if (scanConfig.getBranch() == null) {
+        return SnapshotUtil.nullableSnapshotIdAsOfTime(table, toTimestamp);
+      }
+      // Iceberg's history log only tracks main. Walk back from the selected branch instead.
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
+      if (head == null) {
+        return null;
+      }
+      for (Snapshot snapshot : ancestorsOf(head.snapshotId(), table::snapshot)) {
+        if (snapshot.timestampMillis() <= toTimestamp) {
+          return snapshot.snapshotId();
+        }
+      }
+      return null;
     }
-    return scanConfig.getToSnapshot();
+    return getExplicitToSnapshot(table, scanConfig);
+  }
+
+  /** Checks an explicit end snapshot against the branch without resolving a timestamp bound. */
+  public static @Nullable Long getExplicitToSnapshot(Table table, IcebergScanConfig scanConfig) {
+    @Nullable Long toSnapshot = scanConfig.getToSnapshot();
+    if (toSnapshot != null && scanConfig.getBranch() != null) {
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
+      checkArgument(
+          head != null && SnapshotUtil.isAncestorOf(table, head.snapshotId(), toSnapshot),
+          "End snapshot %s is not on branch '%s'",
+          toSnapshot,
+          scanConfig.getBranch());
+    }
+    return toSnapshot;
   }
 
   /**

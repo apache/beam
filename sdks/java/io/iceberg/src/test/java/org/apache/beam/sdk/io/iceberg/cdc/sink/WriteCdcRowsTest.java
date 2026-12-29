@@ -64,6 +64,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Window;
@@ -75,6 +76,7 @@ import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueKind;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
@@ -237,6 +239,14 @@ public class WriteCdcRowsTest {
   // ---------------------------------------------------------------------------------------------
   // 1. Construction-time validation matrix
   // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void branchDefaultsToMainAndRejectsBlankNames() {
+    WriteCdcRows write = IcebergIO.writeCdcRows(bogusCatalogConfig());
+    assertNull(write.getBranch());
+    assertNull(write.withBranch("audit").withBranch(null).getBranch());
+    assertThrows(IllegalArgumentException.class, () -> write.withBranch("  "));
+  }
 
   /** Exactly one destination: none at all and both kinds at once are each rejected. */
   @Test
@@ -807,6 +817,62 @@ public class WriteCdcRowsTest {
     b.refresh();
     assertNull(a.schema().findField(DEFAULT_SEQ_COL));
     assertNull(b.schema().findField(DEFAULT_SEQ_COL));
+  }
+
+  @Test
+  public void writesAppendsAndRowDeltasToTheBranchOnEveryDestination() {
+    setUpCatalog();
+    TableIdentifier appendId = v2Table();
+    TableIdentifier deltaId = v2Table();
+    String sinkId = "branch-sink";
+    String tokenKey = CommitToken.COMMITTED_THROUGH_MS_PREFIX + sinkId;
+    String batchEnd = Long.toString(GlobalWindow.INSTANCE.maxTimestamp().getMillis());
+    for (TableIdentifier id : ImmutableList.of(appendId, deltaId)) {
+      Table table = catalog.loadTable(id);
+      table.newAppend().commit();
+      table
+          .manageSnapshots()
+          .createBranch("audit", checkStateNotNull(table.currentSnapshot()).snapshotId())
+          .commit();
+      // A batch with this sink ID has already committed on main, but not on audit.
+      table.newAppend().set(tokenKey, batchEnd).commit();
+    }
+
+    IcebergWriteResult result =
+        boundedInput(
+                INPUT_SCHEMA,
+                KV.of(INSERT, row(1, appendId.name(), "a", 1L)),
+                KV.of(UPDATE_BEFORE, row(2, deltaId.name(), "b", 2L)),
+                KV.of(UPDATE_AFTER, row(2, deltaId.name(), "c", 2L)))
+            .apply(
+                IcebergIO.writeCdcRows(catalogConfig())
+                    .to(CdcSinkTestUtils.templatedDestinations("db.{name}", INPUT_SCHEMA, "seq"))
+                    .withBranch("audit")
+                    .withSequenceNumberColumn("seq")
+                    .withSinkId(sinkId));
+    PAssert.that(
+            result
+                .getSnapshots()
+                .apply(
+                    MapElements.into(TypeDescriptors.strings())
+                        .via(s -> s.getKey() + ":" + s.getValue().getOperation())))
+        .containsInAnyOrder(
+            appendId + ":" + DataOperations.APPEND, deltaId + ":" + DataOperations.OVERWRITE);
+    p.run().waitUntilFinish();
+
+    for (TableIdentifier id : ImmutableList.of(appendId, deltaId)) {
+      Table table = catalog.loadTable(id);
+      Snapshot audit = checkStateNotNull(table.snapshot("audit"));
+      Snapshot main = checkStateNotNull(table.currentSnapshot());
+      assertThat(audit.parentId(), equalTo(main.parentId()));
+      assertThat(audit.summary().get(tokenKey), equalTo(batchEnd));
+      assertThat(audit.summary().get(CommitToken.SINK_ID_KEY), equalTo(sinkId));
+      assertNull(main.summary().get(CommitToken.SINK_ID_KEY));
+      assertThat(Lists.newArrayList(audit.addedDataFiles(table.io())), hasSize(1));
+      assertThat(
+          Lists.newArrayList(audit.addedDeleteFiles(table.io())),
+          hasSize(id.equals(deltaId) ? 1 : 0));
+    }
   }
 
   /**

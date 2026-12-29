@@ -298,7 +298,7 @@ public class BeamSqlCliIcebergTest {
     String[][] invalidStatements = {
       {
         "SELECT * FROM orders WITH ('mode' = 'append')",
-        "WITH options on an Iceberg read are only accepted with CHANGES(...), got [mode]"
+        "Unknown option 'mode' for an Iceberg read. Accepted options: [branch]"
       },
       {
         "INSERT INTO orders WITH ('partition_fields' = ARRAY['id']) SELECT * FROM orders",

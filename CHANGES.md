@@ -89,6 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
+* (Java/Python/YAML) IcebergIO can read from and write to an existing branch with the `branch` option, including CDC and AddFiles ([#42390](https://github.com/apache/beam/pull/42390)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 * (Java) IcebergIO reads and writes Iceberg v3 `geometry` and `geography` columns as `Geometry` and `Geography` fields, keeping each column's CRS and edge algorithm ([#42290](https://github.com/apache/beam/pull/42290)).
 * (Java/Python/Go) DebeziumIO: `readAsJson()` can add the DDL statement and changed tables (`databaseName`, `schemaName`, `ddl`, `ts_ms`, `tableChanges`) to MySQL, Oracle, SQL Server and Db2 schema change events with `withSchemaChangeEvents(true)` (Python `schema_change_events`, Go `SchemaChangeEvents()`). SQL Server and Db2 don't capture the DDL statement, so their `ddl` is null for snapshot events and `"N/A"` for live changes. Off by default, so existing output is unchanged ([#41330](https://github.com/apache/beam/issues/41330)).

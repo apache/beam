@@ -208,7 +208,9 @@ class ChangelogScanner
   }
 
   @ProcessElement
-  public void process(@Element Long snapshotId, MultiOutputReceiver out) throws IOException {
+  public void process(
+      @Element Long snapshotId, @Timestamp Instant timestamp, MultiOutputReceiver out)
+      throws IOException {
     resetLocalMetrics();
     // upstream Watch should have already refreshed the table
     Table table =
@@ -247,7 +249,11 @@ class ChangelogScanner
       scan = scan.includeColumnStats(table.schema().identifierFieldNames());
     }
 
-    createAndOutputReadTasks(table, snapshot, scan, out);
+    // A fast-forward can expose older commits. The watcher clamps their timestamps to the
+    // watermark.
+    long timestampMillis =
+        scanConfig.getBranch() == null ? snapshot.timestampMillis() : timestamp.getMillis();
+    createAndOutputReadTasks(table, snapshot, timestampMillis, scan, out);
   }
 
   private boolean metricsAvailableForIdentifierFields(Table table) {
@@ -266,6 +272,7 @@ class ChangelogScanner
   private void createAndOutputReadTasks(
       Table table,
       Snapshot snapshot,
+      long timestampMillis,
       IncrementalChangelogScan scan,
       MultiOutputReceiver multiOutputReceiver)
       throws IOException {
@@ -294,7 +301,7 @@ class ChangelogScanner
     TaskBatcher uniBatcher =
         new TaskBatcher(
             scanConfig.getTableIdentifier(),
-            snapshot.timestampMillis(),
+            timestampMillis,
             splitSize(table),
             multiOutputReceiver.get(UNIDIRECTIONAL_TASKS));
 
@@ -363,7 +370,7 @@ class ChangelogScanner
     TaskBatcher largeBiBatcher =
         new TaskBatcher(
             scanConfig.getTableIdentifier(),
-            snapshot.timestampMillis(),
+            uniBatcher.timestamp.getMillis(),
             splitSize(table),
             multiOutputReceiver.get(LARGE_BIDIRECTIONAL_TASKS));
 
@@ -698,10 +705,9 @@ class ChangelogScanner
 
     // If the batch is small enough, we can route to LOCAL (in-memory) resolver
     if (totalBytes * COMPRESSED_TO_DECODED_BYTES_ESTIMATE <= splitSize(table)) {
-      Instant ts = Instant.ofEpochMilli(snapshot.timestampMillis());
       multiOutputReceiver
           .get(SMALL_BIDIRECTIONAL_TASKS)
-          .outputWithTimestamp(KV.of(descriptor, serializedTasks), ts);
+          .outputWithTimestamp(KV.of(descriptor, serializedTasks), largeBiBatcher.timestamp);
       numSmallBiDirTasks += result.bidirectional.size();
       numSmallBiDirSplits++;
       return;

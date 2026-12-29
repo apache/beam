@@ -33,6 +33,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.io.CloseableIterable;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Source that reads all the data in a table described by an IcebergScanConfig. Supports only
@@ -60,8 +61,10 @@ class ScanSource extends BoundedSource<Row> {
     if (scanConfig.getSnapshot() != null) {
       tableScan = tableScan.useSnapshot(scanConfig.getSnapshot());
     }
-    if (scanConfig.getBranch() != null) {
-      tableScan = tableScan.useRef(scanConfig.getBranch());
+    @Nullable String branch = scanConfig.getBranch();
+    if (branch != null) {
+      IcebergUtils.branchHead(table, branch);
+      tableScan = tableScan.useRef(branch);
     } else if (scanConfig.getTag() != null) {
       tableScan = tableScan.useRef(scanConfig.getTag());
     }
