@@ -71,7 +71,10 @@ task removeKubeConfig(type: Exec) {
 
 
 task validateK8sConfiguration(type: Exec) {
-  commandLine 'sh', '-c', 'kubectl --namespace default apply --dry-run=client --validate=false -Rf kubernetes'
+  // Use `create --dry-run=client` (unlike `apply`, which issues GET requests to
+  // compute a 3-way merge patch) with KUBECONFIG/in-cluster env cleared so
+  // validation stays strictly offline and never contacts the runner's cluster.
+  commandLine 'sh', '-c', 'env -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT KUBECONFIG=/dev/null kubectl --namespace default create --dry-run=client --validate=false -Rf kubernetes'
 }
 
 task validateConfiguration {
