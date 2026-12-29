@@ -58,8 +58,10 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.windowing.AfterPane;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
@@ -353,17 +355,19 @@ public class KafkaStreamsRunnerBrokerIT {
   }
 
   /**
-   * Emits three keyed elements once, stays active with a watermark past the window end for several
-   * seconds so periodic flush markers traverse the real broker without terminating, and then
+   * Emits three keyed elements spaced further apart than {@code maxBundleTimeMs} while holding the
+   * watermark fixed at {@code 0L}, so every stage's open bundle must be closed and committed by a
+   * flush marker rather than a watermark (#39633). After an idle soak with periodic flushes, it
    * advances to {@link BoundedWindow#TIMESTAMP_MAX_VALUE} so {@link KafkaStreamsPipelineRunner#run}
-   * completes (#39633).
+   * completes.
    */
   private static class SparseUnboundedSource
       extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark> {
 
     private static final List<KV<String, Integer>> ELEMENTS =
         Arrays.asList(KV.of("a", 1), KV.of("a", 2), KV.of("b", 3));
-    private static final long FLUSH_SOAK_MILLIS = 8_000L;
+    private static final long ELEMENT_SPACING_MILLIS = 350L;
+    private static final long FLUSH_SOAK_MILLIS = 3_000L;
 
     @Override
     public List<? extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark>>
@@ -376,24 +380,29 @@ public class KafkaStreamsRunnerBrokerIT {
         PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
       return new UnboundedReader<KV<String, Integer>>() {
         private int index = -1;
+        private long nextEmitAtMs;
         private long activeUntilMs = Long.MAX_VALUE;
 
         @Override
         public boolean start() {
           index = 0;
+          nextEmitAtMs = System.currentTimeMillis() + ELEMENT_SPACING_MILLIS;
           return true;
         }
 
         @Override
         public boolean advance() {
-          if (index + 1 < ELEMENTS.size()) {
-            index++;
-            if (index + 1 == ELEMENTS.size()) {
-              activeUntilMs = System.currentTimeMillis() + FLUSH_SOAK_MILLIS;
-            }
-            return true;
+          if (index + 1 >= ELEMENTS.size() || System.currentTimeMillis() < nextEmitAtMs) {
+            return false;
           }
-          return false;
+          index++;
+          long now = System.currentTimeMillis();
+          if (index + 1 == ELEMENTS.size()) {
+            activeUntilMs = now + FLUSH_SOAK_MILLIS;
+          } else {
+            nextEmitAtMs = now + ELEMENT_SPACING_MILLIS;
+          }
+          return true;
         }
 
         @Override
@@ -411,12 +420,11 @@ public class KafkaStreamsRunnerBrokerIT {
 
         @Override
         public Instant getWatermark() {
-          if (index + 1 < ELEMENTS.size()) {
-            return new Instant(0L);
-          }
+          // Hold the watermark at 0L throughout element emission and the flush soak so bundles
+          // can only close on maxBundleTimeMs flush markers, never on watermark advances.
           return System.currentTimeMillis() >= activeUntilMs
               ? BoundedWindow.TIMESTAMP_MAX_VALUE
-              : new Instant(1_000L);
+              : new Instant(0L);
         }
 
         @Override
@@ -450,27 +458,71 @@ public class KafkaStreamsRunnerBrokerIT {
     }
   }
 
+  private static class NonEmptyToSingleKeyFn
+      extends DoFn<KV<String, Iterable<Integer>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<Integer>> group, OutputReceiver<KV<String, Integer>> out) {
+      int sum = 0;
+      int count = 0;
+      for (int value : group.getValue()) {
+        sum += value;
+        count++;
+      }
+      // Ignore empty closing panes emitted when the fixed window closes at TIMESTAMP_MAX_VALUE.
+      if (count > 0) {
+        out.output(KV.of("all", sum));
+      }
+    }
+  }
+
+  private static class CountNonEmptyGroupsFn extends DoFn<KV<String, Iterable<Integer>>, Void> {
+    private final Counter groups = Metrics.counter(NAMESPACE, GROUPS_COUNTER);
+    private final Counter total = Metrics.counter(NAMESPACE, "total");
+
+    @ProcessElement
+    public void processElement(@Element KV<String, Iterable<Integer>> group) {
+      int count = 0;
+      int sum = 0;
+      for (int value : group.getValue()) {
+        sum += value;
+        count++;
+      }
+      // Ignore the empty closing pane emitted when the fixed window closes at TIMESTAMP_MAX_VALUE.
+      if (count > 0) {
+        groups.inc();
+        total.inc(sum);
+      }
+    }
+  }
+
   @Test
   public void chainedGroupByKeysWithUnboundedSourceAndMaxBundleTimeMs() {
-    // Exercises #39633's failure shape against a real broker: an active unbounded source with
-    // maxBundleTimeMs > 0 feeding two chained GroupByKeys across four partitions.
-    // KafkaStreamsPipelineRunner#run blocks until the terminal watermark arrives, so the source
-    // keeps flushing at 200ms intervals for 8 seconds before terminating.
+    // Exercises #39633's failure shape against a real broker: three elements emitted 350ms apart
+    // (> maxBundleTimeMs=200) while the watermark stays stalled at 0L, paired with early firing
+    // so Stage 1, toSingleKey, and countGroups all hold open bundles closed by flush markers under
+    // exactly_once_v2 across four partitions.
     KafkaStreamsPipelineOptions options = options(4);
     options.setMaxBundleTimeMs(200);
     Pipeline pipeline = Pipeline.create(options);
     pipeline
         .apply("read", Read.from(new SparseUnboundedSource()))
-        .apply("window", Window.into(FixedWindows.of(Duration.millis(500))))
+        .apply(
+            "window",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(500)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
         .apply("groupPerKey", GroupByKey.create())
-        .apply("toSingleKey", ParDo.of(new ToSingleKeyFn()))
+        .apply("toSingleKey", ParDo.of(new NonEmptyToSingleKeyFn()))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
         .apply("groupAll", GroupByKey.create())
-        .apply("countGroups", ParDo.of(new CountGroupsFn()));
+        .apply("countGroups", ParDo.of(new CountNonEmptyGroupsFn()));
 
     PipelineResult result = runPipeline(pipeline, options);
     assertThat(result.getState(), is(PipelineResult.State.DONE));
-    assertThat(counterValue(result), is(1L));
+    assertThat(counterValue(result), is(3L));
+    assertThat(counterValue(result, "total"), is(6L));
   }
 
   /**
@@ -490,12 +542,16 @@ public class KafkaStreamsRunnerBrokerIT {
   }
 
   private static long counterValue(PipelineResult result) {
+    return counterValue(result, GROUPS_COUNTER);
+  }
+
+  private static long counterValue(PipelineResult result, String name) {
     MetricQueryResults query =
         result
             .metrics()
             .queryMetrics(
                 MetricsFilter.builder()
-                    .addNameFilter(MetricNameFilter.named(NAMESPACE, GROUPS_COUNTER))
+                    .addNameFilter(MetricNameFilter.named(NAMESPACE, name))
                     .build());
     if (Iterables.isEmpty(query.getCounters())) {
       return 0L;

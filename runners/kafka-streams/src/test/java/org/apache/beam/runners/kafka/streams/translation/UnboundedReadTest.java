@@ -49,6 +49,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Repeatedly;
 import org.apache.beam.sdk.transforms.windowing.Window;
@@ -627,6 +628,86 @@ public class UnboundedReadTest {
     }
   }
 
+  /** Emits two elements on poll 1 and then reports the terminal watermark. */
+  private static class ExhaustingUnboundedSource
+      extends UnboundedSource<Long, UnboundedSource.CheckpointMark> {
+
+    @Override
+    public List<? extends UnboundedSource<Long, UnboundedSource.CheckpointMark>> split(
+        int desiredNumSplits, PipelineOptions options) {
+      return Collections.singletonList(this);
+    }
+
+    @Override
+    public UnboundedReader<Long> createReader(
+        PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
+      return new UnboundedReader<Long>() {
+        private int emitted;
+
+        @Override
+        public boolean start() {
+          emitted = 1;
+          return true;
+        }
+
+        @Override
+        public boolean advance() {
+          if (emitted == 1) {
+            emitted = 2;
+            return true;
+          }
+          return false;
+        }
+
+        @Override
+        public Long getCurrent() {
+          return (long) emitted;
+        }
+
+        @Override
+        public Instant getCurrentTimestamp() {
+          return new Instant(1_000L);
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public Instant getWatermark() {
+          return emitted >= 2 ? BoundedWindow.TIMESTAMP_MAX_VALUE : new Instant(1_000L);
+        }
+
+        @Override
+        public UnboundedSource.CheckpointMark getCheckpointMark() {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+
+        @Override
+        public UnboundedSource<Long, ?> getCurrentSource() {
+          return ExhaustingUnboundedSource.this;
+        }
+      };
+    }
+
+    @Override
+    public Coder<UnboundedSource.CheckpointMark> getCheckpointMarkCoder() {
+      return new AtomicCoder<UnboundedSource.CheckpointMark>() {
+        @Override
+        public void encode(UnboundedSource.CheckpointMark value, OutputStream outStream) {}
+
+        @Override
+        public UnboundedSource.CheckpointMark decode(InputStream inStream) {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+      };
+    }
+
+    @Override
+    public Coder<Long> getOutputCoder() {
+      return VarLongCoder.of();
+    }
+  }
+
   @Test
   public void exhaustedSourceStopsEmittingFlushMarkers() {
     KafkaStreamsPipelineOptions options =
@@ -634,8 +715,10 @@ public class UnboundedReadTest {
     options.setMaxBundleSize(100);
     options.setMaxBundleTimeMs(200);
     Pipeline pipeline = Pipeline.create(options);
+    // Use Read.from(UnboundedSource) directly so ReadTranslator builds UnboundedReadProcessor;
+    // withMaxNumRecords() would wrap it as a bounded Create/Impulse expansion instead.
     pipeline
-        .apply("read", Read.from(CountingSource.unbounded()).withMaxNumRecords(2))
+        .apply("read", Read.from(new ExhaustingUnboundedSource()))
         .apply("record", ParDo.of(new RecordFn()));
 
     KafkaStreamsTranslationContext context = KafkaStreamsTestRunner.translate(pipeline);
@@ -643,9 +726,13 @@ public class UnboundedReadTest {
     String readNode =
         context.getTopology().describe().subtopologies().stream()
             .flatMap(subtopology -> subtopology.nodes().stream())
-            .filter(node -> node.name().startsWith("read") && !node.name().endsWith("-source"))
+            .filter(
+                node ->
+                    node.name().startsWith("read")
+                        && !node.name().endsWith("-source")
+                        && !node.name().contains("Impulse"))
             .findFirst()
-            .orElseThrow(() -> new AssertionError("read processor not found"))
+            .orElseThrow(() -> new AssertionError("UnboundedReadProcessor node not found"))
             .name();
     context
         .getTopology()
