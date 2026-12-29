@@ -450,7 +450,7 @@ class BlobStorageIO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_paths(self, paths):
-    """Deletes the given Azure Blob Storage blobs from src to dest.
+    """Deletes the given Azure Blob Storage blobs.
     This can handle directory or file paths.
 
     Args:
@@ -459,9 +459,9 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      Dict mapping each deleted path to its exception, where the exception
+      is None if the operation succeeded or the relevant exception if the
+      operation failed.
     """
     directories, blobs = [], []
 
@@ -511,7 +511,7 @@ class BlobStorageIO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_files(self, paths):
-    """Deletes the given Azure Blob Storage blobs from src to dest.
+    """Deletes the given Azure Blob Storage blobs.
 
     Args:
       paths: list of Azure Blob Storage paths in the form
@@ -519,9 +519,9 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      List of tuples of (path, exception) in the same order as the paths
+      argument, where exception is None if the operation succeeded or the
+      relevant exception if the operation failed.
     """
     if not paths:
       return []

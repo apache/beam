@@ -149,5 +149,6 @@ class CopyRequest():
 
 class S3ClientError(Exception):
   def __init__(self, message=None, code=None):
+    super().__init__(message, code)
     self.message = message
     self.code = code

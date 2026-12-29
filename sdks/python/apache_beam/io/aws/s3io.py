@@ -335,7 +335,7 @@ class S3IO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_files(self, paths, max_batch_size=1000):
-    """Deletes the given S3 file object from src to dest.
+    """Deletes the given S3 file objects.
 
     Args:
       paths: List of S3 file paths in the form s3://<bucket>/<name>

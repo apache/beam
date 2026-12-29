@@ -455,14 +455,40 @@ class TestS3IO(unittest.TestCase):
 
   def test_delete_logs_client_error(self):
     file_name = self.TEST_DATA_PATH + 'delete_error_file'
-    error = messages.S3ClientError('Internal server error', 500)
+    # 403 is not retried, so the test does not wait on backoff sleeps.
+    error = messages.S3ClientError('Access denied', 403)
 
     with mock.patch.object(self.aws.client, 'delete', side_effect=error):
       with self.assertLogs(level='ERROR') as logs:
         with self.assertRaises(messages.S3ClientError):
           self.aws.delete(file_name)
 
-    self.assertIn('Internal server error', logs.output[0])
+    self.assertIn('Access denied', logs.output[0])
+
+  def test_downloader_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'download_error_file'
+    error = messages.S3ClientError('Access denied', 403)
+
+    with mock.patch.object(self.client,
+                           'get_object_metadata',
+                           side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          s3io.S3Downloader(self.client, file_name, buffer_size=1024)
+
+    self.assertIn('Access denied', logs.output[0])
+
+  def test_uploader_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'upload_error_file'
+    uploader = s3io.S3Uploader(self.client, file_name)
+    error = messages.S3ClientError('Access denied', 403)
+
+    with mock.patch.object(self.client, 'upload_part', side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          uploader._write_to_s3(b'data')
+
+    self.assertIn('Access denied', logs.output[0])
 
   def test_delete_files(self, *unused_args):
     file_name_pattern = self.TEST_DATA_PATH + 'delete_batch/%d'
