@@ -285,11 +285,30 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         np.array(0.5),
         np.array([]),
         np.array([[0.1, 0.2]]),
+        (),
+        [[0.1, 0.2]],
+        [0.1, None],
+        ['0.1', '0.2'],
+        [True, False],
+        [float('nan')],
     ]:
       with self.subTest(embedding=embedding):
         with self.assertRaisesRegex(ValueError, "'query_embedding' must hold"):
           yaml_enrichment._row_to_item(
               Row(query_embedding=embedding), 'query_embedding', [])
+
+  def test_valid_embedding_types(self):
+    for embedding in [
+        [0.5, 1],
+        (0.5, 1),
+        np.array([0.5, 1]),
+        [np.float32(0.5), np.int64(1)],
+    ]:
+      with self.subTest(embedding=embedding):
+        item = yaml_enrichment._row_to_item(
+            Row(query_embedding=embedding), 'query_embedding', [])
+        self.assertEqual(item.dense_embedding, [0.5, 1])
+        self.assertIsInstance(item.dense_embedding, list)
 
   def test_restriction_on_nested_field(self):
     self.config['metadata_restriction_template'] = "language = '{meta.lang}'"
@@ -317,6 +336,13 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         self.config['metadata_restriction_template'] = template
         with self.assertRaisesRegex(ValueError, error):
           self._expand(self._pipeline())
+
+  def test_unknown_input_fields_of_mixed_types(self):
+    # Called directly, since JSON would turn the integer key into a string.
+    with self.assertRaisesRegex(ValueError, 'Unknown keys'):
+      yaml_enrichment._parse_input_fields({
+          'embedding': 'e', 1: 'a', 'x': 'b'
+      }, ['e'])
 
   def test_existing_enrichment_data_field(self):
     self.rows = [Row(query_embedding=[0.1], enrichment_data='x')]

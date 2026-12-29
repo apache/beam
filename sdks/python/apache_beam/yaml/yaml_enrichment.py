@@ -15,7 +15,10 @@
 # limitations under the License.
 #
 
+import math
+import numbers
 import re
+import reprlib
 import string
 from dataclasses import dataclass
 from typing import Any
@@ -60,15 +63,22 @@ class _RowItem(EmbeddableItem):
   row: Any = None
 
 
+def _is_vector(value: Any) -> bool:
+  """Whether value is a non-empty list, tuple or 1D array of finite numbers."""
+  if isinstance(value, np.ndarray):
+    value = value.tolist()
+  return isinstance(value, (list, tuple)) and len(value) > 0 and all(
+      isinstance(x, numbers.Real) and not isinstance(x, bool) and
+      math.isfinite(x) for x in value)
+
+
 def _row_to_item(row, embedding_field: str, metadata_fields: list[str]):
   embedding = getattr(row, embedding_field)
-  if isinstance(embedding, np.ndarray) and embedding.ndim == 1:
-    embedding = embedding.tolist()
-  # Other iterables, such as str or set, could silently give a wrong vector.
-  if not isinstance(embedding, (list, tuple)) or not embedding:
+  # The handler calls float() on each element, which would accept strings.
+  if not _is_vector(embedding):
     raise ValueError(
-        f"Input field '{embedding_field}' must hold a non-empty list of "
-        f"numbers to be used as an embedding, got {type(embedding).__name__}.")
+        f"Input field '{embedding_field}' must hold a non-empty list of finite "
+        f"numbers to be used as an embedding, got {reprlib.repr(embedding)}.")
   return _RowItem(
       content=Content(),
       embedding=Embedding(dense_embedding=list(embedding)),
@@ -92,7 +102,7 @@ def _parse_input_fields(input_fields: Any,
     raise ValueError(
         "BigQueryVectorSearch requires 'input_fields' in handler_config, with "
         "'embedding' set to the input field that holds the query embedding.")
-  unknown = sorted(set(input_fields) - {'embedding', 'metadata'})
+  unknown = sorted(set(input_fields) - {'embedding', 'metadata'}, key=str)
   if unknown:
     raise ValueError(
         f"Unknown keys in input_fields: {unknown}. Supported keys are "
