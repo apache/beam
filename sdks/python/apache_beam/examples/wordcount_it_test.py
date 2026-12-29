@@ -30,6 +30,7 @@ from hamcrest.core.core.allof import all_of
 from apache_beam.examples import wordcount
 from apache_beam.internal.gcp import auth
 from apache_beam.io.filesystems import FileSystems
+from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.load_tests.load_test_metrics_utils import InfluxDBMetricsPublisherOptions
 from apache_beam.testing.load_tests.load_test_metrics_utils import MetricsReader
 from apache_beam.testing.pipeline_verifiers import FileChecksumMatcher
@@ -73,6 +74,7 @@ class WordCountIT(unittest.TestCase):
     # then restores FileSystems._pipeline_options and clears cached credentials
     # for subsequent tests in the same worker process.
     prev_fs_options = FileSystems._pipeline_options
+
     def _reset_auth_and_fs():
       FileSystems.set_options(prev_fs_options)
       with auth._Credentials._credentials_lock:
@@ -131,11 +133,8 @@ class WordCountIT(unittest.TestCase):
 
     # Set extra options to the pipeline for test purpose
     output_base = opts.pop('output', None) or test_pipeline.get_option('output')
-    test_output = '/'.join([
-        output_base,
-        str(int(time.time() * 1000)),
-        'results'
-    ])
+    test_output = '/'.join(
+        [output_base, str(int(time.time() * 1000)), 'results'])
     extra_opts['output'] = test_output
 
     test_input = test_pipeline.get_option('input')
@@ -154,6 +153,9 @@ class WordCountIT(unittest.TestCase):
     extra_opts['on_success_matcher'] = all_of(*pipeline_verifiers)
     extra_opts.update(opts)
 
+    pipeline_args = test_pipeline.get_full_options_as_args(**extra_opts)
+    FileSystems.set_options(PipelineOptions(pipeline_args))
+
     # Register clean up before pipeline execution
     self.addCleanup(delete_files, [test_output + '*'])
 
@@ -165,7 +167,7 @@ class WordCountIT(unittest.TestCase):
     # Get pipeline options from command argument: --test-pipeline-options,
     # and start pipeline job by calling pipeline main function.
     run_wordcount(
-        test_pipeline.get_full_options_as_args(**extra_opts),
+        pipeline_args,
         save_main_session=False,
     )
 
