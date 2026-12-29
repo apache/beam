@@ -204,10 +204,36 @@ class TestIAMPolicyComplianceChecker(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             iam.config_process()
 
-        # Verify the checked-in config.yml parses cleanly and excludes both runner SAs.
+        # Verify the checked-in config.yml parses cleanly and excludes all 4
+        # Terraform-managed service accounts outside users.yml.
         repo_cfg = Path(__file__).resolve().parent / "config.yml"
+        expected_repo_excluded = [
+            "beam-release-runner@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-test-runner@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com",
+            "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com",
+        ]
         with patch.object(iam, "CONFIG_FILE", str(repo_cfg)):
-            self.assertEqual(iam.config_process()["excluded_users"], self.excluded)
+            repo_config = iam.config_process()
+            self.assertEqual(
+                repo_config["excluded_users"], expected_repo_excluded
+            )
+
+        # Ensure none of the Terraform-managed excluded_users also appear in
+        # the checked-in users.yml (case-insensitively).
+        repo_users_path = (repo_cfg.parent / repo_config["users_file"]).resolve()
+        repo_users = yaml.safe_load(repo_users_path.read_text()) or []
+        repo_user_emails = {
+            entry["email"].strip().lower()
+            for entry in repo_users
+            if isinstance(entry, dict) and isinstance(entry.get("email"), str)
+        }
+        self.assertTrue(
+            repo_user_emails,
+            f"Expected at least one user email in {repo_users_path}",
+        )
+        for excluded_email in expected_repo_excluded:
+            self.assertNotIn(excluded_email.lower(), repo_user_emails)
 
 
 if __name__ == "__main__":
