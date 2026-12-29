@@ -37,6 +37,17 @@ EXPECTED_POLICY_NAMES = [
     "keep-most-recent-ci-image",
 ]
 
+# Directory prefixes keep a trailing "/"; top-level metrics packages omit it so
+# Artifact Registry matches gcr.io/apache-beam-testing/<package>:<tag>.
+EXPECTED_PACKAGE_NAME_PREFIXES = [
+    "beam-sdk/",
+    "beam-sdk-pr/",
+    "beam_portability/",
+    "beamgrafana",
+    "beammetricssyncjenkins",
+    "beammetricssyncgithub",
+]
+
 
 def _parse_bash_array(script_text, var_name):
     match = re.search(rf"^{var_name}=\(([^)]+)\)", script_text, re.MULTILINE)
@@ -107,7 +118,42 @@ class TestStaleDataflowPrebuiltImageCleaner(unittest.TestCase):
                 f"Policy {policy['name']} packageNamePrefixes diverged from {policies[0]['name']}",
             )
 
+        self.assertEqual(first, EXPECTED_PACKAGE_NAME_PREFIXES)
         self.assertEqual([p.rstrip("/") for p in first], self.public_repos)
+
+        by_name = {p["name"]: p for p in policies}
+        delete_rule = by_name["delete-stale-ci-images"]
+        self.assertEqual(delete_rule["action"], {"type": "Delete"})
+        self.assertEqual(
+            {
+                k: v
+                for k, v in delete_rule["condition"].items()
+                if k != "packageNamePrefixes"
+            },
+            {"tagState": "ANY", "olderThan": "42d"},
+        )
+
+        keep_latest = by_name["keep-latest-ci-images"]
+        self.assertEqual(keep_latest["action"], {"type": "Keep"})
+        self.assertEqual(
+            {
+                k: v
+                for k, v in keep_latest["condition"].items()
+                if k != "packageNamePrefixes"
+            },
+            {"tagState": "TAGGED", "tagPrefixes": ["latest"]},
+        )
+
+        keep_recent = by_name["keep-most-recent-ci-image"]
+        self.assertEqual(keep_recent["action"], {"type": "Keep"})
+        self.assertEqual(
+            {
+                k: v
+                for k, v in keep_recent["mostRecentVersions"].items()
+                if k != "packageNamePrefixes"
+            },
+            {"keepCount": 1},
+        )
 
     def test_invalid_arguments_fail_without_invoking_gcloud(self):
         invalid_cases = [
@@ -150,7 +196,14 @@ class TestStaleDataflowPrebuiltImageCleaner(unittest.TestCase):
                     for line in calls
                     if line.startswith("container images list --repository=")
                 ]
+                list_tags = [
+                    line.split(" ", 4)[3]
+                    for line in calls
+                    if line.startswith("container images list-tags ")
+                ]
                 self.assertEqual(listed, expected_repos)
+                self.assertEqual(list_tags, expected_repos)
+                self.assertEqual(len(calls), len(listed) + len(list_tags))
 
 
 if __name__ == "__main__":
