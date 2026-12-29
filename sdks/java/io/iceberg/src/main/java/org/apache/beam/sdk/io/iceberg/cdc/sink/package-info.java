@@ -209,24 +209,27 @@
  *
  * <h3>Compacting while the pipeline runs</h3>
  *
- * <p>A compaction can lose an equality delete that the sink commits while it's running, and the
- * deleted row comes back with no error. That's an Iceberg bug with an open fix (<a
- * href="https://github.com/apache/iceberg/pull/19586">Iceberg PR #19586</a>), and Spark's {@code
- * rewrite_data_files} can hit it with its default options. An older data file anywhere in the table
- * protects the delete. So run only one compaction at a time, across all engines, and give it a
- * filter that leaves out a partition. That partition must already have data when the compaction
- * starts, and nothing may remove or replace its files until the compaction ends. Spark's {@code
- * DELETE}, {@code UPDATE} and {@code MERGE} do replace files, because they're copy-on-write by
- * default.
+ * <p>Compacting a table while the sink writes to it can bring deleted rows back. If the sink
+ * commits an equality delete in the middle of a compaction, Iceberg may drop that delete when the
+ * compaction commits. You won't get an error. This is a bug in Iceberg, and there's an open fix for
+ * it (<a href="https://github.com/apache/iceberg/pull/19586">Iceberg PR #19586</a>). Until that's
+ * released, Spark's {@code rewrite_data_files} can hit the bug with its default options.
  *
- * <p>If you need to compact the whole table, or the table has no partitions, stop the pipeline
- * first. You could also set {@code use-starting-sequence-number} to {@code false}. Iceberg then
- * fails the compaction if a new delete could apply to the files it replaces, so expect more failed
- * runs while the sink commits.
+ * <p>Iceberg only drops the delete if the table has no older data file left. So give the compaction
+ * a filter that skips at least one partition with data already in it. Until the compaction is done,
+ * don't let anything remove or replace that partition's files. That includes Spark's {@code
+ * DELETE}, {@code UPDATE} and {@code MERGE}, which replace files by default. And run only one
+ * compaction at a time, whichever engine it's on, because two at once can each replace the files
+ * that the other one skipped.
  *
- * <p>A compaction can also leave behind equality deletes that no longer apply to any data file. The
- * {@code remove-dangling-deletes} option removes them afterwards, but that step can fail if the
- * sink commits while it runs.
+ * <p>If you want to compact the whole table, or it isn't partitioned, stop the pipeline first. Or
+ * you could set the compaction's {@code use-starting-sequence-number} option to {@code false}.
+ * Iceberg then refuses to commit the compaction if a new delete could apply to a file it's
+ * replacing. That's safe, but expect more compactions to fail while the sink is committing.
+ *
+ * <p>After a compaction, the table may still have equality deletes that don't apply to any data
+ * file anymore. You can clean them up with the {@code remove-dangling-deletes} option, though that
+ * step can fail if the sink commits while it's running.
  *
  * <h3>Partition-spec evolution mid-run</h3>
  *
@@ -236,13 +239,27 @@
  * corruption. If a window happens to still mix specs while carrying equality deletes, it commits
  * anyway, WARNs, and increments the {@code specMismatchedWindows} counter.
  *
- * <p>To change a table's spec, stop the pipeline, change the spec, rewrite every data file into the
- * new spec, then relaunch from the last committed change (snapshot summary key {@code
- * beam.cdc.max-committed-seq.<sink_id>}). Iceberg's Spark procedure {@code rewrite_data_files} can
- * do the rewrite, but only with its {@code rewrite-all} option. By default it leaves well-sized
- * old-spec files in place, and the relaunched sink's new-spec deletes can miss their rows. Don't
- * update the running pipeline in place: it keeps committing old-spec deletes while the rewrite
- * runs, and those can miss rows that have moved to the new spec.
+ * <p>To change a table's spec:
+ *
+ * <ol>
+ *   <li>Stop the pipeline. An in-place update won't do, because the sink would still be committing
+ *       during the rewrite. Its deletes use the old spec, and they can miss rows that have already
+ *       moved to the new one.
+ *   <li>Change the spec.
+ *   <li>Rewrite every data file into the new spec. You could use Spark's {@code
+ *       rewrite_data_files}, but turn on its {@code rewrite-all} option. Without it, files that are
+ *       already close to the target size stay in the old spec, and the new pipeline's deletes can
+ *       miss their rows.
+ *   <li>Relaunch from the last change that the sink committed. Its sequence number is in the
+ *       summary of the sink's latest snapshot, under {@code beam.cdc.max-committed-seq.<sink_id>}.
+ * </ol>
+ *
+ * <p>If the sink has already logged a WARN about mixed specs, some deletes may have missed their
+ * rows. The sink won't replay them, because it counts their window as committed. So stop the
+ * pipeline and roll the table back to the last snapshot whose files all use the old spec. You can
+ * check that with the {@code spec_id} column of Iceberg's {@code files} metadata table. Rolling
+ * back also undoes anything other writers have committed since then. Then do steps 3 and 4, but
+ * relaunch from the last change in the snapshot that you rolled back to.
  *
  * <h2>Partitioning</h2>
  *
