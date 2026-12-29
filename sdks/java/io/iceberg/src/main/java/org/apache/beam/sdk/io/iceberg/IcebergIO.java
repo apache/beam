@@ -204,14 +204,13 @@ import org.joda.time.Duration;
  * <h3>Replacing data</h3>
  *
  * <p>By default, Beam appends rows. For bounded input, set {@code mode} to {@code overwrite} to
- * replace all rows in each destination table. An empty input will simply clear the table. With a table
- * template, Beam only replaces tables that receive rows.
+ * replace all rows in each destination table. An empty input will simply clear the table. With a
+ * table template, Beam only replaces tables that receive rows.
  *
  * <p>Use {@code overwrite-partitions} to replace just the partitions represented by the input data.
- * For example, if
- * you partition by day and send rows for Monday, include all the rows you want to keep for Monday.
- * Other days stay unchanged. The table must be partitioned and all live data files must use its
- * current partition spec. An empty input will NOT replace any partitions.
+ * For example, if you partition by day and send rows for Monday, include all the rows you want to
+ * keep for Monday. Other days stay unchanged. The table must be partitioned and all live data files
+ * must use its current partition spec. An empty input will NOT replace any partitions.
  *
  * <h3>Creating Tables</h3>
  *
