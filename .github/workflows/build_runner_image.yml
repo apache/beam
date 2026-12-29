@@ -252,8 +252,8 @@ jobs:
           --state merged \
           --base master \
           --author "app/github-actions" \
-          --search 'in:title "[CI] Bump ARC test runner pools to @sha256:"' \
-          --limit 20 \
+          --search 'sort:created-desc in:title "Bump ARC test runner pools"' \
+          --limit 50 \
           --json number,headRefName,isCrossRepository \
           > "${RUNNER_TEMP}/merged_prs.json"
 
