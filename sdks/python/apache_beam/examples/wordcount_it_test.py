@@ -29,6 +29,7 @@ from hamcrest.core.core.allof import all_of
 
 from apache_beam.examples import wordcount
 from apache_beam.internal.gcp import auth
+from apache_beam.io.filesystems import FileSystems
 from apache_beam.testing.load_tests.load_test_metrics_utils import InfluxDBMetricsPublisherOptions
 from apache_beam.testing.load_tests.load_test_metrics_utils import MetricsReader
 from apache_beam.testing.pipeline_verifiers import FileChecksumMatcher
@@ -56,39 +57,54 @@ class WordCountIT(unittest.TestCase):
   def test_wordcount_impersonation_it(self):
     """Tests impersonation on dataflow.
 
-    For testing impersonation, we use three ingredients:
-    - a principal to impersonate
-    - a dataflow service account that only that principal is
+    For testing impersonation, we use three ingredients (provisioned in
+    infra/iam/impersonation_test.tf):
+    - a least-privilege principal to impersonate (tagged `impersonatable`)
+    - a dataflow worker service account that only that principal is
       allowed to launch jobs as
-    - a temp root that only the above two accounts have access to
+    - an isolated temp/staging/output bucket that only the above two
+      accounts have access to
 
-    Jenkins and Dataflow workers both run as GCE default service account.
-    So we remove that account from all the above.
+    The CI test runner service account has no direct access to the worker
+    account or isolated bucket and must impersonate the test principal.
     """
+    # Register cleanup before _run_wordcount_it so LIFO doCleanups() runs
+    # delete_files() while impersonated FileSystems options are still active,
+    # then restores FileSystems._pipeline_options and clears cached credentials
+    # for subsequent tests in the same worker process.
+    prev_fs_options = FileSystems._pipeline_options
+    def _reset_auth_and_fs():
+      FileSystems.set_options(prev_fs_options)
+      with auth._Credentials._credentials_lock:
+        auth._Credentials._credentials_init = False
+        auth._Credentials._credentials = None
+
+    self.addCleanup(_reset_auth_and_fs)
+
     # Credentials need to be reset or this test will fail and credentials
     # from a previous test will be used.
     with auth._Credentials._credentials_lock:
       auth._Credentials._credentials_init = False
-    try:
-      ACCOUNT_TO_IMPERSONATE = (
-          'beam-impersonation-test@apache-'
-          'beam-testing.iam.gserviceaccount.com')
-      RUNNER_ACCOUNT = (
-          'beam-impersonation-worker@'
-          'apache-beam-testing.iam.gserviceaccount.com')
-      TEMP_DIR = 'gs://apache-beam-testing-impersonation-test/temp-it'
-      STAGING_LOCATION = 'gs://apache-beam-testing-impersonation-test/staging-it'
-      extra_options = {
-          'impersonate_service_account': ACCOUNT_TO_IMPERSONATE,
-          'service_account_email': RUNNER_ACCOUNT,
-          'temp_location': TEMP_DIR,
-          'staging_location': STAGING_LOCATION
-      }
-      self._run_wordcount_it(wordcount.run, **extra_options)
-    finally:
-      # Reset credentials for future tests.
-      with auth._Credentials._credentials_lock:
-        auth._Credentials._credentials_init = False
+      auth._Credentials._credentials = None
+
+    ACCOUNT_TO_IMPERSONATE = (
+        'beam-impersonation-test@apache-'
+        'beam-testing.iam.gserviceaccount.com')
+    RUNNER_ACCOUNT = (
+        'beam-impersonation-worker@'
+        'apache-beam-testing.iam.gserviceaccount.com')
+    TEMP_DIR = 'gs://apache-beam-testing-impersonation-test/temp-it'
+    STAGING_LOCATION = (
+        'gs://apache-beam-testing-impersonation-test/staging-it')
+    OUTPUT_DIR = 'gs://apache-beam-testing-impersonation-test/output-it'
+    extra_options = {
+        'impersonate_service_account': ACCOUNT_TO_IMPERSONATE,
+        'service_account_email': RUNNER_ACCOUNT,
+        'temp_location': TEMP_DIR,
+        'staging_location': STAGING_LOCATION,
+        'output': OUTPUT_DIR,
+    }
+    self._run_wordcount_it(wordcount.run, **extra_options)
 
   @pytest.mark.it_validatescontainer
   def test_wordcount_it_with_prebuilt_sdk_container_local_docker(self):
@@ -114,8 +130,9 @@ class WordCountIT(unittest.TestCase):
       pytest.skip('prebuild_sdk_container_engine not supported on ARM')
 
     # Set extra options to the pipeline for test purpose
+    output_base = opts.pop('output', None) or test_pipeline.get_option('output')
     test_output = '/'.join([
-        test_pipeline.get_option('output'),
+        output_base,
         str(int(time.time() * 1000)),
         'results'
     ])

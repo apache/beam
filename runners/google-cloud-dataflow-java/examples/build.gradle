@@ -41,12 +41,14 @@ def dockerJavaImageName = project(':runners:google-cloud-dataflow-java').ext.doc
 // If -PuseExecutableStage is set, the use_executable_stage_bundle_execution wil be enabled.
 def fnapiExperiments = project.hasProperty('useExecutableStage') ? 'beam_fn_api_use_deprecated_read,use_executable_stage_bundle_execution' : "beam_fn_api,beam_fn_api_use_deprecated_read"
 
-// For testing impersonation, we use three ingredients:
-//  - a principal to impersonate
-//  - a dataflow service account that only that principal is allowed to launch jobs as
-//  - a temp root that only the above two accounts have access to
+// For testing impersonation, we use three ingredients (provisioned in
+// infra/iam/impersonation_test.tf):
+//  - a least-privilege principal to impersonate (tagged `impersonatable`)
+//  - a Dataflow worker service account that only that principal can act as
+//  - an isolated temp root accessible only to the above two accounts
 //
-// Jenkins and Dataflow workers both run as GCE default service account. So we remove that account from all the above.
+// The CI test runner service account has no direct access to the worker
+// account or temp bucket and must impersonate the test principal.
 def impersonateServiceAccount = project.findProperty('gcpImpersonateServiceAccount') ?: 'beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com'
 def dataflowWorkerImpersonationServiceAccount = project.findProperty('dataflowWorkerImpersonationServiceAccount') ?:
         "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com"
