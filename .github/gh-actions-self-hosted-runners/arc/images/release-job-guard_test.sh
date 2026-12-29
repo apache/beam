@@ -91,7 +91,9 @@ expect_deny_env() {
 ALLOWLISTED_WORKFLOWS=(
   "beam_IODatastoresCredentialsRotation.yml"
   "beam_MetricsCredentialsRotation.yml"
+  "beam_Publish_BeamMetrics.yml"
   "beam_Publish_Beam_SDK_Snapshots.yml"
+  "beam_Publish_Docker_Snapshots.yml"
   "beam_Release_NightlySnapshot.yml"
   "beam_Release_Python_NightlySnapshot.yml"
   "build_release_candidate.yml"
@@ -250,7 +252,7 @@ for wf in "${GRADLE_RELEASE_WORKFLOWS[@]}"; do
     "apache/beam/.github/workflows/${wf}@refs/heads/master"
 done
 
-# Positive cases: all 11 allowlisted workflows x 3 allowed events on refs/heads/master
+# Positive cases: all allowlisted workflows x 3 allowed events on refs/heads/master
 for wf in "${ALLOWLISTED_WORKFLOWS[@]}"; do
   for ev in workflow_dispatch push schedule; do
     expect_allow "${wf} on ${ev} @ master" \

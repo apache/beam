@@ -67,9 +67,5 @@ python3 generate_roles.py
 
 This will update the `beam_roles` directory with the new role definitions. You do not need any GCP permissions to run this script, as it only generates local files.
 
-To apply the changes to the GCP project, ensure you have a owner role in the GCP project, go to the main `infra/iam` directory and run the following Terraform commands:
-
-```bash
-terraform plan
-terraform apply
-```
+To apply the changes to the GCP project, open a Pull Request for review and then follow the
+manual Terraform procedure in [Applying Changes](../README.md#applying-changes) once merged.

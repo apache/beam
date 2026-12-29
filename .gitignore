@@ -151,6 +151,8 @@ playground/cloudfunction.zip
 **/.terraform/
 **/*.tfstate
 **/*.tfstate.*
+**/tfplan
+**/*.tfplan
 
 # Ignore Katas auto-generated files
 **/*-remote-info.yaml
