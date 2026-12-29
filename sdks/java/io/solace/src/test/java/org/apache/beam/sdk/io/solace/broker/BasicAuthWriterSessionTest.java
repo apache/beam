@@ -20,10 +20,13 @@ package org.apache.beam.sdk.io.solace.broker;
 import static org.apache.beam.sdk.io.solace.broker.SessionService.DEFAULT_VPN_NAME;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.cloud.RetryHelper.RetryHelperException;
 import com.solacesystems.jcsmp.JCSMPFactory;
 import com.solacesystems.jcsmp.JCSMPProperties;
 import com.solacesystems.jcsmp.JCSMPSession;
@@ -204,5 +207,101 @@ public class BasicAuthWriterSessionTest {
     assertNotSame(firstProducer, secondProducer);
     assertEquals(2, sessionsCreated.get());
     assertFalse(secondProducer.isClosed());
+  }
+
+  @Test
+  public void testCloseAlwaysClosesJcsmpSessionWhenProducerCloseThrows() {
+    AtomicInteger sessionsCreated = new AtomicInteger();
+    AtomicInteger sessionCloseCalls = new AtomicInteger();
+    AtomicBoolean sessionCloseThrows = new AtomicBoolean(false);
+
+    JcsmpSessionService service =
+        new JcsmpSessionService() {
+          private final JCSMPProperties props = new JCSMPProperties();
+
+          @Override
+          JCSMPProperties jcsmpProperties() {
+            return props;
+          }
+
+          @Override
+          Queue queue() {
+            return null;
+          }
+
+          @Override
+          public boolean equals(Object other) {
+            return this == other;
+          }
+
+          @Override
+          public int hashCode() {
+            return System.identityHashCode(this);
+          }
+
+          @Override
+          JCSMPSession createWriteSessionObject(SolaceIO.SubmissionMode mode) {
+            sessionsCreated.incrementAndGet();
+            AtomicBoolean sessionClosed = new AtomicBoolean(false);
+            return (JCSMPSession)
+                Proxy.newProxyInstance(
+                    JCSMPSession.class.getClassLoader(),
+                    new Class<?>[] {JCSMPSession.class},
+                    (proxy, method, args) -> {
+                      switch (method.getName()) {
+                        case "connect":
+                          return null;
+                        case "closeSession":
+                          sessionClosed.set(true);
+                          sessionCloseCalls.incrementAndGet();
+                          if (sessionCloseThrows.get()) {
+                            throw new IllegalStateException("session close failed");
+                          }
+                          return null;
+                        case "isClosed":
+                          return sessionClosed.get();
+                        case "getMessageProducer":
+                          return Proxy.newProxyInstance(
+                              XMLMessageProducer.class.getClassLoader(),
+                              new Class<?>[] {XMLMessageProducer.class},
+                              (pProxy, pMethod, pArgs) -> {
+                                switch (pMethod.getName()) {
+                                  case "isClosed":
+                                    return false;
+                                  case "close":
+                                    throw new IllegalStateException("producer close failed");
+                                  default:
+                                    throw new UnsupportedOperationException(pMethod.getName());
+                                }
+                              });
+                        default:
+                          throw new UnsupportedOperationException(method.getName());
+                      }
+                    });
+          }
+        };
+
+    service.getInitializedProducer(SolaceIO.SubmissionMode.HIGHER_THROUGHPUT);
+    RetryHelperException thrown = assertThrows(RetryHelperException.class, service::close);
+    Throwable cause = thrown.getCause();
+    assertNotNull(cause);
+    assertTrue(cause instanceof IllegalStateException);
+    assertEquals("producer close failed", cause.getMessage());
+    assertEquals(0, cause.getSuppressed().length);
+    assertEquals(1, sessionCloseCalls.get());
+
+    // References must have been cleared even when close() threw, and both close failures propagate
+    // with the secondary failure attached as suppressed.
+    sessionCloseThrows.set(true);
+    service.getInitializedProducer(SolaceIO.SubmissionMode.HIGHER_THROUGHPUT);
+    assertEquals(2, sessionsCreated.get());
+    RetryHelperException thrownBoth = assertThrows(RetryHelperException.class, service::close);
+    Throwable bothCause = thrownBoth.getCause();
+    assertNotNull(bothCause);
+    assertTrue(bothCause instanceof IllegalStateException);
+    assertEquals("producer close failed", bothCause.getMessage());
+    assertEquals(1, bothCause.getSuppressed().length);
+    assertEquals("session close failed", bothCause.getSuppressed()[0].getMessage());
+    assertEquals(2, sessionCloseCalls.get());
   }
 }

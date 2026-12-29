@@ -77,18 +77,48 @@ public abstract class JcsmpSessionService extends SessionService {
         this::closeSessionResources, ImmutableSet.of(IOException.class));
   }
 
-  private synchronized int closeSessionResources() throws IOException {
-    if (messageProducer != null) {
-      messageProducer.close();
-      messageProducer = null;
+  private synchronized int closeSessionResources() {
+    @Nullable Throwable failure = null;
+    MessageProducer producer = messageProducer;
+    messageProducer = null;
+    if (producer != null) {
+      try {
+        producer.close();
+      } catch (RuntimeException | Error e) {
+        failure = e;
+      }
     }
-    if (messageReceiver != null) {
-      messageReceiver.close();
-      messageReceiver = null;
+    MessageReceiver receiver = messageReceiver;
+    messageReceiver = null;
+    if (receiver != null) {
+      try {
+        receiver.close();
+      } catch (RuntimeException | Error e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
     }
-    if (jcsmpSession != null) {
-      checkStateNotNull(jcsmpSession).closeSession();
-      jcsmpSession = null;
+    JCSMPSession session = jcsmpSession;
+    jcsmpSession = null;
+    if (session != null) {
+      try {
+        session.closeSession();
+      } catch (RuntimeException | Error e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure instanceof RuntimeException) {
+      throw (RuntimeException) failure;
+    }
+    if (failure instanceof Error) {
+      throw (Error) failure;
     }
     return 0;
   }
