@@ -168,13 +168,69 @@ class SdkContainerBuilderTest(unittest.TestCase):
     mock_cloudbuild_client = unittest.mock.create_autospec(
         cloud_build.CloudBuildClient, instance=True)
     with unittest.mock.patch('apache_beam.io.gcp.gcsio.create_storage_client',
+                             autospec=True,
                              return_value=mock_storage_client):
       with unittest.mock.patch(
           'google.cloud.devtools.cloudbuild_v1.services.cloud_build.'
           'CloudBuildClient',
+          autospec=True,
           return_value=mock_cloudbuild_client):
         builder = sdk_container_builder._SdkContainerImageCloudBuilder(options)
     return builder, mock_cloudbuild_client, mock_storage_client
+
+  @unittest.skipIf(
+      cloudbuild_v1 is None, 'GCP Cloud Build dependencies are not installed')
+  def test_cloud_builder_client_auth_wiring(self):
+    mock_creds = unittest.mock.MagicMock()
+    mock_storage_client = unittest.mock.create_autospec(
+        storage.Client, instance=True)
+    mock_cloudbuild_client = unittest.mock.create_autospec(
+        cloud_build.CloudBuildClient, instance=True)
+
+    auth_options = pipeline_options.PipelineOptions([
+        '--project=test-project',
+        '--temp_location=gs://test-bucket/temp',
+    ])
+    with unittest.mock.patch.object(sdk_container_builder,
+                                    'get_service_credentials',
+                                    autospec=True,
+                                    return_value=mock_creds) as mock_get_creds:
+      with unittest.mock.patch(
+          'apache_beam.io.gcp.gcsio.create_storage_client',
+          autospec=True,
+          return_value=mock_storage_client) as mock_create_storage:
+        with unittest.mock.patch(
+            'google.cloud.devtools.cloudbuild_v1.services.cloud_build.'
+            'CloudBuildClient',
+            autospec=True,
+            return_value=mock_cloudbuild_client) as mock_cb_cls:
+          sdk_container_builder._SdkContainerImageCloudBuilder(auth_options)
+    mock_get_creds.assert_called_once_with(auth_options)
+    mock_create_storage.assert_called_once_with(auth_options, True)
+    mock_cb_cls.assert_called_once_with(credentials=mock_creds)
+
+    no_auth_options = pipeline_options.PipelineOptions([
+        '--project=test-project',
+        '--temp_location=gs://test-bucket/temp',
+        '--no_auth',
+    ])
+    with unittest.mock.patch.object(sdk_container_builder,
+                                    'get_service_credentials',
+                                    autospec=True,
+                                    return_value=mock_creds) as mock_get_creds:
+      with unittest.mock.patch(
+          'apache_beam.io.gcp.gcsio.create_storage_client',
+          autospec=True,
+          return_value=mock_storage_client) as mock_create_storage:
+        with unittest.mock.patch(
+            'google.cloud.devtools.cloudbuild_v1.services.cloud_build.'
+            'CloudBuildClient',
+            autospec=True,
+            return_value=mock_cloudbuild_client) as mock_cb_cls:
+          sdk_container_builder._SdkContainerImageCloudBuilder(no_auth_options)
+    mock_get_creds.assert_not_called()
+    mock_create_storage.assert_called_once_with(no_auth_options, False)
+    mock_cb_cls.assert_called_once_with(credentials=None)
 
   @unittest.skipIf(
       cloudbuild_v1 is None, 'GCP Cloud Build dependencies are not installed')
@@ -229,92 +285,104 @@ class SdkContainerBuilderTest(unittest.TestCase):
     image_name = 'us.gcr.io/test-project/prebuilt/beam_python_prebuilt_sdk:t123'
     uploaded = {}
 
-    def record_upload(local_file_path, gcs_location):
-      uploaded['gcs_location'] = gcs_location
+    builder, mock_cloudbuild_client, mock_storage_client = (
+        self._make_cloud_builder(
+            '--docker_registry_push_url=us.gcr.io/test-project/prebuilt'))
+
+    def populate_dependencies():
+      with open(os.path.join(builder._temp_src_dir, 'Dockerfile'), 'w') as f:
+        f.write('FROM apache/beam_python3.11_sdk:latest\n')
+      with open(os.path.join(builder._temp_src_dir, 'artifact.whl'), 'wb') as f:
+        f.write(b'wheel-bytes')
+
+    def record_upload(local_file_path):
       with tarfile.open(local_file_path, 'r:gz') as tar:
         uploaded['names'] = set(tar.getnames())
         dockerfile = tar.extractfile('source/Dockerfile')
         self.assertIsNotNone(dockerfile)
         uploaded['dockerfile'] = dockerfile.read().decode('utf-8')
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-      with open(os.path.join(temp_dir, 'Dockerfile'), 'w') as f:
-        f.write('FROM apache/beam_python3.11_sdk:latest\n')
-      with open(os.path.join(temp_dir, 'artifact.whl'), 'wb') as f:
-        f.write(b'wheel-bytes')
+    mock_bucket = unittest.mock.create_autospec(storage.Bucket, instance=True)
+    mock_blob = unittest.mock.create_autospec(storage.Blob, instance=True)
+    mock_blob.upload_from_filename.side_effect = record_upload
+    mock_bucket.get_blob.return_value = mock_blob
+    mock_storage_client.get_bucket.return_value = mock_bucket
 
-      builder, mock_cloudbuild_client, _ = self._make_cloud_builder()
-      builder._temp_src_dir = temp_dir
-      mock_cloudbuild_client.create_build.return_value = (
-          self._make_cloud_build_operation(
-              'build-123',
-              'https://console.cloud.google.com/cloud-build/builds/build-123'))
-      mock_cloudbuild_client.get_build.side_effect = [
-          cloud_build_types.Build(status=cloud_build_types.Build.Status.QUEUED),
-          cloud_build_types.Build(
-              status=cloud_build_types.Build.Status.WORKING),
-          cloud_build_types.Build(
-              status=cloud_build_types.Build.Status.SUCCESS),
-      ]
+    mock_cloudbuild_client.create_build.return_value = (
+        self._make_cloud_build_operation(
+            'build-123',
+            'https://console.cloud.google.com/cloud-build/builds/build-123'))
+    mock_cloudbuild_client.get_build.side_effect = [
+        cloud_build_types.Build(status=cloud_build_types.Build.Status.QUEUED),
+        cloud_build_types.Build(status=cloud_build_types.Build.Status.PENDING),
+        cloud_build_types.Build(status=cloud_build_types.Build.Status.WORKING),
+        cloud_build_types.Build(status=cloud_build_types.Build.Status.SUCCESS),
+    ]
 
-      with unittest.mock.patch.object(builder,
-                                      '_upload_to_gcs',
-                                      side_effect=record_upload) as mock_upload:
+    with unittest.mock.patch.object(builder,
+                                    '_prepare_dependencies',
+                                    side_effect=populate_dependencies):
+      with unittest.mock.patch.object(sdk_container_builder.uuid,
+                                      'uuid4',
+                                      return_value='t123'):
         with unittest.mock.patch.object(sdk_container_builder.time,
                                         'sleep') as mock_sleep:
-          builder._invoke_docker_build_and_push(image_name)
+          returned_image = builder._build()
 
-      mock_upload.assert_called_once()
-      self.assertEqual(
-          uploaded['gcs_location'], 'gs://test-bucket/temp/source-t123.tgz')
-      self.assertIn('source/Dockerfile', uploaded['names'])
-      self.assertIn('source/artifact.whl', uploaded['names'])
-      self.assertEqual(
-          uploaded['dockerfile'], 'FROM apache/beam_python3.11_sdk:latest\n')
+    self.assertEqual(returned_image, image_name)
+    mock_storage_client.get_bucket.assert_called_once_with('test-bucket')
+    mock_bucket.get_blob.assert_called_once_with('temp/source-t123.tgz')
+    mock_blob.upload_from_filename.assert_called_once()
+    self.assertIn('source/Dockerfile', uploaded['names'])
+    self.assertIn('source/artifact.whl', uploaded['names'])
+    self.assertEqual(
+        uploaded['dockerfile'], 'FROM apache/beam_python3.11_sdk:latest\n')
 
-      mock_cloudbuild_client.create_build.assert_called_once()
-      req = mock_cloudbuild_client.create_build.call_args[0][0]
-      self.assertIsInstance(req, cloud_build_types.CreateBuildRequest)
-      self.assertEqual(req.project_id, 'test-project')
-      self.assertEqual(req.build.source.storage_source.bucket, 'test-bucket')
-      self.assertEqual(
-          req.build.source.storage_source.object_, 'temp/source-t123.tgz')
-      self.assertEqual(req.build.timeout, datetime.timedelta(seconds=7200))
-      self.assertEqual(len(req.build.steps), 1)
-      step = req.build.steps[0]
-      self.assertEqual(step.name, 'quay.io/buildah/stable:latest')
-      self.assertEqual(step.entrypoint, 'sh')
-      self.assertEqual(step.dir, 'source')
-      self.assertEqual(
-          list(step.args),
-          [
-              '-c',
-              f'buildah bud --storage-driver=vfs -t {image_name} . && '
-              f'buildah push --storage-driver=vfs {image_name} '
-              f'docker://{image_name}',
-          ])
+    mock_cloudbuild_client.create_build.assert_called_once()
+    req = mock_cloudbuild_client.create_build.call_args[0][0]
+    self.assertIsInstance(req, cloud_build_types.CreateBuildRequest)
+    self.assertEqual(req.project_id, 'test-project')
+    self.assertEqual(req.build.source.storage_source.bucket, 'test-bucket')
+    self.assertEqual(
+        req.build.source.storage_source.object_, 'temp/source-t123.tgz')
+    self.assertEqual(req.build.timeout, datetime.timedelta(seconds=7200))
+    self.assertEqual(len(req.build.steps), 1)
+    step = req.build.steps[0]
+    self.assertEqual(step.name, 'quay.io/buildah/stable:latest')
+    self.assertEqual(step.entrypoint, 'sh')
+    self.assertEqual(step.dir, 'source')
+    self.assertEqual(
+        list(step.args),
+        [
+            '-c',
+            f'buildah bud --storage-driver=vfs -t {image_name} . && '
+            f'buildah push --storage-driver=vfs {image_name} '
+            f'docker://{image_name}',
+        ])
 
-      # Verify proto-plus serialization and JSON wire field names.
-      self.assertTrue(cloud_build_types.CreateBuildRequest.serialize(req))
-      wire = json.loads(cloud_build_types.CreateBuildRequest.to_json(req))
-      self.assertEqual(wire['projectId'], 'test-project')
-      self.assertEqual(wire['build']['timeout'], '7200s')
-      self.assertEqual(
-          wire['build']['source']['storageSource']['bucket'], 'test-bucket')
-      self.assertEqual(
-          wire['build']['source']['storageSource']['object'],
-          'temp/source-t123.tgz')
+    # Verify proto-plus serialization and JSON wire field names.
+    self.assertTrue(cloud_build_types.CreateBuildRequest.serialize(req))
+    wire = json.loads(cloud_build_types.CreateBuildRequest.to_json(req))
+    self.assertEqual(wire['projectId'], 'test-project')
+    self.assertEqual(wire['build']['timeout'], '7200s')
+    self.assertEqual(
+        wire['build']['source']['storageSource']['bucket'], 'test-bucket')
+    self.assertEqual(
+        wire['build']['source']['storageSource']['object'],
+        'temp/source-t123.tgz')
 
-      expected_get_req = cloud_build_types.GetBuildRequest(
-          id='build-123', project_id='test-project')
-      self.assertEqual(mock_cloudbuild_client.get_build.call_count, 3)
-      for call in mock_cloudbuild_client.get_build.call_args_list:
-        get_req = call.kwargs.get(
-            'request', call.args[0] if call.args else None)
-        self.assertEqual(get_req, expected_get_req)
-      self.assertEqual(
-          mock_sleep.call_args_list,
-          [unittest.mock.call(10), unittest.mock.call(10)])
+    expected_get_req = cloud_build_types.GetBuildRequest(
+        id='build-123', project_id='test-project')
+    self.assertEqual(mock_cloudbuild_client.get_build.call_count, 4)
+    for call in mock_cloudbuild_client.get_build.call_args_list:
+      get_req = call.kwargs.get('request', call.args[0] if call.args else None)
+      self.assertEqual(get_req, expected_get_req)
+    self.assertEqual(
+        mock_sleep.call_args_list, [
+            unittest.mock.call(10),
+            unittest.mock.call(10),
+            unittest.mock.call(10)
+        ])
 
   @unittest.skipIf(
       cloudbuild_v1 is None, 'GCP Cloud Build dependencies are not installed')
@@ -399,6 +467,10 @@ class SdkContainerBuilderTest(unittest.TestCase):
       mock_storage_client.get_bucket.side_effect = exc
       with self.assertRaises(IOError):
         builder._upload_to_gcs('/tmp/source.tgz', 'gs://my-bucket/x.tgz')
+
+    mock_storage_client.get_bucket.side_effect = RuntimeError('boom')
+    with self.assertRaisesRegex(RuntimeError, 'boom'):
+      builder._upload_to_gcs('/tmp/source.tgz', 'gs://my-bucket/x.tgz')
 
 
 if __name__ == '__main__':

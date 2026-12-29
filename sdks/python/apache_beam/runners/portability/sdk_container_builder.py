@@ -236,7 +236,7 @@ class _SdkContainerImageCloudBuilder(SdkContainerImageBuilder):
         tarball_path)
 
     container_image_tag = container_image_name.split(':')[-1]
-    gcs_location = os.path.join(
+    gcs_location = posixpath.join(
         temp_location, '%s-%s.tgz' % (SOURCE_FOLDER, container_image_tag))
     self._upload_to_gcs(tarball_path, gcs_location)
 
