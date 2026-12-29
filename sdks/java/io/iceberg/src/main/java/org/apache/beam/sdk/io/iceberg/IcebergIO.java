@@ -33,7 +33,10 @@ import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
 import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.DefaultTrigger;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
@@ -772,14 +775,33 @@ public class IcebergIO {
         Preconditions.checkArgument(
             getTableCacheRefreshInterval() == null,
             "Overwrite does not support a table cache refresh interval.");
+        String operationId = UUID.randomUUID().toString();
+        String filter = Preconditions.checkNotNull(getOverwriteFilter());
+        // Block overwrite operation until filter syntax has been validated
+        PCollection<String> validatedTarget =
+            input
+                .getPipeline()
+                .apply(
+                    "Seed overwrite filter validation",
+                    Create.of(
+                        IcebergUtils.tableIdentifierToString(
+                            Preconditions.checkNotNull(getTableIdentifier()))))
+                .apply(
+                    "Validate overwrite filter",
+                    ParDo.of(
+                        new OverwriteFilesToTable.ValidateFilter(
+                            getCatalogConfig(), filter, getValidateFromSnapshot(), operationId)));
+        input =
+            input
+                .apply("Wait for overwrite filter validation", Wait.on(validatedTarget))
+                .setRowSchema(input.getSchema());
         committer =
             new OverwriteFilesToTable(
                 getCatalogConfig(),
-                IcebergUtils.tableIdentifierToString(
-                    Preconditions.checkNotNull(getTableIdentifier())),
-                Preconditions.checkNotNull(getOverwriteFilter()),
+                validatedTarget,
+                filter,
                 getValidateFromSnapshot(),
-                UUID.randomUUID().toString());
+                operationId);
       } else {
         committer = new AppendFilesToTables(getCatalogConfig(), UUID.randomUUID().toString());
       }

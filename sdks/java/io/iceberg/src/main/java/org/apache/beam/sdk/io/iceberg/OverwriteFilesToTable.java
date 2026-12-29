@@ -29,7 +29,6 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Distribution;
 import org.apache.beam.sdk.metrics.Metrics;
-import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -65,19 +64,19 @@ class OverwriteFilesToTable
       Metrics.distribution(RecordWriter.class, "committedDataFileRecordCount");
 
   private final IcebergCatalogConfig catalogConfig;
-  private final String tableIdentifier;
+  private final transient PCollection<String> validatedTarget;
   private final String filter;
   private final @Nullable Long fromSnapshotId;
   private final String operationId;
 
   OverwriteFilesToTable(
       IcebergCatalogConfig catalogConfig,
-      String tableIdentifier,
+      PCollection<String> validatedTarget,
       String filter,
       @Nullable Long fromSnapshotId,
       String operationId) {
     this.catalogConfig = catalogConfig;
-    this.tableIdentifier = tableIdentifier;
+    this.validatedTarget = validatedTarget;
     this.filter = filter;
     this.fromSnapshotId = fromSnapshotId;
     this.operationId = operationId;
@@ -87,10 +86,8 @@ class OverwriteFilesToTable
   public PCollection<KV<String, SnapshotInfo>> expand(PCollection<FileWriteResult> input) {
     PCollectionView<Iterable<FileWriteResult>> files =
         input.apply("Wait for all replacement files", View.asIterable());
-    // The seed runs even when there are no replacement files, which still requires a delete.
-    return input
-        .getPipeline()
-        .apply("Seed overwrite target", Create.of(tableIdentifier))
+    // Validation seeds the commit even for empty replacements, which still require a delete.
+    return validatedTarget
         .apply(
             "Commit overwrite",
             ParDo.of(
@@ -119,6 +116,36 @@ class OverwriteFilesToTable
                     })
                 .withSideInputs(files))
         .setCoder(KvCoder.of(StringUtf8Coder.of(), SnapshotInfo.getCoder()));
+  }
+
+  static class ValidateFilter extends DoFn<String, String> {
+    private final IcebergCatalogConfig catalogConfig;
+    private final String filter;
+    private final @Nullable Long fromSnapshotId;
+    private final String operationId;
+
+    ValidateFilter(
+        IcebergCatalogConfig catalogConfig,
+        String filter,
+        @Nullable Long fromSnapshotId,
+        String operationId) {
+      this.catalogConfig = catalogConfig;
+      this.filter = filter;
+      this.fromSnapshotId = fromSnapshotId;
+      this.operationId = operationId;
+    }
+
+    @ProcessElement
+    public void processElement(@Element String identifier, OutputReceiver<String> output) {
+      Table table =
+          catalogConfig.catalog().loadTable(IcebergUtils.parseTableIdentifier(identifier));
+      // Recovery must still work if the filter's columns changed after a successful commit.
+      if (findCommitted(table, fromSnapshotId, operationId) == null) {
+        Expression expression = FilterUtils.convert(filter, table.schema());
+        Binder.bind(table.schema().asStruct(), expression, true);
+      }
+      output.output(identifier);
+    }
   }
 
   /**

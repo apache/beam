@@ -41,12 +41,19 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import java.io.Closeable;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.beam.runners.core.metrics.DistributionData;
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.sdk.Pipeline;
@@ -59,6 +66,7 @@ import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestStream;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.PTransform;
+import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.transforms.windowing.AfterPane;
@@ -255,12 +263,72 @@ public class IcebergIOOverwriteTest {
       assertMissingTableIsNotCreated(Collections.emptyList());
     }
 
+    @Test
+    public void rejectsInvalidFilterForNonEmptyReplacement() throws Exception {
+      assertInvalidFilterDoesNotWrite(
+          initialTable(),
+          Collections.singletonList(Row.withSchema(ROW_SCHEMA).addValues(10L, "a").build()),
+          "id = 'not-a-long'",
+          "not-a-long");
+    }
+
+    @Test
+    public void rejectsInvalidFilterForEmptyReplacement() throws Exception {
+      Table table = initialTable();
+      for (String filter : Arrays.asList("missing IS NULL", "id = 'not-a-long'")) {
+        assertInvalidFilterDoesNotWrite(
+            table,
+            Collections.emptyList(),
+            filter,
+            filter.startsWith("missing") ? "MISSING" : "not-a-long");
+      }
+    }
+
+    private void assertInvalidFilterDoesNotWrite(
+        Table table, List<Row> rows, String filter, String diagnostic) throws Exception {
+      long baseline = table.currentSnapshot().snapshotId();
+      Set<Path> originalDataFiles = physicalDataFiles();
+      assertEquals(3, originalDataFiles.size());
+      for (boolean sideInputCache : Arrays.asList(false, true)) {
+        Pipeline pipeline = Pipeline.create();
+        pipeline
+            .apply(Create.of(rows).withRowSchema(ROW_SCHEMA))
+            .apply(replacementWrite(baseline, sideInputCache, filter));
+
+        RuntimeException failure =
+            assertThrows(RuntimeException.class, () -> pipeline.run().waitUntilFinish());
+
+        assertTrue(
+            Throwables.getCausalChain(failure).stream()
+                .map(Throwable::getMessage)
+                .anyMatch(message -> message != null && message.contains(diagnostic)));
+        table.refresh();
+        assertEquals(baseline, table.currentSnapshot().snapshotId());
+        assertEquals(1, Iterables.size(table.snapshots()));
+        assertRows(table, record(1L, "a"), record(2L, "b"), record(3L, "c"));
+        assertEquals(originalDataFiles, physicalDataFiles());
+      }
+    }
+
+    private Set<Path> physicalDataFiles() throws IOException {
+      try (Stream<Path> paths = Files.walk(Paths.get(URI.create(warehouse.location)))) {
+        return paths
+            .filter(Files::isRegularFile)
+            .filter(path -> path.getFileName().toString().endsWith(".parquet"))
+            .collect(Collectors.toSet());
+      }
+    }
+
     private void assertMissingTableIsNotCreated(List<Row> rows) {
       SupportsNamespaces namespaces = (SupportsNamespaces) warehouse.catalog;
       assertFalse(namespaces.namespaceExists(TABLE_ID.namespace()));
       for (boolean sideInputCache : Arrays.asList(false, true)) {
+        Pipeline pipeline = Pipeline.create();
+        pipeline
+            .apply(Create.of(rows).withRowSchema(ROW_SCHEMA))
+            .apply(replacementWrite(123L, sideInputCache, FILTER));
         RuntimeException failure =
-            assertThrows(RuntimeException.class, () -> runReplacement(rows, 123L, sideInputCache));
+            assertThrows(RuntimeException.class, () -> pipeline.run().waitUntilFinish());
         assertTrue(
             Throwables.getCausalChain(failure).stream()
                 .anyMatch(NoSuchTableException.class::isInstance));
@@ -273,7 +341,8 @@ public class IcebergIOOverwriteTest {
       runReplacement(rows, baseline, false);
     }
 
-    private void runReplacement(List<Row> rows, long baseline, boolean sideInputCache) {
+    private IcebergIO.WriteRows replacementWrite(
+        long baseline, boolean sideInputCache, String filter) {
       IcebergCatalogConfig catalog =
           IcebergCatalogConfig.builder()
               .setCatalogProperties(
@@ -287,7 +356,7 @@ public class IcebergIOOverwriteTest {
           IcebergIO.writeRows(catalog)
               .to(TABLE_ID)
               .withDistributionMode(distributionMode)
-              .overwriteByFilter(FILTER);
+              .overwriteByFilter(filter);
       if (validate) {
         write = write.withValidateFromSnapshot(baseline);
       }
@@ -297,6 +366,12 @@ public class IcebergIOOverwriteTest {
       if (sideInputCache) {
         write = write.withSideInputTableCache();
       }
+      return write;
+    }
+
+    private void runReplacement(List<Row> rows, long baseline, boolean sideInputCache) {
+      IcebergIO.WriteRows write = replacementWrite(baseline, sideInputCache, FILTER);
+      IcebergCatalogConfig catalog = write.getCatalogConfig();
       Pipeline pipeline = Pipeline.create();
       IcebergWriteResult result =
           pipeline.apply(Create.of(rows).withRowSchema(ROW_SCHEMA)).apply(write);
@@ -1152,7 +1227,25 @@ public class IcebergIOOverwriteTest {
       assertFiles(first, second, untouched);
     }
 
+    @Test
+    public void pipelineRetryRecoversSnapshotAfterFilterColumnIsRenamed() throws IOException {
+      DataFile replacement = file(table.spec(), "a", 3);
+      Snapshot committed = commit("pipeline", replacement);
+      table.updateSchema().renameColumn("category", "renamed_category").commit();
+      assertNull(table.schema().findField("category"));
+
+      runPipeline(ImmutableList.of(), committed.snapshotId());
+
+      assertEquals(committed.snapshotId(), table.currentSnapshot().snapshotId());
+      assertFiles(replacement, untouched);
+      assertEquals(2, Iterables.size(table.snapshots()));
+    }
+
     private void runPipeline(List<FileWriteResult> files) {
+      runPipeline(files, null);
+    }
+
+    private void runPipeline(List<FileWriteResult> files, @Nullable Long recoveredSnapshotId) {
       IcebergCatalogConfig config =
           IcebergCatalogConfig.builder()
               .setCatalogName("overwrite-test")
@@ -1162,17 +1255,23 @@ public class IcebergIOOverwriteTest {
                       "warehouse", warehouse.location))
               .build();
       Pipeline pipeline = Pipeline.create();
+      PCollection<String> validatedTarget =
+          pipeline
+              .apply("Overwrite target", Create.of(IcebergUtils.tableIdentifierToString(TABLE_ID)))
+              .apply(
+                  "Validate overwrite filter",
+                  ParDo.of(
+                      new OverwriteFilesToTable.ValidateFilter(
+                          config, FILTER, baseline, "pipeline")));
       PCollection<KV<String, SnapshotInfo>> output =
           pipeline
               .apply(Create.of(files).withType(TypeDescriptor.of(FileWriteResult.class)))
               .apply(
-                  new OverwriteFilesToTable(
-                      config,
-                      IcebergUtils.tableIdentifierToString(TABLE_ID),
-                      FILTER,
-                      baseline,
-                      "pipeline"));
-      String expectedOperation = files.isEmpty() ? "delete" : "overwrite";
+                  new OverwriteFilesToTable(config, validatedTarget, FILTER, baseline, "pipeline"));
+      String expectedOperation =
+          recoveredSnapshotId != null
+              ? table.snapshot(recoveredSnapshotId).operation()
+              : files.isEmpty() ? "delete" : "overwrite";
       PAssert.that(output.apply(Reify.timestamps()))
           .satisfies(
               snapshots -> {
@@ -1183,6 +1282,9 @@ public class IcebergIOOverwriteTest {
                 assertNull(result.getValue().getTableIdentifierString());
                 assertEquals(IcebergUtils.tableIdentifierToString(TABLE_ID), result.getKey());
                 assertEquals(expectedOperation, result.getValue().getOperation());
+                if (recoveredSnapshotId != null) {
+                  assertEquals(recoveredSnapshotId.longValue(), result.getValue().getSnapshotId());
+                }
                 assertEquals(
                     "pipeline",
                     result.getValue().getSummary().get(OverwriteFilesToTable.OPERATION_ID));
