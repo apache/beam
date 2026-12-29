@@ -45,6 +45,7 @@ buildscript {
  */
 class RunnerPoolValidator {
   static final Set<String> RELEASE_POOL_ALLOWED_WORKFLOWS = [
+    'beam_Publish_BeamMetrics.yml',
     'beam_Publish_Docker_Snapshots.yml',
     'beam_Release_NightlySnapshot.yml',
     'beam_Release_Python_NightlySnapshot.yml',
