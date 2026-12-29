@@ -60,7 +60,6 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.construction.TransformUpgrader;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
-import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotUpdate;
@@ -70,7 +69,6 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.events.CreateSnapshotEvent;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -124,15 +122,6 @@ public class IcebergUtils {
       update.validateWith(ancestors -> branchHead(table, branch) != null);
     }
     update.commit();
-  }
-
-  static Snapshot committedSnapshot(Table table, AppendFiles append, @Nullable String branch) {
-    // Another writer may have advanced the branch before commit() returned.
-    Object event = append.updateEvent();
-    if (event instanceof CreateSnapshotEvent) {
-      return checkStateNotNull(table.snapshot(((CreateSnapshotEvent) event).snapshotId()));
-    }
-    return checkStateNotNull(branchHead(table, branch));
   }
 
   private static final Map<Schema.TypeName, Type> BEAM_TYPES_TO_ICEBERG_TYPES =

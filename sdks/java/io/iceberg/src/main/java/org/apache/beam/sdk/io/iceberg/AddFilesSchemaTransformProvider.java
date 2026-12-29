@@ -366,16 +366,16 @@ public class AddFilesSchemaTransformProvider extends TypedSchemaTransformProvide
 
       AddFiles addFiles =
           new AddFiles(
-                  configuration.getIcebergCatalog(),
-                  configuration.getTable(),
-                  configuration.getLocationPrefix(),
-                  configuration.getPartitionFields(),
-                  configuration.getSortFields(),
-                  configuration.getTableProperties(),
-                  configuration.getManifestFileSize(),
-                  frequency != null ? Duration.standardSeconds(frequency) : null,
-                  configuration.getSchemaEvolution())
-              .withBranch(configuration.getBranch());
+              configuration.getIcebergCatalog(),
+              configuration.getTable(),
+              configuration.getLocationPrefix(),
+              configuration.getPartitionFields(),
+              configuration.getSortFields(),
+              configuration.getTableProperties(),
+              configuration.getManifestFileSize(),
+              frequency != null ? Duration.standardSeconds(frequency) : null,
+              configuration.getSchemaEvolution());
+      addFiles.withBranch(configuration.getBranch());
 
       String pathPattern = configuration.getPathPattern();
       if (pathPattern != null) {

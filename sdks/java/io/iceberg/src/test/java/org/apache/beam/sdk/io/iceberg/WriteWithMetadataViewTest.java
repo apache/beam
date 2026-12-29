@@ -92,10 +92,6 @@ public class WriteWithMetadataViewTest implements Serializable {
     TableCache.invalidateAll();
   }
 
-  private RecordWriterManager.Config writerConfig() {
-    return new RecordWriterManager.Config(catalogConfig, null, null);
-  }
-
   private Catalog getCatalog() {
     return CatalogUtil.loadCatalog(
         CatalogUtil.ICEBERG_CATALOG_HADOOP,
@@ -133,7 +129,7 @@ public class WriteWithMetadataViewTest implements Serializable {
     WriteUngroupedRowsToFiles.Result result =
         input.apply(
             new WriteUngroupedRowsToFiles(
-                writerConfig(), dynamicDestinations, 1024L * 1024L, metadataView));
+                catalogConfig, dynamicDestinations, "prefix", 1024L * 1024L, null, metadataView));
 
     PCollection<String> tables =
         result
@@ -181,7 +177,7 @@ public class WriteWithMetadataViewTest implements Serializable {
     PCollection<FileWriteResult> writtenFiles =
         input.apply(
             new WriteGroupedRowsToFiles(
-                writerConfig(), dynamicDestinations, 1024L * 1024L, metadataView));
+                catalogConfig, dynamicDestinations, "prefix", 1024L * 1024L, null, metadataView));
 
     PCollection<String> tables =
         writtenFiles.apply(
@@ -220,7 +216,7 @@ public class WriteWithMetadataViewTest implements Serializable {
     PCollection<FileWriteResult> writtenFiles =
         input.apply(
             new WriteDirectRowsToFiles(
-                writerConfig(), dynamicDestinations, 1024L * 1024L, metadataView));
+                catalogConfig, dynamicDestinations, "prefix", 1024L * 1024L, null, metadataView));
 
     PCollection<String> tables =
         writtenFiles.apply(
@@ -265,7 +261,8 @@ public class WriteWithMetadataViewTest implements Serializable {
 
     PCollection<FileWriteResult> writtenFiles =
         input.apply(
-            new WritePartitionedRowsToFiles(writerConfig(), dynamicDestinations, metadataView));
+            new WritePartitionedRowsToFiles(
+                catalogConfig, dynamicDestinations, "prefix", null, metadataView));
 
     PCollection<String> tables =
         writtenFiles.apply(
@@ -303,7 +300,8 @@ public class WriteWithMetadataViewTest implements Serializable {
                 .withCoder(KvCoder.of(StringUtf8Coder.of(), RowCoder.of(BEAM_SCHEMA))));
 
     input.apply(
-        new WriteToDestinations(writerConfig(), dynamicDestinations, null, null, metadataView));
+        new WriteToDestinations(
+            catalogConfig, dynamicDestinations, null, null, null, metadataView));
 
     pipeline.run();
 
@@ -341,7 +339,7 @@ public class WriteWithMetadataViewTest implements Serializable {
             new AssignDestinationsAndPartitions(dynamicDestinations, catalogConfig, metadataView));
 
     assigned.apply(
-        new WriteToPartitions(writerConfig(), dynamicDestinations, null, false, metadataView));
+        new WriteToPartitions(catalogConfig, dynamicDestinations, null, false, null, metadataView));
 
     pipeline.run();
 
@@ -383,7 +381,7 @@ public class WriteWithMetadataViewTest implements Serializable {
     WriteUngroupedRowsToFiles.Result result =
         input.apply(
             new WriteUngroupedRowsToFiles(
-                writerConfig(), dynamicDestinations, 1024L * 1024L, metadataView));
+                catalogConfig, dynamicDestinations, "prefix", 1024L * 1024L, null, metadataView));
 
     PCollection<String> tables =
         result

@@ -41,6 +41,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.util.PropertyUtil;
@@ -222,7 +223,12 @@ final class CommitSchemaUnion {
       Attempt<T> once) {
     @Nullable BackOff backoff = null;
     for (int attempt = 1; ; attempt++) {
-      @Nullable Table table = AddFiles.loadTable(catalog, tableId, branch);
+      @Nullable Table table;
+      try {
+        table = AddFiles.loadTable(catalog, tableId, branch);
+      } catch (NoSuchTableException e) {
+        table = null;
+      }
       try {
         return once.run(table);
       } catch (CommitFailedException | AlreadyExistsException e) {

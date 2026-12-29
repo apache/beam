@@ -23,7 +23,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import java.io.Serializable;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -142,20 +141,24 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   OrderedCommitFn(
       IcebergCatalogConfig catalogConfig,
-      CdcWriteConfig config,
+      String sinkId,
       String runId,
+      Map<String, String> snapshotProperties,
+      long heartbeatMillis,
       Clock clock,
-      boolean streaming) {
+      boolean streaming,
+      @Nullable String branch) {
+    this.branch = branch;
     this.catalogConfig = catalogConfig;
-    this.sinkId = config.getSinkId();
-    this.branch = config.getBranch();
+    this.sinkId = sinkId;
     this.runId = runId;
-    this.snapshotProperties = firstNonNull(config.getSnapshotProperties(), Collections.emptyMap());
-    this.heartbeatMillis = streaming ? firstNonNull(config.getTokenHeartbeatMillis(), 0L) : 0L;
+    this.snapshotProperties = snapshotProperties;
+    this.heartbeatMillis = heartbeatMillis;
     this.clock = clock;
     this.streaming = streaming;
     this.token =
-        new CommitToken(config, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry);
+        new CommitToken(
+            sinkId, runId, metrics.tokenParseFailures, metrics.suspectedTokenExpiry, branch);
     this.pendingSpec = StateSpecs.bag(CommitDeltas.windowedCommitCoder());
   }
 
@@ -397,7 +400,8 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
 
   /**
    * Pairs a just-committed window with the snapshot carrying its token, records its metrics, and
-   * returns its {@link SnapshotInfo}. Another writer may have advanced the branch since our commit.
+   * returns its {@link SnapshotInfo}. We match by token because there could be concurrent foreign
+   * writers that overwrite {@code currentSnapshot()}.
    */
   private SnapshotInfo identifyCommitted(
       Table table, String dest, WindowedCommit wc, CommitSummary summary) {

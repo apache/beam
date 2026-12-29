@@ -216,13 +216,9 @@ public class AddFilesTest {
     table.newFastAppend().toBranch("audit").set("beam.add-files-commit-id", "audit-only").commit();
     table.newFastAppend().toBranch("audit").commit();
 
-    AddFiles.CommitManifestFilesDoFn commit =
-        new AddFiles.CommitManifestFilesDoFn(catalogConfig, "audit");
-    assertTrue(commit.shouldSkip(table, "audit-only", 0L));
-    table.newFastAppend().toBranch("audit").set("beam.add-files-commit-id", "latest").commit();
-    assertTrue(commit.shouldSkip(table, "latest", null));
-    assertTrue(commit.shouldSkip(table, "latest", table.snapshot("audit").timestampMillis()));
-    assertFalse(commit.shouldSkip(table, "main-only", 0L));
+    Snapshot audit = table.snapshot("audit");
+    assertTrue(AddFiles.CommitManifestFilesDoFn.shouldSkip(table, audit, "audit-only", 0L));
+    assertFalse(AddFiles.CommitManifestFilesDoFn.shouldSkip(table, audit, "main-only", 0L));
   }
 
   @Test
@@ -1948,13 +1944,7 @@ public class AddFilesTest {
             .apply(
                 ParDo.of(
                         new AddFiles.ConvertToDataFile(
-                            catalogConfig,
-                            false,
-                            null,
-                            new CommitSchemaUnion.Settings(
-                                config,
-                                config.incompatibleSchemaHandlingFor(PCollection.IsBounded.BOUNDED),
-                                new CommitSchemaUnion.NewTableSettings(null, null, null))))
+                            catalogConfig, false, null, null, null, null, config, null))
                     .withOutputTags(
                         AddFiles.ConvertToDataFile.DATA_FILES,
                         TupleTagList.of(AddFiles.ConvertToDataFile.ERRORS)));

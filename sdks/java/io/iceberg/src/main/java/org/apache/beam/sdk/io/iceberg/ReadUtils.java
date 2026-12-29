@@ -229,10 +229,8 @@ public class ReadUtils {
     // incremental append scan can only be configured with an *exclusive* starting snapshot,
     // so we need to provide this snapshot's parent id.
     if (fromSnapshot != null) {
-      Snapshot snapshot =
-          checkArgumentNotNull(
-              table.snapshot(fromSnapshot), "Starting snapshot %s no longer exists", fromSnapshot);
-      fromSnapshot = snapshot.parentId();
+      Snapshot snapshot = table.snapshot(fromSnapshot);
+      fromSnapshot = snapshot != null ? snapshot.parentId() : null;
     }
 
     // if snapshot is still null, the scan will default to the oldest snapshot, i.e. EARLIEST
@@ -254,18 +252,17 @@ public class ReadUtils {
         && (toTimestamp == null || !hasPassed(toTimestamp))) {
       return false;
     }
-    @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
-    if (head == null) {
-      return true;
-    }
     @Nullable Long fromTimestamp = scanConfig.getFromTimestamp();
-    if (fromTimestamp == null && toTimestamp == null) {
-      return false;
+    @Nullable Snapshot first;
+    if (fromTimestamp != null) {
+      first = firstSnapshotAtOrAfter(table, scanConfig, fromTimestamp);
+    } else {
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, scanConfig.getBranch());
+      if (head == null || toTimestamp == null) {
+        return head == null;
+      }
+      first = SnapshotUtil.oldestAncestorOf(table, head.snapshotId());
     }
-    @Nullable Snapshot first =
-        fromTimestamp != null
-            ? firstSnapshotAtOrAfter(table, scanConfig, fromTimestamp)
-            : SnapshotUtil.oldestAncestorOf(table, head.snapshotId());
     return first == null || (toTimestamp != null && first.timestampMillis() > toTimestamp);
   }
 

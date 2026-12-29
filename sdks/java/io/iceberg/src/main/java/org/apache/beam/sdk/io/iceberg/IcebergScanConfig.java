@@ -526,28 +526,24 @@ public abstract class IcebergScanConfig implements Serializable {
       @Nullable Long fromSnapshotId = ReadUtils.getFromSnapshotInclusive(table, this);
       @Nullable Long toSnapshotId = ReadUtils.getToSnapshot(table, this);
       if (fromSnapshotId != null) {
-        Snapshot start =
-            checkArgumentNotNull(
-                table.snapshot(fromSnapshotId),
-                error("configured starting snapshot does not exist: '%s'"),
-                fromSnapshotId);
-        if (getFromSnapshotInclusive() != null && toTimestamp != null) {
-          checkArgument(
-              start.timestampMillis() <= toTimestamp,
-              error("'from_snapshot' was committed after 'to_timestamp'"));
-        }
+        checkArgumentNotNull(
+            table.snapshot(fromSnapshotId),
+            error("configured starting snapshot does not exist: '%s'"),
+            fromSnapshotId);
       }
       if (toSnapshotId != null) {
-        Snapshot end =
-            checkArgumentNotNull(
-                table.snapshot(toSnapshotId),
-                error("configured end snapshot does not exist: '%s'"),
-                toSnapshotId);
-        if (getToSnapshot() != null && fromTimestamp != null) {
-          checkArgument(
-              end.timestampMillis() >= fromTimestamp,
-              error("'to_snapshot' was committed before 'from_timestamp'"));
-        }
+        checkArgumentNotNull(
+            table.snapshot(toSnapshotId),
+            error("configured end snapshot does not exist: '%s'"),
+            toSnapshotId);
+      }
+      if (getBranch() != null) {
+        checkArgument(
+            getFromSnapshotInclusive() == null || toTimestamp == null || toSnapshotId != null,
+            error("'from_snapshot' was committed after 'to_timestamp'"));
+        checkArgument(
+            getToSnapshot() == null || fromTimestamp == null || fromSnapshotId != null,
+            error("'to_snapshot' was committed before 'from_timestamp'"));
       }
       if (fromSnapshotId != null && toSnapshotId != null) {
         checkArgument(

@@ -523,6 +523,7 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
               checkStateNotNull(getTableIdentifier()), input.getSchema(), config);
     }
 
+    boolean unbounded = input.isBounded() == PCollection.IsBounded.UNBOUNDED;
     @Nullable Duration allowedLateness = getAllowedLateness();
 
     String runId = UUID.randomUUID().toString();
@@ -555,7 +556,15 @@ public abstract class WriteCdcRows extends PTransform<PCollection<Row>, IcebergW
 
     // Commit stage: ordered, idempotent commit
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        written.apply("CommitDeltas", new CommitDeltas(getCatalogConfig(), config, runId));
+        written.apply(
+            "CommitDeltas",
+            new CommitDeltas(
+                getCatalogConfig(),
+                getSinkId(),
+                config.getSnapshotProperties(),
+                unbounded ? config.getTokenHeartbeatMillis() : null,
+                runId,
+                getBranch()));
 
     return IcebergWriteResult.cdc(
         input.getPipeline(), snapshots, windowed.getDeadLetterRows(), failedRows);

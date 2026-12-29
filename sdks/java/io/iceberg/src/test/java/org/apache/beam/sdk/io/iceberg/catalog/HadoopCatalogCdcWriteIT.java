@@ -99,13 +99,24 @@ public class HadoopCatalogCdcWriteIT extends IcebergCdcWriteBaseIT {
         .apply(Managed.write(Managed.ICEBERG).withConfig(auditConfig(id)));
     p.run().waitUntilFinish();
 
+    table.refresh();
+    long parent = checkStateNotNull(table.snapshot("audit")).snapshotId();
     String path = writeDataFile(table, 4, "audit", "imported").location();
     Schema fileSchema = Schema.builder().addStringField("file").build();
     TestPipeline addFiles = restartPipeline();
-    addFiles
-        .apply(
-            Create.of(Row.withSchema(fileSchema).addValue(path).build()).withRowSchema(fileSchema))
-        .apply(Managed.write(Managed.ICEBERG_ADD_FILES).withConfig(auditConfig(id)));
+    PCollection<Row> snapshots =
+        addFiles
+            .apply(
+                Create.of(Row.withSchema(fileSchema).addValue(path).build())
+                    .withRowSchema(fileSchema))
+            .apply(Managed.write(Managed.ICEBERG_ADD_FILES).withConfig(auditConfig(id)))
+            .get("snapshots");
+    PAssert.thatSingleton(snapshots)
+        .satisfies(
+            snapshot -> {
+              assertEquals(Long.valueOf(parent), snapshot.getInt64("parent_id"));
+              return null;
+            });
     addFiles.run().waitUntilFinish();
 
     TestPipeline read = restartPipeline();

@@ -89,7 +89,7 @@
 ## I/Os
 
 * Support for X source added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
-* (Java/Python/YAML) IcebergIO can read from and write to an existing branch with the `branch` option, including CDC and AddFiles. <!-- no-issue-link: Branch support has no linked issue yet. -->
+* (Java/Python/YAML) IcebergIO can read from and write to an existing branch with the `branch` option, including CDC and AddFiles ([#42390](https://github.com/apache/beam/pull/42390)).
 * (Python) The S3 filesystem client now appends `apache-beam/<version>` to its boto3 user agent ([#39573](https://github.com/apache/beam/issues/39573)).
 
 ## Improvements

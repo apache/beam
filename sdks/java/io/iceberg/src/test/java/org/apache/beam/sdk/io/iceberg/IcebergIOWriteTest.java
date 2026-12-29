@@ -26,6 +26,7 @@ import static org.apache.beam.sdk.values.TypeDescriptors.strings;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
@@ -158,6 +159,28 @@ public class IcebergIOWriteTest implements Serializable {
     return write;
   }
 
+  private IcebergWriteResult appendToAuditBranch(TableIdentifier tableId) {
+    IcebergCatalogConfig catalog =
+        IcebergCatalogConfig.builder()
+            .setCatalogProperties(
+                ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
+            .build();
+    return testPipeline
+        .apply(Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+        .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
+        .apply(writeTransform(catalog, tableId).withBranch("audit"));
+  }
+
+  @Test
+  public void testBranchAppendDoesNotCreateAMissingTable() {
+    TableIdentifier tableId = TableIdentifier.of("default", "missing_table");
+    appendToAuditBranch(tableId);
+    RuntimeException error =
+        assertThrows(RuntimeException.class, () -> testPipeline.run().waitUntilFinish());
+    assertThat(error.getMessage(), Matchers.containsString(tableId.toString()));
+    assertFalse(warehouse.catalog.tableExists(tableId));
+  }
+
   @Test
   public void testAppendToBranch() throws Exception {
     TableIdentifier tableId = TableIdentifier.of("default", "branch_test");
@@ -167,17 +190,8 @@ public class IcebergIOWriteTest implements Serializable {
     table.manageSnapshots().createBranch("audit", base).commit();
     table.newFastAppend().commit();
     long main = table.currentSnapshot().snapshotId();
-    IcebergCatalogConfig catalog =
-        IcebergCatalogConfig.builder()
-            .setCatalogProperties(
-                ImmutableMap.of("type", "hadoop", "warehouse", warehouse.location))
-            .build();
 
-    IcebergWriteResult result =
-        testPipeline
-            .apply(Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
-            .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA))
-            .apply(writeTransform(catalog, tableId).withBranch("audit"));
+    IcebergWriteResult result = appendToAuditBranch(tableId);
     PAssert.thatSingleton(result.getSnapshots().apply(Values.create()))
         .satisfies(
             snapshot -> {

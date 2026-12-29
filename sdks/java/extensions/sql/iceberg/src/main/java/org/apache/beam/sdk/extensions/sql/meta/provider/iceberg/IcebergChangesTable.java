@@ -64,7 +64,9 @@ class IcebergChangesTable extends SchemaBaseBeamTable {
   private static final String STARTING_STRATEGY = "starting_strategy";
   private static final Map<String, String> OWNED_OPTIONS =
       ImmutableMap.<String, String>builder()
-          .putAll(IcebergTable.READ_OWNED_OPTIONS)
+          .putAll(IcebergTable.TABLE_OPTIONS)
+          .putAll(ManagedOptions.owned("the query selects the columns", "keep", "drop"))
+          .putAll(ManagedOptions.owned("WHERE filters the rows", "filter"))
           .putAll(
               ManagedOptions.owned(
                   "CHANGES' arguments set the range",

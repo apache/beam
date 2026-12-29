@@ -257,8 +257,7 @@ public class IcebergSchemaTransformTranslationTest {
     Pipeline p = Pipeline.create();
     String identifier = "default.table_" + Long.toString(UUID.randomUUID().hashCode(), 16);
     Table table = warehouse.createTable(TableIdentifier.parse(identifier), TestFixtures.SCHEMA);
-    table.newFastAppend().commit();
-    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    table.manageSnapshots().createBranch("audit").commit();
 
     Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
     properties.put("warehouse", warehouse.location);
@@ -341,7 +340,7 @@ public class IcebergSchemaTransformTranslationTest {
                 table.schema(),
                 Collections.singletonList(record(1L, "keep", 123L))))
         .commit();
-    table.manageSnapshots().createBranch("audit", table.currentSnapshot().snapshotId()).commit();
+    table.manageSnapshots().createBranch("audit").commit();
 
     Map<String, String> properties = new HashMap<>(CATALOG_PROPERTIES);
     properties.put("warehouse", warehouse.location);

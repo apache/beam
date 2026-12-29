@@ -69,20 +69,46 @@ class WriteUngroupedRowsToFiles
   private static final TupleTag<KV<ShardedKey<String>, Row>> SPILLED_ROWS_TAG =
       new TupleTag<KV<ShardedKey<String>, Row>>("spilledRows") {};
 
+  private final String filePrefix;
   private final DynamicDestinations dynamicDestinations;
-  private final RecordWriterManager.Config config;
+  private final IcebergCatalogConfig catalogConfig;
   private final long maxBytesPerFile;
+  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable String branch;
 
   WriteUngroupedRowsToFiles(
-      RecordWriterManager.Config config,
+      IcebergCatalogConfig catalogConfig,
       DynamicDestinations dynamicDestinations,
+      String filePrefix,
       long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.config = config;
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteUngroupedRowsToFiles(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      String filePrefix,
+      long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
+    this.catalogConfig = catalogConfig;
     this.dynamicDestinations = dynamicDestinations;
+    this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
+    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   @Override
@@ -91,11 +117,14 @@ class WriteUngroupedRowsToFiles
     ParDo.MultiOutput<KV<String, Row>, FileWriteResult> parDo =
         ParDo.of(
                 new WriteUngroupedRowsToFilesDoFn(
-                    config,
+                    catalogConfig,
                     dynamicDestinations,
+                    filePrefix,
                     DEFAULT_MAX_WRITERS_PER_BUNDLE,
                     maxBytesPerFile,
-                    metadataView))
+                    writeProperties,
+                    metadataView,
+                    branch))
             .withOutputTags(
                 WRITTEN_FILES_TAG,
                 TupleTagList.of(ImmutableList.of(WRITTEN_ROWS_TAG, SPILLED_ROWS_TAG)));
@@ -192,30 +221,65 @@ class WriteUngroupedRowsToFiles
 
     // When we spill records, shard the output keys to prevent hotspots.
     private static final int SPILLED_RECORD_SHARDING_FACTOR = 10;
+    private final String filename;
     private final int maxWritersPerBundle;
     private final long maxFileSize;
     private final DynamicDestinations dynamicDestinations;
-    private final RecordWriterManager.Config config;
+    private final IcebergCatalogConfig catalogConfig;
+    private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+    private final @Nullable String branch;
     private transient @Nullable RecordWriterManager recordWriterManager;
     private int spilledShardNumber;
 
     public WriteUngroupedRowsToFilesDoFn(
-        RecordWriterManager.Config config,
+        IcebergCatalogConfig catalogConfig,
         DynamicDestinations dynamicDestinations,
+        String filename,
         int maximumWritersPerBundle,
         long maxFileSize,
-        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.config = config;
+        @Nullable Map<String, String> writeProperties) {
+      this(
+          catalogConfig,
+          dynamicDestinations,
+          filename,
+          maximumWritersPerBundle,
+          maxFileSize,
+          writeProperties,
+          null,
+          null);
+    }
+
+    public WriteUngroupedRowsToFilesDoFn(
+        IcebergCatalogConfig catalogConfig,
+        DynamicDestinations dynamicDestinations,
+        String filename,
+        int maximumWritersPerBundle,
+        long maxFileSize,
+        @Nullable Map<String, String> writeProperties,
+        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+        @Nullable String branch) {
+      this.catalogConfig = catalogConfig;
       this.dynamicDestinations = dynamicDestinations;
+      this.filename = filename;
       this.maxWritersPerBundle = maximumWritersPerBundle;
       this.maxFileSize = maxFileSize;
+      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
+      this.branch = branch;
     }
 
     @StartBundle
     public void startBundle() {
-      recordWriterManager = new RecordWriterManager(config, maxFileSize, maxWritersPerBundle, null);
+      recordWriterManager =
+          new RecordWriterManager(
+              catalogConfig,
+              filename,
+              maxFileSize,
+              maxWritersPerBundle,
+              writeProperties,
+              null,
+              branch);
       this.spilledShardNumber = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
     }
 

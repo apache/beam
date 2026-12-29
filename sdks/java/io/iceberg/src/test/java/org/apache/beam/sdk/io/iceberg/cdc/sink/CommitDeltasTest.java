@@ -157,10 +157,6 @@ public class CommitDeltasTest {
     CommitDeltas.onFireForTest = null;
   }
 
-  private static CdcWriteConfig config(String sinkId) {
-    return CdcWriteConfig.builder().setSinkId(sinkId).build();
-  }
-
   private IcebergCatalogConfig catalogConfig() {
     return CdcSinkTestUtils.catalogConfig(tmp.getRoot());
   }
@@ -880,10 +876,8 @@ public class CommitDeltasTest {
     CommitDeltas.preCommitHookForTest =
         () -> table.manageSnapshots().removeBranch("audit").commit();
     ShardDeltaFiles files = stage(tt, 10L, 10L, Lists.newArrayList(change(1, "a", "x", INSERT)));
-    CdcWriteConfig config =
-        CdcWriteConfig.builder().setSinkId("branch-sink").setBranch("audit").build();
     p.apply(Create.of(files).withCoder(filesCoder()))
-        .apply(new CommitDeltas(catalogConfig(), config, "run"));
+        .apply(new CommitDeltas(catalogConfig(), "branch-sink", null, null, "run", "audit"));
 
     Exception error = assertThrows(Exception.class, () -> p.run().waitUntilFinish());
     assertThat(Throwables.getStackTraceAsString(error), containsString("audit"));
@@ -1456,10 +1450,13 @@ public class CommitDeltasTest {
             ParDo.of(
                 new OrderedCommitFn(
                     catalogConfig(),
-                    config(sinkId),
+                    sinkId,
                     "runId",
+                    ImmutableMap.of(),
+                    /* heartbeatMillis= */ 0L,
                     System::currentTimeMillis,
-                    /* streaming= */ true)))
+                    /* streaming= */ true,
+                    null)))
         .setCoder(committerOutputCoder());
     p.run().waitUntilFinish();
 
@@ -1813,10 +1810,13 @@ public class CommitDeltasTest {
                 ParDo.of(
                     new OrderedCommitFn(
                         catalogConfig(),
-                        config(sinkId),
+                        sinkId,
                         "runId",
+                        ImmutableMap.of(),
+                        /* heartbeatMillis= */ 0L,
                         System::currentTimeMillis,
-                        /* streaming= */ true)))
+                        /* streaming= */ true,
+                        null)))
             .setCoder(committerOutputCoder())
             .getPipeline()
             .run();
@@ -1863,10 +1863,13 @@ public class CommitDeltasTest {
             ParDo.of(
                 new OrderedCommitFn(
                     catalogConfig(),
-                    config(sinkId),
+                    sinkId,
                     "runId",
+                    ImmutableMap.of(),
+                    /* heartbeatMillis= */ 0L,
                     System::currentTimeMillis,
-                    /* streaming= */ true)))
+                    /* streaming= */ true,
+                    null)))
         .setCoder(committerOutputCoder());
 
     Exception e = assertThrows(Exception.class, () -> p.run().waitUntilFinish());
@@ -1886,10 +1889,13 @@ public class CommitDeltasTest {
             ParDo.of(
                 new OrderedCommitFn(
                     catalogConfig(),
-                    config(sinkId),
+                    sinkId,
                     "runId",
+                    ImmutableMap.of(),
+                    /* heartbeatMillis= */ 0L,
                     System::currentTimeMillis,
-                    /* streaming= */ true)))
+                    /* streaming= */ true,
+                    null)))
         .setCoder(committerOutputCoder());
     retry.run().waitUntilFinish();
 
@@ -1985,16 +1991,10 @@ public class CommitDeltasTest {
             .advanceWatermarkTo(new Instant(61_000L))
             .advanceProcessingTime(Duration.standardSeconds(90))
             .advanceWatermarkToInfinity();
-    CdcWriteConfig config =
-        CdcWriteConfig.builder()
-            .setSinkId(sinkId)
-            .setBranch("audit")
-            .setTokenHeartbeatMillis(60_000L)
-            .build();
     p.apply(stream)
         .apply(Window.into(FixedWindows.of(WINDOW)))
         .apply(
-            new CommitDeltas(catalogConfig(), config, "run")
+            new CommitDeltas(catalogConfig(), sinkId, null, 60_000L, "run", "audit")
                 .withClockForTest(
                     () -> System.currentTimeMillis() + Duration.standardMinutes(10).getMillis()));
     PipelineResult result = p.run();
@@ -2322,10 +2322,11 @@ public class CommitDeltasTest {
   /** A {@link CommitToken} for driving the stamp directly (counters no-op outside a pipeline). */
   private static CommitToken token(String sinkId, String runId) {
     return new CommitToken(
-        config(sinkId),
+        sinkId,
         runId,
         Metrics.counter(CommitDeltasTest.class, "tokenParseFailures"),
-        Metrics.counter(CommitDeltasTest.class, "suspectedTokenExpiry"));
+        Metrics.counter(CommitDeltasTest.class, "suspectedTokenExpiry"),
+        null);
   }
 
   /**
@@ -2347,7 +2348,7 @@ public class CommitDeltasTest {
     assertThat(
         checkStateNotNull(t.currentSnapshot()).summary().get("beam.cdc.run-spec." + sinkId),
         equalTo("runId-n:7"));
-    assertThat(CommitToken.readRunSpec(t, config(sinkId), "runId-n"), equalTo(7));
+    assertThat(CommitToken.readRunSpec(t, sinkId, "runId-n", null), equalTo(7));
   }
 
   /**
@@ -2361,21 +2362,21 @@ public class CommitDeltasTest {
     String sinkId = "stamp-" + System.nanoTime();
 
     // facet: no snapshot at all, then a snapshot without the key.
-    assertThat(CommitToken.readRunSpec(t, config(sinkId), "runId-n"), nullValue());
+    assertThat(CommitToken.readRunSpec(t, sinkId, "runId-n", null), nullValue());
     t.newAppend().commit();
     t.refresh();
-    assertThat(CommitToken.readRunSpec(t, config(sinkId), "runId-n"), nullValue());
+    assertThat(CommitToken.readRunSpec(t, sinkId, "runId-n", null), nullValue());
 
     // facet: the right runId with an unparseable spec id.
     t.newAppend().set("beam.cdc.run-spec." + sinkId, "runId-n:banana").commit();
     t.refresh();
-    assertThat(CommitToken.readRunSpec(t, config(sinkId), "runId-n"), nullValue());
+    assertThat(CommitToken.readRunSpec(t, sinkId, "runId-n", null), nullValue());
 
     // facet: a real stamp read under another run's id.
     AppendFiles op = t.newAppend();
     token(sinkId, "runId-n").writeTo(op, 123L, 5L, 7);
     op.commit();
     t.refresh();
-    assertThat(CommitToken.readRunSpec(t, config(sinkId), "runId-m"), nullValue());
+    assertThat(CommitToken.readRunSpec(t, sinkId, "runId-m", null), nullValue());
   }
 }

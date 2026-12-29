@@ -435,7 +435,14 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
             "ConvertToDataFiles",
             ParDo.of(
                     new ConvertToDataFile(
-                        catalogConfig, pathPattern != null, locationPrefix, settings))
+                        catalogConfig,
+                        pathPattern != null,
+                        locationPrefix,
+                        partitionFields,
+                        sortFields,
+                        tableProps,
+                        evolution,
+                        branch))
                 .withOutputTags(DATA_FILES, TupleTagList.of(ERRORS)));
     SchemaCoder<SerializableDataFile> sdfCoder;
     SchemaCoder<ManifestKey> manifestKeyCoder;
@@ -584,18 +591,18 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
         .and(DRY_RUN_TAG, report);
   }
 
-  /** Returns null only when the table is missing and the transform can create it on main. */
-  static @Nullable Table loadTable(
-      Catalog catalog, TableIdentifier tableId, @Nullable String branch) {
-    if (!IcebergUtils.isMainBranch(branch)) {
+  static Table loadTable(Catalog catalog, TableIdentifier tableId, @Nullable String branch) {
+    if (IcebergUtils.isMainBranch(branch)) {
+      return catalog.loadTable(tableId);
+    }
+    try {
       Table table = catalog.loadTable(tableId);
       IcebergUtils.branchHead(table, branch);
       return table;
-    }
-    try {
-      return catalog.loadTable(tableId);
     } catch (NoSuchTableException e) {
-      return null;
+      throw new IllegalArgumentException(
+          String.format("Cannot write to branch '%s': table %s does not exist", branch, tableId),
+          e);
     }
   }
 
@@ -664,19 +671,41 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
     private static final int THREAD_POOL_SIZE = 10;
     private static final int MAX_IN_FLIGHT_TASKS = 100;
 
-    ConvertToDataFile(
+    public ConvertToDataFile(
         IcebergCatalogConfig catalogConfig,
         boolean dynamic,
         @Nullable String prefix,
-        CommitSchemaUnion.Settings settings) {
+        @Nullable List<String> partitionFields,
+        @Nullable List<String> sortFields,
+        @Nullable Map<String, String> tableProps) {
+      this(
+          catalogConfig,
+          dynamic,
+          prefix,
+          partitionFields,
+          sortFields,
+          tableProps,
+          SchemaEvolutionConfig.disabled(),
+          null);
+    }
+
+    public ConvertToDataFile(
+        IcebergCatalogConfig catalogConfig,
+        boolean dynamic,
+        @Nullable String prefix,
+        @Nullable List<String> partitionFields,
+        @Nullable List<String> sortFields,
+        @Nullable Map<String, String> tableProps,
+        SchemaEvolutionConfig evolution,
+        @Nullable String branch) {
+      this.branch = branch;
       this.catalogConfig = catalogConfig;
       this.dynamic = dynamic;
       this.prefix = prefix;
-      this.partitionFields = settings.newTable.partitionFields;
-      this.sortFields = settings.newTable.sortFields;
-      this.tableProps = settings.newTable.properties;
-      this.evolution = settings.config;
-      this.branch = settings.branch;
+      this.partitionFields = partitionFields;
+      this.sortFields = sortFields;
+      this.tableProps = tableProps;
+      this.evolution = evolution;
     }
 
     static final String PREFIX_ERROR = "File path did not start with the specified prefix";
@@ -892,8 +921,7 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
               } catch (FileNotFoundException e) {
                 return errorResult(
                     tableName, filePath, errorMessage(e), timestamp, window, paneInfo);
-              }
-              if (state.table == null) {
+              } catch (NoSuchTableException e) {
                 state.missing = true;
                 return errorResult(
                     tableName,
@@ -1209,37 +1237,40 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
       return transform.bind(type).apply(Conversions.fromByteBuffer(type, bytes));
     }
 
-    private @Nullable Table getOrCreateTable(String tableName, String filePath, FileFormat format)
+    private Table getOrCreateTable(String tableName, String filePath, FileFormat format)
         throws IOException {
       TableIdentifier tableId = IcebergUtils.parseTableIdentifier(tableName);
-      @Nullable Table table = loadTable(catalogConfig.catalog(), tableId, branch);
-      if (table != null || evolution.isEnabled()) {
-        // With schema evolution, only the pre-pass can create a table.
-        return table;
-      }
       try {
-        org.apache.iceberg.Schema schema = getSchema(filePath, format);
-        PartitionSpec spec = PartitionUtils.toPartitionSpec(partitionFields, schema);
-        SortOrder sortOrder = SortOrderUtils.toSortOrder(sortFields, schema);
-        Map<String, String> properties =
-            tableProps != null ? new HashMap<>(tableProps) : new HashMap<>();
-        if (properties.get(TableProperties.DEFAULT_NAME_MAPPING) == null) {
-          // Forces Name based resolution instead of position based resolution
-          NameMapping mapping = MappingUtil.create(schema);
-          String mappingJson = NameMappingParser.toJson(mapping);
-          properties.put(TableProperties.DEFAULT_NAME_MAPPING, mappingJson);
+        return loadTable(catalogConfig.catalog(), tableId, branch);
+      } catch (NoSuchTableException e) {
+        if (evolution.isEnabled()) {
+          // the pre-pass is the only creator then, and it has already declined
+          throw e;
         }
+        try {
+          org.apache.iceberg.Schema schema = getSchema(filePath, format);
+          PartitionSpec spec = PartitionUtils.toPartitionSpec(partitionFields, schema);
+          SortOrder sortOrder = SortOrderUtils.toSortOrder(sortFields, schema);
+          Map<String, String> properties =
+              tableProps != null ? new HashMap<>(tableProps) : new HashMap<>();
+          if (properties.get(TableProperties.DEFAULT_NAME_MAPPING) == null) {
+            // Forces Name based resolution instead of position based resolution
+            NameMapping mapping = MappingUtil.create(schema);
+            String mappingJson = NameMappingParser.toJson(mapping);
+            properties.put(TableProperties.DEFAULT_NAME_MAPPING, mappingJson);
+          }
 
-        return catalogConfig
-            .catalog()
-            .buildTable(tableId, schema)
-            .withPartitionSpec(spec)
-            .withSortOrder(sortOrder)
-            .withProperties(properties)
-            .create();
+          return catalogConfig
+              .catalog()
+              .buildTable(tableId, schema)
+              .withPartitionSpec(spec)
+              .withSortOrder(sortOrder)
+              .withProperties(properties)
+              .create();
 
-      } catch (AlreadyExistsException e) {
-        return catalogConfig.catalog().loadTable(tableId);
+        } catch (AlreadyExistsException e2) { // if table already exists, just load it
+          return catalogConfig.catalog().loadTable(tableId);
+        }
       }
     }
 
@@ -1544,7 +1575,7 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
     private final StateSpec<ValueState<Long>> lastCommitTimestamp =
         StateSpecs.value(VarLongCoder.of());
 
-    CommitManifestFilesDoFn(IcebergCatalogConfig catalogConfig, @Nullable String branch) {
+    public CommitManifestFilesDoFn(IcebergCatalogConfig catalogConfig, @Nullable String branch) {
       this.catalogConfig = catalogConfig;
       this.branch = branch;
     }
@@ -1591,10 +1622,12 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
         tables.put(identifier, table);
       }
       table.refresh();
-      if (shouldSkip(table, commitId, lastCommitTimestamp.read())) {
+      @Nullable Snapshot head = IcebergUtils.branchHead(table, branch);
+      ensureNameMappingPresent(table);
+
+      if (shouldSkip(table, head, commitId, lastCommitTimestamp.read())) {
         return;
       }
-      ensureNameMappingPresent(table);
 
       int numManifests = 0;
       AppendFiles appendFiles = table.newFastAppend();
@@ -1606,7 +1639,7 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
       LOG.info("Committing {} files, with commit ID: {}", numManifests, commitId);
       IcebergUtils.commitToBranch(table, appendFiles, branch);
 
-      Snapshot snapshot = IcebergUtils.committedSnapshot(table, appendFiles, branch);
+      Snapshot snapshot = checkStateNotNull(IcebergUtils.branchHead(table, branch));
       output.output(SnapshotInfo.fromSnapshot(snapshot).toRow());
       lastCommitTimestamp.write(snapshot.timestampMillis());
       numManifestFilesAdded.inc(numManifests);
@@ -1628,18 +1661,26 @@ public class AddFiles extends PTransform<PCollection<String>, PCollectionRowTupl
       return hasher.hash().toString();
     }
 
-    /** Checks the target branch's history for a previous commit of this batch. */
-    boolean shouldSkip(Table table, String commitUID, @Nullable Long lastCommitTimestamp) {
-      // Validate the branch before changing the name mapping, even on the first batch.
-      @Nullable Snapshot current = IcebergUtils.branchHead(table, branch);
-      while (current != null
-          && (lastCommitTimestamp == null || current.timestampMillis() >= lastCommitTimestamp)) {
+    /**
+     * Performs a look-back through Iceberg table history to determine if this specific batch of
+     * files has already been successfully committed.
+     */
+    static boolean shouldSkip(
+        Table table,
+        @Nullable Snapshot current,
+        String commitUID,
+        @Nullable Long lastCommitTimestamp) {
+      if (lastCommitTimestamp == null) {
+        return false;
+      }
+
+      // check past snapshots to see if they contain the commit ID
+      while (current != null && current.timestampMillis() > lastCommitTimestamp) {
         Map<String, String> summary = current.summary();
         if (summary != null && commitUID.equals(summary.get(COMMIT_ID_KEY))) {
           return true; // commit already happened, we should skip
         }
-        // Before the first checkpoint we have no lower bound, so only check the head.
-        if (lastCommitTimestamp == null || current.parentId() == null) {
+        if (current.parentId() == null) {
           break;
         }
         current = table.snapshot(current.parentId());

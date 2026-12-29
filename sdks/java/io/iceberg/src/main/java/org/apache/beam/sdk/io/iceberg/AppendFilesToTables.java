@@ -61,10 +61,15 @@ class AppendFilesToTables
   private final String manifestFilePrefix;
   private final @Nullable String branch;
 
-  AppendFilesToTables(RecordWriterManager.Config config) {
-    this.catalogConfig = config.catalogConfig;
-    this.manifestFilePrefix = config.filePrefix;
-    this.branch = config.branch;
+  AppendFilesToTables(IcebergCatalogConfig catalogConfig, String manifestFilePrefix) {
+    this(catalogConfig, manifestFilePrefix, null);
+  }
+
+  AppendFilesToTables(
+      IcebergCatalogConfig catalogConfig, String manifestFilePrefix, @Nullable String branch) {
+    this.catalogConfig = catalogConfig;
+    this.manifestFilePrefix = manifestFilePrefix;
+    this.branch = branch;
   }
 
   @Override
@@ -140,16 +145,18 @@ class AppendFilesToTables
         return;
       }
 
-      AppendFiles update = table.newAppend();
-      // Files written across a partition spec change need separate manifests in the same commit.
+      // vast majority of the time, we will simply append data files.
+      // in the rare case we get a batch that contains multiple partition specs, we
+      // will group
+      // data into manifest files and append.
+      // note: either way, we must use a single commit operation for atomicity.
       if (containsMultiplePartitionSpecs(fileWriteResults)) {
-        appendManifestFiles(table, update, fileWriteResults);
+        appendManifestFiles(table, fileWriteResults);
       } else {
-        appendDataFiles(table, update, fileWriteResults);
+        appendDataFiles(table, fileWriteResults);
       }
 
-      IcebergUtils.commitToBranch(table, update, branch);
-      Snapshot snapshot = IcebergUtils.committedSnapshot(table, update, branch);
+      Snapshot snapshot = Preconditions.checkStateNotNull(IcebergUtils.branchHead(table, branch));
       LOG.info("Created new snapshot for table '{}': {}", tableStringIdentifier, snapshot);
       snapshotsCreated.inc();
       out.outputWithTimestamp(
@@ -157,18 +164,28 @@ class AppendFilesToTables
     }
 
     // This works only when all files are using the same partition spec.
-    private void appendDataFiles(
-        Table table, AppendFiles update, Iterable<FileWriteResult> fileWriteResults) {
+    private void appendDataFiles(Table table, Iterable<FileWriteResult> fileWriteResults) {
+      AppendFiles update = table.newAppend();
       for (FileWriteResult result : fileWriteResults) {
         DataFile dataFile = result.getDataFile(table.specs());
         update.appendFile(dataFile);
         committedDataFileByteSize.update(dataFile.fileSizeInBytes());
         committedDataFileRecordCount.update(dataFile.recordCount());
       }
+      IcebergUtils.commitToBranch(table, update, branch);
     }
 
-    private void appendManifestFiles(
-        Table table, AppendFiles update, Iterable<FileWriteResult> fileWriteResults)
+    // When a user updates their table partition spec during runtime, we can end up
+    // with
+    // a batch of files where some are written with the old spec and some are
+    // written with the new
+    // spec.
+    // A table commit is limited to a single partition spec.
+    // To handle this, we create a manifest file for each partition spec, and group
+    // data files
+    // accordingly.
+    // Afterward, we append all manifests using a single commit operation.
+    private void appendManifestFiles(Table table, Iterable<FileWriteResult> fileWriteResults)
         throws IOException {
       String uuid = UUID.randomUUID().toString();
       Map<Integer, PartitionSpec> specs = table.specs();
@@ -179,6 +196,7 @@ class AppendFilesToTables
         dataFilesBySpec.computeIfAbsent(dataFile.specId(), i -> new ArrayList<>()).add(dataFile);
       }
 
+      AppendFiles update = table.newAppend();
       for (Map.Entry<Integer, List<DataFile>> entry : dataFilesBySpec.entrySet()) {
         int specId = entry.getKey();
         List<DataFile> files = entry.getValue();
@@ -192,6 +210,7 @@ class AppendFilesToTables
         writer.close();
         update.appendManifest(writer.toManifestFile());
       }
+      IcebergUtils.commitToBranch(table, update, branch);
     }
 
     @SuppressWarnings("argument")

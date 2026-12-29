@@ -95,9 +95,7 @@ import org.joda.time.Duration;
  * <h3>Branches</h3>
  *
  * <p>Set {@code branch} alongside {@code table} to read from or write to an existing Iceberg
- * branch. The default is {@code main}. For example, {@code config.put("branch", "audit")} sends
- * writes to the {@code audit} branch on each destination table. CDC reads follow that branch's
- * history, including snapshots it shares with {@code main}.
+ * branch. The default is {@code main}. For dynamic writes, the branch must exist on each table.
  *
  * <h3>Beam Rows</h3>
  *
@@ -344,6 +342,8 @@ import org.joda.time.Duration;
  *     .apply(Managed.read(ICEBERG_CDC).withConfig(config))
  *     .getSinglePCollection();
  * }</pre>
+ *
+ * <p><b>Note</b>: This reads <b>append-only</b> snapshots. Full CDC is not supported yet.
  *
  * <p>The CDC <b>streaming</b> source (enabled with {@code streaming=true}) continuously polls the
  * table for new snapshots, with a default interval of 60 seconds. This can be overridden with
@@ -719,8 +719,6 @@ public class IcebergIO {
         metadataView = input.apply("GenerateTableMetadataView", driverBuilder.build().asView());
       }
 
-      RecordWriterManager.Config config =
-          new RecordWriterManager.Config(getCatalogConfig(), getBranch(), getWriteProperties());
       switch (getDistributionMode()) {
         case NONE:
           Preconditions.checkArgument(
@@ -731,11 +729,13 @@ public class IcebergIO {
               .apply(
                   "Write Rows to Destinations",
                   new WriteToDestinations(
-                      config,
+                      getCatalogConfig(),
                       destinations,
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
-                      metadataView));
+                      getWriteProperties(),
+                      metadataView,
+                      getBranch()));
         case HASH:
           return input
               .apply(
@@ -745,11 +745,13 @@ public class IcebergIO {
               .apply(
                   "Write Rows to Partitions",
                   new WriteToPartitions(
-                      config,
+                      getCatalogConfig(),
                       destinations,
                       getTriggeringFrequency(),
                       getAutoSharding(),
-                      metadataView));
+                      getWriteProperties(),
+                      metadataView,
+                      getBranch()));
         default:
           throw new UnsupportedOperationException(
               "Unsupported distribution mode: " + getDistributionMode());

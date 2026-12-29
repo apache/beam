@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.values.TypeDescriptors.kvs;
 import static org.apache.beam.sdk.values.TypeDescriptors.rows;
 
 import java.util.Map;
+import java.util.UUID;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.RowCoder;
@@ -42,23 +43,49 @@ import org.joda.time.Duration;
 
 class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWriteResult> {
   static final long DEFAULT_BYTES_PER_FILE = (1L << 29); // 512mb
-  private final RecordWriterManager.Config config;
+  private final IcebergCatalogConfig catalogConfig;
   private final DynamicDestinations dynamicDestinations;
   private final @Nullable Duration triggeringFrequency;
+  private final String filePrefix;
   private final boolean autoSharding;
+  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable String branch;
 
   WriteToPartitions(
-      RecordWriterManager.Config config,
+      IcebergCatalogConfig catalogConfig,
       DynamicDestinations dynamicDestinations,
       @Nullable Duration triggeringFrequency,
       boolean autoSharding,
+      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        triggeringFrequency,
+        autoSharding,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteToPartitions(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      @Nullable Duration triggeringFrequency,
+      boolean autoSharding,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
     this.dynamicDestinations = dynamicDestinations;
-    this.config = config;
+    this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
+    // single unique prefix per write transform
+    this.filePrefix = UUID.randomUUID().toString();
     this.autoSharding = autoSharding;
+    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   private PCollection<KV<Row, Iterable<Row>>> groupByPartition(PCollection<KV<Row, Row>> input) {
@@ -96,7 +123,13 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
 
     PCollection<FileWriteResult> writtenFiles =
         groupedRows.apply(
-            new WritePartitionedRowsToFiles(config, dynamicDestinations, metadataView));
+            new WritePartitionedRowsToFiles(
+                catalogConfig,
+                dynamicDestinations,
+                filePrefix,
+                writeProperties,
+                metadataView,
+                branch));
 
     if (IcebergUtils.isUnbounded(input) && triggeringFrequency != null) {
       writtenFiles =
@@ -112,7 +145,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(config));
+        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix, branch));
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }

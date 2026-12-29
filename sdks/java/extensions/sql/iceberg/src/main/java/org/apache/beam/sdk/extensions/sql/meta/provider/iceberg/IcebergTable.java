@@ -77,7 +77,7 @@ final class IcebergTable extends SchemaBaseBeamTable {
   static final String TRIGGERING_FREQUENCY_FIELD = "triggering_frequency_seconds";
 
   /** The options that the SQL table sets on every Managed read and write of it. */
-  private static final Map<String, String> TABLE_OPTIONS =
+  static final Map<String, String> TABLE_OPTIONS =
       ManagedOptions.owned(
           "the SQL table sets it",
           "table",
@@ -87,7 +87,7 @@ final class IcebergTable extends SchemaBaseBeamTable {
 
   private static final Schema READ_CONFIG_SCHEMA =
       new IcebergReadSchemaTransformProvider().configurationSchema();
-  static final Map<String, String> READ_OWNED_OPTIONS =
+  private static final Map<String, String> READ_OWNED_OPTIONS =
       ImmutableMap.<String, String>builder()
           .putAll(TABLE_OPTIONS)
           .putAll(ManagedOptions.owned("the query selects the columns", "keep", "drop"))

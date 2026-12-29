@@ -81,6 +81,7 @@ import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.StructLikeMap;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -207,7 +208,9 @@ class ChangelogScanner
   }
 
   @ProcessElement
-  public void process(@Element Long snapshotId, MultiOutputReceiver out) throws IOException {
+  public void process(
+      @Element Long snapshotId, @Timestamp Instant timestamp, MultiOutputReceiver out)
+      throws IOException {
     resetLocalMetrics();
     // upstream Watch should have already refreshed the table
     Table table =
@@ -246,9 +249,11 @@ class ChangelogScanner
       scan = scan.includeColumnStats(table.schema().identifierFieldNames());
     }
 
-    // Keep the input timestamp. A fast-forward can expose commits older than the watermark,
-    // in which case WatchForSnapshotsSdf has already moved their timestamps forward.
-    createAndOutputReadTasks(table, snapshot, scan, out);
+    // A fast-forward can expose older commits. The watcher clamps their timestamps to the
+    // watermark.
+    long timestampMillis =
+        scanConfig.getBranch() == null ? snapshot.timestampMillis() : timestamp.getMillis();
+    createAndOutputReadTasks(table, snapshot, timestampMillis, scan, out);
   }
 
   private boolean metricsAvailableForIdentifierFields(Table table) {
@@ -267,6 +272,7 @@ class ChangelogScanner
   private void createAndOutputReadTasks(
       Table table,
       Snapshot snapshot,
+      long timestampMillis,
       IncrementalChangelogScan scan,
       MultiOutputReceiver multiOutputReceiver)
       throws IOException {
@@ -295,6 +301,7 @@ class ChangelogScanner
     TaskBatcher uniBatcher =
         new TaskBatcher(
             scanConfig.getTableIdentifier(),
+            timestampMillis,
             splitSize(table),
             multiOutputReceiver.get(UNIDIRECTIONAL_TASKS));
 
@@ -363,6 +370,7 @@ class ChangelogScanner
     TaskBatcher largeBiBatcher =
         new TaskBatcher(
             scanConfig.getTableIdentifier(),
+            uniBatcher.timestamp.getMillis(),
             splitSize(table),
             multiOutputReceiver.get(LARGE_BIDIRECTIONAL_TASKS));
 
@@ -697,7 +705,9 @@ class ChangelogScanner
 
     // If the batch is small enough, we can route to LOCAL (in-memory) resolver
     if (totalBytes * COMPRESSED_TO_DECODED_BYTES_ESTIMATE <= splitSize(table)) {
-      multiOutputReceiver.get(SMALL_BIDIRECTIONAL_TASKS).output(KV.of(descriptor, serializedTasks));
+      multiOutputReceiver
+          .get(SMALL_BIDIRECTIONAL_TASKS)
+          .outputWithTimestamp(KV.of(descriptor, serializedTasks), largeBiBatcher.timestamp);
       numSmallBiDirTasks += result.bidirectional.size();
       numSmallBiDirSplits++;
       return;
@@ -871,14 +881,17 @@ class ChangelogScanner
     long byteSize = 0L;
     final long maxSplitSize;
     final String tableIdentifier;
+    final Instant timestamp;
     final OutputReceiver<KV<ChangelogDescriptor, List<SerializableChangelogTask>>> output;
     int totalSplits = 0;
 
     TaskBatcher(
         String tableIdentifier,
+        Long timestampMillis,
         long maxSplitSize,
         OutputReceiver<KV<ChangelogDescriptor, List<SerializableChangelogTask>>> output) {
       this.tableIdentifier = tableIdentifier;
+      this.timestamp = Instant.ofEpochMilli(timestampMillis);
       this.maxSplitSize = maxSplitSize;
       this.output = output;
     }
@@ -919,7 +932,7 @@ class ChangelogScanner
           tasks.entrySet()) {
         ChangelogDescriptor descriptor = entry.getKey();
         List<SerializableChangelogTask> taskList = entry.getValue();
-        output.output(KV.of(descriptor, taskList));
+        output.outputWithTimestamp(KV.of(descriptor, taskList), timestamp);
       }
 
       byteSize = 0;

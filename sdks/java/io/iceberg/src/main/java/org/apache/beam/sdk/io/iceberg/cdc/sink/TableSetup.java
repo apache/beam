@@ -223,7 +223,8 @@ final class TableSetup implements Serializable {
    * run. Otherwise, falls back to the live {@code table.spec()}.
    */
   private PartitionSpec runSpec(Table table) {
-    @Nullable Integer stamped = CommitToken.readRunSpec(table, config, runId);
+    @Nullable Integer stamped =
+        CommitToken.readRunSpec(table, config.getSinkId(), runId, config.getBranch());
     if (stamped != null) {
       @Nullable PartitionSpec pinned = table.specs().get(stamped);
       if (pinned != null) {

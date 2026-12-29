@@ -49,7 +49,6 @@ public class CommitTokenTest {
   @Rule public transient TemporaryFolder tmp = new TemporaryFolder();
 
   private static final String SINK_ID = "sink-a";
-  private static final CdcWriteConfig CONFIG = CdcWriteConfig.builder().setSinkId(SINK_ID).build();
   private static final String RUN_ID = "run-1";
   private static final String DEST = "db.t";
   private static final Schema SCHEMA =
@@ -69,15 +68,16 @@ public class CommitTokenTest {
             ImmutableSet.of(1),
             2,
             PartitionSpec.unpartitioned());
-    token = tokenFor(CONFIG);
+    token = tokenFor(null);
   }
 
-  private static CommitToken tokenFor(CdcWriteConfig config) {
+  private static CommitToken tokenFor(@Nullable String branch) {
     return new CommitToken(
-        config,
+        SINK_ID,
         RUN_ID,
         Metrics.counter(CommitTokenTest.class, "tokenParseFailures"),
-        Metrics.counter(CommitTokenTest.class, "suspectedTokenExpiry"));
+        Metrics.counter(CommitTokenTest.class, "suspectedTokenExpiry"),
+        branch);
   }
 
   /** Commits an empty snapshot carrying a full token. */
@@ -96,7 +96,7 @@ public class CommitTokenTest {
     CommitToken.Recovered recovered = token.recoverFrom(table, DEST);
     assertThat(recovered.committedThroughMs, equalTo(Long.MIN_VALUE));
     assertThat(recovered.maxCommittedSeq, equalTo(Long.MIN_VALUE));
-    assertThat(CommitToken.readRunSpec(table, CONFIG, RUN_ID), nullValue());
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), nullValue());
   }
 
   @Test
@@ -107,7 +107,7 @@ public class CommitTokenTest {
     CommitToken.Recovered recovered = token.recoverFrom(table, DEST);
     assertThat(recovered.committedThroughMs, equalTo(2_000L));
     assertThat(recovered.maxCommittedSeq, equalTo(9L));
-    assertThat(CommitToken.readRunSpec(table, CONFIG, RUN_ID), equalTo(3));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), equalTo(3));
     assertThat(currentSummary().get(CommitToken.SINK_ID_KEY), equalTo(SINK_ID));
   }
 
@@ -118,8 +118,7 @@ public class CommitTokenTest {
         .manageSnapshots()
         .createBranch("audit", checkStateNotNull(table.currentSnapshot()).snapshotId())
         .commit();
-    CdcWriteConfig config = CdcWriteConfig.builder().setSinkId(SINK_ID).setBranch("audit").build();
-    CommitToken audit = tokenFor(config);
+    CommitToken audit = tokenFor("audit");
     AppendFiles op = table.newAppend().toBranch("audit");
     audit.writeTo(op, 1_000L, 5L, 3);
     op.commit();
@@ -131,7 +130,7 @@ public class CommitTokenTest {
     CommitToken.Recovered recovered = audit.recoverFrom(table, DEST);
     assertThat(recovered.committedThroughMs, equalTo(1_000L));
     assertThat(recovered.maxCommittedSeq, equalTo(5L));
-    assertThat(CommitToken.readRunSpec(table, config, RUN_ID), equalTo(3));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, "audit"), equalTo(3));
     assertThat(
         audit.findRecentlyCommittedTokenSnapshot(table, DEST, 1_000L).snapshotId(),
         equalTo(auditId));
@@ -160,8 +159,8 @@ public class CommitTokenTest {
         .commit();
 
     assertThat(token.recoverFrom(table, DEST).committedThroughMs, equalTo(Long.MIN_VALUE));
-    assertThat(CommitToken.readRunSpec(table, CONFIG, RUN_ID), nullValue());
-    assertThat(CommitToken.readRunSpec(table, CONFIG, "run-2"), equalTo(4));
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, RUN_ID, null), nullValue());
+    assertThat(CommitToken.readRunSpec(table, SINK_ID, "run-2", null), equalTo(4));
   }
 
   @Test

@@ -67,12 +67,13 @@ final class CommitToken implements Serializable {
    *     does (the token-bearing snapshots were likely expired away)
    */
   CommitToken(
-      CdcWriteConfig config,
+      String sinkId,
       String runId,
       Counter tokenParseFailures,
-      Counter suspectedTokenExpiry) {
-    this.sinkId = config.getSinkId();
-    this.branch = config.getBranch();
+      Counter suspectedTokenExpiry,
+      @Nullable String branch) {
+    this.sinkId = sinkId;
+    this.branch = branch;
     this.runId = runId;
     this.tokenParseFailures = tokenParseFailures;
     this.suspectedTokenExpiry = suspectedTokenExpiry;
@@ -116,12 +117,13 @@ final class CommitToken implements Serializable {
    * Returns this sink's most recent spec stamp on the configured branch, or {@code null} if the
    * stamp is missing, unparseable, or belongs to a different run.
    */
-  static @Nullable Integer readRunSpec(Table table, CdcWriteConfig config, String runId) {
-    @Nullable Snapshot current = IcebergUtils.branchHead(table, config.getBranch());
+  static @Nullable Integer readRunSpec(
+      Table table, String sinkId, String runId, @Nullable String branch) {
+    @Nullable Snapshot current = IcebergUtils.branchHead(table, branch);
     if (current == null) {
       return null;
     }
-    String key = RUN_SPEC_PREFIX + config.getSinkId();
+    String key = RUN_SPEC_PREFIX + sinkId;
     String wantedPrefix = runId + ":";
     for (Snapshot s : SnapshotUtil.ancestorsOf(current.snapshotId(), table::snapshot)) {
       Map<String, String> summary = s.summary();

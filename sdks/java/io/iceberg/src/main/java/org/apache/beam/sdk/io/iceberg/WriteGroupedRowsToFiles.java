@@ -40,18 +40,44 @@ class WriteGroupedRowsToFiles
   private final long maxBytesPerFile;
 
   private final DynamicDestinations dynamicDestinations;
-  private final RecordWriterManager.Config config;
+  private final IcebergCatalogConfig catalogConfig;
+  private final String filePrefix;
+  private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+  private final @Nullable String branch;
 
   WriteGroupedRowsToFiles(
-      RecordWriterManager.Config config,
+      IcebergCatalogConfig catalogConfig,
       DynamicDestinations dynamicDestinations,
+      String filePrefix,
       long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.config = config;
+    this(
+        catalogConfig,
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView,
+        null);
+  }
+
+  WriteGroupedRowsToFiles(
+      IcebergCatalogConfig catalogConfig,
+      DynamicDestinations dynamicDestinations,
+      String filePrefix,
+      long maxBytesPerFile,
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable String branch) {
+    this.catalogConfig = catalogConfig;
     this.dynamicDestinations = dynamicDestinations;
+    this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
+    this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.branch = branch;
   }
 
   @Override
@@ -60,7 +86,13 @@ class WriteGroupedRowsToFiles
     ParDo.SingleOutput<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> parDo =
         ParDo.of(
             new WriteGroupedRowsToFilesDoFn(
-                config, dynamicDestinations, maxBytesPerFile, metadataView));
+                catalogConfig,
+                dynamicDestinations,
+                maxBytesPerFile,
+                filePrefix,
+                writeProperties,
+                metadataView,
+                branch));
     if (metadataView != null) {
       parDo = parDo.withSideInputs(metadataView);
     }
@@ -71,19 +103,38 @@ class WriteGroupedRowsToFiles
       extends DoFn<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> {
 
     private final DynamicDestinations dynamicDestinations;
-    private final RecordWriterManager.Config config;
+    private final IcebergCatalogConfig catalogConfig;
+    private final String filePrefix;
     private final long maxFileSize;
+    private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
+    private final @Nullable String branch;
 
     WriteGroupedRowsToFilesDoFn(
-        RecordWriterManager.Config config,
+        IcebergCatalogConfig catalogConfig,
         DynamicDestinations dynamicDestinations,
         long maxFileSize,
-        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.config = config;
+        String filePrefix,
+        @Nullable Map<String, String> writeProperties) {
+      this(
+          catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null, null);
+    }
+
+    WriteGroupedRowsToFilesDoFn(
+        IcebergCatalogConfig catalogConfig,
+        DynamicDestinations dynamicDestinations,
+        long maxFileSize,
+        String filePrefix,
+        @Nullable Map<String, String> writeProperties,
+        @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+        @Nullable String branch) {
+      this.catalogConfig = catalogConfig;
       this.dynamicDestinations = dynamicDestinations;
+      this.filePrefix = filePrefix;
       this.maxFileSize = maxFileSize;
+      this.writeProperties = writeProperties;
       this.metadataView = metadataView;
+      this.branch = branch;
     }
 
     @ProcessElement
@@ -102,7 +153,14 @@ class WriteGroupedRowsToFiles
           metadataView != null ? c.sideInput(metadataView) : null;
       RecordWriterManager writer;
       try (RecordWriterManager openWriter =
-          new RecordWriterManager(config, maxFileSize, Integer.MAX_VALUE, sideInputs)) {
+          new RecordWriterManager(
+              catalogConfig,
+              filePrefix,
+              maxFileSize,
+              Integer.MAX_VALUE,
+              writeProperties,
+              sideInputs,
+              branch)) {
         writer = openWriter;
         for (Row e : element.getValue()) {
           writer.write(windowedDestination, e);
