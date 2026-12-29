@@ -27,7 +27,9 @@ ext {
   cluster = 'metrics'
   zone='us-central1-a'
   projectName='apache-beam-testing'
-  kubeConfigPath = project.properties['KUBE_CONFIG_PATH'] ?: '/home/jenkins/.kube/config'
+  // Pinned ghcr.io/yannh/kubeconform:v0.8.0 image digest and Kubernetes version matching `metrics`.
+  kubeconformImage = 'ghcr.io/yannh/kubeconform@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e'
+  kubernetesVersion = '1.35.0'
 }
 
 applyGroovyNature()
@@ -65,16 +67,18 @@ task getClusterCredentials(type: Exec) {
   commandLine 'sh', '-c', "gcloud container clusters get-credentials ${cluster} --zone ${zone} --project ${projectName}"
 }
 
-task removeKubeConfig(type: Exec) {
-  commandLine 'sh', '-c', "rm ${kubeConfigPath}"
-}
-
-
 task validateK8sConfiguration(type: Exec) {
-  // Use `create --dry-run=client` (unlike `apply`, which issues GET requests to
-  // compute a 3-way merge patch) with KUBECONFIG/in-cluster env cleared so
-  // validation stays strictly offline and never contacts the runner's cluster.
-  commandLine 'sh', '-c', 'env -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT KUBECONFIG=/dev/null kubectl --namespace default create --dry-run=client --validate=false -Rf kubernetes'
+  // Validate manifests strictly against Kubernetes JSON schemas via kubeconform
+  // without contacting any cluster (unlike `kubectl apply/create -f --dry-run=client`,
+  // which still queries a kube-apiserver for discovery).
+  dependsOn "createEmptyConfig"
+  environment 'DOCKER_CONFIG', project.rootProject.buildDir
+  commandLine 'docker', 'run', '--rm',
+    '-v', "${projectDir}/kubernetes:/manifests:ro",
+    kubeconformImage,
+    '-strict', '-summary',
+    '-kubernetes-version', kubernetesVersion,
+    '/manifests'
 }
 
 task validateConfiguration {
