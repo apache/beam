@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.io.FileSystemUtils.wildcardToRegexp;
 
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.gax.paging.Page;
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.auth.Credentials;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.NoCredentials;
@@ -70,6 +71,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -148,6 +150,20 @@ class GcsUtilV2 {
   private static final int MAX_REQUESTS_PER_BATCH = 100;
 
   /**
+   * HTTP read timeout applied when {@link GcsOptions#getGcsHttpRequestReadTimeout} is unset, as in
+   * {@code GcsUtilV1}. The 20 seconds that java-storage would otherwise use is too short for a
+   * rewrite that copies an object's bytes.
+   */
+  private static final int DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 80 * 1000;
+
+  /**
+   * Retry budget of the storage client as a multiple of the read timeout: room for 3 attempts that
+   * each time out. java-storage's default budget of 50 seconds counts the time spent in attempts,
+   * so an attempt that hit the default read timeout would not be retried.
+   */
+  private static final int RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER = 3;
+
+  /**
    * Upload chunk size applied when the pipeline does not ask for one. Mirrors gcsio's {@code
    * AsyncWriteChannelOptions} default, which java-storage does not share. Reference link:
    * https://github.com/GoogleCloudDataproc/hadoop-connectors/blob/v3.1.14/util/src/main/java/com/google/cloud/hadoop/util/AsyncWriteChannelOptions.java#L72
@@ -224,17 +240,38 @@ class GcsUtilV2 {
       }
     }
 
+    @Nullable Integer configuredReadTimeout = gcsOptions.getGcsHttpRequestReadTimeout();
+    checkArgument(
+        configuredReadTimeout == null || configuredReadTimeout >= 0,
+        "gcsHttpRequestReadTimeout must not be negative, but was %s",
+        configuredReadTimeout);
+    int readTimeoutMillis =
+        configuredReadTimeout != null ? configuredReadTimeout : DEFAULT_HTTP_READ_TIMEOUT_MILLIS;
+
     // Use the process-wide shared HTTP transport rather than letting each client create its own, so
     // a new client reuses established connections instead of opening new ones on its first request.
     storageOptionsBuilder.setTransportOptions(
         StorageOptions.getDefaultHttpTransportOptions().toBuilder()
             .setHttpTransportFactory(Transport::getTransport)
+            .setReadTimeout(readTimeoutMillis)
             .build());
     // Use the uniform retry strategy so that unconditional deletes and overwrites (such as in
     // rewriteOne, remove, and removeBucket) also retry transient 5xx/429/408 storage errors,
     // matching GcsUtilV1's HttpRequestInitializer retry behavior.
     storageOptionsBuilder.setStorageRetryStrategy(
         StorageRetryStrategy.getUniformStorageRetryStrategy());
+
+    // Let an attempt that hit the read timeout be retried. Without a read timeout, allow as much
+    // time as with the default one.
+    RetrySettings defaultRetrySettings = ServiceOptions.getDefaultRetrySettings();
+    Duration retryBudget =
+        Duration.ofMillis(
+            (long) RETRY_BUDGET_READ_TIMEOUT_MULTIPLIER
+                * (readTimeoutMillis > 0 ? readTimeoutMillis : DEFAULT_HTTP_READ_TIMEOUT_MILLIS));
+    if (retryBudget.compareTo(defaultRetrySettings.getTotalTimeoutDuration()) > 0) {
+      storageOptionsBuilder.setRetrySettings(
+          defaultRetrySettings.toBuilder().setTotalTimeoutDuration(retryBudget).build());
+    }
 
     storage = storageOptionsBuilder.build().getService();
     uploadBufferSizeBytes = gcsOptions.getGcsUploadBufferSizeBytes();
