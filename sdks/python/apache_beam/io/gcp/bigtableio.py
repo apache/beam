@@ -387,9 +387,9 @@ class ReadFromBigtable(PTransform):
     :param key_ranges:
       (Optional) A non-empty sequence of non-overlapping half-open key ranges
       ``[start_key, end_key)`` to read, where each range is a dict with
-      optional UTF-8 string keys ``'start_key'`` and ``'end_key'``. Omitting
-      or setting either bound to ``None`` or ``''`` makes that bound
-      open-ended.
+      optional ``'start_key'`` and ``'end_key'`` values (``bytes`` or UTF-8
+      ``str``). Omitting or setting either bound to ``None`` or ``b''`` makes
+      that bound open-ended.
     :param max_buffer_element_count:
       (Optional) Maximum number of elements to buffer per read segment. Must
       be a positive integer. When set, breaks read requests into smaller

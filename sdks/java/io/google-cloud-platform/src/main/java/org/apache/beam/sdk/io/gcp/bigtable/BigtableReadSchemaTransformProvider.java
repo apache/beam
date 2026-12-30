@@ -29,7 +29,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.TextFormat;
 import java.io.Serializable;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -104,7 +103,7 @@ public class BigtableReadSchemaTransformProvider
     return "Reads data from a Google Cloud Bigtable table.\n"
         + "The transform requires the project ID, instance ID, and table ID parameters.\n"
         + "Optionally, the output can be flattened or nested rows, and reads can be configured\n"
-        + "with row_filter, app_profile_id, key_ranges, and max_buffer_element_count.\n"
+        + "with row_filter, app_profile, key_ranges, and max_buffer_element_count.\n"
         + "Example usage:\n"
         + "  - type: ReadFromBigTable\n"
         + "    config:\n"
@@ -136,16 +135,18 @@ public class BigtableReadSchemaTransformProvider
       @SchemaFieldName("start_key")
       @SchemaFieldNumber("0")
       @SchemaFieldDescription(
-          "Inclusive start key (UTF-8 string) of the range. If omitted or empty, starts from the"
+          "Inclusive start key (raw bytes) of the range. If omitted or empty, starts from the"
               + " beginning of the table.")
-      public abstract @Nullable String getStartKey();
+      @SuppressWarnings("mutable")
+      public abstract byte @Nullable [] getStartKey();
 
       @SchemaFieldName("end_key")
       @SchemaFieldNumber("1")
       @SchemaFieldDescription(
-          "Exclusive end key (UTF-8 string) of the range. If omitted or empty, reads through the"
+          "Exclusive end key (raw bytes) of the range. If omitted or empty, reads through the"
               + " end of the table.")
-      public abstract @Nullable String getEndKey();
+      @SuppressWarnings("mutable")
+      public abstract byte @Nullable [] getEndKey();
 
       public static Builder builder() {
         return new AutoValue_BigtableReadSchemaTransformProvider_BigtableReadSchemaTransformConfiguration_KeyRange
@@ -155,9 +156,9 @@ public class BigtableReadSchemaTransformProvider
       /** Builder for {@link KeyRange}. */
       @AutoValue.Builder
       public abstract static class Builder {
-        public abstract Builder setStartKey(@Nullable String startKey);
+        public abstract Builder setStartKey(byte @Nullable [] startKey);
 
-        public abstract Builder setEndKey(@Nullable String endKey);
+        public abstract Builder setEndKey(byte @Nullable [] endKey);
 
         public abstract KeyRange build();
       }
@@ -248,8 +249,9 @@ public class BigtableReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "List of non-overlapping half-open key ranges [start_key, end_key) to read from Bigtable."
-            + " Keys are UTF-8 encoded strings; omitting or leaving start_key or end_key empty"
-            + " makes that bound open-ended.")
+            + " Keys are raw byte arrays (in YAML, specify either a UTF-8 string or base64-encoded"
+            + " bytes with !!binary); omitting or leaving start_key or end_key empty makes that"
+            + " bound open-ended.")
     public abstract @Nullable List<KeyRange> getKeyRanges();
 
     @SchemaFieldDescription(
@@ -305,23 +307,19 @@ public class BigtableReadSchemaTransformProvider
       checkArgument(
           range != null,
           "Invalid Bigtable Read configuration: key_ranges cannot contain null elements");
-      String startKey = range.getStartKey();
-      String endKey = range.getEndKey();
+      byte @Nullable [] startKey = range.getStartKey();
+      byte @Nullable [] endKey = range.getEndKey();
       ByteKey startByteKey =
-          (startKey == null || startKey.isEmpty())
-              ? ByteKey.EMPTY
-              : ByteKey.copyFrom(startKey.getBytes(StandardCharsets.UTF_8));
+          (startKey == null || startKey.length == 0) ? ByteKey.EMPTY : ByteKey.copyFrom(startKey);
       ByteKey endByteKey =
-          (endKey == null || endKey.isEmpty())
-              ? ByteKey.EMPTY
-              : ByteKey.copyFrom(endKey.getBytes(StandardCharsets.UTF_8));
+          (endKey == null || endKey.length == 0) ? ByteKey.EMPTY : ByteKey.copyFrom(endKey);
       if (!endByteKey.isEmpty()) {
         checkArgument(
             startByteKey.compareTo(endByteKey) < 0,
             "Invalid Bigtable Read configuration: start_key (%s) must be strictly less than"
                 + " end_key (%s) when end_key is specified",
-            startKey,
-            endKey);
+            startByteKey,
+            endByteKey);
       }
       result.add(ByteKeyRange.of(startByteKey, endByteKey));
     }

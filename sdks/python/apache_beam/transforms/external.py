@@ -263,6 +263,10 @@ class ExplicitSchemaTransformPayloadBuilder(SchemaTransformPayloadBuilder):
             field_type.atomic_type == schema_pb2.STRING and
             isinstance(py_value, (dict, list))):
         return json.dumps(py_value)
+      elif (type_info == 'atomic_type' and
+            field_type.atomic_type == schema_pb2.BYTES and
+            isinstance(py_value, str)):
+        return py_value.encode('utf-8')
       else:
         return py_value
 

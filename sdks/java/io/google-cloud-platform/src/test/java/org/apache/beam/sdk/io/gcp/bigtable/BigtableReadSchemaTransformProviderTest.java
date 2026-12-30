@@ -38,11 +38,14 @@ import com.google.cloud.bigtable.emulator.v2.BigtableEmulatorRule;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransform;
 import org.apache.beam.sdk.io.gcp.bigtable.BigtableReadSchemaTransformProvider.BigtableReadSchemaTransformConfiguration;
@@ -124,12 +127,21 @@ public class BigtableReadSchemaTransformProviderTest {
     return "localhost:" + BIGTABLE_EMULATOR.getPort();
   }
 
+  private static byte[] utf8(String s) {
+    return s.getBytes(StandardCharsets.UTF_8);
+  }
+
   private static Row expectedFlattenedRow(
       String key, String family, String qualifier, List<Row> cells) {
+    return expectedFlattenedRow(utf8(key), family, qualifier, cells);
+  }
+
+  private static Row expectedFlattenedRow(
+      byte[] key, String family, String qualifier, List<Row> cells) {
     return Row.withSchema(FLATTENED_ROW_SCHEMA)
-        .withFieldValue("key", key.getBytes(StandardCharsets.UTF_8))
+        .withFieldValue("key", key)
         .withFieldValue("family_name", family)
-        .withFieldValue("column_qualifier", qualifier.getBytes(StandardCharsets.UTF_8))
+        .withFieldValue("column_qualifier", utf8(qualifier))
         .withFieldValue("cells", cells)
         .build();
   }
@@ -180,6 +192,9 @@ public class BigtableReadSchemaTransformProviderTest {
     assertEquals(2, keyRangeSchema.getFieldCount());
     assertEquals("start_key", keyRangeSchema.getField(0).getName());
     assertEquals("end_key", keyRangeSchema.getField(1).getName());
+    assertEquals(
+        Schema.TypeName.BYTES, keyRangeSchema.getField("start_key").getType().getTypeName());
+    assertEquals(Schema.TypeName.BYTES, keyRangeSchema.getField("end_key").getType().getTypeName());
     assertTrue(keyRangeSchema.getField("start_key").getType().getNullable());
     assertTrue(keyRangeSchema.getField("end_key").getType().getNullable());
   }
@@ -288,9 +303,9 @@ public class BigtableReadSchemaTransformProviderTest {
   public void testBuildBigtableReadWithKeyRanges() {
     List<KeyRange> keyRanges =
         Arrays.asList(
-            KeyRange.builder().setStartKey(null).setEndKey("b").build(),
-            KeyRange.builder().setStartKey("b").setEndKey("m").build(),
-            KeyRange.builder().setStartKey("z").setEndKey("").build());
+            KeyRange.builder().setStartKey(null).setEndKey(utf8("b")).build(),
+            KeyRange.builder().setStartKey(utf8("b")).setEndKey(utf8("m")).build(),
+            KeyRange.builder().setStartKey(utf8("z")).setEndKey(new byte[0]).build());
     BigtableReadSchemaTransformConfiguration config =
         baseConfigBuilder().setKeyRanges(keyRanges).build();
 
@@ -300,16 +315,14 @@ public class BigtableReadSchemaTransformProviderTest {
 
     List<ByteKeyRange> expected =
         Arrays.asList(
-            ByteKeyRange.of(ByteKey.EMPTY, ByteKey.copyFrom("b".getBytes(StandardCharsets.UTF_8))),
-            ByteKeyRange.of(
-                ByteKey.copyFrom("b".getBytes(StandardCharsets.UTF_8)),
-                ByteKey.copyFrom("m".getBytes(StandardCharsets.UTF_8))),
-            ByteKeyRange.of(ByteKey.copyFrom("z".getBytes(StandardCharsets.UTF_8)), ByteKey.EMPTY));
+            ByteKeyRange.of(ByteKey.EMPTY, ByteKey.copyFrom(utf8("b"))),
+            ByteKeyRange.of(ByteKey.copyFrom(utf8("b")), ByteKey.copyFrom(utf8("m"))),
+            ByteKeyRange.of(ByteKey.copyFrom(utf8("z")), ByteKey.EMPTY));
     assertEquals(expected, read.getBigtableReadOptions().getKeyRanges().get());
   }
 
   @Test
-  public void testBuildBigtableReadWithOpenEndedAndUtf8KeyRanges() {
+  public void testBuildBigtableReadWithOpenEndedAndRandomByteKeyRanges() {
     KeyRange allKeys = KeyRange.builder().build();
     BigtableReadSchemaTransform allKeysTransform =
         (BigtableReadSchemaTransform)
@@ -319,36 +332,35 @@ public class BigtableReadSchemaTransformProviderTest {
         Collections.singletonList(ByteKeyRange.ALL_KEYS),
         allKeysTransform.buildBigtableRead().getBigtableReadOptions().getKeyRanges().get());
 
-    KeyRange utf8Range = KeyRange.builder().setStartKey("α").setEndKey("ω").build();
-    BigtableReadSchemaTransform utf8Transform =
+    // Non-UTF-8 arbitrary bytes (e.g. 0x00, 0x80, 0xff) are preserved losslessly.
+    byte[] startBytes = new byte[] {0x00, (byte) 0x80, (byte) 0xff};
+    byte[] endBytes = new byte[] {(byte) 0xfe, (byte) 0xff, 0x00};
+    KeyRange binaryRange = KeyRange.builder().setStartKey(startBytes).setEndKey(endBytes).build();
+    BigtableReadSchemaTransform binaryTransform =
         (BigtableReadSchemaTransform)
             new BigtableReadSchemaTransformProvider()
                 .from(
-                    baseConfigBuilder().setKeyRanges(Collections.singletonList(utf8Range)).build());
+                    baseConfigBuilder()
+                        .setKeyRanges(Collections.singletonList(binaryRange))
+                        .build());
     assertEquals(
         Collections.singletonList(
-            ByteKeyRange.of(
-                ByteKey.copyFrom("α".getBytes(StandardCharsets.UTF_8)),
-                ByteKey.copyFrom("ω".getBytes(StandardCharsets.UTF_8)))),
-        utf8Transform.buildBigtableRead().getBigtableReadOptions().getKeyRanges().get());
+            ByteKeyRange.of(ByteKey.copyFrom(startBytes), ByteKey.copyFrom(endBytes))),
+        binaryTransform.buildBigtableRead().getBigtableReadOptions().getKeyRanges().get());
 
     // Unsorted non-overlapping ranges are valid.
     List<KeyRange> unsortedRanges =
         Arrays.asList(
-            KeyRange.builder().setStartKey("n").setEndKey("z").build(),
-            KeyRange.builder().setStartKey("a").setEndKey("m").build());
+            KeyRange.builder().setStartKey(utf8("n")).setEndKey(utf8("z")).build(),
+            KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("m")).build());
     BigtableReadSchemaTransform unsortedTransform =
         (BigtableReadSchemaTransform)
             new BigtableReadSchemaTransformProvider()
                 .from(baseConfigBuilder().setKeyRanges(unsortedRanges).build());
     assertEquals(
         Arrays.asList(
-            ByteKeyRange.of(
-                ByteKey.copyFrom("n".getBytes(StandardCharsets.UTF_8)),
-                ByteKey.copyFrom("z".getBytes(StandardCharsets.UTF_8))),
-            ByteKeyRange.of(
-                ByteKey.copyFrom("a".getBytes(StandardCharsets.UTF_8)),
-                ByteKey.copyFrom("m".getBytes(StandardCharsets.UTF_8)))),
+            ByteKeyRange.of(ByteKey.copyFrom(utf8("n")), ByteKey.copyFrom(utf8("z"))),
+            ByteKeyRange.of(ByteKey.copyFrom(utf8("a")), ByteKey.copyFrom(utf8("m")))),
         unsortedTransform.buildBigtableRead().getBigtableReadOptions().getKeyRanges().get());
   }
 
@@ -373,12 +385,12 @@ public class BigtableReadSchemaTransformProviderTest {
 
     Row range1 =
         Row.withSchema(keyRangeSchema)
-            .withFieldValue("start_key", "key-a")
-            .withFieldValue("end_key", "key-m")
+            .withFieldValue("start_key", utf8("key-a"))
+            .withFieldValue("end_key", utf8("key-m"))
             .build();
     Row range2 =
         Row.withSchema(keyRangeSchema)
-            .withFieldValue("start_key", "key-n")
+            .withFieldValue("start_key", utf8("key-n"))
             .withFieldValue("end_key", null)
             .build();
 
@@ -464,25 +476,27 @@ public class BigtableReadSchemaTransformProviderTest {
             // Null element
             Collections.singletonList(null),
             // Inverted range (start > end)
-            Collections.singletonList(KeyRange.builder().setStartKey("z").setEndKey("a").build()),
+            Collections.singletonList(
+                KeyRange.builder().setStartKey(utf8("z")).setEndKey(utf8("a")).build()),
             // Equal start and end
-            Collections.singletonList(KeyRange.builder().setStartKey("a").setEndKey("a").build()),
+            Collections.singletonList(
+                KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("a")).build()),
             // Overlapping ranges
             Arrays.asList(
-                KeyRange.builder().setStartKey("a").setEndKey("d").build(),
-                KeyRange.builder().setStartKey("c").setEndKey("f").build()),
+                KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("d")).build(),
+                KeyRange.builder().setStartKey(utf8("c")).setEndKey(utf8("f")).build()),
             // Overlapping ranges specified out of order
             Arrays.asList(
-                KeyRange.builder().setStartKey("c").setEndKey("f").build(),
-                KeyRange.builder().setStartKey("a").setEndKey("d").build()),
+                KeyRange.builder().setStartKey(utf8("c")).setEndKey(utf8("f")).build(),
+                KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("d")).build()),
             // Overlapping with open-ended end
             Arrays.asList(
-                KeyRange.builder().setStartKey("a").build(),
-                KeyRange.builder().setStartKey("b").setEndKey("c").build()),
+                KeyRange.builder().setStartKey(utf8("a")).build(),
+                KeyRange.builder().setStartKey(utf8("b")).setEndKey(utf8("c")).build()),
             // Duplicate ranges
             Arrays.asList(
-                KeyRange.builder().setStartKey("a").setEndKey("b").build(),
-                KeyRange.builder().setStartKey("a").setEndKey("b").build()));
+                KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("b")).build(),
+                KeyRange.builder().setStartKey(utf8("a")).setEndKey(utf8("b")).build()));
 
     for (List<KeyRange> ranges : invalidRanges) {
       BigtableReadSchemaTransformConfiguration config =
@@ -537,8 +551,8 @@ public class BigtableReadSchemaTransformProviderTest {
         baseConfigBuilder()
             .setKeyRanges(
                 Arrays.asList(
-                    KeyRange.builder().setStartKey("row-b").setEndKey("row-c").build(),
-                    KeyRange.builder().setStartKey("row-e").build()))
+                    KeyRange.builder().setStartKey(utf8("row-b")).setEndKey(utf8("row-c")).build(),
+                    KeyRange.builder().setStartKey(utf8("row-e")).build()))
             .build();
 
     BigtableReadSchemaTransform transform =
@@ -588,11 +602,11 @@ public class BigtableReadSchemaTransformProviderTest {
                 Arrays.asList(
                     Row.withSchema(keyRangeSchema)
                         .withFieldValue("start_key", null)
-                        .withFieldValue("end_key", "row-b")
+                        .withFieldValue("end_key", utf8("row-b"))
                         .build(),
                     Row.withSchema(keyRangeSchema)
-                        .withFieldValue("start_key", "row-d")
-                        .withFieldValue("end_key", "row-e")
+                        .withFieldValue("start_key", utf8("row-d"))
+                        .withFieldValue("end_key", utf8("row-e"))
                         .build()))
             .withFieldValue("max_buffer_element_count", 1)
             .build();
@@ -615,6 +629,70 @@ public class BigtableReadSchemaTransformProviderTest {
                       .build();
                 })
             .collect(Collectors.toList());
+
+    PAssert.that(output).containsInAnyOrder(expected);
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testReadWithRandomByteKeyRangesOnEmulator() {
+    String binaryTableId = "binary-keys-table";
+    adminClient.createTable(CreateTableRequest.of(binaryTableId).addFamily(CF1));
+
+    Random random = new Random(42L);
+    List<byte[]> keys = new ArrayList<>();
+    // Include explicit non-UTF-8 sequences alongside random byte arrays.
+    keys.add(new byte[] {0x00, (byte) 0x80, (byte) 0xff, 0x01});
+    keys.add(new byte[] {(byte) 0xff, (byte) 0xfe, (byte) 0x80, 0x00});
+    for (int i = 0; i < 6; i++) {
+      byte[] randomKey = new byte[16];
+      random.nextBytes(randomKey);
+      // Force non-UTF-8 high bytes so UTF-8 string conversion would corrupt them.
+      randomKey[0] = (byte) (0x80 + i * 16);
+      randomKey[1] = (byte) 0xff;
+      keys.add(randomKey);
+    }
+    keys.sort(Comparator.comparing(ByteKey::copyFrom));
+
+    for (int i = 0; i < keys.size(); i++) {
+      dataClient.mutateRow(
+          RowMutation.create(binaryTableId, ByteString.copyFrom(keys.get(i)))
+              .setCell(CF1, "col1", 1000L, "val-" + i));
+    }
+
+    BigtableReadSchemaTransformProvider provider = new BigtableReadSchemaTransformProvider();
+    Schema configSchema = provider.configurationSchema();
+    Schema keyRangeSchema =
+        configSchema.getField("key_ranges").getType().getCollectionElementType().getRowSchema();
+
+    // Select [keys[2], keys[5]) -> keys[2], keys[3], keys[4].
+    Row configRow =
+        Row.withSchema(configSchema)
+            .withFieldValue("project_id", PROJECT_ID)
+            .withFieldValue("instance_id", INSTANCE_ID)
+            .withFieldValue("table_id", binaryTableId)
+            .withFieldValue(
+                "key_ranges",
+                Collections.singletonList(
+                    Row.withSchema(keyRangeSchema)
+                        .withFieldValue("start_key", keys.get(2))
+                        .withFieldValue("end_key", keys.get(5))
+                        .build()))
+            .build();
+
+    BigtableReadSchemaTransform transform =
+        ((BigtableReadSchemaTransform) provider.from(configRow)).withEmulator(emulatorHost());
+    PCollection<Row> output = PCollectionRowTuple.empty(pipeline).apply(transform).get("output");
+
+    List<Row> expected = new ArrayList<>();
+    for (int i = 2; i < 5; i++) {
+      expected.add(
+          expectedFlattenedRow(
+              keys.get(i),
+              CF1,
+              "col1",
+              Collections.singletonList(expectedCell("val-" + i, 1000L))));
+    }
 
     PAssert.that(output).containsInAnyOrder(expected);
     pipeline.run().waitUntilFinish();

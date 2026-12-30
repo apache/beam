@@ -179,7 +179,7 @@ class TestReadFromBigtableIT(unittest.TestCase):
               expansion_service=self._transform_service_address,
               row_filter=FamilyNameRegexFilter('test_col_fam_0'),
               key_ranges=[{
-                  'start_key': 'key-2', 'end_key': 'key-4'
+                  'start_key': b'key-2', 'end_key': b'key-4'
               }])
           | "Extract cells" >> beam.Map(lambda row: row._cells))
 

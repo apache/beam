@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import base64
 import collections
 import datetime
 import functools
@@ -415,12 +416,19 @@ class Scope(LightweightScope):
               config,
               lambda config, input_pcolls=input_pcolls: self.create_ptransform(
                   config, input_pcolls)))
+
       # TODO(robertwb): Should we have a better API for adding annotations
       # than this?
+      def _encode_annotation_value(obj):
+        if isinstance(obj, bytes):
+          return base64.b64encode(obj).decode('ascii')
+        raise TypeError(
+            f'Object of type {obj.__class__.__name__} is not JSON serializable')
+
       annotations = {
           **{
               'yaml_type': spec['type'],
-              'yaml_args': json.dumps(config),
+              'yaml_args': json.dumps(config, default=_encode_annotation_value),
               'yaml_provider': json.dumps(provider.to_json())
           },
           **ptransform.annotations()
