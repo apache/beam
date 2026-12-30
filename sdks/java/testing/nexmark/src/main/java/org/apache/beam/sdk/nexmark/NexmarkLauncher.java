@@ -59,6 +59,9 @@ import org.apache.beam.sdk.nexmark.model.KnownSize;
 import org.apache.beam.sdk.nexmark.model.Person;
 import org.apache.beam.sdk.nexmark.queries.BoundedSideInputJoin;
 import org.apache.beam.sdk.nexmark.queries.BoundedSideInputJoinModel;
+import org.apache.beam.sdk.nexmark.queries.EarlyLateAccumulatingQuery;
+import org.apache.beam.sdk.nexmark.queries.MixedStateSizeQuery;
+import org.apache.beam.sdk.nexmark.queries.NewKeyWindowsQuery;
 import org.apache.beam.sdk.nexmark.queries.NexmarkQuery;
 import org.apache.beam.sdk.nexmark.queries.NexmarkQueryModel;
 import org.apache.beam.sdk.nexmark.queries.NexmarkQueryUtil;
@@ -1356,6 +1359,15 @@ public class NexmarkLauncher<OptionT extends NexmarkOptions> {
             new NexmarkQuery(configuration, new Query13(configuration)))
         .put(
             NexmarkQueryName.RESHUFFLE, new NexmarkQuery(configuration, new Query14(configuration)))
+        .put(
+            NexmarkQueryName.NEW_KEY_WINDOWS,
+            new NexmarkQuery(configuration, new NewKeyWindowsQuery(configuration)))
+        .put(
+            NexmarkQueryName.EARLY_LATE_ACCUMULATING,
+            new NexmarkQuery(configuration, new EarlyLateAccumulatingQuery(configuration)))
+        .put(
+            NexmarkQueryName.MIXED_STATE_SIZE,
+            new NexmarkQuery(configuration, new MixedStateSizeQuery(configuration)))
         .build();
   }
 
