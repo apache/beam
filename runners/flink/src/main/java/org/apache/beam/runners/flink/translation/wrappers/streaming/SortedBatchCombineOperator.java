@@ -341,15 +341,26 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       if (emittedSpills == null || emittedSpills.isEmpty()) {
         return;
       }
+      Closer closer = null;
       if (unreachableIterables != null) {
         Reference<?> reference;
         while ((reference = unreachableIterables.poll()) != null) {
           EmittedSpill emitted = (EmittedSpill) reference;
+          emitted.clear();
           emittedSpills.remove(emitted);
-          emitted.file.close();
+          if (closer == null) {
+            closer = Closer.create();
+            if (abandonedReaders != null) {
+              ReferenceQueue<InputStream> readers = abandonedReaders;
+              closer.register(() -> SpillFile.releaseAbandonedReaders(readers));
+            }
+          }
+          closer.register(emitted.file);
         }
       }
-      if (abandonedReaders != null) {
+      if (closer != null) {
+        closer.close();
+      } else if (abandonedReaders != null) {
         SpillFile.releaseAbandonedReaders(abandonedReaders);
       }
     }
@@ -362,6 +373,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       currentSpillFile = null;
       if (emittedSpills != null) {
         for (EmittedSpill emitted : emittedSpills) {
+          emitted.clear();
           closer.register(emitted.file);
         }
         emittedSpills.clear();
