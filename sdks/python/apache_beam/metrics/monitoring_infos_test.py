@@ -165,6 +165,23 @@ class MonitoringInfosTest(unittest.TestCase):
       exp_histogram.record(point)
     self.assertEqual(HistogramData(exp_histogram), histogramvalue)
 
+  def test_encode_helpers_and_distribution_combiner(self):
+    self.assertEqual(
+        monitoring_infos.extract_counter_value(
+            monitoring_infos.int64_counter(
+                monitoring_infos.ELEMENT_COUNT_URN,
+                monitoring_infos.encode_int64(12345))),
+        12345)
+    payload_a = monitoring_infos.encode_distribution_values(2, 15, 5, 10)
+    payload_b = monitoring_infos.encode_distribution_values(3, 30, 1, 20)
+    combined = monitoring_infos.distribution_payload_combiner(
+        payload_a, payload_b)
+    mi = monitoring_infos.create_monitoring_info(
+        monitoring_infos.USER_DISTRIBUTION_URN,
+        monitoring_infos.DISTRIBUTION_INT64_TYPE,
+        combined)
+    self.assertEqual(monitoring_infos.extract_distribution(mi), (5, 45, 1, 20))
+
 
 if __name__ == '__main__':
   unittest.main()
