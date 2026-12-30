@@ -50,6 +50,10 @@ spec:
         valueFrom:
           fieldRef:
             fieldPath: metadata.uid
+      %{~ if enable_release_job_guard == true ~}
+      - name: ACTIONS_RUNNER_HOOK_JOB_STARTED
+        value: "/opt/beam/release-job-guard.sh"
+      %{~ endif ~}
       resources:
         requests:
           cpu: ${requests.cpu}

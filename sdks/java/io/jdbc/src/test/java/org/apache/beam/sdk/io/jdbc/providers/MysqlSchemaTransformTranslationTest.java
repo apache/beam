@@ -24,6 +24,7 @@ import static org.apache.beam.sdk.io.jdbc.providers.ReadFromMySqlSchemaTransform
 import static org.apache.beam.sdk.io.jdbc.providers.WriteToMySqlSchemaTransformProvider.MySqlWriteSchemaTransform;
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
@@ -43,7 +44,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
@@ -227,5 +227,52 @@ public class MysqlSchemaTransformTranslationTest {
         translator.fromConfigRow(rowFromSpec, PipelineOptionsFactory.create());
 
     assertEquals(READ_CONFIG, readTransformFromSpec.getConfigurationRow());
+  }
+
+  @Test
+  public void testReadAllowsStreamingFetchSizeWithoutCursorFetch() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", Integer.MIN_VALUE).build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(
+        Integer.valueOf(Integer.MIN_VALUE),
+        readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadAllowsPositiveFetchSizeWithCursorFetchInUrl() {
+    Row config =
+        Row.fromRow(READ_CONFIG)
+            .withFieldValue("jdbc_url", "jdbc:mysql://host:port/database?useCursorFetch=true")
+            .withFieldValue("fetch_size", 100)
+            .build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(Integer.valueOf(100), readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadAllowsPositiveFetchSizeWithCursorFetchInConnectionProperties() {
+    Row config =
+        Row.fromRow(READ_CONFIG)
+            .withFieldValue("connection_properties", "useCursorFetch=true;")
+            .withFieldValue("fetch_size", 100)
+            .build();
+    MySqlReadSchemaTransform readTransform = (MySqlReadSchemaTransform) READ_PROVIDER.from(config);
+    assertEquals(Integer.valueOf(100), readTransform.getConfigurationRow().getInt32("fetch_size"));
+  }
+
+  @Test
+  public void testReadRejectsPositiveFetchSizeWithoutCursorFetch() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", 100).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("useCursorFetch=true");
+    READ_PROVIDER.from(config);
+  }
+
+  @Test
+  public void testReadRejectsNegativeFetchSize() {
+    Row config = Row.fromRow(READ_CONFIG).withFieldValue("fetch_size", -1).build();
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Integer.MIN_VALUE");
+    READ_PROVIDER.from(config);
   }
 }

@@ -28,7 +28,7 @@ description = "Apache Beam :: SDKs :: Java :: Testing :: JUnit"
 dependencies {
   implementation enforcedPlatform(library.java.google_cloud_platform_libraries_bom)
   implementation project(path: ":sdks:java:core", configuration: "shadow")
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   // Needed to resolve TestPipeline's JUnit 4 TestRule type and @Category at compile time,
   // but should not leak to consumers at runtime.
   provided library.java.junit

@@ -38,7 +38,7 @@ dependencies {
   implementation library.java.jackson_core
   implementation library.java.joda_time
   implementation library.java.slf4j_api
-  implementation library.java.vendored_guava_32_1_2_jre
+  implementation library.java.guava
   implementation library.java.vendored_calcite_1_40_0
   // TODO(https://github.com/apache/beam/issues/21156): Determine how to build without this dependency
   provided "org.immutables:value:2.8.8"
@@ -51,4 +51,12 @@ dependencies {
   testImplementation library.java.hadoop_common
   testImplementation project(path: ":sdks:java:io:delta", configuration: "testRuntimeMigration")
   testImplementation project(path: ":runners:direct-java", configuration: "shadow")
+}
+
+configurations.all {
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
 }

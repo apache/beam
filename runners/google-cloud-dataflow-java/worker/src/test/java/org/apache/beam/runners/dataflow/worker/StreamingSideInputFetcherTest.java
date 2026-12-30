@@ -18,11 +18,16 @@
 package org.apache.beam.runners.dataflow.worker;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Sets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -33,6 +38,10 @@ import org.apache.beam.runners.core.StateNamespaces;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputState;
 import org.apache.beam.runners.dataflow.worker.windmill.Windmill;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateCache;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateInternals;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillStateReader;
+import org.apache.beam.runners.dataflow.worker.windmill.state.WindmillTagEncodingV1;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.TimeDomain;
@@ -43,6 +52,7 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.CausedByDrain;
@@ -52,8 +62,6 @@ import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.hamcrest.Matchers;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -180,6 +188,60 @@ public class StreamingSideInputFetcherTest {
       }
     }
     assertThat(restTimers, Matchers.contains(timer2));
+  }
+
+  @Test
+  public void testSideInputHoldUsesEarliestTimestampAcrossCombiners() {
+    PCollectionView<String> view = createView();
+    when(stepContext.issueSideInputFetch(
+            eq(view), any(BoundedWindow.class), eq(SideInputState.UNKNOWN)))
+        .thenReturn(false);
+
+    for (TimestampCombiner combiner :
+        new TimestampCombiner[] {
+          TimestampCombiner.EARLIEST, TimestampCombiner.END_OF_WINDOW, TimestampCombiner.LATEST
+        }) {
+      WindmillStateReader reader = mock(WindmillStateReader.class);
+      WindmillStateCache cache = WindmillStateCache.builder().setSizeMb(16).build();
+      ByteString key = ByteString.copyFromUtf8("k");
+      WindmillStateInternals<String> internals =
+          new WindmillStateInternals<>(
+              "k",
+              "family",
+              reader,
+              true,
+              cache
+                  .forComputation("comp")
+                  .forKey(WindmillComputationKey.create("comp", key, 1L), 1L, 1L)
+                  .forFamily("family"),
+              WindmillTagEncodingV1.instance(),
+              () -> () -> {});
+      when(stepContext.stateInternals()).thenReturn(internals);
+
+      WindowingStrategy<Object, IntervalWindow> strategy =
+          WindowingStrategy.of(WINDOW_FN).withTimestampCombiner(combiner);
+      StreamingSideInputFetcher<String, IntervalWindow> fetcher =
+          new StreamingSideInputFetcher<>(
+              Arrays.asList(view), StringUtf8Coder.of(), strategy, stepContext);
+
+      assertTrue(fetcher.storeIfBlocked(createDatum("early", 2)));
+      assertTrue(fetcher.storeIfBlocked(createDatum("late", 8)));
+      fetcher.persist();
+
+      Windmill.WorkItemCommitRequest.Builder commit =
+          Windmill.WorkItemCommitRequest.newBuilder()
+              .setKey(key)
+              .setShardingKey(1L)
+              .setWorkToken(1L);
+      internals.persist(commit);
+      Windmill.WorkItemCommitRequest req = commit.build();
+      assertEquals(1, req.getWatermarkHoldsCount());
+      assertEquals(
+          "Expected earliest hold for combiner " + combiner,
+          2_000L,
+          req.getWatermarkHolds(0).getTimestamps(0));
+      verifyNoInteractions(reader);
+    }
   }
 
   private StreamingSideInputFetcher<String, IntervalWindow> createFetcher(

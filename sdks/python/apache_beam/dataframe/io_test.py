@@ -23,6 +23,7 @@ import tempfile
 import typing
 import unittest
 from datetime import datetime
+from datetime import timezone
 from io import BytesIO
 from io import StringIO
 
@@ -138,6 +139,22 @@ A     B
           num_shards=1,
           file_naming=fileio.single_file_naming('out.csv'))
     self.assertEqual(glob.glob(output + '*'), [output + 'out.csv'])
+
+  def test_num_shards_with_one_batch(self):
+    data = pd.DataFrame({
+        'label': [str(i) for i in range(10)], 'rank': range(10)
+    })
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_csv(output + 'out', num_shards=3, index=False)
+    files = sorted(glob.glob(output + 'out*'))
+    self.assertEqual([os.path.basename(f) for f in files],
+                     ['out-0000%d-of-00003' % i for i in range(3)])
+    shards = [pd.read_csv(f, dtype={'label': str}) for f in files]
+    self.assertTrue(all(len(shard) for shard in shards))
+    pd.testing.assert_frame_equal(
+        pd.concat(shards).sort_values('rank').reset_index(drop=True), data)
 
   @pytest.mark.uses_pyarrow
   @unittest.skipIf(
@@ -461,6 +478,11 @@ X     , c1, c2
       file_name = fileio.default_file_naming('out.csv')(*args)
       return file_name.replace(':', '_')
 
+    def window_timestamp(seconds):
+      return datetime.fromtimestamp(
+          seconds,
+          timezone.utc).replace(tzinfo=None).isoformat().replace(':', '_')
+
     with beam.Pipeline() as p:
       pc = (
           p | beam.Create([MyRow(timestamp=i, value=i % 3) for i in range(20)])
@@ -472,16 +494,12 @@ X     , c1, c2
       deferred_df = convert.to_dataframe(pc)
       deferred_df.to_csv(output, file_naming=no_colon_file_naming, index=False)
 
-    first_window_files = (
-        f'{output}out.csv-'
-        f'{datetime.utcfromtimestamp(0).isoformat().replace(":", "_")}*')
+    first_window_files = f'{output}out.csv-{window_timestamp(0)}*'
     self.assertCountEqual(
         ['timestamp,value'] + [f'{i},{i % 3}' for i in range(10)],
         set(self.read_all_lines(first_window_files, delete=True)))
 
-    second_window_files = (
-        f'{output}out.csv-'
-        f'{datetime.utcfromtimestamp(10).isoformat().replace(":", "_")}*')
+    second_window_files = f'{output}out.csv-{window_timestamp(10)}*'
     self.assertCountEqual(
         ['timestamp,value'] + [f'{i},{i%3}' for i in range(10, 20)],
         set(self.read_all_lines(second_window_files, delete=True)))

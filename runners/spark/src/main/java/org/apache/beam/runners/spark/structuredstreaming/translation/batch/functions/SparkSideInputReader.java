@@ -17,18 +17,22 @@
  */
 package org.apache.beam.runners.spark.structuredstreaming.translation.batch.functions;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.beam.sdk.transforms.Materializations.ITERABLE_MATERIALIZATION_URN;
 import static org.apache.beam.sdk.transforms.Materializations.MULTIMAP_MATERIALIZATION_URN;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import java.io.Serializable;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.beam.runners.core.InMemoryMultimapSideInputView;
 import org.apache.beam.runners.core.SideInputReader;
+import org.apache.beam.runners.spark.structuredstreaming.translation.PipelineTranslator.TranslationState;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.transforms.Materializations.IterableView;
@@ -36,9 +40,9 @@ import org.apache.beam.sdk.transforms.Materializations.MultimapView;
 import org.apache.beam.sdk.transforms.ViewFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TupleTag;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.spark.broadcast.Broadcast;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -65,6 +69,23 @@ public class SparkSideInputReader implements SideInputReader, Serializable {
    */
   public static SideInputReader create(Map<String, Broadcast<SideInputValues<?>>> sideInputs) {
     return sideInputs.isEmpty() ? empty() : new SparkSideInputReader(sideInputs);
+  }
+
+  /** Broadcasts {@code views}, if any, and exposes them as a {@link SideInputReader}. */
+  public static <T> SideInputReader create(
+      Collection<PCollectionView<?>> views, TranslationState cxt) {
+    if (views.isEmpty()) {
+      return empty();
+    }
+    Map<String, Broadcast<SideInputValues<?>>> broadcasts =
+        Maps.newHashMapWithExpectedSize(views.size());
+    for (PCollectionView<?> view : views) {
+      PCollection<T> pCol = checkStateNotNull((PCollection<T>) view.getPCollection());
+      Broadcast<SideInputValues<T>> broadcast =
+          cxt.getSideInputBroadcast(pCol, SideInputValues.loader(pCol));
+      broadcasts.put(view.getTagInternal().getId(), (Broadcast) broadcast);
+    }
+    return create(broadcasts);
   }
 
   public static void validateMaterializations(Iterable<PCollectionView<?>> views) {

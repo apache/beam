@@ -59,8 +59,8 @@ from apache_beam.transforms.window import FixedWindows
 from apache_beam.transforms.window import GlobalWindows
 from apache_beam.transforms.window import TimestampCombiner
 from apache_beam.transforms.window import TimestampedValue
-from apache_beam.typehints import typehints
 from apache_beam.typehints import TypeCheckError
+from apache_beam.typehints import typehints
 from apache_beam.utils.timestamp import Timestamp
 
 
@@ -178,6 +178,53 @@ class CombineTest(unittest.TestCase):
   def test_empty_global_top(self):
     with TestPipeline() as p:
       assert_that(p | beam.Create([]) | combine.Top.Largest(10), equal_to([[]]))
+
+  def test_empty_global_top_without_defaults(self):
+    with TestPipeline() as p:
+      empty = p | beam.Create([])
+      assert_that(
+          empty | 'Of' >> combine.Top.Of(3).without_defaults(),
+          equal_to([]),
+          label='assert:of')
+      assert_that(
+          empty | 'Largest' >> combine.Top.Largest(3, has_defaults=False),
+          equal_to([]),
+          label='assert:largest')
+      assert_that(
+          empty | 'Smallest' >> combine.Top.Smallest(3, has_defaults=False),
+          equal_to([]),
+          label='assert:smallest')
+
+  def test_global_top_without_defaults(self):
+    with TestPipeline() as p:
+      result = (
+          p
+          | beam.Create([6, 3, 9, 1])
+          | combine.Top.Largest(2, has_defaults=False))
+      assert_that(result, equal_to([[9, 6]]))
+
+  def test_top_zero_without_defaults_on_nonempty_input(self):
+    with TestPipeline() as p:
+      result = p | beam.Create([3, 1]) | combine.Top.Of(0).without_defaults()
+      assert_that(result, equal_to([[]]))
+
+  def test_filtered_top_without_defaults(self):
+    with TestPipeline() as p:
+      result = (
+          p
+          | beam.Create([3, 1])
+          | beam.Filter(lambda _: False)
+          | combine.Top.Smallest(2, has_defaults=False))
+      assert_that(result, equal_to([]))
+
+  def test_empty_bundle_after_nonempty_bundle(self):
+    top = combine._TopPerBundle(2, key=None, reverse=True)
+    top.start_bundle()
+    top.process(3)
+    top.process(1)
+    self.assertEqual(len(list(top.finish_bundle())), 1)
+    top.start_bundle()
+    self.assertEqual(list(top.finish_bundle()), [])
 
   def test_sharded_top(self):
     elements = list(range(100))

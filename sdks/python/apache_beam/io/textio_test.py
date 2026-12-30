@@ -24,6 +24,7 @@ import gzip
 import json
 import logging
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -217,6 +218,29 @@ class TextSourceTest(unittest.TestCase):
         assert_that(dot_slash, equal_to(expected))
         assert_that(no_dot_slash, equal_to(expected))
       os.chdir(cwd)
+
+  def test_read_from_text_pathlike_file_pattern(self):
+    # A bare relative path gets a './' prefix, as it does for a string.
+    read = ReadFromText(pathlib.Path('pathlike.txt'), validate=False)
+    self.assertEqual(
+        read._source._pattern.get(), os.path.join('.', 'pathlike.txt'))
+
+    class EmptyPath(os.PathLike):
+      def __fspath__(self):
+        return ''
+
+    class BytesPath(os.PathLike):
+      def __fspath__(self):
+        return b'pathlike.txt'
+
+    # An empty os.PathLike stays empty and fails like an empty string, instead
+    # of becoming './' and matching every file in the working directory.
+    self.assertEqual(
+        ReadFromText(EmptyPath(), validate=False)._source._pattern.get(), '')
+    with self.assertRaisesRegex(OSError, 'No files found'):
+      ReadFromText(EmptyPath())
+    with self.assertRaisesRegex(TypeError, 'file_pattern must be'):
+      ReadFromText(BytesPath(), validate=False)
 
   def test_read_from_text_with_value_provider(self):
     class UserDefinedOptions(PipelineOptions):
@@ -1625,6 +1649,17 @@ class TextSinkTest(unittest.TestCase):
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
 
+  def test_write_and_read_pipeline_with_pathlike(self):
+    path = pathlib.Path(self.tempdir) / 'pathlike'
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | beam.core.Create(self.lines)
+      pcoll | 'Write' >> WriteToText(path)  # pylint: disable=expression-not-assigned
+
+    with TestPipeline() as pipeline:
+      pcoll = pipeline | 'Read' >> ReadFromText(
+          path.with_name(path.name + '*'), coder=coders.BytesCoder())
+      assert_that(pcoll, equal_to(self.lines))
+
   def test_write_pipeline_non_globalwindow_input(self):
     with TestPipeline() as p:
       _ = (
@@ -1639,6 +1674,39 @@ class TextSinkTest(unittest.TestCase):
         read_result.extend(f.read().splitlines())
 
     self.assertEqual(sorted(read_result), sorted(self.lines))
+
+  def test_write_pipeline_outputs_final_file_paths(self):
+    # assert_that groups the output, which failed the job on Prism while it was
+    # timestamped past the end of the global window (#41245).
+    expected = [self.path + '-%05d-of-00003' % i for i in range(3)]
+    with TestPipeline() as pipeline:
+      file_paths = (
+          pipeline
+          | beam.core.Create(self.lines)
+          | 'Write' >> WriteToText(self.path, num_shards=3))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(self.path + '*')), expected)
+
+  def test_write_pipeline_output_timestamps_in_global_window(self):
+    # Output timestamped past the end of the global window is dropped, or fails
+    # the job, when it is grouped downstream (#41245).
+    def output_timestamp(unused_path, ts=beam.DoFn.TimestampParam):
+      # Emit the timestamp as a value, so assert_that can group it either way.
+      return beam.window.TimestampedValue(ts, 0)
+
+    for num_shards in (0, 3):
+      with TestPipeline() as pipeline:
+        timestamps = (
+            pipeline
+            | beam.core.Create(self.lines)
+            | 'Write' >> WriteToText(
+                self.path + '-%d' % num_shards, num_shards=num_shards)
+            | beam.Map(output_timestamp))
+        assert_that(
+            timestamps,
+            equal_to([beam.window.GlobalWindow().max_timestamp()] *
+                     max(num_shards, 1)))
 
   def test_write_pipeline_auto_compression(self):
     with TestPipeline() as pipeline:
@@ -2052,6 +2120,30 @@ class WriteStreamingTest(unittest.TestCase):
   def tearDown(self):
     if os.path.exists(self.tempdir):
       shutil.rmtree(self.tempdir)
+
+  def test_write_streaming_outputs_final_file_paths(self):
+    prefix = os.path.join(self.tempdir, 'output')
+    expected = [
+        prefix + '-[0.0, 10.0)-00000-of-00001.txt',
+        prefix + '-[10.0, 20.0)-00000-of-00001.txt',
+    ]
+    with TestPipeline() as p:
+      file_paths = (
+          p
+          | TestStream().advance_watermark_to(0).add_elements([
+              beam.window.TimestampedValue('a', 1),
+              beam.window.TimestampedValue('b', 2)
+          ]).advance_watermark_to(15).add_elements([
+              beam.window.TimestampedValue('c', 16)
+          ]).advance_watermark_to_infinity()
+          | WriteToText(
+              prefix,
+              file_name_suffix='.txt',
+              num_shards=1,
+              triggering_frequency=10))
+      assert_that(file_paths, equal_to(expected))
+
+    self.assertEqual(sorted(glob.glob(glob.escape(prefix) + '*')), expected)
 
   def test_write_streaming_2_shards_default_shard_name_template(
       self, num_shards=2):

@@ -54,18 +54,22 @@ on:
 
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
+
+permissions:
+  contents: read
 
 jobs:
   publish_java_artifacts:
     if:  ${{ fromJson(github.event.inputs.STAGE).java_artifacts == 'yes'}}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: "v${{ github.event.inputs.RELEASE }}-RC${{ github.event.inputs.RC }}"
           repository: apache/beam
-          persist-credentials: true
+          persist-credentials: false
       - name: Install Java 11
         uses: actions/setup-java@v6
         with:
@@ -98,7 +102,7 @@ jobs:
       - name: Configure git
         run: git config credential.helper store
       - name: Stage Java Artifacts into Maven
-        run: ./gradlew publish -Psigning.gnupg.keyName=${STEPS_IMPORT_GPG_OUTPUTS_FINGERPRINT} -PisRelease -Pjava21Home=$JAVA_HOME_21_X64 --no-daemon --no-parallel
+        run: ./gradlew publish --no-build-cache -Psigning.gnupg.keyName=${STEPS_IMPORT_GPG_OUTPUTS_FINGERPRINT} -PisRelease -Pjava21Home=$JAVA_HOME_21_X64 --no-daemon --no-parallel
         env:
           STEPS_IMPORT_GPG_OUTPUTS_FINGERPRINT: ${{steps.import_gpg.outputs.fingerprint}}
 
@@ -177,6 +181,9 @@ jobs:
           GITHUB_EVENT_INPUTS_APACHE_PASSWORD: ${{ github.event.inputs.APACHE_PASSWORD }}
 
   stage_python_artifacts:
+    permissions:
+      contents: read
+      actions: read
     if:  ${{ fromJson(github.event.inputs.STAGE).python_artifacts == 'yes'}}
     needs: [stage_java_source, build_and_stage_prism] # Enforce ordering to avoid svn conflicts
     runs-on: ubuntu-22.04
@@ -184,7 +191,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          persist-credentials: true
+          persist-credentials: false
       - name: Mask Apache Password
         run: |
           # Workaround for Actions bug - https://github.com/actions/runner/issues/643
@@ -208,6 +215,8 @@ jobs:
         with:
           python-version: default
           disable-cache: true
+          python-cache: false
+          tox-cache: false
       - name: Import GPG key
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd
@@ -293,7 +302,7 @@ jobs:
         with:
           ref: "v${{ github.event.inputs.RELEASE }}-RC${{ github.event.inputs.RC }}"
           repository: apache/beam
-          persist-credentials: true
+          persist-credentials: false
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@v2.0.0
       - name: Install Java
@@ -320,7 +329,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Push docker images
-        run: ./gradlew ${{ matrix.images_to_publish.gradle_task }} -PisRelease -Pdocker-pull-licenses -Pprune-images ${{ matrix.images_to_publish.include_skip_flags }} -Pdocker-tag=${GITHUB_EVENT_INPUTS_RELEASE}rc${GITHUB_EVENT_INPUTS_RC} -Pjava21Home=$JAVA_HOME_21_X64 --no-daemon --no-parallel
+        run: ./gradlew ${{ matrix.images_to_publish.gradle_task }} --no-build-cache -PisRelease -Pdocker-pull-licenses -Pprune-images ${{ matrix.images_to_publish.include_skip_flags }} -Pdocker-tag=${GITHUB_EVENT_INPUTS_RELEASE}rc${GITHUB_EVENT_INPUTS_RC} -Pjava21Home=$JAVA_HOME_21_X64 --no-daemon --no-parallel
         env:
           GITHUB_EVENT_INPUTS_RELEASE: ${{ github.event.inputs.RELEASE }}
           GITHUB_EVENT_INPUTS_RC: ${{ github.event.inputs.RC }}
@@ -345,7 +354,7 @@ jobs:
           ref: "v${{ github.event.inputs.RELEASE }}-RC${{ github.event.inputs.RC }}"
           repository: apache/beam
           path: beam
-          persist-credentials: true
+          persist-credentials: false
       - name: Checkout Beam Site Repo
         uses: actions/checkout@v7
         with:
@@ -362,6 +371,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install Java 21
         uses: actions/setup-java@v6
         with:
@@ -391,11 +401,11 @@ jobs:
       - name: Build Java Docs
         working-directory: beam
         run: |
-            ./gradlew :sdks:java:javadoc:aggregateJavadoc -PisRelease -PdisableSpotlessCheck=true --no-daemon --no-parallel
+            ./gradlew :sdks:java:javadoc:aggregateJavadoc --no-build-cache -PisRelease -PdisableSpotlessCheck=true --no-daemon --no-parallel
       - name: Build YAML Docs
         working-directory: beam
         run: |
-            ./gradlew :sdks:python:generateYamlDocs -PisRelease
+            ./gradlew :sdks:python:generateYamlDocs --no-build-cache -PisRelease
       - name: Add canonical link into javadocs
         uses: cicirello/javadoc-cleanup@v1
         with:
@@ -471,7 +481,7 @@ jobs:
         with:
           ref: "v${{ github.event.inputs.RELEASE }}-RC${{ github.event.inputs.RC }}"
           repository: apache/beam
-          persist-credentials: true
+          persist-credentials: false
       - name: Mask Apache Password
         run: |
           # Workaround for Actions bug - https://github.com/actions/runner/issues/643
@@ -490,6 +500,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
+          cache: false
       - name: Import GPG key
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd
@@ -627,11 +638,11 @@ jobs:
       - name: Build Expansion Service Jar
         working-directory: beam
         run: |
-          ./gradlew sdks:java:io:expansion-service:shadowJar
+          ./gradlew sdks:java:io:expansion-service:shadowJar --no-build-cache
       - name: Build GCP Expansion Service Jar
         working-directory: beam
         run: |
-          ./gradlew sdks:java:io:google-cloud-platform:expansion-service:shadowJar
+          ./gradlew sdks:java:io:google-cloud-platform:expansion-service:shadowJar --no-build-cache
       - name: Copy expansion service jars
         working-directory: beam
         run: |

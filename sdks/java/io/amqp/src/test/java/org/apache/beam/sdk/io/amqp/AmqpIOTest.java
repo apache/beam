@@ -18,20 +18,26 @@
 package org.apache.beam.sdk.io.amqp;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.activemq.junit.EmbeddedActiveMQBroker;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Count;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.qpid.proton.amqp.messaging.AmqpValue;
 import org.apache.qpid.proton.message.Message;
 import org.apache.qpid.proton.messenger.Messenger;
+import org.apache.qpid.proton.messenger.Tracker;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -103,6 +109,103 @@ public class AmqpIOTest {
     for (int i = 0; i < 100; i++) {
       assertTrue(received.contains("AmqpValue{Test " + i + "}"));
     }
+  }
+
+  @Test
+  public void testRestoredCheckpointAcknowledgesOnlyItsOwnLiveTrackers() throws Exception {
+    List<Tracker> accepted = new ArrayList<>();
+    Messenger messenger =
+        (Messenger)
+            Proxy.newProxyInstance(
+                Messenger.class.getClassLoader(),
+                new Class<?>[] {Messenger.class},
+                (proxy, method, args) -> {
+                  if ("accept".equals(method.getName()) && args != null && args.length >= 1) {
+                    accepted.add((Tracker) args[0]);
+                  }
+                  return null;
+                });
+
+    Tracker t1 =
+        (Tracker)
+            Proxy.newProxyInstance(
+                Tracker.class.getClassLoader(), new Class<?>[] {Tracker.class}, (p, m, a) -> null);
+    Tracker t2 =
+        (Tracker)
+            Proxy.newProxyInstance(
+                Tracker.class.getClassLoader(), new Class<?>[] {Tracker.class}, (p, m, a) -> null);
+    Tracker t3 =
+        (Tracker)
+            Proxy.newProxyInstance(
+                Tracker.class.getClassLoader(), new Class<?>[] {Tracker.class}, (p, m, a) -> null);
+
+    AmqpIO.UnboundedAmqpSource source =
+        new AmqpIO.UnboundedAmqpSource(
+            AmqpIO.read().withAddresses(Collections.singletonList(broker.getQueueUri("testCp"))));
+    AmqpIO.AmqpCheckpointMark.Preparer preparer = new AmqpIO.AmqpCheckpointMark.Preparer();
+    AtomicInteger activeCheckpoints = new AtomicInteger(0);
+    AtomicInteger drainedCallbacks = new AtomicInteger(0);
+    long liveBefore = AmqpIO.AmqpCheckpointMark.liveCheckpointCount();
+
+    preparer.add(t1);
+    AmqpIO.AmqpCheckpointMark cp1 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
+    preparer.add(t2);
+    AmqpIO.AmqpCheckpointMark cp2 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
+    AmqpIO.AmqpCheckpointMark emptyCp =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
+    preparer.add(t3);
+    AmqpIO.AmqpCheckpointMark cp3 =
+        preparer.newCheckpoint(messenger, activeCheckpoints, drainedCallbacks::incrementAndGet);
+
+    assertEquals(3, activeCheckpoints.get());
+    assertEquals(liveBefore + 3, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+
+    // Restoring cp2 and finalizing it acknowledges only cp2, without touching earlier or later
+    // checkpoints.
+    AmqpIO.AmqpCheckpointMark restoredCp2 = CoderUtils.clone(source.getCheckpointMarkCoder(), cp2);
+    restoredCp2.finalizeCheckpoint();
+    assertEquals(1, accepted.size());
+    assertSame(t2, accepted.get(0));
+    assertEquals(2, activeCheckpoints.get());
+    assertEquals(liveBefore + 2, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+    assertEquals(0, drainedCallbacks.get());
+
+    // Finalizing an empty checkpoint does not acknowledge earlier or later checkpoints.
+    emptyCp.finalizeCheckpoint();
+    assertEquals(1, accepted.size());
+    assertEquals(2, activeCheckpoints.get());
+
+    // Resuming from a restored cp3 does not prematurely acknowledge cp1 or cp3.
+    AmqpIO.AmqpCheckpointMark restoredCp3 = CoderUtils.clone(source.getCheckpointMarkCoder(), cp3);
+    source.createReader(PipelineOptionsFactory.create(), restoredCp3);
+    assertEquals(1, accepted.size());
+    assertEquals(2, activeCheckpoints.get());
+    assertEquals(liveBefore + 2, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+
+    // Explicit finalization of cp1 and restored cp3 acknowledges each once and triggers drain.
+    cp1.finalizeCheckpoint();
+    assertEquals(2, accepted.size());
+    assertSame(t1, accepted.get(1));
+    assertEquals(1, activeCheckpoints.get());
+    assertEquals(0, drainedCallbacks.get());
+
+    restoredCp3.finalizeCheckpoint();
+    assertEquals(3, accepted.size());
+    assertSame(t3, accepted.get(2));
+    assertEquals(0, activeCheckpoints.get());
+    assertEquals(liveBefore, AmqpIO.AmqpCheckpointMark.liveCheckpointCount());
+    assertEquals(1, drainedCallbacks.get());
+
+    // Subsequent finalize calls on original or restored copies are no-ops.
+    cp1.finalizeCheckpoint();
+    cp2.finalizeCheckpoint();
+    restoredCp2.finalizeCheckpoint();
+    cp3.finalizeCheckpoint();
+    restoredCp3.finalizeCheckpoint();
+    assertEquals(3, accepted.size());
+    assertEquals(1, drainedCallbacks.get());
   }
 
   private static class EmbeddedAmqpBroker extends EmbeddedActiveMQBroker {

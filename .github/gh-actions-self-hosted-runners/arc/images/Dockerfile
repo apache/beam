@@ -24,9 +24,9 @@ RUN docker buildx install && docker buildx version
 
 
 USER root
-# Native build toolchain for Python C extensions.
+# Native build toolchain for Python C extensions and CLI tools used by workflows.
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential time rsync openssh-client wget && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential time rsync openssh-client wget ripgrep && \
     rm -rf /var/lib/apt/lists/*
 #Install Node
 RUN curl -OL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz && \
@@ -79,6 +79,11 @@ RUN curl -OL https://archive.apache.org/dist/maven/maven-3/3.9.4/binaries/apache
     mv apache-maven-3.9.4 /usr/local/maven
 ENV PATH="${PATH}:/usr/local/maven/bin"
 ENV MAVEN_HOME="/usr/local/maven"
+
+# Pre-job policy guard script used by release-runner-2404 when
+# ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh is enabled.
+COPY release-job-guard.sh /opt/beam/release-job-guard.sh
+RUN chown root:root /opt/beam/release-job-guard.sh && chmod 0755 /opt/beam/release-job-guard.sh
 
 # Needed to transfer path addtitions to runner environment
 RUN echo PATH=$PATH >> /runnertmp/.env

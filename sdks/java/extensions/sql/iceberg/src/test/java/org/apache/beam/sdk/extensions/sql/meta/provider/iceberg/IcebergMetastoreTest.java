@@ -23,6 +23,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.io.IOException;
 import java.util.Map;
@@ -31,8 +33,6 @@ import org.apache.beam.sdk.extensions.sql.TableUtils;
 import org.apache.beam.sdk.extensions.sql.meta.BeamSqlTable;
 import org.apache.beam.sdk.extensions.sql.meta.Table;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 import org.junit.Before;
@@ -117,8 +117,8 @@ public class IcebergMetastoreTest {
         .catalogConfig
         .catalog()
         .buildTable(
-            TableIdentifier.of(catalog.currentDatabase(), "unknown_table"),
-            new org.apache.iceberg.Schema(optional(1, "c", Types.UnknownType.get())))
+            TableIdentifier.of(catalog.currentDatabase(), "variant_table"),
+            new org.apache.iceberg.Schema(optional(1, "c", Types.VariantType.get())))
         .withProperty("format-version", "3")
         .create();
 
@@ -126,7 +126,7 @@ public class IcebergMetastoreTest {
 
     assertEquals(ImmutableSet.of(tableName), tables.keySet());
     assertEquals(tableName, tables.get(tableName).getName());
-    assertThrows(RuntimeException.class, () -> metastore().getTable("unknown_table"));
+    assertThrows(RuntimeException.class, () -> metastore().getTable("variant_table"));
   }
 
   @Test

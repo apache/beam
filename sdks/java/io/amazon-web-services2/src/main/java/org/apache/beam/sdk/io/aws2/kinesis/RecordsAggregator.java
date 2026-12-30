@@ -21,6 +21,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static software.amazon.awssdk.core.SdkBytes.fromByteArrayUnsafe;
 import static software.amazon.kinesis.retrieval.kpl.Messages.Record;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -30,7 +31,6 @@ import java.util.TreeMap;
 import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.VarInt;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsRequestEntry;

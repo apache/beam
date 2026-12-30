@@ -23,8 +23,9 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableMap;
 import java.util.Map;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -70,7 +71,7 @@ public class SideInputTableTest {
     assertThrows(NullPointerException.class, () -> new SideInputTable(null));
     TableIdentifier tableId = TableIdentifier.of("default", "null_check_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     assertThrows(
         NullPointerException.class, () -> new SideInputTable(spec, (Map<String, String>) null));
   }
@@ -95,7 +96,7 @@ public class SideInputTableTest {
             .withProperties(properties)
             .create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec, ImmutableMap.of());
 
     assertEquals(realTable.name(), sideInputTable.name());
@@ -125,7 +126,7 @@ public class SideInputTableTest {
     Table realTable =
         catalog.buildTable(tableId, TestFixtures.SCHEMA).withPartitionSpec(partitionSpec).create();
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     PartitionKey partitionKey = new PartitionKey(sideInputTable.spec(), sideInputTable.schema());
@@ -152,7 +153,7 @@ public class SideInputTableTest {
     TableIdentifier tableId = TableIdentifier.of("default", "unpartitioned_writer_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     PartitionKey partitionKey = new PartitionKey(sideInputTable.spec(), sideInputTable.schema());
@@ -182,7 +183,7 @@ public class SideInputTableTest {
   public void testUnsupportedAndNoOpOperationsThrowExceptions() {
     TableIdentifier tableId = TableIdentifier.of("default", "mutations_test_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable sideInputTable = new SideInputTable(spec);
 
     // Refresh & Snapshot operations must throw UnsupportedOperationException
@@ -225,8 +226,8 @@ public class SideInputTableTest {
     Table realTable1 = catalog.createTable(tableId1, TestFixtures.SCHEMA);
     Table realTable2 = catalog.createTable(tableId2, TestFixtures.SCHEMA);
 
-    SerializableTableSpec spec1 = SerializableTableSpec.fromTable(tableId1, realTable1);
-    SerializableTableSpec spec2 = SerializableTableSpec.fromTable(tableId2, realTable2);
+    SerializableTableSpec spec1 = TestFixtures.tableSpec(tableId1, realTable1);
+    SerializableTableSpec spec2 = TestFixtures.tableSpec(tableId2, realTable2);
 
     SideInputTable table1a = new SideInputTable(spec1);
     SideInputTable table1b = new SideInputTable(spec1);
@@ -243,7 +244,7 @@ public class SideInputTableTest {
   public void testSideInputTableWithHadoopConfiguration() {
     TableIdentifier tableId = TableIdentifier.of("default", "side_input_hadoop_conf_table");
     Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
 
     Configuration conf = new Configuration();
     conf.set("custom.sideinput.prop", "custom-value-456");
@@ -263,7 +264,7 @@ public class SideInputTableTest {
             .setConfigProperties(ImmutableMap.of("catalog.conf.prop", "val-789"))
             .build();
 
-    SerializableTableSpec specFromConfig = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec specFromConfig = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable tableFromCatalogConfig = new SideInputTable(specFromConfig, catalogConfig);
     FileIO ioFromConfig = tableFromCatalogConfig.io();
     assertNotNull(ioFromConfig);
@@ -271,7 +272,7 @@ public class SideInputTableTest {
     assertEquals("val-789", ((HadoopConfigurable) ioFromConfig).getConf().get("catalog.conf.prop"));
 
     // Test constructor accepting EncryptionManager and hadoopConf
-    SerializableTableSpec specWithEncryption = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec specWithEncryption = TestFixtures.tableSpec(tableId, realTable);
     SideInputTable tableWithEncryptionAndConf =
         new SideInputTable(specWithEncryption, PlaintextEncryptionManager.instance(), conf);
     FileIO ioWithEncryption = tableWithEncryptionAndConf.io();
@@ -285,5 +286,47 @@ public class SideInputTableTest {
     // Test constructor rejecting null catalogConfig
     assertThrows(
         NullPointerException.class, () -> new SideInputTable(spec, (IcebergCatalogConfig) null));
+  }
+
+  @Test
+  public void testSideInputTableResolvesSecretPlaceholdersInHadoopConfiguration() {
+    TableIdentifier tableId = TableIdentifier.of("default", "side_input_secret_table");
+    Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setConfigProperties(
+                ImmutableMap.of(
+                    "fs.s3a.secret.key", "${type:TestSecret;secret:side-input-secret}",
+                    "custom.home", "${env.HOME}/dir"))
+            .build();
+
+    SideInputTable sideInputTable =
+        new SideInputTable(TestFixtures.tableSpec(tableId, realTable), catalogConfig);
+
+    Configuration conf = ((HadoopConfigurable) sideInputTable.io()).getConf();
+    assertEquals("side-input-secret", conf.get("fs.s3a.secret.key"));
+    // Other ${...} are left for Hadoop's own variable expansion.
+    assertEquals("${env.HOME}/dir", conf.getRaw("custom.home"));
+  }
+
+  @Test
+  public void testSideInputTableDoesNotResolveCatalogPropertiesOfUnencryptedTables() {
+    TableIdentifier tableId = TableIdentifier.of("default", "side_input_unencrypted_table");
+    Table realTable = catalog.createTable(tableId, TestFixtures.SCHEMA);
+    String secret = "catalog-only-" + System.nanoTime();
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("test_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of("token", "${type:CountingTestSecret;secret:" + secret + "}"))
+            .build();
+
+    SideInputTable sideInputTable =
+        new SideInputTable(TestFixtures.tableSpec(tableId, realTable), catalogConfig);
+
+    // Catalog properties are only needed for the KMS client of encrypted tables.
+    assertTrue(sideInputTable.encryption() instanceof PlaintextEncryptionManager);
+    assertEquals(0, TestSecretRegistrar.fetches(secret));
   }
 }

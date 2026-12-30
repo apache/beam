@@ -348,7 +348,15 @@ public class SchemaTest {
             "fields",
             "hashCode",
             "uuid",
-            "options");
+            "options",
+            // Derived transient/static metadata caches recomputed lazily per Schema instance.
+            "FLAG_HAS_NULLABLE_FIELDS",
+            "FLAG_HAS_LOGICAL_TYPES",
+            "FLAG_STATIC_ENCODING",
+            "OPTION_STATIC_ENCODING",
+            "metadata",
+            "cachedFieldNames",
+            "rowWithGettersCachePlan");
 
     // Current attributes in Schema object.
     List<String> currentAttributes =
@@ -541,6 +549,16 @@ public class SchemaTest {
     thrown.expectMessage("Cannot find field bar in schema " + schema);
 
     schema.indexOf("bar");
+  }
+
+  @Test
+  public void testIndexOfWithDefault() {
+    Schema schema = Schema.builder().addStringField("foo").addInt32Field("bar").build();
+    assertEquals(0, schema.indexOfWithDefault("foo", -1));
+    assertEquals(1, schema.indexOfWithDefault("bar", -1));
+    assertEquals(-1, schema.indexOfWithDefault("missing", -1));
+    assertEquals(42, schema.indexOfWithDefault("missing", 42));
+    assertEquals(-1, schema.indexOfWithDefault(null, -1));
   }
 
   @Test

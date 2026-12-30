@@ -17,10 +17,11 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableSet;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -29,7 +30,6 @@ import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldDescription;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.beam.sdk.schemas.transforms.providers.ErrorHandling;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 
 /**
  * Configuration for reading from a Kafka topic.
@@ -42,11 +42,11 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 @AutoValue
 public abstract class KafkaReadSchemaTransformConfiguration {
 
-  public static final Set<String> VALID_START_OFFSET_VALUES = Sets.newHashSet("earliest", "latest");
+  public static final Set<String> VALID_START_OFFSET_VALUES = ImmutableSet.of("earliest", "latest");
 
   public static final String VALID_FORMATS_STR = "RAW,STRING,AVRO,JSON,PROTO";
   public static final Set<String> VALID_DATA_FORMATS =
-      Sets.newHashSet(VALID_FORMATS_STR.split(","));
+      ImmutableSet.copyOf(VALID_FORMATS_STR.split(","));
 
   public void validate() {
     final String startOffset = this.getAutoOffsetResetConfig();

@@ -33,6 +33,8 @@ import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.logicaltypes.Date;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -76,7 +78,7 @@ public class BeamRowWrapper implements StructLike {
 
     for (int i = 0; i < size; i++) {
       types[i] = schema.getField(i).getType();
-      getters[i] = buildGetter(types[i], struct.fields().get(i).type());
+      getters[i] = buildGetter(types[i], struct.fields().get(i));
     }
   }
 
@@ -127,10 +129,18 @@ public class BeamRowWrapper implements StructLike {
    * <ul>
    *   <li>UUID: Converts {@code byte[]} to Iceberg's UUID representation.
    *   <li>DateTime: Converts Beam {@code DateTime} or logical types to microsecond timestamps.
+   *   <li>Nanos timestamp columns: Converts any Beam timestamp value to nanoseconds.
    *   <li>Nested Rows: Recursively wraps nested structures in a new {@code BeamRowWrapper}.
    * </ul>
    */
-  private static @Nullable PositionalGetter<?> buildGetter(FieldType beamType, Type icebergType) {
+  private static @Nullable PositionalGetter<?> buildGetter(
+      FieldType beamType, Types.NestedField field) {
+    Type icebergType = field.type();
+    if (icebergType.typeId() == Type.TypeID.TIMESTAMP_NANO) {
+      return (row, pos) ->
+          IcebergUtils.timestampNanos(
+              field.name(), icebergType, checkStateNotNull(row.getValue(pos)));
+    }
     switch (beamType.getTypeName()) {
       case BYTE:
         return Row::getByte;
@@ -179,6 +189,10 @@ public class BeamRowWrapper implements StructLike {
                   checkStateNotNull(row.getLogicalTypeValue(pos, LocalTime.class)));
         } else if (beamType.isLogicalType(FixedPrecisionNumeric.IDENTIFIER)) {
           return (row, pos) -> row.getLogicalTypeValue(pos, BigDecimal.class);
+        } else if (beamType.isLogicalType(Geometry.IDENTIFIER)
+            || beamType.isLogicalType(Geography.IDENTIFIER)) {
+          return (row, pos) ->
+              ByteBuffer.wrap(checkStateNotNull(row.getLogicalTypeValue(pos, byte[].class)));
         } else {
           return null;
         }

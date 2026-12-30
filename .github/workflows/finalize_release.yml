@@ -35,13 +35,12 @@ env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   push_docker_artifacts:
     if: ${{github.event.inputs.PUSH_DOCKER_ARTIFACTS == 'yes'}}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     steps:
     - name: Login to Docker Hub
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
@@ -95,12 +94,12 @@ jobs:
 
   publish_python_artifacts:
     if: ${{github.event.inputs.PUBLISH_PYTHON_ARTIFACTS == 'yes'}}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     steps:
     - name: Checkout
       uses: actions/checkout@v7
       with:
-        persist-credentials: true
+        persist-credentials: false
     - name: Mask PyPi password
       run: |
         # Workaround for Actions bug - https://github.com/actions/runner/issues/643
@@ -121,6 +120,8 @@ jobs:
       with:
         python-version: 3.11
         disable-cache: true
+        python-cache: false
+        tox-cache: false
     - name: Install dependencies
       run: |
         sudo apt-get update --yes
@@ -141,7 +142,7 @@ jobs:
 
   push_git_tags:
     if: ${{github.event.inputs.TAG_RELEASE == 'yes'}}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     steps:
     - name: Checkout
       uses: actions/checkout@v7

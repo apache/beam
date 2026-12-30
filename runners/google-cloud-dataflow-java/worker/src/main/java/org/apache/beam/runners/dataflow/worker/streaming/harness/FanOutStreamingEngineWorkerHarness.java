@@ -17,11 +17,20 @@
  */
 package org.apache.beam.runners.dataflow.worker.streaming.harness;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap.toImmutableMap;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.net.HostAndPort;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map.Entry;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -34,7 +43,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import javax.annotation.CheckReturnValue;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -61,14 +69,6 @@ import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudge
 import org.apache.beam.runners.dataflow.worker.windmill.work.budget.GetWorkBudgetDistributor;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.util.MoreFutures;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Streams;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -115,6 +115,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   @GuardedBy("metadataLock")
   private WindmillEndpoints.Type pendingMetadataType;
 
+  @GuardedBy("metadataLock")
+  private boolean isShutdown;
+
   @GuardedBy("this")
   private boolean started;
 
@@ -135,6 +138,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     this.jobHeader = jobHeader;
     this.getDataMetricTracker = getDataMetricTracker;
     this.started = false;
+    this.isShutdown = false;
     this.streamFactory = streamFactory;
     this.workItemScheduler = workItemScheduler;
     this.backends = new AtomicReference<>(StreamingEngineBackends.EMPTY);
@@ -142,7 +146,10 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     this.dispatcherClient = dispatcherClient;
     this.windmillStreamManager =
         Executors.newCachedThreadPool(
-            new ThreadFactoryBuilder().setNameFormat(STREAM_MANAGER_THREAD_NAME).build());
+            new ThreadFactoryBuilder()
+                .setDaemon(true)
+                .setNameFormat(STREAM_MANAGER_THREAD_NAME)
+                .build());
     this.workerMetadataConsumer = workerMetadataConsumer;
     this.getWorkBudgetDistributor = getWorkBudgetDistributor;
     this.totalGetWorkBudget = totalGetWorkBudget;
@@ -179,6 +186,7 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         getDataMetricTracker,
         Executors.newSingleThreadExecutor(
             new ThreadFactoryBuilder()
+                .setDaemon(true)
                 .setNameFormat(WORKER_METADATA_CONSUMER_THREAD_NAME)
                 .build()));
   }
@@ -249,10 +257,19 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   @Override
   public synchronized void shutdown() {
     Preconditions.checkState(started, "FanOutStreamingEngineWorkerHarness never started.");
+    synchronized (metadataLock) {
+      if (isShutdown) {
+        return;
+      }
+      isShutdown = true;
+    }
     Preconditions.checkNotNull(getWorkerMetadataStream).shutdown();
     workerMetadataConsumer.shutdownNow();
+    // Both shutdown() and consumeWindmillWorkerEndpoints() are synchronized on this, so no
+    // metadata update can be in flight here, and any queued task that acquires this later will
+    // observe isShutdown and return immediately.
     // Close all the streams blocking until this completes to not leak resources.
-    closeStreamsNotIn(WindmillEndpoints.none()).join();
+    closeStreamsNotIn(backends.get(), WindmillEndpoints.none()).join();
     channelCachingStubFactory.shutdown();
 
     try {
@@ -277,6 +294,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
 
   private void consumeWorkerMetadata(WindmillEndpoints windmillEndpoints) {
     synchronized (metadataLock) {
+      if (isShutdown) {
+        return;
+      }
       // Only process versions greater than what we currently have to prevent double processing of
       // metadata. workerMetadataConsumer is single-threaded so we maintain ordering.
       // The endpoints are also consumed if the version is the same but the type of endpoints
@@ -296,7 +316,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
     // queued up while a previous version of the windmillEndpoints were being consumed. Only consume
     // the endpoints if they are the most current version.
     synchronized (metadataLock) {
-      if (newWindmillEndpoints.version() < pendingMetadataVersion
+      if (isShutdown
+          || newWindmillEndpoints.version() < pendingMetadataVersion
           || newWindmillEndpoints.type() != pendingMetadataType) {
         return;
       }
@@ -312,58 +333,88 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
         newWindmillEndpoints.globalDataEndpoints().size(),
         activeMetadataType,
         newWindmillEndpoints.type());
-    closeStreamsNotIn(newWindmillEndpoints).join();
+    StreamingEngineBackends previousBackends = backends.get();
+    ImmutableMap<String, GlobalDataStreamSender> newGlobalDataStreams =
+        createNewGlobalDataStreams(
+            previousBackends.globalDataStreams(), newWindmillEndpoints.globalDataEndpoints());
     ImmutableMap<Endpoint, WindmillStreamSender> newStreams =
-        createAndStartNewStreams(newWindmillEndpoints.windmillEndpoints()).join();
+        createAndStartNewStreams(
+                previousBackends.windmillStreams(), newWindmillEndpoints.windmillEndpoints())
+            .join();
     StreamingEngineBackends newBackends =
         StreamingEngineBackends.builder()
             .setWindmillStreams(newStreams)
-            .setGlobalDataStreams(
-                createNewGlobalDataStreams(newWindmillEndpoints.globalDataEndpoints()))
+            .setGlobalDataStreams(newGlobalDataStreams)
             .build();
+    // Publish the new work and global data senders and distribute budget before closing displaced
+    // streams so concurrent callers do not hit closed streams and replacement streams are not
+    // stalled waiting on old stream teardown.
     backends.set(newBackends);
     getWorkBudgetDistributor.distributeBudget(newStreams.values(), totalGetWorkBudget);
     activeMetadataVersion = newWindmillEndpoints.version();
     activeMetadataType = newWindmillEndpoints.type();
+    closeStreamsNotIn(previousBackends, newWindmillEndpoints).join();
   }
 
   /** Close the streams that are no longer valid asynchronously. */
   @CanIgnoreReturnValue
-  private CompletableFuture<Void> closeStreamsNotIn(WindmillEndpoints newWindmillEndpoints) {
-    StreamingEngineBackends currentBackends = backends.get();
-    Stream<CompletableFuture<Void>> closeStreamFutures =
-        currentBackends.windmillStreams().entrySet().stream()
-            .filter(
-                connectionAndStream ->
-                    !newWindmillEndpoints
-                        .windmillEndpoints()
-                        .contains(connectionAndStream.getKey()))
-            .map(
-                entry ->
-                    CompletableFuture.runAsync(
-                        () -> closeStreamSender(entry.getKey(), entry.getValue()),
-                        windmillStreamManager));
+  private CompletableFuture<Void> closeStreamsNotIn(
+      StreamingEngineBackends currentBackends, WindmillEndpoints newWindmillEndpoints) {
+    // Stream closure matches Endpoint/tag while channel eviction tracks WindmillServiceAddress:
+    // distinct work or global-data streams can share a host:port (e.g. dispatcher fallback or
+    // multiple side-input tags), so displaced streams must close without evicting shared channels.
+    List<CompletableFuture<Void>> closeFutures = new ArrayList<>();
+    Set<WindmillServiceAddress> candidateEvictions = new HashSet<>();
 
-    Set<Endpoint> newGlobalDataEndpoints =
-        new HashSet<>(newWindmillEndpoints.globalDataEndpoints().values());
-    Stream<CompletableFuture<Void>> closeGlobalDataStreamFutures =
-        currentBackends.globalDataStreams().values().stream()
-            .filter(sender -> !newGlobalDataEndpoints.contains(sender.endpoint()))
-            .map(
-                sender ->
+    // 1. Close displaced work streams (keyed by Endpoint) and record their addresses as eviction
+    // candidates.
+    ImmutableSet<Endpoint> newWorkEndpoints = newWindmillEndpoints.windmillEndpoints();
+    currentBackends
+        .windmillStreams()
+        .forEach(
+            (endpoint, sender) -> {
+              if (!newWorkEndpoints.contains(endpoint)) {
+                endpoint.directEndpoint().ifPresent(candidateEvictions::add);
+                closeFutures.add(
+                    CompletableFuture.runAsync(
+                        () -> closeStreamSender(endpoint, sender), windmillStreamManager));
+              }
+            });
+
+    // 2. Close displaced global-data streams (keyed by tag -> Endpoint) and record their addresses
+    // as eviction candidates. Matching per tag ensures a reassigned or removed tag still closes its
+    // old sender even if another tag keeps using the same endpoint.
+    ImmutableMap<String, Endpoint> newGlobalDataEndpoints =
+        newWindmillEndpoints.globalDataEndpoints();
+    currentBackends
+        .globalDataStreams()
+        .forEach(
+            (tag, sender) -> {
+              if (!sender.endpoint().equals(newGlobalDataEndpoints.get(tag))) {
+                sender.endpoint().directEndpoint().ifPresent(candidateEvictions::add);
+                closeFutures.add(
                     CompletableFuture.runAsync(
                         () -> closeStreamSender(sender.endpoint(), sender), windmillStreamManager));
+              }
+            });
 
-    return CompletableFuture.allOf(
-        Streams.concat(closeStreamFutures, closeGlobalDataStreamFutures)
-            .toArray(CompletableFuture[]::new));
+    // 3. Retain any address still referenced by a surviving or newly added stream.
+    newWorkEndpoints.forEach(
+        endpoint -> endpoint.directEndpoint().ifPresent(candidateEvictions::remove));
+    newGlobalDataEndpoints
+        .values()
+        .forEach(endpoint -> endpoint.directEndpoint().ifPresent(candidateEvictions::remove));
+
+    // 4. Evict unused addresses only after all parallel closes complete so a faster close does not
+    // shut down a channel still being closed by a sibling stream.
+    return CompletableFuture.allOf(closeFutures.toArray(new CompletableFuture<?>[0]))
+        .thenRun(() -> candidateEvictions.forEach(channelCachingStubFactory::remove));
   }
 
   private void closeStreamSender(Endpoint endpoint, StreamSender sender) {
     LOG.debug("Closing streams to endpoint={}, sender={}", endpoint, sender);
     try {
       sender.close();
-      endpoint.directEndpoint().ifPresent(channelCachingStubFactory::remove);
       LOG.debug("Successfully closed streams to {}", endpoint);
     } catch (Exception e) {
       LOG.error("Error closing streams to endpoint={}, sender={}", endpoint, sender);
@@ -371,8 +422,9 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   }
 
   private synchronized CompletableFuture<ImmutableMap<Endpoint, WindmillStreamSender>>
-      createAndStartNewStreams(ImmutableSet<Endpoint> newWindmillEndpoints) {
-    ImmutableMap<Endpoint, WindmillStreamSender> currentStreams = backends.get().windmillStreams();
+      createAndStartNewStreams(
+          ImmutableMap<Endpoint, WindmillStreamSender> currentStreams,
+          ImmutableSet<Endpoint> newWindmillEndpoints) {
     return MoreFutures.allAsList(
             newWindmillEndpoints.stream()
                 .map(endpoint -> getOrCreateWindmillStreamSenderFuture(endpoint, currentStreams))
@@ -407,9 +459,8 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   }
 
   private ImmutableMap<String, GlobalDataStreamSender> createNewGlobalDataStreams(
+      ImmutableMap<String, GlobalDataStreamSender> currentGlobalDataStreams,
       ImmutableMap<String, Endpoint> newGlobalDataEndpoints) {
-    ImmutableMap<String, GlobalDataStreamSender> currentGlobalDataStreams =
-        backends.get().globalDataStreams();
     return newGlobalDataEndpoints.entrySet().stream()
         .collect(
             toImmutableMap(
@@ -421,12 +472,16 @@ public final class FanOutStreamingEngineWorkerHarness implements StreamingWorker
   private GlobalDataStreamSender getOrCreateGlobalDataSteam(
       Entry<String, Endpoint> keyedEndpoint,
       ImmutableMap<String, GlobalDataStreamSender> currentGlobalDataStreams) {
-    return Optional.ofNullable(currentGlobalDataStreams.get(keyedEndpoint.getKey()))
-        .orElseGet(
-            () ->
-                new GlobalDataStreamSender(
-                    streamFactory.createGetDataStream(createWindmillStub(keyedEndpoint.getValue())),
-                    keyedEndpoint.getValue()));
+    Endpoint newEndpoint = keyedEndpoint.getValue();
+    @Nullable
+    GlobalDataStreamSender existingSender = currentGlobalDataStreams.get(keyedEndpoint.getKey());
+    if (existingSender != null && existingSender.endpoint().equals(newEndpoint)) {
+      return existingSender;
+    }
+    return new GlobalDataStreamSender(
+        streamFactory.createDirectGetDataStream(
+            WindmillConnection.from(newEndpoint, this::createWindmillStub)),
+        newEndpoint);
   }
 
   private WindmillStreamSender createAndStartWindmillStreamSender(Endpoint endpoint) {
