@@ -53,12 +53,29 @@ public class SolaceMessageReceiver implements MessageReceiver {
     try {
       return flowReceiver.receive(DEFAULT_ADVANCE_TIMEOUT_IN_MILLIS);
     } catch (StaleSessionException e) {
+      if (flowReceiver.isClosed()) {
+        // The underlying flow has been terminally closed, most likely because JCSMP's
+        // background reconnect logic exhausted its retries and aborted the session. Calling
+        // flowReceiver.start() on a closed flow is guaranteed to fail immediately with another
+        // StaleSessionException, so retrying it here would only spin through
+        // RetryCallableManager's retries and eventually throw an unchecked
+        // RetryHelperException. Fail fast instead so the caller can obtain a fresh receiver.
+        throw new IOException(
+            "SolaceIO: FlowReceiver is permanently closed and cannot be restarted. "
+                + "A new MessageReceiver must be created.",
+            e);
+      }
       startFlowReceiver();
       throw new IOException(
           "SolaceIO: Caught StaleSessionException, restarting the FlowReceiver.", e);
     } catch (JCSMPException e) {
       throw new IOException(e);
     }
+  }
+
+  @Override
+  public boolean isClosed() {
+    return flowReceiver.isClosed();
   }
 
   @Override
