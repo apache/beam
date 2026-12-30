@@ -158,6 +158,16 @@ class HistogramTest(unittest.TestCase):
     histogram2.record(10)
     self.assertNotEqual(histogram1, histogram2)
 
+  def test_equal_and_hash_after_runner_api_round_trip(self):
+    # from_runner_api() stores a count for every bucket, including empty
+    # ones, while a recorded histogram only has the buckets it has seen.
+    histogram1 = Histogram(LinearBucket(0, 1, 5))
+    histogram1.record(1, 3, 3)
+    histogram2 = Histogram.from_runner_api(histogram1.to_runner_api())
+    self.assertEqual(histogram1, histogram2)
+    self.assertEqual(hash(histogram1), hash(histogram2))
+    self.assertEqual(len({histogram1, histogram2}), 1)
+
   def test_copy(self):
     histogram1 = Histogram(LinearBucket(0, 0.2, 50))
     histogram1.record(0, 1, 2, 3, 4)
