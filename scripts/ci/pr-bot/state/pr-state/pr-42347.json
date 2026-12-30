@@ -1,6 +1,8 @@
 {
   "commentedAboutFailingChecks": false,
-  "reviewersAssignedForLabels": {},
+  "reviewersAssignedForLabels": {
+    "java": "Amar3tto"
+  },
   "nextAction": "Author",
   "stopReviewerNotifications": false,
   "remindAfterTestsPass": [],
