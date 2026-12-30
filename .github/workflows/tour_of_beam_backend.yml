@@ -23,11 +23,11 @@ on:
   push:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['learning/tour-of-beam/backend/**']
+    paths: ['.github/workflows/tour_of_beam_backend.yml', 'learning/tour-of-beam/backend/**']
   pull_request:
     branches: ['master', 'release-*']
     tags: 'v*'
-    paths: ['learning/tour-of-beam/backend/**']
+    paths: ['.github/workflows/tour_of_beam_backend.yml', 'learning/tour-of-beam/backend/**']
   workflow_dispatch:
 
 # This allows a subsequently queued workflow run to interrupt previous runs
@@ -66,7 +66,7 @@ jobs:
         run: go test -v ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.12.2
           working-directory: learning/tour-of-beam/backend
