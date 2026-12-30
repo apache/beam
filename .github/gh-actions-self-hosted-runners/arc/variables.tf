@@ -85,12 +85,6 @@ variable "enable_network_policy" {
   default     = false
   nullable    = false
 }
-variable "enable_workload_identity" {
-  description = "Enable GKE Workload Identity Federation (PROJECT_ID.svc.id.goog) on the cluster."
-  type        = bool
-  default     = false
-  nullable    = false
-}
 
 variable "system_pool" {
     description = "Dedicated untainted GKE node pool for cluster system, cert-manager, and ARC controller/webhook pods"
@@ -105,8 +99,6 @@ variable "system_pool" {
       service_account = optional(string, null)
       # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
-      # Optional GKE workload metadata mode ("GKE_METADATA" or "GCE_METADATA").
-      workload_metadata_mode = optional(string, null)
     })
     default = null
 
@@ -115,13 +107,6 @@ variable "system_pool" {
         var.system_pool.service_account == null ? true : can(regex("^[[:graph:]]+$", var.system_pool.service_account))
       )
       error_message = "system_pool.service_account must be null or a non-empty service account identifier without whitespace."
-    }
-
-    validation {
-      condition = var.system_pool == null ? true : (
-        var.system_pool.workload_metadata_mode == null ? true : contains(["GCE_METADATA", "GKE_METADATA"], var.system_pool.workload_metadata_mode)
-      )
-      error_message = "system_pool.workload_metadata_mode must be null, \"GCE_METADATA\", or \"GKE_METADATA\"."
     }
 }
 
@@ -143,14 +128,10 @@ variable "main_runner" {
       enable_taint = optional(bool, false)
       # Kubernetes namespace for this pool's RunnerDeployment and HorizontalRunnerAutoscaler.
       namespace = optional(string, "arc")
-      # Optional Kubernetes ServiceAccount name (annotated for GKE Workload Identity).
-      service_account_name = optional(string, null)
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
       # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
-      # Optional GKE workload metadata mode ("GKE_METADATA" or "GCE_METADATA").
-      workload_metadata_mode = optional(string, null)
       requests = optional(object({
         cpu = string
         memory = string
@@ -180,18 +161,13 @@ variable "main_runner" {
     }
 
     validation {
-      condition = var.main_runner.namespace != null && length(var.main_runner.namespace) <= 63 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.main_runner.namespace))
-      error_message = "main_runner.namespace must be a valid Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars)."
-    }
-
-    validation {
-      condition = var.main_runner.service_account_name == null ? true : (length(var.main_runner.service_account_name) <= 253 && can(regex("^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$", var.main_runner.service_account_name)))
-      error_message = "main_runner.service_account_name must be null or a valid Kubernetes ServiceAccount name."
-    }
-
-    validation {
-      condition = var.main_runner.workload_metadata_mode == null ? true : contains(["GCE_METADATA", "GKE_METADATA"], var.main_runner.workload_metadata_mode)
-      error_message = "main_runner.workload_metadata_mode must be null, \"GCE_METADATA\", or \"GKE_METADATA\"."
+      condition = (
+        var.main_runner.namespace != null &&
+        length(var.main_runner.namespace) <= 63 &&
+        can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.main_runner.namespace)) &&
+        !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], var.main_runner.namespace)
+      )
+      error_message = "main_runner.namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."
     }
 }
 variable "additional_runner_pools" {
@@ -219,14 +195,10 @@ variable "additional_runner_pools" {
       enable_taint = optional(bool, true)
       # Kubernetes namespace for this pool's RunnerDeployment and HorizontalRunnerAutoscaler.
       namespace = optional(string, "arc")
-      # Optional Kubernetes ServiceAccount name (annotated for GKE Workload Identity).
-      service_account_name = optional(string, null)
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
       # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
-      # Optional GKE workload metadata mode ("GKE_METADATA" or "GCE_METADATA").
-      workload_metadata_mode = optional(string, null)
       requests = optional(object({
         cpu = string
         memory = string
@@ -285,29 +257,12 @@ variable "additional_runner_pools" {
       condition = alltrue([
         for pool in var.additional_runner_pools :
         pool == null ? false : (
-          pool.namespace != null && length(pool.namespace) <= 63 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", pool.namespace))
+          pool.namespace != null &&
+          length(pool.namespace) <= 63 &&
+          can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", pool.namespace)) &&
+          !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], pool.namespace)
         )
       ])
-      error_message = "additional_runner_pools[*].namespace must be a valid Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars)."
-    }
-
-    validation {
-      condition = alltrue([
-        for pool in var.additional_runner_pools :
-        pool == null ? false : (
-          pool.service_account_name == null ? true : (length(pool.service_account_name) <= 253 && can(regex("^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$", pool.service_account_name)))
-        )
-      ])
-      error_message = "additional_runner_pools[*].service_account_name must be null or a valid Kubernetes ServiceAccount name."
-    }
-
-    validation {
-      condition = alltrue([
-        for pool in var.additional_runner_pools :
-        pool == null ? false : (
-          pool.workload_metadata_mode == null ? true : contains(["GCE_METADATA", "GKE_METADATA"], pool.workload_metadata_mode)
-        )
-      ])
-      error_message = "additional_runner_pools[*].workload_metadata_mode must be null, \"GCE_METADATA\", or \"GKE_METADATA\"."
+      error_message = "additional_runner_pools[*].namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."
     }
 }

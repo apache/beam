@@ -17,42 +17,16 @@
 # under the License.
 #
 locals {
-  all_runner_pools = concat(
-    [
-      {
-        name                 = var.main_runner.name
-        namespace            = var.main_runner.namespace
-        service_account_name = var.main_runner.service_account_name
-        service_account      = var.main_runner.service_account
-      }
-    ],
-    [
-      for pool in var.additional_runner_pools : {
-        name                 = pool.name
-        namespace            = pool.namespace
-        service_account_name = pool.service_account_name
-        service_account      = pool.service_account
-      }
-    ],
+  all_runner_namespaces = concat(
+    [var.main_runner.namespace],
+    [for pool in var.additional_runner_pools : pool.namespace],
   )
 
   # Dedicated runner namespaces managed outside the ARC controller namespace ("arc").
   runner_namespaces = toset([
-    for pool in local.all_runner_pools : pool.namespace
-    if pool.namespace != "arc"
+    for ns in local.all_runner_namespaces : ns
+    if ns != "arc"
   ])
-
-  # Deduplicated Kubernetes ServiceAccounts annotated for GKE Workload Identity.
-  # Keys are derived strictly from variables so for_each is known at plan time.
-  runner_service_accounts_grouped = {
-    for pool in local.all_runner_pools :
-    "${pool.namespace}/${pool.service_account_name}" => {
-      namespace       = pool.namespace
-      name            = pool.service_account_name
-      service_account = pool.service_account
-    }...
-    if pool.service_account_name != null && pool.service_account_name != ""
-  }
 }
 
 resource "kubernetes_namespace_v1" "runner_namespaces" {
@@ -68,49 +42,23 @@ resource "kubernetes_namespace_v1" "runner_namespaces" {
   depends_on = [helm_release.arc]
 }
 
-resource "kubernetes_service_account_v1" "runner_service_accounts" {
-  for_each = local.runner_service_accounts_grouped
-
-  automount_service_account_token = false
-
-  metadata {
-    name      = each.value[0].name
-    namespace = each.value[0].namespace
-    annotations = {
-      "iam.gke.io/gcp-service-account" = (
-        each.value[0].service_account != null
-        ? data.google_service_account.pool_service_accounts[each.value[0].service_account].email
-        : data.google_service_account.service_account[0].email
-      )
-    }
-  }
+resource "kubectl_manifest" "arc_deployment" {
+  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = var.main_runner.name, image = var.main_runner.runner_image, labels = var.main_runner.labels, selector = var.main_runner.enable_selector, taint = var.main_runner.enable_taint, enable_release_job_guard = false, requests = var.main_runner.requests, limits = var.main_runner.limits })
+  override_namespace = var.main_runner.namespace
 
   lifecycle {
     precondition {
-      condition = length(distinct([
-        for entry in each.value : (
-          entry.service_account != null
-          ? data.google_service_account.pool_service_accounts[entry.service_account].email
-          : data.google_service_account.service_account[0].email
-        )
-      ])) == 1
-      error_message = "Pools sharing Kubernetes ServiceAccount ${each.key} must resolve to the same GCP service account."
+      condition     = !var.enable_network_policy || var.main_runner.namespace != "arc"
+      error_message = "main_runner.namespace must be a dedicated runner namespace (not \"arc\") when enable_network_policy is true so runners are isolated from the ARC controller/webhook."
     }
   }
 
   depends_on = [
     helm_release.arc,
     kubernetes_namespace_v1.runner_namespaces,
-  ]
-}
-
-resource "kubectl_manifest" "arc_deployment" {
-  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = var.main_runner.name, image = var.main_runner.runner_image, labels = var.main_runner.labels, selector = var.main_runner.enable_selector, taint = var.main_runner.enable_taint, enable_release_job_guard = false, service_account_name = var.main_runner.service_account_name, requests = var.main_runner.requests, limits = var.main_runner.limits })
-  override_namespace = var.main_runner.namespace
-  depends_on = [
-    helm_release.arc,
-    kubernetes_namespace_v1.runner_namespaces,
-    kubernetes_service_account_v1.runner_service_accounts,
+    kubernetes_network_policy_v1.arc_controller_isolation,
+    kubernetes_network_policy_v1.arc_webhook_ingress,
+    kubernetes_network_policy_v1.runner_namespace_isolation,
   ]
 }
 resource "kubectl_manifest" "arc_autoscaler" {
@@ -139,12 +87,22 @@ resource "kubectl_manifest" "arc_deployment_additional" {
   for_each = {
     for index, runner_pool in var.additional_runner_pools : runner_pool.name => runner_pool
   }
-  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = each.value.name, image = each.value.runner_image, labels = each.value.labels, selector = each.value.enable_selector, taint = each.value.enable_taint, enable_release_job_guard = each.value.enable_release_job_guard, service_account_name = each.value.service_account_name, requests = each.value.requests, limits = each.value.limits })
+  yaml_body          = templatefile("config/arc_deployment.tpl", { organization = var.organization, group = var.runner_group, name = each.value.name, image = each.value.runner_image, labels = each.value.labels, selector = each.value.enable_selector, taint = each.value.enable_taint, enable_release_job_guard = each.value.enable_release_job_guard, requests = each.value.requests, limits = each.value.limits })
   override_namespace = each.value.namespace
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_network_policy || each.value.namespace != "arc"
+      error_message = "additional_runner_pools[*].namespace must be a dedicated runner namespace (not \"arc\") when enable_network_policy is true so runners are isolated from the ARC controller/webhook."
+    }
+  }
+
   depends_on = [
     helm_release.arc,
     kubernetes_namespace_v1.runner_namespaces,
-    kubernetes_service_account_v1.runner_service_accounts,
+    kubernetes_network_policy_v1.arc_controller_isolation,
+    kubernetes_network_policy_v1.arc_webhook_ingress,
+    kubernetes_network_policy_v1.runner_namespace_isolation,
   ]
 }
 resource "kubectl_manifest" "arc_autoscaler_additional" {
@@ -159,11 +117,10 @@ resource "kubectl_manifest" "arc_autoscaler_additional" {
   ]
 }
 
-# Isolate the ARC controller and GitHub webhook server in namespace "arc" from
-# all pods in other workload namespaces (e.g. arc-test-runners,
-# arc-release-runners) while still allowing intra-namespace traffic,
-# kube-system (konnectivity-agent / GKE control-plane admission webhooks), and
-# external GCE Load Balancer webhook/health-check traffic.
+# Isolate all pods in namespace "arc" (ARC controller and GitHub webhook server)
+# from other workload namespaces and from arbitrary VPC peers (e.g., Dataflow /
+# Dataproc VMs in the shared default VPC), allowing only intra-namespace traffic
+# and kube-system (konnectivity-agent / GKE control-plane admission webhooks).
 resource "kubernetes_network_policy_v1" "arc_controller_isolation" {
   count = var.enable_network_policy ? 1 : 0
 
@@ -187,11 +144,51 @@ resource "kubernetes_network_policy_v1" "arc_controller_isolation" {
           }
         }
       }
+    }
+  }
+
+  depends_on = [helm_release.arc]
+}
+
+# Allow external GCE Load Balancer webhook and health-check traffic (and GKE
+# node-subnet NodePort SNAT) strictly to the ARC GitHub webhook server pod on
+# its HTTP port (8000), never to the ARC controller pod or metrics/admission ports.
+resource "kubernetes_network_policy_v1" "arc_webhook_ingress" {
+  count = var.enable_network_policy && var.deploy_webhook != "false" ? 1 : 0
+
+  metadata {
+    name      = "arc-webhook-ingress"
+    namespace = "arc"
+  }
+
+  spec {
+    pod_selector {
+      match_labels = {
+        "app.kubernetes.io/name"     = "actions-runner-controller"
+        "app.kubernetes.io/instance" = "arc-github-webhook-server"
+      }
+    }
+    policy_types = ["Ingress"]
+
+    ingress {
       from {
         ip_block {
-          cidr   = "0.0.0.0/0"
-          except = [google_container_cluster.actions-runner-gke.cluster_ipv4_cidr]
+          cidr = "35.191.0.0/16"
         }
+      }
+      from {
+        ip_block {
+          cidr = "130.211.0.0/22"
+        }
+      }
+      from {
+        ip_block {
+          cidr = google_compute_subnetwork.actions-runner-subnetwork.ip_cidr_range
+        }
+      }
+      ports {
+        protocol = "TCP"
+        port     = "8000"
       }
     }
   }
@@ -201,10 +198,9 @@ resource "kubernetes_network_policy_v1" "arc_controller_isolation" {
 
 # Isolate dedicated runner namespaces (arc-test-runners, arc-release-runners):
 # - Default-deny all ingress (no pod-to-pod access to/between runners).
-# - Egress allows kube-dns, GCE/GKE Workload Identity metadata endpoints
-#   (169.254.169.254:80 and Calico gke-metadata-server 169.254.169.252:988),
-#   and external/GCP/peer-VPC endpoints while blocking cluster Pod/Service and
-#   GKE node subnetwork CIDRs.
+# - Egress allows kube-dns, GCE metadata (169.254.169.254:80), and external/GCP
+#   endpoints while blocking cluster Pod/Service CIDRs, the GKE node subnetwork,
+#   the ARC cluster's own Kubernetes API endpoint, and other link-local ranges.
 resource "kubernetes_network_policy_v1" "runner_namespace_isolation" {
   for_each = var.enable_network_policy ? local.runner_namespaces : toset([])
 
@@ -255,23 +251,12 @@ resource "kubernetes_network_policy_v1" "runner_namespace_isolation" {
     egress {
       to {
         ip_block {
-          cidr = "169.254.169.252/32"
-        }
-      }
-      ports {
-        protocol = "TCP"
-        port     = "988"
-      }
-    }
-
-    egress {
-      to {
-        ip_block {
           cidr = "0.0.0.0/0"
           except = compact(distinct([
             google_container_cluster.actions-runner-gke.cluster_ipv4_cidr,
             google_container_cluster.actions-runner-gke.services_ipv4_cidr,
             google_compute_subnetwork.actions-runner-subnetwork.ip_cidr_range,
+            google_container_cluster.actions-runner-gke.endpoint != null && google_container_cluster.actions-runner-gke.endpoint != "" ? "${google_container_cluster.actions-runner-gke.endpoint}/32" : "",
             "169.254.0.0/16",
           ]))
         }

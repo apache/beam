@@ -27,9 +27,6 @@ spec:
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     spec:
       automountServiceAccountToken: false
-      %{~ if service_account_name != null && service_account_name != "" ~}
-      serviceAccountName: ${service_account_name}
-      %{~ endif ~}
       dockerMTU: 1460
       %{~ if selector == true  ~}
       nodeSelector:

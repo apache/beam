@@ -74,3 +74,73 @@ run "rejects_unpinned_latest_images" {
     var.additional_runner_pools,
   ]
 }
+
+run "accepts_isolated_runner_namespaces_with_network_policy" {
+  command = plan
+
+  variables {
+    enable_network_policy = true
+    main_runner = {
+      name         = "main-runner"
+      namespace    = "arc-test-runners"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    additional_runner_pools = [
+      {
+        name                     = "release-runner"
+        namespace                = "arc-release-runners"
+        runner_image             = "registry.example.com:5000/repo/beam-arc-runner@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        enable_release_job_guard = true
+      },
+    ]
+  }
+}
+
+run "rejects_reserved_runner_namespaces" {
+  command = plan
+
+  variables {
+    main_runner = {
+      name         = "main-runner"
+      namespace    = "kube-system"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    additional_runner_pools = [
+      {
+        name         = "release-runner"
+        namespace    = "default"
+        runner_image = "registry.example.com:5000/repo/beam-arc-runner@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+    ]
+  }
+
+  expect_failures = [
+    var.main_runner,
+    var.additional_runner_pools,
+  ]
+}
+
+run "rejects_arc_namespace_when_network_policy_enabled" {
+  command = plan
+
+  variables {
+    enable_network_policy = true
+    main_runner = {
+      name         = "main-runner"
+      namespace    = "arc"
+      runner_image = "us-central1-docker.pkg.dev/example-project/repo/beam-arc-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    additional_runner_pools = [
+      {
+        name         = "release-runner"
+        namespace    = "arc"
+        runner_image = "registry.example.com:5000/repo/beam-arc-runner@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+    ]
+  }
+
+  expect_failures = [
+    kubectl_manifest.arc_deployment,
+    kubectl_manifest.arc_deployment_additional["release-runner"],
+  ]
+}

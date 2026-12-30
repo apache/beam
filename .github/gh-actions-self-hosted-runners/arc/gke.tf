@@ -35,13 +35,6 @@ resource "google_container_cluster" "actions-runner-gke" {
     enabled  = var.enable_network_policy
     provider = var.enable_network_policy ? "CALICO" : "PROVIDER_UNSPECIFIED"
   }
-
-  dynamic "workload_identity_config" {
-    for_each = var.enable_workload_identity ? [1] : []
-    content {
-      workload_pool = "${var.project_id}.svc.id.goog"
-    }
-  }
 }
 
 resource "google_container_node_pool" "system_pool" {
@@ -81,23 +74,12 @@ resource "google_container_node_pool" "system_pool" {
     )
     service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account[0].email
     tags            = ["actions-runner-pool"]
-
-    dynamic "workload_metadata_config" {
-      for_each = var.system_pool.workload_metadata_mode != null ? [var.system_pool.workload_metadata_mode] : []
-      content {
-        mode = workload_metadata_config.value
-      }
-    }
   }
   lifecycle {
     ignore_changes = [
       initial_node_count,
       node_config[0].resource_labels,
     ]
-    precondition {
-      condition     = var.system_pool.workload_metadata_mode != "GKE_METADATA" || var.enable_workload_identity
-      error_message = "enable_workload_identity must be true when system_pool.workload_metadata_mode is \"GKE_METADATA\"."
-    }
   }
 }
 
@@ -143,13 +125,6 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
         effect = "NO_SCHEDULE"
       }
     }
-
-    dynamic "workload_metadata_config" {
-      for_each = var.main_runner.workload_metadata_mode != null ? [var.main_runner.workload_metadata_mode] : []
-      content {
-        mode = workload_metadata_config.value
-      }
-    }
    }
   lifecycle {
     ignore_changes = [
@@ -159,10 +134,6 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
     precondition {
       condition     = var.main_runner.enable_taint != true || var.system_pool != null
       error_message = "system_pool must be configured when main_runner.enable_taint is true so cluster system, cert-manager, and ARC pods have untainted nodes."
-    }
-    precondition {
-      condition     = var.main_runner.workload_metadata_mode != "GKE_METADATA" || var.enable_workload_identity
-      error_message = "enable_workload_identity must be true when main_runner.workload_metadata_mode is \"GKE_METADATA\"."
     }
   }
 }
@@ -213,23 +184,12 @@ resource "google_container_node_pool" "additional_runner_pools" {
         effect = "NO_SCHEDULE"
         }
       }
-
-    dynamic "workload_metadata_config" {
-      for_each = each.value.workload_metadata_mode != null ? [each.value.workload_metadata_mode] : []
-      content {
-        mode = workload_metadata_config.value
-      }
-    }
     }
   lifecycle {
     ignore_changes = [
       initial_node_count,
       node_config[0].resource_labels,
     ]
-    precondition {
-      condition     = each.value.workload_metadata_mode != "GKE_METADATA" || var.enable_workload_identity
-      error_message = "enable_workload_identity must be true when additional_runner_pools[*].workload_metadata_mode is \"GKE_METADATA\"."
-    }
   }
 }
 

@@ -138,9 +138,10 @@ terraform plan -var-file=environments/beam.env \
   -target='kubectl_manifest.arc_deployment_additional["release-runner-2404"]'
 terraform apply -var-file=environments/beam.env \
   -target='kubectl_manifest.arc_deployment_additional["release-runner-2404"]'
-kubectl -n arc get pods -l runner-deployment-name=release-runner-2404 \
+kubectl -n arc-release-runners get pods -l runner-deployment-name=release-runner-2404 \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[?(@.name=="runner")].image}{"\n"}{end}'
 ```
+(For test pools, pass `-n arc-test-runners` instead of `-n arc-release-runners`.)
 
 > **Note:** If Artifact Registry cleanup policies are enabled on `beam-github-actions` in the future, ensure all currently pinned runner digests (both release and test pools) are exempted from deletion so scale-up pods can always pull them.
 
