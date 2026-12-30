@@ -106,10 +106,16 @@ def _validate_table_reference_fields(table_reference):
         'TableReference must have valid non-empty string datasetId and '
         'tableId, got %r.' % (table_reference, ))
   if table_reference.projectId is not None:
+    domain_prefix = (
+        table_reference.projectId.split(':', 1)[0]
+        if isinstance(table_reference.projectId, str) and
+        ':' in table_reference.projectId else None)
     if (not isinstance(table_reference.projectId, str) or
-        not table_reference.projectId):
+        not table_reference.projectId or
+        (domain_prefix is not None and
+         any(not part for part in domain_prefix.split('.')))):
       raise ValueError(
-          'TableReference projectId must be a non-empty string or None, '
+          'TableReference projectId must be a valid non-empty string or None, '
           'got %r.' % (table_reference, ))
     spec = '%s:%s.%s' % (
         table_reference.projectId,
@@ -676,21 +682,28 @@ class TriggerCopyJobs(beam.DoFn):
       self.bq_io_metadata = create_bigquery_io_metadata(self._step_name)
     self.pending_jobs = []
 
+  def _validate_element(self, element):
+    destination, job_reference = element
+    copy_to_reference = _validate_and_resolve_destination(
+        destination, self._destination, self.project)
+    _validate_temp_table_id(job_reference.jobId, self._job_name)
+    return destination, job_reference, copy_to_reference
+
   def process(
       self, element_list, job_name_prefix=None, unused_schema_mod_jobs=None):
     if isinstance(element_list, tuple):
       # Allow this for streaming update compatibility while fixing BEAM-24535.
       self.process_one(element_list, job_name_prefix)
     else:
-      for element in element_list:
+      elements = list(element_list)
+      for element in elements:
+        self._validate_element(element)
+      for element in elements:
         self.process_one(element, job_name_prefix)
 
   def process_one(self, element, job_name_prefix):
-    destination, job_reference = element
-
-    copy_to_reference = _validate_and_resolve_destination(
-        destination, self._destination, self.project)
-    _validate_temp_table_id(job_reference.jobId, self._job_name)
+    destination, job_reference, copy_to_reference = self._validate_element(
+        element)
     copy_from_reference = bigquery_tools.TableReference(
         projectId=copy_to_reference.projectId,
         datasetId=copy_to_reference.datasetId,

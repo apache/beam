@@ -1594,6 +1594,48 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
                          'copy_prefix')
     client.jobs.Insert.assert_not_called()
 
+  def test_trigger_copy_jobs_validates_entire_batch_before_copying(self):
+    valid_job_id = (
+        'beam_bq_job_LOAD_bqingestprod_LOAD_STEP_%s_%s_pane0_partition0' %
+        ('a' * 32, 'b' * 32))
+    client = mock.Mock()
+    client.jobs.Insert.side_effect = lambda req, upload=None: bigquery_api.Job(
+        jobReference=req.job.jobReference, status=bigquery_api.JobStatus(
+            state='DONE'))
+    client.jobs.Get.return_value = bigquery_api.Job(
+        status=bigquery_api.JobStatus(state='DONE'))
+    copier = self._expand_and_find(
+        bqfl.TriggerCopyJobs,
+        destination='project1:dataset1.table1',
+        job_name='bq-ingest-prod',
+        write_disposition=BigQueryDisposition.WRITE_TRUNCATE,
+        test_client=client)
+    copier.setup()
+    copier.start_bundle()
+
+    valid_elem = (
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(projectId='project1', jobId=valid_job_id))
+    bad_job_elem = (
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(projectId='project1', jobId='existing_table'))
+    bad_dest_elem = (
+        'other-project:dataset1.table1',
+        bigquery_api.JobReference(projectId='project1', jobId=valid_job_id))
+
+    for bad_batch in ([valid_elem, bad_job_elem], [valid_elem, bad_dest_elem]):
+      with self.assertRaises(ValueError):
+        copier.process(bad_batch, 'copy_prefix')
+
+    client.jobs.Insert.assert_not_called()
+    self.assertEqual(set(), copier._observed_tables)
+
+    # Subsequent valid batch (including a generator) still runs WRITE_TRUNCATE.
+    copier.process((elem for elem in [valid_elem]), 'copy_prefix')
+    client.jobs.Insert.assert_called_once()
+    copy_cfg = client.jobs.Insert.call_args.args[0].job.configuration.copy
+    self.assertEqual('WRITE_TRUNCATE', copy_cfg.writeDisposition)
+
   @parameterized.expand([
       param('non_temp_table', 'existing_table'),
       param('none_job_id', None),
@@ -1839,6 +1881,14 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
             projectId='project1', datasetId='ds:other', tableId='table1'),
         bigquery_api.TableReference(
             projectId='project1', datasetId='dataset1', tableId='t1.t2'),
+        bigquery_api.TableReference(
+            projectId='..:my-proj', datasetId='dataset1', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='.:my-proj', datasetId='dataset1', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='example..com:my-proj',
+            datasetId='dataset1',
+            tableId='table1'),
     ]
     for bad_ref in invalid_refs:
       with self.assertRaises(ValueError):
