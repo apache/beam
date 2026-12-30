@@ -33,6 +33,7 @@ import io
 import json
 import logging
 import random
+import re
 import time
 import uuid
 
@@ -41,6 +42,7 @@ from apache_beam import pvalue
 from apache_beam.io import filesystems as fs
 from apache_beam.io.gcp import bigquery_tools
 from apache_beam.io.gcp.bigquery_io_metadata import create_bigquery_io_metadata
+from apache_beam.metrics import Metrics
 from apache_beam.metrics.metric import Lineage
 from apache_beam.options import value_provider as vp
 from apache_beam.options.pipeline_options import GoogleCloudOptions
@@ -81,6 +83,75 @@ _FILE_TRIGGERING_BATCHING_DURATION_SECS = 1
 
 # How many seconds we wait before polling a pending job
 _SLEEP_DURATION_BETWEEN_POLLS = 10
+
+_AUTOMATIC_JOB_NAME = 'AUTOMATIC_JOB_NAME'
+
+
+def _resolve_default_project(project):
+  runtime_project = vp.RuntimeValueProvider.get_value('project', str, '')
+  if runtime_project:
+    return runtime_project
+  if isinstance(project, vp.ValueProvider):
+    return project.get()
+  return project
+
+
+def _resolve_table_reference(destination, project, allow_value_provider=False):
+  if allow_value_provider and isinstance(destination, vp.ValueProvider):
+    destination = destination.get()
+  if not isinstance(destination, (str, bigquery_tools.TableReference)):
+    raise ValueError(
+        'Expected table destination to be a string or TableReference, got %r.' %
+        (destination, ))
+  table_reference = bigquery_tools.parse_table_reference(destination)
+  if table_reference.projectId is None:
+    table_reference.projectId = _resolve_default_project(project)
+  return table_reference
+
+
+def _validate_and_resolve_destination(
+    actual_destination, configured_destination, project):
+  """Resolves destination and validates it against a configured static table."""
+  actual_ref = _resolve_table_reference(
+      actual_destination, project, allow_value_provider=False)
+  if configured_destination is None:
+    return actual_ref
+  expected_ref = _resolve_table_reference(
+      configured_destination, project, allow_value_provider=True)
+  actual_tuple = (
+      actual_ref.projectId, actual_ref.datasetId, actual_ref.tableId)
+  expected_tuple = (
+      expected_ref.projectId, expected_ref.datasetId, expected_ref.tableId)
+  if actual_tuple != expected_tuple:
+    raise ValueError(
+        'Table destination %s does not match configured destination %s.' % (
+            bigquery_tools.get_hashable_destination(actual_ref),
+            bigquery_tools.get_hashable_destination(expected_ref)))
+  return expected_ref
+
+
+def _validate_temp_table_id(table_id, job_name=None):
+  """Validates that a temporary load job/table ID matches Beam's naming."""
+  if job_name is None:
+    sanitized_job_name = _AUTOMATIC_JOB_NAME
+  else:
+    sanitized_job_name = job_name.replace('-', '')
+    if not sanitized_job_name:
+      raise ValueError('Job name must be non-empty.')
+  if sanitized_job_name == _AUTOMATIC_JOB_NAME:
+    job_name_pattern = re.escape(_AUTOMATIC_JOB_NAME)
+  else:
+    # Allow AUTOMATIC_JOB_NAME for update compatibility when an existing job
+    # originally expanded without an explicit --job_name.
+    job_name_pattern = '(?:%s|%s)' % (
+        re.escape(sanitized_job_name), re.escape(_AUTOMATIC_JOB_NAME))
+  pattern = (
+      r'^beam_bq_job_LOAD_%s_LOAD_STEP_[0-9a-f]{32}_[0-9a-f]{32}'
+      r'_pane-?[0-9]+_partition[0-9]+\Z' % job_name_pattern)
+  if not isinstance(table_id, str) or not re.match(pattern, table_id):
+    raise ValueError(
+        'Temporary table ID %r does not match expected temporary table naming '
+        'pattern for job %r.' % (table_id, job_name or _AUTOMATIC_JOB_NAME))
 
 
 def _has_partitioning_load_parameters(additional_parameters):
@@ -386,7 +457,8 @@ class UpdateDestinationSchema(beam.DoFn):
       step_name=None,
       load_job_project_id=None,
       quota_project_id=None,
-      bigquery_job_labels=None):
+      bigquery_job_labels=None,
+      destination=None):
     self.project = project
     self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self._test_client = test_client
@@ -395,6 +467,7 @@ class UpdateDestinationSchema(beam.DoFn):
     self._additional_bq_parameters = additional_bq_parameters or {}
     self._step_name = step_name
     self._load_job_project_id = load_job_project_id
+    self._destination = destination
 
   def start_bundle(self):
     self.bq_wrapper = bigquery_tools.BigQueryWrapper(
@@ -412,6 +485,8 @@ class UpdateDestinationSchema(beam.DoFn):
   def process(self, element, schema_mod_job_name_prefix):
     destination = element[0]
     temp_table_load_job_reference = element[1]
+    table_reference = _validate_and_resolve_destination(
+        destination, self._destination, self.project)
 
     if callable(self._additional_bq_parameters):
       additional_parameters = self._additional_bq_parameters(destination)
@@ -428,11 +503,6 @@ class UpdateDestinationSchema(beam.DoFn):
         not additional_parameters.get("schemaUpdateOptions")):
       # No need to modify schema of destination table
       return
-
-    table_reference = bigquery_tools.parse_table_reference(destination)
-    if table_reference.projectId is None:
-      table_reference.projectId = vp.RuntimeValueProvider.get_value(
-          'project', str, '') or self.project
 
     try:
       # Check if destination table exists
@@ -535,7 +605,9 @@ class TriggerCopyJobs(beam.DoFn):
       step_name=None,
       load_job_project_id=None,
       quota_project_id=None,
-      bigquery_job_labels=None):
+      bigquery_job_labels=None,
+      job_name=None,
+      destination=None):
     self.project = project
     self.bigquery_job_labels = dict(bigquery_job_labels or {})
     self.create_disposition = create_disposition
@@ -546,6 +618,8 @@ class TriggerCopyJobs(beam.DoFn):
     self.bq_io_metadata = None
     self._step_name = step_name
     self.load_job_project_id = load_job_project_id
+    self._job_name = job_name
+    self._destination = destination
 
   def display_data(self):
     return {
@@ -576,16 +650,13 @@ class TriggerCopyJobs(beam.DoFn):
   def process_one(self, element, job_name_prefix):
     destination, job_reference = element
 
-    copy_to_reference = bigquery_tools.parse_table_reference(destination)
-    if copy_to_reference.projectId is None:
-      copy_to_reference.projectId = vp.RuntimeValueProvider.get_value(
-          'project', str, '') or self.project
-
-    copy_from_reference = bigquery_tools.parse_table_reference(destination)
-    copy_from_reference.tableId = job_reference.jobId
-    if copy_from_reference.projectId is None:
-      copy_from_reference.projectId = vp.RuntimeValueProvider.get_value(
-          'project', str, '') or self.project
+    copy_to_reference = _validate_and_resolve_destination(
+        destination, self._destination, self.project)
+    _validate_temp_table_id(job_reference.jobId, self._job_name)
+    copy_from_reference = bigquery_tools.TableReference(
+        projectId=copy_to_reference.projectId,
+        datasetId=copy_to_reference.datasetId,
+        tableId=job_reference.jobId)
 
     _LOGGER.info(
         "Triggering copy job from %s to %s",
@@ -694,7 +765,8 @@ class TriggerLoadJobs(beam.DoFn):
       step_name=None,
       load_job_project_id=None,
       quota_project_id=None,
-      bigquery_job_labels=None):
+      bigquery_job_labels=None,
+      destination=None):
     self.schema = schema
     self.project = project
     self.bigquery_job_labels = dict(bigquery_job_labels or {})
@@ -706,6 +778,7 @@ class TriggerLoadJobs(beam.DoFn):
     self.bq_io_metadata = None
     self._step_name = step_name
     self.load_job_project_id = load_job_project_id
+    self._destination = destination
     if self.temporary_tables:
       # If we are loading into temporary tables, we rely on the default create
       # and write dispositions, which mean that a new table will be created.
@@ -750,6 +823,8 @@ class TriggerLoadJobs(beam.DoFn):
     # triggered for each partition of files.
     destination = element[0]
     partition_key, files = element[1]
+    table_reference = _validate_and_resolve_destination(
+        destination, self._destination, self.project)
 
     if callable(self.schema):
       schema = self.schema(destination, *schema_side_inputs)
@@ -766,10 +841,6 @@ class TriggerLoadJobs(beam.DoFn):
       additional_parameters = self.additional_bq_parameters
     additional_parameters = dict(additional_parameters or {})
 
-    table_reference = bigquery_tools.parse_table_reference(destination)
-    if table_reference.projectId is None:
-      table_reference.projectId = vp.RuntimeValueProvider.get_value(
-          'project', str, '') or self.project
     # Use the same destination identity as file grouping. Equivalent table
     # references can form separate groups with different files but identical
     # partition numbers, so normalizing the reference would collide job IDs.
@@ -947,21 +1018,57 @@ class PartitionFiles(beam.DoFn):
 
 
 class DeleteTablesFn(beam.DoFn):
-  def __init__(self, test_client=None, quota_project_id=None):
+  SKIPPED_INVALID_TEMP_TABLES_COUNTER = 'skipped_invalid_temp_tables'
+
+  def __init__(
+      self,
+      test_client=None,
+      quota_project_id=None,
+      job_name=None,
+      destination=None,
+      project=None):
     self.test_client = test_client
     self.quota_project_id = quota_project_id
+    self._job_name = job_name
+    self._destination = destination
+    self._project = project
+    self._invalid_temp_table_counter = Metrics.counter(
+        self.__class__, self.SKIPPED_INVALID_TEMP_TABLES_COUNTER)
 
   def start_bundle(self):
     self.bq_wrapper = bigquery_tools.BigQueryWrapper(
         client=self.test_client, quota_project_id=self.quota_project_id)
 
   def process(self, table_reference):
+    try:
+      if not isinstance(table_reference, (str, bigquery_tools.TableReference)):
+        raise ValueError(
+            'Expected table reference to be a string or TableReference, '
+            'got %r.' % (table_reference, ))
+      parsed_ref = bigquery_tools.parse_table_reference(table_reference)
+      _validate_temp_table_id(parsed_ref.tableId, self._job_name)
+      if self._destination is not None:
+        expected_ref = _resolve_table_reference(
+            self._destination, self._project, allow_value_provider=True)
+        if (parsed_ref.projectId != expected_ref.projectId or
+            parsed_ref.datasetId != expected_ref.datasetId):
+          raise ValueError(
+              'Temporary table %s does not match configured project/dataset '
+              '%s:%s.' % (
+                  bigquery_tools.get_hashable_destination(parsed_ref),
+                  expected_ref.projectId,
+                  expected_ref.datasetId))
+    except (AttributeError, TypeError, ValueError) as e:
+      _LOGGER.error(
+          'Skipping deletion of unexpected table reference %r: %s',
+          table_reference,
+          e)
+      self._invalid_temp_table_counter.inc()
+      return
+
     _LOGGER.info("Deleting table %s", table_reference)
-    table_reference = bigquery_tools.parse_table_reference(table_reference)
     self.bq_wrapper._delete_table(
-        table_reference.projectId,
-        table_reference.datasetId,
-        table_reference.tableId)
+        parsed_ref.projectId, parsed_ref.datasetId, parsed_ref.tableId)
 
 
 class BigQueryBatchFileLoads(beam.PTransform):
@@ -1189,7 +1296,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
       schema_mod_job_name_pcv,
       copy_job_name_pcv,
       p,
-      step_name):
+      step_name,
+      job_name=_AUTOMATIC_JOB_NAME):
     """Load data to BigQuery
 
     Data is loaded into BigQuery in the following two ways:
@@ -1217,6 +1325,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
           partitions_direct_to_destination
           | "ReshuffleBeforeLoadWithoutTempTables" >> beam.Reshuffle())
 
+    static_destination = None if self.dynamic_destinations else self.destination
+
     # Load data using temp tables
     trigger_loads_outputs = (
         partitions_using_temp_tables
@@ -1233,7 +1343,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 step_name=step_name,
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
-                bigquery_job_labels=self.bigquery_job_labels),
+                bigquery_job_labels=self.bigquery_job_labels,
+                destination=static_destination),
             load_job_name_pcv,
             *self.schema_side_inputs).with_outputs(
                 TriggerLoadJobs.TEMP_TABLES,
@@ -1256,7 +1367,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 step_name=step_name,
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
-                bigquery_job_labels=self.bigquery_job_labels),
+                bigquery_job_labels=self.bigquery_job_labels,
+                destination=static_destination),
             schema_mod_job_name_pcv))
 
     if self.write_disposition in ('WRITE_EMPTY', 'WRITE_TRUNCATE'):
@@ -1289,7 +1401,9 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 step_name=step_name,
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
-                bigquery_job_labels=self.bigquery_job_labels),
+                bigquery_job_labels=self.bigquery_job_labels,
+                job_name=job_name,
+                destination=static_destination),
             copy_job_name_pcv,
             pvalue.AsIter(schema_mod_job_ids_pc)).with_outputs(
                 TriggerCopyJobs.TRIGGER_DELETE_TEMP_TABLES, main='main'))
@@ -1307,7 +1421,10 @@ class BigQueryBatchFileLoads(beam.PTransform):
         | "RemoveTempTables/Delete" >> beam.ParDo(
             DeleteTablesFn(
                 test_client=self.test_client,
-                quota_project_id=self.quota_project_id)))
+                quota_project_id=self.quota_project_id,
+                job_name=job_name,
+                destination=static_destination,
+                project=self.project)))
 
     # Load data directly to destination table
     destination_load_job_ids_pc = (
@@ -1315,6 +1432,7 @@ class BigQueryBatchFileLoads(beam.PTransform):
         | "TriggerLoadJobsWithoutTempTables" >> beam.ParDo(
             TriggerLoadJobs(
                 schema=self.schema,
+                project=self.project,
                 write_disposition=self.write_disposition,
                 create_disposition=self.create_disposition,
                 test_client=self.test_client,
@@ -1324,7 +1442,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 step_name=step_name,
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
-                bigquery_job_labels=self.bigquery_job_labels),
+                bigquery_job_labels=self.bigquery_job_labels,
+                destination=static_destination),
             load_job_name_pcv,
             *self.schema_side_inputs).with_outputs(
                 TriggerLoadJobs.ONGOING_JOBS, main='main')
@@ -1349,7 +1468,7 @@ class BigQueryBatchFileLoads(beam.PTransform):
 
     temp_location = p.options.view_as(GoogleCloudOptions).temp_location
     job_name = (
-        p.options.view_as(GoogleCloudOptions).job_name or 'AUTOMATIC_JOB_NAME')
+        p.options.view_as(GoogleCloudOptions).job_name or _AUTOMATIC_JOB_NAME)
 
     empty_pc = p | "ImpulseEmptyPC" >> beam.Create([])
     singleton_pc = p | "ImpulseSingleElementPC" >> beam.Create([None])
@@ -1426,7 +1545,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                           schema_mod_job_name_pcv,
                           copy_job_name_pcv,
                           p,
-                          step_name))
+                          step_name,
+                          job_name=job_name))
     else:
       destination_load_job_ids_pc, destination_copy_job_ids_pc = (
           self._load_data(multiple_partitions_per_destination_pc,
@@ -1435,7 +1555,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                           schema_mod_job_name_pcv,
                           copy_job_name_pcv,
                           p,
-                          step_name))
+                          step_name,
+                          job_name=job_name))
 
     return {
         self.DESTINATION_JOBID_PAIRS: destination_load_job_ids_pc,
