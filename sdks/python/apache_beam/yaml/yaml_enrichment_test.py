@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import datetime
 import json
 import logging
 import unittest
@@ -336,7 +337,6 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         ("source = '{source}'", r"refers to \['source'\]"),
         ("source = '{source[0]}'", r"refers to \['source'\]"),
         ("language = '{}'", r"refers to \[''\]"),
-        (5, 'must be a string'),
     ]:
       with self.subTest(template=template):
         self.config['metadata_restriction_template'] = template
@@ -360,6 +360,7 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         'min_batch_size': [0, -1, False, 1.5, '5'],
         'max_batch_size': [0, -1, True, 1.5, '5'],
         'distance_type': ['MANHATTAN', 5, []],
+        'metadata_restriction_template': ['', ' ', 5],
         'options': ['x', []],
         'include_distance': ['yes', 1],
     }.items():
@@ -368,6 +369,36 @@ class BigQueryVectorSearchTest(unittest.TestCase):
           with mock.patch.dict(self.config, {name: value}):
             with self.assertRaisesRegex(ValueError, f"'{name}' in handler"):
               self._expand(self._pipeline())
+
+  def test_options_that_are_not_json(self):
+    # Called directly, since the test config is written as JSON.
+    for value in (datetime.date(2026, 1, 1), float('nan')):
+      with self.subTest(value=value):
+        self.config['options'] = {'x': value}
+        with self.assertRaisesRegex(ValueError, "'options' in handler_config"):
+          yaml_enrichment._check_search_parameters(self.config)
+
+  def test_duplicate_columns(self):
+    for columns, include_distance in [
+        (['content', 'content'], False),
+        (['content', '`Content`'], False),
+        (['content', 'distance'], True),
+    ]:
+      with self.subTest(columns=columns):
+        self.config.update(columns=columns, include_distance=include_distance)
+        with self.assertRaisesRegex(ValueError, 'must not have duplicates'):
+          self._expand(self._pipeline())
+
+  def test_distance_column_without_include_distance(self):
+    self.config['columns'] = ['content', 'distance']
+    self._expand(self._pipeline())
+
+  def test_unknown_handler_config_keys(self):
+    for value in (None, 5):
+      with self.subTest(value=value):
+        self.config['top_k'] = value
+        with self.assertRaisesRegex(ValueError, r"Unknown keys.*'top_k'"):
+          self._expand(self._pipeline())
 
   def test_missing_search_parameters(self):
     self.config['neighbor_count'] = None

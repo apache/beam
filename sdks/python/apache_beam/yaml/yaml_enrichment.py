@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import json
 import math
 import numbers
 import re
@@ -130,14 +131,11 @@ def _parse_input_fields(input_fields: Any,
   return embedding, metadata
 
 
-def _check_restriction_template(template: Any, metadata_fields: list[str]):
+def _check_restriction_template(
+    template: Optional[str], metadata_fields: list[str]):
   """Checks that a template only refers to the given metadata fields."""
   if template is None:
     return
-  if not isinstance(template, str):
-    raise ValueError(
-        "metadata_restriction_template must be a string, got "
-        f"{type(template).__name__}.")
   # A placeholder may access part of a field, such as {field.x} or {field[x]}.
   names = {
       re.split(r'[.\[]', placeholder)[0]
@@ -159,6 +157,21 @@ def _is_positive_int(value: Any) -> bool:
   return (isinstance(value, int) and not isinstance(value, bool) and value > 0)
 
 
+def _is_column_list(value: Any) -> bool:
+  return isinstance(value, list) and bool(value) and all(map(_is_name, value))
+
+
+def _is_json_object(value: Any) -> bool:
+  if not isinstance(value, dict):
+    return False
+  try:
+    # YAML may also hold dates and NaN, which the handler can't encode.
+    json.dumps(value, allow_nan=False)
+  except (TypeError, ValueError):
+    return False
+  return True
+
+
 _REQUIRED_SEARCH_PARAMETERS = (
     'project', 'table_name', 'embedding_column', 'columns', 'neighbor_count')
 
@@ -167,16 +180,15 @@ _SEARCH_PARAMETER_CHECKS = {
     'project': (_is_name, 'a non-empty string'),
     'table_name': (_is_name, 'a non-empty string'),
     'embedding_column': (_is_name, 'a non-empty string'),
-    'columns': (
-        lambda v: isinstance(v, list) and len(v) > 0 and all(map(_is_name, v)),
-        'a non-empty list of column names'),
+    'columns': (_is_column_list, 'a non-empty list of column names'),
     'neighbor_count': (_is_positive_int, 'a positive integer'),
     'min_batch_size': (_is_positive_int, 'a positive integer'),
     'max_batch_size': (_is_positive_int, 'a positive integer'),
     'distance_type': (
         lambda v: v in ('COSINE', 'EUCLIDEAN', 'DOT_PRODUCT'),
         'COSINE, EUCLIDEAN or DOT_PRODUCT'),
-    'options': (lambda v: isinstance(v, dict), 'a mapping'),
+    'metadata_restriction_template': (_is_name, 'a non-empty string'),
+    'options': (_is_json_object, 'a mapping of JSON values'),
     'include_distance': (lambda v: isinstance(v, bool), 'a boolean'),
 }
 
@@ -192,6 +204,14 @@ def _check_search_parameters(config: dict[str, Any]):
       raise ValueError(
           f"'{name}' in handler_config must be {expected}, got "
           f"{config[name]!r}.")
+  # Matches are returned as dicts, so each name can only be used once.
+  names = [column.strip().strip('`').lower() for column in config['columns']]
+  if config.get('include_distance'):
+    names.append('distance')
+  if len(set(names)) < len(names):
+    raise ValueError(
+        "'columns' in handler_config must not have duplicates, or include "
+        f"'distance' if include_distance is set, got {config['columns']}.")
 
 
 def _bigquery_vector_search(
@@ -212,13 +232,18 @@ def _bigquery_vector_search(
     raise ValueError(
         "BigQueryVectorSearch requires handler_config to be a mapping, got "
         f"{handler_config!r}.")
+  unknown = sorted(
+      set(handler_config) - {'input_fields', *_SEARCH_PARAMETER_CHECKS},
+      key=str)
+  if unknown:
+    raise ValueError(f"Unknown keys in handler_config: {unknown}.")
   # A null parameter means its default.
   config = {k: v for k, v in handler_config.items() if v is not None}
   embedding_field, metadata_fields = _parse_input_fields(
       config.pop('input_fields', None), available)
+  _check_search_parameters(config)
   _check_restriction_template(
       config.get('metadata_restriction_template'), metadata_fields)
-  _check_search_parameters(config)
   batching = {
       name: config.pop(name)
       for name in ('min_batch_size', 'max_batch_size') if name in config
