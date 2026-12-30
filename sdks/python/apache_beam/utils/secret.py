@@ -112,7 +112,8 @@ class Secret(abc.ABC):
     Raises:
       NotImplementedError: If this secret can't be referenced by a secret
         option, e.g. a :class:`RawSecret`.
-      ValueError: If a parameter is empty or contains ';' or '}'.
+      ValueError: If a parameter is missing, not a string, empty, or contains
+        ';' or '}'.
     """
     raise NotImplementedError(
         f'{type(self).__name__} cannot be converted to a secret option.')
@@ -128,6 +129,8 @@ class Secret(abc.ABC):
     Raises:
       NotImplementedError: If this secret can't be referenced by a secret
         option (see :meth:`to_secret_option`).
+      ValueError: If this secret can't be formatted as a secret option (see
+        :meth:`to_secret_option`).
     """
     return '${' + self.to_secret_option() + '}'
 
@@ -501,8 +504,8 @@ class AwsSecret(Secret):
         self._aws_options == other._aws_options and
         self._client_settings == other._client_settings)
 
-  # Client settings that can be written in a secret option. Other settings,
-  # e.g. verify and disable_ssl, can only be set with pipeline options.
+  # The only client settings that to_secret_option() writes, since the Java
+  # SDK's AwsSecret only accepts these in a secret option.
   _SECRET_OPTION_CLIENT_SETTINGS = frozenset({'region_name', 'endpoint_url'})
 
   def to_secret_option(self) -> str:
@@ -527,14 +530,15 @@ class AwsSecret(Secret):
     if unsupported:
       raise ValueError(
           f"AwsSecret client setting(s) {', '.join(unsupported)} cannot be "
-          "written in a secret option. Use the --aws_* pipeline options "
-          "instead.")
-    params = {
-        'secret_id': self._secret_id,
-        # Empty optional values are unset, as in get_secret_bytes.
-        'version_id': self._version_id or None,
-        'version_stage': self._version_stage or None,
-    }
+          "written in a secret option: only region_name and endpoint_url are "
+          "supported.")
+    params = {'secret_id': self._secret_id}
+    # Unset optional values (None or empty) are left out, as in
+    # get_secret_bytes.
+    if self._version_id is not None and self._version_id != '':
+      params['version_id'] = self._version_id
+    if self._version_stage is not None and self._version_stage != '':
+      params['version_stage'] = self._version_stage
     params.update(sorted(client_settings.items()))
     return _format_secret_option('AwsSecret', params)
 
@@ -735,16 +739,21 @@ class GcpHsmGeneratedSecret(Secret):
 
 
 def _format_secret_option(secret_type: str, params: dict[str, Any]) -> str:
-  """Formats 'type:<secret_type>;<param>:<value>;...', skipping None values.
+  """Formats 'type:<secret_type>;<param>:<value>;...'.
+
+  Every value in ``params`` is required; callers leave out unset optional
+  parameters.
 
   Raises:
-    ValueError: If a value is not a string, is empty, or contains ';' or '}',
-      which secret options and placeholders cannot hold.
+    ValueError: If a value is missing (None), not a string, empty, or contains
+      ';' or '}', which secret options and placeholders cannot hold.
   """
   parts = [f'type:{secret_type}']
   for name, value in params.items():
     if value is None:
-      continue
+      raise ValueError(
+          f"{secret_type} parameter '{name}' must be set to write a secret "
+          "option.")
     if not isinstance(value, str):
       raise ValueError(
           f"{secret_type} parameter '{name}' must be a string in a secret "

@@ -722,6 +722,25 @@ class SecretOptionTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       AwsSecret('').to_secret_option()
 
+  def test_missing_required_value_raises(self):
+    for secret in [
+        GcpSecret(None),
+        AwsSecret(None),
+        GcpHsmGeneratedSecret(project_id=None,
+                              location_id='global',
+                              key_ring_id='ring',
+                              key_id='key',
+                              job_name='job'),
+    ]:
+      with self.assertRaisesRegex(ValueError, 'must be set'):
+        secret.to_secret_option()
+      with self.assertRaisesRegex(ValueError, 'must be set'):
+        secret.to_placeholder()
+
+  def test_aws_secret_falsy_non_string_version_raises(self):
+    with self.assertRaisesRegex(ValueError, 'version_id'):
+      AwsSecret('my-secret', version_id=0).to_secret_option()
+
 
 if __name__ == "__main__":
   unittest.main()
