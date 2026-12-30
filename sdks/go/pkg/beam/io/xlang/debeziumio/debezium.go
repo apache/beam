@@ -58,6 +58,12 @@ const (
 	MySQL DriverClassName = "MySQL"
 	// PostgreSQL connector for Debezium
 	PostgreSQL = "PostgreSQL"
+	// SQLServer connector for Debezium
+	SQLServer DriverClassName = "SQLServer"
+	// Oracle connector for Debezium
+	Oracle DriverClassName = "Oracle"
+	// DB2 connector for Debezium
+	DB2 DriverClassName = "DB2"
 )
 
 const serviceGradleTarget = ":sdks:java:io:debezium:expansion-service:shadowJar"
