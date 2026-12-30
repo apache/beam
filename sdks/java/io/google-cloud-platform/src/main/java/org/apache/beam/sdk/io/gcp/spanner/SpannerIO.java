@@ -2440,19 +2440,12 @@ public class SpannerIO {
           && getInclusiveStartAt().toSqlTimestamp().after(getInclusiveEndAt().toSqlTimestamp())) {
         throw new IllegalArgumentException("Start time cannot be after end time.");
       }
-      // Reject future start times for both unbounded and bounded reads before creating Spanner
-      // clients. Unbounded and bounded mutable queries clamp their end time to
-      // now + realTimeCheckpointInterval, and Spanner docs state start_timestamp should not be
-      // in the future. Keep at least DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL (2m) as the
-      // expansion-time horizon so minor local clock skew does not reject valid timestamps under
-      // withLowLatency() (1s checkpoint interval).
-      final Duration maxFutureStartOffset =
-          getRealTimeCheckpointInterval().isLongerThan(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL)
-              ? getRealTimeCheckpointInterval()
-              : DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL;
+      // Spanner rejects start > end, and the connector ends unbounded queries at most 2 minutes
+      // from now, so a later start fails repeatedly on workers. Reject it here instead, for
+      // bounded reads too, since Spanner docs say start_timestamp should not be in the future.
       final Timestamp latestStartAt =
           Timestamp.ofTimeMicroseconds(
-              Instant.now().plus(maxFutureStartOffset).getMillis() * 1000L);
+              Instant.now().plus(DEFAULT_REAL_TIME_CHECKPOINT_INTERVAL).getMillis() * 1000L);
       checkArgument(
           getInclusiveStartAt().compareTo(latestStartAt) <= 0,
           "SpannerIO.readChangeStream() requires the start time to not be in the future, but got: %s (latest allowed: %s).",
