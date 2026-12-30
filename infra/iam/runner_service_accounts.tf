@@ -70,7 +70,10 @@ locals {
     "roles/alloydb.client",
     "roles/automlrecommendations.editor",
     "roles/biglake.editor",
-    "roles/bigquery.dataEditor",
+    # Uses dataOwner (rather than dataEditor) for bigquery.datasets.delete so
+    # beam_CleanUpGCPResources.yml (stale_bq_datasets_cleaner.sh) can clean up
+    # Dataflow worker-created and legacy temporary BigQuery datasets.
+    "roles/bigquery.dataOwner",
     "roles/bigquery.readSessionUser",
     "roles/bigquery.user",
     "roles/bigtable.admin",
@@ -206,15 +209,6 @@ resource "google_project_iam_member" "test_runner_project_roles" {
 
   project = var.project_id
   role    = each.value
-  member  = google_service_account.beam_test_runner.member
-}
-
-# roles/bigquery.dataEditor omits bigquery.datasets.delete, so stale_bq_datasets_cleaner.sh
-# (beam_CleanUpGCPResources.yml) cannot delete worker-created or legacy datasets without
-# this single-permission role (avoiding bigquery.*.setIamPolicy from roles/bigquery.dataOwner).
-resource "google_project_iam_member" "test_runner_bq_dataset_deleter" {
-  project = var.project_id
-  role    = module.beam_roles.role_names["beam_bq_dataset_deleter"]
   member  = google_service_account.beam_test_runner.member
 }
 
