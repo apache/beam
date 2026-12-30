@@ -504,8 +504,8 @@ class AwsSecret(Secret):
         self._aws_options == other._aws_options and
         self._client_settings == other._client_settings)
 
-  # The only client settings that to_secret_option() writes, since the Java
-  # SDK's AwsSecret only accepts these in a secret option.
+  # The only client settings that to_secret_option() writes. They match the
+  # parameters of the planned Java AwsSecret, which doesn't exist yet.
   _SECRET_OPTION_CLIENT_SETTINGS = frozenset({'region_name', 'endpoint_url'})
 
   def to_secret_option(self) -> str:

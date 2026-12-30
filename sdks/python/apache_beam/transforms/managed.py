@@ -84,10 +84,11 @@ credentials. Other secrets aren't supported yet: a ``RawSecret`` raises
 
 Each secret is replaced with its placeholder (see
 :meth:`apache_beam.utils.secret.Secret.to_placeholder`), which the Java
-transform resolves only when it creates the catalog, so the pipeline doesn't
-contain the secret value. For a secret that is part of a value, use the
-placeholder in the string, e.g. ``f"Bearer {token.to_placeholder()}"``. The
-expansion service and the workers need access to the secrets.
+transform resolves only when it creates a catalog, ``FileIO`` or Hadoop
+configuration, so the pipeline doesn't contain the secret value. For a secret
+that is part of a value, use the placeholder in the string, e.g.
+``f"Bearer {token.to_placeholder()}"``. The expansion service and the workers
+need access to the secrets.
 
 Runner specific features
 ========================
