@@ -54,11 +54,8 @@ while IFS= read -r pkg || [[ -n "${pkg}" ]]; do
     added+=("${pkg}")
   fi
 done < "${tmp}/added"
-ignore=()
-if (( ${#added[@]} )); then
-  ignore=(--ignore-packages "${added[@]}")
-fi
+ignore=(--ignore-packages apache-beam ${added[@]+"${added[@]}"})
 out=/opt/apache/beam/third_party_licenses
 mkdir -p "${out}"
 pip-licenses --from=mixed --with-license-file --no-license-path \
-  ${ignore[@]+"${ignore[@]}"} --format=json --output-file="${out}/python_licenses.json"
+  "${ignore[@]}" --format=json --output-file="${out}/python_licenses.json"

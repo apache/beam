@@ -49,6 +49,7 @@ run_script() (
         ;;
       *sys.version_info*) echo "${version:-3.12}" ;;
       *pathlib.Path*) echo "${bundled_dir:-${work}}" ;;
+      '-m ensurepip') echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR:-}" ;;
       *) echo "python3 $*" ;;
     esac
   }
@@ -133,49 +134,55 @@ mkdir -p "${work}/wheels"
 rm -f "${work}/installed"
 result="$(run_script generate_licenses "--license-wheels-dir=${work}/wheels" --pip-licenses-spec=pip-licenses==5.5.5)"
 [[ "${result}" == *"python3 -m pip install --no-cache-dir --no-index --find-links=${work}/wheels pip-licenses==5.5.5"* ]]
-[[ "${result}" == *"--ignore-packages prettytable wcwidth --format=json"* ]]
+[[ "${result}" == *"--ignore-packages apache-beam prettytable wcwidth --format=json"* ]]
 [[ "${result}" != *"pull_licenses_py.py"* ]]
 
 # Offline mode when zero new packages are added (verifies empty-array expansion under set -u).
 rm -f "${work}/installed"
 result="$(mock_add_pkg=false run_script generate_licenses "--license-wheels-dir=${work}/wheels")"
-[[ "${result}" == *"pip-licenses --from=mixed --with-license-file --no-license-path --format=json"* ]]
-[[ "${result}" != *"--ignore-packages"* ]]
+[[ "${result}" == *"pip-licenses --from=mixed --with-license-file --no-license-path --ignore-packages apache-beam --format=json"* ]]
 if run_script generate_licenses "--license-wheels-dir=${work}/no_such_dir" 2>/dev/null; then exit 1; fi
 if run_script generate_licenses --bad-flag=1 2>/dev/null; then exit 1; fi
 
-# upgrade_ensurepip.sh
+# upgrade_ensurepip.sh (default PIP_NO_CACHE_DIR=1 and explicit PIP_NO_CACHE_DIR=0 override)
 result="$(run_script upgrade_ensurepip)"
 [[ "${result}" == *"upgrade_bundled_pip.py"* ]]
-[[ "${result}" == *"python3 -m ensurepip"* ]]
+[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=1"* ]]
+result="$(PIP_NO_CACHE_DIR=0 run_script upgrade_ensurepip)"
+[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=0"* ]]
 
-# Python 3.11 default no-arg invocation and multi-wheel pruning.
+# Python 3.11 default no-arg invocation and multi-wheel version-sort pruning
+# (25.2 vs 25.10 and 9.0.0 vs 75.1.0 distinguish sort -V from lexicographical sort).
 mkdir -p "${work}/bundled_default"
 touch \
-  "${work}/bundled_default/pip-23.0-py3-none-any.whl" \
-  "${work}/bundled_default/pip-25.0-py3-none-any.whl" \
-  "${work}/bundled_default/setuptools-65.5.0-py3-none-any.whl" \
+  "${work}/bundled_default/pip-25.2-py3-none-any.whl" \
+  "${work}/bundled_default/pip-25.10-py3-none-any.whl" \
+  "${work}/bundled_default/setuptools-9.0.0-py3-none-any.whl" \
   "${work}/bundled_default/setuptools-75.1.0-py3-none-any.whl"
 result="$(version=3.11 bundled_dir="${work}/bundled_default" run_script upgrade_ensurepip)"
 [[ "${result}" == *"python3 -m pip install upgrade-ensurepip"* ]]
 [[ "${result}" == *"python3 -m upgrade_ensurepip"* ]]
 [[ "${result}" == *"python3 -m pip uninstall -y upgrade-ensurepip"* ]]
-[[ "${result}" == *"python3 -m ensurepip"* ]]
-[[ ! -e "${work}/bundled_default/pip-23.0-py3-none-any.whl" ]]
-[[ -f "${work}/bundled_default/pip-25.0-py3-none-any.whl" ]]
-[[ ! -e "${work}/bundled_default/setuptools-65.5.0-py3-none-any.whl" ]]
+[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=1"* ]]
+[[ ! -e "${work}/bundled_default/pip-25.2-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_default/pip-25.10-py3-none-any.whl" ]]
+[[ ! -e "${work}/bundled_default/setuptools-9.0.0-py3-none-any.whl" ]]
 [[ -f "${work}/bundled_default/setuptools-75.1.0-py3-none-any.whl" ]]
+
+# Python 3.11 missing-wheel failure guard.
+mkdir -p "${work}/bundled_empty"
+if version=3.11 bundled_dir="${work}/bundled_empty" run_script upgrade_ensurepip >/dev/null 2>&1; then exit 1; fi
 
 # Python 3.11 with custom --upgrade-ensurepip-spec.
 mkdir -p "${work}/bundled_custom"
 touch \
-  "${work}/bundled_custom/pip-24.0-py3-none-any.whl" \
-  "${work}/bundled_custom/pip-26.3-py3-none-any.whl" \
+  "${work}/bundled_custom/pip-24.2-py3-none-any.whl" \
+  "${work}/bundled_custom/pip-24.10-py3-none-any.whl" \
   "${work}/bundled_custom/setuptools-70.0-py3-none-any.whl"
 result="$(version=3.11 bundled_dir="${work}/bundled_custom" run_script upgrade_ensurepip --upgrade-ensurepip-spec=upgrade-ensurepip==0.2.1)"
 [[ "${result}" == *"python3 -m pip install upgrade-ensurepip==0.2.1"* ]]
-[[ "${result}" == *"python3 -m ensurepip"* ]]
-[[ ! -e "${work}/bundled_custom/pip-24.0-py3-none-any.whl" ]]
-[[ -f "${work}/bundled_custom/pip-26.3-py3-none-any.whl" ]]
+[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=1"* ]]
+[[ ! -e "${work}/bundled_custom/pip-24.2-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_custom/pip-24.10-py3-none-any.whl" ]]
 [[ -f "${work}/bundled_custom/setuptools-70.0-py3-none-any.whl" ]]
 if run_script upgrade_ensurepip --bad-flag=1 2>/dev/null; then exit 1; fi
