@@ -39,6 +39,7 @@ import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.PendingJobManager;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.WriteDisposition;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryResourceNaming.JobType;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.JobService;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteTables.Result;
@@ -84,6 +85,7 @@ class WriteRename
   private final PCollectionView<String> copyJobIdPrefixView;
   private final @Nullable String tempDataset;
   private final @Nullable DynamicDestinations<?, TableDestination> staticDestinations;
+  private final boolean allowAnyCleanupJobName;
 
   public WriteRename(
       BigQueryServices bqServices,
@@ -106,7 +108,8 @@ class WriteRename
         loadJobReservation,
         copyJobIdPrefixView,
         null,
-        null);
+        null,
+        false);
   }
 
   WriteRename(
@@ -120,7 +123,8 @@ class WriteRename
       @Nullable ValueProvider<String> loadJobReservation,
       PCollectionView<String> copyJobIdPrefixView,
       @Nullable String tempDataset,
-      @Nullable DynamicDestinations<?, TableDestination> staticDestinations) {
+      @Nullable DynamicDestinations<?, TableDestination> staticDestinations,
+      boolean allowAnyCleanupJobName) {
     this.bqServices = bqServices;
     this.jobIdToken = jobIdToken;
     this.firstPaneWriteDisposition = writeDisposition;
@@ -132,6 +136,7 @@ class WriteRename
     this.copyJobIdPrefixView = copyJobIdPrefixView;
     this.tempDataset = tempDataset;
     this.staticDestinations = staticDestinations;
+    this.allowAnyCleanupJobName = allowAnyCleanupJobName;
   }
 
   @Override
@@ -158,7 +163,9 @@ class WriteRename
         .apply(Reshuffle.viaRandomKey())
         .apply(
             "RemoveTempTables",
-            ParDo.of(new TempTableCleanupFn(bqServices, tempDataset, staticDestinations)))
+            ParDo.of(
+                new TempTableCleanupFn(
+                    bqServices, tempDataset, staticDestinations, allowAnyCleanupJobName)))
         .setCoder(TableDestinationCoder.of());
   }
 
@@ -374,7 +381,11 @@ class WriteRename
           BigQueryResourceNaming.resolveProjectId(finalTableRef, options);
       @Nullable String expectedDataset =
           tempDataset != null ? tempDataset : finalTableRef.getDatasetId();
-      @Nullable String jobName = options.getJobName();
+      String copyJobIdPrefix = c.sideInput(jobIdToken);
+      @Nullable String persistedJobName =
+          BigQueryResourceNaming.extractSanitizedJobName(copyJobIdPrefix, JobType.COPY);
+      @Nullable String expectedJobName =
+          persistedJobName != null ? persistedJobName : options.getJobName();
       List<TableReference> tempTables =
           StreamSupport.stream(tempTableNames.spliterator(), false)
               .map(
@@ -382,7 +393,7 @@ class WriteRename
                     TableReference tempTable =
                         BigQueryHelpers.fromJsonString(result.getTableName(), TableReference.class);
                     BigQueryResourceNaming.validateTempTableReference(
-                        tempTable, expectedProject, expectedDataset, jobName);
+                        tempTable, expectedProject, expectedDataset, expectedJobName);
                     return tempTable;
                   })
               .collect(Collectors.toList());
@@ -397,7 +408,7 @@ class WriteRename
       // Make sure each destination table gets a unique job id.
       String jobIdPrefix =
           BigQueryResourceNaming.createJobIdWithDestination(
-              c.sideInput(jobIdToken), finalTableDestination, -1, c.pane().getIndex());
+              copyJobIdPrefix, finalTableDestination, -1, c.pane().getIndex());
 
       BigQueryHelpers.PendingJob retryJob =
           startCopy(
@@ -536,21 +547,24 @@ class WriteRename
     private final BigQueryServices bqServices;
     private final @Nullable String tempDataset;
     private final @Nullable DynamicDestinations<?, TableDestination> staticDestinations;
+    private final boolean allowAnyCleanupJobName;
     private final Counter invalidTempTableCounter =
         Metrics.counter(TempTableCleanupFn.class, INVALID_TEMP_TABLE_COUNTER_NAME);
     private transient @Nullable DatasetService datasetService;
 
     public TempTableCleanupFn(BigQueryServices bqServices) {
-      this(bqServices, null, null);
+      this(bqServices, null, null, false);
     }
 
     TempTableCleanupFn(
         BigQueryServices bqServices,
         @Nullable String tempDataset,
-        @Nullable DynamicDestinations<?, TableDestination> staticDestinations) {
+        @Nullable DynamicDestinations<?, TableDestination> staticDestinations,
+        boolean allowAnyCleanupJobName) {
       this.bqServices = bqServices;
       this.tempDataset = tempDataset;
       this.staticDestinations = staticDestinations;
+      this.allowAnyCleanupJobName = allowAnyCleanupJobName;
     }
 
     @ProcessElement
@@ -607,8 +621,13 @@ class WriteRename
         TableReference tableRef;
         try {
           tableRef = BigQueryHelpers.fromJsonString(tableName, TableReference.class);
-          BigQueryResourceNaming.validateTempTableReference(
-              tableRef, expectedProject, expectedDataset, jobName);
+          if (allowAnyCleanupJobName) {
+            BigQueryResourceNaming.validateTempTableReferenceForAnyJob(
+                tableRef, expectedProject, expectedDataset);
+          } else {
+            BigQueryResourceNaming.validateTempTableReference(
+                tableRef, expectedProject, expectedDataset, jobName);
+          }
         } catch (RuntimeException e) {
           LOG.error("Skipping deletion of unexpected table reference {}.", tableName, e);
           invalidTempTableCounter.inc();

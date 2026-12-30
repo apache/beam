@@ -460,7 +460,11 @@ class BatchLoads<DestinationT, ElementT>
                     singletonTable
                         ? DynamicDestinationsHelpers.extractStaticTableDestinations(
                             dynamicDestinations)
-                        : null));
+                        : null,
+                    // Triggered streaming pipelines may be restored from a snapshot/savepoint
+                    // under a new --jobName while persisted prefix views retain the original job
+                    // name, and TempTableCleanupFn keeps zero side inputs for update compatibility.
+                    true));
 
     PCollection<TableDestination> successfulSinglePartitionWrites =
         writeSinglePartition(partitions.get(singlePartitionTag), loadJobIdPrefixView)
@@ -573,7 +577,8 @@ class BatchLoads<DestinationT, ElementT>
                     singletonTable
                         ? DynamicDestinationsHelpers.extractStaticTableDestinations(
                             dynamicDestinations)
-                        : null))
+                        : null,
+                    false))
             .setCoder(tableDestinationCoder);
 
     PCollectionList<TableDestination> allSuccessfulWrites =

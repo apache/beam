@@ -6005,9 +6005,20 @@ public class BigQueryIOWriteTest implements Serializable {
             .setDatasetId("dataset-id")
             .setTableId(
                 BigQueryResourceNaming.createJobIdWithDestination(validPrefix, destination, 2, 0));
+    String otherJobPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "other-cleanup-job", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    TableReference otherJobTemp =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    otherJobPrefix, destination, 3, 0));
     fakeDatasetService.createTable(new Table().setTableReference(validTempTable));
     fakeDatasetService.createTable(new Table().setTableReference(existingTable));
     fakeDatasetService.createTable(new Table().setTableReference(wrongDatasetTemp));
+    fakeDatasetService.createTable(new Table().setTableReference(otherJobTemp));
 
     BigQueryIO.Write<TableRow> write =
         BigQueryIO.writeTableRows()
@@ -6033,7 +6044,8 @@ public class BigQueryIOWriteTest implements Serializable {
                             ImmutableList.of(
                                 toJsonString(validTempTable),
                                 toJsonString(existingTable),
-                                toJsonString(wrongDatasetTemp))))
+                                toJsonString(wrongDatasetTemp),
+                                toJsonString(otherJobTemp))))
                     .withCoder(
                         KvCoder.of(TableDestinationCoder.of(), ListCoder.of(StringUtf8Coder.of()))))
             .apply(ParDo.of(cleanupParDo.getFn()))
@@ -6049,6 +6061,9 @@ public class BigQueryIOWriteTest implements Serializable {
     assertNotNull(
         "Temp table outside tempDataset must remain intact",
         fakeDatasetService.getTable(wrongDatasetTemp));
+    assertNotNull(
+        "Temp table from another job must remain intact in untriggered cleanup",
+        fakeDatasetService.getTable(otherJobTemp));
     loggedWriteRename.verifyError("Skipping deletion of unexpected table reference");
 
     MetricQueryResults metrics =
@@ -6064,7 +6079,7 @@ public class BigQueryIOWriteTest implements Serializable {
     for (MetricResult<Long> counter : metrics.getCounters()) {
       skippedCount += counter.getAttempted();
     }
-    assertEquals(2L, skippedCount);
+    assertEquals(3L, skippedCount);
 
     // Dynamic-destination cleanup must also skip a destination with null tableSpec without
     // throwing or deleting tables.
@@ -6447,6 +6462,238 @@ public class BigQueryIOWriteTest implements Serializable {
     assertNotNull(
         "Table outside tempDataset must remain intact",
         fakeDatasetService.getTable(wrongDatasetTemp));
+  }
+
+  @Test
+  public void testSnapshotRestoreWithNewJobNameInWriteRenameAndTriggeredCleanup() throws Exception {
+    assumeTrue(!useStorageApi);
+    assumeTrue(useStreaming);
+    p.enableAbandonedNodeEnforcement(false);
+
+    // Simulate a triggered streaming pipeline originally created as "job-v1", snapshotted, and
+    // restored under a new "--jobName=job-v2". Persisted prefix views retain "jobv1".
+    options.setJobName("job-v2");
+    TableDestination destination =
+        new TableDestination("project-id:dataset-id.restored_table", "existing-desc");
+    String persistedCopyPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "job-v1", BigQueryHelpers.randomUUIDString(), JobType.COPY);
+    String persistedTempPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "job-v1", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    String otherJobTempPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "other-job", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    String runtimeJobTempPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "job-v2", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+
+    TableReference tempTableV1 =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    persistedTempPrefix, destination, 1, 0));
+    TableReference tempTableOtherJob =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    otherJobTempPrefix, destination, 2, 0));
+    TableReference tempTableV2 =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    runtimeJobTempPrefix, destination, 3, 0));
+    TableReference nonTempInTempDataset =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId("customer_table");
+    TableReference wrongDatasetTempV1 =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    persistedTempPrefix, destination, 4, 0));
+
+    fakeDatasetService.createTable(
+        new Table()
+            .setTableReference(destination.getTableReference())
+            .setDescription("existing-desc"));
+    fakeDatasetService.createTable(new Table().setTableReference(tempTableV1));
+    fakeDatasetService.createTable(new Table().setTableReference(tempTableOtherJob));
+    fakeDatasetService.createTable(new Table().setTableReference(tempTableV2));
+    fakeDatasetService.createTable(new Table().setTableReference(nonTempInTempDataset));
+    fakeDatasetService.createTable(new Table().setTableReference(wrongDatasetTempV1));
+
+    // WriteRenameFn derives expected job name ("jobv1") from persisted copyJobIdPrefixView:
+    // accepts tempTableV1 under runtime --jobName=job-v2 and runs the copy job.
+    RecordingCopyJobService.clearCopyConfigs();
+    FakeBigQueryServices recordingServices =
+        new FakeBigQueryServices()
+            .withDatasetService(fakeDatasetService)
+            .withJobService(new RecordingCopyJobService());
+    Pipeline restoredWriteRenamePipeline = Pipeline.create(options);
+    PCollectionView<String> persistedCopyView =
+        restoredWriteRenamePipeline
+            .apply("PersistedCopyPrefix", Create.of(persistedCopyPrefix))
+            .apply(View.asSingleton());
+    List<KV<TableDestination, WriteTables.Result>> v1Element =
+        ImmutableList.of(
+            KV.of(destination, WriteTables.Result.of(toJsonString(tempTableV1), true)));
+    PCollection<TableDestination> restoredOutputs =
+        restoredWriteRenamePipeline
+            .apply(
+                "V1TempInput",
+                Create.of(
+                        ImmutableList.of(
+                            (Iterable<KV<TableDestination, WriteTables.Result>>) v1Element))
+                    .withCoder(
+                        IterableCoder.of(
+                            KvCoder.of(
+                                TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+            .apply(
+                new WriteRename(
+                    recordingServices,
+                    persistedCopyView,
+                    BigQueryIO.Write.WriteDisposition.WRITE_APPEND,
+                    BigQueryIO.Write.CreateDisposition.CREATE_NEVER,
+                    3,
+                    null,
+                    null,
+                    null,
+                    persistedCopyView,
+                    "temp-dataset-id",
+                    DynamicDestinationsHelpers.ConstantTableDestinations.fromTableSpec(
+                        ValueProvider.StaticValueProvider.of(
+                            "project-id:dataset-id.restored_table"),
+                        null,
+                        false),
+                    true));
+    PAssert.that(restoredOutputs).containsInAnyOrder(destination);
+    restoredWriteRenamePipeline.run().waitUntilFinish();
+
+    assertEquals(1, RecordingCopyJobService.getCopyConfigs().size());
+    assertEquals(
+        ImmutableList.of(tempTableV1),
+        RecordingCopyJobService.getCopyConfigs().get(0).getSourceTables());
+    assertNull(
+        "Restored v1 temp table should be deleted", fakeDatasetService.getTable(tempTableV1));
+
+    // WriteRenameFn still rejects temp tables whose job name does not match persisted copyJobIdView
+    // (both an unrelated "other-job" and runtime "job-v2").
+    for (TableReference rejectedTemp : ImmutableList.of(tempTableOtherJob, tempTableV2)) {
+      RecordingCopyJobService.clearCopyConfigs();
+      Pipeline rejectPipeline = Pipeline.create(options);
+      PCollectionView<String> copyView =
+          rejectPipeline
+              .apply("PersistedCopyPrefixReject", Create.of(persistedCopyPrefix))
+              .apply(View.asSingleton());
+      List<KV<TableDestination, WriteTables.Result>> badElement =
+          ImmutableList.of(
+              KV.of(destination, WriteTables.Result.of(toJsonString(rejectedTemp), true)));
+      rejectPipeline
+          .apply(
+              "BadTempInput",
+              Create.of(
+                      ImmutableList.of(
+                          (Iterable<KV<TableDestination, WriteTables.Result>>) badElement))
+                  .withCoder(
+                      IterableCoder.of(
+                          KvCoder.of(
+                              TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+          .apply(
+              new WriteRename(
+                  recordingServices,
+                  copyView,
+                  BigQueryIO.Write.WriteDisposition.WRITE_APPEND,
+                  BigQueryIO.Write.CreateDisposition.CREATE_NEVER,
+                  3,
+                  null,
+                  null,
+                  null,
+                  copyView,
+                  "temp-dataset-id",
+                  null,
+                  true));
+      try {
+        rejectPipeline.run().waitUntilFinish();
+        fail("Expected IllegalArgumentException for temp table " + rejectedTemp);
+      } catch (PipelineExecutionException e) {
+        assertTrue(
+            "Expected IllegalArgumentException cause, got " + e.getCause(),
+            e.getCause() instanceof IllegalArgumentException);
+      }
+      assertTrue(RecordingCopyJobService.getCopyConfigs().isEmpty());
+    }
+
+    // Triggered TempTableCleanupFn wired by BatchLoads.expandTriggered cleans up restored job-v1
+    // temp tables under --jobName=job-v2, emits matched destination, and still refuses to delete
+    // non-temp tables or tables outside temp-dataset-id.
+    fakeDatasetService.createTable(new Table().setTableReference(tempTableV1));
+    BigQueryIO.Write<TableRow> triggeredWrite =
+        BigQueryIO.writeTableRows()
+            .to("project-id:dataset-id.restored_table")
+            .withWriteDisposition(Write.WriteDisposition.WRITE_APPEND)
+            .withCreateDisposition(CreateDisposition.CREATE_NEVER)
+            .withTriggeringFrequency(Duration.standardSeconds(30))
+            .withNumFileShards(2)
+            .withWriteTempDataset("temp-dataset-id")
+            .withMethod(Method.FILE_LOADS)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> triggeredCleanupParDo =
+        extractRemoveTempTablesParDo(options, triggeredWrite, true);
+    assertTrue(triggeredCleanupParDo.getSideInputs().isEmpty());
+
+    Pipeline cleanupPipeline = Pipeline.create(options);
+    PCollection<TableDestination> emitted =
+        cleanupPipeline
+            .apply(
+                Create.of(
+                        KV.<TableDestination, List<String>>of(
+                            destination,
+                            ImmutableList.of(
+                                toJsonString(tempTableV1),
+                                toJsonString(nonTempInTempDataset),
+                                toJsonString(wrongDatasetTempV1))))
+                    .withCoder(
+                        KvCoder.of(TableDestinationCoder.of(), ListCoder.of(StringUtf8Coder.of()))))
+            .apply(ParDo.of(triggeredCleanupParDo.getFn()))
+            .setCoder(TableDestinationCoder.of());
+    PAssert.that(emitted).containsInAnyOrder(destination);
+    PipelineResult cleanupResult = cleanupPipeline.run();
+    cleanupResult.waitUntilFinish();
+
+    assertNull(
+        "Restored v1 temp table should be deleted", fakeDatasetService.getTable(tempTableV1));
+    assertNotNull(
+        "Non-temp table inside tempDataset must remain intact",
+        fakeDatasetService.getTable(nonTempInTempDataset));
+    assertNotNull(
+        "Temp table outside tempDataset must remain intact",
+        fakeDatasetService.getTable(wrongDatasetTempV1));
+    MetricQueryResults metrics =
+        cleanupResult
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(
+                        MetricNameFilter.named(
+                            TempTableCleanupFn.class,
+                            TempTableCleanupFn.INVALID_TEMP_TABLE_COUNTER_NAME))
+                    .build());
+    long skippedCount = 0;
+    for (MetricResult<Long> counter : metrics.getCounters()) {
+      skippedCount += counter.getAttempted();
+    }
+    assertEquals(2L, skippedCount);
   }
 
   @Test

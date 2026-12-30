@@ -135,16 +135,137 @@ public class BigQueryResourceNamingTest {
         "temp_ds",
         "beamapp-job-test");
 
-    // Regex metacharacters in job name (including '.' and '+' and '$').
+    // Regex metacharacters in job name (including '.', '+', '$', and '\\') round-trip through
+    // createJobIdPrefix -> createJobIdWithDestination -> validateTempTableReference.
+    for (String specialJobName : new String[] {"bq-.job+1$2", "bq-job\\1"}) {
+      String specialPrefix =
+          BigQueryResourceNaming.createJobIdPrefix(
+              specialJobName, stepUuid, JobType.TEMP_TABLE_LOAD);
+      TableReference specialJobRef =
+          new TableReference()
+              .setProjectId("proj")
+              .setDatasetId("temp_ds")
+              .setTableId(
+                  BigQueryResourceNaming.createJobIdWithDestination(
+                      specialPrefix, destination, 1, -1));
+      BigQueryResourceNaming.validateTempTableReference(
+          specialJobRef, "proj", "temp_ds", specialJobName);
+    }
+  }
+
+  @Test
+  public void testExtractSanitizedJobName() {
+    String stepUuid = "0123456789abcdef0123456789abcdef";
+    String copyPrefix =
+        BigQueryResourceNaming.createJobIdPrefix("beamapp-job-test", stepUuid, JobType.COPY);
+    assertEquals(
+        "beamappjobtest", BigQueryResourceNaming.extractSanitizedJobName(copyPrefix, JobType.COPY));
+
+    String specialCopyPrefix =
+        BigQueryResourceNaming.createJobIdPrefix("bq_ingest-.job+1$2", stepUuid, JobType.COPY);
+    assertEquals(
+        "bq_ingest.job+1$2",
+        BigQueryResourceNaming.extractSanitizedJobName(specialCopyPrefix, JobType.COPY));
+
+    String tempPrefix =
+        BigQueryResourceNaming.createJobIdPrefix("job-v1", stepUuid, JobType.TEMP_TABLE_LOAD);
+    assertEquals(
+        "jobv1",
+        BigQueryResourceNaming.extractSanitizedJobName(tempPrefix, JobType.TEMP_TABLE_LOAD));
+
+    // Rejects wrong JobType, null, synthetic test tokens, empty job name, and malformed UUIDs.
+    assertNull(BigQueryResourceNaming.extractSanitizedJobName(null, JobType.COPY));
+    assertNull(BigQueryResourceNaming.extractSanitizedJobName("copyJobId", JobType.COPY));
+    assertNull(BigQueryResourceNaming.extractSanitizedJobName(copyPrefix, JobType.LOAD));
+    assertNull(
+        BigQueryResourceNaming.extractSanitizedJobName(
+            "beam_bq_job_COPY__" + stepUuid, JobType.COPY));
+    assertNull(
+        BigQueryResourceNaming.extractSanitizedJobName(
+            "beam_bq_job_COPY_jobv1_" + stepUuid.toUpperCase(), JobType.COPY));
+    assertNull(
+        BigQueryResourceNaming.extractSanitizedJobName(
+            "beam_bq_job_COPY_jobv1_" + stepUuid.substring(0, 31), JobType.COPY));
+    assertNull(BigQueryResourceNaming.extractSanitizedJobName(copyPrefix + "_extra", JobType.COPY));
+  }
+
+  @Test
+  public void testValidateTempTableReferenceForAnyJob() {
+    String stepUuid = "0123456789abcdef0123456789abcdef";
     String destHash = "fedcba9876543210fedcba9876543210";
-    TableReference specialJobRef =
-        new TableReference()
-            .setProjectId("proj")
-            .setDatasetId("temp_ds")
-            .setTableId(
-                "beam_bq_job_TEMP_TABLE_LOAD_bq.job+1$2_" + stepUuid + "_" + destHash + "_00001");
-    BigQueryResourceNaming.validateTempTableReference(
-        specialJobRef, "proj", "temp_ds", "bq-.job+1$2");
+    TableDestination destination = new TableDestination("proj:ds.tbl", null);
+
+    // Accepts valid temp tables generated for any job name (e.g. after snapshot/savepoint restore).
+    for (String jobName : new String[] {"job-v1", "bq-ingest_1", "bq-.job+1$2"}) {
+      String prefix =
+          BigQueryResourceNaming.createJobIdPrefix(jobName, stepUuid, JobType.TEMP_TABLE_LOAD);
+      String tableId = BigQueryResourceNaming.createJobIdWithDestination(prefix, destination, 1, 0);
+      BigQueryResourceNaming.validateTempTableReferenceForAnyJob(
+          new TableReference().setProjectId("proj").setDatasetId("temp_ds").setTableId(tableId),
+          "proj",
+          "temp_ds");
+    }
+
+    // Still rejects project/dataset mismatches, non-temp tables, wrong JobType, missing/invalid
+    // job name segments, and malformed suffixes.
+    String validTableId =
+        "beam_bq_job_TEMP_TABLE_LOAD_jobv1_" + stepUuid + "_" + destHash + "_00001_00000";
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BigQueryResourceNaming.validateTempTableReferenceForAnyJob(null, "proj", "temp_ds"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryResourceNaming.validateTempTableReferenceForAnyJob(
+                new TableReference()
+                    .setProjectId("other-proj")
+                    .setDatasetId("temp_ds")
+                    .setTableId(validTableId),
+                "proj",
+                "temp_ds"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryResourceNaming.validateTempTableReferenceForAnyJob(
+                new TableReference()
+                    .setProjectId("proj")
+                    .setDatasetId("other_ds")
+                    .setTableId(validTableId),
+                "proj",
+                "temp_ds"));
+
+    String[] invalidTableIds =
+        new String[] {
+          "existing_table",
+          "beam_bq_job_LOAD_jobv1_" + stepUuid + "_" + destHash + "_00001_00000",
+          "beam_bq_job_COPY_jobv1_" + stepUuid + "_" + destHash + "_00001_00000",
+          "beam_bq_job_TEMP_TABLE_LOAD_" + stepUuid + "_" + destHash + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD__" + stepUuid + "_" + destHash + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD_job-v1_" + stepUuid + "_" + destHash + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD_job v1_" + stepUuid + "_" + destHash + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD_jobv1_" + stepUuid.toUpperCase() + "_" + destHash + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD_jobv1_"
+              + stepUuid.substring(0, 31)
+              + "_"
+              + destHash
+              + "_00001",
+          "beam_bq_job_TEMP_TABLE_LOAD_jobv1_" + stepUuid + "_" + destHash + "_0001",
+          validTableId + "_extra",
+          validTableId + "_00000",
+        };
+    for (String invalidTableId : invalidTableIds) {
+      assertThrows(
+          "Expected rejection for tableId=" + invalidTableId,
+          IllegalArgumentException.class,
+          () ->
+              BigQueryResourceNaming.validateTempTableReferenceForAnyJob(
+                  new TableReference()
+                      .setProjectId("proj")
+                      .setDatasetId("temp_ds")
+                      .setTableId(invalidTableId),
+                  "proj",
+                  "temp_ds"));
+    }
   }
 
   @Test
