@@ -67,10 +67,12 @@ public interface DataflowStreamingPipelineOptions extends PipelineOptions {
   /**
    * Maximum number of bundles outstanding from windmill before the worker stops requesting.
    *
-   * <p>If <= 0, use the default value of 100 + getNumberOfWorkerHarnessThreads()
+   * <p>If <= 0, use the default value of 100 + getNumberOfWorkerHarnessThreads(), or the larger of
+   * that and 10,000 when the streaming_engine_getwork_budgeting experiment is enabled on
+   * DirectPath.
    */
   @Description(
-      "Maximum number of bundles outstanding from windmill before the worker stops requesting.")
+      "Maximum number of bundles outstanding from windmill before the worker stops requesting. If <= 0, use the default value of 100 + getNumberOfWorkerHarnessThreads(), or the larger of that and 10,000 when the streaming_engine_getwork_budgeting experiment is enabled on DirectPath.")
   @Default.Integer(0)
   int getMaxBundlesFromWindmillOutstanding();
 
@@ -79,10 +81,11 @@ public interface DataflowStreamingPipelineOptions extends PipelineOptions {
   /**
    * Maximum number of bytes outstanding from windmill before the worker stops requesting.
    *
-   * <p>If <= 0, use the default value of 50% of jvm memory.
+   * <p>If <= 0, use the default value of 50% of jvm memory, or 10% of jvm memory (between 64 MiB
+   * and 2 GiB) when the streaming_engine_getwork_budgeting experiment is enabled on DirectPath.
    */
   @Description(
-      "Maximum number of bytes outstanding from windmill before the worker stops requesting. If <= 0, use the default value of 50% of jvm memory.")
+      "Maximum number of bytes outstanding from windmill before the worker stops requesting. If <= 0, use the default value of 50% of jvm memory, or 10% of jvm memory (between 64 MiB and 2 GiB) when the streaming_engine_getwork_budgeting experiment is enabled on DirectPath.")
   @Default.Long(0)
   long getMaxBytesFromWindmillOutstanding();
 

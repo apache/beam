@@ -71,6 +71,8 @@ public class KeyGroupWorkIndexTest {
           TimeUnit.SECONDS,
           100,
           10000000,
+          /* hardItemLimitFactor= */ 1,
+          /* hardByteLimitFactor= */ 1,
           new ThreadFactoryBuilder()
               .setNameFormat("KeyGroupWorkIndexTest-%d")
               .setDaemon(true)

@@ -34,7 +34,8 @@ abstract class StreamingEngineBackends {
   static Builder builder() {
     return new AutoValue_StreamingEngineBackends.Builder()
         .setWindmillStreams(ImmutableMap.of())
-        .setGlobalDataStreams(ImmutableMap.of());
+        .setGlobalDataStreams(ImmutableMap.of())
+        .setIsDispatcherFallback(false);
   }
 
   abstract ImmutableMap<Endpoint, WindmillStreamSender> windmillStreams();
@@ -42,12 +43,20 @@ abstract class StreamingEngineBackends {
   /** Mapping of GlobalDataIds and the direct GetDataStreams used fetch them. */
   abstract ImmutableMap<String, GlobalDataStreamSender> globalDataStreams();
 
+  /**
+   * True when the active work endpoints route through the dispatcher fallback (no backend worker
+   * token) rather than directly to Windmill backends.
+   */
+  abstract boolean isDispatcherFallback();
+
   @AutoValue.Builder
   abstract static class Builder {
     public abstract Builder setWindmillStreams(ImmutableMap<Endpoint, WindmillStreamSender> value);
 
     public abstract Builder setGlobalDataStreams(
         ImmutableMap<String, GlobalDataStreamSender> value);
+
+    public abstract Builder setIsDispatcherFallback(boolean value);
 
     public abstract StreamingEngineBackends build();
   }
