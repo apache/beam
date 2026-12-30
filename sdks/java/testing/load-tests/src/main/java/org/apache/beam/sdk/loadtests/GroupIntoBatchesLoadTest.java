@@ -18,9 +18,9 @@
 package org.apache.beam.sdk.loadtests;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.IterableCoder;
@@ -34,7 +34,6 @@ import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.options.Default;
 import org.apache.beam.sdk.options.Description;
 import org.apache.beam.sdk.schemas.Schema;
-import org.apache.beam.sdk.testutils.metrics.ByteMonitor;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -198,9 +197,8 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
     PCollection<KV<String, byte[]>> keyed =
         input
             .apply(
-                "Total bytes monitor",
-                ParDo.of(new ByteMonitor(METRICS_NAMESPACE, "totalBytes.count")))
-            .apply("Assign string keys", ParDo.of(new AssignStringKeyBytesFn(numKeys)))
+                "Assign string keys",
+                ParDo.of(new AssignStringKeyBytesFn(numKeys, METRICS_NAMESPACE)))
             .setCoder(KvCoder.of(StringUtf8Coder.of(), ByteArrayCoder.of()));
 
     GroupIntoBatches<String, byte[]> gib =
@@ -309,10 +307,13 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
 
   private static class AssignStringKeyBytesFn extends DoFn<KV<byte[], byte[]>, KV<String, byte[]>> {
     private final int numKeys;
+    private final Counter totalBytes;
     private transient String @Nullable [] keys;
+    private transient long bundleBytes;
 
-    AssignStringKeyBytesFn(int numKeys) {
+    AssignStringKeyBytesFn(int numKeys, String metricsNamespace) {
       this.numKeys = numKeys;
+      this.totalBytes = Metrics.counter(metricsNamespace, "totalBytes.count");
     }
 
     @Setup
@@ -320,19 +321,29 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
       this.keys = buildKeys(numKeys);
     }
 
+    @StartBundle
+    public void startBundle() {
+      this.bundleBytes = 0L;
+    }
+
     @ProcessElement
     public void processElement(
         @Element KV<byte[], byte[]> element, OutputReceiver<KV<String, byte[]>> out) {
-      String[] localKeys = this.keys;
-      if (localKeys == null) {
-        localKeys = buildKeys(numKeys);
-        this.keys = localKeys;
-      }
+      String[] localKeys = checkStateNotNull(this.keys);
       String key =
           numKeys == 1
               ? localKeys[0]
               : localKeys[(int) Math.floorMod(hashBytes(element.getKey()), numKeys)];
-      out.output(KV.of(key, element.getValue()));
+      byte[] value = element.getValue();
+      bundleBytes += key.length() + value.length;
+      out.output(KV.of(key, value));
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      if (bundleBytes > 0L) {
+        totalBytes.inc(bundleBytes);
+      }
     }
   }
 
@@ -344,7 +355,6 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
     private final Counter totalBytes;
     private transient @Nullable RowPool pool;
     private transient String @Nullable [] keys;
-    private transient int @Nullable [] keyByteSizes;
     private transient long bundleBytes;
 
     GenerateKeyedRowFromBytesFn(
@@ -357,18 +367,8 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
 
     @Setup
     public void setup() {
-      initTransient();
-    }
-
-    private void initTransient() {
       this.pool = SyntheticRowGenerator.getPool(profile, payloadSizeBytes);
-      String[] builtKeys = buildKeys(numKeys);
-      int[] builtKeySizes = new int[numKeys];
-      for (int i = 0; i < numKeys; i++) {
-        builtKeySizes[i] = builtKeys[i].getBytes(StandardCharsets.UTF_8).length;
-      }
-      this.keys = builtKeys;
-      this.keyByteSizes = builtKeySizes;
+      this.keys = buildKeys(numKeys);
     }
 
     @StartBundle
@@ -379,22 +379,13 @@ public class GroupIntoBatchesLoadTest extends LoadTest<GroupIntoBatchesLoadTest.
     @ProcessElement
     public void processElement(
         @Element KV<byte[], byte[]> element, OutputReceiver<KV<String, Row>> out) {
-      RowPool localPool = this.pool;
-      String[] localKeys = this.keys;
-      int[] localKeySizes = this.keyByteSizes;
-      if (localPool == null || localKeys == null || localKeySizes == null) {
-        initTransient();
-        localPool = this.pool;
-        localKeys = this.keys;
-        localKeySizes = this.keyByteSizes;
-      }
+      RowPool localPool = checkStateNotNull(this.pool);
+      String[] localKeys = checkStateNotNull(this.keys);
       long h = hashBytes(element.getKey());
-      int keyIdx = numKeys == 1 ? 0 : (int) Math.floorMod(h, numKeys);
+      String key = numKeys == 1 ? localKeys[0] : localKeys[(int) Math.floorMod(h, numKeys)];
       int poolIdx = SyntheticRowGenerator.poolIndex(h);
-      if (localPool != null && localKeys != null && localKeySizes != null) {
-        bundleBytes += localKeySizes[keyIdx] + localPool.encodedRowByteSizes[poolIdx];
-        out.output(KV.of(localKeys[keyIdx], localPool.rows[poolIdx]));
-      }
+      bundleBytes += key.length() + localPool.encodedRowByteSizes[poolIdx];
+      out.output(KV.of(key, localPool.rows[poolIdx]));
     }
 
     @FinishBundle
