@@ -381,7 +381,9 @@ class ConfigureDockerClientTimeoutTest(unittest.TestCase):
 
     from_env_kwargs = {
         'version': '1.45',
-        'environment': {'DOCKER_HOST': 'tcp://127.0.0.1:2375'},
+        'environment': {
+            'DOCKER_HOST': 'tcp://127.0.0.1:2375'
+        },
     }
     if hasattr(docker.DockerClient, 'from_context'):
       from_env_kwargs['use_context'] = False
