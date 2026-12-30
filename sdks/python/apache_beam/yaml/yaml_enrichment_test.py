@@ -110,7 +110,7 @@ class BigQueryVectorSearchTest(unittest.TestCase):
         Row(question='q1', language='fr', query_embedding=[0.3, 0.4]),
     ]
 
-  def _expand(self, p, extra=''):
+  def _expand(self, p, extra='', timeout=30):
     return (
         p | beam.Create(self.rows) | YamlTransform(
             f'''
@@ -120,6 +120,7 @@ class BigQueryVectorSearchTest(unittest.TestCase):
                 config:
                   enrichment_handler: BigQueryVectorSearch
                   handler_config: {json.dumps(self.config)}
+                  timeout: {timeout}
               {extra}
             '''))
 
@@ -349,12 +350,61 @@ class BigQueryVectorSearchTest(unittest.TestCase):
           'embedding': 'e', 1: 'a', 'x': 'b'
       }, ['e'])
 
-  def test_invalid_columns(self):
-    for columns in ('content', [], None):
-      with self.subTest(columns=columns):
-        self.config['columns'] = columns
-        with self.assertRaisesRegex(ValueError, "'columns' to be a non-empty"):
+  def test_invalid_search_parameters(self):
+    for name, values in {
+        'project': ['', 5],
+        'table_name': [' ', 5],
+        'embedding_column': ['', 5],
+        'columns': ['content', [], [''], [' '], [5], [None]],
+        'neighbor_count': [0, -1, True, 1.5, '5'],
+        'min_batch_size': [0, -1, False, 1.5, '5'],
+        'max_batch_size': [0, -1, True, 1.5, '5'],
+        'distance_type': ['MANHATTAN', 5, []],
+        'options': ['x', []],
+        'include_distance': ['yes', 1],
+    }.items():
+      for value in values:
+        with self.subTest(name=name, value=value):
+          with mock.patch.dict(self.config, {name: value}):
+            with self.assertRaisesRegex(ValueError, f"'{name}' in handler"):
+              self._expand(self._pipeline())
+
+  def test_missing_search_parameters(self):
+    self.config['neighbor_count'] = None
+    del self.config['columns']
+    with self.assertRaisesRegex(ValueError, "'columns', 'neighbor_count'"):
+      self._expand(self._pipeline())
+
+  def test_min_batch_size_above_max_batch_size(self):
+    self.config.update(min_batch_size=3, max_batch_size=2)
+    with self.assertRaisesRegex(ValueError, 'must not be greater than'):
+      self._expand(self._pipeline())
+
+  def test_invalid_handler_config(self):
+    for config in (None, 'x', []):
+      with self.subTest(config=config):
+        self.config = config
+        with self.assertRaisesRegex(ValueError, 'to be a mapping'):
           self._expand(self._pipeline())
+
+  def test_optional_search_parameters(self):
+    self.config.update(
+        include_distance=True,
+        distance_type='EUCLIDEAN',
+        options={'use_brute_force': True})
+    queries = self._run(
+        lambda sql: [],
+        [Row(**row._asdict(), enrichment_data=[]) for row in self.rows])
+    self.assertIn('STRUCT(distance,', queries[0])
+    self.assertIn('EUCLIDEAN', queries[0])
+    self.assertIn('use_brute_force', queries[0])
+
+  def test_timeout(self):
+    with mock.patch.object(yaml_enrichment,
+                           'Enrichment',
+                           wraps=yaml_enrichment.Enrichment) as enrichment:
+      self._expand(self._pipeline(), timeout=7)
+    self.assertEqual(enrichment.call_args.kwargs['timeout'], 7)
 
   def test_existing_enrichment_data_field(self):
     self.rows = [Row(query_embedding=[0.1], enrichment_data='x')]

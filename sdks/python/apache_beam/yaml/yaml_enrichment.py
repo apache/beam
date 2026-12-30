@@ -151,6 +151,49 @@ def _check_restriction_template(template: Any, metadata_fields: list[str]):
         "listed in 'metadata' in input_fields.")
 
 
+def _is_name(value: Any) -> bool:
+  return isinstance(value, str) and bool(value.strip())
+
+
+def _is_positive_int(value: Any) -> bool:
+  return (isinstance(value, int) and not isinstance(value, bool) and value > 0)
+
+
+_REQUIRED_SEARCH_PARAMETERS = (
+    'project', 'table_name', 'embedding_column', 'columns', 'neighbor_count')
+
+# The check for each parameter, and what the parameter must be.
+_SEARCH_PARAMETER_CHECKS = {
+    'project': (_is_name, 'a non-empty string'),
+    'table_name': (_is_name, 'a non-empty string'),
+    'embedding_column': (_is_name, 'a non-empty string'),
+    'columns': (
+        lambda v: isinstance(v, list) and len(v) > 0 and all(map(_is_name, v)),
+        'a non-empty list of column names'),
+    'neighbor_count': (_is_positive_int, 'a positive integer'),
+    'min_batch_size': (_is_positive_int, 'a positive integer'),
+    'max_batch_size': (_is_positive_int, 'a positive integer'),
+    'distance_type': (
+        lambda v: v in ('COSINE', 'EUCLIDEAN', 'DOT_PRODUCT'),
+        'COSINE, EUCLIDEAN or DOT_PRODUCT'),
+    'options': (lambda v: isinstance(v, dict), 'a mapping'),
+    'include_distance': (lambda v: isinstance(v, bool), 'a boolean'),
+}
+
+
+def _check_search_parameters(config: dict[str, Any]):
+  """Checks the parameters, which would otherwise only fail in BigQuery."""
+  missing = [name for name in _REQUIRED_SEARCH_PARAMETERS if name not in config]
+  if missing:
+    raise ValueError(
+        f"BigQueryVectorSearch requires {missing} in handler_config.")
+  for name, (is_valid, expected) in _SEARCH_PARAMETER_CHECKS.items():
+    if name in config and not is_valid(config[name]):
+      raise ValueError(
+          f"'{name}' in handler_config must be {expected}, got "
+          f"{config[name]!r}.")
+
+
 def _bigquery_vector_search(
     pcoll, handler_config: dict[str, Any], timeout: Optional[float]):
   """Applies BigQueryVectorSearchEnrichmentHandler to a PCollection of Rows.
@@ -165,23 +208,21 @@ def _bigquery_vector_search(
         f"The input already has a field named '{_ENRICHMENT_DATA}', which "
         "BigQueryVectorSearch adds to its output.")
 
-  config = dict(handler_config)
+  if not isinstance(handler_config, dict):
+    raise ValueError(
+        "BigQueryVectorSearch requires handler_config to be a mapping, got "
+        f"{handler_config!r}.")
+  # A null parameter means its default.
+  config = {k: v for k, v in handler_config.items() if v is not None}
   embedding_field, metadata_fields = _parse_input_fields(
       config.pop('input_fields', None), available)
   _check_restriction_template(
       config.get('metadata_restriction_template'), metadata_fields)
-  columns = config.get('columns')
-  if not isinstance(columns, list) or not columns:
-    # A string would be treated as one column for each character.
-    raise ValueError(
-        "BigQueryVectorSearch requires 'columns' to be a non-empty list, got "
-        f"{columns!r}.")
-  # A null batch size means the handler's default.
-  batch_sizes = {
-      name: config.pop(name, None)
-      for name in ('min_batch_size', 'max_batch_size')
+  _check_search_parameters(config)
+  batching = {
+      name: config.pop(name)
+      for name in ('min_batch_size', 'max_batch_size') if name in config
   }
-  batching = {k: v for k, v in batch_sizes.items() if v is not None}
   handler = BigQueryVectorSearchEnrichmentHandler(
       BigQueryVectorSearchParameters(**config), **batching)
 
