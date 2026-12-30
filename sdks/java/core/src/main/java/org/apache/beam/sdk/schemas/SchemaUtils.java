@@ -48,9 +48,10 @@ public class SchemaUtils {
   }
 
   /**
-   * Attempts to resolve a single-field non-wildcard, qualifier-free {@link FieldAccessDescriptor}
-   * into an array of field indices from {@code schema} down to the leaf field, or returns {@code
-   * null} if the descriptor cannot be evaluated via direct indexed traversal.
+   * Attempts to resolve a single-field non-wildcard {@link FieldAccessDescriptor} (with no
+   * intermediate collection/map qualifiers; leaf {@code ALL} qualifiers are permitted) into an
+   * array of field indices from {@code schema} down to the leaf field, or returns {@code null} if
+   * the descriptor cannot be evaluated via direct indexed traversal.
    */
   @Internal
   public static int @Nullable [] tryResolveSingleFieldPath(
@@ -69,8 +70,21 @@ public class SchemaUtils {
           return null;
         }
         FieldAccessDescriptor.FieldDescriptor fd = cur.getFieldsAccessed().iterator().next();
-        if (!fd.getQualifiers().isEmpty()) {
-          return null;
+        // FieldAccessDescriptor.resolve attaches ListQualifier.ALL / MapQualifier.ALL to leaf
+        // ARRAY/ITERABLE/MAP fields; selecting the whole leaf container is still row.getValue(id).
+        // Intermediate collection/map qualifiers still fall back below.
+        for (FieldAccessDescriptor.FieldDescriptor.Qualifier q : fd.getQualifiers()) {
+          if (q.getKind() == FieldAccessDescriptor.FieldDescriptor.Qualifier.Kind.LIST) {
+            if (q.getList() != FieldAccessDescriptor.FieldDescriptor.ListQualifier.ALL) {
+              return null;
+            }
+          } else if (q.getKind() == FieldAccessDescriptor.FieldDescriptor.Qualifier.Kind.MAP) {
+            if (q.getMap() != FieldAccessDescriptor.FieldDescriptor.MapQualifier.ALL) {
+              return null;
+            }
+          } else {
+            return null;
+          }
         }
         Integer id = fd.getFieldId();
         if (id == null || id < 0 || id >= current.getFieldCount()) {

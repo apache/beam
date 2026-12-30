@@ -39,6 +39,7 @@ import net.bytebuddy.implementation.bytecode.member.MethodReturn;
 import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
 import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.matcher.ElementMatchers;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.JavaFieldSchema.JavaFieldTypeSupplier;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
 import org.apache.beam.sdk.schemas.Schema;
@@ -169,6 +170,34 @@ public class ConvertHelpers {
       }
     }
     return new ConvertedSchemaInformation<>(outputSchemaCoder, unboxedType);
+  }
+
+  /**
+   * Returns whether converting {@code fieldType} to {@code outputTypeDescriptor} via {@link
+   * #getConvertPrimitive} is an identity conversion, without generating ByteBuddy bytecode or
+   * throwing on incompatible types.
+   */
+  @Internal
+  public static boolean isIdentityPrimitiveConversion(
+      FieldType fieldType,
+      TypeDescriptor<?> outputTypeDescriptor,
+      TypeConversionsFactory typeConversionsFactory) {
+    try {
+      FieldType expectedFieldType =
+          StaticSchemaInference.fieldFromType(outputTypeDescriptor, JavaFieldTypeSupplier.INSTANCE);
+      if (!expectedFieldType.equals(fieldType)) {
+        return false;
+      }
+    } catch (RuntimeException e) {
+      return false;
+    }
+    TypeDescriptor<?> outputType = outputTypeDescriptor;
+    if (outputType.getRawType().isPrimitive()) {
+      outputType = TypeDescriptor.of(Primitives.wrap(outputType.getRawType()));
+    }
+    final TypeDescriptor<?> resolvedOutputType = outputType;
+    return ByteBuddyUtils.isIdentityConversion(
+        s -> typeConversionsFactory.createSetterConversions(s).convert(resolvedOutputType));
   }
 
   /**

@@ -27,12 +27,15 @@ import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
 import org.apache.beam.sdk.schemas.SchemaCoder;
+import org.apache.beam.sdk.schemas.SchemaUtils;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.DefaultTypeConversionsFactory;
 import org.apache.beam.sdk.schemas.utils.ConvertHelpers;
 import org.apache.beam.sdk.schemas.utils.RowSelector;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers.RowSelectorContainer;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.RowWithGetters;
 import org.apache.beam.sdk.values.TypeDescriptor;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
 
 /** Represents information about how a DoFn extracts schemas. */
@@ -166,12 +169,22 @@ public abstract class DoFnSchemaInformation implements Serializable {
     return toBuilder().setFieldAccessDescriptor(descriptor).build();
   }
 
+  /**
+   * Converts a DoFn input element into a schema-typed parameter.
+   *
+   * <p>Invariants: {@code toRowFunction == null} and {@code fromRowFunction == null} represent
+   * identity conversions. Exactly one selection mode is active: {@code selectAll} (whole-row
+   * pass-through, never unboxing), {@code directUnboxPath != null} (direct single-field nested row
+   * unboxing), or {@code rowSelector != null} (general fallback).
+   */
   private static class ConversionFunction<InputT, OutputT>
       implements SerializableFunction<InputT, OutputT> {
-    private final SerializableFunction<InputT, Row> toRowFunction;
-    private final SerializableFunction<Row, OutputT> fromRowFunction;
+    private final @Nullable SerializableFunction<InputT, Row> toRowFunction;
+    private final @Nullable SerializableFunction<Row, OutputT> fromRowFunction;
     private final boolean unbox;
-    private final RowSelector rowSelector;
+    private final boolean selectAll;
+    private final int @Nullable [] directUnboxPath;
+    private final @Nullable RowSelector rowSelector;
 
     private ConversionFunction(
         Schema inputSchema,
@@ -179,10 +192,28 @@ public abstract class DoFnSchemaInformation implements Serializable {
         SerializableFunction<Row, OutputT> fromRowFunction,
         FieldAccessDescriptor selectDescriptor,
         boolean unbox) {
-      this.toRowFunction = toRowFunction;
-      this.fromRowFunction = fromRowFunction;
+      this.toRowFunction = SchemaUtils.isIdentityFunction(toRowFunction) ? null : toRowFunction;
+      this.fromRowFunction =
+          SchemaUtils.isIdentityFunction(fromRowFunction) ? null : fromRowFunction;
       this.unbox = unbox;
-      this.rowSelector = new RowSelectorContainer(inputSchema, selectDescriptor, true);
+      if (selectDescriptor.getAllFields() && !unbox) {
+        this.selectAll = true;
+        this.directUnboxPath = null;
+        this.rowSelector = null;
+      } else if (unbox) {
+        int @Nullable [] path =
+            selectDescriptor.getAllFields() && inputSchema.getFieldCount() == 1
+                ? new int[] {0}
+                : SchemaUtils.tryResolveSingleFieldPath(inputSchema, selectDescriptor);
+        this.selectAll = false;
+        this.directUnboxPath = path;
+        this.rowSelector =
+            path == null ? new RowSelectorContainer(inputSchema, selectDescriptor, true) : null;
+      } else {
+        this.selectAll = false;
+        this.directUnboxPath = null;
+        this.rowSelector = new RowSelectorContainer(inputSchema, selectDescriptor, true);
+      }
     }
 
     public static <InputT, OutputT> ConversionFunction of(
@@ -195,14 +226,39 @@ public abstract class DoFnSchemaInformation implements Serializable {
           inputSchema, toRowFunction, fromRowFunction, selectDescriptor, unbox);
     }
 
-    @Override
-    public OutputT apply(InputT input) {
-      Row row = toRowFunction.apply(input);
-      Row selected = rowSelector.select(row);
-      if (unbox) {
-        selected = selected.getRow(0);
+    private static @Nullable Row materializeIfRowWithGetters(@Nullable Row row) {
+      if (!(row instanceof RowWithGetters)) {
+        return row;
       }
-      return fromRowFunction.apply(selected);
+      // Materialize RowWithGetters into a RowWithStorage before exposing it to @Element Row
+      // consumers so Row.getValues() returns converted Row/collection values (not raw POJOs),
+      // eager top-level non-null checks run, and flat non-Serializable POJOs yield serializable
+      // Rows.
+      Schema schema = row.getSchema();
+      int count = schema.getFieldCount();
+      @Nullable Object[] values = new Object[count];
+      for (int i = 0; i < count; i++) {
+        values[i] = row.getValue(i);
+      }
+      return Row.attachValues(schema, values);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public OutputT apply(InputT input) {
+      Row row = toRowFunction != null ? toRowFunction.apply(input) : (Row) input;
+      Row selected;
+      if (selectAll) {
+        selected = fromRowFunction == null ? materializeIfRowWithGetters(row) : row;
+      } else if (directUnboxPath != null) {
+        selected = (Row) SchemaUtils.readFieldPath(row, directUnboxPath);
+      } else {
+        selected = rowSelector.select(row);
+        if (unbox && selected != null) {
+          selected = selected.getRow(0);
+        }
+      }
+      return fromRowFunction != null ? fromRowFunction.apply(selected) : (OutputT) selected;
     }
   }
 
@@ -212,11 +268,13 @@ public abstract class DoFnSchemaInformation implements Serializable {
    */
   private static class UnboxingConversionFunction<InputT, OutputT>
       implements SerializableFunction<InputT, OutputT> {
-    private final SerializableFunction<InputT, Row> toRowFunction;
+    private final @Nullable SerializableFunction<InputT, Row> toRowFunction;
     private final FieldType primitiveType;
     private final TypeDescriptor<?> primitiveOutputType;
-    private transient SerializableFunction<InputT, OutputT> conversionFunction;
-    private final RowSelector rowSelector;
+    private final int @Nullable [] directPath;
+    private final @Nullable RowSelector rowSelector;
+    private final boolean isIdentityConversion;
+    private transient volatile @Nullable SerializableFunction<Object, OutputT> conversionFunction;
 
     private UnboxingConversionFunction(
         Schema inputSchema,
@@ -224,10 +282,19 @@ public abstract class DoFnSchemaInformation implements Serializable {
         FieldAccessDescriptor selectDescriptor,
         Schema selectOutputSchema,
         TypeDescriptor<?> primitiveOutputType) {
-      this.toRowFunction = toRowFunction;
+      this.toRowFunction = SchemaUtils.isIdentityFunction(toRowFunction) ? null : toRowFunction;
       this.primitiveType = selectOutputSchema.getField(0).getType();
       this.primitiveOutputType = primitiveOutputType;
-      this.rowSelector = new RowSelectorContainer(inputSchema, selectDescriptor, true);
+      int @Nullable [] path =
+          selectDescriptor.getAllFields() && inputSchema.getFieldCount() == 1
+              ? new int[] {0}
+              : SchemaUtils.tryResolveSingleFieldPath(inputSchema, selectDescriptor);
+      this.directPath = path;
+      this.rowSelector =
+          path == null ? new RowSelectorContainer(inputSchema, selectDescriptor, true) : null;
+      this.isIdentityConversion =
+          ConvertHelpers.isIdentityPrimitiveConversion(
+              this.primitiveType, primitiveOutputType, DefaultTypeConversionsFactory.INSTANCE);
     }
 
     public static <InputT> UnboxingConversionFunction of(
@@ -241,20 +308,40 @@ public abstract class DoFnSchemaInformation implements Serializable {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public OutputT apply(InputT input) {
-      Row row = toRowFunction.apply(input);
-      Row selected = rowSelector.select(row);
-      return getConversionFunction().apply(selected.getValue(0));
+      Row row = toRowFunction != null ? toRowFunction.apply(input) : (Row) input;
+      Object value;
+      if (directPath != null) {
+        value = SchemaUtils.readFieldPath(row, directPath);
+      } else {
+        Row selected = rowSelector.select(row);
+        value = selected != null ? selected.getValue(0) : null;
+      }
+      if (isIdentityConversion) {
+        return (OutputT) value;
+      }
+      SerializableFunction<Object, OutputT> conv = this.conversionFunction;
+      if (conv == null) {
+        conv = initConversionFunction();
+      }
+      return conv.apply(value);
     }
 
-    private SerializableFunction<InputT, OutputT> getConversionFunction() {
-      if (conversionFunction == null) {
-        conversionFunction =
-            (SerializableFunction<InputT, OutputT>)
-                ConvertHelpers.getConvertPrimitive(
-                    primitiveType, primitiveOutputType, new DefaultTypeConversionsFactory());
+    private SerializableFunction<Object, OutputT> initConversionFunction() {
+      synchronized (this) {
+        SerializableFunction<Object, OutputT> existing = this.conversionFunction;
+        if (existing != null) {
+          return existing;
+        }
+        SerializableFunction<?, OutputT> fn =
+            ConvertHelpers.getConvertPrimitive(
+                primitiveType, primitiveOutputType, DefaultTypeConversionsFactory.INSTANCE);
+        @SuppressWarnings("unchecked")
+        SerializableFunction<Object, OutputT> typed = (SerializableFunction<Object, OutputT>) fn;
+        this.conversionFunction = typed;
+        return typed;
       }
-      return conversionFunction;
     }
   }
 }
