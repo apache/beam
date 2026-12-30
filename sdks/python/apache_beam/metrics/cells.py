@@ -24,7 +24,6 @@ context.
 # pytype: skip-file
 
 # ruff: noqa: UP006
-import copy
 import logging
 import threading
 import time
@@ -686,6 +685,19 @@ class _BoundedTrieNode(object):
     self._children: Optional[dict[str, '_BoundedTrieNode']] = {}
     self._truncated = False
 
+  def copy(self) -> '_BoundedTrieNode':
+    node = _BoundedTrieNode.__new__(_BoundedTrieNode)
+    node._size = self._size
+    node._truncated = self._truncated
+    if self._children is None:
+      node._children = None
+    else:
+      children: dict[str, '_BoundedTrieNode'] = {}
+      for prefix, child in self._children.items():
+        children[prefix] = child.copy()
+      node._children = children
+    return node
+
   def to_proto(self) -> metrics_pb2.BoundedTrieNode:
     return metrics_pb2.BoundedTrieNode(
         truncated=self._truncated,
@@ -759,7 +771,10 @@ class _BoundedTrieNode(object):
     elif not other._children:
       delta = 0
     elif not self._children:
-      self._children = other._children
+      self._children = {
+          prefix: child.copy()
+          for prefix, child in other._children.items()
+      }
       delta = other._size - self._size
     else:
       delta = 0
@@ -768,7 +783,7 @@ class _BoundedTrieNode(object):
       for prefix, other_child in other._children.items():
         self_child = self._children.get(prefix, None)
         if self_child is None:
-          self._children[prefix] = other_child
+          self._children[prefix] = other_child.copy()
           delta += other_child._size
         else:
           delta += self_child.merge(other_child)
@@ -864,8 +879,17 @@ class BoundedTrieData(object):
   def __repr__(self) -> str:
     return 'BoundedTrieData({})'.format(self.as_trie())
 
+  def copy(self) -> "BoundedTrieData":
+    singleton = (
+        self._singleton.copy()
+        if isinstance(self._singleton, list) else self._singleton)
+    return BoundedTrieData(
+        root=self._root.copy() if self._root is not None else None,
+        singleton=singleton,
+        bound=self._bound)
+
   def get_cumulative(self) -> "BoundedTrieData":
-    return copy.deepcopy(self)
+    return self.copy()
 
   def get_result(self) -> Set[tuple]:
     if self._root is None:
@@ -892,21 +916,28 @@ class BoundedTrieData(object):
 
   def combine(self, other: "BoundedTrieData") -> "BoundedTrieData":
     if self._root is None and self._singleton is None:
-      return other
+      return other.copy()
     elif other._root is None and other._singleton is None:
-      return self
+      return self.copy()
     else:
+      bound = min(self._bound, other._bound)
+      if (self._root is None and other._root is None and
+          self._singleton == other._singleton and bound >= 1):
+        singleton = (
+            self._singleton.copy()
+            if isinstance(self._singleton, list) else self._singleton)
+        return BoundedTrieData(singleton=singleton, bound=bound)
       if self._root is None and other._root is not None:
         self, other = other, self
-      combined = copy.deepcopy(self.as_trie())
+      combined = (
+          self._root.copy() if self._root is not None else self.as_trie())
       if other._root is not None:
         combined.merge(other._root)
       else:
         combined.add(other._singleton)
-      self._bound = min(self._bound, other._bound)
-      while combined._size > self._bound:
+      while combined._size > bound:
         combined.trim()
-      return BoundedTrieData(root=combined)
+      return BoundedTrieData(root=combined, bound=bound)
 
   @staticmethod
   def singleton(value: str) -> "BoundedTrieData":

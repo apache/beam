@@ -71,7 +71,12 @@ cdef class _BoundedTrieNode(object):
   cdef readonly dict _children
   cdef readonly bint _truncated
 
+  @cython.locals(node=_BoundedTrieNode, children=dict, child=_BoundedTrieNode)
+  cpdef _BoundedTrieNode copy(self)
+
 cdef class BoundedTrieData(object):
   cdef readonly libc.stdint.int64_t _bound
   cdef readonly object _singleton
   cdef readonly _BoundedTrieNode _root
+
+  cpdef BoundedTrieData copy(self)

@@ -458,6 +458,81 @@ class TestBoundedTrieNode(unittest.TestCase):
             BoundedTrieData(root=right, bound=3)).get_result(),
         set([('a', True), ('b', 'd', False), ('c', 'd', False)]))
 
+  def test_bounded_trie_data_combine_preserves_bound(self):
+    left_root = _BoundedTrieNode()
+    left_root.add_all([('a', '1'), ('a', '2')])
+    right_root = _BoundedTrieNode()
+    right_root.add_all([('b', '1'), ('b', '2'), ('b', '3')])
+    left = BoundedTrieData(root=left_root, bound=10)
+    right = BoundedTrieData(root=right_root, bound=3)
+
+    combined = left.combine(right)
+
+    self.assertEqual(combined._bound, 3)
+    self.assertEqual(combined.to_proto().bound, 3)
+    self.assertEqual(left._bound, 10)
+    self.assertEqual(right._bound, 3)
+
+    combined.add(('c', '1'))
+    self.assertLessEqual(combined.size(), 3)
+
+    singleton = BoundedTrieData(singleton=('s', '1'), bound=2)
+    swapped = singleton.combine(left)
+    self.assertEqual(swapped._bound, 2)
+    self.assertLessEqual(swapped.size(), 2)
+    self.assertEqual(singleton._bound, 2)
+    self.assertEqual(left._bound, 10)
+
+    same_singleton_a = BoundedTrieData(singleton=('s', '1'), bound=10)
+    same_singleton_b = BoundedTrieData(singleton=('s', '1'), bound=2)
+    same_combined = same_singleton_a.combine(same_singleton_b)
+    self.assertEqual(same_combined._bound, 2)
+    self.assertEqual(same_combined._singleton, ('s', '1'))
+    self.assertIsNone(same_combined._root)
+    self.assertEqual(same_combined.get_result(), {('s', '1', False)})
+    self.assertEqual(same_singleton_a._bound, 10)
+    self.assertEqual(same_singleton_b._bound, 2)
+    same_combined.add(('t', '1'))
+    same_combined.add(('u', '1'))
+    self.assertLessEqual(same_combined.size(), 2)
+    self.assertEqual(same_singleton_a.get_result(), {('s', '1', False)})
+    self.assertEqual(same_singleton_b.get_result(), {('s', '1', False)})
+
+  def test_bounded_trie_data_combine_does_not_mutate_inputs(self):
+    left_root = _BoundedTrieNode()
+    left_root.add_all([('a', '1'), ('a', '2')])
+    right_root = _BoundedTrieNode()
+    right_root.add_all([('b', '1'), ('b', '2'), ('b', '3')])
+    left = BoundedTrieData(root=left_root, bound=10)
+    right = BoundedTrieData(root=right_root, bound=3)
+
+    combined = left.combine(right)
+
+    self.assertEqual(
+        combined.get_result(), {('a', '1', False), ('a', '2', False),
+                                ('b', True)})
+    self.assertEqual(left.get_result(), {('a', '1', False), ('a', '2', False)})
+    self.assertEqual(left.size(), 2)
+    self.assertEqual(
+        right.get_result(), {('b', '1', False), ('b', '2', False),
+                             ('b', '3', False)})
+    self.assertEqual(right.size(), 3)
+
+    combined.add(('c', '1'))
+    self.assertEqual(left.get_result(), {('a', '1', False), ('a', '2', False)})
+    self.assertEqual(
+        right.get_result(), {('b', '1', False), ('b', '2', False),
+                             ('b', '3', False)})
+
+    empty = BoundedTrieData()
+    from_empty = empty.combine(left)
+    from_empty.add(('x', '1'))
+    self.assertEqual(left.get_result(), {('a', '1', False), ('a', '2', False)})
+
+    with_empty = left.combine(empty)
+    with_empty.add(('y', '1'))
+    self.assertEqual(left.get_result(), {('a', '1', False), ('a', '2', False)})
+
   def test_merge_on_empty_node(self):
     root1 = _BoundedTrieNode()
     root2 = _BoundedTrieNode()
@@ -465,6 +540,28 @@ class TestBoundedTrieNode(unittest.TestCase):
     self.assertEqual(2, root1.merge(root2))
     self.assertEqual(3, root1.size())
     self.assertFalse(root1._truncated)
+
+  def test_merge_does_not_alias_other(self):
+    root1 = _BoundedTrieNode()
+    root2 = _BoundedTrieNode()
+    root2.add_all([('a', '1'), ('a', '2')])
+    root1.merge(root2)
+    root1.add(('z', '1'))
+    root1.trim()
+    self.assertEqual(
+        set(root2.flattened()), {('a', '1', False), ('a', '2', False)})
+    self.assertEqual(root2.size(), 2)
+
+    left = _BoundedTrieNode()
+    left.add_all([('a', '1')])
+    right = _BoundedTrieNode()
+    right.add_all([('b', '1'), ('b', '2')])
+    left.merge(right)
+    left.add(('b', '3'))
+    left.trim()
+    self.assertEqual(
+        set(right.flattened()), {('b', '1', False), ('b', '2', False)})
+    self.assertEqual(right.size(), 2)
 
   def test_merge_with_empty_node(self):
     root1 = _BoundedTrieNode()
@@ -474,6 +571,31 @@ class TestBoundedTrieNode(unittest.TestCase):
     self.assertEqual(0, root1.merge(root2))
     self.assertEqual(3, root1.size())
     self.assertFalse(root1._truncated)
+
+  def test_bounded_trie_copy_and_get_cumulative(self):
+    root = _BoundedTrieNode()
+    root.add_all([('a', '1'), ('a', '2'), ('b', '1')])
+    root.trim()
+    trie = BoundedTrieData(root=root, bound=5)
+
+    copied = trie.get_cumulative()
+    self.assertEqual(copied, trie)
+    self.assertEqual(copied._bound, 5)
+    self.assertEqual(copied.size(), trie.size())
+    self.assertEqual(copied.get_result(), trie.get_result())
+
+    copied.add(('c', '1'))
+    copied.add(('c', '2'))
+    self.assertEqual(trie.get_result(), {('a', True), ('b', '1', False)})
+
+    list_singleton = BoundedTrieData(singleton=['x', '1'], bound=4)
+    list_copy = list_singleton.copy()
+    list_copy._singleton.append('mutated')
+    self.assertEqual(list_singleton._singleton, ['x', '1'])
+
+    empty_copy = BoundedTrieData(bound=7).copy()
+    self.assertEqual(empty_copy._bound, 7)
+    self.assertEqual(empty_copy.size(), 0)
 
 
 class TestHistogramCell(unittest.TestCase):
