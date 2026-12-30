@@ -27,6 +27,7 @@ import org.apache.beam.runners.flink.translation.wrappers.DataOutputViewWrapper;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
@@ -110,8 +111,9 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
       return t;
     }
     try {
-      if (hasDiskBackedValues(t)) {
-        return (T) copyKeyOnly((WindowedValue) t);
+      T copied = copyKeyOnlyIfDiskBacked(t);
+      if (copied != null) {
+        return copied;
       }
       return CoderUtils.clone(coder, t);
     } catch (CoderException e) {
@@ -119,27 +121,30 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
     }
   }
 
-  /** Whether {@code record} is an output of a GroupByKey whose values are on disk. */
-  private static boolean hasDiskBackedValues(Object record) {
-    if (!(record instanceof WindowedValue)) {
-      return false;
+  /**
+   * Copies only the key of a {@link WindowedValue} whose {@link KV} holds a {@link
+   * DiskBackedIterable}, so the spilled values are not copied into memory. Returns {@code null} if
+   * {@code t} is not such a record or its key coder cannot be extracted.
+   */
+  private @Nullable T copyKeyOnlyIfDiskBacked(T t) throws CoderException {
+    if (!(t instanceof WindowedValue) || !(coder instanceof WindowedValueCoder)) {
+      return null;
     }
-    Object value = ((WindowedValue<?>) record).getValue();
-    return value instanceof KV && ((KV<?, ?>) value).getValue() instanceof DiskBackedIterable;
-  }
-
-  /** Copies the key of a record whose values are on disk, and shares the values. */
-  private WindowedValue<?> copyKeyOnly(WindowedValue<KV<?, ?>> record) throws CoderException {
-    if (!(coder instanceof WindowedValueCoder)) {
-      return record;
+    WindowedValue<?> record = (WindowedValue<?>) t;
+    Object value = record.getValue();
+    if (!(value instanceof KV) || !(((KV<?, ?>) value).getValue() instanceof DiskBackedIterable)) {
+      return null;
     }
     Coder<?> valueCoder = ((WindowedValueCoder<?>) coder).getValueCoder();
+    while (valueCoder instanceof NullableCoder) {
+      valueCoder = ((NullableCoder<?>) valueCoder).getValueCoder();
+    }
     if (!(valueCoder instanceof KvCoder)) {
-      return record;
+      return null;
     }
     Coder keyCoder = ((KvCoder<?, ?>) valueCoder).getKeyCoder();
-    KV<?, ?> kv = record.getValue();
-    return record.withValue(KV.of(CoderUtils.clone(keyCoder, kv.getKey()), kv.getValue()));
+    KV<?, ?> kv = (KV<?, ?>) value;
+    return (T) record.withValue(KV.of(CoderUtils.clone(keyCoder, kv.getKey()), kv.getValue()));
   }
 
   @Override

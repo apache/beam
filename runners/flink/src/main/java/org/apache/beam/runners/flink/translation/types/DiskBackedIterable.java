@@ -20,8 +20,11 @@ package org.apache.beam.runners.flink.translation.types;
 /**
  * An {@link Iterable} that decodes its elements from disk each time it is iterated.
  *
- * <p>It may not fit in memory, so {@link CoderTypeSerializer#copy(Object)} only copies the key of
- * records holding one, and shares the iterable. This is safe because iterations never share element
- * instances.
+ * <p>It may not fit in memory, so when a record's coder is a {@link
+ * org.apache.beam.sdk.values.WindowedValues.WindowedValueCoder} of a {@link
+ * org.apache.beam.sdk.coders.KvCoder} (including wrapped in {@link
+ * org.apache.beam.sdk.coders.NullableCoder}), {@link CoderTypeSerializer#copy(Object)} copies only
+ * the key and shares the iterable. This is safe because iterations never share element instances.
+ * Otherwise {@link CoderTypeSerializer#copy(Object)} falls back to cloning the full record.
  */
 public interface DiskBackedIterable<T> extends Iterable<T> {}
