@@ -61,6 +61,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import org.apache.beam.sdk.PipelineRunner;
 import org.apache.beam.sdk.coders.Coder;
@@ -1315,7 +1316,8 @@ public class BigtableIO {
     }
   }
 
-  private static class BigtableWriterFn
+  @VisibleForTesting
+  static class BigtableWriterFn
       extends DoFn<KV<ByteString, Iterable<Mutation>>, BigtableWriteResult> {
 
     private final BigtableServiceFactory factory;
@@ -1324,6 +1326,7 @@ public class BigtableIO {
     private final BadRecordRouter badRecordRouter;
     private transient ConcurrentLinkedQueue<KV<BigtableWriteException, BoundedWindow>> badRecords =
         null;
+    private transient AtomicBoolean bundleClosed;
     private transient boolean reportedLineage;
 
     // Assign serviceEntry in startBundle and clear it in tearDown.
@@ -1342,13 +1345,16 @@ public class BigtableIO {
       this.writeOptions = writeOptions;
       this.inputCoder = inputCoder;
       this.badRecordRouter = badRecordRouter;
-      this.failures = new ConcurrentLinkedQueue<>();
       this.id = factory.newId();
       LOG.debug("Created Bigtable Write Fn with writeOptions {} ", writeOptions);
     }
 
     @StartBundle
     public void startBundle(StartBundleContext c) throws IOException {
+      if (bundleClosed != null) {
+        bundleClosed.set(true);
+      }
+      closeWriterBestEffort("startBundle");
       recordsWritten = 0;
       this.seenWindows = Maps.newHashMapWithExpectedSize(1);
 
@@ -1359,12 +1365,11 @@ public class BigtableIO {
             factory.getServiceForWriting(id, config, writeOptions, c.getPipelineOptions());
       }
 
-      if (bigtableWriter == null) {
-        bigtableWriter = serviceEntry.getService().openForWriting(writeOptions);
-      }
-
+      bigtableWriter = serviceEntry.getService().openForWriting(writeOptions);
+      failures = new ConcurrentLinkedQueue<>();
       badRecords = new ConcurrentLinkedQueue<>();
       outstandingWrites = new ArrayDeque<>();
+      bundleClosed = new AtomicBoolean(false);
     }
 
     @ProcessElement
@@ -1372,12 +1377,15 @@ public class BigtableIO {
       drainCompletedElementFutures();
       checkForFailures();
       KV<ByteString, Iterable<Mutation>> record = c.element();
+      BigtableService.Writer writer = bigtableWriter;
       CompletableFuture<Void> f =
-          bigtableWriter
+          writer
               .writeRecord(record)
               // transform the next CompletionStage to have its own status
               // this allows us to capture any unexpected errors in the handler
-              .handle(handleMutationException(record, window));
+              .handle(
+                  handleMutationException(
+                      writer, failures, badRecords, bundleClosed, record, window));
       outstandingWrites.add(f);
       ++recordsWritten;
       seenWindows.compute(window, (key, count) -> (count != null ? count : 0) + 1);
@@ -1394,13 +1402,18 @@ public class BigtableIO {
     }
 
     private BiFunction<MutateRowResponse, Throwable, Void> handleMutationException(
-        KV<ByteString, Iterable<Mutation>> record, BoundedWindow window) {
+        BigtableService.Writer writer,
+        ConcurrentLinkedQueue<BigtableWriteException> bundleFailures,
+        ConcurrentLinkedQueue<KV<BigtableWriteException, BoundedWindow>> bundleBadRecords,
+        AtomicBoolean closed,
+        KV<ByteString, Iterable<Mutation>> record,
+        BoundedWindow window) {
       return (MutateRowResponse result, Throwable exception) -> {
-        if (exception != null) {
+        if (exception != null && !closed.get()) {
           if (isDataException(exception)) {
-            retryIndividualRecord(record, window);
+            retryIndividualRecord(writer, bundleFailures, bundleBadRecords, record, window);
           } else {
-            failures.add(new BigtableWriteException(record, exception));
+            bundleFailures.add(new BigtableWriteException(record, exception));
           }
         }
         return null;
@@ -1408,15 +1421,19 @@ public class BigtableIO {
     }
 
     private void retryIndividualRecord(
-        KV<ByteString, Iterable<Mutation>> record, BoundedWindow window) {
+        BigtableService.Writer writer,
+        ConcurrentLinkedQueue<BigtableWriteException> bundleFailures,
+        ConcurrentLinkedQueue<KV<BigtableWriteException, BoundedWindow>> bundleBadRecords,
+        KV<ByteString, Iterable<Mutation>> record,
+        BoundedWindow window) {
       try {
-        bigtableWriter.writeSingleRecord(record);
+        writer.writeSingleRecord(record);
       } catch (Throwable e) {
         if (isDataException(e)) {
           // if we get another NotFoundException, we know this is the bad record.
-          badRecords.add(KV.of(new BigtableWriteException(record, e), window));
+          bundleBadRecords.add(KV.of(new BigtableWriteException(record, e), window));
         } else {
-          failures.add(new BigtableWriteException(record, e));
+          bundleFailures.add(new BigtableWriteException(record, e));
         }
       }
     }
@@ -1439,33 +1456,40 @@ public class BigtableIO {
     public void finishBundle(FinishBundleContext c) throws Exception {
       if (bigtableWriter != null) {
         try {
-          bigtableWriter.close();
-        } catch (IOException e) {
-          // If the writer fails due to a batching exception, but no failures were detected
-          // it means that error handling was enabled, and that errors were detected and routed
-          // to the error queue. Bigtable will successfully write other failures in the batch,
-          // so this exception should be ignored
-          if (!(e.getCause() instanceof BatchingException)) {
-            throw e;
+          try {
+            bigtableWriter.close();
+          } catch (IOException e) {
+            // If the writer fails due to a batching exception, but no failures were detected
+            // it means that error handling was enabled, and that errors were detected and routed
+            // to the error queue. Bigtable will successfully write other failures in the batch,
+            // so this exception should be ignored
+            if (!(e.getCause() instanceof BatchingException)) {
+              throw e;
+            }
           }
-        }
 
-        // Sanity check: ensure that all element futures are resolved. This should be already be the
-        // case once bigtableWriter.close() finishes.
-        try {
-          CompletableFuture.allOf(outstandingWrites.toArray(new CompletableFuture<?>[0]))
-              .get(1, TimeUnit.MINUTES);
-        } catch (TimeoutException e) {
-          throw new IllegalStateException(
-              "Unexpected timeout waiting for element future to resolve after the writer was closed",
-              e);
-        }
+          // Sanity check: ensure that all element futures are resolved. This should be already be
+          // the case once bigtableWriter.close() finishes.
+          try {
+            CompletableFuture.allOf(outstandingWrites.toArray(new CompletableFuture<?>[0]))
+                .get(1, TimeUnit.MINUTES);
+          } catch (TimeoutException e) {
+            throw new IllegalStateException(
+                "Unexpected timeout waiting for element future to resolve after the writer was"
+                    + " closed",
+                e);
+          }
 
-        if (!reportedLineage) {
-          bigtableWriter.reportLineage();
-          reportedLineage = true;
+          if (!reportedLineage) {
+            bigtableWriter.reportLineage();
+            reportedLineage = true;
+          }
+        } finally {
+          if (bundleClosed != null) {
+            bundleClosed.set(true);
+          }
+          bigtableWriter = null;
         }
-        bigtableWriter = null;
       }
 
       for (KV<BigtableWriteException, BoundedWindow> badRecord : badRecords) {
@@ -1494,19 +1518,43 @@ public class BigtableIO {
       }
     }
 
-    @Teardown
-    public void tearDown() throws IOException {
-      // in case of exception in processElement, finishBundle will not be called
-      // cleanup resources allocated in startBundle
-      try {
-        if (bigtableWriter != null) {
+    private void closeWriterBestEffort(String phase) {
+      if (bigtableWriter != null) {
+        try {
           bigtableWriter.close();
+        } catch (Exception e) {
+          LOG.warn("Failed to close Bigtable writer during {}", phase, e);
+        } finally {
           bigtableWriter = null;
         }
+      }
+    }
+
+    @Teardown
+    public void tearDown() {
+      // in case of exception in processElement, finishBundle will not be called
+      // cleanup resources allocated in startBundle
+      if (bundleClosed != null) {
+        bundleClosed.set(true);
+      }
+      try {
+        closeWriterBestEffort("teardown");
       } finally {
-        if (serviceEntry != null) {
-          serviceEntry.close();
-          serviceEntry = null;
+        boolean interrupted = Thread.interrupted();
+        try {
+          if (serviceEntry != null) {
+            try {
+              serviceEntry.close();
+            } catch (Exception e) {
+              LOG.warn("Failed to close Bigtable service during teardown", e);
+            } finally {
+              serviceEntry = null;
+            }
+          }
+        } finally {
+          if (interrupted) {
+            Thread.currentThread().interrupt();
+          }
         }
       }
     }
@@ -1521,7 +1569,7 @@ public class BigtableIO {
     private final BigtableWriteOptions writeOptions;
     private BigtableService.Writer bigtableWriter;
     private long recordsWritten;
-    private final ConcurrentLinkedQueue<BigtableWriteException> failures;
+    private transient ConcurrentLinkedQueue<BigtableWriteException> failures;
     private Map<BoundedWindow, Long> seenWindows;
 
     /** If any write has asynchronously failed, fail the bundle with a useful error. */

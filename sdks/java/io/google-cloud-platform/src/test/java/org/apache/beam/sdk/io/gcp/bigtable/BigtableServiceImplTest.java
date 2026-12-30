@@ -18,10 +18,13 @@
 package org.apache.beam.sdk.io.gcp.bigtable;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -63,6 +66,8 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -955,6 +960,63 @@ public class BigtableServiceImplTest {
     assertEquals(
         "Family", captor.getValue().toProto().getMutations(0).getSetCell().getFamilyName());
     underTest.close();
+  }
+
+  private BigtableService.Writer newWriterWithCloseFuture(ApiFuture<Void> closeFuture) {
+    doReturn(mockBatcher).when(mockBigtableDataClient).newBulkMutationBatcher((String) any());
+    when(mockBatcher.closeAsync()).thenReturn(closeFuture);
+    return new BigtableServiceImpl.BigtableWriterImpl(
+        mockBigtableDataClient,
+        bigtableDataSettings.getProjectId(),
+        bigtableDataSettings.getInstanceId(),
+        TABLE_ID,
+        Duration.millis(60000));
+  }
+
+  @Test
+  public void testCloseAgainAfterInterruptedClose() throws IOException {
+    BigtableService.Writer underTest = newWriterWithCloseFuture(SettableApiFuture.create());
+
+    Thread.currentThread().interrupt();
+    try {
+      IOException e = assertThrows(IOException.class, underTest::close);
+      assertTrue(e.getCause() instanceof InterruptedException);
+      assertTrue(Thread.interrupted());
+    } finally {
+      Thread.interrupted();
+    }
+
+    underTest.close();
+    verify(mockBatcher, times(1)).closeAsync();
+  }
+
+  @Test
+  public void testCloseAgainAfterFailedClose() throws IOException {
+    SettableApiFuture<Void> closeFuture = SettableApiFuture.create();
+    closeFuture.setException(new RuntimeException("flush failed"));
+    BigtableService.Writer underTest = newWriterWithCloseFuture(closeFuture);
+
+    IOException e = assertThrows(IOException.class, underTest::close);
+    assertTrue(e.getCause() instanceof RuntimeException);
+    assertEquals("flush failed", e.getCause().getMessage());
+
+    underTest.close();
+    verify(mockBatcher, times(1)).closeAsync();
+  }
+
+  @Test
+  public void testCloseAgainAfterTimedOutClose() throws Exception {
+    @SuppressWarnings("unchecked")
+    ApiFuture<Void> closeFuture = mock(ApiFuture.class);
+    when(closeFuture.get(anyLong(), any(TimeUnit.class)))
+        .thenThrow(new TimeoutException("timed out"));
+    BigtableService.Writer underTest = newWriterWithCloseFuture(closeFuture);
+
+    IOException e = assertThrows(IOException.class, underTest::close);
+    assertTrue(e.getCause() instanceof TimeoutException);
+
+    underTest.close();
+    verify(mockBatcher, times(1)).closeAsync();
   }
 
   private void verifyMetricWasSet(String method, String status, long count) {
