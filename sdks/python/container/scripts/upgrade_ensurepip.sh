@@ -27,7 +27,7 @@ if (( $# )); then
   spec="${1#*=}"
 fi
 case "${PIP_NO_CACHE_DIR:-1}" in
-  0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
+  0|[Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
   *) export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}" ;;
 esac
 # Python 3.12+ no longer bundles setuptools; upgrade_ensurepip targets 3.11.
@@ -38,7 +38,10 @@ if [[ "${version}" == 3.11 ]]; then
   bundled="$(python3 -c 'import ensurepip, pathlib; print(pathlib.Path(ensurepip.__file__).parent / "_bundled")')"
   for package in setuptools pip; do
     wheels=("${bundled}/${package}-"*-py3-none-any.whl)
-    [[ -f "${wheels[0]}" ]] || exit 1
+    if [[ ! -f "${wheels[0]}" ]]; then
+      echo "Expected bundled ${package} wheel in ${bundled}" >&2
+      exit 1
+    fi
     latest="$(printf '%s\n' "${wheels[@]}" | sort -V | tail -1)"
     for wheel in "${wheels[@]}"; do
       if [[ "${wheel}" != "${latest}" ]]; then

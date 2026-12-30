@@ -25,10 +25,10 @@ trap 'rm -rf "${work}"' EXIT
 # Source each installer in a subshell and capture commands instead of modifying
 # the host's Python environment or container-specific paths.
 run_script() (
-  pip-licenses() { echo "pip-licenses $*"; }
+  pip-licenses() { echo "pip-licenses ${*:-}"; }
   mktemp() { echo "${work}"; }
   python3() {
-    case "$*" in
+    case "${*:-}" in
       '-m pip list --format=freeze')
         echo 'beam==1'
         if [[ -f "${work}/installed" ]]; then
@@ -37,34 +37,34 @@ run_script() (
         fi
         ;;
       '-m pip check')
-        echo "python3 $*"
+        echo "python3 ${*:-}"
         if [[ "${mock_pip_check_fail:-false}" == "true" ]]; then
           return 1
         fi
         ;;
       '-m pip install --prefer-binary '*)
-        echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}"
+        echo "python3 ${*:-} PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}"
         ;;
       '-m pip install '*--no-index*)
-        echo "python3 $*"
+        echo "python3 ${*:-}"
         if [[ "${mock_add_pkg:-true}" == "true" ]]; then
           touch "${work}/installed"
         fi
         ;;
       *sys.version_info*) echo "${version:-3.12}" ;;
       *pathlib.Path*) echo "${bundled_dir:-${work}}" ;;
-      '-m ensurepip') echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}" ;;
-      *) echo "python3 $*" ;;
+      '-m ensurepip') echo "python3 ${*:-} PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}" ;;
+      *) echo "python3 ${*:-}" ;;
     esac
   }
-  curl() { echo "curl $*"; }
+  curl() { echo "curl ${*:-}"; }
   tar() {
-    if [[ "$*" == *"-xf -"* ]]; then
+    if [[ "${*:-}" == *"-xf -"* ]]; then
       cat
     fi
-    echo "tar $*"
+    echo "tar ${*:-}"
   }
-  cd() { echo "cd $*"; }
+  cd() { echo "cd ${*:-}"; }
   /usr/local/gcloud/google-cloud-sdk/install.sh() {
     echo "install.sh CLOUDSDK_CORE_DISABLE_PROMPTS=${CLOUDSDK_CORE_DISABLE_PROMPTS-<unset>}"
   }
@@ -78,8 +78,27 @@ run_script() (
   local local_script="${scripts}/$1.sh"
   shift
   # shellcheck disable=SC1090
-  source "${local_script}" "$@"
+  source "${local_script}" ${1+"$@"}
 )
+
+expect_exit() {
+  local expected="$1"
+  shift
+  local rc=0
+  local out
+  set +e
+  out="$(run_script ${1+"$@"} 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -ne "${expected}" ]]; then
+    echo "Expected exit ${expected}, got ${rc} for: ${*:-} (output: ${out})" >&2
+    exit 1
+  fi
+  if [[ -z "${out}" ]]; then
+    echo "Expected diagnostic output for: ${*:-}" >&2
+    exit 1
+  fi
+}
 
 # install_beam_sdk.sh
 touch "${work}/beam.tar.gz" "${work}/beam.whl"
@@ -87,9 +106,9 @@ for dist in "${work}/beam.tar.gz" "${work}/beam.whl"; do
   result="$(run_script install_beam_sdk "${dist}")"
   [[ "${result}" == "python3 -m pip install --no-cache-dir --no-deps -v ${dist}[gcp]"$'\npython3 -m pip check\npython3 -m pip freeze --all' ]]
 done
-if run_script install_beam_sdk 2>/dev/null; then exit 1; fi
-if run_script install_beam_sdk "${work}"/beam.* 2>/dev/null; then exit 1; fi
-if run_script install_beam_sdk "${work}/does-not-exist.whl" 2>/dev/null; then exit 1; fi
+expect_exit 2 install_beam_sdk
+expect_exit 2 install_beam_sdk "${work}"/beam.*
+expect_exit 2 install_beam_sdk "${work}/does-not-exist.whl"
 
 # Failing pip check must exit 1 and skip pip freeze --all.
 set +e
@@ -105,15 +124,17 @@ result="$(run_script install_python_deps)"
 [[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=1"* ]]
 [[ "${result}" == *"python3 -c import nltk; nltk.download('stopwords')"* ]]
 
-result="$(PIP_NO_CACHE_DIR=0 run_script install_python_deps)"
-[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=<unset>"* ]]
+for falsy in 0 f F false n N no off; do
+  result="$(PIP_NO_CACHE_DIR="${falsy}" run_script install_python_deps)"
+  [[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=<unset>"* ]]
+done
 
 touch "${work}/stopwords.zip"
 result="$(run_script install_python_deps "--nltk-stopwords-zip=${work}/stopwords.zip")"
 [[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=1"* ]]
 [[ "${result}" == *"zipfile -e ${work}/stopwords.zip"* && "${result}" != *"nltk.download"* ]]
-if run_script install_python_deps "--nltk-stopwords-zip=${work}/missing.zip" 2>/dev/null; then exit 1; fi
-if run_script install_python_deps --bad-flag=1 2>/dev/null; then exit 1; fi
+expect_exit 2 install_python_deps "--nltk-stopwords-zip=${work}/missing.zip"
+expect_exit 2 install_python_deps --bad-flag=1
 
 # install_gcloud_sdk.sh
 result="$(run_script install_gcloud_sdk)"
@@ -129,10 +150,10 @@ result="$(run_script install_gcloud_sdk "--from-dir=${work}/gcloud_src")"
 [[ "${result}" == *"tar -C ${work}/gcloud_src --exclude=./platform/bundledpythonunix --exclude=./.install/.backup --exclude=./deb --exclude=./data/cli -cf - ."* ]]
 [[ "${result}" == *"tar -C /usr/local/gcloud/google-cloud-sdk -xf -"* ]]
 [[ "${result}" != *"curl"* ]]
-if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_empty" 2>/dev/null; then exit 1; fi
-if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_dir_not_file" 2>/dev/null; then exit 1; fi
-if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_nonexec" 2>/dev/null; then exit 1; fi
-if run_script install_gcloud_sdk --bad-flag=1 2>/dev/null; then exit 1; fi
+expect_exit 2 install_gcloud_sdk "--from-dir=${work}/gcloud_empty"
+expect_exit 2 install_gcloud_sdk "--from-dir=${work}/gcloud_dir_not_file"
+expect_exit 2 install_gcloud_sdk "--from-dir=${work}/gcloud_nonexec"
+expect_exit 2 install_gcloud_sdk --bad-flag=1
 
 # generate_licenses.sh
 result="$(run_script generate_licenses)"
@@ -153,15 +174,17 @@ result="$(run_script generate_licenses "--license-wheels-dir=${work}/wheels" --p
 rm -f "${work}/installed"
 result="$(mock_add_pkg=false run_script generate_licenses "--license-wheels-dir=${work}/wheels")"
 [[ "${result}" == *"pip-licenses --from=mixed --with-license-file --no-license-path --ignore-packages apache-beam --format=json"* ]]
-if run_script generate_licenses "--license-wheels-dir=${work}/no_such_dir" 2>/dev/null; then exit 1; fi
-if run_script generate_licenses --bad-flag=1 2>/dev/null; then exit 1; fi
+expect_exit 2 generate_licenses "--license-wheels-dir=${work}/no_such_dir"
+expect_exit 2 generate_licenses --bad-flag=1
 
-# upgrade_ensurepip.sh (default PIP_NO_CACHE_DIR=1 and falsy override unsets it for pip)
+# upgrade_ensurepip.sh (default PIP_NO_CACHE_DIR=1 and falsy overrides unset it for pip)
 result="$(run_script upgrade_ensurepip)"
 [[ "${result}" == *"upgrade_bundled_pip.py"* ]]
 [[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=1"* ]]
-result="$(PIP_NO_CACHE_DIR=0 run_script upgrade_ensurepip)"
-[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=<unset>"* ]]
+for falsy in 0 f F false n N no off; do
+  result="$(PIP_NO_CACHE_DIR="${falsy}" run_script upgrade_ensurepip)"
+  [[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=<unset>"* ]]
+done
 
 # Python 3.11 default no-arg invocation and multi-wheel version-sort pruning
 # (25.2 vs 25.10 and 9.0.0 vs 75.1.0 distinguish sort -V from lexicographical sort).
@@ -183,7 +206,7 @@ result="$(version=3.11 bundled_dir="${work}/bundled_default" run_script upgrade_
 
 # Python 3.11 missing-wheel failure guard.
 mkdir -p "${work}/bundled_empty"
-if version=3.11 bundled_dir="${work}/bundled_empty" run_script upgrade_ensurepip >/dev/null 2>&1; then exit 1; fi
+version=3.11 bundled_dir="${work}/bundled_empty" expect_exit 1 upgrade_ensurepip
 
 # Python 3.11 with custom --upgrade-ensurepip-spec.
 mkdir -p "${work}/bundled_custom"
@@ -197,4 +220,4 @@ result="$(version=3.11 bundled_dir="${work}/bundled_custom" run_script upgrade_e
 [[ ! -e "${work}/bundled_custom/pip-24.2-py3-none-any.whl" ]]
 [[ -f "${work}/bundled_custom/pip-24.10-py3-none-any.whl" ]]
 [[ -f "${work}/bundled_custom/setuptools-70.0-py3-none-any.whl" ]]
-if run_script upgrade_ensurepip --bad-flag=1 2>/dev/null; then exit 1; fi
+expect_exit 2 upgrade_ensurepip --bad-flag=1

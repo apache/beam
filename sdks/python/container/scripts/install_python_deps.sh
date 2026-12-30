@@ -28,7 +28,7 @@ if (( $# )) && [[ ! -f "${1#*=}" ]]; then
 fi
 
 case "${PIP_NO_CACHE_DIR:-1}" in
-  0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
+  0|[Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
   *) export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}" ;;
 esac
 

@@ -20,7 +20,7 @@ set -euo pipefail
 
 wheels=''
 spec='pip-licenses<6'
-for arg in "$@"; do
+for arg do
   case "${arg}" in
     --license-wheels-dir=?*) wheels="${arg#*=}" ;;
     --pip-licenses-spec=?*) spec="${arg#*=}" ;;
