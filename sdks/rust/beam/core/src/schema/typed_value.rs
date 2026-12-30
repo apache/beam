@@ -56,9 +56,19 @@ fn is_proto_null_for_type(field_type: &FieldType, proto_value: Option<&proto::Fi
             TypeInfo::Logical { representation, .. } => {
                 is_proto_null_for_type(representation, logical.value.as_deref())
             }
-            _ => false,
+            TypeInfo::Atomic(_)
+            | TypeInfo::Array(_)
+            | TypeInfo::Iterable(_)
+            | TypeInfo::Map(_, _)
+            | TypeInfo::Row(_) => false,
         },
-        Some(_) => false,
+        Some(
+            Proto::AtomicValue(_)
+            | Proto::ArrayValue(_)
+            | Proto::IterableValue(_)
+            | Proto::MapValue(_)
+            | Proto::RowValue(_),
+        ) => false,
     }
 }
 
@@ -79,7 +89,7 @@ fn proto_opt_field_value_eq(
     ) {
         (None, None) => true,
         (Some(l), Some(r)) => proto_kind_eq(field_type.map(|ft| &ft.type_info), l, r),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -215,11 +225,20 @@ fn nullable_value_to_proto(
     }
 }
 
-fn mismatch(field_type: &FieldType, actual: &str) -> SchemaError {
+fn mismatch_with_nullability(type_info: &TypeInfo, nullable: bool, actual: &str) -> SchemaError {
+    let expected = if nullable {
+        format!("{type_info}?")
+    } else {
+        type_info.to_string()
+    };
     SchemaError::ValueTypeMismatch {
-        expected: field_type.to_string(),
+        expected,
         actual: actual.to_string(),
     }
+}
+
+fn mismatch(field_type: &FieldType, actual: &str) -> SchemaError {
+    mismatch_with_nullability(&field_type.type_info, field_type.nullable, actual)
 }
 
 fn atomic_value_type_name(value: &Atomic) -> &'static str {
@@ -253,29 +272,36 @@ fn value_to_proto(
     field_type: &FieldType,
     value: FieldValue,
 ) -> Result<proto::FieldValue, SchemaError> {
+    value_to_proto_with_type_info(&field_type.type_info, field_type.nullable, value)
+}
+
+fn value_to_proto_with_type_info(
+    type_info: &TypeInfo,
+    nullable: bool,
+    value: FieldValue,
+) -> Result<proto::FieldValue, SchemaError> {
     let elements = |element: &FieldType, items: Vec<Option<FieldValue>>| {
         items
             .into_iter()
             .map(|item| nullable_value_to_proto(element, item))
             .collect::<Result<Vec<_>, _>>()
     };
-    let field_value = match &field_type.type_info {
+    let mismatch = |actual: &str| mismatch_with_nullability(type_info, nullable, actual);
+    let field_value = match type_info {
         TypeInfo::Atomic(atomic) => Proto::AtomicValue(proto::AtomicTypeValue {
-            value: Some(
-                atomic_to_proto(*atomic, value).map_err(|v| mismatch(field_type, v.type_name()))?,
-            ),
+            value: Some(atomic_to_proto(*atomic, value).map_err(|v| mismatch(v.type_name()))?),
         }),
         TypeInfo::Array(element) => match value {
             FieldValue::Array(items) => Proto::ArrayValue(proto::ArrayTypeValue {
                 element: elements(element, items)?,
             }),
-            other => return Err(mismatch(field_type, other.type_name())),
+            other => return Err(mismatch(other.type_name())),
         },
         TypeInfo::Iterable(element) => match value {
             FieldValue::Array(items) => Proto::IterableValue(proto::IterableTypeValue {
                 element: elements(element, items)?,
             }),
-            other => return Err(mismatch(field_type, other.type_name())),
+            other => return Err(mismatch(other.type_name())),
         },
         TypeInfo::Map(key_type, value_type) => match value {
             FieldValue::Map(entries) => Proto::MapValue(proto::MapTypeValue {
@@ -289,7 +315,7 @@ fn value_to_proto(
                     })
                     .collect::<Result<_, SchemaError>>()?,
             }),
-            other => return Err(mismatch(field_type, other.type_name())),
+            other => return Err(mismatch(other.type_name())),
         },
         TypeInfo::Row(schema) => match value {
             FieldValue::Row(row) if row.schema() == schema => Proto::RowValue(proto::Row {
@@ -300,11 +326,15 @@ fn value_to_proto(
                     .map(|(field, value)| nullable_value_to_proto(&field.field_type, value))
                     .collect::<Result<_, _>>()?,
             }),
-            other => return Err(mismatch(field_type, other.type_name())),
+            other => return Err(mismatch(other.type_name())),
         },
         TypeInfo::Logical { representation, .. } => {
             Proto::LogicalTypeValue(Box::new(proto::LogicalTypeValue {
-                value: Some(Box::new(value_to_proto(representation, value)?)),
+                value: Some(Box::new(value_to_proto_with_type_info(
+                    &representation.type_info,
+                    nullable,
+                    value,
+                )?)),
             }))
         }
     };
@@ -396,13 +426,7 @@ fn value_from_proto(
                 map.entries
                     .iter()
                     .map(|entry| {
-                        let key = match entry.key.as_ref() {
-                            Some(key) if key.field_value.is_some() => {
-                                value_from_proto(key_type, Some(key))?
-                                    .ok_or(SchemaError::NullMapKey)?
-                            }
-                            _ => return Err(SchemaError::NullMapKey),
-                        };
+                        let key = map_key_from_proto(key_type, entry.key.as_ref())?;
                         let value = value_from_proto(value_type, entry.value.as_ref())?;
                         Ok((key, value))
                     })
@@ -444,6 +468,30 @@ fn value_from_proto(
         },
     };
     Ok(Some(decoded))
+}
+
+/// Decodes a map key, reporting `NullMapKey` for absent, empty, or null outer logical keys.
+fn map_key_from_proto(
+    key_type: &FieldType,
+    proto_key: Option<&proto::FieldValue>,
+) -> Result<FieldValue, SchemaError> {
+    let Some(proto_kind) = proto_key.and_then(|v| v.field_value.as_ref()) else {
+        return Err(SchemaError::NullMapKey);
+    };
+    match &key_type.type_info {
+        TypeInfo::Logical { representation, .. } => match proto_kind {
+            Proto::LogicalTypeValue(logical) => {
+                value_from_proto(representation, logical.value.as_deref())?
+                    .ok_or(SchemaError::NullMapKey)
+            }
+            other => Err(mismatch(key_type, proto_value_type_name(other))),
+        },
+        TypeInfo::Atomic(_)
+        | TypeInfo::Array(_)
+        | TypeInfo::Iterable(_)
+        | TypeInfo::Map(_, _)
+        | TypeInfo::Row(_) => value_from_proto(key_type, proto_key)?.ok_or(SchemaError::NullMapKey),
+    }
 }
 
 /// Returns `None` if `value` is not a value of `atomic`, and an error if it is out of range.

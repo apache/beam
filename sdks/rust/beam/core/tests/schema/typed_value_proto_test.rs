@@ -26,7 +26,7 @@ use proto::atomic_type_value::Value as ProtoAtomic;
 use proto::field_value::FieldValue as ProtoValue;
 
 use super::common::{
-    decode_option_value, decode_proto, iterable, proto_array_value, proto_atomic_value,
+    decode_option_value, decode_proto, iterable, logical, proto_array_value, proto_atomic_value,
     proto_field_value, proto_i64, proto_iterable_value, proto_logical_value, proto_map_value,
     proto_row_value, proto_string, unexpected_null, value_mismatch,
 };
@@ -46,23 +46,128 @@ fn typed_value_rejects_top_level_absent_or_empty_proto_null_for_non_nullable() {
 fn typed_value_map_rejects_missing_empty_and_null_logical_proto_keys() {
     let string_key_map =
         FieldType::map(FieldType::string(), FieldType::int64().with_nullable(true));
-    let logical_key_map = FieldType::map(
-        FieldType::logical(
+    let non_null_logical_key_map = FieldType::map(
+        logical(
             "beam:logical_type:key:v1",
-            Vec::new(),
+            FieldType::string().with_nullable(true),
+        ),
+        FieldType::int64().with_nullable(true),
+    );
+    let nullable_logical_key_map = FieldType::map(
+        logical(
+            "beam:logical_type:key:v1",
             FieldType::string().with_nullable(true),
         )
         .with_nullable(true),
         FieldType::int64().with_nullable(true),
     );
-    let cases = [
-        (&string_key_map, None),
-        (&string_key_map, Some(proto::FieldValue::default())),
-        (&logical_key_map, Some(proto_logical_value(None))),
+    let non_null_repr_logical_key_map = FieldType::map(
+        logical("beam:logical_type:key:v1", FieldType::string()),
+        FieldType::int64().with_nullable(true),
+    );
+    let nested_nullable_inner_key_map = FieldType::map(
+        logical(
+            "beam:logical_type:outer:v1",
+            logical(
+                "beam:logical_type:inner:v1",
+                FieldType::string().with_nullable(true),
+            )
+            .with_nullable(true),
+        ),
+        FieldType::int64().with_nullable(true),
+    );
+    let nested_non_null_inner_key_map = FieldType::map(
+        logical(
+            "beam:logical_type:outer:v1",
+            logical(
+                "beam:logical_type:inner:v1",
+                FieldType::string().with_nullable(true),
+            ),
+        ),
+        FieldType::int64().with_nullable(true),
+    );
+    let array_key_map = FieldType::map(
+        FieldType::array(FieldType::int32()),
+        FieldType::int64().with_nullable(true),
+    );
+
+    let ok_tv = decode_proto(
+        &non_null_logical_key_map,
+        proto_map_value(vec![(
+            Some(proto_logical_value(Some(proto_string("k")))),
+            Some(proto_i64(1)),
+        )]),
+    );
+    assert_eq!(
+        ok_tv.value(),
+        Ok(Some(FieldValue::Map(vec![(
+            FieldValue::from("k"),
+            Some(FieldValue::Int64(1))
+        )])))
+    );
+
+    let two_wrap_null = proto_logical_value(Some(proto_logical_value(None)));
+    let error_cases = [
+        (&string_key_map, None, SchemaError::NullMapKey),
+        (
+            &string_key_map,
+            Some(proto::FieldValue::default()),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &non_null_logical_key_map,
+            Some(proto_logical_value(None)),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &non_null_logical_key_map,
+            Some(proto_logical_value(Some(proto::FieldValue::default()))),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &nullable_logical_key_map,
+            Some(proto_logical_value(None)),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &non_null_repr_logical_key_map,
+            Some(proto_logical_value(None)),
+            unexpected_null("STRING"),
+        ),
+        (
+            &nested_nullable_inner_key_map,
+            Some(proto_logical_value(None)),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &nested_nullable_inner_key_map,
+            Some(two_wrap_null.clone()),
+            SchemaError::NullMapKey,
+        ),
+        (
+            &nested_non_null_inner_key_map,
+            Some(proto_logical_value(None)),
+            unexpected_null("LOGICAL<beam:logical_type:inner:v1>"),
+        ),
+        (
+            &nested_non_null_inner_key_map,
+            Some(two_wrap_null),
+            unexpected_null("LOGICAL<beam:logical_type:inner:v1>"),
+        ),
+        (
+            &non_null_logical_key_map,
+            Some(proto_i64(1)),
+            value_mismatch("LOGICAL<beam:logical_type:key:v1>", "INT64"),
+        ),
+        (
+            &array_key_map,
+            Some(proto_array_value(vec![proto::FieldValue::default()])),
+            unexpected_null("INT32"),
+        ),
     ];
-    for (map_type, key) in cases {
+    for (map_type, key, expected) in error_cases {
         let tv = decode_proto(map_type, proto_map_value(vec![(key, Some(proto_i64(1)))]));
-        assert_eq!(tv.value(), Err(SchemaError::NullMapKey));
+        assert_eq!(tv.value(), Err(expected));
     }
 }
 
@@ -140,9 +245,8 @@ fn typed_value_rejects_invalid_proto_row_counts_and_field_values() {
 #[test]
 fn typed_value_logical_enforces_outer_and_representation_nullability() {
     let nullable_repr = |outer_nullable: bool, inner: Option<proto::FieldValue>| {
-        let ft = FieldType::logical(
+        let ft = logical(
             "beam:logical_type:custom:v1",
-            Vec::new(),
             FieldType::string().with_nullable(true),
         )
         .with_nullable(outer_nullable);
@@ -160,12 +264,8 @@ fn typed_value_logical_enforces_outer_and_representation_nullability() {
     );
 
     // Standard Beam layout: nullable outer logical type with non-nullable representation.
-    let outer_nullable = FieldType::logical(
-        "beam:logical_type:fixed_char:v1",
-        Vec::new(),
-        FieldType::string(),
-    )
-    .with_nullable(true);
+    let outer_nullable =
+        logical("beam:logical_type:fixed_char:v1", FieldType::string()).with_nullable(true);
     let rust_null =
         TypedValue::new(outer_nullable.clone(), None).expect("outer nullable accepts None");
     assert_eq!(rust_null.value(), Ok(None));

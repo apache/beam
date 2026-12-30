@@ -427,9 +427,8 @@ impl SchemaOption {
 /// A value together with its schema type: the value of a [`SchemaOption`], or the argument
 /// of a logical type.
 ///
-/// Equality compares the schema type and raw proto value structurally, treating all `NaN`
-/// floats as equal (`-0.0 == +0.0`) and treating absent, empty, or nullable logical null
-/// proto values as null.
+/// Equality compares the schema type and proto value structurally. It treats all `NaN` floats as
+/// equal (`-0.0 == +0.0`) and treats absent, empty, or nullable wrappers around null as null.
 #[derive(Debug, Clone)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,

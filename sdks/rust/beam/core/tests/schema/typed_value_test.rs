@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use beam_core::schema::{AtomicType, FieldType, FieldValue, Row, Schema, TypedValue};
 
-use super::common::{iterable, nan_option_schema, unexpected_null, value_mismatch};
+use super::common::{iterable, logical, nan_option_schema, unexpected_null, value_mismatch};
 
 #[test]
 fn typed_value_round_trips_all_atomic_types_and_integer_bounds() {
@@ -216,12 +216,14 @@ fn typed_value_round_trips_nested_row_and_rejects_invalid_rows() {
         .with_value(42i64)
         .build()
         .expect("row");
-    let nan_tv = TypedValue::new(
-        FieldType::row(nan_schema),
-        Some(FieldValue::Row(nan_row.clone())),
-    )
-    .expect("shared Arc<Schema> with NaN option must match by pointer");
-    assert_eq!(nan_tv.value(), Ok(Some(FieldValue::Row(nan_row))));
+    for target in [Arc::clone(&nan_schema), Arc::new((*nan_schema).clone())] {
+        let nan_tv = TypedValue::new(
+            FieldType::row(target),
+            Some(FieldValue::Row(nan_row.clone())),
+        )
+        .expect("shared and cloned Arc<Schema> with NaN option must match");
+        assert_eq!(nan_tv.value(), Ok(Some(FieldValue::Row(nan_row.clone()))));
+    }
 
     let other_schema = Arc::new(Schema::builder().field("x", FieldType::int64()).build());
     let wrong_row = Row::builder(other_schema)
@@ -250,28 +252,60 @@ fn typed_value_round_trips_nested_row_and_rejects_invalid_rows() {
 
 #[test]
 fn typed_value_round_trips_nested_logical_and_row_representation() {
-    let simple = FieldType::logical(
-        "beam:logical_type:fixed_char:v1",
-        Vec::new(),
-        FieldType::string(),
-    );
-    let nested = FieldType::logical(
+    let simple = logical("beam:logical_type:fixed_char:v1", FieldType::string());
+    let nested = logical(
         "beam:logical_type:outer:v1",
-        Vec::new(),
-        FieldType::logical(
-            "beam:logical_type:inner:v1",
-            Vec::new(),
-            FieldType::string(),
-        ),
+        logical("beam:logical_type:inner:v1", FieldType::string()),
     );
     for (field_type, text) in [(simple.clone(), "abc"), (nested, "deep")] {
         let tv = TypedValue::new(field_type, Some(FieldValue::from(text))).expect("logical");
         assert_eq!(tv.value(), Ok(Some(FieldValue::from(text))));
     }
-    assert_eq!(
-        TypedValue::new(simple, Some(FieldValue::Int32(1))),
-        Err(value_mismatch("STRING", "INT32"))
+
+    let nullable_outer = simple.clone().with_nullable(true);
+    let nullable_repr = logical(
+        "beam:logical_type:custom:v1",
+        FieldType::string().with_nullable(true),
     );
+    let nullable_array_logical = logical(
+        "beam:logical_type:list:v1",
+        FieldType::array(FieldType::int64()),
+    )
+    .with_nullable(true);
+    for (field_type, value, expected) in [
+        (
+            simple,
+            FieldValue::Int32(1),
+            value_mismatch("STRING", "INT32"),
+        ),
+        (
+            nullable_outer,
+            FieldValue::Int32(1),
+            value_mismatch("STRING?", "INT32"),
+        ),
+        (
+            nullable_repr,
+            FieldValue::Int32(1),
+            value_mismatch("STRING", "INT32"),
+        ),
+        (
+            nullable_array_logical.clone(),
+            FieldValue::Int32(1),
+            value_mismatch("ARRAY<INT64>?", "INT32"),
+        ),
+        (
+            nullable_array_logical.clone(),
+            FieldValue::Array(vec![Some(FieldValue::from("bad"))]),
+            value_mismatch("INT64", "STRING"),
+        ),
+        (
+            nullable_array_logical,
+            FieldValue::Array(vec![None]),
+            unexpected_null("INT64"),
+        ),
+    ] {
+        assert_eq!(TypedValue::new(field_type, Some(value)), Err(expected));
+    }
 
     let repr_schema = Arc::new(
         Schema::builder()
@@ -284,9 +318,8 @@ fn typed_value_round_trips_nested_logical_and_row_representation() {
         .with_value(250i64)
         .build()
         .expect("row");
-    let logical_row = FieldType::logical(
+    let logical_row = logical(
         "beam:logical_type:micros_instant:v1",
-        Vec::new(),
         FieldType::row(repr_schema),
     );
     let tv_row =

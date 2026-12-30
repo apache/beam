@@ -54,6 +54,10 @@ pub(super) fn iterable(element: FieldType) -> FieldType {
     FieldType::new(TypeInfo::Iterable(Box::new(element)), false)
 }
 
+pub(super) fn logical(urn: &str, repr: FieldType) -> FieldType {
+    FieldType::logical(urn, Vec::new(), repr)
+}
+
 pub(super) fn type_mismatch(field: &str, expected: &str, actual: &str) -> SchemaError {
     SchemaError::TypeMismatch {
         field: field.to_string(),
