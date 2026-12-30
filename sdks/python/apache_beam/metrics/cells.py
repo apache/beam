@@ -923,9 +923,9 @@ class BoundedTrieData(object):
       bound = min(self._bound, other._bound)
       if (self._root is None and other._root is None and
           self._singleton == other._singleton and bound >= 1):
-        singleton = (
-            self._singleton.copy()
-            if isinstance(self._singleton, list) else self._singleton)
+        singleton = self._singleton
+        if not isinstance(singleton, tuple):
+          singleton = tuple(singleton)
         return BoundedTrieData(singleton=singleton, bound=bound)
       if self._root is None and other._root is not None:
         self, other = other, self
@@ -935,7 +935,7 @@ class BoundedTrieData(object):
         combined.merge(other._root)
       else:
         combined.add(other._singleton)
-      while combined._size > bound:
+      while combined._size > bound and combined._children:
         combined.trim()
       return BoundedTrieData(root=combined, bound=bound)
 

@@ -37,6 +37,7 @@ from apache_beam.metrics.cells import StringSetCell
 from apache_beam.metrics.cells import StringSetData
 from apache_beam.metrics.cells import _BoundedTrieNode
 from apache_beam.metrics.metricbase import MetricName
+from apache_beam.portability.api import metrics_pb2
 from apache_beam.utils.histogram import Histogram
 from apache_beam.utils.histogram import LinearBucket
 
@@ -497,6 +498,50 @@ class TestBoundedTrieNode(unittest.TestCase):
     self.assertLessEqual(same_combined.size(), 2)
     self.assertEqual(same_singleton_a.get_result(), {('s', '1', False)})
     self.assertEqual(same_singleton_b.get_result(), {('s', '1', False)})
+
+  def test_bounded_trie_data_combine_non_tuple_singletons(self):
+    orig = ['x', '1']
+    left = BoundedTrieData(singleton=orig, bound=10)
+    right = BoundedTrieData(singleton=['x', '1'], bound=4)
+    combined = left.combine(right)
+    self.assertEqual(combined._bound, 4)
+    self.assertEqual(combined._singleton, ('x', '1'))
+    self.assertEqual(combined.get_result(), {('x', '1', False)})
+    self.assertTrue(combined.contains(('x', '1')))
+    self.assertTrue(combined.contains(['x', '1']))
+    orig.append('mutated')
+    self.assertEqual(combined.get_result(), {('x', '1', False)})
+
+    str_a = BoundedTrieData.singleton('ab')
+    str_b = BoundedTrieData.singleton('ab')
+    str_combined = str_a.combine(str_b)
+    self.assertEqual(str_combined._singleton, ('a', 'b'))
+    self.assertEqual(str_combined.get_result(), {('a', 'b', False)})
+    self.assertTrue(str_combined.contains(('a', 'b')))
+    self.assertTrue(str_combined.contains('ab'))
+
+  def test_bounded_trie_data_combine_zero_bound(self):
+    zero_a = BoundedTrieData(singleton=('a', '1'), bound=0)
+    zero_b = BoundedTrieData(singleton=('a', '1'), bound=0)
+    combined = zero_a.combine(zero_b)
+    self.assertEqual(combined._bound, 0)
+    self.assertEqual(combined.get_result(), {(True, )})
+    self.assertEqual(combined.size(), 1)
+
+    proto_a = BoundedTrieData.from_proto(
+        metrics_pb2.BoundedTrie(singleton=['a']))
+    proto_b = BoundedTrieData.from_proto(
+        metrics_pb2.BoundedTrie(singleton=['b']))
+    proto_combined = proto_a.combine(proto_b)
+    self.assertEqual(proto_combined._bound, 0)
+    self.assertEqual(proto_combined.get_result(), {(True, )})
+    self.assertEqual(proto_combined.size(), 1)
+
+    empty_tuple_a = BoundedTrieData(singleton=(), bound=0)
+    empty_tuple_b = BoundedTrieData(singleton=(), bound=0)
+    empty_combined = empty_tuple_a.combine(empty_tuple_b)
+    self.assertEqual(empty_combined._bound, 0)
+    self.assertEqual(empty_combined.size(), 1)
 
   def test_bounded_trie_data_combine_does_not_mutate_inputs(self):
     left_root = _BoundedTrieNode()
