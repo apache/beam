@@ -50,7 +50,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          validate-wrappers: false
+          validate-wrappers: true
 
       - name: Check if new Google Ads version is available
         id: check_ads

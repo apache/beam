@@ -60,7 +60,7 @@ dependencies {
   runtimeOnly project(path: ":runners:direct-java", configuration: "shadow")
   implementation library.java.guava
   runtimeOnly library.java.hadoop_client
-  runtimeOnly library.java.bigdataoss_gcs_connector
+  runtimeOnly "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
 
   testImplementation library.java.hamcrest
   testImplementation library.java.junit
@@ -112,15 +112,11 @@ tasks.register(
 configurations.all {
   // iceberg-core needs avro:1.12.0
   resolutionStrategy.force 'org.apache.avro:avro:1.12.0'
-  // The Delta Lake source reads tables on GCS through the GCS connector, whose version enforced by
-  // the GCP libraries BOM conflicts with the latest Hadoop (see sdks/java/io/delta/build.gradle). So
-  // use Hadoop 3.3 together with a compatible Parquet version.
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client-api:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client-runtime:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-common:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs-client:3.3.6'
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
   resolutionStrategy.force 'org.apache.parquet:parquet-avro:1.16.0'
   resolutionStrategy.force 'org.apache.parquet:parquet-hadoop:1.16.0'
   // Exclude conflicting SLF4J bindings pulled in by the Delta Lake and Hadoop dependencies.

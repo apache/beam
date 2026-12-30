@@ -31,19 +31,19 @@ fn unexpected_eof(wanted: usize, left: usize) -> std::io::Error {
     )
 }
 
-/// Splits the next `len` bytes off `reader` and returns them, borrowed.
+/// Splits the next `len` bytes off `input` and returns them, borrowed.
 #[doc(hidden)]
-pub fn take_bytes<'a>(reader: &mut &'a [u8], len: usize) -> Result<&'a [u8], std::io::Error> {
-    if reader.len() < len {
-        return Err(unexpected_eof(len, reader.len()));
+pub fn take_bytes<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], std::io::Error> {
+    if input.len() < len {
+        return Err(unexpected_eof(len, input.len()));
     }
-    let (head, rest) = reader.split_at(len);
-    *reader = rest;
+    let (head, rest) = input.split_at(len);
+    *input = rest;
     Ok(head)
 }
 
-pub(super) fn read_array<const N: usize>(reader: &mut &[u8]) -> Result<[u8; N], std::io::Error> {
-    let bytes = take_bytes(reader, N)?;
+pub(super) fn read_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], std::io::Error> {
+    let bytes = take_bytes(input, N)?;
     let mut buf = [0u8; N];
     buf.copy_from_slice(bytes);
     Ok(buf)
@@ -51,53 +51,53 @@ pub(super) fn read_array<const N: usize>(reader: &mut &[u8]) -> Result<[u8; N], 
 
 /// Reads `len` bytes into a new buffer. The length is checked against the input first, so a
 /// corrupt length cannot allocate more than the input holds.
-pub(super) fn read_exact_vec(reader: &mut &[u8], len: usize) -> Result<Vec<u8>, std::io::Error> {
-    take_bytes(reader, len).map(<[u8]>::to_vec)
+pub(super) fn read_exact_vec(input: &mut &[u8], len: usize) -> Result<Vec<u8>, std::io::Error> {
+    take_bytes(input, len).map(<[u8]>::to_vec)
 }
 
-pub(super) fn read_be_i32(reader: &mut &[u8]) -> Result<i32, std::io::Error> {
-    Ok(i32::from_be_bytes(read_array(reader)?))
+pub(super) fn read_be_i32(input: &mut &[u8]) -> Result<i32, std::io::Error> {
+    Ok(i32::from_be_bytes(read_array(input)?))
 }
 
 /// Writes a collection length as the 32-bit big-endian count of the wire format.
-pub(super) fn write_count(len: usize, writer: &mut Vec<u8>) -> Result<(), CoderError> {
+pub(super) fn write_count(len: usize, output: &mut Vec<u8>) -> Result<(), CoderError> {
     let count = i32::try_from(len)
         .map_err(|_| CoderError::Format(format!("length {len} exceeds the i32 wire limit")))?;
-    Ok(writer.write_all(&count.to_be_bytes())?)
+    Ok(output.write_all(&count.to_be_bytes())?)
 }
 
 /// Reads a varint length prefix. A negative length is an error, not a huge `usize`.
-pub(super) fn read_varint_len(reader: &mut &[u8]) -> Result<usize, CoderError> {
-    let len = VarIntCoder::decode_varint(reader)?;
+pub(super) fn read_varint_len(input: &mut &[u8]) -> Result<usize, CoderError> {
+    let len = VarIntCoder::decode_varint(input)?;
     usize::try_from(len).map_err(|_| CoderError::Format(format!("Negative length: {len}")))
 }
 
 /// Writes a byte payload, with a varint length prefix in `Nested` context.
-fn write_bytes(value: &[u8], writer: &mut Vec<u8>, context: Context) -> Result<(), CoderError> {
+fn write_bytes(value: &[u8], output: &mut Vec<u8>, context: Context) -> Result<(), CoderError> {
     if context == Context::Nested {
-        VarIntCoder::encode_varint(value.len() as i64, writer)?;
+        VarIntCoder::encode_varint(value.len() as i64, output)?;
     }
-    writer.write_all(value)?;
+    output.write_all(value)?;
     Ok(())
 }
 
 /// Reads a byte payload: varint length-prefixed in `Nested` context, else the rest of the stream.
-fn read_bytes(reader: &mut &[u8], context: Context) -> Result<Vec<u8>, CoderError> {
+fn read_bytes(input: &mut &[u8], context: Context) -> Result<Vec<u8>, CoderError> {
     match context {
         Context::Nested => {
-            let len = read_varint_len(reader)?;
-            Ok(read_exact_vec(reader, len)?)
+            let len = read_varint_len(input)?;
+            Ok(read_exact_vec(input, len)?)
         }
-        Context::WholeStream => Ok(std::mem::take(reader).to_vec()),
+        Context::WholeStream => Ok(std::mem::take(input).to_vec()),
     }
 }
 
 /// Decodes an iterable without a state channel.
 pub(super) fn decode_iterable<T>(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
 ) -> Result<Vec<T>, CoderError> {
-    super::iterable::decode_inline_iterable(reader, decode_element)
+    super::iterable::decode_inline_iterable(input, decode_element)
 }
 
 /// Coder for UTF-8 strings (`beam:coder:string_utf8:v1`).
@@ -112,14 +112,14 @@ impl Coder<String> for StringUtf8Coder {
     fn encode(
         &self,
         value: &String,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        write_bytes(value.as_bytes(), writer, context)
+        write_bytes(value.as_bytes(), output, context)
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<String, CoderError> {
-        let bytes = read_bytes(reader, context)?;
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<String, CoderError> {
+        let bytes = read_bytes(input, context)?;
         Ok(String::from_utf8(bytes)?)
     }
 }
@@ -131,17 +131,17 @@ impl DefaultCoder for String {
         StringUtf8Coder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        StringUtf8Coder.encode(self, writer, Context::Nested)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        StringUtf8Coder.encode(self, output, Context::Nested)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        StringUtf8Coder.decode(reader, Context::Nested)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        StringUtf8Coder.decode(input, Context::Nested)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        let len = read_varint_len(reader)?;
-        take_bytes(reader, len)?;
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        let len = read_varint_len(input)?;
+        take_bytes(input, len)?;
         Ok(())
     }
 
@@ -162,14 +162,14 @@ impl Coder<Vec<u8>> for BytesCoder {
     fn encode(
         &self,
         value: &Vec<u8>,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        write_bytes(value, writer, context)
+        write_bytes(value, output, context)
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<Vec<u8>, CoderError> {
-        read_bytes(reader, context)
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<Vec<u8>, CoderError> {
+        read_bytes(input, context)
     }
 }
 
@@ -180,17 +180,17 @@ impl DefaultCoder for Vec<u8> {
         BytesCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        BytesCoder.encode(self, writer, Context::Nested)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        BytesCoder.encode(self, output, Context::Nested)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        BytesCoder.decode(reader, Context::Nested)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        BytesCoder.decode(input, Context::Nested)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        let len = read_varint_len(reader)?;
-        take_bytes(reader, len)?;
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        let len = read_varint_len(input)?;
+        take_bytes(input, len)?;
         Ok(())
     }
 
@@ -212,15 +212,15 @@ impl Coder<bool> for BoolCoder {
     fn encode(
         &self,
         value: &bool,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        writer.write_all(&[u8::from(*value)])?;
+        output.write_all(&[u8::from(*value)])?;
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<bool, CoderError> {
-        let [byte] = read_array(reader)?;
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<bool, CoderError> {
+        let [byte] = read_array(input)?;
         match byte {
             0 => Ok(false),
             1 => Ok(true),
@@ -236,16 +236,16 @@ impl DefaultCoder for bool {
         BoolCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        BoolCoder.encode(self, writer, Context::WholeStream)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        BoolCoder.encode(self, output, Context::WholeStream)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        BoolCoder.decode(reader, Context::WholeStream)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        BoolCoder.decode(input, Context::WholeStream)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        BoolCoder.decode(reader, Context::WholeStream).map(|_| ())
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        BoolCoder.decode(input, Context::WholeStream).map(|_| ())
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
@@ -265,15 +265,15 @@ impl Coder<f64> for DoubleCoder {
     fn encode(
         &self,
         value: &f64,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        writer.write_all(&value.to_be_bytes())?;
+        output.write_all(&value.to_be_bytes())?;
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<f64, CoderError> {
-        Ok(f64::from_be_bytes(read_array(reader)?))
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<f64, CoderError> {
+        Ok(f64::from_be_bytes(read_array(input)?))
     }
 }
 
@@ -283,12 +283,12 @@ impl DefaultCoder for f64 {
         DoubleCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        DoubleCoder.encode(self, writer, Context::WholeStream)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        DoubleCoder.encode(self, output, Context::WholeStream)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        DoubleCoder.decode(reader, Context::WholeStream)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        DoubleCoder.decode(input, Context::WholeStream)
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
@@ -309,17 +309,15 @@ impl Coder<f32> for FloatCoder {
     fn encode(
         &self,
         value: &f32,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        DoubleCoder.encode(&f64::from(*value), writer, context)
+        DoubleCoder.encode(&f64::from(*value), output, context)
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<f32, CoderError> {
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<f32, CoderError> {
         // The narrowing is the documented behavior: an `f32` written here comes back exactly.
-        DoubleCoder
-            .decode(reader, context)
-            .map(|value| value as f32)
+        DoubleCoder.decode(input, context).map(|value| value as f32)
     }
 }
 
@@ -329,12 +327,12 @@ impl DefaultCoder for f32 {
         FloatCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        FloatCoder.encode(self, writer, Context::WholeStream)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        FloatCoder.encode(self, output, Context::WholeStream)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        FloatCoder.decode(reader, Context::WholeStream)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        FloatCoder.decode(input, Context::WholeStream)
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
@@ -373,33 +371,35 @@ impl VarIntCoder {
         writer.write_all(&buf[..len])
     }
 
-    /// Appends the 64-bit varint encoding of `value` to `out`.
+    /// Appends the 64-bit varint encoding of `value` to `output`.
     #[doc(hidden)]
-    pub fn encode_varint_to_vec(value: i64, out: &mut Vec<u8>) {
+    pub fn encode_varint_to_vec(value: i64, output: &mut Vec<u8>) {
         let mut buf = [0u8; 10];
         let len = Self::encode_varint_bytes(value, &mut buf);
-        out.extend_from_slice(&buf[..len]);
+        output.extend_from_slice(&buf[..len]);
     }
 
-    /// Reads a 64-bit varint from `reader`. Returns an error if the varint is longer than 64 bits.
-    pub fn decode_varint(reader: &mut &[u8]) -> Result<i64, std::io::Error> {
+    /// Reads a 64-bit varint from `input`. Returns an error if the varint is longer than 64 bits.
+    pub fn decode_varint(input: &mut &[u8]) -> Result<i64, std::io::Error> {
         let mut result: u64 = 0;
         let mut shift = 0;
         loop {
-            let (&byte, rest) = reader.split_first().ok_or_else(|| unexpected_eof(1, 0))?;
-            *reader = rest;
-            let bits = (byte & 0x7F) as u64;
-            if shift >= 64 || (shift == 63 && bits > 1) {
+            let (&byte, rest) = input.split_first().ok_or_else(|| unexpected_eof(1, 0))?;
+            *input = rest;
+            // The 10th byte holds only bit 63, so any value above 1 (including continuation bit
+            // 0x80) overflows 64 bits and cannot be completed by more bytes.
+            if shift == 63 && byte > 1 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "varint too long or out of range",
                 ));
             }
+            let bits = (byte & 0x7F) as u64;
             result |= bits << shift;
-            shift += 7;
             if (byte & 0x80) == 0 {
                 break;
             }
+            shift += 7;
         }
         Ok(result as i64)
     }
@@ -413,15 +413,15 @@ impl Coder<i64> for VarIntCoder {
     fn encode(
         &self,
         value: &i64,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        Self::encode_varint(*value, writer)?;
+        Self::encode_varint(*value, output)?;
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<i64, CoderError> {
-        let v = Self::decode_varint(reader)?;
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<i64, CoderError> {
+        let v = Self::decode_varint(input)?;
         Ok(v)
     }
 }
@@ -433,16 +433,16 @@ impl DefaultCoder for i64 {
         VarIntCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        Coder::<i64>::encode(&VarIntCoder, self, writer, Context::WholeStream)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        Coder::<i64>::encode(&VarIntCoder, self, output, Context::WholeStream)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Coder::<i64>::decode(&VarIntCoder, reader, Context::WholeStream)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Coder::<i64>::decode(&VarIntCoder, input, Context::WholeStream)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        VarIntCoder::decode_varint(reader)?;
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        VarIntCoder::decode_varint(input)?;
         Ok(())
     }
 
@@ -459,15 +459,15 @@ impl Coder<i32> for VarIntCoder {
     fn encode(
         &self,
         value: &i32,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        Self::encode_varint(*value as i64, writer)?;
+        Self::encode_varint(*value as i64, output)?;
         Ok(())
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<i32, CoderError> {
-        let v = Self::decode_varint(reader)?;
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<i32, CoderError> {
+        let v = Self::decode_varint(input)?;
         i32::try_from(v)
             .map_err(|_| CoderError::Format(format!("varint {v} is outside the i32 range")))
     }
@@ -480,16 +480,16 @@ impl DefaultCoder for i32 {
         VarIntCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        Coder::<i32>::encode(&VarIntCoder, self, writer, Context::WholeStream)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        Coder::<i32>::encode(&VarIntCoder, self, output, Context::WholeStream)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Coder::<i32>::decode(&VarIntCoder, reader, Context::WholeStream)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Coder::<i32>::decode(&VarIntCoder, input, Context::WholeStream)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        Self::decode_element(reader).map(|_| ())
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        Self::decode_element(input).map(|_| ())
     }
 
     fn register_coder<R: CoderRegistry + ?Sized>(registry: &R) -> String {
@@ -509,14 +509,14 @@ impl Coder<()> for UnitCoder {
     fn encode(
         &self,
         _value: &(),
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
-        write_bytes(&[], writer, context)
+        write_bytes(&[], output, context)
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<(), CoderError> {
-        let _ = read_bytes(reader, context)?;
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<(), CoderError> {
+        let _ = read_bytes(input, context)?;
         Ok(())
     }
 }
@@ -529,17 +529,17 @@ impl DefaultCoder for () {
         UnitCoder
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        UnitCoder.encode(self, writer, Context::Nested)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        UnitCoder.encode(self, output, Context::Nested)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        UnitCoder.decode(reader, Context::Nested)
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        UnitCoder.decode(input, Context::Nested)
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        let len = read_varint_len(reader)?;
-        take_bytes(reader, len)?;
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        let len = read_varint_len(input)?;
+        take_bytes(input, len)?;
         Ok(())
     }
 

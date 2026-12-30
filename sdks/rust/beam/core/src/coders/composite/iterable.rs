@@ -110,16 +110,16 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<Vec<T>> for IterableCoder<T, C
     fn encode(
         &self,
         value: &Vec<T>,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        encode_iterable_elements(value, writer, |item, w| {
-            self.element_coder.encode(item, w, Context::Nested)
+        encode_iterable_elements(value, output, |item, out| {
+            self.element_coder.encode(item, out, Context::Nested)
         })
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<Vec<T>, CoderError> {
-        decode_iterable(reader, |r| self.element_coder.decode(r, Context::Nested))
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<Vec<T>, CoderError> {
+        decode_iterable(input, |i| self.element_coder.decode(i, Context::Nested))
     }
 }
 
@@ -129,27 +129,27 @@ impl<T: DefaultCoder> DefaultCoder for Vec<T> {
         IterableCoder::new(T::coder())
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        encode_iterable_elements(self, writer, T::encode_element)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        encode_iterable_elements(self, output, T::encode_element)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        skip_iterable(reader, T::skip_nested)
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        skip_iterable(input, T::skip_nested)
     }
 
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         _context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         // The elements are nested in each context.
         decode_iterable_with_state(
-            reader,
-            |r| T::decode_in_context(r, Context::Nested, decode_cx),
+            input,
+            |i| T::decode_in_context(i, Context::Nested, decode_cx),
             decode_cx.state_reader.map(|r| r.as_ref()),
         )
     }
@@ -187,16 +187,16 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<BeamIterable<T>> for IterableC
     fn encode(
         &self,
         value: &BeamIterable<T>,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         _context: Context,
     ) -> Result<(), CoderError> {
-        encode_iterable_elements(value.in_memory_slice()?, writer, |item, w| {
-            self.element_coder.encode(item, w, Context::Nested)
+        encode_iterable_elements(value.in_memory_slice()?, output, |item, out| {
+            self.element_coder.encode(item, out, Context::Nested)
         })
     }
 
-    fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<BeamIterable<T>, CoderError> {
-        decode_iterable(reader, |r| self.element_coder.decode(r, Context::Nested))
+    fn decode(&self, input: &mut &[u8], _context: Context) -> Result<BeamIterable<T>, CoderError> {
+        decode_iterable(input, |i| self.element_coder.decode(i, Context::Nested))
             .map(BeamIterable::from_vec)
     }
 }
