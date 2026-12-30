@@ -18,8 +18,10 @@
 # under the License.
 #
 
-# Pre-job hook (ACTIONS_RUNNER_HOOK_JOB_STARTED) for the dedicated
-# `release-runner-2404` ARC pool. Rejects any job before actions/checkout
+# Pre-job hook for the dedicated `release-runner-2404` ARC pool, invoked by
+# ARC's `/etc/arc/hooks/job-started.sh` via the drop-in wrapper
+# `/etc/arc/hooks/job-started.d/00-beam-release-job-guard` when the pod sets
+# `BEAM_ENABLE_RELEASE_JOB_GUARD=true`. Rejects any job before actions/checkout
 # unless its workflow definition and trigger ref originate from an allowlisted
 # apache/beam release or privileged snapshot/infra workflow on refs/heads/master
 # via workflow_dispatch, push, or schedule.
@@ -30,11 +32,13 @@
 #   Preventing unreviewed code execution from input-selected checkout refs
 #   inside allowlisted workflows (such as RC tags or release branches) relies
 #   on branch/tag protection and ref validation inside those workflows.
-# - actions/runner invokes `.sh` hooks via JobHookProvider (`bash -e <script>`)
-#   with only runner/GitHub context env (not workflow/job `env:`); `#!/bin/bash -p`
-#   additionally hardens direct execution against PATH, BASH_ENV, SHELLOPTS,
-#   and exported shell functions.
-# - This hook is opt-in (`enable_release_job_guard = false` by default).
+# - actions/runner invokes `.sh` hooks via JobHookProvider with only runner
+#   container env and GitHub context env (not workflow/job `env:`); `#!/bin/bash -p`
+#   additionally hardens execution against PATH, BASH_ENV, SHELLOPTS, and
+#   exported shell functions.
+# - Activation via `/etc/arc/hooks/job-started.d/00-beam-release-job-guard` is
+#   opt-in (`enable_release_job_guard = false` by default). Direct execution of
+#   this script always enforces the policy unconditionally.
 
 set -euo pipefail
 

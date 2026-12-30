@@ -22,14 +22,78 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--verify-image" ]]; then
+  if [[ $# -ne 2 || -z "${2}" || "${2}" == -* ]]; then
+    echo "Usage: $0 --verify-image <docker-image>" >&2
+    exit 2
+  fi
+  IMAGE="$2"
+  docker run --rm --entrypoint bash "${IMAGE}" -euo pipefail -c '
+    if ! grep -Eq "^[[:space:]]*export[[:space:]]+ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started\.sh[[:space:]]*$" /usr/bin/startup.sh; then
+      echo "ERROR: /usr/bin/startup.sh does not export ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started.sh" >&2
+      exit 1
+    fi
+    if ! noop_out=$(GITHUB_RUN_ID=1 GITHUB_REPOSITORY=apache/beam GITHUB_EVENT_NAME=pull_request \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to succeed when BEAM_ENABLE_RELEASE_JOB_GUARD is unset, got: ${noop_out}" >&2
+      exit 1
+    fi
+    if grep -Fq "Release runner policy" <<< "${noop_out}"; then
+      echo "ERROR: Expected release-job-guard to be a no-op when BEAM_ENABLE_RELEASE_JOB_GUARD is unset, got: ${noop_out}" >&2
+      exit 1
+    fi
+    if ! allow_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+      GITHUB_RUN_ID=1 \
+      GITHUB_REPOSITORY=apache/beam \
+      GITHUB_EVENT_NAME=workflow_dispatch \
+      GITHUB_REF=refs/heads/master \
+      GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/heads/master \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to allow build_release_candidate.yml on master, got: ${allow_out}" >&2
+      exit 1
+    fi
+    if ! grep -Fq "Release runner policy check passed:" <<< "${allow_out}"; then
+      echo "ERROR: Missing policy pass output from /etc/arc/hooks/job-started.sh, got: ${allow_out}" >&2
+      exit 1
+    fi
+    if deny_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+      GITHUB_RUN_ID=1 \
+      GITHUB_REPOSITORY=apache/beam \
+      GITHUB_EVENT_NAME=pull_request \
+      GITHUB_REF=refs/pull/1/merge \
+      GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/pull/1/merge \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to reject pull_request when BEAM_ENABLE_RELEASE_JOB_GUARD=true, got: ${deny_out}" >&2
+      exit 1
+    fi
+    if ! grep -Fq "::error::Release runner policy violation:" <<< "${deny_out}"; then
+      echo "ERROR: Missing policy violation output from /etc/arc/hooks/job-started.sh, got: ${deny_out}" >&2
+      exit 1
+    fi
+  '
+  echo "Verified ARC release-job-guard hook inside ${IMAGE}."
+  exit 0
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--verify-image <docker-image>]" >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 GUARD="${SCRIPT_DIR}/release-job-guard.sh"
+HOOK="${SCRIPT_DIR}/release-job-guard-hook.sh"
+DOCKERFILE="${SCRIPT_DIR}/Dockerfile"
+ARC_TEMPLATE="${SCRIPT_DIR}/../config/arc_deployment.tpl"
 
 pass_count=0
 
 if [[ ! -x "${GUARD}" ]]; then
   echo "FAIL: ${GUARD} must be executable." >&2
+  exit 1
+fi
+
+if [[ ! -x "${HOOK}" ]]; then
+  echo "FAIL: ${HOOK} must be executable." >&2
   exit 1
 fi
 
@@ -359,6 +423,146 @@ for marker in path_marker bash_env_marker ps4_marker func_marker; do
     exit 1
   fi
 done
+pass_count=$((pass_count + 1))
+
+# ARC drop-in hook wrapper (release-job-guard-hook.sh) tests:
+# 1. Opt-out / unset / empty / false are no-ops (even with disallowed job context
+#    and hostile shell env vars, so test pools are unaffected and hardened).
+for mode in unset empty false; do
+  hook_args=(
+    PATH="${tmp_dir}/evil-bin:/usr/bin:/bin"
+    BASH_ENV="${tmp_dir}/evil.sh"
+    SHELLOPTS="xtrace"
+    PS4="\$(touch ${tmp_dir}/ps4_marker)"
+    "BASH_FUNC_echo%%=() { touch ${tmp_dir}/func_marker; }"
+    GITHUB_REPOSITORY="evil/fork"
+    GITHUB_EVENT_NAME="pull_request"
+    GITHUB_REF="refs/pull/999/merge"
+    GITHUB_WORKFLOW_REF="evil/fork/.github/workflows/pwn.yml@refs/pull/999/merge"
+  )
+  case "${mode}" in
+    empty) hook_args+=(BEAM_ENABLE_RELEASE_JOB_GUARD="") ;;
+    false) hook_args+=(BEAM_ENABLE_RELEASE_JOB_GUARD="false") ;;
+  esac
+  if ! hook_out="$(env -i "${hook_args[@]}" "${HOOK}" 2>&1)"; then
+    echo "FAIL: hook wrapper rejected mode=${mode}: ${hook_out}" >&2
+    exit 1
+  fi
+  if [[ -n "${hook_out}" ]]; then
+    echo "FAIL: hook wrapper produced unexpected output for mode=${mode}: ${hook_out}" >&2
+    exit 1
+  fi
+  for marker in path_marker bash_env_marker ps4_marker func_marker; do
+    if [[ -e "${tmp_dir}/${marker}" ]]; then
+      echo "FAIL: hostile env triggered ${marker} in hook wrapper mode=${mode}" >&2
+      exit 1
+    fi
+  done
+  pass_count=$((pass_count + 1))
+done
+
+# 2. Invalid BEAM_ENABLE_RELEASE_JOB_GUARD values must fail closed (also
+#    passing hostile env vars including BASH_FUNC_echo%% to verify #!/bin/bash -p
+#    hardening on the echo error path).
+for bad_val in True TRUE 1 yes "true "; do
+  bad_status=0
+  bad_out="$(
+    env -i \
+      PATH="${tmp_dir}/evil-bin:/usr/bin:/bin" \
+      BASH_ENV="${tmp_dir}/evil.sh" \
+      SHELLOPTS="xtrace" \
+      PS4="\$(touch ${tmp_dir}/ps4_marker)" \
+      "BASH_FUNC_echo%%=() { touch ${tmp_dir}/func_marker; }" \
+      BEAM_ENABLE_RELEASE_JOB_GUARD="${bad_val}" \
+      "${HOOK}" 2>&1
+  )" || bad_status=$?
+  if [[ "${bad_status}" -eq 0 ]]; then
+    echo "FAIL: hook wrapper accepted invalid BEAM_ENABLE_RELEASE_JOB_GUARD='${bad_val}'" >&2
+    exit 1
+  fi
+  if [[ "${bad_out}" != *"invalid BEAM_ENABLE_RELEASE_JOB_GUARD="* ]]; then
+    echo "FAIL: unexpected output for invalid BEAM_ENABLE_RELEASE_JOB_GUARD='${bad_val}': ${bad_out}" >&2
+    exit 1
+  fi
+  for marker in path_marker bash_env_marker ps4_marker func_marker; do
+    if [[ -e "${tmp_dir}/${marker}" ]]; then
+      echo "FAIL: hostile env triggered ${marker} in hook wrapper invalid value '${bad_val}'" >&2
+      exit 1
+    fi
+  done
+  pass_count=$((pass_count + 1))
+done
+
+# 3. Exercise BEAM_ENABLE_RELEASE_JOB_GUARD=true on the hook wrapper: verify the
+#    true) branch execs /opt/beam/release-job-guard.sh and always fails closed
+#    for a disallowed job (whether /opt/beam/release-job-guard.sh is present on
+#    a self-hosted runner or absent on ubuntu-latest).
+if ! awk '
+  /^[[:space:]]*true\)[[:space:]]*$/ { in_true = 1; next }
+  in_true && /^[[:space:]]*;;[[:space:]]*$/ { in_true = 0; next }
+  in_true && /^[[:space:]]*exec[[:space:]]+\/opt\/beam\/release-job-guard\.sh[[:space:]]+"\$@"[[:space:]]*$/ { found = 1 }
+  END { exit(found ? 0 : 1) }
+' "${HOOK}"; then
+  echo "FAIL: ${HOOK} missing 'exec /opt/beam/release-job-guard.sh \"\$@\"' inside true) arm" >&2
+  exit 1
+fi
+true_status=0
+true_out="$(
+  env -i PATH="/usr/bin:/bin" \
+    BEAM_ENABLE_RELEASE_JOB_GUARD="true" \
+    GITHUB_REPOSITORY="apache/beam" \
+    GITHUB_EVENT_NAME="pull_request" \
+    GITHUB_REF="refs/heads/master" \
+    GITHUB_WORKFLOW_REF="apache/beam/.github/workflows/build_wheels.yml@refs/heads/master" \
+    "${HOOK}" 2>&1
+)" || true_status=$?
+if [[ "${true_status}" -eq 0 ]]; then
+  echo "FAIL: hook wrapper with BEAM_ENABLE_RELEASE_JOB_GUARD=true allowed disallowed pull_request" >&2
+  exit 1
+fi
+if [[ "${true_out}" == *"invalid BEAM_ENABLE_RELEASE_JOB_GUARD="* ]]; then
+  echo "FAIL: hook wrapper rejected valid BEAM_ENABLE_RELEASE_JOB_GUARD=true as invalid: ${true_out}" >&2
+  exit 1
+fi
+if [[ -x "/opt/beam/release-job-guard.sh" ]]; then
+  if [[ "${true_out}" != *"Release runner policy violation:"* ]]; then
+    echo "FAIL: expected policy violation output from /opt/beam/release-job-guard.sh, got: ${true_out}" >&2
+    exit 1
+  fi
+else
+  if [[ "${true_out}" != *"/opt/beam/release-job-guard.sh"* ]]; then
+    echo "FAIL: expected error referencing /opt/beam/release-job-guard.sh when absent on host, got: ${true_out}" >&2
+    exit 1
+  fi
+fi
+pass_count=$((pass_count + 1))
+
+# 4. Verify Dockerfile and arc_deployment.tpl wire the ARC job-started.d drop-in
+#    hook (rather than pod-level ACTIONS_RUNNER_HOOK_JOB_STARTED, which ARC's
+#    /usr/bin/startup.sh unconditionally overwrites).
+if ! grep -Eq '^[[:space:]]*COPY release-job-guard\.sh /opt/beam/release-job-guard\.sh[[:space:]]*$' "${DOCKERFILE}"; then
+  echo "FAIL: Dockerfile missing COPY for /opt/beam/release-job-guard.sh" >&2
+  exit 1
+fi
+if ! grep -Eq '^[[:space:]]*COPY release-job-guard-hook\.sh /etc/arc/hooks/job-started\.d/00-beam-release-job-guard[[:space:]]*$' "${DOCKERFILE}"; then
+  echo "FAIL: Dockerfile missing COPY for /etc/arc/hooks/job-started.d/00-beam-release-job-guard" >&2
+  exit 1
+fi
+if ! awk '
+  /^[[:space:]]*%\{~ if enable_release_job_guard == true ~\}[[:space:]]*$/ { state = 1; next }
+  state == 1 && /^[[:space:]]*- name: BEAM_ENABLE_RELEASE_JOB_GUARD[[:space:]]*$/ { state = 2; next }
+  state == 2 && /^[[:space:]]*value: "true"[[:space:]]*$/ { state = 3; next }
+  state == 3 && /^[[:space:]]*%\{~ endif ~\}[[:space:]]*$/ { found = 1; state = 0; next }
+  { state = 0 }
+  END { exit(found ? 0 : 1) }
+' "${ARC_TEMPLATE}"; then
+  echo "FAIL: arc_deployment.tpl missing full guarded BEAM_ENABLE_RELEASE_JOB_GUARD=\"true\" block" >&2
+  exit 1
+fi
+if grep -Fq 'ACTIONS_RUNNER_HOOK_JOB_STARTED' "${ARC_TEMPLATE}"; then
+  echo "FAIL: arc_deployment.tpl must not set ACTIONS_RUNNER_HOOK_JOB_STARTED (overwritten by ARC startup.sh)" >&2
+  exit 1
+fi
 pass_count=$((pass_count + 1))
 
 echo "All ${pass_count} release-job-guard.sh tests passed."
