@@ -74,6 +74,40 @@ TASK_TYPE_INPUTS = [
 ]
 _BATCH_SIZE = 5  # Vertex AI limits requests to 5 at a time.
 
+_EMBEDDINGS_MANAGER_KWARGS = frozenset({
+    'columns',
+    'type_adapter',
+    'load_model_args',
+    'min_batch_size',
+    'max_batch_size',
+    'large_model',
+    'inference_args',
+})
+
+
+def _remove_embeddings_manager_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+  """Filters EmbeddingsManager-only options out before RemoteModelHandler init."""
+  return {
+      k: v
+      for k, v in kwargs.items() if k not in _EMBEDDINGS_MANAGER_KWARGS
+  }
+
+
+def _warn_unsupported_manager_args(
+    class_name: str, manager: EmbeddingsManager) -> None:
+  unsupported = [
+      name for name, val in (
+          ('load_model_args', manager.load_model_args),
+          ('large_model', manager.large_model),
+          ('inference_args', manager.inference_args), ) if val
+  ]
+  if unsupported:
+    LOGGER.warning(
+        '%s ignores %s because Vertex AI remote handlers do not use them.',
+        class_name,
+        ', '.join(unsupported))
+
+
 LOGGER = logging.getLogger("VertexAIEmbeddings")
 
 
@@ -161,7 +195,7 @@ class VertexAITextEmbeddings(EmbeddingsManager):
   def __init__(
       self,
       model_name: str,
-      columns: list[str],
+      columns: Optional[list[str]],
       title: Optional[str] = None,
       task_type: str = DEFAULT_TASK_TYPE,
       project: Optional[str] = None,
@@ -178,7 +212,8 @@ class VertexAITextEmbeddings(EmbeddingsManager):
 
     Args:
       model_name: The name of the Vertex AI Text Embedding model.
-      columns: The columns containing the text to be embedded.
+      columns: The columns containing the text to be embedded. Can be ``None``
+        if a custom ``type_adapter`` is supplied via ``**kwargs``.
       task_type: The downstream task for the embeddings. Valid values are
         RETRIEVAL_QUERY, RETRIEVAL_DOCUMENT, SEMANTIC_SIMILARITY,
         CLASSIFICATION, CLUSTERING. For more information on the task type,
@@ -195,8 +230,9 @@ class VertexAITextEmbeddings(EmbeddingsManager):
     self.credentials = credentials
     self.title = title
     self.task_type = task_type
-    self.kwargs = kwargs
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     super().__init__(columns=columns, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAITextEmbeddingHandler(
@@ -267,7 +303,7 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
   def __init__(
       self,
       model_name: str,
-      columns: list[str],
+      columns: Optional[list[str]],
       dimension: Optional[int],
       project: Optional[str] = None,
       location: Optional[str] = None,
@@ -283,7 +319,8 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
 
     Args:
       model_name: The name of the Vertex AI Multi-Modal Embedding model.
-      columns: The columns containing the image to be embedded.
+      columns: The columns containing the image to be embedded. Can be ``None``
+        if a custom ``type_adapter`` is supplied via ``**kwargs``.
       dimension: The length of the embedding vector to generate. Must be one of
         128, 256, 512, or 1408. If not set, Vertex AI's default value is 1408.
       project: The default GCP project for API calls.
@@ -295,12 +332,13 @@ class VertexAIImageEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = kwargs
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
     self.dimension = dimension
     super().__init__(columns=columns, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAIImageEmbeddingHandler(
@@ -518,7 +556,7 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
     self.project = project
     self.location = location
     self.credentials = credentials
-    self.kwargs = kwargs
+    self.kwargs = _remove_embeddings_manager_kwargs(kwargs)
     if dimension is not None and dimension not in (128, 256, 512, 1408):
       raise ValueError(
           "dimension argument must be one of 128, 256, 512, or 1408")
@@ -533,7 +571,8 @@ class VertexAIMultiModalEmbeddings(EmbeddingsManager):
         image_column=image_column,
         video_column=video_column,
         text_column=text_column)
-    super().__init__(type_adapter=self.type_adapter, **kwargs)
+    super().__init__(columns=None, type_adapter=self.type_adapter, **kwargs)
+    _warn_unsupported_manager_args(type(self).__name__, self)
 
   def get_model_handler(self) -> ModelHandler:
     return _VertexAIMultiModalEmbeddingHandler(

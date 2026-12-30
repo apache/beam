@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import pickle
 import types
 import unittest
@@ -32,6 +33,8 @@ from vertexai.vision_models import Image
 from vertexai.vision_models import Video
 from vertexai.vision_models import VideoSegmentConfig
 
+from apache_beam.ml.transforms.base import EmbeddingsManager
+from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.embeddings import vertex_ai
 
 
@@ -95,6 +98,80 @@ class VertexAIHandlerClientConfigTest(unittest.TestCase):
     self.assertIsInstance(kwargs['credentials'], AnonymousCredentials)
     mock_model_cls.from_pretrained.assert_called_once_with('model')
     self.assertIs(client, mock_model_cls.from_pretrained.return_value)
+
+
+class VertexAIEmbeddingsManagerKwargsTest(unittest.TestCase):
+  @parameterized.expand([
+      (
+          'text',
+          lambda **kw: vertex_ai.VertexAITextEmbeddings(
+              model_name='text-embedding-004', columns=['text'], **kw),
+      ),
+      (
+          'image',
+          lambda **kw: vertex_ai.VertexAIImageEmbeddings(
+              model_name='multimodalembedding@001', columns=['image'], dimension
+              =128, **kw),
+      ),
+      (
+          'multimodal',
+          lambda **kw: vertex_ai.VertexAIMultiModalEmbeddings(
+              model_name='multimodalembedding@001', text_column='text',
+              dimension=128, **kw),
+      ),
+  ])
+  def test_embeddings_manager_options_do_not_break_model_handler(
+      self, _name, make_config):
+    with mock.patch.object(vertex_ai.vertexai, 'init'), \
+        self.assertLogs(vertex_ai.LOGGER, level='WARNING') as logs:
+      config = make_config(
+          min_batch_size=1,
+          max_batch_size=3,
+          large_model=True,
+          load_model_args={'device': 'cpu'},
+          inference_args={'foo': 'bar'},
+          num_retries=2)
+      handler = config.get_model_handler()
+      ptransform = config.get_ptransform_for_processing()
+
+    self.assertEqual(handler.num_retries, 2)
+    self.assertEqual(
+        ptransform._model_handler.batch_elements_kwargs(), {
+            'min_batch_size': 1, 'max_batch_size': 3
+        })
+    self.assertTrue(
+        any(
+            'load_model_args, large_model, inference_args' in msg
+            for msg in logs.output))
+
+  def test_embeddings_manager_kwargs_in_sync_with_signature(self):
+    sig_params = {
+        name
+        for name, param in inspect.signature(
+            EmbeddingsManager.__init__).parameters.items()
+        if param.kind != inspect.Parameter.VAR_KEYWORD and name != 'self'
+    }
+    expected = sig_params | {'inference_args'}
+    self.assertEqual(vertex_ai._EMBEDDINGS_MANAGER_KWARGS, expected)
+
+  def test_custom_type_adapter_is_not_forwarded_to_handler(self):
+    adapter = EmbeddingTypeAdapter(
+        input_fn=lambda batch: batch, output_fn=lambda batch, emb: list(emb))
+    with mock.patch.object(vertex_ai.vertexai, 'init'):
+      text_cfg = vertex_ai.VertexAITextEmbeddings(
+          model_name='text-embedding-004', columns=None, type_adapter=adapter)
+      self.assertIs(text_cfg.type_adapter, adapter)
+      self.assertEqual(
+          text_cfg.get_model_handler().model_name, 'text-embedding-004')
+
+      img_cfg = vertex_ai.VertexAIImageEmbeddings(
+          model_name='multimodalembedding@001',
+          columns=None,
+          dimension=128,
+          type_adapter=adapter)
+      self.assertIs(img_cfg.type_adapter, adapter)
+      self.assertEqual(
+          img_cfg.get_model_handler().model_name, 'multimodalembedding@001')
 
 
 if __name__ == '__main__':
