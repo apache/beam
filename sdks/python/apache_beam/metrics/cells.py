@@ -880,9 +880,9 @@ class BoundedTrieData(object):
     return 'BoundedTrieData({})'.format(self.as_trie())
 
   def copy(self) -> "BoundedTrieData":
-    singleton = (
-        self._singleton.copy()
-        if isinstance(self._singleton, list) else self._singleton)
+    singleton = self._singleton
+    if singleton is not None and not isinstance(singleton, tuple):
+      singleton = tuple(singleton)
     return BoundedTrieData(
         root=self._root.copy() if self._root is not None else None,
         singleton=singleton,
@@ -921,7 +921,7 @@ class BoundedTrieData(object):
       return self.copy()
     else:
       bound = min(self._bound, other._bound)
-      if (self._root is None and other._root is None and
+      if (self._root is None and other._root is None and self._singleton and
           self._singleton == other._singleton and bound >= 1):
         singleton = self._singleton
         if not isinstance(singleton, tuple):

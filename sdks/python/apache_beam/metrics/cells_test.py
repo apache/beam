@@ -17,6 +17,7 @@
 
 # pytype: skip-file
 
+import collections
 import copy
 import itertools
 import random
@@ -509,16 +510,36 @@ class TestBoundedTrieNode(unittest.TestCase):
     self.assertEqual(combined.get_result(), {('x', '1', False)})
     self.assertTrue(combined.contains(('x', '1')))
     self.assertTrue(combined.contains(['x', '1']))
+
+    empty = BoundedTrieData()
+    from_empty = empty.combine(left)
+    with_empty = left.combine(empty)
+    for res in (from_empty, with_empty):
+      self.assertEqual(res._singleton, ('x', '1'))
+      self.assertEqual(res.get_result(), {('x', '1', False)})
+      self.assertTrue(res.contains(('x', '1')))
+      self.assertTrue(res.contains(['x', '1']))
+
     orig.append('mutated')
     self.assertEqual(combined.get_result(), {('x', '1', False)})
+    self.assertEqual(from_empty.get_result(), {('x', '1', False)})
+    self.assertEqual(with_empty.get_result(), {('x', '1', False)})
 
     str_a = BoundedTrieData.singleton('ab')
     str_b = BoundedTrieData.singleton('ab')
-    str_combined = str_a.combine(str_b)
-    self.assertEqual(str_combined._singleton, ('a', 'b'))
-    self.assertEqual(str_combined.get_result(), {('a', 'b', False)})
-    self.assertTrue(str_combined.contains(('a', 'b')))
-    self.assertTrue(str_combined.contains('ab'))
+    for str_res in (str_a.combine(str_b),
+                    empty.combine(str_a),
+                    str_a.combine(empty)):
+      self.assertEqual(str_res._singleton, ('a', 'b'))
+      self.assertEqual(str_res.get_result(), {('a', 'b', False)})
+      self.assertTrue(str_res.contains(('a', 'b')))
+      self.assertTrue(str_res.contains('ab'))
+
+    empty_tuple_combined = BoundedTrieData(
+        singleton=(), bound=5).combine(BoundedTrieData(singleton=(), bound=5))
+    roundtripped = BoundedTrieData.from_proto(empty_tuple_combined.to_proto())
+    self.assertEqual(roundtripped.size(), 1)
+    self.assertEqual(roundtripped.get_result(), {(False, )})
 
   def test_bounded_trie_data_combine_zero_bound(self):
     zero_a = BoundedTrieData(singleton=('a', '1'), bound=0)
@@ -536,6 +557,18 @@ class TestBoundedTrieNode(unittest.TestCase):
     self.assertEqual(proto_combined._bound, 0)
     self.assertEqual(proto_combined.get_result(), {(True, )})
     self.assertEqual(proto_combined.size(), 1)
+
+    for low_bound in (0, -1):
+      deep_left = _BoundedTrieNode()
+      deep_left.add_all([('a', '1', 'x'), ('a', '1', 'y'), ('b', '1', 'x')])
+      deep_right = _BoundedTrieNode()
+      deep_right.add_all([('b', '2', 'z'), ('c', '1', 'w')])
+      deep_combined = BoundedTrieData(
+          root=deep_left,
+          bound=10).combine(BoundedTrieData(root=deep_right, bound=low_bound))
+      self.assertEqual(deep_combined._bound, low_bound)
+      self.assertEqual(deep_combined.get_result(), {(True, )})
+      self.assertEqual(deep_combined.size(), 1)
 
     empty_tuple_a = BoundedTrieData(singleton=(), bound=0)
     empty_tuple_b = BoundedTrieData(singleton=(), bound=0)
@@ -633,10 +666,21 @@ class TestBoundedTrieNode(unittest.TestCase):
     copied.add(('c', '2'))
     self.assertEqual(trie.get_result(), {('a', True), ('b', '1', False)})
 
-    list_singleton = BoundedTrieData(singleton=['x', '1'], bound=4)
+    orig_list = ['x', '1']
+    list_singleton = BoundedTrieData(singleton=orig_list, bound=4)
     list_copy = list_singleton.copy()
-    list_copy._singleton.append('mutated')
-    self.assertEqual(list_singleton._singleton, ['x', '1'])
+    orig_list.append('mutated')
+    self.assertEqual(list_copy._singleton, ('x', '1'))
+    self.assertEqual(list_copy.get_result(), {('x', '1', False)})
+    self.assertTrue(list_copy.contains(('x', '1')))
+
+    orig_deque = collections.deque(['y', '2'])
+    deque_singleton = BoundedTrieData(singleton=orig_deque, bound=4)
+    deque_copy = deque_singleton.copy()
+    orig_deque.append('mutated')
+    self.assertEqual(deque_copy._singleton, ('y', '2'))
+    self.assertEqual(deque_copy.get_result(), {('y', '2', False)})
+    self.assertTrue(deque_copy.contains(('y', '2')))
 
     empty_copy = BoundedTrieData(bound=7).copy()
     self.assertEqual(empty_copy._bound, 7)
