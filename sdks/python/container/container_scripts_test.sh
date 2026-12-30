@@ -17,6 +17,7 @@
 #
 # Exercise both invocation styles without downloading or installing packages.
 set -euo pipefail
+unset PIP_NO_CACHE_DIR version bundled_dir mock_pip_check_fail mock_add_pkg CLOUDSDK_CORE_DISABLE_PROMPTS
 scripts="$(dirname "$0")/scripts"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
@@ -42,7 +43,7 @@ run_script() (
         fi
         ;;
       '-m pip install --prefer-binary '*)
-        echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR:-}"
+        echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}"
         ;;
       '-m pip install '*--no-index*)
         echo "python3 $*"
@@ -52,7 +53,7 @@ run_script() (
         ;;
       *sys.version_info*) echo "${version:-3.12}" ;;
       *pathlib.Path*) echo "${bundled_dir:-${work}}" ;;
-      '-m ensurepip') echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR:-}" ;;
+      '-m ensurepip') echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-<unset>}" ;;
       *) echo "python3 $*" ;;
     esac
   }
@@ -64,7 +65,9 @@ run_script() (
     echo "tar $*"
   }
   cd() { echo "cd $*"; }
-  /usr/local/gcloud/google-cloud-sdk/install.sh() { echo "install.sh"; }
+  /usr/local/gcloud/google-cloud-sdk/install.sh() {
+    echo "install.sh CLOUDSDK_CORE_DISABLE_PROMPTS=${CLOUDSDK_CORE_DISABLE_PROMPTS-<unset>}"
+  }
   mkdir() { :; }
   rm() {
     # Allow real deletion only inside ${work} (e.g., wheel pruning verification).
@@ -97,13 +100,13 @@ set -e
 [[ "${fail_out}" == *"Container does not include required Beam dependencies"* ]]
 [[ "${fail_out}" != *"pip freeze --all"* ]]
 
-# install_python_deps.sh (default PIP_NO_CACHE_DIR=1 and explicit PIP_NO_CACHE_DIR=0 override)
+# install_python_deps.sh (default PIP_NO_CACHE_DIR=1 and falsy override unsets it for pip)
 result="$(run_script install_python_deps)"
 [[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=1"* ]]
 [[ "${result}" == *"python3 -c import nltk; nltk.download('stopwords')"* ]]
 
 result="$(PIP_NO_CACHE_DIR=0 run_script install_python_deps)"
-[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=0"* ]]
+[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=<unset>"* ]]
 
 touch "${work}/stopwords.zip"
 result="$(run_script install_python_deps "--nltk-stopwords-zip=${work}/stopwords.zip")"
@@ -117,10 +120,10 @@ result="$(run_script install_gcloud_sdk)"
 [[ "${result}" == *"cd /usr/local/gcloud"* ]]
 [[ "${result}" == *"curl -fsSL -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz"* ]]
 [[ "${result}" == *"tar -xf google-cloud-sdk.tar.gz"* ]]
-[[ "${result}" == *"install.sh"* ]]
+[[ "${result}" == *"install.sh CLOUDSDK_CORE_DISABLE_PROMPTS=yes"* ]]
 
-mkdir -p "${work}/gcloud_src/bin" "${work}/gcloud_empty" "${work}/gcloud_dir_not_file/bin/gcloud"
-touch "${work}/gcloud_src/bin/gcloud"
+mkdir -p "${work}/gcloud_src/bin" "${work}/gcloud_empty" "${work}/gcloud_dir_not_file/bin/gcloud" "${work}/gcloud_nonexec/bin"
+touch "${work}/gcloud_src/bin/gcloud" "${work}/gcloud_nonexec/bin/gcloud"
 chmod +x "${work}/gcloud_src/bin/gcloud"
 result="$(run_script install_gcloud_sdk "--from-dir=${work}/gcloud_src")"
 [[ "${result}" == *"tar -C ${work}/gcloud_src --exclude=./platform/bundledpythonunix --exclude=./.install/.backup --exclude=./deb --exclude=./data/cli -cf - ."* ]]
@@ -128,6 +131,7 @@ result="$(run_script install_gcloud_sdk "--from-dir=${work}/gcloud_src")"
 [[ "${result}" != *"curl"* ]]
 if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_empty" 2>/dev/null; then exit 1; fi
 if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_dir_not_file" 2>/dev/null; then exit 1; fi
+if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_nonexec" 2>/dev/null; then exit 1; fi
 if run_script install_gcloud_sdk --bad-flag=1 2>/dev/null; then exit 1; fi
 
 # generate_licenses.sh
@@ -152,12 +156,12 @@ result="$(mock_add_pkg=false run_script generate_licenses "--license-wheels-dir=
 if run_script generate_licenses "--license-wheels-dir=${work}/no_such_dir" 2>/dev/null; then exit 1; fi
 if run_script generate_licenses --bad-flag=1 2>/dev/null; then exit 1; fi
 
-# upgrade_ensurepip.sh (default PIP_NO_CACHE_DIR=1 and explicit PIP_NO_CACHE_DIR=0 override)
+# upgrade_ensurepip.sh (default PIP_NO_CACHE_DIR=1 and falsy override unsets it for pip)
 result="$(run_script upgrade_ensurepip)"
 [[ "${result}" == *"upgrade_bundled_pip.py"* ]]
 [[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=1"* ]]
 result="$(PIP_NO_CACHE_DIR=0 run_script upgrade_ensurepip)"
-[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=0"* ]]
+[[ "${result}" == *"python3 -m ensurepip PIP_NO_CACHE_DIR=<unset>"* ]]
 
 # Python 3.11 default no-arg invocation and multi-wheel version-sort pruning
 # (25.2 vs 25.10 and 9.0.0 vs 75.1.0 distinguish sort -V from lexicographical sort).

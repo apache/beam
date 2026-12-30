@@ -26,7 +26,10 @@ spec='upgrade-ensurepip'
 if (( $# )); then
   spec="${1#*=}"
 fi
-export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"
+case "${PIP_NO_CACHE_DIR:-1}" in
+  0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
+  *) export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}" ;;
+esac
 # Python 3.12+ no longer bundles setuptools; upgrade_ensurepip targets 3.11.
 version="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 if [[ "${version}" == 3.11 ]]; then

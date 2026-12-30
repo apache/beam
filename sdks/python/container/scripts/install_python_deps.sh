@@ -27,7 +27,10 @@ if (( $# )) && [[ ! -f "${1#*=}" ]]; then
   exit 2
 fi
 
-export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"
+case "${PIP_NO_CACHE_DIR:-1}" in
+  0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) unset PIP_NO_CACHE_DIR ;;
+  *) export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}" ;;
+esac
 
 # Require all transitive dependencies and prefer prebuilt wheels.
 python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt

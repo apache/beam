@@ -47,7 +47,7 @@ else
   cd /usr/local/gcloud
   curl -fsSL -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz
   tar -xf google-cloud-sdk.tar.gz
-  "${dest}/install.sh"
+  CLOUDSDK_CORE_DISABLE_PROMPTS="${CLOUDSDK_CORE_DISABLE_PROMPTS:-yes}" "${dest}/install.sh"
   rm -rf "${dest}/.install/.backup"
   rm -f google-cloud-sdk.tar.gz
 fi
