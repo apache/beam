@@ -157,20 +157,6 @@ public class CommonJms implements Serializable {
     return newConnectionFactory(getBrokerUrlWithPort());
   }
 
-  ConnectionFactory createConnectionFactoryWithLocalReceiveNoWait()
-      throws NoSuchMethodException,
-          InvocationTargetException,
-          InstantiationException,
-          IllegalAccessException {
-    String url = getBrokerUrlWithPort();
-    if (brokerUrl.startsWith("amqp://") && !url.contains("jms.receiveNoWaitLocalOnly=")) {
-      // With non-zero prefetch on ActiveMQ 5.x AMQP, Qpid's remote drain on receiveNoWait()
-      // is ignored by PrefetchSubscription.pullMessage() and hangs for the 60s drainTimeout.
-      url = url + (url.contains("?") ? "&" : "?") + "jms.receiveNoWaitLocalOnly=true";
-    }
-    return newConnectionFactory(url);
-  }
-
   ConnectionFactory createConnectionFactoryWithSyncAcksAndWithoutPrefetch()
       throws NoSuchMethodException,
           InvocationTargetException,
