@@ -314,8 +314,8 @@ class _TestStream(PTransform):
         Queue())
     event_stream = Thread(
         target=_TestStream._stream_events_from_rpc,
-        args=(endpoint, output_tags, coder, channel, is_alive))
-    event_stream.setDaemon(True)
+        args=(endpoint, output_tags, coder, channel, is_alive),
+        daemon=True)
     event_stream.start()
 
     # This pumps the shared queue for events until the _EndOfStream sentinel is
