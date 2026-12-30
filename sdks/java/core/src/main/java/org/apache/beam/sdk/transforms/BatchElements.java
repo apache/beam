@@ -26,12 +26,29 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.UUID;
 import javax.annotation.Nullable;
+import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.ListCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.coders.VarLongCoder;
+import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.StateSpec;
+import org.apache.beam.sdk.state.StateSpecs;
+import org.apache.beam.sdk.state.TimeDomain;
+import org.apache.beam.sdk.state.Timer;
+import org.apache.beam.sdk.state.TimerSpec;
+import org.apache.beam.sdk.state.TimerSpecs;
+import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.WindowingStrategy;
+import org.joda.time.Duration;
 
 /**
  * A {@link PTransform} that batches elements for amortized processing.
@@ -119,14 +136,17 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
   private final BatchConfig config;
   private final @Nullable SerializableFunction<T, Integer> elementSizeFn;
   private final @Nullable Long maxBatchWeight;
+  private final @Nullable Duration maxBatchDuration;
 
   private BatchElements(
       BatchConfig config,
       @Nullable SerializableFunction<T, Integer> elementSizeFn,
-      @Nullable Long maxBatchWeight) {
+      @Nullable Long maxBatchWeight,
+      @Nullable Duration maxBatchDuration) {
     this.config = config;
     this.elementSizeFn = elementSizeFn;
     this.maxBatchWeight = maxBatchWeight;
+    this.maxBatchDuration = maxBatchDuration;
   }
 
   /** Batch Elements with default configuration. */
@@ -144,7 +164,7 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     if (config == null) {
       throw new IllegalArgumentException("config must not be null");
     }
-    return new BatchElements<>(config, null, null);
+    return new BatchElements<>(config, null, null, null);
   }
 
   /**
@@ -166,7 +186,7 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     if (elementSizeFn == null) {
       throw new IllegalArgumentException("elementSizeFn must not be null");
     }
-    return new BatchElements<>(config, elementSizeFn, maxBatchWeight);
+    return new BatchElements<>(config, elementSizeFn, maxBatchWeight, maxBatchDuration);
   }
 
   static <T> int measureElementSize(
@@ -197,7 +217,25 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     if (maxBatchWeight < 1) {
       throw new IllegalArgumentException("maxBatchWeight must be >= 1, got " + maxBatchWeight);
     }
-    return new BatchElements<>(config, elementSizeFn, maxBatchWeight);
+    return new BatchElements<>(config, elementSizeFn, maxBatchWeight, maxBatchDuration);
+  }
+
+  /**
+   * Sets the maximum processing-time duration to buffer an incomplete batch before emitting,
+   * enabling cross-bundle stateful batching.
+   *
+   * @param maxBatchDuration positive maximum buffering duration (must not be null)
+   * @throws IllegalArgumentException if {@code maxBatchDuration} is null, zero, or negative
+   */
+  public BatchElements<T> withMaxBatchDuration(Duration maxBatchDuration) {
+    if (maxBatchDuration == null) {
+      throw new IllegalArgumentException("maxBatchDuration must not be null");
+    }
+    if (!maxBatchDuration.isLongerThan(Duration.ZERO)) {
+      throw new IllegalArgumentException(
+          "maxBatchDuration must be positive (> 0), got " + maxBatchDuration);
+    }
+    return new BatchElements<>(config, elementSizeFn, maxBatchWeight, maxBatchDuration);
   }
 
   /**
@@ -206,6 +244,8 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
    * <p>Controls how batch sizes are selected and adapted over time.
    */
   public static final class BatchConfig implements Serializable {
+    private static final long serialVersionUID = 3572006362914944579L;
+
     final int minBatchSize;
     final int maxBatchSize;
     final double targetBatchOverhead;
@@ -359,6 +399,8 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
   }
 
   static class BatchSizeEstimator implements Serializable {
+    private static final long serialVersionUID = 3155008779513260305L;
+
     private List<long[]> data = new ArrayList<>();
     private final BatchConfig config;
     private @Nullable Integer replayLastBatchSize = null; // null = no replay pending
@@ -754,12 +796,228 @@ public class BatchElements<T> extends PTransform<PCollection<T>, PCollection<Lis
     }
   }
 
+  /**
+   * Keys elements with a per-process UUID sharded across worker threads (bounded by {@link
+   * Runtime#availableProcessors()}).
+   */
+  static class WithSharedKey<T> extends DoFn<T, KV<String, T>> {
+    private static final String[] SHARD_KEYS =
+        createShardKeys(Math.max(1, Runtime.getRuntime().availableProcessors()));
+
+    private static String[] createShardKeys(int numShards) {
+      String workerId = UUID.randomUUID().toString();
+      String[] keys = new String[numShards];
+      for (int i = 0; i < numShards; i++) {
+        keys[i] = workerId + "-" + i;
+      }
+      return keys;
+    }
+
+    static String keyForThreadId(long threadId) {
+      int shard = (int) Math.floorMod(threadId, (long) SHARD_KEYS.length);
+      return SHARD_KEYS[shard];
+    }
+
+    @ProcessElement
+    public void processElement(@Element T element, OutputReceiver<KV<String, T>> receiver) {
+      receiver.output(KV.of(keyForThreadId(Thread.currentThread().getId()), element));
+    }
+  }
+
+  /**
+   * A stateful {@link DoFn} that batches elements across bundles per window and key.
+   *
+   * <p>Honors {@code elementSizeFn}, {@code maxBatchWeight}, and {@code maxBatchDuration}, flushing
+   * buffered elements when a batch reaches its size/weight limit, when the processing-time
+   * buffering timer fires, or when the window ends.
+   */
+  @SuppressWarnings("initialization")
+  static class StatefulBatchingDoFn<T> extends DoFn<KV<String, T>, List<T>> {
+    // State IDs (all state is automatically scoped per (key, window) by Beam).
+    private static final String BUFFERED_ELEMENTS_STATE = "buffered_elements";
+    private static final String BUFFERED_COUNT_STATE = "buffered_count";
+    private static final String BUFFERED_WEIGHT_STATE = "buffered_weight";
+
+    // Timer ID (scoped per (key, window)).
+    private static final String BUFFERING_TIMER_ID = "buffering_end";
+
+    private final BatchConfig config;
+    private final @Nullable SerializableFunction<T, Integer> elementSizeFn;
+    private final @Nullable Long maxBatchWeight;
+    private final Duration maxBatchDuration;
+
+    private transient BatchSizeEstimator estimator;
+    private transient int targetBatchSize;
+
+    // Elements currently buffered in the in-progress batch, cleared on flush.
+    @StateId(BUFFERED_ELEMENTS_STATE)
+    private final StateSpec<BagState<T>> bufferedElementsSpec;
+
+    // Number of elements currently buffered in the in-progress batch, cleared on flush.
+    @StateId(BUFFERED_COUNT_STATE)
+    private final StateSpec<ValueState<Integer>> bufferedCountSpec =
+        StateSpecs.value(VarIntCoder.of());
+
+    // Total weight of elements currently buffered in the in-progress batch, cleared on flush.
+    @StateId(BUFFERED_WEIGHT_STATE)
+    private final StateSpec<ValueState<Long>> bufferedWeightSpec =
+        StateSpecs.value(VarLongCoder.of());
+
+    // Fires after maxBatchDuration from the first buffered element to bound buffering latency.
+    @TimerId(BUFFERING_TIMER_ID)
+    private final TimerSpec bufferingTimerSpec = TimerSpecs.timer(TimeDomain.PROCESSING_TIME);
+
+    StatefulBatchingDoFn(
+        BatchConfig config,
+        @Nullable SerializableFunction<T, Integer> elementSizeFn,
+        @Nullable Long maxBatchWeight,
+        Duration maxBatchDuration,
+        Coder<T> inputCoder) {
+      this.config = config;
+      this.elementSizeFn = elementSizeFn;
+      this.maxBatchWeight = maxBatchWeight;
+      this.maxBatchDuration = maxBatchDuration;
+      this.bufferedElementsSpec = StateSpecs.bag(inputCoder);
+    }
+
+    @Setup
+    public void setup() {
+      estimator = new BatchSizeEstimator(config);
+      targetBatchSize = estimator.nextBatchSize();
+    }
+
+    private long batchSize(long count, long weight) {
+      // When maxBatchWeight is set, measure batch size by element count.
+      // Otherwise, measure by total element weight.
+      return maxBatchWeight == null ? weight : count;
+    }
+
+    private boolean exceedsLimits(long count, long weight, int targetSize) {
+      return batchSize(count, weight) > targetSize
+          || (maxBatchWeight != null && weight > maxBatchWeight);
+    }
+
+    private boolean reachesLimits(long count, long weight, int targetSize) {
+      return batchSize(count, weight) >= targetSize
+          || (maxBatchWeight != null && weight >= maxBatchWeight);
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, T> element,
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
+        OutputReceiver<List<T>> receiver) {
+      bufferedCountState.readLater();
+      bufferedWeightState.readLater();
+
+      T value = element.getValue();
+      int elementWeight = measureElementSize(elementSizeFn, value);
+
+      @Nullable Integer bufferedCount = bufferedCountState.read();
+      int count = bufferedCount == null ? 0 : bufferedCount;
+      @Nullable Long bufferedWeight = bufferedWeightState.read();
+      long weight = bufferedWeight == null ? 0L : bufferedWeight;
+
+      // Emit buffered elements first if adding this element would exceed the limits.
+      // An element that exceeds the limits on its own is emitted in a singleton batch below.
+      if (count > 0 && exceedsLimits(count + 1L, weight + elementWeight, targetBatchSize)) {
+        flushBatch(
+            bufferedElementsState,
+            bufferedCountState,
+            bufferedWeightState,
+            bufferingTimer,
+            receiver);
+        count = 0;
+        weight = 0L;
+      }
+
+      bufferedElementsState.add(value);
+      count += 1;
+      weight += elementWeight;
+      bufferedCountState.write(count);
+      bufferedWeightState.write(weight);
+
+      if (reachesLimits(count, weight, targetBatchSize)) {
+        flushBatch(
+            bufferedElementsState,
+            bufferedCountState,
+            bufferedWeightState,
+            bufferingTimer,
+            receiver);
+      } else if (count == 1) {
+        bufferingTimer.offset(maxBatchDuration).setRelative();
+      }
+    }
+
+    @OnTimer(BUFFERING_TIMER_ID)
+    public void onBufferingTimer(
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        @TimerId(BUFFERING_TIMER_ID) Timer bufferingTimer,
+        OutputReceiver<List<T>> receiver) {
+      flushBatch(
+          bufferedElementsState, bufferedCountState, bufferedWeightState, bufferingTimer, receiver);
+    }
+
+    @OnWindowExpiration
+    public void onWindowExpiration(
+        @StateId(BUFFERED_ELEMENTS_STATE) BagState<T> bufferedElementsState,
+        @StateId(BUFFERED_COUNT_STATE) ValueState<Integer> bufferedCountState,
+        @StateId(BUFFERED_WEIGHT_STATE) ValueState<Long> bufferedWeightState,
+        OutputReceiver<List<T>> receiver) {
+      flushBatch(bufferedElementsState, bufferedCountState, bufferedWeightState, null, receiver);
+    }
+
+    private void flushBatch(
+        BagState<T> bufferedElementsState,
+        ValueState<Integer> bufferedCountState,
+        ValueState<Long> bufferedWeightState,
+        @Nullable Timer bufferingTimer,
+        OutputReceiver<List<T>> receiver) {
+      List<T> batch = new ArrayList<>();
+      for (T elem : bufferedElementsState.read()) {
+        batch.add(elem);
+      }
+      if (batch.isEmpty()) {
+        return;
+      }
+      @Nullable Long bufferedWeight = bufferedWeightState.read();
+      long currentWeight = bufferedWeight == null ? 0L : bufferedWeight;
+      int recordedSize = (int) Math.min(Integer.MAX_VALUE, batchSize(batch.size(), currentWeight));
+      bufferedElementsState.clear();
+      bufferedCountState.clear();
+      bufferedWeightState.clear();
+      if (bufferingTimer != null) {
+        bufferingTimer.clear();
+      }
+      try (BatchSizeEstimator.Stopwatch sw = estimator.recordTime(recordedSize)) {
+        receiver.output(batch);
+      }
+      targetBatchSize = estimator.nextBatchSize();
+    }
+  }
+
   @Override
   public PCollection<List<T>> expand(PCollection<T> input) {
     if (maxBatchWeight != null && elementSizeFn == null) {
       throw new IllegalArgumentException("maxBatchWeight requires elementSizeFn to be set.");
     }
-    if (input.getWindowingStrategy().equals(WindowingStrategy.globalDefault())) {
+    if (maxBatchDuration != null) {
+      Coder<T> inputCoder = input.getCoder();
+      return input
+          .apply("WithSharedKey", ParDo.of(new WithSharedKey<T>()))
+          .setCoder(KvCoder.of(StringUtf8Coder.of(), inputCoder))
+          .apply(
+              "StatefulBatchElements",
+              ParDo.of(
+                  new StatefulBatchingDoFn<>(
+                      config, elementSizeFn, maxBatchWeight, maxBatchDuration, inputCoder)))
+          .setCoder(ListCoder.of(inputCoder));
+    } else if (input.getWindowingStrategy().equals(WindowingStrategy.globalDefault())) {
       return input.apply(
           ParDo.of(new GlobalWindowsBatchingDoFn<>(config, elementSizeFn, maxBatchWeight)));
     } else {
