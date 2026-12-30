@@ -102,9 +102,10 @@ final class SpillFile implements Closeable {
    */
   DataInputViewStreamWrapper newReader() throws IOException {
     checkNotClosed();
-    releaseAbandonedReaders(abandonedReaders);
     FileChannel channel = readChannel;
+    boolean reusedChannel = channel != null;
     if (channel == null) {
+      releaseAbandonedReaders(abandonedReaders);
       channel =
           FileChannel.open(writer.getChannelID().getPathFile().toPath(), StandardOpenOption.READ);
       readChannel = channel;
@@ -113,7 +114,14 @@ final class SpillFile implements Closeable {
     ActiveReader reader = new ActiveReader(stream);
     activeReaders.add(reader);
     stream.activeReader = reader;
+    if (reusedChannel) {
+      releaseAbandonedReaders(abandonedReaders);
+    }
     return new DataInputViewStreamWrapper(new BufferedInputStream(stream, SEGMENT_SIZE));
+  }
+
+  @Nullable FileChannel readChannel() {
+    return readChannel;
   }
 
   /**
