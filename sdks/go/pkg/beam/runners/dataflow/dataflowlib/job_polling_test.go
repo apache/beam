@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/auth"
+	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
 	"golang.org/x/oauth2"
 	df "google.golang.org/api/dataflow/v1b3"
 	"google.golang.org/api/googleapi"
@@ -42,16 +43,17 @@ func TestWaitForCompletion(t *testing.T) {
 		wantCalls int32
 		wantCode  int
 		wantError string
+		delays    []time.Duration
 	}{
 		{name: "done", statuses: []int{http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 1},
-		{name: "running_then_unavailable_then_done", statuses: []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_DONE", running: true, wantCalls: 3},
+		{name: "running_then_unavailable_then_done", statuses: []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_DONE", running: true, wantCalls: 3, delays: []time.Duration{30 * time.Second, time.Second}},
 		{name: "unavailable_then_done", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
 		{name: "rate_limited_then_done", statuses: []int{http.StatusTooManyRequests, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
 		{name: "connection_closed_then_done", statuses: []int{0, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
 		{name: "unauthorized", statuses: []int{http.StatusUnauthorized}, wantCalls: 1, wantCode: http.StatusUnauthorized},
 		{name: "forbidden", statuses: []int{http.StatusForbidden}, wantCalls: 1, wantCode: http.StatusForbidden},
 		{name: "not_found", statuses: []int{http.StatusNotFound}, wantCalls: 1, wantCode: http.StatusNotFound},
-		{name: "retries_exhausted", statuses: []int{http.StatusServiceUnavailable}, wantCalls: 5, wantCode: http.StatusServiceUnavailable, wantError: "may still be running"},
+		{name: "retries_exhausted", statuses: []int{http.StatusServiceUnavailable}, wantCalls: 5, wantCode: http.StatusServiceUnavailable, wantError: "may still be running", delays: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}},
 		{name: "job_failed", statuses: []int{http.StatusOK}, state: "JOB_STATE_FAILED", wantCalls: 1, wantError: "Job test-job failed"},
 		{name: "unavailable_then_job_failed", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_FAILED", wantCalls: 2, wantError: "Job test-job failed"},
 	}
@@ -90,7 +92,27 @@ func TestWaitForCompletion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = waitForCompletion(context.Background(), client, "test-project", "us-central1", "test-job", immediatePollTimer)
+			var delays []time.Duration
+			after := func(d time.Duration) <-chan time.Time {
+				delays = append(delays, d)
+				return immediatePollTimer(d)
+			}
+			err = waitForCompletion(context.Background(), client, "test-project", "us-central1", "test-job", after)
+			if test.delays != nil {
+				if len(delays) != len(test.delays) {
+					t.Fatalf("delays = %v, want %v before jitter", delays, test.delays)
+				}
+				for i, want := range test.delays {
+					// Only retries include retry-go's default jitter of up to 100 ms.
+					maxDelay := want
+					if want != 30*time.Second {
+						maxDelay += 100 * time.Millisecond
+					}
+					if delays[i] < want || delays[i] > maxDelay {
+						t.Errorf("delay %d = %v, want [%v, %v]", i, delays[i], want, maxDelay)
+					}
+				}
+			}
 			if test.wantCode != 0 {
 				var apiError *googleapi.Error
 				if !errors.As(err, &apiError) || apiError.Code != test.wantCode {
@@ -151,13 +173,75 @@ type pollingTransport func(*http.Request) (*http.Response, error)
 
 func (f pollingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestRetryPollErrorCanceled(t *testing.T) {
+	if retryPollError(context.Canceled) {
+		t.Error("canceled polling request should not be retried")
+	}
+}
+
+func TestWaitForJobResult(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      int
+		state       string
+		wantMetrics int32
+		wantError   string
+	}{
+		{"polling_failed", http.StatusForbidden, "", 0, "failed to poll job test-job"},
+		{"job_failed", http.StatusOK, "JOB_STATE_FAILED", 1, "Job test-job failed"},
+		{"job_done", http.StatusOK, "JOB_STATE_DONE", 1, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var metricsCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/metrics") {
+					metricsCalls.Add(1)
+					json.NewEncoder(w).Encode(&df.JobMetrics{})
+					return
+				}
+				w.WriteHeader(test.status)
+				json.NewEncoder(w).Encode(&df.Job{CurrentState: test.state})
+			}))
+			defer server.Close()
+			ctx := context.Background()
+			client, err := df.NewService(ctx, option.WithEndpoint(server.URL+"/"), option.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := waitForJobResult(ctx, client, &pipepb.Pipeline{}, "test-project", "us-central1", "test-job")
+			if test.wantError == "" && err != nil {
+				t.Errorf("waitForJobResult() = %v, want nil", err)
+			}
+			if test.wantError != "" && (err == nil || !strings.Contains(err.Error(), test.wantError)) {
+				t.Errorf("waitForJobResult() = %v, want %q", err, test.wantError)
+			}
+			if result.JobID() != "test-job" || metricsCalls.Load() != test.wantMetrics {
+				t.Errorf("job ID = %q, metrics requests = %d, want test-job and %d", result.JobID(), metricsCalls.Load(), test.wantMetrics)
+			}
+		})
+	}
+}
+
 func TestWaitForCompletionCancelsInFlightRequest(t *testing.T) {
+	testRequestCancellation(t, WaitForCompletion)
+}
+
+func TestGetMetricsCancelsInFlightRequest(t *testing.T) {
+	testRequestCancellation(t, func(ctx context.Context, client *df.Service, project, region, jobID string) error {
+		_, err := GetMetrics(ctx, client, project, region, jobID)
+		return err
+	})
+}
+
+func testRequestCancellation(t *testing.T, request func(context.Context, *df.Service, string, string, string) error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	transport := pollingTransport(func(r *http.Request) (*http.Response, error) {
 		cancel()
 		if !errors.Is(r.Context().Err(), context.Canceled) {
-			t.Error("poll request did not receive caller cancellation")
+			t.Error("request did not receive caller cancellation")
 		}
 		return nil, context.Canceled
 	})
@@ -165,8 +249,8 @@ func TestWaitForCompletionCancelsInFlightRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WaitForCompletion(ctx, client, "test-project", "us-central1", "test-job"); !errors.Is(err, context.Canceled) {
-		t.Errorf("WaitForCompletion() = %v, want context.Canceled", err)
+	if err := request(ctx, client, "test-project", "us-central1", "test-job"); !errors.Is(err, context.Canceled) {
+		t.Errorf("request returned %v, want context.Canceled", err)
 	}
 }
 
