@@ -23,6 +23,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -50,8 +51,11 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.RewriteDataFiles;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
@@ -359,6 +363,20 @@ public class PlanRewriteFnTest {
         assertThat(refusal.table, message, containsString(name));
       }
     }
+  }
+
+  @Test
+  public void testSnapshotWithoutSummary() {
+    Table table = createTable("no_summary", 2);
+    append(table, file("no-summary.parquet"));
+    TableOperations ops = ((HasTableOperations) table).operations();
+    // Iceberg always writes a summary, so cut it out of the metadata
+    String json =
+        TableMetadataParser.toJson(ops.current()).replaceFirst("\"summary\":\\{.*?},", "");
+    ops.commit(ops.current(), TableMetadataParser.fromJson(json));
+    assertNull(table.currentSnapshot().summary());
+
+    assertEquals(1, plan("no_summary", REWRITE_ALL).chunks.size());
   }
 
   @Test
