@@ -28,11 +28,21 @@ applyJavaNature(
   // iceberg requires Java11+ and delta lake requires Java17+
   requireJavaVersion: JavaVersion.VERSION_17
 )
+enableJavaPerformanceTesting()
+
+def aws_sdk2_version = '2.54.17'
 
 // We don't want to use the latest version for the entire beam sdk since beam Java users can override it themselves.
 // We set this for python and cross-lang since it cannot be overwritten and version 3.4.0>= is required in order to
 // take advantage of OAuth authentication with all providers.
-configurations.runtimeClasspath {
+configurations.matching {
+  it.name in [
+    'runtimeClasspath',
+    'testCompileClasspath',
+    'testRuntimeClasspath',
+    'testRuntimeMigration'
+  ]
+}.configureEach {
   // Pin kafka-clients version due to <3.4.0 missing auth callback classes.
   resolutionStrategy.force 'org.apache.kafka:kafka-clients:3.9.2'
   // force parquet-avro:1.15.2 to fix CVE-2025-46762
@@ -63,6 +73,15 @@ configurations.runtimeClasspath {
   resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
   resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
   resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
+
+  // hadoop-aws:3.4+ pulls the monolithic software.amazon.awssdk:bundle;
+  // replace it with modular AWS SDK v2 artifacts aligned with iceberg-aws-bundle.
+  exclude group: 'software.amazon.awssdk', module: 'bundle'
+  resolutionStrategy.eachDependency { details ->
+    if (details.requested.group == 'software.amazon.awssdk' && details.requested.name != 'crt') {
+      details.useVersion(aws_sdk2_version)
+    }
+  }
 }
 
 shadowJar {
@@ -96,6 +115,12 @@ dependencies {
   runtimeOnly project(":sdks:java:io:datadog")
   runtimeOnly project(":sdks:java:io:mongodb")
   runtimeOnly project(":sdks:java:io:delta")
+  // Required by hadoop-aws:3.4+ S3AFileSystem once software.amazon.awssdk:bundle is excluded
+  // (s3, sts, kms, apache-client, netty-nio-client, and auth are already provided via
+  // amazon-web-services2 and iceberg-aws-bundle).
+  runtimeOnly("software.amazon.awssdk:s3-transfer-manager:$aws_sdk2_version") {
+    exclude group: "io.netty", module: "*"
+  }
   runtimeOnly project(":sdks:java:io:splunk")
   runtimeOnly library.java.kafka_clients
   runtimeOnly library.java.slf4j_jdk14
@@ -105,6 +130,19 @@ dependencies {
   // Currently, it has a transitive dependency of `org.apache.iceberg:iceberg-aws-bundle:1.10.0`,
   // which includes a vulnerable log4j-core (2.20.0).
   runtimeOnly library.java.log4j2_core
+
+  testImplementation library.java.junit
+  testImplementation library.java.testcontainers_base
+  testImplementation library.java.testcontainers_localstack
+  // Compile-only so test execution resolves Hadoop/AWS SDK v2 strictly from runtimeOnly deps.
+  testCompileOnly library.java.hadoop_common
+  testCompileOnly library.java.hadoop_aws
+  testCompileOnly library.java.aws_java_sdk2_s3
+  testCompileOnly library.java.aws_java_sdk2_sts
+  testCompileOnly library.java.aws_java_sdk2_auth
+  testCompileOnly library.java.aws_java_sdk2_regions
+  testCompileOnly library.java.aws_java_sdk2_sdk_core
+  testCompileOnly library.java.aws_java_sdk2_apache_client
 }
 
 task runExpansionService (type: JavaExec) {
