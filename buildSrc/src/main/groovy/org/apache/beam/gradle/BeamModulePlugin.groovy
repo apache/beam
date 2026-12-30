@@ -166,9 +166,12 @@ class BeamModulePlugin implements Plugin<Project> {
 
     /**
      * If unset, no shading is performed. The jar and test jar archives are used during publishing.
-     * Otherwise the shadowJar and shadowTestJar artifacts are used during publishing.
+     * Otherwise the shadowJar is used during publishing, along with shadowTestJar when
+     * validateShadowJar is enabled (selective library shading) or the thin testJar when
+     * validateShadowJar is disabled (application fat JARs).
      *
-     * The shadowJar / shadowTestJar tasks execute the specified closure to configure themselves.
+     * The shadowJar (and shadowTestJar when enabled) tasks execute the specified closure to
+     * configure themselves.
      */
     Closure shadowClosure
 
@@ -1779,6 +1782,13 @@ class BeamModulePlugin implements Plugin<Project> {
         }
       }
 
+      // Only publish a shaded test JAR when validateShadowJar is enabled (selective library
+      // shading with relocations, e.g. :sdks:java:core). Application fat-JAR modules
+      // (validateShadowJar: false, e.g. expansion services, job servers, SQL JDBC) publish a thin
+      // testJar so -tests.jar only packages sourceSets.test.output instead of duplicating the fat
+      // runtime classpath and test dependencies.
+      boolean publishShadowTestJar = configuration.shadowClosure && configuration.validateShadowJar
+
       // Always configure the shadowJar archiveClassifier and merge service files.
       if (configuration.shadowClosure) {
         // Only set the classifer on the unshaded classes if we are shading.
@@ -1794,25 +1804,44 @@ class BeamModulePlugin implements Plugin<Project> {
           }
         } << configuration.shadowClosure)
 
-        // Always configure the shadowTestJar archiveClassifier and merge service files.
-        project.task('shadowTestJar', type: ShadowJar, {
-          group = "Shadow"
-          description = "Create a combined JAR of project and test dependencies"
-          archiveClassifier = "tests"
-          from project.sourceSets.test.output
-          configurations = [
-            project.configurations.testRuntimeMigration
-          ]
-          zip64 true
-          exclude "META-INF/INDEX.LIST"
-          exclude "META-INF/*.SF"
-          exclude "META-INF/*.DSA"
-          exclude "META-INF/*.RSA"
-        } << configuration.shadowClosure)
+        if (!publishShadowTestJar) {
+          project.tasks.register("testJar", Jar) {
+            group = "Jar"
+            description = "Create a JAR of test classes"
+            archiveClassifier = "tests"
+            from project.sourceSets.test.output
+            zip64 true
+            exclude "META-INF/INDEX.LIST"
+            exclude "META-INF/*.SF"
+            exclude "META-INF/*.DSA"
+            exclude "META-INF/*.RSA"
+          }
+        }
+
+        if (publishShadowTestJar || configuration.testShadowJar) {
+          // Always configure the shadowTestJar archiveClassifier and merge service files.
+          project.task('shadowTestJar', type: ShadowJar, {
+            group = "Shadow"
+            description = "Create a combined JAR of project and test dependencies"
+            // Avoid colliding with thin testJar's "tests" classifier when shadowTestJar is only
+            // used internally by testShadowJar on fat-JAR modules (validateShadowJar: false).
+            archiveClassifier = publishShadowTestJar ? "tests" : "shadow-tests"
+            from project.sourceSets.test.output
+            configurations = [
+              project.configurations.testRuntimeMigration
+            ]
+            zip64 true
+            exclude "META-INF/INDEX.LIST"
+            exclude "META-INF/*.SF"
+            exclude "META-INF/*.DSA"
+            exclude "META-INF/*.RSA"
+          } << configuration.shadowClosure)
+        }
 
         // Ensure that shaded jar and test-jar are part of their own configuration artifact sets
         project.artifacts.shadow project.shadowJar
-        project.artifacts.shadowTest project.shadowTestJar
+        project.artifacts.shadowTest(
+            (publishShadowTestJar || configuration.testShadowJar) ? project.shadowTestJar : project.testJar)
 
         if (configuration.testShadowJar) {
           // Use a configuration and dependency set which represents the execution classpath using shaded artifacts for tests.
@@ -2021,7 +2050,7 @@ class BeamModulePlugin implements Plugin<Project> {
         // Only build artifacts for archives if we are publishing
         if (configuration.shadowClosure) {
           project.artifacts.archives project.shadowJar
-          project.artifacts.archives project.shadowTestJar
+          project.artifacts.archives(publishShadowTestJar ? project.shadowTestJar : project.testJar)
         } else {
           project.artifacts.archives project.jar
           project.artifacts.archives project.testJar
@@ -2058,7 +2087,7 @@ class BeamModulePlugin implements Plugin<Project> {
               if (configuration.shadowClosure) {
                 artifact project.shadowJar
                 if (testExists) {
-                  artifact project.shadowTestJar
+                  artifact(publishShadowTestJar ? project.shadowTestJar : project.testJar)
                 }
               } else {
                 artifact project.jar
