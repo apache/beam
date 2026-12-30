@@ -91,6 +91,8 @@ public abstract class UnboundedSolaceWriter
 
   final UUID writerTransformUuid = UUID.randomUUID();
 
+  private transient SolaceWriteSessionsHandler.@Nullable SessionPool acquiredPool;
+
   public UnboundedSolaceWriter(
       SerializableFunction<Record, Destination> destinationFn,
       SessionServiceFactory sessionServiceFactory,
@@ -110,11 +112,35 @@ public abstract class UnboundedSolaceWriter
     this.batchToEmit = new ArrayList<>();
   }
 
+  @Setup
+  public void setup() {
+    ensurePoolAcquired();
+  }
+
+  private synchronized SolaceWriteSessionsHandler.SessionPool ensurePoolAcquired() {
+    SolaceWriteSessionsHandler.SessionPool pool = acquiredPool;
+    if (pool == null || pool.isClosed()) {
+      pool = SolaceWriteSessionsHandler.acquire(sessionServiceFactory, writerTransformUuid);
+      acquiredPool = pool;
+    }
+    return pool;
+  }
+
+  private synchronized SolaceWriteSessionsHandler.@Nullable SessionPool detachPool() {
+    SolaceWriteSessionsHandler.SessionPool pool = acquiredPool;
+    acquiredPool = null;
+    return pool;
+  }
+
   @Teardown
   public void teardown() {
-    // Do not disconnect SolaceWriteSessionsHandler here: sessions in SolaceWriteSessionsHandler are
-    // shared across all DoFn instances on the worker VM, and individual DoFn instances are torn
-    // down when bundles abort during rebalancing or when idle bundle processors are evicted.
+    // Release only this DoFn instance's claim on the shared session pool. Shared sessions stay open
+    // while sibling DoFn instances remain active on the worker and are closed once the last
+    // instance tears down (e.g. when a DirectRunner test pipeline finishes or cancels).
+    SolaceWriteSessionsHandler.SessionPool pool = detachPool();
+    if (pool != null) {
+      SolaceWriteSessionsHandler.release(pool);
+    }
     batchToEmit.clear();
     bundleResultsQueue = null;
     bundleTimestamp = null;
@@ -127,6 +153,7 @@ public abstract class UnboundedSolaceWriter
 
   @StartBundle
   public void startBundle() {
+    ensurePoolAcquired();
     // Pick a producer at random for this bundle, reuse for the whole bundle
     updateProducerIndex();
     batchToEmit.clear();
@@ -142,8 +169,8 @@ public abstract class UnboundedSolaceWriter
   }
 
   public SessionService solaceSessionServiceWithProducer() {
-    return SolaceWriteSessionsHandler.getSessionServiceWithProducer(
-        currentBundleProducerIndex, sessionServiceFactory, writerTransformUuid);
+    return ensurePoolAcquired()
+        .getOrCreateSession(currentBundleProducerIndex, sessionServiceFactory);
   }
 
   public void publishResults(
