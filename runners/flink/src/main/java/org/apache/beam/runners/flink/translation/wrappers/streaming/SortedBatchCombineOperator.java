@@ -422,21 +422,32 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
           throw new NoSuchElementException();
         }
         file.checkNotClosed();
+        Iterable<InputT> accumulator;
         try {
-          Iterable<InputT> accumulator = serializer.deserialize(inView);
-          remaining--;
-          if (remaining == 0) {
-            inView.close();
-          }
-          return accumulator;
-        } catch (IOException e) {
+          accumulator = serializer.deserialize(inView);
+        } catch (Throwable t) {
           try {
             inView.close();
-          } catch (IOException closeError) {
-            e.addSuppressed(closeError);
+          } catch (Throwable closeError) {
+            t.addSuppressed(closeError);
           }
-          throw new RuntimeException("Failed to read spilled GroupByKey record", e);
+          if (t instanceof RuntimeException) {
+            throw (RuntimeException) t;
+          }
+          if (t instanceof Error) {
+            throw (Error) t;
+          }
+          throw new RuntimeException("Failed to read spilled GroupByKey record", t);
         }
+        remaining--;
+        if (remaining == 0) {
+          try {
+            inView.close();
+          } catch (IOException e) {
+            throw new RuntimeException("Failed to close spilled GroupByKey reader", e);
+          }
+        }
+        return accumulator;
       }
     }
   }
