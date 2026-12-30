@@ -316,12 +316,12 @@ class ConfigureDockerClientTimeoutTest(unittest.TestCase):
       os.environ.pop('DOCKER_CLIENT_TIMEOUT', None)
       with mock.patch.dict(sys.modules, modules):
         for bad_default in (0, -5, float('nan'), float('inf'), float('-inf')):
-          with self.assertRaises(ValueError):
+          with self.assertRaisesRegex(ValueError, 'default_timeout'):
             utils.configure_docker_client_timeout(bad_default)
       for bad_tc in ('0', '-5', 'nan', 'inf'):
         with mock.patch.dict(os.environ, {'TC_TIMEOUT': bad_tc}):
           with mock.patch.dict(sys.modules, modules):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, 'TC_TIMEOUT'):
               utils.configure_docker_client_timeout()
 
   def test_api_client_wrapper_is_idempotent_and_preserves_explicit_timeout(
@@ -379,10 +379,13 @@ class ConfigureDockerClientTimeoutTest(unittest.TestCase):
     with mock.patch.dict(os.environ, {'DOCKER_CLIENT_TIMEOUT': '180'}):
       self.assertEqual(utils.configure_docker_client_timeout(), 180)
 
-    env_client = docker.from_env(
-        version='1.45',
-        environment={'DOCKER_HOST': 'tcp://127.0.0.1:2375'},
-        use_context=False)
+    from_env_kwargs = {
+        'version': '1.45',
+        'environment': {'DOCKER_HOST': 'tcp://127.0.0.1:2375'},
+    }
+    if hasattr(docker.DockerClient, 'from_context'):
+      from_env_kwargs['use_context'] = False
+    env_client = docker.from_env(**from_env_kwargs)
     try:
       self.assertEqual(env_client.api.timeout, 180)
     finally:

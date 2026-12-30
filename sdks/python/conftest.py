@@ -163,9 +163,10 @@ def _configure_testcontainers_timeouts():
   from testcontainers.core.config import testcontainers_config
 
   sleep_time = float(
-      os.getenv("TC_SLEEP_TIME") or os.getenv("TC_POOLING_INTERVAL") or "1")
-  timeout = float(os.getenv("TC_TIMEOUT", "120"))
-  max_tries = int(os.getenv("TC_MAX_TRIES", "0"))
+      (os.getenv("TC_SLEEP_TIME") or "").strip() or
+      (os.getenv("TC_POOLING_INTERVAL") or "").strip() or "1")
+  timeout = float((os.getenv("TC_TIMEOUT") or "").strip() or "120")
+  max_tries = int((os.getenv("TC_MAX_TRIES") or "").strip() or "0")
 
   testcontainers_config.sleep_time = sleep_time
   testcontainers_config.max_tries = max(

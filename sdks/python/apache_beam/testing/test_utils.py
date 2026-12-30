@@ -229,13 +229,17 @@ def configure_docker_client_timeout(default_timeout=None):
   else:
     if default_timeout is None:
       raw_tc = os.getenv('TC_TIMEOUT')
+      source_name = 'TC_TIMEOUT'
+      raw_value = raw_tc
       effective_default = float(raw_tc) if raw_tc and raw_tc.strip() else 120.0
     else:
+      source_name = 'default_timeout'
+      raw_value = default_timeout
       effective_default = float(default_timeout)
     if not math.isfinite(effective_default) or effective_default <= 0:
       raise ValueError(
-          'default_timeout must be a positive finite number, '
-          f'got {effective_default!r}')
+          f'{source_name} must be a positive finite number, '
+          f'got {raw_value!r}')
     docker_timeout = max(60, math.ceil(effective_default))
 
   docker.constants.DEFAULT_TIMEOUT_SECONDS = docker_timeout
@@ -248,6 +252,7 @@ def configure_docker_client_timeout(default_timeout=None):
     orig_init = api_client_cls.__init__
     sig = inspect.signature(orig_init)
     if 'timeout' in sig.parameters:
+
       @functools.wraps(orig_init)
       def _wrapped_api_client_init(self, *args, **kwargs):
         try:
