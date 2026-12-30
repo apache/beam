@@ -35,6 +35,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.Futures;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -79,6 +80,7 @@ import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.State;
 import org.apache.beam.sdk.transforms.Sum;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -1881,10 +1883,13 @@ public class TieredWindmillStateCacheTest {
   }
 
   @Test
-  public void testLruListTotalWeightDoesNotOverflowNearLongMaxValue() {
-    long maxWeight = (Long.MAX_VALUE / WindmillStateCache.MEGABYTES) * WindmillStateCache.MEGABYTES;
-    TieredWindmillStateCache cache = newCache(maxWeight, 256L);
-    long halfPlus = 5_000_000_000_000_000_000L;
+  public void testMaxWeightAndLargeCellThresholdAreCappedBelowOverflow() {
+    // Passing maxWeight above MAX_WEIGHT_BYTES (including Long.MAX_VALUE) clamps cleanly to
+    // MAX_WEIGHT_BYTES so 64-bit LruList weight tracking cannot overflow, while still evicting
+    // and shrinking accurately near the cap.
+    long maxWeight = TieredWindmillStateCache.MAX_WEIGHT_BYTES;
+    TieredWindmillStateCache cache = newCache(Long.MAX_VALUE, Long.MAX_VALUE);
+    long halfPlus = (maxWeight / 2L) + 1_000_000L;
 
     KeyEntry k1 = cache.forKey(key("k1"), 1L, 1L);
     FamilySession s1 = cache.openFamily(k1, FAM1);
@@ -1896,43 +1901,26 @@ public class TieredWindmillStateCacheTest {
     s2.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
     s2.persist(Long.MAX_VALUE);
 
-    // Without 128-bit weight tracking, 5e18 + 5e18 would wrap negative and skip eviction.
     assertTrue(k1.evicted);
     assertFalse(k2.evicted);
     assertEquals((WINDOW + 2L) + CELL + halfPlus, cache.getWeight());
 
-    // Two shrinkable 9e18 nodes near maxWeight: exact 128-bit excessWeightLocked() computes the
-    // true deficit (~8.78e18) rather than saturated Long.MAX_VALUE - maxWeight, so k1 shrinks in a
-    // single call without double-shrinking or exiting over budget.
-    TieredWindmillStateCache shrinkCache = newCache(maxWeight, 256L);
-    long nineE18 = 9_000_000_000_000_000_000L;
+    // Two shrinkable nodes near MAX_WEIGHT_BYTES shrink accurately in a single call.
+    TieredWindmillStateCache shrinkCache = newCache(Long.MAX_VALUE, 256L);
+    long nearCap = maxWeight - 10_000L;
     FakeState st1 = FakeState.plain();
-    st1.shrinkableBytes = nineE18;
+    st1.shrinkableBytes = nearCap;
     FakeState st2 = FakeState.plain();
-    st2.shrinkableBytes = nineE18;
+    st2.shrinkableBytes = nearCap;
     FamilySession sk1 = shrinkCache.openFamily(shrinkCache.forKey(key("s1"), 1L, 1L), FAM1);
-    sk1.put(GLOBAL, tag("a"), st1, nineE18);
+    sk1.put(GLOBAL, tag("a"), st1, nearCap);
     sk1.persist(Long.MAX_VALUE);
     FamilySession sk2 = shrinkCache.openFamily(shrinkCache.forKey(key("s2"), 1L, 1L), FAM1);
-    sk2.put(GLOBAL, tag("a"), st2, nineE18);
+    sk2.put(GLOBAL, tag("a"), st2, nearCap);
     sk2.persist(Long.MAX_VALUE);
     assertEquals(1, st1.shrinkCalls.get());
     assertEquals(0, st2.shrinkCalls.get());
     assertEquals(maxWeight, shrinkCache.getWeight());
-
-    // Direct Long.MAX_VALUE maxWeight also evicts properly instead of comparing saturated == max.
-    TieredWindmillStateCache exactMax = newCache(Long.MAX_VALUE, 256L);
-    KeyEntry em1 = exactMax.forKey(key("k1"), 1L, 1L);
-    FamilySession es1 = exactMax.openFamily(em1, FAM1);
-    es1.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
-    es1.persist(Long.MAX_VALUE);
-    KeyEntry em2 = exactMax.forKey(key("k2"), 1L, 1L);
-    FamilySession es2 = exactMax.openFamily(em2, FAM1);
-    es2.put(GLOBAL, tag("a"), FakeState.plain(), halfPlus);
-    es2.persist(Long.MAX_VALUE);
-    assertTrue(em1.evicted);
-    assertFalse(em2.evicted);
-    assertEquals((WINDOW + 2L) + CELL + halfPlus, exactMax.getWeight());
   }
 
   @Test
@@ -4124,6 +4112,280 @@ public class TieredWindmillStateCacheTest {
         assertEquals(1.0, tuner.shadowRounds(0) - rounds0Before, 1e-9);
       }
     }
+  }
+
+  @Test
+  public void testSmallCellGroupPayloadWeightDoesNotUnderflowAfterSaturation() {
+    KeyEntry ke = new KeyEntry(key("sat"), 1L, 1L, 0L);
+    SmallCellGroup group = new SmallCellGroup(new WindowEntry(ke, FAM1, GLOBAL.getCacheKey()));
+    FakeState s = FakeState.plain();
+    InternedByteString t1 = tag("t1");
+    InternedByteString t2 = tag("t2");
+
+    // Saturate payloadWeight to Long.MAX_VALUE, overwrite t1 down to 100, then remove t2:
+    // recomputing on saturated subtraction prevents undercount/negative payloadWeight.
+    group.put(t1, s, Long.MAX_VALUE - 500L);
+    group.put(t2, s, 1_000L);
+    assertEquals(Long.MAX_VALUE, group.payloadWeight);
+    group.put(t1, s, 100L);
+    assertEquals(1_100L, group.payloadWeight);
+    assertTrue(group.remove(t2));
+    assertEquals(100L, group.payloadWeight);
+
+    // Direct removal from saturated state also recomputes exact remaining weight.
+    group.put(t2, s, Long.MAX_VALUE - 50L);
+    assertEquals(Long.MAX_VALUE, group.payloadWeight);
+    assertTrue(group.remove(t2));
+    assertEquals(100L, group.payloadWeight);
+  }
+
+  @Test
+  public void testSmallToLargePromotionAndOversizedDropPreserveSmallGhostReadMiss() {
+    long maxWeight = 120_000L;
+    TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+    TieredCacheBonusTuner tuner = cache.tunerForTesting();
+    assertNotNull(tuner);
+    long unit = tuner.sampleUnit();
+
+    // Find 3 sampled keys (cut < 100B).
+    WindmillComputationKey[] keys = new WindmillComputationKey[3];
+    KeyEntry[] entries = new KeyEntry[3];
+    int found = 0;
+    for (int c = 0; found < 3 && c < 20_000; c++) {
+      WindmillComputationKey cand = key("promGhost-" + c);
+      KeyEntry ke = cache.forKey(cand, 1L, 1L);
+      long wh = TieredCachePolicy.windowHash(ke.keyHash, FAM1, GLOBAL.getCacheKey());
+      if (tuner.cutFor(wh) < 100L) {
+        keys[found] = cand;
+        entries[found] = ke;
+        found++;
+      } else {
+        cache.invalidate(cand);
+      }
+    }
+    assertEquals(3, found);
+
+    // Pin all 3 keys in the real cache so shadows[0] evicts their SmallCellGroups to ghosts.
+    FamilySession[] pins = new FamilySession[3];
+    FakeState soleCell = FakeState.reporting(ReadIndication.NOT_READ);
+    FakeState migCell = FakeState.reporting(ReadIndication.NOT_READ);
+    FakeState sibCell = FakeState.reporting(ReadIndication.NOT_READ);
+    FakeState overCell = FakeState.reporting(ReadIndication.NOT_READ);
+    for (int i = 0; i < 3; i++) {
+      pins[i] = cache.openFamily(entries[i], FAM2);
+    }
+    FamilySession s0 = cache.openFamily(entries[0], FAM1);
+    s0.put(GLOBAL, tag("c"), soleCell, 100L);
+    s0.persist(Long.MAX_VALUE);
+
+    FamilySession s1 = cache.openFamily(entries[1], FAM1);
+    s1.put(GLOBAL, tag("mig"), migCell, 100L);
+    s1.put(GLOBAL, tag("sib"), sibCell, 100L);
+    s1.persist(Long.MAX_VALUE);
+
+    FamilySession s2 = cache.openFamily(entries[2], FAM1);
+    s2.put(GLOBAL, tag("ov"), overCell, 100L);
+    s2.persist(Long.MAX_VALUE);
+
+    for (int i = 0; i < 60; i++) {
+      writeCell(cache, "pgChurn-" + i, FakeState.reporting(ReadIndication.NOT_READ), unit);
+    }
+    assertEquals(0.0, tuner.shadowRounds(0), 1e-9);
+
+    // 1. Sole cell read and promoted to LargeNode: shadows[0] counts the small-group ghost miss.
+    double before = tuner.shadowRounds(0);
+    soleCell.readIndication = ReadIndication.READ;
+    FamilySession p0 = cache.openFamily(entries[0], FAM1);
+    p0.put(GLOBAL, tag("c"), soleCell, 1_000L);
+    p0.persist(Long.MAX_VALUE);
+    assertTrue(
+        "Sole small-to-large promotion must count ghost read miss", tuner.shadowRounds(0) > before);
+
+    // 2. Multi-cell group: migCell read and promoted while sibCell stays untouched. shadows[0]
+    // counts migCell's ghost miss, while sibCell's group stays unproven in real cache and still a
+    // ghost in shadows[0].
+    before = tuner.shadowRounds(0);
+    migCell.readIndication = ReadIndication.READ;
+    FamilySession p1 = cache.openFamily(entries[1], FAM1);
+    p1.put(GLOBAL, tag("mig"), migCell, 1_000L);
+    p1.persist(Long.MAX_VALUE);
+    double afterMig = tuner.shadowRounds(0);
+    assertTrue(
+        "Surviving-group small-to-large promotion must count ghost read miss", afterMig > before);
+    assertFalse("Untouched sibling group must remain unproven", smallGroup(entries[1]).proven);
+
+    // Later reading untouched sibCell still hits the ghost in shadows[0].
+    sibCell.readIndication = ReadIndication.READ;
+    FamilySession p1Sib = cache.openFamily(entries[1], FAM1);
+    p1Sib.put(GLOBAL, tag("sib"), sibCell, 100L);
+    p1Sib.persist(Long.MAX_VALUE);
+    assertTrue(
+        "Untouched sibling must remain a ghost until read", tuner.shadowRounds(0) > afterMig);
+
+    // 3. Small cell read and rejected as oversized: shadows[0] still counts the ghost miss.
+    before = tuner.shadowRounds(0);
+    overCell.readIndication = ReadIndication.READ;
+    FamilySession p2 = cache.openFamily(entries[2], FAM1);
+    p2.put(GLOBAL, tag("ov"), overCell, maxWeight + 1_000L);
+    p2.persist(Long.MAX_VALUE);
+    assertTrue(
+        "Oversized drop of read small cell must count ghost read miss",
+        tuner.shadowRounds(0) > before);
+
+    for (FamilySession pin : pins) {
+      pin.persist(Long.MAX_VALUE);
+    }
+  }
+
+  @Test
+  public void testSiblingLargeWeightsRefreshedInTunerOnWindowCompositionChange() {
+    long maxWeight = 120_000L;
+    TieredWindmillStateCache cache = new TieredWindmillStateCache(maxWeight, 256L, 0, -1L, 4);
+    TieredCacheBonusTuner tuner = cache.tunerForTesting();
+    assertNotNull(tuner);
+    long unit = tuner.sampleUnit();
+
+    // Start with a large-only window holding l1 (held = unit + CELL + keyOverhead).
+    WindmillComputationKey ck = key("compRefresh");
+    KeyEntry ke = cache.forKey(ck, 1L, 1L);
+    FamilySession pin = cache.openFamily(ke, FAM2);
+    FakeState l1 = FakeState.reporting(ReadIndication.NOT_READ);
+    FamilySession s1 = cache.openFamily(ke, FAM1);
+    s1.put(GLOBAL, tag("l1"), l1, unit);
+    s1.persist(Long.MAX_VALUE);
+
+    // Add a small cell to the same window: l1's shadow weight must drop keyOverhead() immediately
+    // so shadow0 does not double-count keyOverhead() across SmallCellGroup and l1.
+    FamilySession s2 = cache.openFamily(ke, FAM1);
+    s2.put(GLOBAL, tag("sm"), FakeState.reporting(ReadIndication.NOT_READ), 50L);
+    s2.persist(Long.MAX_VALUE);
+
+    // Churn until shadow0 evicts l1 to a ghost (while real cache keeps ke pinned), then read l1:
+    // shadow0Bytes must equal unit + CELL (without keyOverhead()).
+    for (int i = 0; i < 60; i++) {
+      writeCell(cache, "refChurn-" + i, FakeState.reporting(ReadIndication.NOT_READ), unit);
+    }
+    l1.readIndication = ReadIndication.READ;
+    FamilySession s3 = cache.openFamily(ke, FAM1);
+    s3.put(GLOBAL, tag("l1"), l1, unit);
+    s3.persist(Long.MAX_VALUE);
+    assertEquals((double) (unit + CELL), tuner.shadowBytes(0), 1e-6);
+    pin.persist(Long.MAX_VALUE);
+  }
+
+  @Test
+  public void testWindmillMultimapAndWatermarkHoldReadIndication() throws Exception {
+    // 1. WindmillMultimap read indication across cached hits, fetches, writes, and clears.
+    InternedByteString mmKey =
+        WindmillTagEncodingV1.instance()
+            .stateTag(GLOBAL, StateTags.multimap("mm", StringUtf8Coder.of(), StringUtf8Coder.of()));
+    WindmillStateReader reader = mock(WindmillStateReader.class);
+    WindmillMultimap<String, String> mm =
+        new WindmillMultimap<>(
+            GLOBAL, mmKey, FAM1, StringUtf8Coder.of(), StringUtf8Coder.of(), true);
+    mm.initializeForWorkItem(reader, () -> null);
+
+    // Put-only is NOT_READ.
+    mm.put("k1", "v1");
+    assertEquals(ReadIndication.NOT_READ, mm.consumeReadIndication());
+    mm.persistDirectly(mock(WindmillStateCache.ForKeyAndFamily.class));
+
+    // Cached get / containsKey / isEmpty / keys / entries all report READ.
+    assertEquals(Collections.singletonList("v1"), Lists.newArrayList(mm.get("k1").read()));
+    assertEquals(ReadIndication.READ, mm.consumeReadIndication());
+    assertTrue(mm.containsKey("k1").read());
+    assertEquals(ReadIndication.READ, mm.consumeReadIndication());
+    assertFalse(mm.isEmpty().read());
+    assertEquals(ReadIndication.READ, mm.consumeReadIndication());
+    assertEquals(Collections.singletonList("k1"), Lists.newArrayList(mm.keys().read()));
+    assertEquals(ReadIndication.READ, mm.consumeReadIndication());
+    assertEquals(1, Iterables.size(mm.entries().read()));
+    assertEquals(ReadIndication.READ, mm.consumeReadIndication());
+
+    // Local remove(k1) followed by get(k1).read() never needed prior contents -> NOT_READ.
+    mm.remove("k1");
+    assertTrue(Iterables.isEmpty(mm.get("k1").read()));
+    assertEquals(ReadIndication.NOT_READ, mm.consumeReadIndication());
+    mm.persistDirectly(mock(WindmillStateCache.ForKeyAndFamily.class));
+
+    // User clear() followed by reads -> NOT_READ.
+    mm.clear();
+    assertTrue(Iterables.isEmpty(mm.keys().read()));
+    assertTrue(Iterables.isEmpty(mm.entries().read()));
+    assertEquals(ReadIndication.NOT_READ, mm.consumeReadIndication());
+    mm.persistDirectly(mock(WindmillStateCache.ForKeyAndFamily.class));
+
+    // Uncached fetch returning non-empty values -> READ_FETCHED.
+    when(reader.multimapFetchSingleEntryFuture(any(), eq(mmKey.byteString()), eq(FAM1), any()))
+        .thenReturn(
+            Futures.immediateFuture(new WeightedList<>(4L, Collections.singletonList("v2"))));
+    WindmillMultimap<String, String> uncachedMm =
+        new WindmillMultimap<>(
+            GLOBAL, mmKey, FAM1, StringUtf8Coder.of(), StringUtf8Coder.of(), false);
+    uncachedMm.initializeForWorkItem(reader, () -> null);
+    assertEquals(Collections.singletonList("v2"), Lists.newArrayList(uncachedMm.get("k2").read()));
+    assertEquals(ReadIndication.READ_FETCHED, uncachedMm.consumeReadIndication());
+
+    // Small WindmillMultimap read across two work items promotes to SMALL_PROVEN in the cache.
+    TieredWindmillStateCache cache = newCache(100_000L, 4_096L);
+    KeyEntry mmKe = cache.forKey(key("mmProven"), 1L, 1L);
+    FamilySession mmS1 = cache.openFamily(mmKe, FAM1);
+    mm.put("k3", "v3");
+    mm.persistDirectly(forwardPutsTo(mmS1, -1L));
+    mmS1.persist(Long.MAX_VALUE);
+    assertEquals(Tier.SMALL_NEW, smallGroup(mmKe).linkedTier);
+
+    FamilySession mmS2 = cache.openFamily(cache.forKey(key("mmProven"), 1L, 2L), FAM1);
+    assertEquals(Collections.singletonList("v3"), Lists.newArrayList(mm.get("k3").read()));
+    mm.persistDirectly(forwardPutsTo(mmS2, -1L));
+    mmS2.persist(Long.MAX_VALUE);
+    assertTrue(smallGroup(mmKe).proven);
+    assertEquals(Tier.SMALL_PROVEN_0, smallGroup(mmKe).linkedTier);
+
+    // 2. WindmillWatermarkHold read indication across cached hits, fetches, clears, and LATEST.
+    InternedByteString holdKey =
+        WindmillTagEncodingV1.instance()
+            .stateTag(GLOBAL, StateTags.watermarkStateInternal("wh", TimestampCombiner.EARLIEST));
+    WindmillWatermarkHold hold =
+        new WindmillWatermarkHold(GLOBAL, holdKey, FAM1, TimestampCombiner.EARLIEST, true);
+    hold.initializeForWorkItem(reader, () -> null);
+    hold.add(new Instant(1000L));
+    assertEquals(ReadIndication.NOT_READ, hold.consumeReadIndication());
+    KeyEntry whKe = cache.forKey(key("whProven"), 1L, 1L);
+    FamilySession whS1 = cache.openFamily(whKe, FAM1);
+    hold.persist(forwardPutsTo(whS1, -1L)).get();
+    whS1.persist(Long.MAX_VALUE);
+    assertEquals(Tier.SMALL_NEW, smallGroup(whKe).linkedTier);
+
+    // Read-only persist on cached hold reports READ and promotes SmallCellGroup to proven.
+    assertEquals(new Instant(1000L), hold.read());
+    FamilySession whS2 = cache.openFamily(cache.forKey(key("whProven"), 1L, 2L), FAM1);
+    hold.persist(forwardPutsTo(whS2, -1L)).get();
+    whS2.persist(Long.MAX_VALUE);
+    assertTrue(smallGroup(whKe).proven);
+    assertEquals(Tier.SMALL_PROVEN_0, smallGroup(whKe).linkedTier);
+
+    // Clear then read reports NOT_READ.
+    hold.clear();
+    assertNull(hold.read());
+    assertEquals(ReadIndication.NOT_READ, hold.consumeReadIndication());
+
+    // Uncached fetch returning a hold reports READ_FETCHED.
+    when(reader.watermarkFuture(eq(holdKey.byteString()), eq(FAM1)))
+        .thenReturn(Futures.immediateFuture(new Instant(2000L)));
+    WindmillWatermarkHold uncachedHold =
+        new WindmillWatermarkHold(GLOBAL, holdKey, FAM1, TimestampCombiner.LATEST, false);
+    uncachedHold.initializeForWorkItem(reader, () -> null);
+    assertEquals(new Instant(2000L), uncachedHold.read());
+    assertEquals(ReadIndication.READ_FETCHED, uncachedHold.consumeReadIndication());
+
+    // TimestampCombiner.LATEST add() on uncached hold fetches during persist() -> READ_FETCHED.
+    WindmillWatermarkHold latestHold =
+        new WindmillWatermarkHold(GLOBAL, holdKey, FAM1, TimestampCombiner.LATEST, false);
+    latestHold.initializeForWorkItem(reader, () -> null);
+    latestHold.add(new Instant(3000L));
+    latestHold.persist(mock(WindmillStateCache.ForKeyAndFamily.class)).get();
+    assertEquals(ReadIndication.READ_FETCHED, latestHold.consumeReadIndication());
   }
 
   private static KeyEntry writeCell(

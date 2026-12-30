@@ -738,24 +738,23 @@ public class TieredCacheBonusTunerTest {
   @Test
   public void testFlushedBagIsAFetchOnlyForAShadowThatHadEvictedIt() {
     // A bag that is read and cleared stops being a large cell and joins its window's small-cell
-    // group. The cache reports that as the removal of the large cell followed by an access to the
-    // group, both with the bag's read indication. The windows used here have a cut of zero, so
-    // that their groups are tracked however small they are.
+    // group. The cache removes the large cell first; when removeLarge reports that at least one
+    // shadow tracked the large cell, the cache strips the demoted cell's read from the subsequent
+    // accessGroup call (passing NOT_READ). The windows used here have a cut of zero, so that their
+    // groups are tracked however small they are.
     long window = 5L;
-    long otherWindow = 6L;
     long groupHeld = 300L;
     long groupReadBytes = 10L;
 
     // A shadow that still holds the bag did not have to fetch it, even if the cache did.
     Harness live = new Harness(SMALL_BUDGET, 0L);
     assertEquals(0L, live.tuner.cutFor(window));
-    assertEquals(0L, live.tuner.cutFor(otherWindow));
     double groupScale = live.unit / (double) groupHeld;
     live.tuner.beginWorkItem();
     live.tuner.accessLarge(window, 0, 2L * live.unit, NOT_READ, true);
     live.tuner.beginWorkItem();
-    live.tuner.removeLarge(window, 0, READ_FETCHED);
-    live.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, true);
+    assertTrue(live.tuner.removeLarge(window, 0, READ_FETCHED));
+    live.tuner.accessGroup(window, groupHeld, 0L, NOT_READ, true);
     live.assertFetched(0.0, 0.0);
     // The bag is gone from the shadow, and the group is in it.
     assertEquals(1, live.tuner.shadowNodeCount(0));
@@ -767,44 +766,21 @@ public class TieredCacheBonusTunerTest {
     evicted.tuner.accessLarge(window, 0, 2L * evicted.unit, NOT_READ, true);
     evicted.flush();
     evicted.tuner.beginWorkItem();
-    evicted.tuner.removeLarge(window, 0, READ_FETCHED);
-    evicted.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, true);
+    assertTrue(evicted.tuner.removeLarge(window, 0, READ_FETCHED));
+    evicted.tuner.accessGroup(window, groupHeld, 0L, NOT_READ, true);
     evicted.assertFetched(1.0, 2.0);
     // The cache fetched the bag as well, so the round is not held against the shadow.
     assertEquals(0L, unconfirmedRounds(evicted.tuner));
 
-    // A shadow that does not know the bag, because it was never sampled or has been forgotten,
-    // takes the cache's word for it: the cache fetched what is now in the group, and so would a
-    // cache that never held it.
+    // When no shadow knows the bag (never sampled or forgotten by every shadow), removeLarge
+    // returns false and the cache forwards READ_FETCHED to accessGroup.
     Harness unknown = new Harness(SMALL_BUDGET, 0L);
     unknown.tuner.beginWorkItem();
-    unknown.tuner.removeLarge(window, 0, READ_FETCHED);
+    assertFalse(unknown.tuner.removeLarge(window, 0, READ_FETCHED));
     unknown.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, true);
     for (int k = 0; k < LEVELS.length; k++) {
       assertEquals(groupScale, unknown.tuner.shadowRounds(k), EXACT);
       assertEquals(groupReadBytes * groupScale, unknown.tuner.shadowBytes(k), EXACT);
-    }
-
-    // Only the group access that follows the removal at once is taken to be about the same
-    // fetch: not one for another window, and not one in a later work item.
-    Harness otherGroup = new Harness(SMALL_BUDGET, 0L);
-    otherGroup.tuner.beginWorkItem();
-    otherGroup.tuner.accessLarge(window, 0, 2L * otherGroup.unit, NOT_READ, true);
-    otherGroup.tuner.beginWorkItem();
-    otherGroup.tuner.removeLarge(window, 0, READ_FETCHED);
-    otherGroup.tuner.accessGroup(otherWindow, groupHeld, groupReadBytes, READ_FETCHED, true);
-    Harness laterWorkItem = new Harness(SMALL_BUDGET, 0L);
-    laterWorkItem.tuner.beginWorkItem();
-    laterWorkItem.tuner.accessLarge(window, 0, 2L * laterWorkItem.unit, NOT_READ, true);
-    laterWorkItem.tuner.beginWorkItem();
-    laterWorkItem.tuner.removeLarge(window, 0, READ_FETCHED);
-    laterWorkItem.tuner.beginWorkItem();
-    laterWorkItem.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, true);
-    for (Harness h : new Harness[] {otherGroup, laterWorkItem}) {
-      for (int k = 0; k < LEVELS.length; k++) {
-        assertEquals(groupScale, h.tuner.shadowRounds(k), EXACT);
-        assertEquals(groupReadBytes * groupScale, h.tuner.shadowBytes(k), EXACT);
-      }
     }
   }
 
@@ -1853,11 +1829,11 @@ public class TieredCacheBonusTunerTest {
       double roundsBefore = h.tuner.shadowRounds(0);
       double bytesBefore = h.tuner.shadowBytes(0);
 
-      // Flush large cell into the small group: shadows[0] still holds the large cell so it must
-      // add 0 rounds and 0 bytes (NOT a phantom scaled miss against the ghost SmallCellGroup!).
+      // Flush large cell into the small group: removeLarge handles the large cell (0 rounds in
+      // shadows[0] since live) and the cache strips its read from accessGroup (NOT_READ).
       h.tuner.beginWorkItem();
-      h.tuner.removeLarge(window, 0, flushRead, true);
-      h.tuner.accessGroup(window, groupHeld, groupReadBytes, flushRead, true);
+      assertTrue(h.tuner.removeLarge(window, 0, flushRead));
+      h.tuner.accessGroup(window, groupHeld, 0L, NOT_READ, true);
       assertEquals(
           "flushRead=" + flushRead + " must not charge phantom small-group miss",
           0.0,
@@ -1881,8 +1857,8 @@ public class TieredCacheBonusTunerTest {
       double ghostRoundsBefore = bothGhost.tuner.shadowRounds(0);
       double ghostBytesBefore = bothGhost.tuner.shadowBytes(0);
       bothGhost.tuner.beginWorkItem();
-      bothGhost.tuner.removeLarge(window, 0, flushRead, true);
-      bothGhost.tuner.accessGroup(window, groupHeld, groupReadBytes, flushRead, true);
+      assertTrue(bothGhost.tuner.removeLarge(window, 0, flushRead));
+      bothGhost.tuner.accessGroup(window, groupHeld, 0L, NOT_READ, true);
       assertEquals(
           "flushRead=" + flushRead + " should charge only the evicted large cell round",
           1.0,
@@ -1895,8 +1871,8 @@ public class TieredCacheBonusTunerTest {
           EXACT * bothGhost.unit);
     }
 
-    // Oversized drop (demotedToGroup == false) with READ_FETCHED counts fetchedWorkItems and does
-    // NOT suppress a sibling small group's READ_FETCHED in the same window.
+    // Oversized drop with READ_FETCHED counts fetchedWorkItems and does NOT suppress a sibling
+    // small group's READ_FETCHED in the same window.
     Harness drop = new Harness(SMALL_BUDGET, 0L);
     long unsampledWindow = 0L;
     for (long i = 1; i < 10_000L; i++) {
@@ -1907,13 +1883,13 @@ public class TieredCacheBonusTunerTest {
       }
     }
     drop.tuner.beginWorkItem();
-    drop.tuner.removeLarge(unsampledWindow, 0, READ_FETCHED, false);
+    drop.tuner.removeLarge(unsampledWindow, 0, READ_FETCHED);
     drop.tuner.beginWorkItem();
     assertEquals(1L, fetchedWorkItems(drop.tuner));
 
     drop.tuner.accessLarge(window, 0, 2L * drop.unit, NOT_READ, false);
     drop.tuner.beginWorkItem();
-    drop.tuner.removeLarge(window, 0, READ_FETCHED, false);
+    drop.tuner.removeLarge(window, 0, READ_FETCHED);
     drop.tuner.accessGroup(window, groupHeld, groupReadBytes, READ_FETCHED, false);
     double groupScale = drop.unit / (double) groupHeld;
     assertEquals(groupScale, drop.tuner.shadowRounds(0), EXACT);
@@ -2184,7 +2160,6 @@ public class TieredCacheBonusTunerTest {
     long w1 = 5L;
     long w2 = 6L;
     long groupHeld = 300L;
-    long groupReadBytes = 10L;
     Harness h = new Harness(SMALL_BUDGET, 0L);
     assertEquals(0L, h.tuner.cutFor(w1));
     assertEquals(0L, h.tuner.cutFor(w2));
@@ -2201,12 +2176,13 @@ public class TieredCacheBonusTunerTest {
     double bytesBefore = h.tuner.shadowBytes(0);
 
     // One work item batches BOTH removeLarge calls before BOTH accessGroup calls (matching
-    // TieredWindmillStateCache.persistDirty()). Neither window may charge a phantom group miss.
+    // TieredWindmillStateCache.persistDirty(), which passes NOT_READ once removeLarge returns
+    // true). Neither window may charge a phantom group miss.
     h.tuner.beginWorkItem();
-    h.tuner.removeLarge(w1, 0, READ_FETCHED, true);
-    h.tuner.removeLarge(w2, 0, READ_FETCHED, true);
-    h.tuner.accessGroup(w1, groupHeld, groupReadBytes, READ_FETCHED, true);
-    h.tuner.accessGroup(w2, groupHeld, groupReadBytes, READ_FETCHED, true);
+    assertTrue(h.tuner.removeLarge(w1, 0, READ_FETCHED));
+    assertTrue(h.tuner.removeLarge(w2, 0, READ_FETCHED));
+    h.tuner.accessGroup(w1, groupHeld, 0L, NOT_READ, true);
+    h.tuner.accessGroup(w2, groupHeld, 0L, NOT_READ, true);
     assertEquals(0.0, h.tuner.shadowRounds(0) - roundsBefore, EXACT);
     assertEquals(0.0, h.tuner.shadowBytes(0) - bytesBefore, EXACT);
   }
@@ -2366,16 +2342,72 @@ public class TieredCacheBonusTunerTest {
 
   @Test
   public void testAsymmetricGhostTrimmedLargeDemotionChargesLargeScaleNotSmallGroupScale() {
-    for (boolean demotedToGroup : new boolean[] {false, true}) {
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    // Seed half the shadow budget with tiny proven small groups (cut < 200B, 32x multiplier in
+    // shadows[TOP], 1x in shadows[0]) so shadows[TOP] evicts large cells much earlier than
+    // shadows[0].
+    int smallCount = (int) (h.budgetUnits / 2L);
+    long smallHeld = 200L;
+    int seeded = 0;
+    for (long i = 1; seeded < smallCount && i < 1_000_000L; i++) {
+      long w = TieredCachePolicy.mix64(9_000_000L + i);
+      if (h.tuner.cutFor(w) < smallHeld) {
+        h.tuner.beginWorkItem();
+        h.tuner.accessGroup(w, smallHeld, smallHeld, READ_FETCHED, false, false);
+        seeded++;
+      }
+    }
+    assertEquals(smallCount, seeded);
+
+    // Write target large cell (cut == 0 so a demoted 200B group would also be sampled with a
+    // huge scaleFor(200) multiplier if READ_FETCHED leaked to it).
+    long target = 5L;
+    assertEquals(0L, h.tuner.cutFor(target));
+    h.tuner.beginWorkItem();
+    h.tuner.accessLarge(target, 0, h.unit, NOT_READ, false);
+    h.tuner.evictedLarge(target, 0);
+
+    // Churn evicted large cells until shadows[TOP] has evicted target AND trimmed its ghost
+    // from ghostsGone while shadows[0] still tracks target.
+    int churn = 0;
+    while (h.tuner.shadowTracksLarge(TOP, target, 0)) {
+      assertTrue("shadows[TOP] never trimmed target ghost", churn < 500);
+      long w = h.newWindow();
+      h.tuner.beginWorkItem();
+      h.tuner.accessLarge(w, 0, h.unit, NOT_READ, false);
+      h.tuner.evictedLarge(w, 0);
+      churn++;
+    }
+    assertTrue(
+        "Expected shadows[0] to still track target while shadows[TOP] trimmed its ghost",
+        h.tuner.shadowTracksLarge(0, target, 0));
+
+    double topRoundsBefore = h.tuner.shadowRounds(TOP);
+    double topBytesBefore = h.tuner.shadowBytes(TOP);
+    double smallScale = h.unit / (double) smallHeld;
+    assertTrue("smallScale=" + smallScale, smallScale > 4.0);
+
+    // Demote target into its small group with READ_FETCHED: removeLarge returns true and charges
+    // shadows[TOP] 1.0 round (large cell scale) and 1.0 * unit bytes, never inflating to
+    // smallScale.
+    h.tuner.beginWorkItem();
+    assertTrue(h.tuner.removeLarge(target, 0, READ_FETCHED));
+    h.tuner.accessGroup(target, smallHeld, 0L, NOT_READ, true, false);
+    assertEquals(1.0, h.tuner.shadowRounds(TOP) - topRoundsBefore, EXACT);
+    assertEquals((double) h.unit, h.tuner.shadowBytes(TOP) - topBytesBefore, EXACT);
+  }
+
+  @Test
+  public void testUnsampledShrinkAndAppendOnlyDropGhostsSymmetricallyWithLiveNodes() {
+    for (boolean viaUpdateWeight : new boolean[] {true, false}) {
       Harness h = new Harness(SMALL_BUDGET, 0L);
-      // Seed half the shadow budget with tiny proven small groups (cut < 200B, 32x multiplier in
-      // shadows[TOP], 1x in shadows[0]) so shadows[TOP] evicts large cells much earlier than
-      // shadows[0].
+      // Seed half the budget with proven small groups so shadows[TOP] evicts a large cell to a
+      // ghost while shadows[0] keeps it live.
       int smallCount = (int) (h.budgetUnits / 2L);
       long smallHeld = 200L;
       int seeded = 0;
       for (long i = 1; seeded < smallCount && i < 1_000_000L; i++) {
-        long w = TieredCachePolicy.mix64(9_000_000L + i);
+        long w = TieredCachePolicy.mix64(11_000_000L + i);
         if (h.tuner.cutFor(w) < smallHeld) {
           h.tuner.beginWorkItem();
           h.tuner.accessGroup(w, smallHeld, smallHeld, READ_FETCHED, false, false);
@@ -2384,59 +2416,94 @@ public class TieredCacheBonusTunerTest {
       }
       assertEquals(smallCount, seeded);
 
-      // Write target large cell (cut == 0 so a demoted 200B group would also be sampled with a
-      // huge scaleFor(200) multiplier if READ_FETCHED leaked to it).
-      long target = 5L;
-      assertEquals(0L, h.tuner.cutFor(target));
-      h.tuner.beginWorkItem();
-      h.tuner.accessLarge(target, 0, h.unit, NOT_READ, false);
-      h.tuner.evictedLarge(target, 0);
-
-      // Churn evicted large cells until shadows[TOP] has evicted target AND trimmed its ghost
-      // from ghostsGone while shadows[0] still tracks target.
-      int churn = 0;
-      while (h.tuner.shadowTracksLarge(TOP, target, 0)) {
-        assertTrue("shadows[TOP] never trimmed target ghost", churn < 500);
-        long w = h.newWindow();
-        h.tuner.beginWorkItem();
-        h.tuner.accessLarge(w, 0, h.unit, NOT_READ, false);
-        h.tuner.evictedLarge(w, 0);
-        churn++;
+      // Find a window with cut near 0.5 * unit so initialHeld > cut and shrunkHeld <= cut.
+      long target = 0L;
+      long cut = 0L;
+      for (long i = 1; i < 100_000L; i++) {
+        long cand = TieredCachePolicy.mix64(13_000_000L + i);
+        long c = h.tuner.cutFor(cand);
+        if (c >= h.unit / 3L && c <= (2L * h.unit) / 3L) {
+          target = cand;
+          cut = c;
+          break;
+        }
       }
-      assertTrue(
-          "Expected shadows[0] to still track target while shadows[TOP] trimmed its ghost",
-          h.tuner.shadowTracksLarge(0, target, 0));
+      assertTrue("cut=" + cut, cut > 0L);
 
-      double topRoundsBefore = h.tuner.shadowRounds(TOP);
-      double topBytesBefore = h.tuner.shadowBytes(TOP);
-      double smallScale = h.unit / (double) smallHeld;
-      assertTrue("smallScale=" + smallScale, smallScale > 4.0);
-
-      // Demote target into its small group with READ_FETCHED:
-      // - removeLarge returns true and charges shadows[TOP] 1.0 round (large cell scale) and
-      //   1.0 * unit bytes, never inflating to smallScale.
-      // - If demotedToGroup is false (cache strips the demoted read), accessGroup passes NOT_READ;
-      //   if demotedToGroup is true (direct caller passes READ_FETCHED), accountTrimmedLargeRemoval
-      //   marks largeReadAccounted so accessGroup still does not charge smallScale.
       h.tuner.beginWorkItem();
-      assertTrue(h.tuner.removeLarge(target, 0, READ_FETCHED, demotedToGroup));
-      h.tuner.accessGroup(
-          target,
-          smallHeld,
-          demotedToGroup ? 10L : 0L,
-          demotedToGroup ? READ_FETCHED : NOT_READ,
-          true,
-          false);
-      assertEquals(
-          "demotedToGroup=" + demotedToGroup,
-          1.0,
-          h.tuner.shadowRounds(TOP) - topRoundsBefore,
-          EXACT);
-      assertEquals(
-          "demotedToGroup=" + demotedToGroup,
-          (double) h.unit,
-          h.tuner.shadowBytes(TOP) - topBytesBefore,
-          EXACT);
+      h.tuner.accessLarge(target, 0, cut + 100L, NOT_READ, false);
+      // Churn enough large cells that shadows[TOP] evicts target to a ghost while shadows[0]
+      // keeps target live (shadows[0] evicts the older small groups first).
+      for (int i = 0; i < smallCount; i++) {
+        h.writeNewLarge();
+      }
+      assertTrue(h.tuner.shadowTracksLarge(0, target, 0));
+      assertTrue(h.tuner.shadowTracksLarge(TOP, target, 0));
+
+      // Shrink below cut via either updateLargeWeight or appendOnly accessLarge: both live
+      // (shadows[0]) and ghost (shadows[TOP]) must drop symmetrically so removeLarge does not
+      // misclassify shadows[0]'s !sampled drop as a trimmed ghost miss.
+      h.tuner.beginWorkItem();
+      if (viaUpdateWeight) {
+        h.tuner.updateLargeWeight(target, 0, cut);
+      } else {
+        h.tuner.accessLarge(target, 0, cut, NOT_READ, true);
+      }
+      assertFalse("viaUpdateWeight=" + viaUpdateWeight, h.tuner.shadowTracksLarge(0, target, 0));
+      assertFalse("viaUpdateWeight=" + viaUpdateWeight, h.tuner.shadowTracksLarge(TOP, target, 0));
+
+      double rounds0Before = h.tuner.shadowRounds(0);
+      h.tuner.beginWorkItem();
+      assertFalse(h.tuner.removeLarge(target, 0, READ));
+      assertEquals(0.0, h.tuner.shadowRounds(0) - rounds0Before, EXACT);
     }
+  }
+
+  @Test
+  public void testSmallGroupGhostReadMissPreservedOnRemovalAndSurvivingMigration() {
+    Harness h = new Harness(SMALL_BUDGET, 0L);
+    long wRemove = 5L;
+    long wSurvive = 6L;
+    assertEquals(0L, h.tuner.cutFor(wRemove));
+    assertEquals(0L, h.tuner.cutFor(wSurvive));
+    long groupHeld = 400L;
+    double scale = h.unit / (double) groupHeld;
+
+    // Seed two proven small groups, then churn enough large cells that shadows[0] evicts both to
+    // ghosts while shadows[TOP] keeps both live.
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(wRemove, groupHeld, 0L, READ_FETCHED, false);
+    h.tuner.accessGroup(wSurvive, groupHeld, 0L, READ_FETCHED, false);
+    for (long i = 0; i < h.budgetUnits + 2L; i++) {
+      h.writeNewLarge();
+    }
+    double rounds0Before = h.tuner.shadowRounds(0);
+    double bytes0Before = h.tuner.shadowBytes(0);
+    double roundsTopBefore = h.tuner.shadowRounds(TOP);
+
+    // 1. Sole cell read and removed (promoted to LargeNode or dropped oversized): removeGroup
+    // charges shadows[0] the ghost miss and 0 to shadows[TOP].
+    h.tuner.beginWorkItem();
+    h.tuner.removeGroup(wRemove, READ, 200L);
+    assertEquals(scale, h.tuner.shadowRounds(0) - rounds0Before, EXACT);
+    assertEquals(200.0 * scale, h.tuner.shadowBytes(0) - bytes0Before, EXACT);
+    assertEquals(0.0, h.tuner.shadowRounds(TOP) - roundsTopBefore, EXACT);
+
+    // 2. Cell read and migrated out of a surviving group: noteGhostGroupRead charges shadows[0]
+    // without resurrecting the ghost (so a later read of the untouched sibling still misses).
+    rounds0Before = h.tuner.shadowRounds(0);
+    bytes0Before = h.tuner.shadowBytes(0);
+    h.tuner.beginWorkItem();
+    h.tuner.noteGhostGroupRead(wSurvive, READ, 150L);
+    h.tuner.updateGroupWeight(wSurvive, 250L, false);
+    assertEquals(scale, h.tuner.shadowRounds(0) - rounds0Before, EXACT);
+    assertEquals(150.0 * scale, h.tuner.shadowBytes(0) - bytes0Before, EXACT);
+    assertEquals(0.0, h.tuner.shadowRounds(TOP) - roundsTopBefore, EXACT);
+
+    rounds0Before = h.tuner.shadowRounds(0);
+    h.tuner.beginWorkItem();
+    h.tuner.accessGroup(wSurvive, 250L, 100L, READ, false);
+    assertEquals(scale, h.tuner.shadowRounds(0) - rounds0Before, EXACT);
+    assertEquals(0.0, h.tuner.shadowRounds(TOP) - roundsTopBefore, EXACT);
   }
 }

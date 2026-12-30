@@ -83,6 +83,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   // propagated to windmill.
   private boolean hasLocalAdditions = false;
   private boolean hasLocalRemovals = false;
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
 
   WindmillMultimap(
       StateNamespace namespace,
@@ -166,6 +167,19 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
   private Future<Iterable<V>> necessaryKeyEntriesFromStorageFuture(ByteString encodedKey) {
     return reader.multimapFetchSingleEntryFuture(
         encodedKey, stateKey.byteString(), stateFamily, valueCoder);
+  }
+
+  @Override
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
+  }
+
+  private void recordRead(ReadIndication indication) {
+    if (!cleared) {
+      readSinceLastPersist = readSinceLastPersist.strongest(indication);
+    }
   }
 
   @Override
@@ -429,6 +443,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
       if (allKeysKnown) {
         keyState = keyStateMap.get(structuralKey);
         if (keyState == null || keyState.existence == KeyExistence.UNKNOWN_EXISTENCE) {
+          recordRead(ReadIndication.READ);
           if (keyState != null) {
             cachedWeight -= keyState.weight();
             keyStateMap.remove(structuralKey);
@@ -439,6 +454,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
         keyState = keyStateMap.computeIfAbsent(structuralKey, k -> new KeyState(key));
       }
       if (keyState.existence == KeyExistence.KNOWN_NONEXISTENT) {
+        if (!keyState.removedLocally) {
+          recordRead(ReadIndication.READ);
+        }
         return Collections.emptyList();
       }
       Iterable<V> localNewValues =
@@ -449,6 +467,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
         return Iterables.unmodifiableIterable(localNewValues);
       }
       if (keyState.valuesCached || complete) {
+        recordRead(ReadIndication.READ);
         return Iterables.unmodifiableIterable(
             Iterables.concat(
                 Iterables.limit(keyState.values, keyState.valuesSize), localNewValues));
@@ -460,6 +479,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
         keyState.setKeyWeight(encodedKey.size());
         // Iterables.isEmpty() is O(1).
         if (Iterables.isEmpty(persistedValues)) {
+          recordRead(ReadIndication.READ);
           if (keyState.localAdditions.isEmpty()) {
             // empty in both cache and windmill, mark key as KNOWN_NONEXISTENT.
             keyState.existence = KeyExistence.KNOWN_NONEXISTENT;
@@ -467,6 +487,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
           }
           return Iterables.unmodifiableIterable(localNewValues);
         }
+        recordRead(ReadIndication.READ_FETCHED);
         keyState.existence = KeyExistence.KNOWN_EXIST;
         if (persistedValues instanceof Weighted) {
           keyState.valuesCached = true;
@@ -506,6 +527,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     @Override
     public Iterable<K> read() {
       if (allKeysKnown) {
+        recordRead(ReadIndication.READ);
         return Iterables.unmodifiableIterable(cachedExistKeys().values());
       }
       Future<Iterable<Map.Entry<ByteString, Iterable<V>>>> persistedData =
@@ -513,6 +535,8 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
       try (Closeable scope = scopedReadState()) {
         Iterable<Map.Entry<ByteString, Iterable<V>>> entries = persistedData.get();
         if (entries instanceof Weighted) {
+          recordRead(
+              Iterables.isEmpty(entries) ? ReadIndication.READ : ReadIndication.READ_FETCHED);
           // This is a known amount of data, cache them all.
           entries.forEach(
               entry -> {
@@ -542,6 +566,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
                   });
           return Iterables.unmodifiableIterable(cachedExistKeys().values());
         } else {
+          recordRead(ReadIndication.READ_FETCHED);
           Map<Object, K> cachedExistKeys = Maps.newHashMap();
           Set<Object> cachedNonExistKeys = Sets.newHashSet();
           keyStateMap.forEach(
@@ -598,6 +623,7 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     @Override
     public Iterable<Map.Entry<K, V>> read() {
       if (complete) {
+        recordRead(ReadIndication.READ);
         return Iterables.unmodifiableIterable(
             unnestCachedEntries(mergedCachedEntries(null).entrySet()));
       }
@@ -606,11 +632,13 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
       try (Closeable scope = scopedReadState()) {
         Iterable<Map.Entry<ByteString, Iterable<V>>> entries = persistedData.get();
         if (Iterables.isEmpty(entries)) {
+          recordRead(ReadIndication.READ);
           complete = true;
           allKeysKnown = true;
           return Iterables.unmodifiableIterable(
               unnestCachedEntries(mergedCachedEntries(null).entrySet()));
         }
+        recordRead(ReadIndication.READ_FETCHED);
         if (!(entries instanceof Weighted)) {
           return nonWeightedEntries(entries);
         }
@@ -816,6 +844,10 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     public Boolean read() {
       KeyState keyState = keyStateMap.getOrDefault(structuralKey, null);
       if (keyState != null && keyState.existence != KeyExistence.UNKNOWN_EXISTENCE) {
+        if (!keyState.removedLocally
+            && (keyState.localAdditions.isEmpty() || keyState.valuesCached)) {
+          recordRead(ReadIndication.READ);
+        }
         return keyState.existence == KeyExistence.KNOWN_EXIST;
       }
       if (values == null) {
@@ -848,6 +880,9 @@ public class WindmillMultimap<K, V> extends SimpleWindmillState implements Multi
     public Boolean read() {
       for (KeyState keyState : keyStateMap.values()) {
         if (keyState.existence == KeyExistence.KNOWN_EXIST) {
+          if (!hasLocalAdditions) {
+            recordRead(ReadIndication.READ);
+          }
           return false;
         }
       }

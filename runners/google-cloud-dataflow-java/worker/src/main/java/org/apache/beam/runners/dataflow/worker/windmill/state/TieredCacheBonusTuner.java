@@ -59,9 +59,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * their cells reported being read (see {@link ReadIndication}). It treats a read of a node it has
  * evicted as one fetch round, counts at most one round per work item, and follows a small-cell
  * group as a whole rather than cell by cell, so its estimates are indicative rather than exact.
- * Small cells of state types that do not implement {@link ReadIndication} (currently maps, sets,
- * multimaps, ordered lists and watermark holds) remain in {@link TieredCachePolicy#SMALL_NEW} and
- * are not charged miss penalties on small-group eviction.
+ * Small cells of state types that do not implement {@link ReadIndication} (currently legacy
+ * non-multimap maps and ordered lists) remain in {@link TieredCachePolicy#SMALL_NEW} and are not
+ * charged miss penalties on small-group eviction.
  *
  * <p>Not thread safe: every method must be called with the owning cache's eviction lock held,
  * except {@link #bonusBytes()}.
@@ -150,16 +150,22 @@ final class TieredCacheBonusTuner {
       tail.prev = head;
     }
 
-    void addFirst(ShadowNode n, long weight) {
-      ShadowNode first = head.next;
-      n.prev = head;
-      n.next = first;
-      if (first != null) {
-        first.prev = n;
+    private void linkBetween(
+        @Nullable ShadowNode before, ShadowNode n, @Nullable ShadowNode after, long weight) {
+      n.prev = before;
+      n.next = after;
+      if (before != null) {
+        before.next = n;
       }
-      head.next = n;
+      if (after != null) {
+        after.prev = n;
+      }
       total += weight;
       count++;
+    }
+
+    void addFirst(ShadowNode n, long weight) {
+      linkBetween(head, n, head.next, weight);
     }
 
     void remove(ShadowNode n, long weight) {
@@ -184,7 +190,9 @@ final class TieredCacheBonusTuner {
 
     /**
      * Inserts {@code n} near its {@code lastTouch} position in O(1) bounded steps from the nearer
-     * list end.
+     * list end. If {@link #MAX_RETIER_SCAN} is reached, {@code n} is placed at that bounded offset
+     * as an approximation so re-tiering stays O(1); eviction does not require strict order, and
+     * {@code tail.prev} is only displaced when {@code n.lastTouch <= last.lastTouch}.
      */
     void insertByLastTouch(ShadowNode n, long weight) {
       ShadowNode first = head.next;
@@ -194,12 +202,7 @@ final class TieredCacheBonusTuner {
         return;
       }
       if (n.lastTouch <= last.lastTouch) {
-        n.prev = last;
-        n.next = tail;
-        last.next = n;
-        tail.prev = n;
-        total += weight;
-        count++;
+        linkBetween(last, n, tail, weight);
         return;
       }
       if (first.lastTouch - n.lastTouch <= n.lastTouch - last.lastTouch) {
@@ -213,13 +216,7 @@ final class TieredCacheBonusTuner {
           cur = next;
           steps++;
         }
-        ShadowNode before = cur.prev;
-        n.prev = before;
-        n.next = cur;
-        if (before != null) {
-          before.next = n;
-        }
-        cur.prev = n;
+        linkBetween(cur.prev, n, cur, weight);
       } else {
         ShadowNode cur = last;
         int steps = 0;
@@ -231,16 +228,8 @@ final class TieredCacheBonusTuner {
           cur = prev;
           steps++;
         }
-        ShadowNode after = cur.next;
-        n.prev = cur;
-        n.next = after;
-        cur.next = n;
-        if (after != null) {
-          after.prev = n;
-        }
+        linkBetween(cur, n, cur.next, weight);
       }
-      total += weight;
-      count++;
     }
   }
 
@@ -272,12 +261,6 @@ final class TieredCacheBonusTuner {
     double workItemRoundScale;
     double workItemUnconfirmedScale;
     long workItemRoundWindow;
-    // Windows whose large cell was removed/demoted into their small-cell group in the current
-    // work item, so that the subsequent group access does not count the large cell's read again.
-    long largeReadAccountedWindow;
-    long largeReadAccountedClock = -1L;
-    long @Nullable [] extraAccountedWindows;
-    int extraAccountedCount;
     // Nodes shrank below cutFor on a NOT_READ ghost access; kept unlinked until endWorkItem()
     // so a sibling READ in the same work item still observes the ghost miss.
     @Nullable ArrayList<ShadowNode> deferredDrops;
@@ -355,58 +338,6 @@ final class TieredCacheBonusTuner {
       workItemUnconfirmedScale = unconfirmedScale;
     }
 
-    private void noteLargeReadAccounted(long windowHash) {
-      if (largeReadAccountedClock != clock) {
-        largeReadAccountedClock = clock;
-        largeReadAccountedWindow = windowHash;
-        extraAccountedCount = 0;
-        return;
-      }
-      if (largeReadAccountedWindow == windowHash) {
-        return;
-      }
-      long[] extra = extraAccountedWindows;
-      if (extra == null) {
-        extra = new long[4];
-        extraAccountedWindows = extra;
-      }
-      for (int i = 0; i < extraAccountedCount; i++) {
-        if (extra[i] == windowHash) {
-          return;
-        }
-      }
-      if (extraAccountedCount == extra.length) {
-        extra = Arrays.copyOf(extra, extra.length * 2);
-        extraAccountedWindows = extra;
-      }
-      extra[extraAccountedCount++] = windowHash;
-    }
-
-    private boolean consumeLargeReadAccounted(long windowHash) {
-      if (largeReadAccountedClock != clock) {
-        return false;
-      }
-      if (largeReadAccountedWindow == windowHash) {
-        long[] extra = extraAccountedWindows;
-        if (extra != null && extraAccountedCount > 0) {
-          largeReadAccountedWindow = extra[--extraAccountedCount];
-        } else {
-          largeReadAccountedClock = -1L;
-        }
-        return true;
-      }
-      long[] extra = extraAccountedWindows;
-      if (extra != null) {
-        for (int i = 0; i < extraAccountedCount; i++) {
-          if (extra[i] == windowHash) {
-            extra[i] = extra[--extraAccountedCount];
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
     /** Returns whether this shadow tracked the node before or tracks it after the access. */
     boolean access(
         long windowHash,
@@ -418,14 +349,6 @@ final class TieredCacheBonusTuner {
         boolean empty,
         boolean appendOnly,
         boolean sampled) {
-      if (!large
-          && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)
-          && consumeLargeReadAccounted(windowHash)) {
-        // The read belonged to a large cell that has just been emptied/shrunk into this group and
-        // was already accounted for on the large cell; avoid counting a second miss on the group.
-        read = ReadIndication.NOT_READ;
-        fetchBytes = 0L;
-      }
       boolean fetched = read == ReadIndication.READ_FETCHED;
       ShadowNode n = nodes.get(hash);
       // A large cell that does not track reads is assumed to be read whenever it is touched, so
@@ -451,6 +374,11 @@ final class TieredCacheBonusTuner {
         }
       } else if (n.ghost) {
         if (appendOnly && !readsContents) {
+          if (!sampled) {
+            // Stay symmetric with live nodes so a shrinking node leaves all shadows together.
+            drop(n);
+            return true;
+          }
           // Blind append to a bag this shadow evicted: the bag stays uncached, and a later read
           // fetches all of it. Keep heldBytes at the high-water mark so growing bags stay unbiased.
           n.heldBytes = Math.max(n.heldBytes, heldBytes);
@@ -567,11 +495,15 @@ final class TieredCacheBonusTuner {
 
     /**
      * Updates a tracked node's weight in place without advancing {@code lastTouch} or resurrecting
-     * an evicted ghost.
+     * an evicted ghost. Drops both live and ghost nodes symmetrically when {@code !sampled}.
      */
     void updateWeight(long hash, long newHeldBytes, boolean empty, boolean sampled) {
       ShadowNode n = nodes.get(hash);
       if (n == null) {
+        return;
+      }
+      if (!sampled) {
+        drop(n);
         return;
       }
       if (n.ghost) {
@@ -581,10 +513,6 @@ final class TieredCacheBonusTuner {
         return;
       }
       if (n.list < 0) {
-        return;
-      }
-      if (!sampled) {
-        drop(n);
         return;
       }
       long oldCharged = chargedBytes(n.heldBytes);
@@ -615,27 +543,47 @@ final class TieredCacheBonusTuner {
     }
 
     /**
+     * Records a ghost miss for a cell read out of a surviving small-cell group (e.g., when that
+     * cell is read and migrated to a large cell while untouched small siblings stay behind) without
+     * resurrecting or promoting the group.
+     */
+    boolean noteGhostGroupRead(long windowHash, long readBytes, boolean fetched) {
+      ShadowNode n = nodes.get(windowHash);
+      if (n == null || !n.ghost || n.large) {
+        return false;
+      }
+      countMiss(
+          windowHash,
+          Math.max(readBytes, n.fetchBytes),
+          scaleFor(n.heldBytes),
+          n.inCache && !fetched);
+      return true;
+    }
+
+    /**
      * The node went away for a reason other than eviction (cleared, resized, dropped). Returns
      * whether this shadow tracked it.
      *
-     * @param read how a large cell was read in the current work item before it went away
-     * @param demotedToGroup whether the large cell is transitioning into its window's small-cell
-     *     group in the same work item
+     * @param read how the removed cell or group was read in the current work item before going away
+     * @param readBytes bytes of the removed small cell(s) that were read (ignored for large nodes)
      */
-    boolean remove(long windowHash, long hash, ReadIndication read, boolean demotedToGroup) {
+    boolean remove(long windowHash, long hash, ReadIndication read, long readBytes) {
       ShadowNode n = nodes.get(hash);
       if (n == null) {
         return false;
       }
       boolean fetched = read == ReadIndication.READ_FETCHED;
-      if (n.large) {
-        if (n.ghost && read != ReadIndication.NOT_READ) {
-          // The cell was read and then emptied in the same work item (e.g. a buffer flush).
+      if (n.ghost) {
+        if (n.large && read != ReadIndication.NOT_READ) {
+          // The large cell was read and then emptied/shrunk in the same work item (e.g. a flush).
           countMiss(windowHash, n.fetchBytes, scaleFor(n.heldBytes), n.inCache && !fetched);
-        }
-        if (demotedToGroup
-            && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)) {
-          noteLargeReadAccounted(windowHash);
+        } else if (!n.large && (read == ReadIndication.READ || fetched)) {
+          // A small cell was read and then promoted/dropped, emptying its group in this work item.
+          countMiss(
+              windowHash,
+              Math.max(readBytes, n.fetchBytes),
+              scaleFor(n.heldBytes),
+              n.inCache && !fetched);
         }
       }
       drop(n);
@@ -651,14 +599,10 @@ final class TieredCacheBonusTuner {
         long knownHeldBytes,
         long knownFetchBytes,
         boolean knownInCache,
-        ReadIndication read,
-        boolean demotedToGroup) {
+        ReadIndication read) {
       boolean fetched = read == ReadIndication.READ_FETCHED;
       if (read != ReadIndication.NOT_READ) {
         countMiss(windowHash, knownFetchBytes, scaleFor(knownHeldBytes), knownInCache && !fetched);
-      }
-      if (demotedToGroup && (read == ReadIndication.READ || read == ReadIndication.READ_FETCHED)) {
-        noteLargeReadAccounted(windowHash);
       }
     }
 
@@ -1056,12 +1000,24 @@ final class TieredCacheBonusTuner {
 
   /** Reports that a small-cell group went away for a reason other than eviction. */
   void removeGroup(long windowHash) {
+    removeGroup(windowHash, ReadIndication.NOT_READ, 0L);
+  }
+
+  /**
+   * Reports that a small-cell group went away for a reason other than eviction (e.g., its sole cell
+   * grew into a large cell or the group exceeded {@code maxEntryBytesLimit}), accounting for any
+   * read of its cells in the current work item.
+   */
+  void removeGroup(long windowHash, ReadIndication read, long readBytes) {
+    if (read == ReadIndication.READ_FETCHED) {
+      workItemFetched = true;
+    }
     if (!mayTrack(windowHash)) {
       return;
     }
     boolean tracked = false;
     for (Shadow s : shadows) {
-      tracked |= s.remove(windowHash, windowHash, ReadIndication.NOT_READ, false);
+      tracked |= s.remove(windowHash, windowHash, read, readBytes);
     }
     if (tracked) {
       noteSampledWorkItem();
@@ -1069,24 +1025,36 @@ final class TieredCacheBonusTuner {
   }
 
   /**
-   * Reports that a tag is no longer a large cell because it shrank or cleared into its window's
-   * small-cell group.
-   *
-   * @param read the cell's read indication for the current work item
+   * Reports a read of a cell migrating out of a surviving small-cell group so shadows that had
+   * evicted the group to a ghost still count its miss without promoting or resurrecting untouched
+   * siblings.
    */
-  void removeLarge(long windowHash, int tagHash, ReadIndication read) {
-    removeLarge(windowHash, tagHash, read, true);
+  void noteGhostGroupRead(long windowHash, ReadIndication read, long readBytes) {
+    if (read == ReadIndication.READ_FETCHED) {
+      workItemFetched = true;
+    }
+    if ((read != ReadIndication.READ && read != ReadIndication.READ_FETCHED)
+        || !mayTrack(windowHash)) {
+      return;
+    }
+    boolean fetched = read == ReadIndication.READ_FETCHED;
+    boolean tracked = false;
+    for (Shadow s : shadows) {
+      tracked |= s.noteGhostGroupRead(windowHash, readBytes, fetched);
+    }
+    if (tracked) {
+      noteSampledWorkItem();
+    }
   }
 
   /**
-   * Reports that a tag is not, or is no longer, a large cell.
+   * Reports that a tag is not, or is no longer, a large cell (shrank/cleared into its window's
+   * small-cell group or dropped as oversized).
    *
    * @param read the cell's read indication for the current work item
-   * @param demotedToGroup {@code true} if the tag is moving into its window's small-cell group in
-   *     the same work item; {@code false} if it was dropped outright (e.g. oversized)
    * @return {@code true} if at least one shadow tracked this tag as a large cell
    */
-  boolean removeLarge(long windowHash, int tagHash, ReadIndication read, boolean demotedToGroup) {
+  boolean removeLarge(long windowHash, int tagHash, ReadIndication read) {
     if (read == ReadIndication.READ_FETCHED) {
       workItemFetched = true;
     }
@@ -1115,13 +1083,13 @@ final class TieredCacheBonusTuner {
       return false;
     }
     for (Shadow s : shadows) {
-      if (!s.remove(windowHash, hash, read, demotedToGroup)) {
-        // Every shadow shares cutFor(windowHash), so a shadow missing a large cell that another
-        // shadow still tracks must have evicted it and trimmed its ghost. Charge the miss at the
-        // large cell's scale rather than dropping it or letting a demoted small-group access charge
-        // an inflated small-group scale.
+      if (!s.remove(windowHash, hash, read, 0L)) {
+        // Every shadow shares cutFor(windowHash) and drops live/ghost nodes symmetrically when
+        // !sampled, so a shadow missing a large cell that another shadow still tracks must have
+        // evicted it and trimmed its ghost. Charge the miss at the large cell's scale rather than
+        // dropping it.
         s.accountTrimmedLargeRemoval(
-            windowHash, knownHeldBytes, knownFetchBytes, knownInCache, read, demotedToGroup);
+            windowHash, knownHeldBytes, knownFetchBytes, knownInCache, read);
       }
     }
     noteSampledWorkItem();
