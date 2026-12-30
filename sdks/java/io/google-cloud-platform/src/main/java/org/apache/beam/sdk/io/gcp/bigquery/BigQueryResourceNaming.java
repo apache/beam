@@ -107,6 +107,12 @@ class BigQueryResourceNaming {
     return createJobIdPrefix(jobName, stepUuid, type, null);
   }
 
+  private static final String TEMP_TABLE_JOB_TEMPLATE =
+      BIGQUERY_JOB_TEMPLATE
+          .replace("_{STEP}", "")
+          .replace("_{RANDOM}", "")
+          .replace("{TYPE}", JobType.TEMP_TABLE_LOAD.toString());
+
   private static final Pattern TEMP_TABLE_SUFFIX_PATTERN =
       Pattern.compile("_[0-9a-f]{32}_[0-9a-f]{32}_[0-9]{5,}(_[0-9]{5,})?");
 
@@ -172,7 +178,7 @@ class BigQueryResourceNaming {
               "Temporary table dataset %s does not match expected dataset %s.",
               actualDataset, expectedDataset));
     }
-    String expectedPrefix = "beam_bq_job_" + JobType.TEMP_TABLE_LOAD + "_" + sanitizedJobName;
+    String expectedPrefix = TEMP_TABLE_JOB_TEMPLATE.replace("{JOB_ID}", sanitizedJobName);
     String actualTableId = tempTable.getTableId();
     if (actualTableId == null
         || !actualTableId.startsWith(expectedPrefix)

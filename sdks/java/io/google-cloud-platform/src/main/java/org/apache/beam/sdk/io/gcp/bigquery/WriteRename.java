@@ -567,12 +567,15 @@ class WriteRename
       if (staticDestinations != null) {
         TableDestination configuredDestination = staticDestinations.getDestination(null);
         expectedDestRef = resolveTableReferenceWithDefaultProject(configuredDestination, bqOptions);
-        outputDestination = configuredDestination.withTableReference(expectedDestRef);
-        destinationMatched = matchesResolvedTable(tempTable.getKey(), expectedDestRef, bqOptions);
-        if (!destinationMatched) {
+        @Nullable TableDestination elementDestination = tempTable.getKey();
+        destinationMatched = matchesResolvedTable(elementDestination, expectedDestRef, bqOptions);
+        if (destinationMatched && elementDestination != null) {
+          outputDestination = elementDestination.withTableReference(expectedDestRef);
+        } else {
+          outputDestination = configuredDestination.withTableReference(expectedDestRef);
           LOG.error(
               "Destination {} does not match configured destination {} during temp table cleanup.",
-              tempTable.getKey(),
+              elementDestination,
               outputDestination);
           invalidTempTableCounter.inc();
         }
@@ -618,15 +621,19 @@ class WriteRename
         removeTemporaryTables(getDatasetService(pipelineOptions), validTableReferences);
       }
 
-      // Skip emitting WriteResult when a non-empty batch had no valid temporary tables or an
-      // empty batch had a mismatched static destination key.
+      // Skip emitting WriteResult when the static destination key did not match or when a
+      // non-empty batch had no valid temporary tables.
+      if (!destinationMatched) {
+        LOG.error(
+            "Suppressing output for mismatched destination {} (expected {}).",
+            tempTable.getKey(),
+            outputDestination);
+        return;
+      }
       if (!rawTempTables.isEmpty() && validTableReferences.isEmpty()) {
         LOG.error(
             "Suppressing output for destination {} because no temporary tables passed validation.",
             outputDestination);
-        return;
-      }
-      if (rawTempTables.isEmpty() && !destinationMatched) {
         return;
       }
       destinationOutputReceiver.output(outputDestination);
