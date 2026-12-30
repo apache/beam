@@ -687,19 +687,28 @@ def gcpProject = project.findProperty('gcpProject') ?: 'apache-beam-testing'
 def gcpRegion = project.findProperty('gcpRegion') ?: 'us-central1'
 // Default to the minimum required Java version (currently bounded by IcebergIO which needs Java 17+)
 def javaHarnessVersion = project.findProperty('testJavaVersion') ?: '17'
+def isDevVersion = project.sdk_version.toString().contains('dev')
 
 project(":sdks:python:test-suites:xlang").ext.xlangTasks.each { taskMetadata ->
+    def xlangPipelineOptions = [
+      "--runner=TestDataflowRunner",
+      "--project=${gcpProject}",
+      "--region=${gcpRegion}",
+    ]
+    if (isDevVersion) {
+      // For dev versions, Dataflow does not publish versioned snapshot containers, so override
+      // to the apache-beam-testing snapshot images tagged with sdk_version (not :latest).
+      // For release versions, omit the overrides so Dataflow uses the release containers.
+      xlangPipelineOptions += [
+        "--sdk_container_image=gcr.io/apache-beam-testing/beam-sdk/beam_python${project.ext.pythonVersion}_sdk:${project.sdk_version}",
+        "--sdk_harness_container_image_overrides=.*java.*,gcr.io/apache-beam-testing/beam-sdk/beam_java${javaHarnessVersion}_sdk:${project.sdk_version}",
+      ]
+    }
     createCrossLanguageUsingJavaExpansionTask(
       name: taskMetadata.name,
       expansionProjectPaths: taskMetadata.expansionProjectPaths,
       collectMarker: taskMetadata.collectMarker,
-      pythonPipelineOptions: [
-        "--runner=TestDataflowRunner",
-        "--project=${gcpProject}",
-        "--region=${gcpRegion}",
-        "--sdk_container_image=gcr.io/apache-beam-testing/beam-sdk/beam_python${project.ext.pythonVersion}_sdk:latest",
-        "--sdk_harness_container_image_overrides=.*java.*,gcr.io/apache-beam-testing/beam-sdk/beam_java${javaHarnessVersion}_sdk:latest"
-      ],
+      pythonPipelineOptions: xlangPipelineOptions,
       pytestOptions: basicPytestOpts,
       additionalDeps: taskMetadata.additionalDeps,
       additionalEnvs: taskMetadata.additionalEnvs

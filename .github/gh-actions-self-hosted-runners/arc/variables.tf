@@ -162,9 +162,12 @@ variable "additional_runner_pools" {
       scale_up_adjustment = optional(number, 0)
       runner_image = string
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
-      # Injects ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/beam/release-job-guard.sh.
+      # Injects BEAM_ENABLE_RELEASE_JOB_GUARD="true" for ARC's
+      # /etc/arc/hooks/job-started.d/00-beam-release-job-guard drop-in hook.
       # Only enable when runner_image is a beam-arc-runner image that bakes in
-      # /opt/beam/release-job-guard.sh; otherwise every job fails at hook startup.
+      # /etc/arc/hooks/job-started.d/00-beam-release-job-guard and
+      # /opt/beam/release-job-guard.sh; images without the drop-in hook will
+      # ignore BEAM_ENABLE_RELEASE_JOB_GUARD.
       enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
@@ -211,7 +214,7 @@ variable "additional_runner_pools" {
           )
         )
       ])
-      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /opt/beam/release-job-guard.sh (cannot be used with an empty image or an upstream ghcr.io/actions-runner-controller/ image)."
+      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /etc/arc/hooks/job-started.d/00-beam-release-job-guard and /opt/beam/release-job-guard.sh (cannot be used with an empty image or an upstream ghcr.io/actions-runner-controller/ image)."
     }
 
     validation {
