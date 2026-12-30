@@ -273,19 +273,39 @@ class Entity(object):
     Returns a :class:`google.cloud.datastore.entity.Entity` instance that
     represents this entity.
     """
-    res = entity.Entity(
-        key=self.key.to_client_key(),
-        exclude_from_indexes=tuple(self.exclude_from_indexes))
-    for name, value in self.properties.items():
+    return self._to_client_entity(self.key, copy_keys=False)
+
+  def _to_client_entity(self, entity_key, *, copy_keys):
+    client_key = entity_key.to_client_key()
+
+    def to_client_value(value, *, copy_key):
+      if not isinstance(value, (Key, Entity)):
+        return value
+
+      prop_key = value.key if isinstance(value, Entity) else value
+      if not prop_key.project:
+        if not copy_key:
+          # Preserve the in-place default for scalar properties.
+          prop_key.project = entity_key.project
+        elif prop_key.parent is None:
+          # A list member can inherit from its own parent. Otherwise use the
+          # enclosing key's resolved project without changing the input.
+          prop_key = copy.copy(prop_key)
+          prop_key.project = client_key.project
+
       if isinstance(value, Key):
-        if not value.project:
-          value.project = self.key.project
-        value = value.to_client_key()
-      if isinstance(value, Entity):
-        if not value.key.project:
-          value.key.project = self.key.project
-        value = value.to_client_entity()
-      res[name] = value
+        return prop_key.to_client_key()
+      if copy_key:
+        return value._to_client_entity(prop_key, copy_keys=True)
+      return value.to_client_entity()
+
+    res = entity.Entity(
+        key=client_key, exclude_from_indexes=tuple(self.exclude_from_indexes))
+    for name, value in self.properties.items():
+      if isinstance(value, list):
+        res[name] = [to_client_value(item, copy_key=True) for item in value]
+      else:
+        res[name] = to_client_value(value, copy_key=copy_keys)
     return res
 
   def __eq__(self, other):

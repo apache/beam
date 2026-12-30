@@ -29,6 +29,7 @@ import mock
 try:
   from google.cloud.datastore import client
   from google.cloud.datastore import entity
+  from google.cloud.datastore import helpers
   from google.cloud.datastore import key
   from google.cloud.datastore.helpers import GeoPoint
 
@@ -102,6 +103,71 @@ class TypesTest(unittest.TestCase):
     # Test reverse conversion.
     entity_from_client_entity = Entity.from_client_entity(ec)
     self.assertEqual(e, entity_from_client_entity)
+
+  def testEntityWithRepeatedKeys(self):
+    refs = [
+        Key(['kind', 1], namespace=self._NAMESPACE),
+        Key(['kind', 'name'], project='explicit'),
+    ]
+    for project in (self._PROJECT, 'another'):
+      parent = Entity(
+          Key(['parent', 1], project=project), exclude_from_indexes=('refs', ))
+      parent.set_properties({'refs': refs, 'empty': []})
+
+      converted = parent.to_client_entity()
+      self.assertIsInstance(converted['refs'][0], key.Key)
+      expected = [
+          key.Key('kind', 1, project=project, namespace=self._NAMESPACE),
+          key.Key('kind', 'name', project='explicit'),
+      ]
+      self.assertEqual(expected, converted['refs'])
+      self.assertEqual([], converted['empty'])
+      self.assertEqual({'refs'}, converted.exclude_from_indexes)
+
+  def testEntityWithRepeatedEntities(self):
+    child = Entity(Key(['child', 1]))
+    child.set_properties({'name': 'one', 'ref': Key(['kind', 2])})
+    parent = Entity(Key(['parent', 1], project=self._PROJECT))
+    parent.set_properties({'children': [child]})
+
+    converted = parent.to_client_entity()
+    embedded = converted['children'][0]
+    self.assertIsInstance(embedded, entity.Entity)
+    self.assertEqual(key.Key('child', 1, project=self._PROJECT), embedded.key)
+    self.assertEqual('one', embedded['name'])
+    self.assertEqual(key.Key('kind', 2, project=self._PROJECT), embedded['ref'])
+    self.assertIsNone(child.key.project)
+    self.assertIsNone(child.properties['ref'].project)
+    helpers.entity_to_protobuf(converted)
+
+  def testRepeatedValuesWithParentKeys(self):
+    ancestor = Key(['ancestor', 1], project='other', namespace=self._NAMESPACE)
+    ref = Key(['ref', 2], parent=ancestor)
+    child = Entity(Key(['child', 3], parent=ancestor))
+    child.set_properties({'link': Key(['target', 4])})
+    row = Entity(Key(['row', 1], project=self._PROJECT))
+    row.set_properties({'refs': [ref], 'children': [child]})
+
+    converted = row.to_client_entity()
+    self.assertEqual(ref.to_client_key(), converted['refs'][0])
+    embedded = converted['children'][0]
+    self.assertEqual(child.key.to_client_key(), embedded.key)
+    self.assertEqual(key.Key('target', 4, project='other'), embedded['link'])
+    self.assertIsNone(ref.project)
+    self.assertIsNone(child.key.project)
+    self.assertIsNone(child.properties['link'].project)
+
+  def testRepeatedKeysWithInheritedEntityProject(self):
+    ref = Key(['ref', 1])
+    for project in (self._PROJECT, 'another'):
+      ancestor = Key(['ancestor', 1], project=project)
+      row = Entity(Key(['row', 2], parent=ancestor))
+      row.set_properties({'refs': [ref]})
+
+      converted = row.to_client_entity()
+      expected = key.Key('ref', 1, project=project)
+      self.assertEqual([expected], converted['refs'])
+      self.assertIsNone(ref.project)
 
   def testEmbeddedClientEntityWithoutKey(self):
     client_entity = entity.Entity(key.Key('foo', project='bar'))
