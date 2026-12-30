@@ -63,6 +63,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       Sets.newTreeSet(TimestampedValueWithId.COMPARATOR);
   private final RangeSet<Instant> pendingDeletes = TreeRangeSet.create();
   private final IdTracker idTracker;
+  private long nextPendingAddId = 0;
   private boolean complete;
   private boolean cleared = false;
 
@@ -113,8 +114,8 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
       SortedSet<TimestampedValueWithId<T>> pendingInRange =
           getPendingAddRange(minTimestamp, limitTimestamp);
 
-      // Transform the return iterator, so it has the same type as pendingAdds. We need to ensure
-      // that the ids don't overlap with any in pendingAdds, so begin with pendingAdds.size().
+      // Transform the return iterator so it has the same type as pendingAdds. Start at
+      // nextPendingAddId so ids do not overlap with any surviving elements in pendingAdds.
       Iterable<TimestampedValueWithId<T>> data =
           new Iterable<TimestampedValueWithId<T>>() {
             // Anything returned from windmill that has been deleted should be ignored.
@@ -125,7 +126,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
             public Iterator<TimestampedValueWithId<T>> iterator() {
               return new Iterator<TimestampedValueWithId<T>>() {
                 private final Iterator<TimestampedValue<T>> iter = iterable.iterator();
-                private long currentId = pendingAdds.size();
+                private long currentId = nextPendingAddId;
 
                 @Override
                 public boolean hasNext() {
@@ -175,12 +176,9 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
 
   @Override
   public void add(TimestampedValue<T> value) {
-    // We use the current size of the container as the in-memory id. This works because
-    // pendingAdds is completely
-    // cleared when it is processed (otherwise we could end up with duplicate elements in the same
-    // container). These
-    // are not the ids that will be sent to windmill.
-    pendingAdds.add(TimestampedValueWithId.of(value, pendingAdds.size()));
+    // Assign a monotonic in-memory id so partial clearRange() calls cannot cause collisions in
+    // pendingAdds. These are not the ids sent to Windmill.
+    pendingAdds.add(TimestampedValueWithId.of(value, nextPendingAddId++));
     // Leave pendingDeletes alone. Since we can have multiple values with the same timestamp, we
     // may still need
     // overlapping deletes to remove previous entries at this timestamp.
