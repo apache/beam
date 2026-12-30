@@ -209,6 +209,7 @@ A     B
                           zip(data.region, data.year, data.id))
 
   @parameterized.expand([(1, ), (2, )])
+  @pytest.mark.uses_pyarrow
   def test_parquet_shards_per_partition(self, batch_count):
     data = pd.DataFrame({'region': ['a'] * 6 + ['b'] * 6, 'id': range(12)})
     output = self.temp_dir()
@@ -224,12 +225,15 @@ A     B
           [os.path.basename(path) for path in paths],
           ['part-00000-of-00002.parquet', 'part-00001-of-00002.parquet'])
       self.assertTrue(all(len(pd.read_parquet(path)) for path in paths))
+      for path in paths:
+        self.assertEqual(list(pd.read_parquet(path).columns), ['id'])
     rows = pd.read_parquet(output)
     self.assertCountEqual(
         zip(rows.region, rows.id),
         zip(list(data.region) * batch_count, range(12 * batch_count)))
 
   @parameterized.expand([(None, ), (True, )])
+  @pytest.mark.uses_pyarrow
   def test_parquet_partition_index(self, index):
     data = pd.DataFrame({'region': ['x', 'x'], 'id': [3, 4], 'v': [5, 6]})
     data = data.set_index(['region', 'id'])
@@ -244,19 +248,54 @@ A     B
     shard = pd.read_parquet(os.path.join(output, 'region=x/sub/rows.parquet'))
     pd.testing.assert_frame_equal(shard, data.droplevel('region'))
 
+  @parameterized.expand([(1, None), (1, True), (2, None), (2, True)])
+  @pytest.mark.uses_pyarrow
+  def test_all_parquet_index_levels_partitioned(self, levels, index):
+    data = pd.DataFrame({
+        'region': ['x', 'y', 'x'], 'year': [1, 2, 1], 'v': [7, 8, 9]
+    })
+    names = ['region', 'year'][:levels]
+    data = data.set_index(names)
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(
+          output,
+          partition_cols=pd.Index(names),
+          index=index,
+          file_naming=fileio.destination_prefix_naming('.parquet'))
+    shards = glob.glob(os.path.join(output, *(['*'] * levels), '*.parquet'))
+    self.assertEqual(len(shards), 2)
+    for shard in shards:
+      self.assertEqual(
+          pyarrow.parquet.read_schema(shard).names, list(data.columns))
+    self.assertCountEqual(pd.read_parquet(output).v, data.v)
+
+  @pytest.mark.uses_pyarrow
+  def test_partition_column_shares_excluded_index_name(self):
+    data = pd.DataFrame({
+        'k': ['a', 'b'], 'v': [1, 2]
+    },
+                        index=pd.Index(['x', 'y'], name='k'))
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(output, partition_cols='k', index=False)
+    rows = pd.read_parquet(output)
+    self.assertCountEqual(zip(rows.k, rows.v), zip(data.k, data.v))
+
+  @pytest.mark.uses_pyarrow
   def test_invalid_parquet_partitions(self):
+    data = pd.DataFrame({'v': [1]}, index=pd.Index(['x'], name='k'))
+    df = convert.to_dataframe(beam.Pipeline() | beam.Create([]), proxy=data[:0])
     for columns, error in [
         (['a', 'a'], ValueError), ([1], TypeError), (b'a', TypeError),
-        (42, TypeError), ({'a'}, TypeError), (iter(['a']), TypeError)
+        (42, TypeError), ({'a'}, TypeError), (iter(['a']), TypeError),
+        ([], ValueError), (['missing'], ValueError), (['k'], ValueError)
     ]:
       with self.subTest(columns=columns), self.assertRaisesRegex(
           error, 'partition_cols'):
-        io._normalize_partition_cols(columns)
-
-    data = pd.DataFrame({'v': [1]}, index=pd.Index(['x'], name='k'))
-    for columns in (['k'], ['missing']):
-      with self.assertRaisesRegex(ValueError, 'partition_cols'):
-        list(io._parquet_partitions(data, columns, False, 1))
+        df.to_parquet(self.temp_dir(), partition_cols=columns, index=False)
 
   def test_parquet_object_store_naming(self):
     with mock.patch.object(io.io.filesystems.FileSystems,
@@ -264,7 +303,7 @@ A     B
       filesystem = get.return_value
       filesystem.has_dirs.return_value = False
       naming = io._partition_file_naming(
-          'gs://bucket/root', mock.Mock(return_value='sub/rows.parquet'))
+          'gs://bucket/root', mock.Mock(return_value='/sub/rows.parquet'))
       self.assertEqual(
           naming(None, None, 0, 1, '', 'key=x'), 'key=x/sub/rows.parquet')
       filesystem.mkdirs.assert_not_called()

@@ -43,6 +43,7 @@ instances (for example with
 import itertools
 import math
 import re
+from collections.abc import Sequence
 from io import BytesIO
 from io import StringIO
 from io import TextIOWrapper
@@ -214,8 +215,33 @@ def _binary_writer(format):
 for format in ('excel', 'feather', 'parquet', 'stata'):
   globals()['read_%s' % format] = frame_base.with_docs_from(pd)(
       _binary_reader(format))
-  globals()['to_%s' % format] = frame_base.with_docs_from(pd.DataFrame)(
-      _binary_writer(format))
+  if format != 'parquet':
+    globals()['to_%s' % format] = frame_base.with_docs_from(pd.DataFrame)(
+        _binary_writer(format))
+
+
+@frame_base.with_docs_from(pd.DataFrame)
+def to_parquet(df, path, *args, **kwargs):
+  columns = _normalize_partition_cols(kwargs.pop('partition_cols', None))
+  index_levels = []
+  if columns:
+    proxy = df._expr.proxy()
+    index_levels = [name for name in columns if name not in proxy.columns]
+    for name in index_levels:
+      if kwargs.get('index') is False or name not in proxy.index.names:
+        raise ValueError(
+            f'partition_cols contains an unavailable field: {name!r}')
+    if len(index_levels) == proxy.index.nlevels:
+      # Resetting the last real index level creates a synthetic RangeIndex.
+      kwargs['index'] = False
+  return _as_pc(df) | _WriteToPandas(
+      'to_parquet',
+      path,
+      args,
+      kwargs,
+      partitions=columns,
+      partition_index_levels=index_levels)
+
 
 for format in ('sas', 'spss'):
   if hasattr(pd, 'read_%s' % format):  # Depends on pandas version.
@@ -701,26 +727,24 @@ def _normalize_partition_cols(columns):
     return []
   if isinstance(columns, str):
     return [columns]
-  if (not isinstance(columns, (list, tuple)) or
+  if (not isinstance(columns, (Sequence, pd.Index)) or
+      isinstance(columns, (bytes, bytearray)) or
       not all(isinstance(name, str) for name in columns)):
     raise TypeError('partition_cols must be a column name or sequence of names')
+  if len(columns) == 0:
+    raise ValueError('partition_cols must contain at least one field')
   if len(columns) != len(set(columns)):
     raise ValueError('partition_cols contains duplicate column names')
   return list(columns)
 
 
-def _parquet_partitions(df, columns, index, num_shards):
+def _parquet_partitions(df, columns, index_levels, num_shards):
   import pyarrow as pa
 
-  index_levels = [name for name in columns if name not in df.columns]
-  for name in index_levels:
-    if index is False or name not in df.index.names:
-      raise ValueError(
-          f'partition_cols contains an unavailable field: {name!r}')
   if index_levels:
     df = df.reset_index(level=index_levels)
-  for keys, group in df.groupby(columns, sort=False, observed=True,
-                                dropna=False):
+  groupers = [df[name] for name in columns]
+  for keys, group in df.groupby(groupers, sort=False, observed=True, dropna=False):
     if len(columns) == 1 and not isinstance(keys, tuple):
       keys = (keys, )
     parts = []
@@ -742,6 +766,11 @@ def _partition_file_naming(root, shard_naming):
   def naming(window, pane, shard, count, compression, destination):
     filename = shard_naming(
         window, pane, shard, count, compression, destination)
+    filename = filename.lstrip('/')
+    # destination_prefix_naming embeds the destination in the shard filename.
+    if (filename.startswith(destination + '-') and
+        '/' not in filename[len(destination):]):
+      filename = filename.rsplit('/', 1)[-1]
     relative_path = destination + '/' + filename
     filesystem = io.filesystems.FileSystems.get_filesystem(root)
     if filesystem.has_dirs():
@@ -758,19 +787,27 @@ def _partition_file_naming(root, shard_naming):
 
 class _WriteToPandas(beam.PTransform):
   def __init__(
-      self, writer, path, args, kwargs, incremental=False, binary=True):
+      self,
+      writer,
+      path,
+      args,
+      kwargs,
+      incremental=False,
+      binary=True,
+      partitions=None,
+      partition_index_levels=()):
     self.writer = writer
     self.path = path
     self.args = args
     self.kwargs = kwargs
     self.incremental = incremental
     self.binary = binary
+    self.partitions = partitions
+    self.partition_index_levels = partition_index_levels
 
   def expand(self, pcoll):
     kwargs = dict(self.kwargs)
-    partitions = (
-        _normalize_partition_cols(kwargs.pop('partition_cols', None))
-        if self.writer == 'to_parquet' else None)
+    partitions = self.partitions
     if partitions or 'file_naming' in kwargs:
       dir, name = self.path, ''
     else:
@@ -792,7 +829,10 @@ class _WriteToPandas(beam.PTransform):
     sink_type = _WriteToPandasFileSink
     if partitions:
       pcoll = pcoll | 'GroupParquetPartitions' >> beam.FlatMap(
-          _parquet_partitions, partitions, kwargs.get('index'), num_shards)
+          _parquet_partitions,
+          partitions,
+          self.partition_index_levels,
+          num_shards)
       write_to_files_kwargs['destination'] = lambda record: record[0]
       sink_type = _PartitionedParquetFileSink
       shard_naming = kwargs.pop('file_naming', None)
