@@ -18,8 +18,12 @@
 package org.apache.beam.sdk.managed;
 
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableMap;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
@@ -39,12 +43,14 @@ import org.apache.beam.sdk.values.Row;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class ManagedTest {
   @Rule public transient ExpectedException thrown = ExpectedException.none();
+  @Rule public transient TemporaryFolder tempFolder = new TemporaryFolder();
 
   @Test
   public void testInvalidTransform() {
@@ -137,5 +143,47 @@ public class ManagedTest {
             .withConfigUrl(yamlConfigPath);
 
     runTestProviderTest(writeOp);
+  }
+
+  @Test
+  public void testManagedWriteWithConfigRejectsUnknownKeysAtConstruction() {
+    Managed.ManagedTransform writeOp =
+        Managed.write(Managed.ICEBERG).toBuilder()
+            .setIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .build()
+            .withSupportedIdentifiers(Arrays.asList(TestSchemaTransformProvider.IDENTIFIER))
+            .withConfig(
+                ImmutableMap.of(
+                    "extra_string", "abc",
+                    "extra_integer", 123,
+                    "unknown_option", "oops"));
+
+    Pipeline p = Pipeline.create();
+    PCollection<Row> input = p.apply(Create.of(ROWS)).setRowSchema(SCHEMA);
+    IllegalArgumentException err =
+        assertThrows(IllegalArgumentException.class, () -> input.apply(writeOp));
+    assertTrue(err.getMessage(), err.getMessage().contains("unknown_option"));
+  }
+
+  @Test
+  public void testManagedWriteWithConfigUrlRejectsUnknownKeysAtConstruction() throws Exception {
+    Path yamlFile = tempFolder.newFile("bad_managed_config.yaml").toPath();
+    Files.write(
+        yamlFile,
+        "extra_string: abc\nextra_integer: 123\nunknown_url_option: oops\n"
+            .getBytes(StandardCharsets.UTF_8));
+
+    Managed.ManagedTransform writeOp =
+        Managed.write(Managed.ICEBERG).toBuilder()
+            .setIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .build()
+            .withSupportedIdentifiers(Arrays.asList(TestSchemaTransformProvider.IDENTIFIER))
+            .withConfigUrl(yamlFile.toAbsolutePath().toString());
+
+    Pipeline p = Pipeline.create();
+    PCollection<Row> input = p.apply(Create.of(ROWS)).setRowSchema(SCHEMA);
+    IllegalArgumentException err =
+        assertThrows(IllegalArgumentException.class, () -> input.apply(writeOp));
+    assertTrue(err.getMessage(), err.getMessage().contains("unknown_url_option"));
   }
 }

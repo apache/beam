@@ -18,13 +18,18 @@
 package org.apache.beam.sdk.io.kafka;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.io.ByteStreams;
+import io.confluent.kafka.schemaregistry.client.CachedSchemaRegistryClient;
+import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -49,6 +54,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.MockedConstruction;
 
 /** Tests for {@link KafkaReadSchemaTransformProvider}. */
 @RunWith(JUnit4.class)
@@ -359,8 +365,8 @@ public class KafkaReadSchemaTransformProviderTest {
                 + "schema: '{\"type\":\"record\",\"name\":\"my_record\",\"fields\":[{\"name\":\"bool\",\"type\":\"boolean\"}]}'",
             "topic: topic_4\n"
                 + "bootstrap_servers: some bootstrap\n"
-                + "schema_registry_url: some-url\n"
-                + "schema_registry_subject: some-subject\n"
+                + "confluent_schema_registry_url: some-url\n"
+                + "confluent_schema_registry_subject: some-subject\n"
                 + "format: RAW",
             "topic: topic_5\n"
                 + "bootstrap_servers: some bootstrap\n"
@@ -397,11 +403,20 @@ public class KafkaReadSchemaTransformProviderTest {
                 + "    value: { type: \"string\" }\n"
                 + "auto_offset_reset_config: earliest");
 
-    for (String config : configs) {
-      // Kafka Read SchemaTransform gets built in ManagedSchemaTransformProvider's expand
-      Managed.read(Managed.KAFKA)
-          .withConfig(YamlUtils.yamlStringToMap(config))
-          .expand(PBegin.in(Pipeline.create()));
+    try (MockedConstruction<CachedSchemaRegistryClient> registry =
+        mockConstruction(
+            CachedSchemaRegistryClient.class,
+            (client, context) -> {
+              assertEquals("some-url", context.arguments().get(0));
+              when(client.getLatestSchemaMetadata("some-subject"))
+                  .thenReturn(new SchemaMetadata(1, 1, AVRO_SCHEMA));
+            })) {
+      for (String config : configs) {
+        Managed.read(Managed.KAFKA)
+            .withConfig(YamlUtils.yamlStringToMap(config))
+            .expand(PBegin.in(Pipeline.create()));
+      }
+      assertFalse("Expected topic_4 to use the schema registry", registry.constructed().isEmpty());
     }
   }
 

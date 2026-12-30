@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.TreeSet;
 import javax.annotation.Nullable;
 import org.apache.beam.sdk.io.FileSystems;
 import org.apache.beam.sdk.io.fs.MatchResult;
@@ -168,6 +169,8 @@ public class ManagedSchemaTransformProvider
       Row underlyingRowConfig;
       try {
         underlyingRowConfig = getRowConfig(managedConfig, transformConfigSchema);
+      } catch (IllegalArgumentException e) {
+        throw e;
       } catch (Exception e) {
         throw new IllegalArgumentException(
             "Encountered an error when retrieving a configuration", e);
@@ -212,19 +215,18 @@ public class ManagedSchemaTransformProvider
   @VisibleForTesting
   static Row getRowConfig(ManagedConfig config, Schema transformSchema) {
     Map<String, Object> configMap = config.resolveUnderlyingConfig();
-    // Build a config Row that will be used to build the underlying SchemaTransform.
-    // If a mapping for the SchemaTransform exists, we use it to update parameter names to align
-    // with the underlying SchemaTransform config schema
     @Nullable Map<String, String> aliases = getAliases().get(config.getTransformIdentifier());
     if (aliases != null && configMap != null) {
-      Map<String, Object> remappedConfig = new HashMap<>();
+      Map<String, Object> remappedConfig = new HashMap<>(configMap);
+      // If both names appear, the last one in the YAML wins.
       for (Map.Entry<String, Object> entry : configMap.entrySet()) {
-        String paramName = entry.getKey();
-        if (aliases.containsKey(paramName)) {
-          // replace alias with the actual field name
-          paramName = aliases.get(paramName);
+        Object key = entry.getKey();
+        if (aliases.containsKey(key)) {
+          remappedConfig.remove(key);
+          remappedConfig.put(aliases.get(key), entry.getValue());
+        } else if (aliases.containsValue(key)) {
+          remappedConfig.put(entry.getKey(), entry.getValue());
         }
-        remappedConfig.put(paramName, entry.getValue());
       }
       configMap = remappedConfig;
     }
@@ -247,7 +249,67 @@ public class ManagedSchemaTransformProvider
       configMap = filteredConfig;
     }
 
+    if (configMap != null) {
+      Set<String> unknownKeys = new TreeSet<>();
+      collectUnknownKeys(configMap, transformSchema, "", unknownKeys);
+      checkArgument(
+          unknownKeys.isEmpty(),
+          "Invalid configuration for transform '%s': unknown field(s) %s.",
+          config.getTransformIdentifier(),
+          unknownKeys);
+    }
     return YamlUtils.toBeamRow(configMap, transformSchema, false);
+  }
+
+  private static void collectUnknownKeys(
+      Map<String, ?> configMap, Schema schema, String pathPrefix, Set<String> unknownKeys) {
+    for (Object key : configMap.keySet()) {
+      if (!schema.getFieldNames().contains(key)) {
+        unknownKeys.add(pathPrefix + key);
+      }
+    }
+    for (Schema.Field field : schema.getFields()) {
+      String name = field.getName();
+      collectNestedUnknownKeys(
+          configMap.get(name), field.getType(), pathPrefix + name, unknownKeys);
+    }
+  }
+
+  private static void collectNestedUnknownKeys(
+      @Nullable Object value, Schema.FieldType fieldType, String path, Set<String> unknownKeys) {
+    if (value == null) {
+      return;
+    }
+    Schema.TypeName typeName = fieldType.getTypeName();
+    if (typeName == Schema.TypeName.ROW && value instanceof Map) {
+      @Nullable Schema nestedSchema = fieldType.getRowSchema();
+      if (nestedSchema != null) {
+        @SuppressWarnings("unchecked")
+        Map<String, ?> row = (Map<String, ?>) value;
+        collectUnknownKeys(row, nestedSchema, path + ".", unknownKeys);
+      }
+    } else if (typeName.isCollectionType() && value instanceof Collection) {
+      @Nullable Schema.FieldType elementType = fieldType.getCollectionElementType();
+      if (elementType != null) {
+        int index = 0;
+        for (Object item : (Collection<?>) value) {
+          collectNestedUnknownKeys(item, elementType, path + "[" + index + "]", unknownKeys);
+          index++;
+        }
+      }
+    } else if (typeName == Schema.TypeName.MAP && value instanceof Map) {
+      // Map keys are user-defined properties (like catalog_properties), so only check nested
+      // values.
+      @Nullable Schema.FieldType mapValueType = fieldType.getMapValueType();
+      if (mapValueType != null) {
+        for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+          collectNestedUnknownKeys(
+              entry.getValue(), mapValueType, path + "[" + entry.getKey() + "]", unknownKeys);
+        }
+      }
+    }
+    // A STRING field like Kafka's 'schema' can receive a YAML map or list that YamlUtils turns into
+    // JSON, so skip key checks there.
   }
 
   private static boolean isEmptyConfigValue(@Nullable Object value) {

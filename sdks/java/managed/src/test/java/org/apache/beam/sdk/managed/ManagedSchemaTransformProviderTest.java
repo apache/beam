@@ -24,6 +24,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.net.URISyntaxException;
@@ -287,5 +289,292 @@ public class ManagedSchemaTransformProviderTest {
             .build();
     Row bqRow = ManagedSchemaTransformProvider.getRowConfig(bqConfig, bqSchema);
     assertEquals(Boolean.TRUE, bqRow.getBoolean("use_at_least_once_semantics"));
+  }
+
+  @Test
+  public void testRejectUnknownTopLevelFieldFromYamlString() {
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .setConfig("extra_string: abc\nextra_integer: 123\nunknown_field: xyz\ntypo: 1")
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                ManagedSchemaTransformProvider.getRowConfig(
+                    config, TestSchemaTransformProvider.SCHEMA));
+    assertTrue(err.getMessage(), err.getMessage().contains(TestSchemaTransformProvider.IDENTIFIER));
+    assertTrue(err.getMessage(), err.getMessage().contains("[typo, unknown_field]"));
+
+    IllegalArgumentException fromErr =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new ManagedSchemaTransformProvider(null).from(config));
+    assertTrue(fromErr.getMessage(), fromErr.getMessage().contains("[typo, unknown_field]"));
+  }
+
+  @Test
+  public void testRejectUnknownTopLevelFieldFromConfigUrl() throws IOException {
+    Path yamlFile = tempFolder.newFile("bad_config.yaml").toPath();
+    Files.write(
+        yamlFile,
+        "extra_string: abc\nextra_integer: 123\nunknown_field: xyz\n"
+            .getBytes(StandardCharsets.UTF_8));
+
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .setConfigUrl(yamlFile.toAbsolutePath().toString())
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new ManagedSchemaTransformProvider(null).from(config));
+    assertTrue(err.getMessage(), err.getMessage().contains("unknown_field"));
+  }
+
+  @Test
+  public void testRejectUnknownFieldWithNullValue() {
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .setConfig("extra_string: abc\nextra_integer: 123\nunknown_null: null\n")
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                ManagedSchemaTransformProvider.getRowConfig(
+                    config, TestSchemaTransformProvider.SCHEMA));
+    assertTrue(err.getMessage(), err.getMessage().contains("unknown_null"));
+  }
+
+  @Test
+  public void testRejectUnknownNestedRowField() {
+    Schema errorHandlingSchema = Schema.builder().addStringField("output").build();
+    Schema schema =
+        Schema.builder()
+            .addStringField("table")
+            .addNullableRowField("error_handling", errorHandlingSchema)
+            .build();
+
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:iceberg_write:v1")
+            .setConfig("table: db.tbl\nerror_handling:\n  output: errors\n  bad_nested: 1\n")
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ManagedSchemaTransformProvider.getRowConfig(config, schema));
+    assertTrue(err.getMessage(), err.getMessage().contains("error_handling.bad_nested"));
+  }
+
+  @Test
+  public void testRejectUnknownFieldInCollectionAndMapOfRows() {
+    Schema itemSchema = Schema.builder().addStringField("name").build();
+    Schema schema =
+        Schema.builder()
+            .addNullableArrayField("items", Schema.FieldType.row(itemSchema))
+            .addNullableMapField(
+                "named_items", Schema.FieldType.STRING, Schema.FieldType.row(itemSchema))
+            .build();
+
+    ManagedConfig listConfig =
+        ManagedConfig.builder()
+            .setTransformIdentifier("test:transform")
+            .setConfig("items:\n  - name: ok\n  - name: also_ok\n    bad_item_key: true\n")
+            .build();
+    IllegalArgumentException listErr =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ManagedSchemaTransformProvider.getRowConfig(listConfig, schema));
+    assertTrue(listErr.getMessage(), listErr.getMessage().contains("items[1].bad_item_key"));
+
+    ManagedConfig mapConfig =
+        ManagedConfig.builder()
+            .setTransformIdentifier("test:transform")
+            .setConfig("named_items:\n  k1:\n    name: ok\n    bad_map_val_key: 1\n")
+            .build();
+    IllegalArgumentException mapErr =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ManagedSchemaTransformProvider.getRowConfig(mapConfig, schema));
+    assertTrue(
+        mapErr.getMessage(), mapErr.getMessage().contains("named_items[k1].bad_map_val_key"));
+  }
+
+  @Test
+  public void testRejectNonStringYamlKey() {
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .setConfig("extra_string: abc\nextra_integer: 123\n123: bad\n")
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                ManagedSchemaTransformProvider.getRowConfig(
+                    config, TestSchemaTransformProvider.SCHEMA));
+    assertTrue(err.getMessage(), err.getMessage().contains("123"));
+  }
+
+  @Test
+  public void testAllowSupportedAliasesAndRejectUnknownFieldWithAliases() {
+    Schema bqReadSchema =
+        Schema.builder()
+            .addNullableStringField("table_spec")
+            .addNullableArrayField("selected_fields", Schema.FieldType.STRING)
+            .build();
+
+    ManagedConfig validAliasConfig =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:bigquery_storage_read:v1")
+            .setConfig("table: project:dataset.table\nfields:\n  - col1\n  - col2\n")
+            .build();
+    Row row = ManagedSchemaTransformProvider.getRowConfig(validAliasConfig, bqReadSchema);
+    assertEquals("project:dataset.table", row.getString("table_spec"));
+    assertEquals(
+        ImmutableList.of("col1", "col2"),
+        ImmutableList.copyOf(row.<String>getArray("selected_fields")));
+
+    ManagedConfig bothNames =
+        ManagedConfig.builder()
+            .setTransformIdentifier(validAliasConfig.getTransformIdentifier())
+            .setConfig("table: first\ntable_spec: second\n")
+            .build();
+    assertEquals(
+        "second",
+        ManagedSchemaTransformProvider.getRowConfig(bothNames, bqReadSchema)
+            .getString("table_spec"));
+
+    ManagedConfig badAliasConfig =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:bigquery_storage_read:v1")
+            .setConfig("table: project:dataset.table\ntabl: typo\n123: bad\n")
+            .build();
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ManagedSchemaTransformProvider.getRowConfig(badAliasConfig, bqReadSchema));
+    assertTrue(err.getMessage(), err.getMessage().contains("[123, tabl]"));
+  }
+
+  @Test
+  public void testAllowArbitraryPropertyMaps() {
+    Schema schema =
+        Schema.builder()
+            .addStringField("table")
+            .addNullableMapField(
+                "catalog_properties", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .addNullableMapField(
+                "table_properties", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .build();
+
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:iceberg_write:v1")
+            .setConfig(
+                "table: db.tbl\n"
+                    + "catalog_properties:\n"
+                    + "  type: rest\n"
+                    + "  catalog-impl: org.example.Catalog\n"
+                    + "  rest.auth.type: google\n"
+                    + "table_properties:\n"
+                    + "  write.format.default: parquet\n")
+            .build();
+
+    Row row = ManagedSchemaTransformProvider.getRowConfig(config, schema);
+    assertEquals("db.tbl", row.getString("table"));
+    assertEquals(
+        ImmutableMap.of(
+            "type", "rest",
+            "catalog-impl", "org.example.Catalog",
+            "rest.auth.type", "google"),
+        row.getMap("catalog_properties"));
+    assertEquals(
+        ImmutableMap.of("write.format.default", "parquet"), row.getMap("table_properties"));
+  }
+
+  @Test
+  public void testAllowNestedYamlMapForStringField() {
+    Schema schema =
+        Schema.builder().addStringField("topic").addNullableStringField("schema").build();
+
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:kafka_read:v1")
+            .setConfig(
+                "topic: my_topic\n"
+                    + "schema:\n"
+                    + "  type: object\n"
+                    + "  properties:\n"
+                    + "    value:\n"
+                    + "      type: string\n")
+            .build();
+
+    Row row = ManagedSchemaTransformProvider.getRowConfig(config, schema);
+    assertEquals("my_topic", row.getString("topic"));
+    assertEquals(
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}",
+        row.getString("schema"));
+  }
+
+  @Test
+  public void testAllowOptionalNullValues() {
+    Schema errorHandlingSchema = Schema.builder().addStringField("output").build();
+    Schema schema =
+        Schema.builder()
+            .addStringField("table")
+            .addNullableStringField("catalog_name")
+            .addNullableArrayField("keep", Schema.FieldType.STRING)
+            .addNullableMapField(
+                "catalog_properties", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .addNullableRowField("error_handling", errorHandlingSchema)
+            .build();
+
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:iceberg_write:v1")
+            .setConfig(
+                "table: db.tbl\n"
+                    + "catalog_name: null\n"
+                    + "keep: null\n"
+                    + "catalog_properties: null\n"
+                    + "error_handling: null\n")
+            .build();
+
+    Row row = ManagedSchemaTransformProvider.getRowConfig(config, schema);
+    assertEquals("db.tbl", row.getString("table"));
+    assertNull(row.getString("catalog_name"));
+    assertNull(row.getArray("keep"));
+    assertNull(row.getMap("catalog_properties"));
+    assertNull(row.getRow("error_handling"));
+  }
+
+  @Test
+  public void testRejectUnknownFieldAlongsideDeniedJdbcParams() {
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier("beam:schematransform:org.apache.beam:postgres_read:v1")
+            .setConfig(
+                "jdbc_url: jdbc:postgresql://host/db\n"
+                    + "location: tbl\n"
+                    + "driver_jars: gs://my-bucket/custom-driver.jar\n"
+                    + "unknown_jdbc_param: bad\n")
+            .build();
+
+    IllegalArgumentException err =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ManagedSchemaTransformProvider.getRowConfig(config, JDBC_TEST_SCHEMA));
+    assertTrue(err.getMessage(), err.getMessage().contains("unknown_jdbc_param"));
   }
 }
