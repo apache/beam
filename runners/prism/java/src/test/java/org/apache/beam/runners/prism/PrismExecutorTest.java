@@ -70,7 +70,9 @@ public class PrismExecutorTest {
 
   @Test
   public void stopPreservesInterruptionWhileWaitingForProcess() throws InterruptedException {
-    PrismExecutor executor = PrismExecutor.builder().setCommand("unused").build();
+    AtomicInteger stopCalls = new AtomicInteger();
+    PrismExecutor executor =
+        PrismExecutor.builder().setCommand("unused").setOnStop(stopCalls::incrementAndGet).build();
     Process process = mock(Process.class);
     when(process.isAlive()).thenReturn(true);
     when(process.waitFor()).thenThrow(new InterruptedException());
@@ -78,8 +80,42 @@ public class PrismExecutorTest {
     try {
       executor.stop();
       assertThat(Thread.currentThread().isInterrupted()).isTrue();
+      assertThat(stopCalls.get()).isEqualTo(0);
     } finally {
       Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void onStopRunsOnceWhenStoppedWithoutExecute() {
+    AtomicInteger stopCalls = new AtomicInteger();
+    PrismExecutor executor =
+        PrismExecutor.builder().setCommand("unused").setOnStop(stopCalls::incrementAndGet).build();
+    executor.stop();
+    executor.stop();
+    assertThat(stopCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void onStopCompletesBeforeStopReturnsForRunningProcess() throws Exception {
+    assumeTrue("requires a POSIX shell", Files.isExecutable(Path.of("/bin/sh")));
+    AtomicInteger stopCalls = new AtomicInteger();
+    PrismExecutor executor =
+        PrismExecutor.builder()
+            .setCommand("/bin/sh")
+            .setArguments(Collections.singletonList("-c"))
+            .addArguments(Collections.singletonList("exec sleep 30"))
+            .setOnStop(stopCalls::incrementAndGet)
+            .build();
+    executor.execute();
+    try {
+      assertThat(stopCalls.get()).isEqualTo(0);
+      executor.stop();
+      assertThat(stopCalls.get()).isEqualTo(1);
+      executor.stop();
+      assertThat(stopCalls.get()).isEqualTo(1);
+    } finally {
+      executor.stop();
     }
   }
 

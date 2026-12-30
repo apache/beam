@@ -20,10 +20,12 @@ package org.apache.beam.runners.prism;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.base.Strings;
+import java.io.File;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
@@ -34,9 +36,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.model.jobmanagement.v1.JobApi.GetJobsRequest;
 import org.apache.beam.model.jobmanagement.v1.JobServiceGrpc;
 import org.apache.beam.model.pipeline.v1.Endpoints.ApiServiceDescriptor;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.fn.channel.ManagedChannelFactory;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -128,6 +132,123 @@ public class PrismRunnerTest {
         assertThat(PrismRunner.isPortReserved(port2)).isFalse();
       }
     }
+  }
+
+  @Test
+  public void startPrismFailsAfterExhaustingPortReservationAttempts() throws Exception {
+    TestPrismPipelineOptions options1 = options();
+    options1.setJobServerTimeout(5);
+    PrismExecutor executor1 = new PrismRunner(options1).startPrism();
+    int port1 = Integer.parseInt(options1.getJobEndpoint().substring("localhost:".length()));
+    try {
+      TestPrismPipelineOptions options2 = options();
+      AtomicInteger portLookups = new AtomicInteger();
+      PrismRunner runner2 =
+          new PrismRunner(options2) {
+            @Override
+            int findAvailablePort() {
+              portLookups.incrementAndGet();
+              return port1;
+            }
+          };
+      IOException error = assertThrows(IOException.class, runner2::startPrism);
+      assertThat(error).hasMessageThat().contains("Failed to reserve an unused local port");
+      assertThat(portLookups.get()).isEqualTo(16);
+      assertThat(PrismRunner.isPortReserved(port1)).isTrue();
+    } finally {
+      executor1.stop();
+      assertThat(PrismRunner.isPortReserved(port1)).isFalse();
+    }
+  }
+
+  @Test
+  public void startPrismReleasesPortWhenExecuteThrows() throws Exception {
+    File notAnExecutable = temporaryFolder.newFolder("not-a-prism-binary");
+    TestPrismPipelineOptions options =
+        PipelineOptionsFactory.create().as(TestPrismPipelineOptions.class);
+    options.setRunner(TestPrismRunner.class);
+    options.setPrismLocation(notAnExecutable.getAbsolutePath());
+    options.setEnableWebUI(false);
+
+    AtomicInteger reservedPort = new AtomicInteger(-1);
+    PrismRunner runner =
+        new PrismRunner(options) {
+          @Override
+          int findAvailablePort() throws IOException {
+            int port = super.findAvailablePort();
+            reservedPort.set(port);
+            return port;
+          }
+        };
+
+    assertThrows(IOException.class, runner::startPrism);
+    assertThat(reservedPort.get()).isGreaterThan(0);
+    assertThat(PrismRunner.isPortReserved(reservedPort.get())).isFalse();
+  }
+
+  @Test
+  public void runStopsPrismAndReleasesPortWhenDelegateRunFails() throws Exception {
+    TestPrismPipelineOptions options = options();
+    options.setDefaultEnvironmentType(Environments.ENVIRONMENT_DOCKER);
+    options.setFilesToStage(Collections.emptyList());
+    options.setJobServerTimeout(5);
+
+    AtomicReference<PrismExecutor> startedExecutor = new AtomicReference<>();
+    PrismRunner runner =
+        new PrismRunner(options) {
+          @Override
+          PrismExecutor startPrism() throws IOException {
+            PrismExecutor executor = super.startPrism();
+            startedExecutor.set(executor);
+            return executor;
+          }
+        };
+    Pipeline failingPipeline =
+        mock(
+            Pipeline.class,
+            invocation -> {
+              throw new RuntimeException("delegate boom");
+            });
+
+    RuntimeException thrown =
+        assertThrows(RuntimeException.class, () -> runner.run(failingPipeline));
+    assertThat(thrown).hasMessageThat().isEqualTo("delegate boom");
+    assertThat(startedExecutor.get()).isNotNull();
+    assertThat(startedExecutor.get().isAlive()).isFalse();
+    int port = Integer.parseInt(options.getJobEndpoint().substring("localhost:".length()));
+    assertThat(PrismRunner.isPortReserved(port)).isFalse();
+  }
+
+  @Test
+  public void runPreservesDelegateExceptionWhenStopThrows() {
+    PrismPipelineOptions options = PipelineOptionsFactory.create().as(PrismPipelineOptions.class);
+    options.setRunner(PrismRunner.class);
+    options.setDefaultEnvironmentType(Environments.ENVIRONMENT_DOCKER);
+    options.setFilesToStage(Collections.emptyList());
+    options.setJobEndpoint("localhost:12345");
+
+    PrismExecutor failingStopExecutor = mock(PrismExecutor.class);
+    IllegalStateException stopFailure = new IllegalStateException("stop boom");
+    doThrow(stopFailure).when(failingStopExecutor).stop();
+
+    PrismRunner runner =
+        new PrismRunner(options) {
+          @Override
+          PrismExecutor startPrism() {
+            return failingStopExecutor;
+          }
+        };
+    Pipeline failingPipeline =
+        mock(
+            Pipeline.class,
+            invocation -> {
+              throw new RuntimeException("delegate boom");
+            });
+
+    RuntimeException thrown =
+        assertThrows(RuntimeException.class, () -> runner.run(failingPipeline));
+    assertThat(thrown).hasMessageThat().isEqualTo("delegate boom");
+    assertThat(Arrays.asList(thrown.getSuppressed())).containsExactly(stopFailure);
   }
 
   @Test

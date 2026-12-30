@@ -107,7 +107,11 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
         PortableRunner delegate = PortableRunner.fromOptions(prismPipelineOptions);
         return new PrismPipelineResult(delegate.run(pipeline), executor::stop);
       } catch (RuntimeException | Error e) {
-        executor.stop();
+        try {
+          executor.stop();
+        } catch (Throwable stopError) {
+          e.addSuppressed(stopError);
+        }
         throw e;
       }
     } catch (IOException e) {
