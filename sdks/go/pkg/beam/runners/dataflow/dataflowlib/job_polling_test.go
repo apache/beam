@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"golang.org/x/oauth2"
 	df "google.golang.org/api/dataflow/v1b3"
 	"google.golang.org/api/googleapi"
@@ -37,11 +38,13 @@ func TestWaitForCompletion(t *testing.T) {
 		name      string
 		statuses  []int
 		state     string
+		running   bool
 		wantCalls int32
 		wantCode  int
 		wantError string
 	}{
 		{name: "done", statuses: []int{http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 1},
+		{name: "running_then_unavailable_then_done", statuses: []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_DONE", running: true, wantCalls: 3},
 		{name: "unavailable_then_done", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
 		{name: "rate_limited_then_done", statuses: []int{http.StatusTooManyRequests, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
 		{name: "connection_closed_then_done", statuses: []int{0, http.StatusOK}, state: "JOB_STATE_DONE", wantCalls: 2},
@@ -73,7 +76,11 @@ func TestWaitForCompletion(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
 				if status == http.StatusOK {
-					json.NewEncoder(w).Encode(&df.Job{CurrentState: test.state})
+					state := test.state
+					if test.running && index == 0 {
+						state = "JOB_STATE_RUNNING"
+					}
+					json.NewEncoder(w).Encode(&df.Job{CurrentState: state})
 				} else {
 					json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": status, "message": "status request failed"}})
 				}
@@ -83,7 +90,7 @@ func TestWaitForCompletion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = WaitForCompletion(context.Background(), client, "test-project", "us-central1", "test-job")
+			err = waitForCompletion(context.Background(), client, "test-project", "us-central1", "test-job", immediatePollTimer)
 			if test.wantCode != 0 {
 				var apiError *googleapi.Error
 				if !errors.As(err, &apiError) || apiError.Code != test.wantCode {
@@ -102,25 +109,96 @@ func TestWaitForCompletion(t *testing.T) {
 	}
 }
 
-func TestWaitForCompletionCanceledDuringRetry(t *testing.T) {
+func immediatePollTimer(time.Duration) <-chan time.Time {
+	ready := make(chan time.Time)
+	close(ready)
+	return ready
+}
+
+func TestWaitForCompletionCanceledWhileWaiting(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				json.NewEncoder(w).Encode(&df.Job{CurrentState: "JOB_STATE_RUNNING"})
+			}))
+			defer server.Close()
+			client, err := df.NewService(ctx, option.WithEndpoint(server.URL+"/"), option.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := func(d time.Duration) <-chan time.Time {
+				if (d == 30*time.Second) != (status == http.StatusOK) {
+					t.Errorf("unexpected delay %v after status %d", d, status)
+				}
+				cancel()
+				return nil
+			}
+			err = waitForCompletion(ctx, client, "test-project", "us-central1", "test-job", after)
+			if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
+				t.Errorf("got %v after %d requests, want cancellation after one request", err, calls.Load())
+			}
+		})
+	}
+}
+
+type pollingTransport func(*http.Request) (*http.Response, error)
+
+func (f pollingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWaitForCompletionCancelsInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		time.AfterFunc(100*time.Millisecond, cancel)
-	}))
-	defer server.Close()
-	client, err := df.NewService(context.Background(), option.WithEndpoint(server.URL+"/"), option.WithHTTPClient(server.Client()))
+	transport := pollingTransport(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		if !errors.Is(r.Context().Err(), context.Canceled) {
+			t.Error("poll request did not receive caller cancellation")
+		}
+		return nil, context.Canceled
+	})
+	client, err := df.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := WaitForCompletion(ctx, client, "test-project", "us-central1", "test-job"); !errors.Is(err, context.Canceled) {
 		t.Errorf("WaitForCompletion() = %v, want context.Canceled", err)
 	}
-	if got := calls.Load(); got != 1 {
-		t.Errorf("status requests = %d, want 1", got)
+}
+
+type failingTokenProvider struct {
+	calls atomic.Int32
+	err   *auth.Error
+}
+
+func (p *failingTokenProvider) Token(context.Context) (*auth.Token, error) {
+	p.calls.Add(1)
+	return nil, p.err
+}
+
+func TestWaitForCompletionCloudAuth(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			ctx := context.Background()
+			provider := &failingTokenProvider{err: &auth.Error{Response: &http.Response{StatusCode: code}}}
+			creds := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: provider})
+			client, err := df.NewService(ctx, option.WithAuthCredentials(creds))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = waitForCompletion(ctx, client, "test-project", "us-central1", "test-job", immediatePollTimer)
+			want := int32(1)
+			if code == http.StatusServiceUnavailable {
+				want = 5
+			}
+			if !errors.Is(err, provider.err) || provider.calls.Load() != want {
+				t.Errorf("got %v after %d token requests, want %v after %d", err, provider.calls.Load(), provider.err, want)
+			}
+		})
 	}
 }
 
@@ -193,7 +271,7 @@ func TestWaitForCompletionTokenErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = WaitForCompletion(ctx, client, "test-project", "us-central1", "test-job")
+			err = waitForCompletion(ctx, client, "test-project", "us-central1", "test-job", immediatePollTimer)
 			var wantJobCalls int32 = 1
 			if test.wantCode != 0 {
 				wantJobCalls = 0
