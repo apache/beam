@@ -325,3 +325,17 @@ resource "google_service_account_iam_member" "test_runner_act_as_compute_default
   role               = "roles/iam.serviceAccountUser"
   member             = google_service_account.beam_test_runner.member
 }
+
+# Allow ARC runner pods using GKE Workload Identity in arc-release-runners and
+# arc-test-runners to impersonate their dedicated GCP runner service accounts.
+resource "google_service_account_iam_member" "release_runner_workload_identity_user" {
+  service_account_id = google_service_account.beam_release_runner.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "serviceAccount:${var.project_id}.svc.id.goog[arc-release-runners/beam-release-runner]"
+}
+
+resource "google_service_account_iam_member" "test_runner_workload_identity_user" {
+  service_account_id = google_service_account.beam_test_runner.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "serviceAccount:${var.project_id}.svc.id.goog[arc-test-runners/beam-test-runner]"
+}
