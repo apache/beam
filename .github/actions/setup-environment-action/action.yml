@@ -56,7 +56,7 @@ runs:
   steps:
     - name: Install Python
       if: ${{ inputs.python-version != '' }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version == 'default' && '3.11' || inputs.python-version }}
         cache: ${{ inputs.python-cache == 'true' && 'pip' || '' }}
