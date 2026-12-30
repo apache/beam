@@ -40,8 +40,8 @@ class InfluxDBMetricsFetcher(MetricsFetcher):
     host = host.strip()
     parsed = urlparse(host)
     if (parsed.scheme not in ('http', 'https') or not parsed.hostname or
-        parsed.username is not None or parsed.query or parsed.fragment or
-        re.search(r'\s', host) or parsed.port == 0):
+        parsed.username is not None or parsed.params or '?' in host or
+        '#' in host or re.search(r'\s', host) or parsed.port == 0):
       raise ValueError('Expected an HTTP or HTTPS base URL for InfluxDB.')
     self._url = host.rstrip('/') + '/query'
     self._auth = (user.strip(), password)

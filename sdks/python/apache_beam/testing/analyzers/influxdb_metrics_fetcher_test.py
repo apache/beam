@@ -56,6 +56,10 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
                  'http://bad host',
                  'http://localhost:bad',
                  'http://u:p@host',
+                 'http://localhost:0',
+                 'http://localhost:8086?',
+                 'http://localhost:8086#',
+                 'http://localhost:8086/;p=1',
                  'http://host?db=test',
                  'http://host#fragment'):
       with self.subTest(host=host), self.assertRaises(ValueError):
@@ -226,9 +230,15 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
         self.assertEqual(self.get.call_args.kwargs['auth'], ('u', ' p '))
 
   def test_go_config(self):
-    repo_root = Path(__file__).resolve().parents[5]
-    config_path = (
-        repo_root / '.test-infra' / 'performance' / 'go_tests_config.yaml')
+    # Gradle runs tox from a nested copy of the SDK without .test-infra.
+    for parent in Path(__file__).resolve().parents:
+      infra = parent / '.test-infra'
+      if infra.is_dir():
+        break
+    else:
+      self.skipTest('Go configuration requires a Beam source checkout.')
+
+    config_path = infra / 'performance' / 'go_tests_config.yaml'
     config = perf_analysis_utils.read_test_config(str(config_path))
     expected = set()
     for runner, counts in [('dataflow', (4, 3, 7, 4, 2)),
