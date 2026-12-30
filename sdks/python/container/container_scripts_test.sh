@@ -41,6 +41,9 @@ run_script() (
           return 1
         fi
         ;;
+      '-m pip install --prefer-binary '*)
+        echo "python3 $* PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR:-}"
+        ;;
       '-m pip install '*--no-index*)
         echo "python3 $*"
         if [[ "${mock_add_pkg:-true}" == "true" ]]; then
@@ -94,14 +97,17 @@ set -e
 [[ "${fail_out}" == *"Container does not include required Beam dependencies"* ]]
 [[ "${fail_out}" != *"pip freeze --all"* ]]
 
-# install_python_deps.sh
+# install_python_deps.sh (default PIP_NO_CACHE_DIR=1 and explicit PIP_NO_CACHE_DIR=0 override)
 result="$(run_script install_python_deps)"
-[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt"* ]]
+[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=1"* ]]
 [[ "${result}" == *"python3 -c import nltk; nltk.download('stopwords')"* ]]
+
+result="$(PIP_NO_CACHE_DIR=0 run_script install_python_deps)"
+[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=0"* ]]
 
 touch "${work}/stopwords.zip"
 result="$(run_script install_python_deps "--nltk-stopwords-zip=${work}/stopwords.zip")"
-[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt"* ]]
+[[ "${result}" == *"python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt PIP_NO_CACHE_DIR=1"* ]]
 [[ "${result}" == *"zipfile -e ${work}/stopwords.zip"* && "${result}" != *"nltk.download"* ]]
 if run_script install_python_deps "--nltk-stopwords-zip=${work}/missing.zip" 2>/dev/null; then exit 1; fi
 if run_script install_python_deps --bad-flag=1 2>/dev/null; then exit 1; fi
@@ -113,13 +119,15 @@ result="$(run_script install_gcloud_sdk)"
 [[ "${result}" == *"tar -xf google-cloud-sdk.tar.gz"* ]]
 [[ "${result}" == *"install.sh"* ]]
 
-mkdir -p "${work}/gcloud_src/bin" "${work}/gcloud_empty"
+mkdir -p "${work}/gcloud_src/bin" "${work}/gcloud_empty" "${work}/gcloud_dir_not_file/bin/gcloud"
 touch "${work}/gcloud_src/bin/gcloud"
 chmod +x "${work}/gcloud_src/bin/gcloud"
 result="$(run_script install_gcloud_sdk "--from-dir=${work}/gcloud_src")"
-[[ "${result}" == *"tar -C ${work}/gcloud_src --exclude=./platform/bundledpythonunix"* ]]
+[[ "${result}" == *"tar -C ${work}/gcloud_src --exclude=./platform/bundledpythonunix --exclude=./.install/.backup --exclude=./deb --exclude=./data/cli -cf - ."* ]]
+[[ "${result}" == *"tar -C /usr/local/gcloud/google-cloud-sdk -xf -"* ]]
 [[ "${result}" != *"curl"* ]]
 if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_empty" 2>/dev/null; then exit 1; fi
+if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_dir_not_file" 2>/dev/null; then exit 1; fi
 if run_script install_gcloud_sdk --bad-flag=1 2>/dev/null; then exit 1; fi
 
 # generate_licenses.sh

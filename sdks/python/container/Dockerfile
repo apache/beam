@@ -50,6 +50,7 @@ RUN  \
 # BEGIN: INSTALL_PYTHON_DEPS_AND_GCLOUD
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
     --mount=type=cache,target=/root/.cache/pip \
+    PIP_NO_CACHE_DIR=0 \
     PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
     bash /tmp/container_scripts/install_python_deps.sh && \
     bash /tmp/container_scripts/install_gcloud_sdk.sh

@@ -27,6 +27,8 @@ if (( $# )) && [[ ! -f "${1#*=}" ]]; then
   exit 2
 fi
 
+export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"
+
 # Require all transitive dependencies and prefer prebuilt wheels.
 python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt
 rm -f /tmp/base_image_requirements.txt

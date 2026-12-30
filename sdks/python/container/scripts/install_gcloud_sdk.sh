@@ -31,7 +31,7 @@ fi
 readonly dest=/usr/local/gcloud/google-cloud-sdk
 if (( $# )); then
   src="${1#*=}"
-  if [[ ! -x "${src}/bin/gcloud" ]]; then
+  if [[ ! -f "${src}/bin/gcloud" || ! -x "${src}/bin/gcloud" ]]; then
     echo "Expected executable gcloud at ${src}/bin/gcloud" >&2
     exit 2
   fi
