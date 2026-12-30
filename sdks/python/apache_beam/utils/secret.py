@@ -734,18 +734,21 @@ class GcpHsmGeneratedSecret(Secret):
       raise RuntimeError(f'Failed to generate DEK with exception {e}')
 
 
-def _format_secret_option(
-    secret_type: str, params: dict[str, Optional[str]]) -> str:
+def _format_secret_option(secret_type: str, params: dict[str, Any]) -> str:
   """Formats 'type:<secret_type>;<param>:<value>;...', skipping None values.
 
   Raises:
-    ValueError: If a value is empty or contains ';' or '}', which secret
-      options and placeholders cannot hold.
+    ValueError: If a value is not a string, is empty, or contains ';' or '}',
+      which secret options and placeholders cannot hold.
   """
   parts = [f'type:{secret_type}']
   for name, value in params.items():
     if value is None:
       continue
+    if not isinstance(value, str):
+      raise ValueError(
+          f"{secret_type} parameter '{name}' must be a string in a secret "
+          f"option, got {type(value).__name__}.")
     if not value:
       raise ValueError(
           f"{secret_type} parameter '{name}' cannot be empty in a secret "

@@ -674,6 +674,15 @@ class SecretOptionTest(unittest.TestCase):
     secret = AwsSecret('my-secret', disable_ssl=True)
     with self.assertRaisesRegex(ValueError, 'disable_ssl'):
       secret.to_secret_option()
+    # A falsy value is still a setting that can't be written.
+    secret = AwsSecret('my-secret', disable_ssl=False)
+    with self.assertRaisesRegex(ValueError, 'disable_ssl'):
+      secret.to_secret_option()
+
+  def test_aws_secret_with_non_string_client_setting_raises(self):
+    secret = AwsSecret('my-secret', region_name=123)
+    with self.assertRaisesRegex(ValueError, 'region_name'):
+      secret.to_secret_option()
 
   def test_aws_secret_with_version_id(self):
     secret = AwsSecret('my-secret', version_id='v1')
