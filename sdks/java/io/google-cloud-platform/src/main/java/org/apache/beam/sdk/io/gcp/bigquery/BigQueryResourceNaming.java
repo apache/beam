@@ -107,6 +107,9 @@ class BigQueryResourceNaming {
 
   private static final String TEMPLATE_WITHOUT_RANDOM =
       BIGQUERY_JOB_TEMPLATE.replace("_{RANDOM}", "");
+  private static final String SANITIZED_JOB_NAME_REGEX = "[^\\s-]+";
+  private static final Pattern SANITIZED_JOB_NAME_PATTERN =
+      Pattern.compile(SANITIZED_JOB_NAME_REGEX);
   private static final Pattern STEP_UUID_PATTERN = Pattern.compile("[0-9a-f]{32}");
   private static final String TEMP_TABLE_JOB_TEMPLATE =
       TEMPLATE_WITHOUT_RANDOM
@@ -123,7 +126,7 @@ class BigQueryResourceNaming {
     String afterJobId = TEMP_TABLE_JOB_TEMPLATE.substring(jobIdIdx + "{JOB_ID}".length());
     return Pattern.compile(
         Pattern.quote(beforeJobId)
-            + "[^\\s-]+"
+            + SANITIZED_JOB_NAME_REGEX
             + Pattern.quote(afterJobId)
             + TEMP_TABLE_SUFFIX_PATTERN.pattern());
   }
@@ -161,7 +164,8 @@ class BigQueryResourceNaming {
       return null;
     }
     String stepPart = sepAndStep.substring(between.length());
-    if (!STEP_UUID_PATTERN.matcher(stepPart).matches() || jobNamePart.isEmpty()) {
+    if (!STEP_UUID_PATTERN.matcher(stepPart).matches()
+        || !SANITIZED_JOB_NAME_PATTERN.matcher(jobNamePart).matches()) {
       return null;
     }
     return jobNamePart;
@@ -235,8 +239,9 @@ class BigQueryResourceNaming {
       throw new IllegalArgumentException("Job name must be non-empty.");
     }
     String sanitizedJobName = jobName.replace("-", "");
-    if (sanitizedJobName.isEmpty()) {
-      throw new IllegalArgumentException("Sanitized job name must be non-empty.");
+    if (!SANITIZED_JOB_NAME_PATTERN.matcher(sanitizedJobName).matches()) {
+      throw new IllegalArgumentException(
+          "Sanitized job name must be non-empty and contain no whitespace.");
     }
     String expectedPrefix = TEMP_TABLE_JOB_TEMPLATE.replace("{JOB_ID}", sanitizedJobName);
     String actualTableId = validated.getTableId();

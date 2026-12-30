@@ -173,13 +173,20 @@ public class BigQueryResourceNamingTest {
         "jobv1",
         BigQueryResourceNaming.extractSanitizedJobName(tempPrefix, JobType.TEMP_TABLE_LOAD));
 
-    // Rejects wrong JobType, null, synthetic test tokens, empty job name, and malformed UUIDs.
+    // Rejects wrong JobType, null, synthetic test tokens, empty/hyphen/whitespace job names, and
+    // malformed UUIDs.
     assertNull(BigQueryResourceNaming.extractSanitizedJobName(null, JobType.COPY));
     assertNull(BigQueryResourceNaming.extractSanitizedJobName("copyJobId", JobType.COPY));
     assertNull(BigQueryResourceNaming.extractSanitizedJobName(copyPrefix, JobType.LOAD));
     assertNull(
         BigQueryResourceNaming.extractSanitizedJobName(
             "beam_bq_job_COPY__" + stepUuid, JobType.COPY));
+    assertNull(
+        BigQueryResourceNaming.extractSanitizedJobName(
+            "beam_bq_job_COPY_job-v1_" + stepUuid, JobType.COPY));
+    assertNull(
+        BigQueryResourceNaming.extractSanitizedJobName(
+            "beam_bq_job_COPY_job v1_" + stepUuid, JobType.COPY));
     assertNull(
         BigQueryResourceNaming.extractSanitizedJobName(
             "beam_bq_job_COPY_jobv1_" + stepUuid.toUpperCase(), JobType.COPY));
@@ -302,6 +309,22 @@ public class BigQueryResourceNamingTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> BigQueryResourceNaming.validateTempTableReference(validRef, "proj", "ds", "---"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryResourceNaming.validateTempTableReference(
+                new TableReference()
+                    .setProjectId("proj")
+                    .setDatasetId("ds")
+                    .setTableId(
+                        "beam_bq_job_TEMP_TABLE_LOAD_prod 1_"
+                            + stepUuid
+                            + "_"
+                            + destHash
+                            + "_00001"),
+                "proj",
+                "ds",
+                "prod 1"));
 
     // Project / dataset mismatches and null table ID.
     assertThrows(

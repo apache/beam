@@ -577,22 +577,21 @@ class WriteRename
 
       TableDestination outputDestination;
       TableReference expectedDestRef;
-      boolean destinationMatched = true;
       if (staticDestinations != null) {
         TableDestination configuredDestination = staticDestinations.getDestination(null);
         expectedDestRef = resolveTableReferenceWithDefaultProject(configuredDestination, bqOptions);
         @Nullable TableDestination elementDestination = tempTable.getKey();
-        destinationMatched = matchesResolvedTable(elementDestination, expectedDestRef, bqOptions);
-        if (destinationMatched && elementDestination != null) {
-          outputDestination = elementDestination.withTableReference(expectedDestRef);
-        } else {
-          outputDestination = configuredDestination.withTableReference(expectedDestRef);
+        if (!matchesResolvedTable(elementDestination, expectedDestRef, bqOptions)
+            || elementDestination == null) {
           LOG.error(
-              "Destination {} does not match configured destination {} during temp table cleanup.",
+              "Skipping temp table cleanup because destination {} does not match configured"
+                  + " destination {}.",
               elementDestination,
-              outputDestination);
+              configuredDestination.withTableReference(expectedDestRef));
           invalidTempTableCounter.inc();
+          return;
         }
+        outputDestination = elementDestination.withTableReference(expectedDestRef);
       } else {
         @Nullable TableDestination elementDestination = tempTable.getKey();
         if (elementDestination == null || elementDestination.getTableSpec() == null) {
@@ -640,15 +639,7 @@ class WriteRename
         removeTemporaryTables(getDatasetService(pipelineOptions), validTableReferences);
       }
 
-      // Skip emitting WriteResult when the static destination key did not match or when a
-      // non-empty batch had no valid temporary tables.
-      if (!destinationMatched) {
-        LOG.error(
-            "Suppressing output for mismatched destination {} (expected {}).",
-            tempTable.getKey(),
-            outputDestination);
-        return;
-      }
+      // Skip emitting WriteResult when a non-empty batch had no valid temporary tables.
       if (!rawTempTables.isEmpty() && validTableReferences.isEmpty()) {
         LOG.error(
             "Suppressing output for destination {} because no temporary tables passed validation.",

@@ -5679,6 +5679,24 @@ public class BigQueryIOWriteTest implements Serializable {
     }
   }
 
+  private static class RecordingDeleteDatasetService extends FakeDatasetService {
+    private static final List<TableReference> DELETED_TABLES =
+        Collections.synchronizedList(Lists.newArrayList());
+
+    static void clearDeletedTables() {
+      DELETED_TABLES.clear();
+    }
+
+    static List<TableReference> getDeletedTables() {
+      return ImmutableList.copyOf(DELETED_TABLES);
+    }
+
+    @Override
+    public void deleteTable(TableReference tableRef) {
+      DELETED_TABLES.add(tableRef);
+    }
+  }
+
   @Test
   public void testWriteRenameAcceptsValidTempTablesWithSpecialJobNameAndPartitionDecorator()
       throws Exception {
@@ -5727,6 +5745,7 @@ public class BigQueryIOWriteTest implements Serializable {
     // Direct WriteRename with regex-special chars in jobName, $YYYYMMDD partition decorator,
     // and omitted pane index (negative index).
     RecordingCopyJobService.clearCopyConfigs();
+    RecordingDeleteDatasetService.clearDeletedTables();
     options.setJobName("bq-ingest.job+1");
     TableDestination decoratedDest =
         new TableDestination("project-id:dataset-id.table-id$20200101", null);
@@ -5743,7 +5762,7 @@ public class BigQueryIOWriteTest implements Serializable {
 
     FakeBigQueryServices recordingServices =
         new FakeBigQueryServices()
-            .withDatasetService(fakeDatasetService)
+            .withDatasetService(new RecordingDeleteDatasetService())
             .withJobService(new RecordingCopyJobService());
     Pipeline decoratedPipeline = Pipeline.create(options);
     PCollectionView<String> copyJobIdView =
@@ -5751,31 +5770,36 @@ public class BigQueryIOWriteTest implements Serializable {
     List<KV<TableDestination, WriteTables.Result>> decoratedElement =
         ImmutableList.of(
             KV.of(decoratedDest, WriteTables.Result.of(toJsonString(validDecoratedTemp), true)));
-    decoratedPipeline
-        .apply(
-            Create.of(
-                    ImmutableList.of(
-                        (Iterable<KV<TableDestination, WriteTables.Result>>) decoratedElement))
-                .withCoder(
-                    IterableCoder.of(
-                        KvCoder.of(TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
-        .apply(
-            new WriteRename(
-                recordingServices,
-                copyJobIdView,
-                BigQueryIO.Write.WriteDisposition.WRITE_EMPTY,
-                BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED,
-                3,
-                null,
-                null,
-                null,
-                copyJobIdView));
+    PCollection<TableDestination> decoratedOutputs =
+        decoratedPipeline
+            .apply(
+                Create.of(
+                        ImmutableList.of(
+                            (Iterable<KV<TableDestination, WriteTables.Result>>) decoratedElement))
+                    .withCoder(
+                        IterableCoder.of(
+                            KvCoder.of(
+                                TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+            .apply(
+                new WriteRename(
+                    recordingServices,
+                    copyJobIdView,
+                    BigQueryIO.Write.WriteDisposition.WRITE_EMPTY,
+                    BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED,
+                    3,
+                    null,
+                    null,
+                    null,
+                    copyJobIdView));
+    PAssert.that(decoratedOutputs).containsInAnyOrder(decoratedDest);
     decoratedPipeline.run().waitUntilFinish();
 
     assertEquals(1, RecordingCopyJobService.getCopyConfigs().size());
     assertEquals(
         ImmutableList.of(validDecoratedTemp),
         RecordingCopyJobService.getCopyConfigs().get(0).getSourceTables());
+    assertEquals(
+        ImmutableList.of(validDecoratedTemp), RecordingDeleteDatasetService.getDeletedTables());
   }
 
   @Test
@@ -6149,8 +6173,7 @@ public class BigQueryIOWriteTest implements Serializable {
     ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> cleanupParDo =
         extractRemoveTempTablesParDo(options, write);
 
-    // Case 1: mismatched key + valid temp table -> deletes valid temp table (no leak) and
-    // suppresses output.
+    // Case 1: mismatched key + valid temp table -> skips all deletion and suppresses output.
     // Case 2: mismatched key + only invalid table -> preserves invalid table and suppresses output.
     // Case 3: mismatched key + empty temp table list -> suppresses output.
     Pipeline cleanupPipeline = Pipeline.create(options);
@@ -6173,7 +6196,9 @@ public class BigQueryIOWriteTest implements Serializable {
     PipelineResult result = cleanupPipeline.run();
     result.waitUntilFinish();
 
-    assertNull(fakeDatasetService.getTable(validTempTable));
+    assertNotNull(
+        "Mismatched static destination must not delete any tables",
+        fakeDatasetService.getTable(validTempTable));
     assertNotNull(fakeDatasetService.getTable(existingTable));
     loggedWriteRename.verifyError("does not match configured destination");
 
@@ -6191,7 +6216,7 @@ public class BigQueryIOWriteTest implements Serializable {
     for (MetricResult<Long> counter : metrics.getCounters()) {
       skippedCount += counter.getAttempted();
     }
-    assertEquals(4L, skippedCount);
+    assertEquals(3L, skippedCount);
   }
 
   @Test
@@ -6432,8 +6457,21 @@ public class BigQueryIOWriteTest implements Serializable {
     }
     assertTrue(fakeJobService.getAllJobs().isEmpty());
 
-    // Verify TempTableCleanupFn wired by WriteRenameTriggered has zero side inputs, preserves
-    // temp tables outside tempDataset, and suppresses output on mismatched static destinations.
+    // Verify TempTableCleanupFn wired by WriteRenameTriggered has zero side inputs, does not
+    // delete any tables (including another concurrent job's staging table in tempDataset) on a
+    // mismatched static destination, and suppresses output.
+    String concurrentJobPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "concurrent-job", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    TableReference concurrentJobTemp =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    concurrentJobPrefix, configuredDest, 3, 0));
+    fakeDatasetService.createTable(new Table().setTableReference(concurrentJobTemp));
+
     ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> triggeredCleanupParDo =
         extractRemoveTempTablesParDo(options, triggeredWrite, true);
     assertTrue(
@@ -6448,7 +6486,9 @@ public class BigQueryIOWriteTest implements Serializable {
                         KV.<TableDestination, List<String>>of(
                             new TableDestination("project-id:dataset-id.other_target", null),
                             ImmutableList.of(
-                                toJsonString(validTempTable), toJsonString(wrongDatasetTemp))))
+                                toJsonString(validTempTable),
+                                toJsonString(concurrentJobTemp),
+                                toJsonString(wrongDatasetTemp))))
                     .withCoder(
                         KvCoder.of(TableDestinationCoder.of(), ListCoder.of(StringUtf8Coder.of()))))
             .apply(ParDo.of(triggeredCleanupParDo.getFn()))
@@ -6456,9 +6496,12 @@ public class BigQueryIOWriteTest implements Serializable {
     PAssert.that(emitted).empty();
     triggeredCleanupPipeline.run().waitUntilFinish();
 
-    assertNull(
-        "Valid temp table in tempDataset should be cleaned up",
+    assertNotNull(
+        "Mismatched static destination must not delete temp tables",
         fakeDatasetService.getTable(validTempTable));
+    assertNotNull(
+        "Mismatched static destination must not delete concurrent job temp tables",
+        fakeDatasetService.getTable(concurrentJobTemp));
     assertNotNull(
         "Table outside tempDataset must remain intact",
         fakeDatasetService.getTable(wrongDatasetTemp));
