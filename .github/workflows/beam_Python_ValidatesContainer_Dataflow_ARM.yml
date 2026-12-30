@@ -49,34 +49,29 @@ jobs:
     name: ${{ matrix.job_name }} (${{ matrix.python_version }})
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         job_name: [beam_Python_ValidatesContainer_Dataflow_ARM]
-        python_version: ['3.11','3.12','3.13','3.14']
+        # Start 3.14 first (LPT) under max-parallel: 2 (300m vs 120m timeout).
+        python_version: ['3.14','3.11','3.12','3.13']
     if: |
       github.event_name == 'push' ||
       (github.event_name == 'schedule' && github.repository == 'apache/beam') ||
       github.event_name == 'workflow_dispatch'
 
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, ubuntu-24.04, highmem]
     # Python 3.14 multiarch container builds compile many deps from source on arm64.
     timeout-minutes: ${{ matrix.python_version == '3.14' && 300 || 120 }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v2.0.0
       - name: Setup repository
         uses: ./.github/actions/setup-action
       - name: Setup environment
         uses: ./.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python_version }}
-      - name: Authenticate on GCP
-        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
-        with:
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: Set up Docker Buildx
