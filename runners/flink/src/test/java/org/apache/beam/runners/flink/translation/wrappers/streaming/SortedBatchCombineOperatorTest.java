@@ -628,10 +628,18 @@ public class SortedBatchCombineOperatorTest {
 
   @Test
   public void mixedUnknownAndKnownSizeRecordsUseCountThreshold() throws Exception {
+    CountingStringCoder valueCoder = new CountingStringCoder();
+    FullWindowedValueCoder<KV<Long, Iterable<String>>> windowedCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(VarLongCoder.of(), IterableCoder.of(valueCoder)),
+            GlobalWindow.Coder.INSTANCE);
+    LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+        new LengthPrefixedCoderTypeSerializer<>(windowedCoder, false, true);
+
     try (IOManagerAsync ioManager = new IOManagerAsync(tempFolder.getRoot().getPath())) {
       SortedBatchCombineOperator.BufferingCombiner<String> combiner =
           new SortedBatchCombineOperator.BufferingCombiner<>(
-              IterableCoder.of(StringUtf8Coder.of()), 1024L * 1024L, 2);
+              IterableCoder.of(valueCoder), 1024L * 1024L, 2);
       combiner.open(ioManager);
       FlinkPipelineOptions opts = options();
 
@@ -642,12 +650,24 @@ public class SortedBatchCombineOperatorTest {
       assertThat(first, instanceOf(DiskBackedIterable.class));
       assertThat(first, contains("a", "b"));
 
-      // Next key has only small known-size records and stays in memory.
-      combiner.add(singletonList("c"), 50, opts);
-      combiner.add(singletonList("d"), 50, opts);
+      // Unknown-size record followed by a small lazy record hits the count threshold without
+      // decoding the lazy value.
+      valueCoder.decodes.set(0);
+      combiner.add(singletonList("c"), opts);
+      LazyKvWindowedValue<?, Iterable<String>> lazy =
+          (LazyKvWindowedValue<?, Iterable<String>>) lazyElement(serializer, 2L, "d");
+      assertThat(combiner.tryAddLazy(lazy, opts), is(true));
+      assertThat(valueCoder.decodes.get(), is(0));
       Iterable<String> second = combiner.finish(opts);
-      assertThat(second, not(instanceOf(DiskBackedIterable.class)));
+      assertThat(second, instanceOf(DiskBackedIterable.class));
       assertThat(second, contains("c", "d"));
+
+      // Next key has only small known-size records and stays in memory.
+      combiner.add(singletonList("e"), 50, opts);
+      combiner.add(singletonList("f"), 50, opts);
+      Iterable<String> third = combiner.finish(opts);
+      assertThat(third, not(instanceOf(DiskBackedIterable.class)));
+      assertThat(third, contains("e", "f"));
 
       combiner.close();
     }
