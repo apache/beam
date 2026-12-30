@@ -50,10 +50,6 @@ impl RowDerive<'_> {
     /// A type without type parameters builds its schema once, in a static.
     fn emit_beam_schema(&self) -> TokenStream2 {
         let krate = self.krate;
-        let id = match self.id {
-            Some(id) => quote!(::core::option::Option::Some(#id.to_string())),
-            None => quote!(::core::option::Option::None),
-        };
         let field_decls = self.fields.iter().map(|f| {
             let beam_name = &f.beam_name;
             let field_type = &f.field_type;
@@ -65,13 +61,20 @@ impl RowDerive<'_> {
                 None => quote!(#krate::schema::Field::new(#beam_name, #field_type)),
             }
         });
-        let build_schema = quote! {
-            let mut schema = #krate::schema::Schema::new(::std::vec![
-                #(#field_decls),*
-            ]);
-            schema.id = #id;
-            ::std::sync::Arc::new(schema)
+        let schema_expr = match self.id {
+            Some(id) => quote! {
+                #krate::schema::Schema::from_unique_fields(::std::vec![
+                    #(#field_decls),*
+                ])
+                .with_id(#id)
+            },
+            None => quote! {
+                #krate::schema::Schema::from_unique_fields(::std::vec![
+                    #(#field_decls),*
+                ])
+            },
         };
+        let build_schema = quote!(::std::sync::Arc::new(#schema_expr));
         let body = if self.has_type_params {
             build_schema
         } else {
@@ -134,7 +137,7 @@ impl RowDerive<'_> {
                 Self,
                 #krate::schema::SchemaError,
             > {
-                let __fields = &row.schema().fields;
+                let __fields = row.schema().fields();
                 let __values = row.values();
                 if __fields.len() == #num_fields #(#same_name_checks)* {
                     ::core::result::Result::Ok(Self {
@@ -176,17 +179,18 @@ impl RowDerive<'_> {
             let beam_name = &f.beam_name;
             let matches_ft = &f.matches_field_type;
             let pos_check = f.encoding_position.map(|pos| {
-                quote!(&& schema.fields[#index].encoding_position == ::core::option::Option::Some(#pos))
+                quote!(&& __fields[#index].encoding_position == ::core::option::Option::Some(#pos))
             });
             quote! {
-                && schema.fields[#index].name == #beam_name
+                && __fields[#index].name == #beam_name
                 #pos_check
-                && #matches_ft(&schema.fields[#index].field_type)
+                && #matches_ft(&__fields[#index].field_type)
             }
         });
         quote! {
             fn matches_schema(schema: &#krate::schema::Schema) -> bool {
-                schema.fields.len() == #num_fields
+                let __fields = schema.fields();
+                __fields.len() == #num_fields
                     && schema.encoding_positions_set == #positions_set
                     #(#checks)*
             }

@@ -249,7 +249,7 @@ impl From<&Schema> for proto::Schema {
     fn from(s: &Schema) -> Self {
         proto::Schema {
             fields: s
-                .fields
+                .fields()
                 .iter()
                 .map(|f| proto::Field {
                     encoding_position: if s.encoding_positions_set {
@@ -284,12 +284,12 @@ impl TryFrom<proto::Schema> for Schema {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Schema {
+        Schema::from_proto_parts(
             fields,
-            id: (!s.id.is_empty()).then_some(s.id),
-            encoding_positions_set: positions_set,
-            options: options_from_proto(s.options)?,
-        })
+            (!s.id.is_empty()).then_some(s.id),
+            positions_set,
+            options_from_proto(s.options)?,
+        )
     }
 }
 

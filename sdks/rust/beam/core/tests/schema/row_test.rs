@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use beam_core::schema::{FieldType, FieldValue, Row, Schema, SchemaError, TypeInfo};
 
-use super::common::{id_and_name, type_mismatch, unexpected_null};
+use super::common::{id_and_name, single_field, type_mismatch, unexpected_null};
 
 #[test]
 fn row_new_exposes_schema_values_and_slot_lookups() {
@@ -85,7 +85,7 @@ fn row_new_checks_field_types_and_nullability() {
 
 #[test]
 fn typed_getters_read_all_supported_field_types() {
-    let inner_schema = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
+    let inner_schema = single_field("x", FieldType::int32());
     let inner_row = Row::builder(Arc::clone(&inner_schema))
         .with_value(5i32)
         .build()
@@ -110,7 +110,8 @@ fn typed_getters_read_all_supported_field_types() {
                 FieldType::map(FieldType::string(), FieldType::int64()),
             )
             .field("nested", FieldType::row(inner_schema))
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(schema)
         .with_value(-4i8)
@@ -161,7 +162,8 @@ fn typed_getters_widen_int32_to_i64_and_float_to_f64_only() {
             .field("i16", FieldType::int16())
             .field("i32", FieldType::int32())
             .field("f32", FieldType::float())
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(schema)
         .with_value(-4i8)
@@ -218,7 +220,8 @@ fn typed_getters_handle_null_fields_with_schema_type_checks() {
                 FieldType::new(TypeInfo::Iterable(Box::new(FieldType::int32())), false),
             )
             .nullable_field("ts", nested_logical)
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(schema)
         .with_null()
@@ -255,7 +258,8 @@ fn typed_getters_reject_unknown_field_and_mismatched_values() {
                 "map",
                 FieldType::map(FieldType::string(), FieldType::int64()),
             )
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(schema)
         .with_value("secret-payload")
@@ -304,7 +308,8 @@ fn typed_getters_read_logical_field_through_representation_type() {
         Schema::builder()
             .nullable_field("id", FieldType::int64())
             .field("ts", logical_ts)
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(schema)
         .with_value(42i64)

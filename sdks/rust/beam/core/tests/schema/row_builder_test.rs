@@ -21,15 +21,16 @@ use std::sync::Arc;
 
 use beam_core::schema::{FieldType, FieldValue, Row, Schema, SchemaError, TypeInfo};
 
-use super::common::{id_and_name, nan_option_schema, type_mismatch, unexpected_null};
+use super::common::{id_and_name, nan_option_schema, single_field, type_mismatch, unexpected_null};
 
 fn build_single(
     name: &str,
     field_type: FieldType,
     value: Option<FieldValue>,
 ) -> Result<Row, SchemaError> {
-    let schema = Arc::new(Schema::builder().field(name, field_type).build());
-    Row::builder(schema).with_optional_value(value).build()
+    Row::builder(single_field(name, field_type))
+        .with_optional_value(value)
+        .build()
 }
 
 #[test]
@@ -39,7 +40,8 @@ fn positional_builder_sets_values_and_nulls() {
             .field("a", FieldType::int32())
             .field("b", FieldType::string())
             .nullable_field("c", FieldType::boolean())
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     let row = Row::builder(Arc::clone(&schema))
         .with_value(123i32)
@@ -69,7 +71,8 @@ fn positional_builder_rejects_wrong_count_and_handles_empty_schema() {
         Schema::builder()
             .nullable_field("a", FieldType::int64())
             .nullable_field("b", FieldType::string())
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     assert_eq!(
         Row::builder(Arc::clone(&all_nullable)).build(),
@@ -185,7 +188,8 @@ fn named_builder_rejects_omitted_or_eager_null_non_nullable_field() {
         Schema::builder()
             .field("req_int", FieldType::int64())
             .field("req_str", FieldType::string())
-            .build(),
+            .build()
+            .expect("schema builds"),
     );
     assert_eq!(
         Row::named_builder(Arc::clone(&schema))
@@ -389,7 +393,7 @@ fn row_builder_checks_map_entries_and_value_nullability() {
 
 #[test]
 fn row_builder_checks_nested_row_schema() {
-    let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
+    let inner = single_field("x", FieldType::int32());
     let row_type = FieldType::row(Arc::clone(&inner));
     let valid_inner = Row::builder(Arc::new((*inner).clone()))
         .with_value(5i32)
@@ -404,7 +408,7 @@ fn row_builder_checks_nested_row_schema() {
         .is_ok()
     );
 
-    let other_schema = Arc::new(Schema::builder().field("y", FieldType::int64()).build());
+    let other_schema = single_field("y", FieldType::int64());
     let wrong_schema_row = Row::builder(other_schema)
         .with_value(1i64)
         .build()
@@ -499,7 +503,7 @@ fn row_builder_checks_logical_field_representation_and_nullability() {
 
 #[test]
 fn row_builder_checks_container_backed_logical_fields() {
-    let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
+    let inner = single_field("x", FieldType::int32());
     let row_logical = FieldType::logical(
         "beam:logical_type:row_wrapper:v1",
         Vec::new(),
@@ -523,7 +527,7 @@ fn row_builder_checks_container_backed_logical_fields() {
             .get_row("wrapped"),
         Ok(None)
     );
-    let wrong_schema = Arc::new(Schema::builder().field("y", FieldType::int64()).build());
+    let wrong_schema = single_field("y", FieldType::int64());
     let wrong_inner = Row::builder(wrong_schema)
         .with_value(1i64)
         .build()

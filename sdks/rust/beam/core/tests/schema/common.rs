@@ -25,12 +25,22 @@ use beam_model::pipeline as proto;
 use proto::atomic_type_value::Value as ProtoAtomic;
 use proto::field_value::FieldValue as ProtoValue;
 
+pub(super) fn single_field(name: &str, field_type: FieldType) -> Arc<Schema> {
+    Arc::new(
+        Schema::builder()
+            .field(name, field_type)
+            .build()
+            .expect("single-field schema"),
+    )
+}
+
 pub(super) fn id_and_name() -> Arc<Schema> {
     Arc::new(
         Schema::builder()
             .field("id", FieldType::int64())
             .nullable_field("name", FieldType::string())
-            .build(),
+            .build()
+            .expect("schema builds"),
     )
 }
 

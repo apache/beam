@@ -131,7 +131,7 @@ impl Row {
                 actual: values.len(),
             });
         }
-        for (field, value) in schema.fields.iter().zip(&values) {
+        for (field, value) in schema.fields().iter().zip(&values) {
             check_field(field, value.as_ref())?;
         }
         Ok(Self { schema, values })
@@ -153,7 +153,7 @@ impl Row {
         }
         debug_assert!(
             schema
-                .fields
+                .fields()
                 .iter()
                 .zip(&values)
                 .all(|(field, value)| check_field(field, value.as_ref()).is_ok()),
@@ -209,13 +209,17 @@ impl Row {
         matches_type: impl FnOnce(&TypeInfo) -> bool,
         extract: impl FnOnce(&'a FieldValue) -> Option<T>,
     ) -> Result<Option<T>, SchemaError> {
-        let (field, slot) = self
+        let index = self
             .schema
-            .fields
-            .iter()
-            .zip(&self.values)
-            .find(|(field, _)| field.name == name)
+            .field_index(name)
             .ok_or_else(|| SchemaError::FieldNotFound(name.to_string()))?;
+        let (Some(field), Some(slot)) = (self.schema.fields().get(index), self.values.get(index))
+        else {
+            return Err(SchemaError::IndexOutOfBounds(
+                index,
+                self.schema.num_fields(),
+            ));
+        };
         let field_type = &field.field_type;
         let underlying = underlying_type_info(field_type);
         if !matches_type(underlying) {
@@ -431,7 +435,7 @@ impl PositionalRowBuilder {
     fn push(mut self, value: Option<FieldValue>) -> Self {
         if let Ok(values) = &mut self.values {
             let index = values.len();
-            if let Some(field) = self.schema.fields.get(index) {
+            if let Some(field) = self.schema.fields().get(index) {
                 match check_field(field, value.as_ref()) {
                     Ok(()) => values.push(value),
                     Err(err) => self.values = Err(err),
@@ -498,14 +502,17 @@ impl NamedRowBuilder {
 
     fn set(mut self, name: &str, value: Option<FieldValue>) -> Self {
         if let Ok(values) = &mut self.values {
-            let Some((field, slot)) = self
-                .schema
-                .fields
-                .iter()
-                .zip(values.iter_mut())
-                .find(|(field, _)| field.name == name)
-            else {
+            let Some(index) = self.schema.field_index(name) else {
                 self.values = Err(SchemaError::FieldNotFound(name.to_string()));
+                return self;
+            };
+            let (Some(field), Some(slot)) =
+                (self.schema.fields().get(index), values.get_mut(index))
+            else {
+                self.values = Err(SchemaError::IndexOutOfBounds(
+                    index,
+                    self.schema.num_fields(),
+                ));
                 return self;
             };
             match check_field(field, value.as_ref()) {
@@ -542,7 +549,7 @@ impl NamedRowBuilder {
     ///   nested collections and row schemas.
     pub fn build(self) -> Result<Row, SchemaError> {
         let values = self.values?;
-        for (field, value) in self.schema.fields.iter().zip(&values) {
+        for (field, value) in self.schema.fields().iter().zip(&values) {
             if value.is_none() && !field.field_type.nullable {
                 return Err(SchemaError::UnexpectedNull {
                     expected: format!("{} (field '{}')", field.field_type, field.name),
