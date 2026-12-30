@@ -62,6 +62,8 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptedKey;
+import org.apache.iceberg.encryption.EncryptingFileIO;
+import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.hadoop.HadoopConfigurable;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
@@ -293,6 +295,9 @@ public class SerializableTableSpecTest {
     ((SupportsStorageCredentials) table.io()).setCredentials(credentials);
 
     SerializableTableSpec original = TestFixtures.tableSpec(tableId, table);
+    // An encrypted table's FileIO wraps the one that has the properties and the credentials
+    FileIO encrypting = EncryptingFileIO.combine(table.io(), PlaintextEncryptionManager.instance());
+    assertEquals(original, original.toBuilder().setFileIO(encrypting).build());
     SchemaCoder<SerializableTableSpec> coder = SerializableTableSpec.getCoder();
 
     SerializableTableSpec decoded = CoderUtils.clone(coder, original);

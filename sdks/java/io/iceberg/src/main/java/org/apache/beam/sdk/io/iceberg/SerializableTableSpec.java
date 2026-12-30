@@ -433,6 +433,7 @@ public abstract class SerializableTableSpec implements Serializable {
     /** Sets the {@link FileIO} JSON and any storage credentials the {@link FileIO} holds. */
     @SchemaIgnore
     public Builder setFileIO(FileIO fileIO) {
+      fileIO = withoutEncryption(fileIO);
       List<StorageCredential> credentials =
           fileIO instanceof SupportsStorageCredentials
               ? ((SupportsStorageCredentials) fileIO).credentials()
@@ -510,7 +511,7 @@ public abstract class SerializableTableSpec implements Serializable {
             .setOrderId(table.sortOrder().orderId())
             .setSortOrdersJson(sortOrdersJson.build())
             .setProperties(table.properties())
-            .setFileIO(withoutEncryption(table.io()))
+            .setFileIO(table.io())
             .setEncryptedKeyJsons(encryptedKeyJsons)
             .setLastUpdatedMillis(lastUpdatedMillis)
             .build();
