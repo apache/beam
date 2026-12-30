@@ -17,14 +17,19 @@
  */
 package org.apache.beam.sdk.io.synthetic;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.hash.Hashing;
 import java.io.IOException;
 import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.testing.TestPipeline;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.KV;
+import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -118,5 +123,25 @@ public class SyntheticUnboundedSourceTest {
     Integer splitCount = source.split(100000, pipeline.getOptions()).size();
 
     assertEquals(sourceOptions.forceNumInitialBundles, splitCount);
+  }
+
+  @Test
+  public void shouldSupportCustomHashFunctionFactory() throws IOException {
+    sourceOptions.setHashFunctionFactory(seed -> Hashing.sipHash24(seed, 0L));
+    SyntheticUnboundedSource customSource =
+        SerializableUtils.clone(new SyntheticUnboundedSource(sourceOptions));
+
+    UnboundedSource.UnboundedReader<KV<byte[], byte[]>> reader =
+        customSource.createReader(pipeline.getOptions(), new SyntheticRecordsCheckpoint(0));
+    assertTrue(reader.start());
+    assertArrayEquals(sourceOptions.genRecord(1).kv.getKey(), reader.getCurrent().getKey());
+    assertArrayEquals(sourceOptions.genRecord(1).kv.getValue(), reader.getCurrent().getValue());
+    assertEquals(reader.getCurrentTimestamp(), reader.getWatermark());
+
+    assertTrue(reader.advance());
+    assertArrayEquals(sourceOptions.genRecord(2).kv.getKey(), reader.getCurrent().getKey());
+    assertArrayEquals(sourceOptions.genRecord(2).kv.getValue(), reader.getCurrent().getValue());
+    Instant wm = reader.getWatermark();
+    assertTrue(!wm.isBefore(reader.getCurrentTimestamp().minus(Duration.standardSeconds(1))));
   }
 }

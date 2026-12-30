@@ -543,7 +543,8 @@ class RemoteModelHandler(ABC, ModelHandler[ExampleT, PredictionT, ModelT]):
       window_ms: int = 120 * _MILLISECOND_TO_SECOND,
       bucket_ms: int = 1 * _MILLISECOND_TO_SECOND,
       overload_ratio: float = 2,
-      rate_limiter: Optional[RateLimiter] = None):
+      rate_limiter: Optional[RateLimiter] = None,
+      env_vars: Optional[dict[str, str]] = None):
     """Initializes a ReactiveThrottler class for enabling
     client-side throttling for remote calls to an inference service. Also wraps
     provided calls to the service with retry logic.
@@ -567,6 +568,8 @@ class RemoteModelHandler(ABC, ModelHandler[ExampleT, PredictionT, ModelT]):
         requests. This is "K" in the formula in
         https://landing.google.com/sre/book/chapters/handling-overload.html.
       rate_limiter: A RateLimiter object for setting a global rate limit.
+      env_vars: A dictionary of environment variables to set before creating
+        the remote client and running inference.
     """
     # Configure ReactiveThrottler for client-side throttling behavior.
     self.throttler = ReactiveThrottler(
@@ -581,6 +584,8 @@ class RemoteModelHandler(ABC, ModelHandler[ExampleT, PredictionT, ModelT]):
     self._rate_limiter = rate_limiter
     self._shared_rate_limiter = None
     self._shared_handle = shared.Shared()
+    if env_vars is not None or getattr(self, '_env_vars', None) is None:
+      self._env_vars = env_vars or {}
 
   def __init_subclass__(cls):
     if cls.load_model is not RemoteModelHandler.load_model:

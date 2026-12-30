@@ -31,9 +31,10 @@ on:
   schedule:
   - cron: "0 6 * * *"
 env:
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
   docker_registry: gcr.io
-  release: "${{ github.event.inputs.RELEASE || '2.78.0' }}"
-  rc: "${{ github.event.inputs.RC || '4' }}"
+  release: "${{ github.event.inputs.RELEASE || '2.79.0' }}"
+  rc: "${{ github.event.inputs.RC || '2' }}"
 
 permissions:
   contents: read
@@ -41,7 +42,7 @@ permissions:
 jobs:
 
   build:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       fail-fast: false
       matrix:
@@ -77,13 +78,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
-        with:
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Remove default github maven configuration
@@ -97,6 +91,7 @@ jobs:
       - name: Push docker images
         run: |
           ./gradlew ${{ matrix.images_to_publish.gradle_task }} \
+          --no-build-cache \
           -PisRelease \
           -PpythonVersion=3.11 \
           -Pdocker-pull-licenses \
@@ -108,7 +103,7 @@ jobs:
           --no-parallel
 
   publish_python_wheels:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -117,13 +112,6 @@ jobs:
           ref: "release-${{ env.release }}-postrelease"
           repository: apache/beam
           persist-credentials: false
-      - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
-        with:
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: Check if wheels are already published for commit
         id: check_published
         run: bash scripts/ci/run_snapshot_publish.sh postrelease-check

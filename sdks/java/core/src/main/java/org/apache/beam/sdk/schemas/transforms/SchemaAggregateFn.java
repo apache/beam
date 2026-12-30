@@ -122,11 +122,11 @@ class SchemaAggregateFn {
 
     // Transient execution plan lazily derived from fieldAggregations/inputSchema/outputSchema.
     // Bypasses per-row ByteBuddy RowSelector / ComposedCombineFn dispatch and per-key Row.Builder /
-    // CoCombineResult allocation. Safely published without volatile under JLS §17.5 because every
-    // field on ExecutionPlan and its FieldExtractors is final and arrays are fully populated before
-    // constructor exit.
+    // CoCombineResult allocation. Published via volatile so concurrent lazy initialization has no
+    // data races (JLS §17.4.5); every field on ExecutionPlan and its FieldExtractors is final and
+    // arrays are fully populated before constructor exit.
     @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-    private transient @Nullable ExecutionPlan plan;
+    private transient volatile @Nullable ExecutionPlan plan;
 
     /**
      * Deduplication key for sharing non-trivial extracted values across multiple aggregations on

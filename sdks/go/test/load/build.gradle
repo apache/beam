@@ -24,6 +24,12 @@ description = "Apache Beam :: SDKs :: Go :: Test :: Load"
 task run {
   dependsOn goBuild
   def arguments = project.findProperty("loadTest.args") ?: ""
+  def runnerArg = project.findProperty("runner") ?: ""
+  if ((runnerArg == "DataflowRunner" || runnerArg == "dataflow"
+          || arguments.contains("--runner=DataflowRunner") || arguments.contains("--runner=dataflow"))
+          && !arguments.contains("use_public_ips")) {
+    arguments += " --no_use_public_ips"
+  }
   def binary = project.findProperty("loadTest.mainClass")
   arguments += " --worker_binary=linux_amd64/${binary}"
 

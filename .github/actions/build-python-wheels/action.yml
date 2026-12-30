@@ -44,7 +44,9 @@ runs:
         CIBW_ARCHS_LINUX: ${{ inputs.archs-linux }}
         # TODO: https://github.com/apache/beam/issues/23048
         CIBW_SKIP: "*-musllinux_*"
-        CIBW_BEFORE_BUILD: 'pip install cython==0.29.36 numpy --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools'
+        # Keep numpy bound in sync with sdks/python/pyproject.toml and setup.py
+        # (NumPy 2.5+ requires Python >=3.12, and 2.6+ omits win32 wheels).
+        CIBW_BEFORE_BUILD: 'pip install cython==0.29.36 "numpy>=1.23.2,<2.6.0" --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools'
       run: |
         set -euo pipefail
 
