@@ -17,6 +17,8 @@
  */
 package org.apache.beam.runners.kafka.streams;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.beam.runners.portability.PortableRunner;
@@ -27,8 +29,6 @@ import org.apache.beam.sdk.options.ExperimentalOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,8 +40,8 @@ import org.slf4j.LoggerFactory;
  * <p><b>This runner is experimental.</b> It executes a subset of the Beam model correctly — the
  * parts it supports are covered by Beam's {@code @ValidatesRunner} suite — but several capabilities
  * that are core to the model are not implemented yet, among them side inputs, stateful {@code
- * ParDo} and user timers, merging windows, custom {@code WindowFn}s and splittable {@code DoFn}.
- * Its behaviour and its pipeline options may change. See the <a
+ * ParDo} and user timers, custom {@code WindowFn}s and splittable {@code DoFn}. Its behaviour and
+ * its pipeline options may change. See the <a
  * href="https://beam.apache.org/documentation/runners/kafkastreams/">runner documentation</a> for
  * what is and is not supported, and <a
  * href="https://github.com/apache/beam/issues/18479">#18479</a> for the work that remains.

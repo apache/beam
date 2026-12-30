@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.util.construction.graph;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Map;
@@ -32,7 +33,6 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.ParDoPayload;
 import org.apache.beam.sdk.util.construction.ModelCoders;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
 
 /**
  * A set of transform replacements for expanding a splittable ParDo into various sub components.
@@ -61,8 +61,9 @@ public class SplittableParDoExpander {
    * <pre>{@code
    * sideInputA ---------\---------------------\--------------------------\
    * sideInputB ---------V---------------------V--------------------------V
-   * mainInput ---> PairWithRestricton --> SplitAndSize --> ProcessSizedElementsAndRestriction --> outputA
-   *                                                                                           \-> outputB
+   * mainInput ---> PairWithRestricton --> SplitAndSize
+   *     --> ProcessSizedElementsAndRestriction --> outputA
+   *                                            \-> outputB
    * }</pre>
    *
    * <p>Specifically this transform ensures that initial splitting is performed and that the sizing
@@ -87,8 +88,9 @@ public class SplittableParDoExpander {
    * <pre>{@code
    * sideInputA ---------\---------------------\----------------------\--------------------------\
    * sideInputB ---------V---------------------V----------------------V--------------------------V
-   * mainInput ---> PairWithRestriction --> SplitAndSize --> TruncateAndSize --> ProcessSizedElementsAndRestriction --> outputA
-   *                                                                                                                \-> outputB
+   * mainInput ---> PairWithRestriction --> SplitAndSize --> TruncateAndSize
+   *     --> ProcessSizedElementsAndRestriction --> outputA
+   *                                            \-> outputB
    * }</pre>
    *
    * .

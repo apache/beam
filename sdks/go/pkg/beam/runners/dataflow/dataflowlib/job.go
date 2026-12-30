@@ -20,9 +20,11 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/graphx"
@@ -280,20 +282,50 @@ func Submit(ctx context.Context, client *df.Service, project, region string, job
 // WaitForCompletion monitors the given job until completion. It logs any messages
 // and state changes received.
 func WaitForCompletion(ctx context.Context, client *df.Service, project, region, jobID string) error {
+	return waitForCompletion(ctx, client, project, region, jobID, time.After)
+}
+
+// Use the same clock for retry backoff and the interval between status polls.
+type pollTimer func(time.Duration) <-chan time.Time
+
+func (after pollTimer) After(d time.Duration) <-chan time.Time { return after(d) }
+
+func retryPollError(err error) bool {
+	var apiErr *googleapi.Error
+	var oauthErr *oauth2.RetrieveError
+	var authErr *auth.Error
+	var status int
+	switch {
+	case stderrors.As(err, &apiErr):
+		status = apiErr.Code
+	case stderrors.As(err, &oauthErr):
+		if oauthErr.Response == nil {
+			return false
+		}
+		status = oauthErr.Response.StatusCode
+	case stderrors.As(err, &authErr):
+		if authErr.Response == nil {
+			return false
+		}
+		status = authErr.Response.StatusCode
+	default:
+		// Transport failures can occur before a response is available.
+		return !stderrors.Is(err, context.Canceled)
+	}
+	return status == http.StatusTooManyRequests || (status >= 500 && status < 600)
+}
+
+func waitForCompletion(ctx context.Context, client *df.Service, project, region, jobID string, after pollTimer) error {
+	const attempts = 5
 	for {
 		j, err := retry.DoWithData(func() (*df.Job, error) {
 			return client.Projects.Locations.Jobs.Get(project, region, jobID).Context(ctx).Do()
-		}, retry.Attempts(5), retry.Delay(time.Second), retry.DelayType(retry.BackOffDelay),
-			retry.Context(ctx), retry.LastErrorOnly(true), retry.RetryIf(func(err error) bool {
-				var apiError *googleapi.Error
-				if stderrors.As(err, &apiError) {
-					return apiError.Code == http.StatusTooManyRequests || apiError.Code >= http.StatusInternalServerError
+		}, retry.Attempts(attempts), retry.Delay(time.Second), retry.WithTimer(after),
+			retry.Context(ctx), retry.LastErrorOnly(true), retry.RetryIf(retryPollError),
+			retry.OnRetry(func(n uint, err error) {
+				if n+1 < attempts && ctx.Err() == nil {
+					log.Warnf(ctx, "Status request for job %s failed, retrying (attempt %d of %d)", jobID, n+2, attempts)
 				}
-				var tokenError *oauth2.RetrieveError
-				if stderrors.As(err, &tokenError) {
-					return tokenError.Response != nil && (tokenError.Response.StatusCode == http.StatusTooManyRequests || tokenError.Response.StatusCode >= http.StatusInternalServerError)
-				}
-				return true
 			}))
 		if err != nil {
 			return errors.Wrapf(err, "failed to poll job %s; the job may still be running", jobID)
@@ -308,7 +340,11 @@ func WaitForCompletion(ctx context.Context, client *df.Service, project, region,
 			return nil
 		}
 
-		time.Sleep(30 * time.Second)
+		select {
+		case <-ctx.Done():
+			return errors.Wrapf(ctx.Err(), "failed to poll job %s; the job may still be running", jobID)
+		case <-after(30 * time.Second):
+		}
 	}
 }
 
@@ -346,6 +382,12 @@ func currentStateMessage(currentState, jobID string) (bool, string, error) {
 // is taken from GOOGLE_CLOUD_UNIVERSE_DOMAIN or, if unset, from the default
 // credentials.
 func NewClient(ctx context.Context, endpoint string) (*df.Service, error) {
+	return newClient(ctx, endpoint, os.LookupEnv)
+}
+
+// newClient is NewClient with the environment to read the AI coding agent
+// from. extra options are for tests.
+func newClient(ctx context.Context, endpoint string, lookup lookupEnv, extra ...option.ClientOption) (*df.Service, error) {
 	opts := []option.ClientOption{option.WithScopes(df.CloudPlatformScope)}
 	if endpoint != "" {
 		log.Infof(ctx, "Dataflow endpoint override: %s", endpoint)
@@ -356,7 +398,16 @@ func NewClient(ctx context.Context, endpoint string) (*df.Service, error) {
 	if ud := gcpx.GetUniverseDomain(ctx); ud != "" {
 		opts = append(opts, option.WithUniverseDomain(ud))
 	}
-	return df.NewService(ctx, opts...)
+	opts = append(opts, extra...)
+	svc, err := df.NewService(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// The client appends this to the User-Agent header of every request.
+	if agent := detectAIAgent(lookup); agent != "" {
+		svc.UserAgent = userAgentPrefix + agent
+	}
+	return svc, nil
 }
 
 // GetRunningJobByName gets a Dataflow job running by its name and returns an
@@ -386,7 +437,7 @@ func GetRunningJobByName(client *df.Service, project, region string, name string
 // GetMetrics returns a collection of metrics describing the progress of a
 // job by making a call to Cloud Monitoring service.
 func GetMetrics(ctx context.Context, client *df.Service, project, region, jobID string) (*df.JobMetrics, error) {
-	return client.Projects.Locations.Jobs.GetMetrics(project, region, jobID).Do()
+	return client.Projects.Locations.Jobs.GetMetrics(project, region, jobID).Context(ctx).Do()
 }
 
 // dataflowOptions provides Dataflow with non Go-specific pipeline options in

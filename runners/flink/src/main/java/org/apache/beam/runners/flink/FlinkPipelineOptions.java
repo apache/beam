@@ -25,6 +25,7 @@ import org.apache.beam.sdk.options.FileStagingOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.StreamingOptions;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Options which can be used to configure the Flink Runner.
@@ -407,22 +408,25 @@ public interface FlinkPipelineOptions
   void setFlinkConfDir(String confDir);
 
   @Description(
-      "Set the maximum size of input split when data is read from a filesystem. 0 implies no max size.")
+      "Set the maximum size in MiB of input splits when data is read from a filesystem. 0 implies "
+          + "no max size. Rarely needed: bounded sources are re-split by default so that uneven "
+          + "file sizes are evenly distributed over the readers. Only use it to force splits "
+          + "smaller than the runner would pick.")
   @Default.Long(0)
   Long getFileInputSplitMaxSizeMB();
 
   void setFileInputSplitMaxSizeMB(Long fileInputSplitMaxSizeMB);
 
   @Description(
-      "Static split assignment threshold in MiB per source reader for bounded sources in Flink "
-          + "DataStream mode. The default of 0 always uses lazy assignment. A positive value "
-          + "selects static round-robin assignment for sources with a known, positive estimate "
-          + "below the threshold and lazy assignment otherwise. Any negative value always uses "
-          + "static assignment.")
-  @Default.Long(0)
-  Long getSourceStaticSplitThresholdMb();
+      "Split assignment for bounded sources. When unset, batch pipelines assign splits statically "
+          + "(round-robin, after re-splitting the source so that splits are numerous and evenly "
+          + "sized) and streaming pipelines assign them lazily. 0 always uses lazy assignment. A "
+          + "positive value is a threshold in MiB per source reader: static assignment is used for "
+          + "sources with a known, positive estimate below the threshold and lazy assignment "
+          + "otherwise. Any negative value always uses static assignment.")
+  @Nullable Long getSourceStaticSplitThresholdMb();
 
-  void setSourceStaticSplitThresholdMb(Long thresholdMb);
+  void setSourceStaticSplitThresholdMb(@Nullable Long thresholdMb);
 
   @Description(
       "Allow drain operation for flink pipelines that contain RequiresStableInput operator. Note that at time of draining,"
@@ -431,6 +435,24 @@ public interface FlinkPipelineOptions
   Boolean getEnableStableInputDrain();
 
   void setEnableStableInputDrain(Boolean enableStableInputDrain);
+
+  @Description(
+      "Portable pipelines run with the streaming (DataStream) translator only; it has no effect on "
+          + "the DataSet batch translator. If true, a ParDo that requires stable input "
+          + "(@RequiresStableInput) always starts its own fused stage: it is not fused behind the "
+          + "transforms that produce its input, and it does not share a stage with other consumers "
+          + "of that input. This makes the stable input buffering apply to the ParDo's own input. "
+          + "Disabling it restores the earlier fusion, where a non-deterministic transform fused "
+          + "before a stable ParDo can produce different elements when the stage is retried. "
+          + "Changing this setting changes the stage layout, which may affect restoring from a "
+          + "savepoint. To disable it from Java, pass --breakFusionBeforeStableInput=false. To "
+          + "disable it from Python, pass the bare flag --break_fusion_before_stable_input. Only "
+          + "when using --flink_submit_uber_jar with a remote --flink_master (not [auto] or "
+          + "[local]), pass --break_fusion_before_stable_input=false instead.")
+  @Default.Boolean(true)
+  Boolean getBreakFusionBeforeStableInput();
+
+  void setBreakFusionBeforeStableInput(Boolean breakFusionBeforeStableInput);
 
   @Description(
       "Set a slot sharing group for all bounded sources. This is required when using Datastream to have the same scheduling behaviour as the Dataset API.")

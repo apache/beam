@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.gcp.firestore;
 
 import com.google.auto.service.AutoService;
+import com.google.common.base.Strings;
 import com.google.firestore.v1.Document;
 import com.google.firestore.v1.ListDocumentsRequest;
 import java.nio.charset.StandardCharsets;
@@ -39,7 +40,6 @@ import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 
 /** A {@link SchemaTransformProvider} for reading from Google Cloud Firestore. */
 @AutoService(SchemaTransformProvider.class)

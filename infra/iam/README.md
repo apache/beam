@@ -47,12 +47,24 @@ users:
 ### Applying Changes
 
 After modifying the `users.yml` file, open a Pull Request (PR) to the `infra/iam` directory.
-The changes will be reviewed and when approved, they will be merged into the main branch.
+Once the PR is reviewed, approved, and merged into `master`, a GCP project admin applies the
+changes manually using Terraform (matching `.github/gh-actions-self-hosted-runners/arc/README.md`).
+Requires Terraform `1.12.2` or later (declared in `infra/iam/main.tf`; avoid upgrading unnecessarily
+so you do not bump the remote state version in `gs://beam-terraform-infra-state` for other admins):
 
-Once the PR is merged, [the GitHub Actions workflow](../../.github/workflows/beam_UserRoles.yml)
- will automatically trigger and apply the changes to the IAM policies in the GCP project using Terraform.
+```bash
+cd infra/iam
+gcloud auth login
+gcloud auth application-default login
+terraform init
+terraform plan -out=tfplan
+# Inspect the plan output before applying; remove tfplan even if you abort
+terraform apply tfplan
+rm -f tfplan
+```
 
-This will update the IAM policies in the GCP project based on the changes made in the `users.yml` file.
+IAM changes are intentionally applied manually rather than from GitHub Actions so CI runners do not
+need `roles/resourcemanager.projectIamAdmin` or `roles/iam.roleAdmin`.
 
 ## Directory Structure
 
@@ -62,6 +74,9 @@ This will update the IAM policies in the GCP project based on the changes made i
 - **config.auto.tfvars**: Contains the configuration variables for the Terraform project.
 - **users.tf**: Processes the `users.yml` file to associate users with their respective roles.
 - **users.yml**: A YAML file that contains the IAM policies and permissions for users and roles in the Beam project.
+- **runner_service_accounts.tf**: Defines the dedicated least-privilege ARC runner service accounts (`beam-release-runner` and `beam-test-runner`) along with their project-level, conditional, and resource-level IAM bindings.
+- **runner_tags.tf**: Defines the `beam-runner-access` Resource Manager tag key, tag values, and tag bindings on protected release and infrastructure resources, plus outputs for an organization-managed IAM Deny Policy (the deny policy itself requires org-level `roles/iam.denyAdmin` and is managed outside this module).
+- **impersonation_test.tf**: Defines the isolated, least-privilege Dataflow impersonation integration test service accounts (`beam-impersonation-test` and `beam-impersonation-worker`) and staging bucket (`apache-beam-testing-impersonation-test`) along with their project-level and resource-level IAM bindings and `impersonatable`/`no-access` Resource Manager tag bindings.
 
 ### Migration and Automation
 
@@ -130,7 +145,7 @@ To modify custom roles:
 
 1. Edit the `roles_config.yaml` file to update role definitions
 2. Run `generate_roles.py` to regenerate the role YAML files
-3. Apply changes through Terraform or via pull request
+3. Open a Pull Request for review, then apply the merged changes manually via Terraform (see [Applying Changes](#applying-changes))
 
 For detailed information about custom roles management, see the [roles directory README](roles/README.md).
 

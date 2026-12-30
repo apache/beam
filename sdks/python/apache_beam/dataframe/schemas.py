@@ -171,7 +171,7 @@ def element_typehint_from_dataframe_proxy(
   field_options: Optional[dict[str, Sequence[tuple[str, Any]]]]
   if include_indexes:
     field_options = {
-        index_name: [(INDEX_OPTION_NAME, None)]
+        index_name: [(INDEX_OPTION_NAME, True)]
         for index_name in proxy.index.names
     }
   else:

@@ -33,7 +33,6 @@ dependencies {
     implementation library.java.slf4j_api
     implementation library.java.testcontainers_base
     implementation library.java.testcontainers_cassandra
-    implementation library.java.vendored_guava_32_1_2_jre
     implementation 'com.datastax.oss:java-driver-core:4.15.0'
 
     // TODO: excluding Guava until Truth updates it to >32.1.x

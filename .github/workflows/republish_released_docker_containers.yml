@@ -31,14 +31,18 @@ on:
   schedule:
   - cron: "0 6 * * *"
 env:
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
   docker_registry: gcr.io
-  release: "${{ github.event.inputs.RELEASE || '2.77.0' }}"
-  rc: "${{ github.event.inputs.RC || '4' }}"
+  release: "${{ github.event.inputs.RELEASE || '2.79.0' }}"
+  rc: "${{ github.event.inputs.RC || '2' }}"
+
+permissions:
+  contents: read
 
 jobs:
 
   build:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +79,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           service_account: ${{ secrets.GCP_SA_EMAIL }}
           credentials_json: ${{ secrets.GCP_SA_KEY }}
@@ -94,6 +98,7 @@ jobs:
       - name: Push docker images
         run: |
           ./gradlew ${{ matrix.images_to_publish.gradle_task }} \
+          --no-build-cache \
           -PisRelease \
           -PpythonVersion=3.11 \
           -Pdocker-pull-licenses \
@@ -105,7 +110,7 @@ jobs:
           --no-parallel
 
   publish_python_wheels:
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -115,7 +120,7 @@ jobs:
           repository: apache/beam
           persist-credentials: false
       - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           service_account: ${{ secrets.GCP_SA_EMAIL }}
           credentials_json: ${{ secrets.GCP_SA_KEY }}

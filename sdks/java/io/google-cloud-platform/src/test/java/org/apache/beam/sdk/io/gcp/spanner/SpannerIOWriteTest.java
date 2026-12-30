@@ -25,6 +25,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -53,11 +54,15 @@ import com.google.cloud.spanner.Options.RpcPriority;
 import com.google.cloud.spanner.OptionsImposter;
 import com.google.cloud.spanner.ReadOnlyTransaction;
 import com.google.cloud.spanner.ResultSets;
+import com.google.cloud.spanner.SpannerException;
 import com.google.cloud.spanner.SpannerExceptionFactory;
 import com.google.cloud.spanner.SpannerOptions;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Type;
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -76,7 +81,13 @@ import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.GatherSortCreateBatchesFn;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.Write;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO.WriteToSpannerFn;
 import org.apache.beam.sdk.metrics.Lineage;
+import org.apache.beam.sdk.metrics.MetricName;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsEnvironment;
+import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.testing.CoderProperties;
 import org.apache.beam.sdk.testing.PAssert;
@@ -95,9 +106,7 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
+import org.apache.beam.sdk.values.TupleTag;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Before;
@@ -298,6 +307,42 @@ public class SpannerIOWriteTest implements Serializable {
     thrown.expect(NullPointerException.class);
     thrown.expectMessage("requires database id to be set with");
     write.expand(null);
+  }
+
+  @Test
+  public void withWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES).withWriteResults();
+  }
+
+  @Test
+  public void groupedWithWriteResultsRejectsReportFailures() {
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("FailureMode.REPORT_FAILURES is not supported with withWriteResults()");
+    SpannerIO.write()
+        .withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES)
+        .grouped()
+        .withWriteResults();
+  }
+
+  @Test
+  public void writeWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<Mutation> mutations = pipeline.apply(Create.of(buildUpsertMutation(1L)));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    mutations.apply(new SpannerIO.WriteWithResults(spec));
+  }
+
+  @Test
+  public void writeGroupedWithResultsExpandRejectsReportFailures() {
+    SpannerIO.Write spec = SpannerIO.write().withFailureMode(SpannerIO.FailureMode.REPORT_FAILURES);
+    PCollection<MutationGroup> groups =
+        pipeline.apply(Create.<MutationGroup>of(buildMutationGroup(buildUpsertMutation(1L))));
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("failed mutations cannot be exposed");
+    groups.apply(new SpannerIO.WriteGroupedWithResults(spec));
   }
 
   @Test
@@ -777,6 +822,95 @@ public class SpannerIOWriteTest implements Serializable {
 
     verifyTableWriteRequestMetricWasSet(SPANNER_CONFIG, TABLE_NAME, "ok", 0);
     verifyTableWriteRequestMetricWasSet(SPANNER_CONFIG, TABLE_NAME, "already_exists", 20);
+  }
+
+  @Test
+  public void writeBytesCounterCountsCommittedMutationGroups() throws Exception {
+    MutationGroup[] mutationGroups =
+        new MutationGroup[] {
+          buildMutationGroup(buildUpsertMutation(1L)),
+          buildMutationGroup(buildUpsertMutation(2L), buildUpsertMutation(3L)),
+          buildMutationGroup(buildDeleteMutation(4L, 5L, 6L))
+        };
+
+    pipeline
+        .apply(Create.of(Arrays.asList(mutationGroups)))
+        .apply(
+            SpannerIO.write()
+                .withSpannerConfig(SPANNER_CONFIG)
+                .withServiceFactory(serviceFactory)
+                .grouped());
+    PipelineResult result = pipeline.run();
+    result.waitUntilFinish();
+
+    assertEquals(estimatedSizeOf(mutationGroups), queryWriteBytesCounter(result));
+  }
+
+  @Test
+  public void writeBytesCounterSkipsFailedMutationGroupsWhenReportingFailures() throws Exception {
+    Mutation failingMutation = buildUpsertMutation(2L);
+    MutationGroup committedGroup1 = buildMutationGroup(buildUpsertMutation(1L));
+    MutationGroup failedGroup = buildMutationGroup(failingMutation, buildUpsertMutation(3L));
+    MutationGroup committedGroup2 =
+        buildMutationGroup(
+            buildUpsertMutation(4L), buildUpsertMutation(5L), buildUpsertMutation(6L));
+    failWritesContaining(failingMutation);
+
+    TupleTag<MutationGroup> failedTag = new TupleTag<>("failed");
+    DoFn<Iterable<MutationGroup>, Void>.ProcessContext mockProcessContext =
+        Mockito.mock(ProcessContext.class);
+    when(mockProcessContext.element())
+        .thenReturn(Arrays.asList(committedGroup1, failedGroup, committedGroup2));
+
+    WriteToSpannerFn fn =
+        new WriteToSpannerFn(
+            SPANNER_CONFIG.withServiceFactory(serviceFactory),
+            FailureMode.REPORT_FAILURES,
+            failedTag);
+    fn.setup(PipelineOptionsFactory.create());
+    try {
+      // The batch fails, so each group is retried on its own and only failedGroup fails again.
+      fn.processElement(mockProcessContext);
+    } finally {
+      fn.teardown();
+    }
+
+    verify(mockProcessContext).output(failedTag, failedGroup);
+    assertEquals(estimatedSizeOf(committedGroup1, committedGroup2), getWriteBytesCounter());
+  }
+
+  @Test
+  public void writeBytesCounterSkipsFailedBatchInFailFastMode() throws Exception {
+    Mutation failingMutation = buildUpsertMutation(3L);
+    MutationGroup[] committedBatch =
+        new MutationGroup[] {
+          buildMutationGroup(buildUpsertMutation(1L)), buildMutationGroup(buildUpsertMutation(2L))
+        };
+    MutationGroup[] failedBatch =
+        new MutationGroup[] {
+          buildMutationGroup(failingMutation), buildMutationGroup(buildUpsertMutation(4L))
+        };
+    failWritesContaining(failingMutation);
+
+    DoFn<Iterable<MutationGroup>, Void>.ProcessContext mockProcessContext =
+        Mockito.mock(ProcessContext.class);
+    WriteToSpannerFn fn =
+        new WriteToSpannerFn(
+            SPANNER_CONFIG.withServiceFactory(serviceFactory),
+            FailureMode.FAIL_FAST,
+            new TupleTag<>("failed"));
+    fn.setup(PipelineOptionsFactory.create());
+    try {
+      when(mockProcessContext.element()).thenReturn(Arrays.asList(committedBatch));
+      fn.processElement(mockProcessContext);
+
+      when(mockProcessContext.element()).thenReturn(Arrays.asList(failedBatch));
+      assertThrows(SpannerException.class, () -> fn.processElement(mockProcessContext));
+    } finally {
+      fn.teardown();
+    }
+
+    assertEquals(estimatedSizeOf(committedBatch), getWriteBytesCounter());
   }
 
   @Test
@@ -1963,6 +2097,57 @@ public class SpannerIOWriteTest implements Serializable {
     MetricsContainerImpl container =
         (MetricsContainerImpl) MetricsEnvironment.getCurrentContainer();
     assertEquals(count, (long) container.getCounter(name).getCumulative());
+  }
+
+  /**
+   * Makes every write that contains {@code failingMutation} fail, and every other write succeed.
+   */
+  private void failWritesContaining(Mutation failingMutation) {
+    when(serviceFactory
+            .mockDatabaseClient()
+            .writeAtLeastOnceWithOptions(any(), any(ReadQueryUpdateTransactionOption.class)))
+        .thenAnswer(
+            invocationOnMock -> {
+              Iterable<Mutation> batch = invocationOnMock.getArgument(0);
+              if (Iterables.contains(batch, failingMutation)) {
+                throw SpannerExceptionFactory.newSpannerException(ErrorCode.ALREADY_EXISTS, "oops");
+              }
+              return new CommitResponse(Timestamp.now());
+            });
+  }
+
+  private static long estimatedSizeOf(MutationGroup... mutationGroups) {
+    long size = 0;
+    for (MutationGroup mutationGroup : mutationGroups) {
+      size += MutationSizeEstimator.sizeOf(mutationGroup);
+    }
+    return size;
+  }
+
+  /** Reads the write bytes counter from the metrics container set up in {@link #setUp()}. */
+  private static long getWriteBytesCounter() {
+    MetricsContainerImpl container =
+        (MetricsContainerImpl) MetricsEnvironment.getCurrentContainer();
+    return container
+        .getCounter(MetricName.named(SpannerIO.WriteGrouped.class, "spanner_write_bytes"))
+        .getCumulative();
+  }
+
+  /** Reads the write bytes counter that a pipeline run reported. */
+  private static long queryWriteBytesCounter(PipelineResult result) {
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(
+                        MetricNameFilter.named(SpannerIO.WriteGrouped.class, "spanner_write_bytes"))
+                    .build());
+    long total = 0;
+    for (MetricResult<Long> counter : metrics.getCounters()) {
+      total += counter.getAttempted();
+    }
+    return total;
   }
 
   private HashMap<String, String> getBaseMetricsLabels(SpannerConfig config) {

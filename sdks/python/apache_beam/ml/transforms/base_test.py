@@ -22,6 +22,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -385,6 +386,32 @@ class TextEmbeddingHandlerTest(unittest.TestCase):
   def test_no_columns_or_type_adapter(self):
     with self.assertRaises(ValueError):
       _ = InvalidEmbeddingsManager()
+
+  def test_share_model_across_processes_uses_underlying_handler(self):
+    text_handler = base._TextEmbeddingHandler(
+        embeddings_manager=self.embedding_conig)
+    self.assertFalse(text_handler.share_model_across_processes())
+    text_handler._underlying.share_model_across_processes = lambda: True
+    self.assertTrue(text_handler.share_model_across_processes())
+
+  def test_set_environment_vars_delegates_to_underlying_handler(self):
+    manager_with_env = FakeEmbeddingsManager(columns=['x'])
+    manager_with_env.get_model_handler = (
+        lambda: FakeModelHandler(env_vars={'EMBEDDING_TEST_ENV': 'value1'}))
+    text_handler = base._TextEmbeddingHandler(
+        embeddings_manager=manager_with_env)
+    self.assertEqual(text_handler._env_vars, {'EMBEDDING_TEST_ENV': 'value1'})
+
+    with unittest.mock.patch.dict(os.environ):
+      os.environ.pop('EMBEDDING_TEST_ENV', None)
+      text_handler.set_environment_vars()
+      self.assertEqual(os.environ.get('EMBEDDING_TEST_ENV'), 'value1')
+
+    called = []
+    text_handler._underlying.set_environment_vars = (
+        lambda: called.append(True))
+    text_handler.set_environment_vars()
+    self.assertEqual(called, [True])
 
   def test_handler_with_incompatible_datatype(self):
     text_handler = base._TextEmbeddingHandler(
@@ -762,6 +789,16 @@ class TestUtilFunctions(unittest.TestCase):
     expected_output = [{'a': 1.1, 'b': 2.2}, {'a': 3.3, 'b': 4.4}]
     self.assertEqual(
         base._dict_output_fn(columns, input_list, embeddings), expected_output)
+
+  def test_dict_output_fn_does_not_modify_input(self):
+    input_list = [{'a': 1, 'b': 2}, {'a': 3, 'b': 4}]
+    columns = ['a']
+    embeddings = [1.1, 3.3]
+
+    output = base._dict_output_fn(columns, input_list, embeddings)
+
+    self.assertEqual(output, [{'a': 1.1, 'b': 2}, {'a': 3.3, 'b': 4}])
+    self.assertEqual(input_list, [{'a': 1, 'b': 2}, {'a': 3, 'b': 4}])
 
   def test_dict_input_fn_on_list_inputs(self):
     input_list = [{'a': [1, 2, 10], 'b': 3}, {'a': [1], 'b': 5}]

@@ -94,6 +94,9 @@ class _TFRecordUtil(object):
 
   Note that masks and length are represented in LittleEndian order.
   """
+  _LEN_STRUCT = struct.Struct('<Q')
+  _CRC_STRUCT = struct.Struct('<I')
+
   @classmethod
   def _masked_crc32c(cls, value, crc32c_fn=_default_crc32c_fn):
     """Compute a masked crc32c checksum for a value.
@@ -124,13 +127,13 @@ class _TFRecordUtil(object):
       file_handle: The file to write to.
       value: A bytes object representing content of the record.
     """
-    encoded_length = struct.pack(b'<Q', len(value))
+    encoded_length = cls._LEN_STRUCT.pack(len(value))
     file_handle.write(
         b''.join([
             encoded_length,
-            struct.pack(b'<I', cls._masked_crc32c(encoded_length)),
+            cls._CRC_STRUCT.pack(cls._masked_crc32c(encoded_length)),
             value,
-            struct.pack(b'<I', cls._masked_crc32c(value))
+            cls._CRC_STRUCT.pack(cls._masked_crc32c(value))
         ]))
 
   @classmethod
@@ -168,7 +171,8 @@ class _TFRecordUtil(object):
       raise ValueError(
           'Not a valid TFRecord. Fewer than %d bytes: %s' %
           (buf_length_expected, codecs.encode(buf, 'hex')))
-    data, data_mask_expected = struct.unpack('<%dsI' % length, buf)
+    data = buf[:-4]
+    data_mask_expected, = cls._CRC_STRUCT.unpack_from(buf, length)
     data_mask_actual = cls._masked_crc32c(data)
     if data_mask_actual != data_mask_expected:
       raise ValueError(
@@ -267,7 +271,9 @@ class ReadFromTFRecord(PTransform):
     """Initialize a ReadFromTFRecord transform.
 
     Args:
-      file_pattern: A file glob pattern to read TFRecords from.
+      file_pattern: A file glob pattern to read TFRecords from, as a string or
+        an :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only).
       coder: Coder used to decode each record.
       compression_type: Used to handle compressed input files. Default value
           is CompressionTypes.AUTO, in which case the file_path's extension will
@@ -318,7 +324,11 @@ class _TFRecordSink(filebasedsink.FileBasedSink):
 
 
 class WriteToTFRecord(PTransform):
-  """Transform for writing to TFRecord sinks."""
+  """Transform for writing to TFRecord sinks.
+
+  The output is a ``PCollection`` of the final paths of the files written, as
+  described in :class:`~apache_beam.io.filebasedsink.FileBasedSink`.
+  """
   def __init__(
       self,
       file_path_prefix,
@@ -331,11 +341,14 @@ class WriteToTFRecord(PTransform):
     """Initialize WriteToTFRecord transform.
 
     Args:
-      file_path_prefix: The file path to write to. The files written will begin
+      file_path_prefix: The file path to write to, as a string or an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only). The files written will begin
         with this prefix, followed by a shard identifier (see num_shards), and
         end in a common extension, if given by file_name_suffix.
       coder: Coder used to encode each record.
-      file_name_suffix: Suffix for the files written.
+      file_name_suffix: Suffix for the files written, as a string or an
+        :class:`os.PathLike` object.
       num_shards: The number of files (shards) used for output. If not set, the
         default value will be used.
         In streaming if not set, the service will write a file per bundle.

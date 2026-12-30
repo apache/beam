@@ -17,9 +17,14 @@
  */
 package org.apache.beam.fn.harness.state;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -67,20 +72,18 @@ import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.util.Weighted;
+import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterable;
+import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterator;
 import org.apache.beam.sdk.util.construction.BeamUrns;
 import org.apache.beam.sdk.util.construction.PCollectionViewTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
+import org.apache.beam.sdk.values.TimestampedValue.TimestampedValueCoder;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Sets;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -252,10 +255,11 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   private final Collection<ThrowingRunnable> stateFinalizers;
   private final Coder<K> keyCoder;
   private final Coder<BoundedWindow> windowCoder;
+  private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
 
   private @Nullable Supplier<BoundedWindow> currentWindowSupplier;
-  private @Nullable Supplier<ByteString> encodedCurrentKeySupplier;
-  private @Nullable Supplier<ByteString> encodedCurrentWindowSupplier;
+  private @Nullable MemoizedEncodedSupplier<K> encodedCurrentKeySupplier;
+  private @Nullable MemoizedEncodedSupplier<BoundedWindow> encodedCurrentWindowSupplier;
 
   public FnApiStateAccessor(
       PipelineOptions pipelineOptions,
@@ -282,57 +286,17 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     this.keyCoder = keyCoder;
     this.windowCoder = windowCoder;
     this.stateFinalizers = new ArrayList<>();
+    this.encodingBuffer = new MemoizedEncodedSupplier.EncodingBuffer();
   }
 
   public void setKeyAndWindowContext(MutatingStateContext<K, BoundedWindow> keyAndWindowContext) {
     this.currentWindowSupplier = keyAndWindowContext::getCurrentWindow;
     this.encodedCurrentKeySupplier =
-        memoizeFunction(
-            keyAndWindowContext::getCurrentKey,
-            key -> {
-              checkState(
-                  keyCoder != null, "Accessing state in unkeyed context, no key coder available");
-
-              ByteStringOutputStream encodedKeyOut = new ByteStringOutputStream();
-              try {
-                ((Coder) keyCoder).encode(key, encodedKeyOut, Coder.Context.NESTED);
-              } catch (IOException e) {
-                throw new IllegalStateException(e);
-              }
-              return encodedKeyOut.toByteString();
-            });
+        MemoizedEncodedSupplier.forKey(
+            keyAndWindowContext::getCurrentKey, keyCoder, encodingBuffer);
 
     this.encodedCurrentWindowSupplier =
-        memoizeFunction(
-            currentWindowSupplier,
-            window -> {
-              ByteStringOutputStream encodedWindowOut = new ByteStringOutputStream();
-              try {
-                windowCoder.encode(window, encodedWindowOut);
-              } catch (IOException e) {
-                throw new IllegalStateException(e);
-              }
-              return encodedWindowOut.toByteString();
-            });
-  }
-
-  private static <ArgT, ResultT> Supplier<ResultT> memoizeFunction(
-      Supplier<ArgT> arg, Function<ArgT, ResultT> f) {
-    return new Supplier<ResultT>() {
-      private ArgT memoizedArg;
-      private ResultT memoizedResult;
-      private boolean initialized;
-
-      @Override
-      public ResultT get() {
-        ArgT currentArg = arg.get();
-        if (currentArg != memoizedArg || !initialized) {
-          memoizedResult = f.apply(this.memoizedArg = currentArg);
-          initialized = true;
-        }
-        return memoizedResult;
-      }
-    };
+        MemoizedEncodedSupplier.forWindow(currentWindowSupplier, windowCoder, encodingBuffer);
   }
 
   @Override
@@ -517,7 +481,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
                   @Override
                   public Iterable<T> read() {
-                    return impl.get();
+                    return observeIterable(impl.get(), elemCoder);
                   }
 
                   @Override
@@ -533,6 +497,20 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+  }
+
+  /**
+   * Wraps an {@link Iterable} as an {@link ElementByteSizeObservableIterable} so that byte-size
+   * observers are registered lazily during iteration instead of eagerly iterating and decoding the
+   * underlying state.
+   */
+  private static <T> Iterable<T> observeIterable(Iterable<T> iterable, Coder<T> elemCoder) {
+    return new ElementByteSizeObservableIterable<T, ElementByteSizeObservableIterator<T>>() {
+      @Override
+      protected ElementByteSizeObservableIterator<T> createIterator() {
+        return new StateBackedIterable.WrappedObservingIterator<>(iterable.iterator(), elemCoder);
+      }
+    };
   }
 
   @Override
@@ -606,7 +584,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
                   @Override
                   public Iterable<T> read() {
-                    return impl.keys();
+                    return observeIterable(impl.keys(), elemCoder);
                   }
 
                   @Override
@@ -689,7 +667,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<KeyT>>() {
                       @Override
                       public Iterable<KeyT> read() {
-                        return impl.keys();
+                        return observeIterable(impl.keys(), mapKeyCoder);
                       }
 
                       @Override
@@ -705,7 +683,9 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<ValueT>>() {
                       @Override
                       public Iterable<ValueT> read() {
-                        return Iterables.transform(entries().read(), e -> e.getValue());
+                        return observeIterable(
+                            Iterables.transform(impl.keys(), key -> get(key).read()),
+                            mapValueCoder);
                       }
 
                       @Override
@@ -721,7 +701,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<Map.Entry<KeyT, ValueT>>>() {
                       @Override
                       public Iterable<Map.Entry<KeyT, ValueT>> read() {
-                        Iterable<KeyT> keys = keys().read();
+                        Iterable<KeyT> keys = impl.keys();
                         return Iterables.transform(
                             keys, key -> Maps.immutableEntry(key, get(key).read()));
                       }
@@ -741,7 +721,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Boolean>() {
                       @Override
                       public Boolean read() {
-                        return Iterables.isEmpty(keys().read());
+                        return Iterables.isEmpty(impl.keys());
                       }
 
                       @Override
@@ -782,7 +762,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<ValueT>>() {
                       @Override
                       public Iterable<ValueT> read() {
-                        return impl.get(key);
+                        return observeIterable(impl.get(key), valueCoder);
                       }
 
                       @Override
@@ -803,7 +783,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     return new ReadableState<Iterable<KeyT>>() {
                       @Override
                       public Iterable<KeyT> read() {
-                        return impl.keys();
+                        return observeIterable(impl.keys(), keyCoder);
                       }
 
                       @Override
@@ -883,6 +863,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 return new OrderedListState<T>() {
                   private final OrderedListUserState<T> impl =
                       createOrderedListUserState(key, elemCoder);
+                  private final TimestampedValueCoder<T> timestampedValueCoder =
+                      TimestampedValueCoder.of(elemCoder);
 
                   @Override
                   public void clear() {
@@ -925,7 +907,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                   @Override
                   public Iterable<TimestampedValue<T>> readRange(
                       Instant minTimestamp, Instant limitTimestamp) {
-                    return impl.readRange(minTimestamp, limitTimestamp);
+                    return observeIterable(
+                        impl.readRange(minTimestamp, limitTimestamp), timestampedValueCoder);
                   }
 
                   @Override
@@ -1356,8 +1339,15 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       throw new IllegalStateException(e);
     } catch (Exception e) {
       throw new IllegalStateException(e);
+    } finally {
+      stateFinalizers.clear();
+      stateKeyObjectCache.clear();
+      if (encodedCurrentKeySupplier != null) {
+        encodedCurrentKeySupplier.reset();
+      }
+      if (encodedCurrentWindowSupplier != null) {
+        encodedCurrentWindowSupplier.reset();
+      }
     }
-    stateFinalizers.clear();
-    stateKeyObjectCache.clear();
   }
 }

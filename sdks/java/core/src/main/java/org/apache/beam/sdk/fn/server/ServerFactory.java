@@ -17,8 +17,9 @@
  */
 package org.apache.beam.sdk.fn.server;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.net.HostAndPort;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -39,7 +40,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.EpollServerDom
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.epoll.EpollServerSocketChannel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.channel.unix.DomainSocketAddress;
 import org.apache.beam.vendor.grpc.v1p69p0.io.netty.util.internal.ThreadLocalRandom;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.net.HostAndPort;
 
 /** A {@link Server gRPC server} factory. */
 @SuppressWarnings({
@@ -71,6 +71,17 @@ public abstract class ServerFactory {
   public static ServerFactory createWithUrlFactoryAndPortSupplier(
       UrlFactory urlFactory, Supplier<Integer> portSupplier) {
     return new InetSocketAddressServerFactory(urlFactory, portSupplier);
+  }
+
+  /**
+   * Create a {@link InetSocketAddressServerFactory} that uses the given url factory and ports from
+   * a supplier, and whose allocated servers listen on all network interfaces instead of only the
+   * loopback address. Needed when clients connect from a different network context, such as a
+   * Docker container without host networking.
+   */
+  public static ServerFactory createWithUrlFactoryAndPortSupplierOnAllInterfaces(
+      UrlFactory urlFactory, Supplier<Integer> portSupplier) {
+    return new InetSocketAddressServerFactory(urlFactory, portSupplier, true);
   }
 
   /** Create a {@link EpollSocket}. */
@@ -111,14 +122,22 @@ public abstract class ServerFactory {
   public static class InetSocketAddressServerFactory extends ServerFactory {
     private final UrlFactory urlFactory;
     private final Supplier<Integer> portSupplier;
+    // Set only by createWithUrlFactoryAndPortSupplierOnAllInterfaces.
+    private final boolean allocateOnAllInterfaces;
 
     private InetSocketAddressServerFactory(UrlFactory urlFactory) {
       this(urlFactory, () -> 0);
     }
 
     private InetSocketAddressServerFactory(UrlFactory urlFactory, Supplier<Integer> portSupplier) {
+      this(urlFactory, portSupplier, false);
+    }
+
+    private InetSocketAddressServerFactory(
+        UrlFactory urlFactory, Supplier<Integer> portSupplier, boolean allocateOnAllInterfaces) {
       this.urlFactory = urlFactory;
       this.portSupplier = portSupplier;
+      this.allocateOnAllInterfaces = allocateOnAllInterfaces;
     }
 
     @Override
@@ -127,7 +146,14 @@ public abstract class ServerFactory {
         throws IOException {
       InetSocketAddress address =
           new InetSocketAddress(InetAddress.getLoopbackAddress(), portSupplier.get());
-      Server server = createServer(services, address);
+      Server server =
+          createServer(
+              services,
+              allocateOnAllInterfaces
+                  // Docker-for-Mac.
+                  ? NettyServerBuilder.forPort(address.getPort())
+                  // Loopback only, matching the advertised address.
+                  : NettyServerBuilder.forAddress(address));
       apiServiceDescriptor.setUrl(urlFactory.createUrl(address.getHostName(), server.getPort()));
       return server;
     }
@@ -143,17 +169,18 @@ public abstract class ServerFactory {
           getClass().getSimpleName(),
           ServerFactory.class.getSimpleName(),
           serviceDescriptor.getUrl());
-      return createServer(services, (InetSocketAddress) socketAddress);
+      // Listens on all interfaces; only the port of the descriptor URL is used for binding.
+      return createServer(
+          services, NettyServerBuilder.forPort(((InetSocketAddress) socketAddress).getPort()));
     }
 
-    private static Server createServer(List<BindableService> services, InetSocketAddress socket)
+    private static Server createServer(List<BindableService> services, NettyServerBuilder builder)
         throws IOException {
-      NettyServerBuilder builder =
-          NettyServerBuilder.forPort(socket.getPort())
-              // Set the message size to max value here. The actual size is governed by the
-              // buffer size in the layers above.
-              .maxInboundMessageSize(Integer.MAX_VALUE)
-              .permitKeepAliveTime(KEEP_ALIVE_TIME_SEC, TimeUnit.SECONDS);
+      builder
+          // Set the message size to max value here. The actual size is governed by the
+          // buffer size in the layers above.
+          .maxInboundMessageSize(Integer.MAX_VALUE)
+          .permitKeepAliveTime(KEEP_ALIVE_TIME_SEC, TimeUnit.SECONDS);
       services.stream()
           .forEach(
               service ->

@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.io.aws2.s3;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.buildMockedS3FileSystem;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.s3Config;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.s3ConfigWithPathStyleAccessEnabled;
@@ -25,7 +26,6 @@ import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.s3Options;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.s3OptionsWithPathStyleAccessEnabled;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.s3OptionsWithSSECustomerKey;
 import static org.apache.beam.sdk.io.aws2.s3.S3TestUtils.toMd5;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.junit.Assert.assertArrayEquals;
@@ -41,6 +41,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import akka.http.scaladsl.Http;
+import com.google.common.collect.ImmutableList;
 import io.findify.s3mock.S3Mock;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -57,7 +58,6 @@ import org.apache.beam.sdk.io.aws2.options.S3Options;
 import org.apache.beam.sdk.io.fs.CreateOptions;
 import org.apache.beam.sdk.io.fs.MatchResult;
 import org.apache.beam.sdk.metrics.Lineage;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;

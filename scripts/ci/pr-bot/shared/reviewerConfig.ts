@@ -130,6 +130,9 @@ export class ReviewerConfig {
 # not receive a label. These should generally be more experienced committers.
 # Priority determines which label is used to select a reviewer when a PR has multiple labels
 # (lower number = higher priority).
+# trustedContributors lists trusted external contributors who share committer pr-bot
+# privileges (e.g., reviewer override commands). Keep in sync with .asf.yaml
+# creation_cap bypass_users where appropriate.
 ${yaml.dump(this.config)}`;
 
     fs.writeFileSync(this.configPath, contents, { encoding: "utf-8" });
@@ -148,6 +151,25 @@ ${yaml.dump(this.config)}`;
     return this.excludeFromReviewers(
       this.config.fallbackReviewers,
       exclusionList
+    );
+  }
+
+  getTrustedContributors(): string[] {
+    return Array.isArray(this.config?.trustedContributors)
+      ? this.config.trustedContributors.filter(
+          (contributor: unknown): contributor is string =>
+            typeof contributor === "string"
+        )
+      : [];
+  }
+
+  isTrustedContributor(username: string): boolean {
+    if (!username) {
+      return false;
+    }
+    const lower = username.toLowerCase();
+    return this.getTrustedContributors().some(
+      (contributor) => contributor.toLowerCase() === lower
     );
   }
 

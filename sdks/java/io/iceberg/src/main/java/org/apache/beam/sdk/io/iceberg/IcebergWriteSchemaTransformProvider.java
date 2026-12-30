@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.util.construction.BeamUrns.getUrn;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,7 +50,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -103,10 +103,14 @@ public class IcebergWriteSchemaTransformProvider
     @SchemaFieldDescription("Name of the catalog containing the table.")
     public abstract @Nullable String getCatalogName();
 
-    @SchemaFieldDescription("Properties used to set up the Iceberg catalog.")
+    @SchemaFieldDescription(
+        "Properties used to set up the Iceberg catalog."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     public abstract @Nullable Map<String, String> getCatalogProperties();
 
-    @SchemaFieldDescription("Properties passed to the Hadoop Configuration.")
+    @SchemaFieldDescription(
+        "Properties passed to the Hadoop Configuration."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     public abstract @Nullable Map<String, String> getConfigProperties();
 
     @SchemaFieldDescription(

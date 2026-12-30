@@ -17,6 +17,9 @@
  */
 package org.apache.beam.sdk.io.jms;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import jakarta.jms.JMSException;
 import jakarta.jms.Message;
 import jakarta.jms.MessageConsumer;
@@ -32,9 +35,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.io.jms.JmsIO.AcknowledgeMode;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.Cache;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.cache.CacheBuilder;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
@@ -47,7 +47,7 @@ import org.slf4j.LoggerFactory;
 class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable {
 
   // Pinned to the value computed for this class before the id field was added, so checkpoints
-  // written by those versions can still be restored.
+  // written by older versions (including #41013's readerId/sequence) can still be restored.
   private static final long serialVersionUID = -275230511397134772L;
 
   private static final Logger LOG = LoggerFactory.getLogger(JmsCheckpointMark.class);
@@ -67,24 +67,31 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
   private final @Nullable String id = UUID.randomUUID().toString();
   private Instant oldestMessageTimestamp;
   private transient @Nullable List<Message> messages;
+  private transient int messageCount;
   private transient @Nullable MessageConsumer consumer;
   private transient @Nullable Session session;
   private transient @Nullable AtomicInteger activeCheckpoints;
+  private transient boolean restored;
 
   private JmsCheckpointMark(
       Instant oldestMessageTimestamp,
       @Nullable List<Message> messages,
+      int messageCount,
       @Nullable MessageConsumer consumer,
       @Nullable Session session,
       @Nullable AtomicInteger activeCheckpoints) {
     this.oldestMessageTimestamp = oldestMessageTimestamp;
     this.messages = messages;
+    this.messageCount = messageCount;
     this.consumer = consumer;
     this.session = session;
     this.activeCheckpoints = activeCheckpoints;
   }
 
-  /** Acknowledge all outstanding message. */
+  /**
+   * Acknowledge all outstanding messages of this checkpoint, at most once. A restored copy looks up
+   * and finalizes the matching live checkpoint if it is still registered in this JVM.
+   */
   @Override
   @SuppressWarnings("ReferenceEquality") // live must be a different instance, not an equal one
   public synchronized void finalizeCheckpoint() {
@@ -99,20 +106,29 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
     }
     if (messages == null && consumer == null && session == null && activeCheckpoints == null) {
       // Nothing to acknowledge or release, e.g. a restored copy that was already finalized.
+      LOG.debug(
+          "Finalized checkpoint {}{}: nothing to acknowledge",
+          this,
+          restored ? " (restored copy)" : "");
       return;
     }
+    int acknowledged = 0;
     try {
       if (messages != null) {
         for (Message message : messages) {
           message.acknowledge();
         }
         messages = null;
+        acknowledged = messageCount;
       }
     } catch (JMSException e) {
       // The effect of this is message not get acknowledged and thus will be redelivered. It is
       // not fatal, so we just raise error log. Similar below.
       LOG.error(
-          "Failed to acknowledge the message. Will redeliver and might cause duplication.", e);
+          "Failed to acknowledge the messages of checkpoint {}. Will redeliver and might cause"
+              + " duplication.",
+          this,
+          e);
     }
 
     // session is closed after message acknowledged otherwise other consumer may receive duplicate
@@ -141,6 +157,11 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
       activeCheckpoints.decrementAndGet();
       activeCheckpoints = null;
     }
+    LOG.debug(
+        "Finalized checkpoint {}{}: acknowledged {} message(s)",
+        this,
+        restored ? " (restored copy)" : "",
+        acknowledged);
   }
 
   private void registerLive() {
@@ -153,8 +174,13 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
   }
 
   @VisibleForTesting
-  @Nullable List<Message> getMessages() {
+  synchronized @Nullable List<Message> getMessages() {
     return messages;
+  }
+
+  /** Number of messages read for this checkpoint, still to be acknowledged. */
+  synchronized int getMessageCount() {
+    return messages == null ? 0 : messageCount;
   }
 
   @VisibleForTesting
@@ -174,6 +200,7 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
     messages = null;
     session = null;
     consumer = null;
+    restored = true;
   }
 
   @Override
@@ -194,6 +221,15 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
     return Objects.hash(oldestMessageTimestamp);
   }
 
+  @Override
+  public String toString() {
+    return id == null ? "<from an older version>" : shortId(id);
+  }
+
+  static String shortId(String id) {
+    return id.substring(0, Math.min(8, id.length()));
+  }
+
   static Preparer newPreparer(AcknowledgeMode acknowledgeMode) {
     return new Preparer(acknowledgeMode);
   }
@@ -204,7 +240,9 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
   static class Preparer {
     private Instant oldestMessageTimestamp = Instant.now();
     private transient List<Message> messages = new ArrayList<>();
+    private int messageCount;
     private final AcknowledgeMode acknowledgeMode;
+    private final String readerId = UUID.randomUUID().toString();
 
     @VisibleForTesting transient boolean discarded = false;
 
@@ -212,6 +250,11 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
 
     private Preparer(AcknowledgeMode acknowledgeMode) {
       this.acknowledgeMode = acknowledgeMode;
+    }
+
+    /** Id of the reader, used for diagnostic logs. */
+    String getReaderId() {
+      return readerId;
     }
 
     void add(Message message) throws JMSException {
@@ -226,6 +269,7 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
         if (currentMessageTimestamp.isBefore(oldestMessageTimestamp)) {
           oldestMessageTimestamp = currentMessageTimestamp;
         }
+        messageCount++;
         if (acknowledgeMode == AcknowledgeMode.INDIVIDUAL_ACKNOWLEDGE) {
           messages.add(message);
         } else {
@@ -256,6 +300,7 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
       lock.writeLock().lock();
       try {
         messages.clear();
+        messageCount = 0;
         this.discarded = true;
       } finally {
         lock.writeLock().unlock();
@@ -293,10 +338,12 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
               new JmsCheckpointMark(
                   oldestMessageTimestamp,
                   messagesCopy,
+                  messageCount,
                   consumerToPass,
                   sessionToPass,
                   activeCheckpoints);
           messages.clear();
+          messageCount = 0;
           oldestMessageTimestamp = Instant.now();
           if (messagesCopy != null) {
             checkpointMark.registerLive();
@@ -312,7 +359,7 @@ class JmsCheckpointMark implements UnboundedSource.CheckpointMark, Serializable 
     }
 
     JmsCheckpointMark emptyCheckpoint() {
-      return new JmsCheckpointMark(oldestMessageTimestamp, null, null, null, null);
+      return new JmsCheckpointMark(oldestMessageTimestamp, null, 0, null, null, null);
     }
 
     boolean isEmpty() {

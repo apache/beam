@@ -115,11 +115,15 @@ public class IcebergReadSchemaTransformProvider
     @Nullable
     abstract String getCatalogName();
 
-    @SchemaFieldDescription("Properties used to set up the Iceberg catalog.")
+    @SchemaFieldDescription(
+        "Properties used to set up the Iceberg catalog."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     @Nullable
     abstract Map<String, String> getCatalogProperties();
 
-    @SchemaFieldDescription("Properties passed to the Hadoop Configuration.")
+    @SchemaFieldDescription(
+        "Properties passed to the Hadoop Configuration."
+            + IcebergCatalogConfig.SECRET_PLACEHOLDERS_DESCRIPTION)
     @Nullable
     abstract Map<String, String> getConfigProperties();
 
@@ -133,6 +137,8 @@ public class IcebergReadSchemaTransformProvider
 
     @SchemaFieldDescription(
         "SQL-like predicate to filter data at scan time. Example: \"id > 5 AND status = 'ACTIVE'\". "
+            + "As in SQL, a row where a column is null does not match a comparison, IN or NOT IN on "
+            + "that column. "
             + "Uses Apache Calcite syntax: https://calcite.apache.org/docs/reference.html")
     @Nullable
     abstract String getFilter();

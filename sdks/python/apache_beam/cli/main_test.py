@@ -362,6 +362,16 @@ class PipeTest(unittest.TestCase):
       f.write('name,age\nAda,36\nLinus,17\n')
     self.output = os.path.join(self.tmp, 'out', 'users.json')
 
+  def _assert_wrote_files(self, out, prefix):
+    # The runner picks the number of shards, so Prism may write more than one
+    # file.
+    self.assertRegex(out, r'Wrote \d+ files?:')
+    written = [line[2:] for line in out.splitlines() if line.startswith('  ')]
+    self.assertTrue(written)
+    for path in written:
+      self.assertTrue(path.startswith(prefix), path)
+      self.assertTrue(os.path.exists(path), path)
+
   def test_pipes_csv_to_json_and_lists_the_files(self):
     code, out, _ = _run_cli([
         'pipe',
@@ -372,7 +382,7 @@ class PipeTest(unittest.TestCase):
         '--runner=DirectRunner'
     ])
     self.assertEqual(code, cli.EXIT_OK)
-    self.assertIn('Wrote 1 file:', out)
+    self._assert_wrote_files(out, self.output)
     self.assertEqual([json.loads(line) for line in _read_lines(self.output)],
                      [{
                          'name': 'Ada', 'age': 36
@@ -393,7 +403,8 @@ class PipeTest(unittest.TestCase):
         '--runner=DirectRunner'
     ])
     self.assertEqual(code, cli.EXIT_OK)
-    self.assertIn('Wrote 1 file:\n  relative_users.json', out)
+    # Paths are listed as given, without a leading './'.
+    self._assert_wrote_files(out, 'relative_users.json')
     code, _, err = _run_cli(
         ['pipe', '--from', 'users.csv', '--to', 'relative_users.json'])
     self.assertEqual(code, cli.EXIT_USAGE)
@@ -414,7 +425,7 @@ class PipeTest(unittest.TestCase):
         '--runner=DirectRunner'
     ])
     self.assertEqual(code, cli.EXIT_OK)
-    self.assertIn('Wrote 1 file:', out)
+    self._assert_wrote_files(out, tricky_output)
     self.assertEqual(len(_read_lines(tricky_output)), 2)
 
   def test_refuses_existing_output(self):
@@ -429,6 +440,54 @@ class PipeTest(unittest.TestCase):
     with open(f'{self.output}-00000-of-00007') as f:
       self.assertEqual(f.read(), 'keep me\n')
 
+  def test_output_path_with_brackets_is_literal(self):
+    # `[1]` in the path is part of the name, not a glob character class.
+    output = os.path.join(self.tmp, 'out', 'users[1].json')
+    os.makedirs(os.path.dirname(output))
+    unrelated = os.path.join(self.tmp, 'out', 'users1.json')
+    with open(unrelated, 'w') as f:
+      f.write('not ours\n')
+    argv = [
+        'pipe', '--from', self.input, '--to', output, '--runner=DirectRunner'
+    ]
+    code, out, _ = _run_cli(argv)
+    self.assertEqual(code, cli.EXIT_OK)
+    self._assert_wrote_files(out, output)
+    self.assertNotIn(unrelated, out)
+    self.assertEqual(len(_read_lines(glob.escape(output))), 2)
+
+    code, _, err = _run_cli(argv)
+    self.assertEqual(code, cli.EXIT_USAGE)
+    self.assertIn('beam pipe never overwrites data', err)
+    self.assertNotIn(unrelated, err)
+
+  def test_matching_files_current_dir_prefix(self):
+    with tempfile.TemporaryDirectory() as out_dir:
+      existing = '-00000-of-00001'
+      with open(os.path.join(out_dir, existing), 'w') as f:
+        f.write('{"a": 1}\n')
+
+      prefix = '.' + os.sep
+      with contextlib.chdir(out_dir):
+        self.assertEqual(
+            cli._matching_files(prefix, False, cli.EXIT_USAGE),
+            [prefix + existing])
+
+  @unittest.skipIf(os.name == 'nt', 'Windows file names cannot contain * or ?')
+  def test_matching_files_treats_wildcards_literally(self):
+    names = ['a*b.json-00000-of-00001', 'a?b.json', 'axb.json', 'aXXb.json']
+    for name in names:
+      with open(os.path.join(self.tmp, name), 'w') as f:
+        f.write('x\n')
+    for prefix, expected in [('a*b.json', ['a*b.json-00000-of-00001']),
+                             ('a?b.json', ['a?b.json']),
+                             ('axb.json', ['axb.json'])]:
+      with self.subTest(prefix=prefix):
+        self.assertEqual(
+            cli._matching_files(
+                os.path.join(self.tmp, prefix), False, cli.EXIT_USAGE),
+            [os.path.join(self.tmp, e) for e in expected])
+
   def test_pipes_csv_to_parquet_and_back_to_json(self):
     parquet_prefix = os.path.join(self.tmp, 'out', 'users.parquet')
     json_prefix = os.path.join(self.tmp, 'out', 'roundtrip.json')
@@ -441,7 +500,7 @@ class PipeTest(unittest.TestCase):
         '--runner=DirectRunner'
     ])
     self.assertEqual(code, cli.EXIT_OK)
-    self.assertIn('Wrote 1 file:', out)
+    self._assert_wrote_files(out, parquet_prefix)
 
     code, out, _ = _run_cli([
         'pipe',
@@ -671,6 +730,30 @@ class HelpersTest(unittest.TestCase):
         'ZeroDivisionError: division by zero')
     self.assertEqual(cli._summarize(RuntimeError('boom')), 'boom')
     self.assertEqual(cli._summarize(RuntimeError('')), "RuntimeError('')")
+
+
+class SqlCliTest(unittest.TestCase):
+  def test_forwards_flags_and_strips_double_dash_for_sqlline(self):
+    with mock.patch('apache_beam.cli.sql.run', return_value=0) as mock_run:
+      code, _, _ = _run_cli(
+          ['sql', '--io', 'csv', '--io', 'parquet', '--', '--help'])
+    self.assertEqual(code, cli.EXIT_OK)
+    mock_run.assert_called_once_with(
+        version=None,
+        runner='direct',
+        ios=['csv', 'parquet'],
+        list_versions=False,
+        list_ios=False,
+        list_runners=False,
+        debug=False,
+        sqlline_args=['--help'])
+
+  def test_maps_sql_error_to_cli_exit_code_without_traceback(self):
+    with mock.patch('apache_beam.cli.sql.run',
+                    side_effect=cli.sql.SqlError('Java 11+ required', 4)):
+      code, _, err = _run_cli(['sql'])
+    self.assertEqual(code, cli.EXIT_MISSING_PACKAGE)
+    self.assertEqual(err.strip(), 'error: Java 11+ required')
 
 
 if __name__ == '__main__':

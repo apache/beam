@@ -17,8 +17,9 @@
  */
 package org.apache.beam.sdk.util.construction.graph;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.ArrayDeque;
 import java.util.LinkedHashSet;
 import java.util.Queue;
@@ -26,7 +27,6 @@ import java.util.Set;
 import java.util.function.Supplier;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.model.pipeline.v1.RunnerApi.Environment;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,6 +59,9 @@ public class GreedyStageFuser {
    * Returns an {@link ExecutableStage} where the initial {@link PipelineNode.PTransformNode
    * PTransform} is a Remote gRPC Port Read, reading elements from the materialized {@link
    * PipelineNode.PCollectionNode PCollection}.
+   *
+   * <p>If {@link QueryablePipeline#breakBeforeStableInput()} is true, a ParDo that requires stable
+   * input is never fused into this stage beyond the initial nodes.
    *
    * @param initialNodes the initial set of sibling transforms to fuse into this node. All of the
    *     transforms must consume the {@code inputPCollection} on a per-element basis, and must all

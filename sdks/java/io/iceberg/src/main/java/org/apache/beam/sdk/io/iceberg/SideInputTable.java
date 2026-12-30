@@ -17,14 +17,14 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.base.MoreObjects;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.apache.beam.sdk.annotations.Internal;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DeleteFiles;
@@ -129,11 +129,22 @@ public class SideInputTable implements Table {
 
   public SideInputTable(SerializableTableSpec spec, IcebergCatalogConfig catalogConfig) {
     this(
-        spec,
-        checkNotNull(catalogConfig, "catalogConfig must not be null").getCatalogProperties() != null
-            ? catalogConfig.getCatalogProperties()
-            : Collections.emptyMap(),
+        checkNotNull(spec, "spec must not be null"),
+        resolveCatalogPropertiesIfEncrypted(
+            spec, checkNotNull(catalogConfig, "catalogConfig must not be null")),
         catalogConfig.getHadoopConfiguration());
+  }
+
+  /**
+   * Catalog properties are only needed to create the KMS client of an encrypted table. Resolving
+   * them only then avoids fetching catalog-only secrets, e.g. a REST catalog token, on workers that
+   * don't need them.
+   */
+  private static Map<String, String> resolveCatalogPropertiesIfEncrypted(
+      SerializableTableSpec spec, IcebergCatalogConfig catalogConfig) {
+    return spec.getProperties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
+        ? catalogConfig.getResolvedCatalogProperties()
+        : Collections.emptyMap();
   }
 
   public SerializableTableSpec getTableSpec() {

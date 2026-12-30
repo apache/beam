@@ -19,7 +19,7 @@
 
 # Infrastructure rules enforcement
 
-This module is used to check that the infrastructure rules are being used and provides automated notifications for compliance violations.
+This module is used to check that the infrastructure rules are being followed and supports optional notifications for compliance violations.
 
 The enforcement tools support multiple notification methods:
 - **GitHub Issues**: Automatically create GitHub issues with detailed compliance reports
@@ -77,6 +77,7 @@ The `config.yml` file supports the following parameters for IAM policies:
 
 - `project_id`: GCP project ID to check (default: `apache-beam-testing`)
 - `users_file`: Path to the YAML file containing expected IAM policies (default: `../iam/users.yml`)
+- `excluded_users`: Optional list of email addresses excluded from `users.yml` compliance checks (for example, service accounts managed in dedicated Terraform files such as `../iam/runner_service_accounts.tf`)
 - `action`: Default action to perform (`check`, `announce`, `print`, or `generate`)
 - `logging`: Logging configuration (level and format)
 
@@ -87,7 +88,7 @@ When using the `announce` action, the following environment variables are requir
 - `GITHUB_TOKEN`: GitHub personal access token for creating issues
 - `GITHUB_REPOSITORY`: Repository in format `owner/repo` (default: `apache/beam`)
 - `SMTP_SERVER`: SMTP server for email notifications
-- `SMTP_PORT`: SMTP port (default: 587)
+- `SMTP_PORT`: SMTP port (`sending.py` uses `smtplib.SMTP_SSL`, so set an implicit-TLS port such as `465` rather than the `587` fallback)
 - `EMAIL_ADDRESS`: Email address for sending notifications
 - `EMAIL_PASSWORD`: Email password for authentication
 - `EMAIL_RECIPIENT`: Email address to receive notifications
@@ -128,105 +129,33 @@ The `print` action can be used for testing notification content without actually
 
 Command-line arguments take precedence over configuration file settings.
 
-## GitHub Actions Integration
+### Running Unit Tests
 
-The enforcement tools are integrated with GitHub Actions to provide automated compliance monitoring. The workflow is configured to run weekly and automatically create GitHub issues and send email notifications for any policy violations.
-
-### Workflow Configuration
-
-The enforcement tools are consolidated into a single daily workflow (`.github/workflows/beam_Infrastructure_PolicyEnforcer.yml`) that runs automatically at 00:00 UTC.
-
-This unified workflow executes both security domains sequentially:
-- **IAM Policy Enforcement:** Validates user bindings against the defined policies.
-- **Unmanaged Keys Audit:** Detects rogue service account keys generated outside the official rotation system and reports them to the `[IAC_DRIFT_SA_KEY]` issue.
-
-**Note**:
-- **Manual trigger**: The workflow can also be triggered manually via `workflow_dispatch`.
-- **Actions**: It executes the respective Python scripts using the `announce` action.
-- The email service is configured to use gmail.
-- The recipient email is set to `dev@beam.apache.org` for Apache Beam project notifications.
-- The `GITHUB_TOKEN` is automatically provided by GitHub Actions and doesn't need to be configured manually.
-
-## Account Keys
-
-The enforcement is also done by validating service account keys and their access permissions against the defined policies.
-The tool supports three different actions when discrepancies are found:
-
-### Usage
-
-You can specify the action either through the configuration file (`config.yml`) or via command-line arguments:
+Install dependencies and run the unit tests from `infra/enforcement`:
 
 ```bash
-# Check compliance and report issues (default)
-python account_keys.py --action check
-
-# Create/update GitHub issue and send email if compliance violations are found
-python account_keys.py --action announce
-
-# Print announcement details for testing purposes (no actual issue created)
-python account_keys.py --action print
-
-# Generate new compliance file based on current service account keys policy
-python account_keys.py --action generate
+pip install -r requirements.txt
+python -m unittest discover -p 'test_*.py'
 ```
 
-### Actions
+## Manual Execution
 
-- **check**: Validates service account keys and their permissions against defined policies and reports any differences (default behavior)
-- **announce**: Creates or updates a GitHub issue and sends an email notification when service account keys policies differ from the defined ones.
-  - For general configuration errors, it updates the main compliance issue.
-  - **For unmanaged/rogue keys**, it consolidates alerts into a dedicated `[IAC_DRIFT_SA_KEY]` issue acting as a live dashboard. It updates the issue by placing the newest audit report at the top and moving the previous reports into a collapsed `<details>` history section. If the keys are revoked and the infrastructure becomes healthy, the system automatically resolves and closes the issue.
-- **print**: Prints announcement details for testing purposes without creating actual GitHub issues or sending emails
-- **generate**: Updates the compliance file to match the current GCP service account keys and Secret Manager permissions
+The enforcement scripts are intended to be run manually by a project administrator with appropriate GCP IAM read permissions rather than from an automated GitHub Actions workflow. This avoids granting shared CI runners project-wide IAM policy read access (such as `resourcemanager.projects.getIamPolicy`), matching how `infra/iam/` Terraform applies are run manually.
 
-### Features
+First, authenticate with `gcloud auth application-default login` (and run `gcloud auth application-default set-quota-project apache-beam-testing` if no default `gcloud` project is configured or your active project does not have `cloudresourcemanager.googleapis.com` enabled) and install dependencies from this directory:
 
-The Account Keys enforcement tool provides the following capabilities:
-
-- **Service Account Discovery**: Automatically discovers all active (non-disabled) service accounts in the project
-- **Secret Manager Integration**: Monitors secrets created by the beam-infra-secret-manager service
-- **Permission Validation**: Ensures that Secret Manager permissions match the declared authorized users
-- **Compliance Reporting**: Identifies missing service accounts, undeclared managed secrets, and permission mismatches
-- **Automatic Remediation**: Can automatically update the compliance file to match current infrastructure state
-- **Unmanaged Key Detection**: Identifies physical keys in IAM that were created outside the automated rotation system by comparing them against the legal, managed keys registered in Google Cloud Secret Manager.
-- **Stateful Security Alerts**: Consolidates security violations into a single, dynamically updated GitHub issue, keeping a collapsed `<details>` history of past scans to prevent alert fatigue.
-- **Self-Healing Resolution**: Automatically closes the security GitHub issue when all unmanaged keys have been successfully revoked.
-
-### Configuration
-
-The `config.yml` file supports the following parameters for account keys:
-
-- `project_id`: GCP project ID to check
-- `service_account_keys_file`: Path to the YAML file containing expected service account keys policies (default: `../keys/keys.yaml`)
-- `action`: Default action to perform (`check`, `announce`, `print`, or `generate`)
-- `logging`: Logging configuration (level and format)
-
-### Environment Variables (for announce action)
-
-When using the `announce` action, the following environment variables are required:
-
-- `GITHUB_TOKEN`: GitHub personal access token for creating issues
-- `GITHUB_REPOSITORY`: Repository in format `owner/repo` (default: `apache/beam`)
-- `SMTP_SERVER`: SMTP server for email notifications
-- `SMTP_PORT`: SMTP port (default: 587)
-- `EMAIL_ADDRESS`: Email address for sending notifications
-- `EMAIL_PASSWORD`: Email password for authentication
-- `EMAIL_RECIPIENT`: Email address to receive notifications
-
-### Service Account Keys File Format
-
-The service account keys file should follow this YAML structure:
-
-```yaml
-service_accounts:
-- account_id: example-service-account
-  display_name: example-service-account@project-id.iam.gserviceaccount.com
-  authorized_users:
-  - email: user1@example.com
-  - email: user2@example.com
+```bash
+cd infra/enforcement
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Each service account entry includes:
-- `account_id`: The unique identifier for the service account (without the full email domain)
-- `display_name`: The full service account email address or any custom display name
-- `authorized_users`: List of users who should have access to the service account's secrets
+Then run a local check (read-only) or print a formatted report without creating GitHub issues or sending emails:
+
+```bash
+python iam.py --action check
+python iam.py --action print
+```
+
+To create/update GitHub issues and send email alerts using `--action announce`, export `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `SMTP_SERVER`, `SMTP_PORT`, `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, and `EMAIL_RECIPIENT`. Note that `sending.py` connects with `smtplib.SMTP_SSL` (implicit TLS), so explicitly set `SMTP_PORT=465` (e.g., for `smtp.gmail.com`) rather than relying on the `587` default, and note that `config.yml` defaults `action` to `check` (still pass `--action` explicitly to be sure).

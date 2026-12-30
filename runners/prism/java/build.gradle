@@ -36,7 +36,7 @@ dependencies {
     implementation library.java.joda_time
     implementation library.java.slf4j_api
     implementation library.java.vendored_grpc_1_69_0
-    implementation library.java.vendored_guava_32_1_2_jre
+    implementation library.java.guava
     compileOnly library.java.hamcrest
 
     testImplementation library.java.junit
@@ -63,7 +63,6 @@ dependencies {
   permitUnusedDeclared library.java.hamcrest
   implementation library.java.joda_time
   implementation library.java.slf4j_api
-  implementation library.java.vendored_guava_32_1_2_jre
 
   testImplementation library.java.hamcrest
   testImplementation library.java.junit
