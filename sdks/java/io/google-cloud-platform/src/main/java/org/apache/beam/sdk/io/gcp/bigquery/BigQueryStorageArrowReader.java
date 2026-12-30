@@ -17,13 +17,13 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
-import com.google.cloud.bigquery.storage.v1.ArrowSchema;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import java.io.IOException;
-import java.io.InputStream;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VectorLoader;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.sdk.extensions.arrow.ArrowConversion;
@@ -33,29 +33,81 @@ import org.apache.beam.sdk.values.Row;
 
 class BigQueryStorageArrowReader implements BigQueryStorageReader {
 
-  private @Nullable RecordBatchRowIterator recordBatchIterator;
-  private long rowCount;
-  private ArrowSchema protoSchema;
+  private final Schema arrowSchema;
+  private final org.apache.beam.sdk.schemas.Schema beamSchema;
+  private final org.apache.avro.Schema avroSchema;
   private @Nullable RootAllocator alloc;
+  private @Nullable VectorSchemaRoot vectorRoot;
+  private @Nullable VectorLoader vectorLoader;
+  private @Nullable RecordBatchRowIterator recordBatchIterator;
+  private boolean hasLoadedBatch;
+  private long rowCount;
 
   BigQueryStorageArrowReader(ReadSession readSession) throws IOException {
-    protoSchema = readSession.getArrowSchema();
+    this.arrowSchema =
+        ArrowConversion.arrowSchemaFromInput(
+            readSession.getArrowSchema().getSerializedSchema().newInput());
+    this.beamSchema = ArrowConversion.ArrowSchemaTranslator.toBeamSchema(this.arrowSchema);
+    this.avroSchema = AvroUtils.toAvroSchema(this.beamSchema);
     this.rowCount = 0;
     this.alloc = null;
+    this.vectorRoot = null;
+    this.vectorLoader = null;
+    this.recordBatchIterator = null;
+    this.hasLoadedBatch = false;
   }
 
   @Override
   public void processReadRowsResponse(ReadRowsResponse readRowsResponse) throws IOException {
+    hasLoadedBatch = false;
     com.google.cloud.bigquery.storage.v1.ArrowRecordBatch recordBatch =
         readRowsResponse.getArrowRecordBatch();
     rowCount = recordBatch.getRowCount();
-    InputStream input = protoSchema.getSerializedSchema().newInput();
-    Schema arrowSchema = ArrowConversion.arrowSchemaFromInput(input);
-    RootAllocator alloc = new RootAllocator(Long.MAX_VALUE);
-    this.alloc = alloc;
-    this.recordBatchIterator =
-        ArrowConversion.rowsFromSerializedRecordBatch(
-            arrowSchema, recordBatch.getSerializedRecordBatch().newInput(), alloc);
+    RootAllocator currentAlloc = this.alloc;
+    VectorSchemaRoot currentRoot = this.vectorRoot;
+    VectorLoader currentLoader = this.vectorLoader;
+    RecordBatchRowIterator currentIterator = this.recordBatchIterator;
+    if (currentAlloc == null
+        || currentRoot == null
+        || currentLoader == null
+        || currentIterator == null) {
+      cleanUp();
+      RootAllocator newAlloc = new RootAllocator(Long.MAX_VALUE);
+      VectorSchemaRoot newRoot = null;
+      try {
+        newRoot = VectorSchemaRoot.create(arrowSchema, newAlloc);
+        VectorLoader newLoader = new VectorLoader(newRoot);
+        RecordBatchRowIterator newIterator =
+            ArrowConversion.rowsFromRecordBatch(beamSchema, newRoot);
+        this.alloc = newAlloc;
+        this.vectorRoot = newRoot;
+        this.vectorLoader = newLoader;
+        this.recordBatchIterator = newIterator;
+        currentAlloc = newAlloc;
+        currentRoot = newRoot;
+        currentLoader = newLoader;
+        currentIterator = newIterator;
+      } catch (Throwable t) {
+        if (newRoot != null) {
+          newRoot.close();
+        }
+        newAlloc.close();
+        throw t;
+      }
+    }
+    try {
+      ArrowConversion.loadSerializedRecordBatch(
+          currentRoot,
+          currentLoader,
+          recordBatch.getSerializedRecordBatch().newInput(),
+          currentAlloc);
+      currentIterator.reset();
+      hasLoadedBatch = true;
+    } catch (Throwable t) {
+      rowCount = 0;
+      cleanUp();
+      throw t;
+    }
   }
 
   @Override
@@ -65,31 +117,43 @@ class BigQueryStorageArrowReader implements BigQueryStorageReader {
 
   @Override
   public GenericRecord readSingleRecord() throws IOException {
-    if (recordBatchIterator == null) {
+    if (!hasLoadedBatch || recordBatchIterator == null) {
       throw new IOException("Not Initialized");
     }
     Row row = recordBatchIterator.next();
     // TODO(https://github.com/apache/beam/issues/21076): Update this interface to expect a Row, and
-    // avoid converting Arrow data to
-    // GenericRecord.
-    return AvroUtils.toGenericRecord(row, null);
+    // avoid converting Arrow data to GenericRecord.
+    return AvroUtils.toGenericRecord(row, avroSchema);
   }
 
   @Override
   public boolean readyForNextReadResponse() throws IOException {
-    return recordBatchIterator == null || !recordBatchIterator.hasNext();
+    return !hasLoadedBatch || recordBatchIterator == null || !recordBatchIterator.hasNext();
   }
 
   @Override
   public void resetBuffer() {
-    cleanUp();
+    hasLoadedBatch = false;
+    rowCount = 0;
+    if (vectorRoot != null) {
+      vectorRoot.clear();
+    }
+    if (recordBatchIterator != null) {
+      recordBatchIterator.reset();
+    }
   }
 
   private void cleanUp() {
+    hasLoadedBatch = false;
     if (recordBatchIterator != null) {
       recordBatchIterator.close();
       recordBatchIterator = null;
+      vectorRoot = null;
+    } else if (vectorRoot != null) {
+      vectorRoot.close();
+      vectorRoot = null;
     }
+    vectorLoader = null;
     if (alloc != null) {
       alloc.close();
       alloc = null;
