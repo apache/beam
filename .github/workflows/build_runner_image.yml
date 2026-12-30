@@ -1,20 +1,17 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
 #
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 #
 name: Build and Version Runner Docker Image
 
@@ -68,6 +65,8 @@ jobs:
       github.event_name != 'pull_request' &&
       github.repository == 'apache/beam' &&
       github.ref == 'refs/heads/master'
+    outputs:
+      image_digest: ${{ steps.print_digest.outputs.digest }}
     env:
       working-directory: .github/gh-actions-self-hosted-runners/arc/images/
     runs-on: [self-hosted, ubuntu-24.04, release]
@@ -103,6 +102,7 @@ jobs:
           ${{env.docker_registry}}/${{env.docker_repo}}:latest
           ${{env.docker_registry}}/${{env.docker_repo}}:${{ github.sha }}
     - name: Print pinned image reference
+      id: print_digest
       env:
         IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
         IMAGE_COMMIT: ${{ github.sha }}
@@ -111,8 +111,108 @@ jobs:
           echo "ERROR: Expected sha256 digest from docker_build step, got '${IMAGE_DIGEST}'" >&2
           exit 1
         fi
+        echo "digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
         {
           echo "Pinned image reference for \`release-runner-2404\`:"
           echo ""
           echo "\`${docker_registry}/${docker_repo}@${IMAGE_DIGEST}\` (commit \`${IMAGE_COMMIT}\`)"
         } >> "$GITHUB_STEP_SUMMARY"
+
+  open-test-pool-bump-pr:
+    needs: build-and-version-runner
+    if: |
+      github.repository == 'apache/beam' &&
+      github.ref == 'refs/heads/master' &&
+      needs.build-and-version-runner.outputs.image_digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+
+    steps:
+    - name: Checkout master
+      uses: actions/checkout@v7
+      with:
+        ref: master
+        persist-credentials: false
+    - name: Bump test runner pool digests and open or update PR
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        IMAGE_DIGEST: ${{ needs.build-and-version-runner.outputs.image_digest }}
+        NEW_IMAGE: ${{ env.docker_registry }}/${{ env.docker_repo }}@${{ needs.build-and-version-runner.outputs.image_digest }}
+      run: |
+        set -euo pipefail
+        ENV_FILE=".github/gh-actions-self-hosted-runners/arc/environments/beam.env"
+        BRANCH="bump-arc-test-runner-digests"
+        SHORT_DIGEST="${IMAGE_DIGEST#sha256:}"
+        SHORT_DIGEST="${SHORT_DIGEST:0:12}"
+
+        if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "ERROR: Expected sha256 digest, got '${IMAGE_DIGEST}'" >&2
+          exit 1
+        fi
+
+        NEWER_RUN=$(gh api \
+          "repos/${GITHUB_REPOSITORY}/actions/workflows/build_runner_image.yml/runs?branch=master&status=success&per_page=30" \
+          | jq -r --arg repo "${GITHUB_REPOSITORY}" --argjson rn "${GITHUB_RUN_NUMBER}" \
+          '[.workflow_runs[] | select(.event != "pull_request" and .head_repository.full_name == $repo and .run_number > $rn)][0].id // empty')
+        if [[ -n "${NEWER_RUN}" ]]; then
+          echo "Newer successful build_runner_image.yml run (${NEWER_RUN}) already completed on master; skipping stale digest bump."
+          exit 0
+        fi
+
+        sed -i -E \
+          "s|^([[:space:]]*runner_image[[:space:]]*=[[:space:]]*\")[^\"]+(\"[[:space:]]*# auto-bump-test-runner-image[[:space:]]*)$|\1${NEW_IMAGE}\2|" \
+          "${ENV_FILE}"
+
+        MARKER_COUNT=$(grep -Fc '# auto-bump-test-runner-image' "${ENV_FILE}" || true)
+        UPDATED_COUNT=$(grep -E '^[[:space:]]*runner_image[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*# auto-bump-test-runner-image[[:space:]]*$' "${ENV_FILE}" | grep -Fc "\"${NEW_IMAGE}\"" || true)
+        if [[ "${MARKER_COUNT}" -eq 0 || "${UPDATED_COUNT}" -ne "${MARKER_COUNT}" ]]; then
+          echo "ERROR: Expected all ${MARKER_COUNT} '# auto-bump-test-runner-image' lines in ${ENV_FILE} to pin ${NEW_IMAGE}, matched ${UPDATED_COUNT}." >&2
+          exit 1
+        fi
+
+        EXISTING_PR=$(gh pr list \
+          --repo "${GITHUB_REPOSITORY}" \
+          --state open \
+          --base master \
+          --head "${BRANCH}" \
+          --json number,isCrossRepository \
+          --jq '[.[] | select(.isCrossRepository | not)] | .[0].number // empty')
+
+        if git diff --quiet -- "${ENV_FILE}"; then
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr close "${EXISTING_PR}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --delete-branch \
+              --comment "Closing as obsolete: \`${ENV_FILE}\` on \`master\` is already pinned to \`${IMAGE_DIGEST}\`."
+          fi
+          echo "ARC test runner pools already pinned to ${IMAGE_DIGEST}; no PR needed."
+          exit 0
+        fi
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git checkout -B "${BRANCH}"
+        git add "${ENV_FILE}"
+        git commit -m "[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
+        gh auth setup-git
+        git push --force origin "HEAD:${BRANCH}"
+
+        TITLE="[CI] Bump ARC test runner pools to @sha256:${SHORT_DIGEST}"
+        BODY="Updates the ARC test runner pools tagged \`# auto-bump-test-runner-image\` in \`${ENV_FILE}\` to \`${NEW_IMAGE}\` (built from \`${GITHUB_SHA}\` in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). \`release-runner-2404\` is intentionally left manually pinned."
+
+        if [[ -n "${EXISTING_PR}" ]]; then
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/pulls/${EXISTING_PR}" \
+            -f title="${TITLE}" \
+            -f body="${BODY}" >/dev/null
+        else
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base master \
+            --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
+            --title "${TITLE}" \
+            --body "${BODY}"
+        fi
