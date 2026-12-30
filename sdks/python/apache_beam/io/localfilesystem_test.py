@@ -18,16 +18,13 @@
 
 """Unit tests for LocalFileSystem."""
 import contextlib
-import errno
 import filecmp
 import logging
 import os
 import platform
 import shutil
-import stat
 import tempfile
 import unittest
-import uuid
 
 import mock
 from parameterized import param
@@ -627,294 +624,33 @@ class LocalFileSystemTest(unittest.TestCase):
   def test_rename_overwrites_existing_file(self):
     path1 = os.path.join(self.tmpdir, 'f1')
     path2 = os.path.join(self.tmpdir, 'f2')
-    self._write_file(path1, 'new')
-    self._write_file(path2, 'old')
+    with open(path1, 'w') as f:
+      f.write('new')
+    with open(path2, 'w') as f:
+      f.write('old')
 
     self.fs.rename([path1], [path2])
-    self.assertEqual(self._read_file(path2), 'new')
+    with open(path2) as f:
+      self.assertEqual(f.read(), 'new')
     self.assertFalse(self.fs.exists(path1))
 
-  def test_rename_across_filesystems(self):
-    source, destination = self._files_on_two_filesystems()
+  def test_rename_error_keeps_files(self):
+    source = os.path.join(self.tmpdir, 'f1')
+    destination = os.path.join(self.tmpdir, 'd1')
+    existing = os.path.join(destination, 'f2')
+    self.fs.mkdirs(destination)
+    with open(source, 'w') as f:
+      f.write('new')
+    with open(existing, 'w') as f:
+      f.write('old')
 
-    with self._separate_filesystems():
+    # A file can't replace a directory.
+    with self.assertRaisesRegex(BeamIOError, r'^Rename operation failed'):
       self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
-
-  def test_rename_across_filesystems_new_destination(self):
-    source, destination = self._files_on_two_filesystems()
-    os.remove(destination)
-
-    with self._separate_filesystems():
-      self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
-
-  @unittest.skipIf(os.name == 'nt', 'Windows has no such permissions')
-  def test_rename_across_filesystems_permissions(self):
-    source, destination = self._files_on_two_filesystems()
-    os.chmod(source, 0o640)
-    modes_during_copy = []
-    real_copy = shutil.copy2
-
-    def copy(source, target, **kwargs):
-      modes_during_copy.append(stat.S_IMODE(os.stat(target).st_mode))
-      real_copy(source, target, **kwargs)
-
-    with self._separate_filesystems():
-      with mock.patch.object(shutil, 'copy2', side_effect=copy):
-        self.fs.rename([source], [destination])
-    self.assertEqual(modes_during_copy, [0o600])
-    self.assertEqual(stat.S_IMODE(os.stat(destination).st_mode), 0o640)
-
-  def test_rename_across_filesystems_failed_copy(self):
-    source, destination = self._files_on_two_filesystems()
-
-    def partial_copy(unused_source, target, **unused_kwargs):
-      self._write_file(target, 'n')
-      raise OSError(errno.ENOSPC, 'No space left on device')
-
-    with self._separate_filesystems():
-      with mock.patch.object(shutil, 'copy2', side_effect=partial_copy):
-        with self.assertRaisesRegex(BeamIOError, 'No space left on device'):
-          self.fs.rename([source], [destination])
-    self._assert_not_renamed(source, destination)
-
-  def test_rename_across_filesystems_interrupted_copy(self):
-    source, destination = self._files_on_two_filesystems()
-
-    def interrupted_copy(unused_source, target, **unused_kwargs):
-      self._write_file(target, 'n')
-      raise KeyboardInterrupt
-
-    with self._separate_filesystems():
-      with mock.patch.object(shutil, 'copy2', side_effect=interrupted_copy):
-        with self.assertRaises(KeyboardInterrupt):
-          self.fs.rename([source], [destination])
-    self._assert_not_renamed(source, destination)
-
-  def test_rename_across_filesystems_failed_replace(self):
-    source, destination = self._files_on_two_filesystems()
-
-    with self._separate_filesystems(OSError(errno.EIO, 'Replace failed')):
-      with self.assertRaisesRegex(BeamIOError, 'Replace failed'):
-        self.fs.rename([source], [destination])
-    self._assert_not_renamed(source, destination)
-
-  def test_rename_across_filesystems_failed_cleanup(self):
-    source, destination = self._files_on_two_filesystems()
-
-    with self._separate_filesystems(OSError(errno.EIO, 'Replace failed')):
-      with mock.patch.object(os, 'remove', side_effect=OSError('Not removed')):
-        with self.assertRaisesRegex(BeamIOError, 'Replace failed'):
-          self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(source), 'new')
-    self.assertEqual(self._read_file(destination), 'old')
-
-  def test_rename_across_filesystems_failed_source_removal(self):
-    source, destination = self._files_on_two_filesystems()
-
-    with self._separate_filesystems():
-      with mock.patch.object(os, 'remove', side_effect=OSError('Not removed')):
-        with self.assertRaisesRegex(BeamIOError, 'Not removed'):
-          self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(source), 'new')
-    self.assertEqual(self._read_file(destination), 'new')
-
-  def test_rename_across_filesystems_same_file(self):
-    _, destination = self._files_on_two_filesystems()
-    # Another path to the same file, as with two mounts of one directory.
-    source = os.path.join(self.tmpdir, 'fs1', '..', 'fs2', 'f')
-
-    with self._separate_filesystems():
-      self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'old')
-
-  def test_rename_across_filesystems_without_file_ids(self):
-    source, destination = self._files_on_two_filesystems()
-    real_lstat = os.lstat
-
-    def lstat(path, **kwargs):
-      result = list(real_lstat(path, **kwargs))
-      result[stat.ST_INO] = result[stat.ST_DEV] = 0
-      return os.stat_result(result)
-
-    with self._separate_filesystems():
-      with mock.patch.object(os, 'lstat', side_effect=lstat):
-        self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-
-  @unittest.skipIf(os.name == 'nt', 'Windows cannot remove such files')
-  def test_rename_across_filesystems_read_only_source(self):
-    source, destination = self._files_on_two_filesystems()
-    os.chmod(source, stat.S_IREAD)
-
-    with self._separate_filesystems():
-      self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-
-  def test_rename_across_filesystems_read_only_source_on_windows(self):
-    source, destination = self._files_on_two_filesystems()
-    os.chmod(source, stat.S_IREAD)
-
-    try:
-      with self._separate_filesystems(), mock.patch.object(os, 'name', 'nt'):
-        with self.assertRaisesRegex(BeamIOError, 'cross-device link'):
-          self.fs.rename([source], [destination])
-      self._assert_not_renamed(source, destination)
-    finally:
-      # Let tearDown remove it.
-      os.chmod(source, stat.S_IWRITE | stat.S_IREAD)
-
-  def test_rename_across_filesystems_bytes_paths(self):
-    source, destination = self._files_on_two_filesystems()
-
-    with self._separate_filesystems():
-      self.fs.rename([os.fsencode(source)], [os.fsencode(destination)])
-    self.assertEqual(self._read_file(destination), 'new')
-    self.assertFalse(self.fs.exists(source))
-
-  def test_rename_across_filesystems_long_file_name(self):
-    source, destination = self._files_on_two_filesystems()
-    destination = os.path.join(os.path.dirname(destination), 'n' * 250)
-    copied_to = []
-    real_copy = shutil.copy2
-
-    def copy(source, target, **kwargs):
-      copied_to.append(os.path.basename(target))
-      real_copy(source, target, **kwargs)
-
-    # The destination itself can be too long for Windows, so don't create it.
-    with self._separate_filesystems(OSError('Replace failed')):
-      with mock.patch.object(shutil, 'copy2', side_effect=copy):
-        with self.assertRaisesRegex(BeamIOError, 'Replace failed'):
-          self.fs.rename([source], [destination])
-    self.assertEqual(len(copied_to), 1)
-    self.assertLess(len(copied_to[0]), 50)
-
-  def test_rename_across_filesystems_symlink(self):
-    source, destination = self._files_on_two_filesystems()
-    link = os.path.join(self.tmpdir, 'fs1', 'link')
-    try:
-      os.symlink(source, link)
-    except (NotImplementedError, OSError):
-      self.skipTest('Symlinks are unavailable')
-
-    with self._separate_filesystems():
-      with self.assertRaisesRegex(BeamIOError, 'cross-device link'):
-        self.fs.rename([link], [destination])
-    self.assertTrue(os.path.islink(link))
-    self._assert_not_renamed(source, destination)
-
-  def test_rename_across_filesystems_symlink_destination(self):
-    source, destination = self._files_on_two_filesystems()
-    targets = [source]
-    if os.name != 'nt':
-      # Windows can't replace a symlink to a directory.
-      targets.append(os.path.dirname(source))
-
-    for target in targets:
-      with self.subTest(target=target):
-        self._write_file(source, 'new')
-        os.remove(destination)
-        try:
-          os.symlink(target, destination)
-        except (NotImplementedError, OSError):
-          self.skipTest('Symlinks are unavailable')
-
-        with self._separate_filesystems():
-          self.fs.rename([source], [destination])
-        self.assertFalse(os.path.islink(destination))
-        self.assertEqual(self._read_file(destination), 'new')
-        self.assertFalse(self.fs.exists(source))
-
-  def test_rename_across_filesystems_keeps_existing_temp_file(self):
-    source, destination = self._files_on_two_filesystems()
-    existing = os.path.join(os.path.dirname(destination), '.taken.tmp')
-    self._write_file(existing, 'existing')
-
-    with self._separate_filesystems():
-      with mock.patch.object(uuid, 'uuid4',
-                             return_value=mock.Mock(hex='taken')):
-        with self.assertRaisesRegex(BeamIOError, 'File exists'):
-          self.fs.rename([source], [destination])
-    self.assertEqual(self._read_file(existing), 'existing')
-    self.assertEqual(self._read_file(source), 'new')
-    self.assertEqual(self._read_file(destination), 'old')
-
-  def test_rename_across_filesystems_does_not_copy(self):
-    source, destination = self._files_on_two_filesystems()
-    source_dir, destination_dir = map(os.path.dirname, (source, destination))
-    new_path = os.path.join(destination_dir, 'new')
-
-    for paths, message in [
-        ((source_dir, new_path), 'cross-device link'),
-        ((source, destination_dir), 'directory'),
-        ((source, os.path.join(destination_dir, '')), 'directory'),
-    ]:
-      with self.subTest(paths=paths):
-        with self._separate_filesystems():
-          with mock.patch.object(shutil, 'copy2') as copy:
-            with self.assertRaisesRegex(BeamIOError, message):
-              self.fs.rename([paths[0]], [paths[1]])
-        copy.assert_not_called()
-    self._assert_not_renamed(source, destination)
-
-  def test_rename_other_error_does_not_copy(self):
-    source, destination = self._files_on_two_filesystems()
-
-    with mock.patch.object(os,
-                           'replace',
-                           side_effect=OSError(errno.EACCES, 'Not allowed')):
-      with mock.patch.object(shutil, 'copy2') as copy:
-        with self.assertRaisesRegex(BeamIOError, 'Not allowed'):
-          self.fs.rename([source], [destination])
-    copy.assert_not_called()
-    self._assert_not_renamed(source, destination)
-
-  def _assert_not_renamed(self, source, destination):
-    self.assertEqual(self._read_file(source), 'new')
-    self.assertEqual(self._read_file(destination), 'old')
-    self.assertEqual(os.listdir(os.path.dirname(destination)), ['f'])
-
-  def _write_file(self, path, content):
-    with open(path, 'w') as f:
-      f.write(content)
-
-  def _read_file(self, path):
-    with open(path) as f:
-      return f.read()
-
-  def _files_on_two_filesystems(self):
-    """Returns a new source file and an existing destination to overwrite."""
-    source = os.path.join(self.tmpdir, 'fs1', 'f')
-    destination = os.path.join(self.tmpdir, 'fs2', 'f')
-    self.fs.mkdirs(os.path.dirname(source))
-    self.fs.mkdirs(os.path.dirname(destination))
-    self._write_file(source, 'new')
-    self._write_file(destination, 'old')
-    return source, destination
-
-  def _separate_filesystems(self, replace_error=None):
-    """Makes os.replace treat each directory as a separate filesystem.
-
-    Within a directory, it raises replace_error if that is set.
-    """
-    real_replace = os.replace
-
-    def replace(source, destination):
-      if os.path.dirname(source) != os.path.dirname(destination):
-        raise OSError(errno.EXDEV, 'Invalid cross-device link')
-      if replace_error:
-        raise replace_error
-      real_replace(source, destination)
-
-    return mock.patch.object(os, 'replace', side_effect=replace)
+    with open(source) as f:
+      self.assertEqual(f.read(), 'new')
+    with open(existing) as f:
+      self.assertEqual(f.read(), 'old')
 
   def test_rename_directory(self):
     path_t1 = os.path.join(self.tmpdir, 't1')

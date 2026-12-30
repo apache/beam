@@ -19,14 +19,10 @@
 
 # pytype: skip-file
 
-import contextlib
-import errno
 import io
 import os
 import re
 import shutil
-import stat
-import uuid
 from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
 
@@ -278,8 +274,6 @@ class LocalFileSystem(FileSystem):
     """Rename the files at the source list to the destination list.
     Source and destination lists should be of the same size.
     Existing destination files are overwritten.
-    Only regular files can be moved to a different filesystem, and on Windows
-    only if they aren't read-only.
 
     Args:
       source_file_names: List of file paths that need to be moved
@@ -293,56 +287,11 @@ class LocalFileSystem(FileSystem):
         "be equal in length")
     assert len(source_file_names) == len(destination_file_names), err_msg
 
-    def _move_across_filesystems(source, destination, source_stat):
-      """Move a regular file like os.replace, but by copying it."""
-      destination = os.fsdecode(destination)
-      try:
-        destination_stat = os.lstat(destination)
-      except FileNotFoundError:
-        pass
-      else:
-        # The same file can be reached through two mount points. Removing the
-        # source would then remove the only copy. Some filesystems report 0
-        # for every file, which doesn't identify it.
-        if source_stat.st_ino and os.path.samestat(source_stat,
-                                                   destination_stat):
-          return
-        if stat.S_ISDIR(destination_stat.st_mode):
-          raise IsADirectoryError(
-              errno.EISDIR, os.strerror(errno.EISDIR), destination)
-      # Copy next to the destination first, so that a failed copy never leaves
-      # a partial file at the destination.
-      temp = os.path.join(
-          os.path.dirname(destination), '.%s.tmp' % uuid.uuid4().hex)
-      # Keep the content private until copy2 has set the source's mode.
-      os.close(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-      try:
-        shutil.copy2(source, temp)
-        os.replace(temp, destination)
-      except BaseException:
-        # Report the original error, even if the cleanup fails too.
-        with contextlib.suppress(OSError):
-          os.remove(temp)
-        raise
-      os.remove(source)
-
     def _rename_file(source, destination):
       """Rename a single file object"""
       try:
-        try:
-          # Unlike os.rename, this overwrites existing files on Windows too.
-          os.replace(source, destination)
-        except OSError as err:
-          if err.errno != errno.EXDEV:
-            raise
-          # Only copy what can be removed afterwards. Windows can't remove
-          # read-only files.
-          source_stat = os.lstat(source)
-          mode = source_stat.st_mode
-          read_only = os.name == 'nt' and not mode & stat.S_IWRITE
-          if read_only or not stat.S_ISREG(mode):
-            raise
-          _move_across_filesystems(source, destination, source_stat)
+        # Unlike os.rename, this overwrites existing files on Windows too.
+        os.replace(source, destination)
       except OSError as err:
         raise IOError(err)
 
