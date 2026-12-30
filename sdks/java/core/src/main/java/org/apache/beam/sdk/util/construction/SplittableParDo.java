@@ -754,34 +754,22 @@ public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorSt
           new UnboundedReadOverrideFactory<>());
 
   private static class BoundedReadOverrideFactory<T>
-      implements PTransformOverrideFactory<PBegin, PCollection<T>, Read.Bounded<T>> {
+      extends SingleInputOutputOverrideFactory<PBegin, PCollection<T>, Read.Bounded<T>> {
     @Override
     public PTransformReplacement<PBegin, PCollection<T>> getReplacementTransform(
         AppliedPTransform<PBegin, PCollection<T>, Read.Bounded<T>> transform) {
       return PTransformReplacement.of(
           transform.getPipeline().begin(), new PrimitiveBoundedRead<>(transform.getTransform()));
     }
-
-    @Override
-    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-        Map<TupleTag<?>, PCollection<?>> outputs, PCollection<T> newOutput) {
-      return ReplacementOutputs.singleton(outputs, newOutput);
-    }
   }
 
   private static class UnboundedReadOverrideFactory<T>
-      implements PTransformOverrideFactory<PBegin, PCollection<T>, Read.Unbounded<T>> {
+      extends SingleInputOutputOverrideFactory<PBegin, PCollection<T>, Read.Unbounded<T>> {
     @Override
     public PTransformReplacement<PBegin, PCollection<T>> getReplacementTransform(
         AppliedPTransform<PBegin, PCollection<T>, Read.Unbounded<T>> transform) {
       return PTransformReplacement.of(
           transform.getPipeline().begin(), new PrimitiveUnboundedRead<>(transform.getTransform()));
-    }
-
-    @Override
-    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-        Map<TupleTag<?>, PCollection<?>> outputs, PCollection<T> newOutput) {
-      return ReplacementOutputs.singleton(outputs, newOutput);
     }
   }
 

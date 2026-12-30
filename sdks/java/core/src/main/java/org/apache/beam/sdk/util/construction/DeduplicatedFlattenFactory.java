@@ -22,7 +22,6 @@ import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.runners.AppliedPTransform;
-import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.Flatten.PCollections;
@@ -38,7 +37,7 @@ import org.apache.beam.sdk.values.TupleTag;
  * input {@link PCollectionList} more than once.
  */
 public class DeduplicatedFlattenFactory<T>
-    implements PTransformOverrideFactory<
+    extends SingleInputOutputOverrideFactory<
         PCollectionList<T>, PCollection<T>, Flatten.PCollections<T>> {
 
   public static <T> DeduplicatedFlattenFactory<T> create() {
@@ -62,12 +61,6 @@ public class DeduplicatedFlattenFactory<T>
       pCollections = pCollections.and(pcollection);
     }
     return pCollections;
-  }
-
-  @Override
-  public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-      Map<TupleTag<?>, PCollection<?>> outputs, PCollection<T> newOutput) {
-    return ReplacementOutputs.singleton(outputs, newOutput);
   }
 
   @VisibleForTesting

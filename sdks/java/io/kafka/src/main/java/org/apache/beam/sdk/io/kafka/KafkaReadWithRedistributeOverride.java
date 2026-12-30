@@ -17,14 +17,12 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import java.util.Map;
 import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformMatcher;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
-import org.apache.beam.sdk.util.construction.ReplacementOutputs;
+import org.apache.beam.sdk.util.construction.SingleInputOutputOverrideFactory;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.sdk.values.TupleTag;
 
 public final class KafkaReadWithRedistributeOverride {
 
@@ -50,7 +48,7 @@ public final class KafkaReadWithRedistributeOverride {
    * enables {@code withOffsetDeduplication} when {@code withRedistribute} is enabled.
    */
   static class Factory<K, V>
-      implements PTransformOverrideFactory<
+      extends SingleInputOutputOverrideFactory<
           PBegin, PCollection<KafkaRecord<K, V>>, KafkaIO.Read<K, V>> {
 
     @Override
@@ -62,12 +60,6 @@ public final class KafkaReadWithRedistributeOverride {
             transform.getPipeline().begin(), read.withOffsetDeduplication(true));
       }
       return PTransformReplacement.of(transform.getPipeline().begin(), read);
-    }
-
-    @Override
-    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
-        Map<TupleTag<?>, PCollection<?>> outputs, PCollection<KafkaRecord<K, V>> newOutput) {
-      return ReplacementOutputs.singleton(outputs, newOutput);
     }
   }
 }
