@@ -18,10 +18,15 @@
 package org.apache.beam.fn.harness.jmh.data;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.fn.harness.jmh.data.BeamFnDataGrpcClientBenchmark.DataClientState;
+import org.apache.beam.fn.harness.jmh.data.BeamFnDataGrpcClientBenchmark.StreamState;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -59,15 +64,58 @@ public class BeamFnDataGrpcClientBenchmarkTest {
     state.messageSizeBytes = messageSizeBytes;
     state.elementsBeforeServerSleep = elementsBeforeServerSleep;
     state.setUp();
+    StreamState streamState = new StreamState();
+    streamState.setUp(state);
     int numElements = 15;
     try {
       BeamFnDataGrpcClientBenchmark benchmark = new BeamFnDataGrpcClientBenchmark();
       for (int i = 0; i < numElements; i++) {
-        benchmark.sendData(state);
+        benchmark.sendData(state, streamState);
       }
     } finally {
       state.tearDown();
     }
     assertEquals(numElements, state.serverService.getReceivedElements());
+  }
+
+  @Test
+  public void testSendDataMultipleStreams() throws Exception {
+    DataClientState state = new DataClientState();
+    state.outboundBufferSizeBytes = outboundBufferSizeBytes;
+    state.messageSizeBytes = messageSizeBytes;
+    state.elementsBeforeServerSleep = elementsBeforeServerSleep;
+    state.setUp();
+    int numStreams = 4;
+    int numElementsPerStream = 15;
+    AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    List<Thread> threads = new ArrayList<>();
+    try {
+      BeamFnDataGrpcClientBenchmark benchmark = new BeamFnDataGrpcClientBenchmark();
+      for (int s = 0; s < numStreams; s++) {
+        StreamState streamState = new StreamState();
+        streamState.setUp(state);
+        Thread thread =
+            new Thread(
+                () -> {
+                  try {
+                    for (int i = 0; i < numElementsPerStream; i++) {
+                      benchmark.sendDataMultipleStreams(state, streamState);
+                    }
+                  } catch (Throwable t) {
+                    errorRef.compareAndSet(null, t);
+                  }
+                });
+        threads.add(thread);
+        thread.start();
+      }
+      for (Thread thread : threads) {
+        thread.join(30000);
+      }
+    } finally {
+      state.tearDown();
+    }
+    assertNull("Worker thread failed", errorRef.get());
+    assertEquals(
+        (long) numStreams * numElementsPerStream, state.serverService.getReceivedElements());
   }
 }

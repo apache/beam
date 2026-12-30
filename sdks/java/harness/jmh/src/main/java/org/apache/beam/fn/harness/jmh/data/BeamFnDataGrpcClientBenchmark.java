@@ -19,9 +19,14 @@ package org.apache.beam.fn.harness.jmh.data;
 
 import com.google.common.collect.ImmutableList;
 import java.net.InetSocketAddress;
-import java.util.concurrent.CountDownLatch;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import org.apache.beam.fn.harness.data.BeamFnDataGrpcClient;
 import org.apache.beam.fn.harness.stream.HarnessStreamFactories;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
@@ -50,35 +55,48 @@ import org.openjdk.jmh.annotations.Threads;
 /**
  * Benchmarks outbound streaming throughput for {@link BeamFnDataGrpcClient} created via {@link
  * HarnessStreamFactories}, comparing the legacy periodic readiness check ({@code
- * outboundBufferSizeBytes=0}) against the per-message readiness check with gRPC {@code
- * onReadyThreshold} ({@code outboundBufferSizeBytes=104857600}).
+ * outboundBufferSizeBytes=0}) against the shared outbound memory pool ({@code
+ * outboundBufferSizeBytes=104857600}) for both single-stream and multi-stream named-data workloads.
  */
 public class BeamFnDataGrpcClientBenchmark {
 
   private static final String WORKER_ID = "benchmark_worker";
   private static final long SERVER_SLEEP_MS = 1L;
+  private static final int MULTI_STREAM_THREADS = 8;
 
   /**
-   * Minimal in-memory Beam Fn Data service that counts received elements and optionally sleeps 1 ms
-   * periodically to simulate the channel filling up when the server pauses pulling.
+   * Minimal in-memory Beam Fn Data service that counts received elements across one or more streams
+   * and optionally sleeps 1 ms periodically per stream to simulate channel backpressure.
    */
   public static class CountingDataService extends BeamFnDataGrpc.BeamFnDataImplBase {
     private final int elementsBeforeSleep;
-    private final AtomicLong receivedElements = new AtomicLong();
-    private final CountDownLatch streamCompleted = new CountDownLatch(1);
+    private final LongAdder receivedElements = new LongAdder();
+    private final AtomicInteger completedStreams = new AtomicInteger();
+    private final Phaser openStreamsPhaser = new Phaser(1);
     private volatile boolean sleepEnabled = true;
 
     public CountingDataService(int elementsBeforeSleep) {
       this.elementsBeforeSleep = elementsBeforeSleep;
     }
 
+    /** Registers an expected client stream before opening it so teardown waits for it. */
+    public void expectStream() {
+      openStreamsPhaser.register();
+    }
+
     @Override
     public StreamObserver<Elements> data(StreamObserver<Elements> responseObserver) {
+      AtomicBoolean streamDone = new AtomicBoolean();
       return new StreamObserver<Elements>() {
+        private long streamReceived = 0;
+
         @Override
         public void onNext(Elements value) {
-          long count = receivedElements.incrementAndGet();
-          if (sleepEnabled && elementsBeforeSleep > 0 && count % elementsBeforeSleep == 0) {
+          receivedElements.increment();
+          streamReceived++;
+          if (sleepEnabled
+              && elementsBeforeSleep > 0
+              && streamReceived % elementsBeforeSleep == 0) {
             try {
               Thread.sleep(SERVER_SLEEP_MS);
             } catch (InterruptedException e) {
@@ -89,13 +107,18 @@ public class BeamFnDataGrpcClientBenchmark {
 
         @Override
         public void onError(Throwable t) {
-          streamCompleted.countDown();
+          if (streamDone.compareAndSet(false, true)) {
+            openStreamsPhaser.arriveAndDeregister();
+          }
         }
 
         @Override
         public void onCompleted() {
           responseObserver.onCompleted();
-          streamCompleted.countDown();
+          if (streamDone.compareAndSet(false, true)) {
+            completedStreams.incrementAndGet();
+            openStreamsPhaser.arriveAndDeregister();
+          }
         }
       };
     }
@@ -105,21 +128,36 @@ public class BeamFnDataGrpcClientBenchmark {
     }
 
     public long getReceivedElements() {
-      return receivedElements.get();
+      return receivedElements.sum();
     }
 
-    public boolean awaitCompletion(long timeout, TimeUnit unit) throws InterruptedException {
-      return streamCompleted.await(timeout, unit);
+    public int getCompletedStreams() {
+      return completedStreams.get();
+    }
+
+    public boolean awaitAllStreamsCompleted(long timeout, TimeUnit unit)
+        throws InterruptedException {
+      int phase = openStreamsPhaser.arriveAndDeregister();
+      if (phase < 0) {
+        return true;
+      }
+      try {
+        openStreamsPhaser.awaitAdvanceInterruptibly(phase, timeout, unit);
+        return true;
+      } catch (TimeoutException e) {
+        return false;
+      }
     }
   }
 
   /**
-   * Benchmark state configuring an in-memory Netty gRPC server and {@link BeamFnDataGrpcClient} via
-   * {@link HarnessStreamFactories} (matching {@link org.apache.beam.fn.harness.FnHarness}).
+   * Shared benchmark state configuring an in-memory Netty gRPC server and {@link
+   * BeamFnDataGrpcClient} via {@link HarnessStreamFactories} (matching {@link
+   * org.apache.beam.fn.harness.FnHarness}).
    */
   @State(Scope.Benchmark)
   public static class DataClientState {
-    /** 0 = legacy 100-message check (32 KiB default threshold); 104857600 = 100 MiB threshold. */
+    /** 0 = legacy 100-message check (32 KiB default threshold); 104857600 = 100 MiB shared pool. */
     @Param({"0", "104857600"})
     public long outboundBufferSizeBytes = 104857600L;
 
@@ -128,7 +166,7 @@ public class BeamFnDataGrpcClientBenchmark {
     public int messageSizeBytes = 1024;
 
     /**
-     * Number of elements received by the server before sleeping 1 ms to simulate channel
+     * Number of elements received by the server per stream before sleeping 1 ms to simulate channel
      * backpressure (0 disables sleeping).
      */
     @Param({"0", "13"})
@@ -136,12 +174,16 @@ public class BeamFnDataGrpcClientBenchmark {
 
     public CountingDataService serverService;
     public Server server;
+    public ApiServiceDescriptor apiServiceDescriptor;
     public BeamFnDataGrpcClient dataClient;
-    public StreamObserver<Elements> outboundObserver;
     public Elements message;
+    private final AtomicInteger nextStreamId = new AtomicInteger();
+    private final List<StreamObserver<Elements>> createdObservers = new CopyOnWriteArrayList<>();
 
     @Setup(Level.Trial)
     public void setUp() throws Exception {
+      nextStreamId.set(0);
+      createdObservers.clear();
       serverService = new CountingDataService(elementsBeforeServerSleep);
       // Use an in-process Netty loopback server rather than InProcessServerBuilder because gRPC's
       // InProcessClientStream ignores CallOptions.onReadyThreshold. Use directExecutor() on the
@@ -154,7 +196,7 @@ public class BeamFnDataGrpcClientBenchmark {
               .addService(serverService)
               .build();
       server.start();
-      ApiServiceDescriptor apiServiceDescriptor =
+      apiServiceDescriptor =
           ApiServiceDescriptor.newBuilder().setUrl("localhost:" + server.getPort()).build();
 
       PipelineOptions options =
@@ -168,7 +210,6 @@ public class BeamFnDataGrpcClientBenchmark {
           new BeamFnDataGrpcClient(
               streamFactories.getData().getChannelFactory()::forDescriptor,
               streamFactories.getData().getOutboundObserverFactory());
-      outboundObserver = dataClient.getOutboundObserver(apiServiceDescriptor, "");
       message =
           Elements.newBuilder()
               .addData(
@@ -180,18 +221,35 @@ public class BeamFnDataGrpcClientBenchmark {
               .build();
     }
 
+    public StreamObserver<Elements> createNamedOutboundObserver() {
+      serverService.expectStream();
+      int id = nextStreamId.getAndIncrement();
+      String dataStreamId = id == 0 ? "" : "stream-" + id;
+      StreamObserver<Elements> observer =
+          dataClient.getOutboundObserver(apiServiceDescriptor, dataStreamId);
+      createdObservers.add(observer);
+      return observer;
+    }
+
     @TearDown(Level.Trial)
     public void tearDown() throws Exception {
-      // Stop periodic server sleeps so any buffered messages drain quickly during teardown.
+      // Stop periodic server sleeps before half-closing so buffered messages drain quickly.
       serverService.disableSleep();
-      // Half-close gracefully and wait for the server to receive all flushed messages before
-      // dataClient.close() cancels the multiplexer stream and shuts down the channel.
-      outboundObserver.onCompleted();
-      serverService.awaitCompletion(30, TimeUnit.SECONDS);
+      for (StreamObserver<Elements> observer : createdObservers) {
+        observer.onCompleted();
+      }
+      boolean allCompleted = serverService.awaitAllStreamsCompleted(30, TimeUnit.SECONDS);
       dataClient.close();
       server.shutdown();
       if (!server.awaitTermination(30, TimeUnit.SECONDS)) {
         server.shutdownNow();
+      }
+      if (!allCompleted || serverService.getCompletedStreams() != createdObservers.size()) {
+        throw new IllegalStateException(
+            "Expected all "
+                + createdObservers.size()
+                + " streams to complete cleanly, but completed "
+                + serverService.getCompletedStreams());
       }
       if (serverService.getReceivedElements() <= 0) {
         throw new IllegalStateException(
@@ -200,11 +258,30 @@ public class BeamFnDataGrpcClientBenchmark {
     }
   }
 
+  /** Per-thread outbound named data stream sharing {@link DataClientState}'s memory pool. */
+  @State(Scope.Thread)
+  public static class StreamState {
+    public StreamObserver<Elements> outboundObserver;
+
+    @Setup(Level.Trial)
+    public void setUp(DataClientState clientState) {
+      outboundObserver = clientState.createNamedOutboundObserver();
+    }
+  }
+
   @Benchmark
   @BenchmarkMode(Mode.Throughput)
   @OutputTimeUnit(TimeUnit.SECONDS)
   @Threads(1)
-  public void sendData(DataClientState state) {
-    state.outboundObserver.onNext(state.message);
+  public void sendData(DataClientState state, StreamState streamState) {
+    streamState.outboundObserver.onNext(state.message);
+  }
+
+  @Benchmark
+  @BenchmarkMode(Mode.Throughput)
+  @OutputTimeUnit(TimeUnit.SECONDS)
+  @Threads(MULTI_STREAM_THREADS)
+  public void sendDataMultipleStreams(DataClientState state, StreamState streamState) {
+    streamState.outboundObserver.onNext(state.message);
   }
 }

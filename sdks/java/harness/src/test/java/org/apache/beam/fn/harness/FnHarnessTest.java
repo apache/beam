@@ -202,7 +202,7 @@ public class FnHarnessTest {
 
   @Test
   public void testPerStreamOutboundBufferSizeOptions() throws Exception {
-    runHarnessAndVerifyOnReadyThresholds(PipelineOptionsFactory.create(), 20 * 1024 * 1024);
+    runHarnessAndVerifyOnReadyThresholds(PipelineOptionsFactory.create(), 1024 * 1024);
     runHarnessAndVerifyOnReadyThresholds(
         PipelineOptionsFactory.fromArgs("--controlOutboundBufferSizeBytes=4096").create(), 4096);
     runHarnessAndVerifyOnReadyThresholds(
