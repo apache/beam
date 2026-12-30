@@ -73,3 +73,23 @@ jobs:
           go install "honnef.co/go/tools/cmd/staticcheck@2026.2.2"
           cd sdks/go/pkg/beam
           $(go env GOPATH)/bin/staticcheck ./...
+  min-version-tests:
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    name: Go Tests (minimum supported version)
+    env:
+      # Stay on the Go version set up below instead of switching to the go.mod toolchain.
+      GOTOOLCHAIN: local
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup environment
+        uses: ./.github/actions/setup-environment-action
+        with:
+          go-version: '1.26'
+      - name: Run tests
+        run: |
+          cd sdks
+          go version
+          go test -timeout=25m ./go/pkg/... ./go/container/... ./java/container/... ./python/container/... ./typescript/container/...

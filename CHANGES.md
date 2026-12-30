@@ -100,6 +100,8 @@
 
 [comment]: # "generic improvements if not covered in following sections."
 
+* (Go) Updated the Go toolchain used to build Prism and the SDK container `boot` binaries to `go1.27.5`. The minimum Go version for Go SDK users remains `1.26.0` ([#42409](https://github.com/apache/beam/pull/42409)).
+
 ### New Feature
 
 * (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
@@ -123,7 +125,6 @@
 * (Python) Concrete protobuf messages in schema'd types (`NamedTuple`, `dataclass`, `beam.Row`) no longer use pickle and, when marked non-Optional, no longer accept `None`. `--update_compatibility_version=2.79.0` can be used to revert to the old wire format ([#42272](https://github.com/apache/beam/pull/42272)).
 * (Python) File-based sinks such as `WriteToText` now fail at construction if `num_shards` is a boolean, negative or not an `int`. `None` is accepted and means 0, the default ([#40331](https://github.com/apache/beam/pull/40331)).
 * (Python) Schema and field options encoded via `option_to_runner_api`, `named_fields_to_schema`, `RowTypeConstraint.from_fields`, or `typing_to_runner_api` no longer accept `None` values per `schema.proto`; pass a boolean value (e.g. `(name, True)`) for flag options instead. `option_from_runner_api` now also raises `ValueError` for `Option` protos missing a `FieldType` (or with an empty `FieldType`) ([#42407](https://github.com/apache/beam/pull/42407)).
-* (Go) Raised the minimum Go version of `github.com/apache/beam/sdks/v2` from `1.26.0` to `1.27.0` and updated the pinned Go toolchain to `go1.27.5` (including Go SDK and SDK container `boot` builds) ([#42409](https://github.com/apache/beam/pull/42409)).
 
 ### Package upgrades
 
