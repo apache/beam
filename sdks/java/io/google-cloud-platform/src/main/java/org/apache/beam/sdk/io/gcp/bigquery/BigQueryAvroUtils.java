@@ -47,6 +47,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.Schema.Field;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -457,9 +458,24 @@ class BigQueryAvroUtils {
         // SQL types STRING
         return v.toString();
       case FIXED:
+        if (logicalType instanceof LogicalTypes.Decimal) {
+          // SQL type NUMERIC, BIGNUMERIC
+          // ideally BigDecimal but TableRowJsonCoder encodes as String
+          Conversions.DecimalConversion decimalConversion = new Conversions.DecimalConversion();
+          if (v instanceof GenericFixed) {
+            return decimalConversion.fromFixed((GenericFixed) v, schema, logicalType).toString();
+          }
+          return decimalConversion.fromBytes((ByteBuffer) v, schema, logicalType).toString();
+        }
         // SQL type BYTES
         // ideally byte[] but TableRowJsonCoder encodes as String
-        return BaseEncoding.base64().encode(((ByteBuffer) v).array());
+        if (v instanceof GenericFixed) {
+          return BaseEncoding.base64().encode(((GenericFixed) v).bytes());
+        }
+        ByteBuffer buffer = ((ByteBuffer) v).duplicate();
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        return BaseEncoding.base64().encode(bytes);
       case RECORD:
         // SQL types RECORD
         return convertGenericRecordToTableRow((GenericRecord) v);
@@ -679,6 +695,7 @@ class BigQueryAvroUtils {
           return fieldSchema.setType("STRING");
         }
       case BYTES:
+      case FIXED:
         if (logicalType instanceof LogicalTypes.Decimal) {
           LogicalTypes.Decimal decimal = (LogicalTypes.Decimal) logicalType;
           int precision = decimal.getPrecision();
@@ -706,8 +723,6 @@ class BigQueryAvroUtils {
         }
       case ENUM:
         return fieldSchema.setType("STRING");
-      case FIXED:
-        return fieldSchema.setType("BYTES");
       case RECORD:
         List<TableFieldSchema> recordFields =
             type.getFields().stream()
