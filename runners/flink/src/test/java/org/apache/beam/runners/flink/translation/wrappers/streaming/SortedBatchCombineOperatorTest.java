@@ -852,6 +852,64 @@ public class SortedBatchCombineOperatorTest {
   }
 
   @Test
+  public void activeSpillingReleasesUnreachablePriorSpills() throws Exception {
+    FullWindowedValueCoder<KV<Long, Iterable<String>>> windowedCoder =
+        WindowedValues.getFullCoder(
+            KvCoder.of(VarLongCoder.of(), IterableCoder.of(StringUtf8Coder.of())),
+            GlobalWindow.Coder.INSTANCE);
+    LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer =
+        new LengthPrefixedCoderTypeSerializer<>(windowedCoder, false, true);
+
+    try (IOManagerAsync ioManager = new IOManagerAsync(tempFolder.getRoot().getPath())) {
+      File ioDir = ioManager.getSpillingDirectories()[0];
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      // Spill Key 1 and keep its iterable reachable while Key 2 starts spilling.
+      Iterable<String> first = spill(combiner, Arrays.asList("a", "b"));
+      combiner.add(singletonList("c"), opts);
+      combiner.add(singletonList("d"), opts);
+      assertThat(ioDir.listFiles().length, is(2));
+
+      // Drop Key 1 while Key 2 continues spilling through add()/writeSpilled() before finish().
+      assertThat(first, contains("a", "b"));
+      first = null;
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      do {
+        System.gc();
+        Thread.sleep(10);
+        combiner.add(singletonList("e"), opts);
+      } while (ioDir.listFiles().length > 1 && System.nanoTime() < deadline);
+      assertThat(ioDir.listFiles().length, is(1));
+
+      // Now finish Key 2, keep it reachable while Key 3 starts spilling, then drop Key 2 while
+      // Key 3 spills lazily via tryAddLazy().
+      Iterable<String> second = combiner.finish(opts);
+      combiner.add(singletonList("f"), opts);
+      combiner.add(singletonList("g"), opts);
+      assertThat(ioDir.listFiles().length, is(2));
+
+      assertThat(Iterables.getFirst(second, null), is("c"));
+      second = null;
+      deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      do {
+        System.gc();
+        Thread.sleep(10);
+        LazyKvWindowedValue<?, Iterable<String>> lazy =
+            (LazyKvWindowedValue<?, Iterable<String>>) lazyElement(serializer, 3L, "h");
+        assertThat(combiner.tryAddLazy(lazy, opts), is(true));
+      } while (ioDir.listFiles().length > 1 && System.nanoTime() < deadline);
+      assertThat(ioDir.listFiles().length, is(1));
+
+      combiner.close();
+      assertThat(ioDir.listFiles().length, is(0));
+    }
+  }
+
+  @Test
   public void copiesOfSpilledGroupsShareOnlyTheirValues() throws Exception {
     File spillDir = Files.createTempDirectory("sorted-batch-combine-copy-test").toFile();
     IOManagerAsync ioManager = new IOManagerAsync(spillDir.getAbsolutePath());

@@ -257,6 +257,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       }
       if (element.writeEncodedValueTo(currentSpillFile.output())) {
         spilledCount++;
+        releaseUnreachableSpills();
         return true;
       }
       return false;
@@ -315,6 +316,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     private void writeSpilled(Iterable<InputT> accumulator) throws IOException {
       spillSerializer.serialize(accumulator, currentSpillFile.output());
       spilledCount++;
+      releaseUnreachableSpills();
     }
 
     @Override
