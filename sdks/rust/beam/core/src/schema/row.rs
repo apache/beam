@@ -49,7 +49,7 @@ pub enum FieldValue {
     Bytes(Vec<u8>),
     /// Ordered list of nullable elements (`ARRAY` or `ITERABLE`).
     Array(Vec<Option<FieldValue>>),
-    /// Ordered key-value entries with nullable values (`MAP`).
+    /// Key-value entries in wire or insertion order with nullable values (`MAP`).
     Map(Vec<MapEntry>),
     /// Nested structured [`Row`] (`ROW`).
     Row(Row),
@@ -103,20 +103,12 @@ impl fmt::Display for FieldValue {
 /// A structured row that follows its Beam [`Schema`].
 ///
 /// Typed getters (`get_string`, `get_i64`, and siblings) read logical fields through their
-/// underlying representation type.
-#[derive(Debug, Clone)]
+/// underlying representation type and return [`SchemaError::FieldNotFound`] or
+/// [`SchemaError::TypeMismatch`] on lookup errors.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     schema: Arc<Schema>,
     values: Vec<Option<FieldValue>>,
-}
-
-// Checks Arc::ptr_eq before walking the schema, matching check_value (including schemas with
-// NaN options).
-impl PartialEq for Row {
-    fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.schema, &other.schema) || self.schema == other.schema)
-            && self.values == other.values
-    }
 }
 
 impl Row {
@@ -632,9 +624,7 @@ fn check_type_info(
             _ => Err(mismatch()),
         },
         TypeInfo::Row(schema) => match value {
-            FieldValue::Row(row) if Arc::ptr_eq(row.schema(), schema) || row.schema() == schema => {
-                Ok(())
-            }
+            FieldValue::Row(row) if row.schema() == schema => Ok(()),
             _ => Err(mismatch()),
         },
         TypeInfo::Logical { representation, .. } => {

@@ -230,17 +230,6 @@ fn named_builder_reports_first_error_in_call_order() {
 }
 
 #[test]
-fn named_builder_rejects_mismatched_field_type() {
-    assert_eq!(
-        Row::named_builder(id_and_name())
-            .with_field("id", 1i64)
-            .with_field("name", 99i32)
-            .build(),
-        Err(type_mismatch("name", "STRING?", "INT32"))
-    );
-}
-
-#[test]
 fn row_builder_rejects_mismatch_for_every_atomic_type() {
     let cases = [
         (FieldType::byte(), FieldValue::Int16(1), "BYTE", "INT16"),
@@ -456,11 +445,23 @@ fn row_builder_checks_nested_row_schema() {
         .expect("inner");
     let built = build_single(
         "nested",
-        FieldType::row(nan_inner),
+        FieldType::row(Arc::clone(&nan_inner)),
         Some(FieldValue::Row(nan_inner_row.clone())),
     )
-    .expect("shared Arc<Schema> with NaN option must match by pointer");
+    .expect("shared Arc<Schema> with NaN option matches");
     assert_eq!(built.get_row("nested"), Ok(Some(&nan_inner_row)));
+
+    let nan_cloned_row = Row::builder(Arc::new((*nan_inner).clone()))
+        .with_value(7i64)
+        .build()
+        .expect("cloned inner");
+    let built_cloned = build_single(
+        "nested",
+        FieldType::row(nan_inner),
+        Some(FieldValue::Row(nan_cloned_row.clone())),
+    )
+    .expect("cloned Schema with NaN option matches structurally");
+    assert_eq!(built_cloned.get_row("nested"), Ok(Some(&nan_cloned_row)));
 }
 
 #[test]

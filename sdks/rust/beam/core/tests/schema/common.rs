@@ -23,7 +23,6 @@ use std::sync::Arc;
 use beam_core::schema::{FieldType, Schema, SchemaError};
 use beam_model::pipeline as proto;
 use proto::atomic_type_value::Value as ProtoAtomic;
-use proto::field_type::TypeInfo as ProtoTypeInfo;
 use proto::field_value::FieldValue as ProtoValue;
 
 pub(super) fn id_and_name() -> Arc<Schema> {
@@ -39,18 +38,12 @@ pub(super) fn nan_option_schema() -> Arc<Schema> {
     let raw = proto::Schema {
         fields: vec![proto::Field {
             name: "id".to_string(),
-            r#type: Some(proto::FieldType {
-                nullable: false,
-                type_info: Some(ProtoTypeInfo::AtomicType(proto::AtomicType::Int64 as i32)),
-            }),
+            r#type: Some(proto::FieldType::from(&FieldType::int64())),
             ..Default::default()
         }],
         options: vec![proto::Option {
             name: "nan".to_string(),
-            r#type: Some(proto::FieldType {
-                nullable: false,
-                type_info: Some(ProtoTypeInfo::AtomicType(proto::AtomicType::Double as i32)),
-            }),
+            r#type: Some(proto::FieldType::from(&FieldType::double())),
             value: Some(proto::FieldValue {
                 field_value: Some(ProtoValue::AtomicValue(proto::AtomicTypeValue {
                     value: Some(ProtoAtomic::Double(f64::NAN)),
@@ -77,13 +70,13 @@ pub(super) fn unexpected_null(expected: &str) -> SchemaError {
 }
 
 #[track_caller]
-pub(super) fn assert_eq_sym<T: PartialEq + Debug>(left: &T, right: &T) {
+pub(super) fn assert_eq_sym<T: Eq + Debug>(left: &T, right: &T) {
     assert_eq!(left, right);
     assert_eq!(right, left);
 }
 
 #[track_caller]
-pub(super) fn assert_ne_sym<T: PartialEq + Debug>(left: &T, right: &T) {
+pub(super) fn assert_ne_sym<T: Eq + Debug>(left: &T, right: &T) {
     assert_ne!(left, right);
     assert_ne!(right, left);
 }

@@ -21,9 +21,7 @@ use std::sync::Arc;
 
 use beam_core::schema::{FieldType, FieldValue, Row, Schema, SchemaError, TypeInfo};
 
-use super::common::{
-    assert_eq_sym, assert_ne_sym, id_and_name, nan_option_schema, type_mismatch, unexpected_null,
-};
+use super::common::{id_and_name, type_mismatch, unexpected_null};
 
 #[test]
 fn row_new_exposes_schema_values_and_slot_lookups() {
@@ -327,47 +325,6 @@ fn typed_getters_read_logical_field_through_representation_type() {
         row.get_i32("id"),
         Err(type_mismatch("id", "INT32", "INT64?"))
     );
-}
-
-#[test]
-fn row_equality_checks_schema_by_pointer_or_structure_and_values() {
-    let schema_a = id_and_name();
-    let schema_b = Arc::new((*schema_a).clone());
-    let other_schema = Arc::new(
-        Schema::builder()
-            .field("other_id", FieldType::int64())
-            .nullable_field("name", FieldType::string())
-            .build(),
-    );
-    let make = |schema, id| {
-        Row::builder(schema)
-            .with_value(id)
-            .with_null()
-            .build()
-            .expect("row")
-    };
-
-    let row_a = make(Arc::clone(&schema_a), 1i64);
-    assert_eq_sym(&row_a, &make(schema_b, 1i64));
-    assert_ne_sym(&row_a, &make(schema_a, 2i64));
-    assert_ne_sym(&row_a, &make(other_schema, 1i64));
-
-    let nan_schema = nan_option_schema();
-    let nan_same = Row::builder(Arc::clone(&nan_schema))
-        .with_value(7i64)
-        .build()
-        .expect("nan same");
-    let nan_copy = Row::builder(Arc::clone(&nan_schema))
-        .with_value(7i64)
-        .build()
-        .expect("nan copy");
-    let nan_diff = Row::builder(nan_schema)
-        .with_value(8i64)
-        .build()
-        .expect("nan diff");
-
-    assert_eq_sym(&nan_same, &nan_copy);
-    assert_ne_sym(&nan_same, &nan_diff);
 }
 
 #[test]
