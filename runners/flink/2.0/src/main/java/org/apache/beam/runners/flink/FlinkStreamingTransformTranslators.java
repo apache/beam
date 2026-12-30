@@ -41,6 +41,7 @@ import org.apache.beam.runners.flink.translation.functions.DeterministicRebalanc
 import org.apache.beam.runners.flink.translation.functions.FlinkAssignWindows;
 import org.apache.beam.runners.flink.translation.functions.ImpulseSourceFunction;
 import org.apache.beam.runners.flink.translation.types.CoderTypeInformation;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.BatchSideInputDoFnOperator;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.DoFnOperator;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.KvToFlinkKeyKeySelector;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.SingletonKeyedWorkItem;
@@ -783,20 +784,25 @@ class FlinkStreamingTransformTranslators {
               keySelector,
               transformedSideInputs,
               doFnSchemaInformation1,
-              sideInputMapping1) ->
-              new DoFnOperator<>(
+              sideInputMapping1) -> {
+            DoFnOperator.MultiOutputOutputManagerFactory<OutputT> outputManagerFactory =
+                new DoFnOperator.MultiOutputOutputManagerFactory<>(
+                    mainOutputTag1,
+                    tagsToOutputTags,
+                    tagsToCoders,
+                    tagsToIds,
+                    new SerializablePipelineOptions(context.getPipelineOptions()));
+            if (!context1.getPipelineOptions().as(FlinkPipelineOptions.class).isStreaming()
+                && keySelector == null
+                && !sideInputs1.isEmpty()) {
+              return new BatchSideInputDoFnOperator<>(
                   doFn1,
                   stepName,
                   windowedInputCoder,
                   outputCoders1,
                   mainOutputTag1,
                   additionalOutputTags1,
-                  new DoFnOperator.MultiOutputOutputManagerFactory<>(
-                      mainOutputTag1,
-                      tagsToOutputTags,
-                      tagsToCoders,
-                      tagsToIds,
-                      new SerializablePipelineOptions(context.getPipelineOptions())),
+                  outputManagerFactory,
                   windowingStrategy,
                   transformedSideInputs,
                   sideInputs1,
@@ -804,7 +810,25 @@ class FlinkStreamingTransformTranslators {
                   keyCoder,
                   keySelector,
                   doFnSchemaInformation1,
-                  sideInputMapping1));
+                  sideInputMapping1);
+            }
+            return new DoFnOperator<>(
+                doFn1,
+                stepName,
+                windowedInputCoder,
+                outputCoders1,
+                mainOutputTag1,
+                additionalOutputTags1,
+                outputManagerFactory,
+                windowingStrategy,
+                transformedSideInputs,
+                sideInputs1,
+                context1.getPipelineOptions(),
+                keyCoder,
+                keySelector,
+                doFnSchemaInformation1,
+                sideInputMapping1);
+          });
     }
   }
 
