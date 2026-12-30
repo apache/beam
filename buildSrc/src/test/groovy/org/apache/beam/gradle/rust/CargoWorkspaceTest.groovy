@@ -223,10 +223,10 @@ class CargoWorkspaceTest {
         '"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["a"]}'
     FakeExecOps okExec = new FakeExecOps(0, json)
 
-    CargoWorkspace ws = CargoWorkspace.load(okExec, rustDir, ['BEAM_VERSION': '2.80.0'])
+    CargoWorkspace ws = CargoWorkspace.load(okExec, rustDir, ['EXISTING_ENV': 'keep'])
     assertEquals(['cargo', 'metadata', '--no-deps', '--format-version', '1'], okExec.capturedCmd)
     assertEquals(rustDir, okExec.capturedWorkingDir)
-    assertEquals(['BEAM_VERSION': '2.80.0'], okExec.capturedEnv)
+    assertEquals(['EXISTING_ENV': 'keep'], okExec.capturedEnv)
     assertTrue(okExec.capturedIgnoreExitValue)
     assertEquals(['crate-a'], ws.packages)
     assertTrue(ws.hasDoctests('crate-a'))

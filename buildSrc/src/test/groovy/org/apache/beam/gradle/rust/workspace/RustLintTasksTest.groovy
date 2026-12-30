@@ -227,29 +227,29 @@ class RustLintTasksTest {
 
   @Test
   void rustdocEnvironmentAppendsDenyWarningsAndPreservesExistingFlags() {
-    Map<String, String> base = [BEAM_VERSION: '2.80.0-SNAPSHOT']
+    Map<String, String> base = [EXISTING_ENV: 'keep']
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '-D warnings'],
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '-D warnings'],
         RustLintTasks.rustdocEnvironment(base, [:], false))
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '-D warnings'],
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '-D warnings'],
         RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: '   '], false))
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', RUSTDOCFLAGS: '--cfg docsrs -D warnings'],
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '--cfg docsrs -D warnings'],
         RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: ' --cfg docsrs '], false))
     // Preserve exact Windows key casing so ExecSpec.environment overwrites the inherited entry.
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', rustdocflags: '--cfg win -D warnings'],
+        [EXISTING_ENV: 'keep', rustdocflags: '--cfg win -D warnings'],
         RustLintTasks.rustdocEnvironment(base, [rustdocflags: '--cfg win'], true))
     // Honor Cargo's CARGO_ENCODED_RUSTDOCFLAGS precedence over RUSTDOCFLAGS.
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', CARGO_ENCODED_RUSTDOCFLAGS: "-D\u001fwarnings"],
+        [EXISTING_ENV: 'keep', CARGO_ENCODED_RUSTDOCFLAGS: "-D\u001fwarnings"],
         RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: '', RUSTDOCFLAGS: '--ignored'], false))
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs\u001f-D\u001fwarnings"],
+        [EXISTING_ENV: 'keep', CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs\u001f-D\u001fwarnings"],
         RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs"], false))
     assertEquals(
-        [BEAM_VERSION: '2.80.0-SNAPSHOT', cargo_encoded_rustdocflags: "--cfg\u001fwin\u001f-D\u001fwarnings"],
+        [EXISTING_ENV: 'keep', cargo_encoded_rustdocflags: "--cfg\u001fwin\u001f-D\u001fwarnings"],
         RustLintTasks.rustdocEnvironment(base, [cargo_encoded_rustdocflags: "--cfg\u001fwin"], true))
     assertEquals(['cargo', 'doc', '--workspace', '--no-deps'], RustLintTasks.rustdocCommand(['--workspace']))
   }

@@ -107,7 +107,7 @@ class RustSdkBuildTest {
       Project project, Map<String, String> gradleProps = [:], boolean includeSdkVersion = true) {
     Map<String, String> allProps = new LinkedHashMap<>()
     if (includeSdkVersion) {
-      allProps['sdk_version'] = '2.80.0.dev'
+      allProps['sdk_version'] = '1.2.3.dev'
     }
     allProps.putAll(gradleProps)
     return [
@@ -147,10 +147,10 @@ class RustSdkBuildTest {
   void isCargoSubcommandAvailableChecksCargoVersionExitCode() {
     File rustDir = tempDir.newFolder('rust-subcmd')
     FakeExecOps installed = new FakeExecOps(0)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(installed, 'nextest', rustDir, ['BEAM_VERSION': '2.80.0']))
+    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(installed, 'nextest', rustDir, ['EXISTING_ENV': 'keep']))
     assertEquals(['cargo', 'nextest', '--version'], installed.capturedCmd)
     assertEquals(rustDir, installed.capturedWorkingDir)
-    assertEquals(['BEAM_VERSION': '2.80.0'], installed.capturedEnv)
+    assertEquals(['EXISTING_ENV': 'keep'], installed.capturedEnv)
     assertTrue(installed.capturedIgnoreExitValue)
 
     FakeExecOps missing = new FakeExecOps(101)
@@ -219,13 +219,13 @@ class RustSdkBuildTest {
   void testEnvironmentMergesVersionsOverridesAndJavaHome() {
     File repo = tempDir.newFolder('env-repo')
     Project project = ProjectBuilder.builder().withProjectDir(repo).build()
-    project.version = '2.80.0-SNAPSHOT'
+    project.version = '1.2.3-SNAPSHOT'
     BeamVersions versions = new BeamVersions(project, gradleProperties(project))
 
     Map<String, String> fromFallback = RustSdkBuild.testEnvironment(versions, [:], '/opt/jdk-21', false)
-    assertEquals('2.80.0.dev', fromFallback['BEAM_SDK_VERSION'])
-    assertEquals('2.80.0', fromFallback['BEAM_RELEASE_VERSION'])
-    assertEquals('2.80.0-SNAPSHOT', fromFallback['BEAM_VERSION'])
+    assertEquals('1.2.3.dev', fromFallback['BEAM_SDK_VERSION'])
+    assertEquals('1.2.3', fromFallback['BEAM_RELEASE_VERSION'])
+    assertEquals('1.2.3-SNAPSHOT', fromFallback['BEAM_VERSION'])
     assertEquals('/opt/jdk-21', fromFallback['JAVA_HOME'])
 
     Map<String, String> fromParent = RustSdkBuild.testEnvironment(
