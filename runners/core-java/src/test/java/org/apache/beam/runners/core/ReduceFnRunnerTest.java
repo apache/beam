@@ -2401,4 +2401,31 @@ public class ReduceFnRunnerTest {
     // 2 elements fired at end of window.
     assertThat(output, contains(isSingleWindowedValue(containsInAnyOrder(1, 2), 9, 0, 10)));
   }
+
+  /**
+   * Verifies that {@link TimestampCombiner#END_OF_WINDOW} accepts an element with a timestamp after
+   * {@link BoundedWindow#maxTimestamp()} (e.g. {@link BoundedWindow#TIMESTAMP_MAX_VALUE} in {@link
+   * GlobalWindow}) and emits the pane at the end of the window instead of throwing.
+   */
+  @Test
+  public void testEndOfWindowWithTimestampMaxValueInGlobalWindow() throws Exception {
+    WindowingStrategy<?, GlobalWindow> strategy =
+        WindowingStrategy.of(new GlobalWindows())
+            .withTimestampCombiner(TimestampCombiner.END_OF_WINDOW);
+    ReduceFnTester<Integer, Integer, GlobalWindow> tester =
+        ReduceFnTester.combining(strategy, Sum.ofIntegers(), VarIntCoder.of());
+
+    tester.injectElements(TimestampedValue.of(1, BoundedWindow.TIMESTAMP_MAX_VALUE));
+    tester.advanceInputWatermark(BoundedWindow.TIMESTAMP_MAX_VALUE);
+
+    List<WindowedValue<Integer>> output = tester.extractOutput();
+    assertThat(
+        output,
+        contains(
+            isSingleWindowedValue(
+                1,
+                GlobalWindow.INSTANCE.maxTimestamp(),
+                GlobalWindow.INSTANCE,
+                PaneInfo.createPane(true, true, Timing.ON_TIME))));
+  }
 }

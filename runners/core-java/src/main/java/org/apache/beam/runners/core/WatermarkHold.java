@@ -115,7 +115,7 @@ class WatermarkHold<W extends BoundedWindow> implements Serializable {
   private Instant shift(Instant timestamp, W window) {
     Instant shifted = windowingStrategy.getTimestampCombiner().assign(window, timestamp);
     // Don't call checkState(), to avoid calling BoundedWindow.formatTimestamp() every time
-    if (shifted.isBefore(timestamp)) {
+    if (!timestamp.isAfter(window.maxTimestamp()) && shifted.isBefore(timestamp)) {
       throw new IllegalStateException(
           String.format(
               "TimestampCombiner moved element from %s to earlier time %s for window %s",
