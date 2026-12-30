@@ -802,14 +802,15 @@ public class SortedBatchCombineOperatorTest {
       Iterator<String> retained = spill(combiner, largeValues("a")).iterator();
       spill(combiner, largeValues("b"));
 
-      // Each new spill releases the unreachable ones: only "a" and the latest spill remain.
+      // Finishing even a small in-memory key releases unreachable spills: only "a" remains.
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
       do {
         System.gc();
         Thread.sleep(10);
-        spill(combiner, largeValues("c"));
-      } while (ioDir.listFiles().length > 2 && System.nanoTime() < deadline);
-      assertThat(ioDir.listFiles().length, is(2));
+        combiner.add(singletonList("small"), options());
+        combiner.finish(options());
+      } while (ioDir.listFiles().length > 1 && System.nanoTime() < deadline);
+      assertThat(ioDir.listFiles().length, is(1));
 
       List<String> actual = new ArrayList<>();
       retained.forEachRemaining(actual::add);
