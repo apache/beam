@@ -58,6 +58,7 @@ import org.apache.beam.sdk.coders.StructuredCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.fs.CreateOptions;
 import org.apache.beam.sdk.io.fs.CreateOptions.StandardCreateOptions;
+import org.apache.beam.sdk.io.fs.EmptyMatchTreatment;
 import org.apache.beam.sdk.io.fs.MatchResult;
 import org.apache.beam.sdk.io.fs.MatchResult.Metadata;
 import org.apache.beam.sdk.io.fs.MoveOptions.StandardMoveOptions;
@@ -831,15 +832,17 @@ public abstract class FileBasedSink<UserT, DestinationT, OutputT>
       for (ResourceId match : allMatches) {
         LOG.info("Will remove known temporary file {}", match);
       }
-      // TODO: Windows OS cannot resolves and matches '*' in the path,
-      // ignore the exception for now to avoid failing the pipeline.
+      // Cleanup is best effort, so a failure to match must not fail the pipeline.
+      // Matching nothing is expected: finalized files have already been renamed.
       ResourceId tempDir = getTempDirectory();
       if (shouldRemoveTemporaryDirectory) {
         LOG.debug("Removing temporary bundle output files in {}.", tempDir);
         try {
           MatchResult singleMatch =
               Iterables.getOnlyElement(
-                  FileSystems.match(Collections.singletonList(tempDir.toString() + "*")));
+                  FileSystems.match(
+                      Collections.singletonList(tempDir.toString() + "*"),
+                      EmptyMatchTreatment.ALLOW));
           for (Metadata matchResult : singleMatch.metadata()) {
             if (allMatches.add(matchResult.resourceId())) {
               LOG.warn(
