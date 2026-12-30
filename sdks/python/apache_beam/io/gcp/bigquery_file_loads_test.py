@@ -864,7 +864,9 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.get_table = mock.Mock(return_value=destination_table)
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
-    list(dofn.process(partition, 'test_job', pane_info=mock.Mock(index=0)))
+    list(
+        dofn.process(
+            partition, _VALID_AUTO_LOAD_PREFIX, pane_info=mock.Mock(index=0)))
 
     load_call = dofn.bq_wrapper.perform_load_job.call_args.kwargs
     self.assertEqual(
@@ -887,7 +889,9 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.get_table = mock.Mock(return_value=destination_table)
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
-    list(dofn.process(partition, 'test_job', pane_info=mock.Mock(index=0)))
+    list(
+        dofn.process(
+            partition, _VALID_AUTO_LOAD_PREFIX, pane_info=mock.Mock(index=0)))
 
     load_call = dofn.bq_wrapper.perform_load_job.call_args.kwargs
     self.assertEqual(
@@ -912,7 +916,9 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.get_table = mock.Mock()
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
-    list(dofn.process(partition, 'test_job', pane_info=mock.Mock(index=0)))
+    list(
+        dofn.process(
+            partition, _VALID_AUTO_LOAD_PREFIX, pane_info=mock.Mock(index=0)))
 
     load_call = dofn.bq_wrapper.perform_load_job.call_args.kwargs
     self.assertEqual(
@@ -939,7 +945,9 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.get_table = mock.Mock()
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
-    list(dofn.process(partition, 'test_job', pane_info=mock.Mock(index=0)))
+    list(
+        dofn.process(
+            partition, _VALID_AUTO_LOAD_PREFIX, pane_info=mock.Mock(index=0)))
 
     load_call = dofn.bq_wrapper.perform_load_job.call_args.kwargs
     self.assertEqual(load_call['schema'], _ELEMENTS_SCHEMA)
@@ -963,10 +971,15 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
     list(
-        dofn.process(first_partition, 'test_job', pane_info=mock.Mock(index=0)))
+        dofn.process(
+            first_partition,
+            _VALID_AUTO_LOAD_PREFIX,
+            pane_info=mock.Mock(index=0)))
     list(
         dofn.process(
-            second_partition, 'test_job', pane_info=mock.Mock(index=1)))
+            second_partition,
+            _VALID_AUTO_LOAD_PREFIX,
+            pane_info=mock.Mock(index=1)))
 
     dofn.bq_wrapper.get_table.assert_called_once_with(
         project_id='project1', dataset_id='dataset1', table_id='table1')
@@ -991,7 +1004,9 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
     dofn.bq_wrapper.get_table = mock.Mock(return_value=destination_table)
     dofn.bq_wrapper.perform_load_job = mock.Mock(return_value=job_reference)
 
-    list(dofn.process(partition, 'test_job', pane_info=mock.Mock(index=0)))
+    list(
+        dofn.process(
+            partition, _VALID_AUTO_LOAD_PREFIX, pane_info=mock.Mock(index=0)))
 
     load_call = dofn.bq_wrapper.perform_load_job.call_args.kwargs
     self.assertNotIn(
@@ -1494,7 +1509,7 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
         additional_bq_parameters=additional_bq_parameters,
         load_job_project_id=load_job_project_id,
         custom_gcs_temp_location=self._new_tempdir(),
-        test_client=test_client,
+        test_client=None,
         validate=False,
         temp_file_format=bigquery_tools.FileFormat.JSON)
     p = TestPipeline(options=options)
@@ -1503,7 +1518,13 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
     p.visit(visitor)
     self.assertTrue(
         visitor.found, 'Expected %s in pipeline' % dofn_cls.__name__)
-    return visitor.found[0]
+    dofn = visitor.found[0]
+    if test_client is not None:
+      if hasattr(dofn, '_test_client'):
+        dofn._test_client = test_client
+      else:
+        dofn.test_client = test_client
+    return dofn
 
   def test_trigger_copy_jobs_accepts_valid_temp_table_ids(self):
     client = mock.Mock()
@@ -1722,6 +1743,107 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
     client.tables.Get.assert_not_called()
     client.jobs.Insert.assert_not_called()
 
+  def test_trigger_load_jobs_default_job_name_rejects_malformed_prefix(self):
+    client = mock.Mock()
+    loader = bqfl.TriggerLoadJobs(
+        schema=_ELEMENTS_SCHEMA,
+        test_client=client,
+        temporary_tables=True,
+        job_name=None)
+    loader.start_bundle()
+
+    for bad_prefix in ('existing_table', 'test_job'):
+      with self.assertRaises(ValueError):
+        list(
+            loader.process(
+                ('project1:dataset1.table1', (0, ['gs://bucket/file0'])),
+                bad_prefix,
+                pane_info=mock.Mock(index=0)))
+    client.tables.Get.assert_not_called()
+    client.jobs.Insert.assert_not_called()
+
+  def test_runtime_value_provider_project_resolution(self):
+    valid_id = (
+        'beam_bq_job_LOAD_bqruntimejob_LOAD_STEP_%s_%s_pane0_partition0' %
+        ('a' * 32, 'b' * 32))
+    vp.RuntimeValueProvider.set_runtime_options({'project': 'runtime-project'})
+    try:
+      self.assertEqual(
+          'runtime-project', bqfl._resolve_default_project('fallback-project'))
+      resolved = bqfl._resolve_table_reference(
+          'dataset1.table1', 'fallback-project')
+      self.assertEqual(
+          ('runtime-project', 'dataset1', 'table1'),
+          (resolved.projectId, resolved.datasetId, resolved.tableId))
+
+      client = mock.Mock()
+      client.tables.Delete.return_value = None
+      delete_fn = self._expand_and_find(
+          bqfl.DeleteTablesFn,
+          destination='dataset1.table1',
+          project='fallback-project',
+          job_name='bq-runtime-job',
+          test_client=client)
+      delete_fn.start_bundle()
+      delete_fn.process('dataset1.%s' % valid_id)
+      client.tables.Delete.assert_called_once()
+      delete_req = client.tables.Delete.call_args.args[0]
+      self.assertEqual(
+          ('runtime-project', 'dataset1', valid_id),
+          (delete_req.projectId, delete_req.datasetId, delete_req.tableId))
+    finally:
+      vp.RuntimeValueProvider.set_runtime_options(None)
+
+  def test_table_reference_identifier_validation(self):
+    valid_refs = [
+        (
+            bigquery_api.TableReference(
+                projectId='example.com:proj',
+                datasetId='catalog.ns',
+                tableId='table1$20200101'),
+            ('example.com:proj', 'catalog.ns', 'table1$20200101'),
+        ),
+        (
+            bigquery_api.TableReference(
+                projectId='', datasetId='dataset1', tableId='table1'),
+            ('project1', 'dataset1', 'table1'),
+        ),
+    ]
+    for ref, expected in valid_refs:
+      resolved = bqfl._resolve_table_reference(ref, 'project1')
+      self.assertEqual(
+          expected, (resolved.projectId, resolved.datasetId, resolved.tableId))
+
+    invalid_refs = [
+        bigquery_api.TableReference(
+            projectId='project1', datasetId=None, tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='dataset1', tableId=None),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='dataset1', tableId=''),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='..', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='.', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1',
+            datasetId='dataset1/tables/existing_table?x=',
+            tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1/datasets/ds/tables/existing?x=',
+            datasetId='dataset1',
+            tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='ds:other', tableId='table1'),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='dataset1', tableId='t1.t2'),
+    ]
+    for bad_ref in invalid_refs:
+      with self.assertRaises(ValueError):
+        bqfl._resolve_table_reference(bad_ref, 'project1')
+
   def test_hyphen_only_and_empty_job_name_normalized(self):
     bqfl._validate_temp_table_id(_VALID_AUTO_LOAD_JOB_ID, job_name=None)
     bqfl._validate_temp_table_id(_VALID_AUTO_LOAD_JOB_ID, job_name='')
@@ -1873,6 +1995,8 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
             projectId='project1', datasetId='dataset1', tableId=valid_id_1),
         bigquery_api.TableReference(
             projectId=None, datasetId='dataset1', tableId=valid_id_2),
+        bigquery_api.TableReference(
+            projectId='', datasetId='dataset1', tableId=valid_id_3),
         'dataset1.%s' % valid_id_3,
         None,
         12345,
@@ -1892,6 +2016,7 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
         ('project1', 'dataset1', valid_id_1),
         ('project1', 'dataset1', valid_id_2),
         ('project1', 'dataset1', valid_id_3),
+        ('project1', 'dataset1', valid_id_3),
     ],
                           deleted)
 
@@ -1909,7 +2034,9 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
       cross_proj_delete_fn.process('dataset1.%s' % valid_id_1)
     cross_proj_client.tables.Delete.assert_not_called()
 
-    # Dynamic destination resolves omitted project via default project.
+    # Dynamic destination resolves omitted project via default project and
+    # skips malformed TableReference inputs (missing fields, path injection,
+    # dot segments, cross-field smuggling).
     dynamic_client = mock.Mock()
     dynamic_client.tables.Delete.return_value = None
     dynamic_delete_fn = self._expand_and_find(
@@ -1920,11 +2047,68 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
         test_client=dynamic_client)
     dynamic_delete_fn.start_bundle()
     dynamic_delete_fn.process('dataset1.%s' % valid_id_1)
+    malformed_dynamic_refs = [
+        bigquery_api.TableReference(
+            projectId='project1', datasetId=None, tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='', tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='..', tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId='project1',
+            datasetId='dataset1/tables/existing_table?x=',
+            tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId='project1/datasets/ds/tables/existing?x=',
+            datasetId='dataset1',
+            tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='ds:other', tableId=valid_id_1),
+    ]
+    with self.assertLogs(bqfl._LOGGER, level='ERROR'):
+      for bad_ref in malformed_dynamic_refs:
+        dynamic_delete_fn.process(bad_ref)
     dynamic_client.tables.Delete.assert_called_once()
     delete_req = dynamic_client.tables.Delete.call_args.args[0]
     self.assertEqual(
         ('project1', 'dataset1', valid_id_1),
         (delete_req.projectId, delete_req.datasetId, delete_req.tableId))
+
+    # Project-less temp table references with no default project are skipped
+    # without calling tables.Delete in both dynamic and static modes.
+    for dest in (lambda _: 'dataset1.table1', 'dataset1.table1'):
+      no_proj_client = mock.Mock()
+      no_proj_delete_fn = self._expand_and_find(
+          bqfl.DeleteTablesFn,
+          destination=dest,
+          project=None,
+          job_name='bq-cleanup-job',
+          test_client=no_proj_client)
+      no_proj_delete_fn.start_bundle()
+      with self.assertLogs(bqfl._LOGGER, level='ERROR'):
+        no_proj_delete_fn.process('dataset1.%s' % valid_id_1)
+        no_proj_delete_fn.process(
+            bigquery_api.TableReference(
+                projectId='', datasetId='dataset1', tableId=valid_id_1))
+      no_proj_client.tables.Delete.assert_not_called()
+
+    # Misconfigured static ValueProvider destination fails fast with ValueError
+    # rather than silently skipping temp table deletion.
+    for bad_static_dest in (
+        vp.StaticValueProvider(str, None),
+        vp.StaticValueProvider(str, 'bad/spec'),
+    ):
+      bad_cfg_client = mock.Mock()
+      bad_cfg_delete_fn = self._expand_and_find(
+          bqfl.DeleteTablesFn,
+          destination=bad_static_dest,
+          project='project1',
+          job_name='bq-cleanup-job',
+          test_client=bad_cfg_client)
+      bad_cfg_delete_fn.start_bundle()
+      with self.assertRaises(ValueError):
+        bad_cfg_delete_fn.process('project1:dataset1.%s' % valid_id_1)
+      bad_cfg_client.tables.Delete.assert_not_called()
 
   def test_static_destination_validation_and_rebinding(self):
     valid_job_id = (

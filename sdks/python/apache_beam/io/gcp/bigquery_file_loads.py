@@ -92,8 +92,39 @@ def _resolve_default_project(project):
   if runtime_project:
     return runtime_project
   if isinstance(project, vp.ValueProvider):
-    return project.get()
-  return project
+    return project.get() or None
+  return project or None
+
+
+def _validate_table_reference_fields(table_reference):
+  if (not isinstance(table_reference.datasetId, str) or
+      not table_reference.datasetId or
+      any(not part for part in table_reference.datasetId.split('.')) or
+      not isinstance(table_reference.tableId, str) or
+      not table_reference.tableId):
+    raise ValueError(
+        'TableReference must have valid non-empty string datasetId and '
+        'tableId, got %r.' % (table_reference, ))
+  if table_reference.projectId is not None:
+    if (not isinstance(table_reference.projectId, str) or
+        not table_reference.projectId):
+      raise ValueError(
+          'TableReference projectId must be a non-empty string or None, '
+          'got %r.' % (table_reference, ))
+    spec = '%s:%s.%s' % (
+        table_reference.projectId,
+        table_reference.datasetId,
+        table_reference.tableId)
+  else:
+    spec = '%s.%s' % (table_reference.datasetId, table_reference.tableId)
+  reparsed = bigquery_tools.parse_table_reference(spec)
+  if ((reparsed.projectId, reparsed.datasetId, reparsed.tableId)
+      != (table_reference.projectId,
+          table_reference.datasetId,
+          table_reference.tableId)):
+    raise ValueError(
+        'TableReference %r contains invalid identifier components.' %
+        (table_reference, ))
 
 
 def _resolve_table_reference(destination, project, allow_value_provider=False):
@@ -104,8 +135,9 @@ def _resolve_table_reference(destination, project, allow_value_provider=False):
         'Expected table destination to be a string or TableReference, got %r.' %
         (destination, ))
   table_reference = bigquery_tools.parse_table_reference(destination)
-  if table_reference.projectId is None:
+  if table_reference.projectId is None or table_reference.projectId == '':
     table_reference.projectId = _resolve_default_project(project)
+  _validate_table_reference_fields(table_reference)
   return table_reference
 
 
@@ -861,7 +893,7 @@ class TriggerLoadJobs(beam.DoFn):
         bigquery_tools.get_hashable_destination(destination))
     job_name = '%s_%s_pane%s_partition%s' % (
         load_job_name_prefix, destination_hash, pane_info.index, partition_key)
-    if self.temporary_tables and self._job_name is not None:
+    if self.temporary_tables:
       _validate_temp_table_id(job_name, self._job_name)
     _LOGGER.info('Load job has %s files. Job name is %s.', len(files), job_name)
 
@@ -1055,13 +1087,19 @@ class DeleteTablesFn(beam.DoFn):
         client=self.test_client, quota_project_id=self.quota_project_id)
 
   def process(self, table_reference):
+    expected_ref = None
+    if self._destination is not None:
+      expected_ref = _resolve_table_reference(
+          self._destination, self._project, allow_value_provider=True)
     try:
       parsed_ref = _resolve_table_reference(
           table_reference, self._project, allow_value_provider=False)
+      if not parsed_ref.projectId or not parsed_ref.datasetId:
+        raise ValueError(
+            'Temporary table reference %r is missing projectId or datasetId.' %
+            (table_reference, ))
       _validate_temp_table_id(parsed_ref.tableId, self._job_name)
-      if self._destination is not None:
-        expected_ref = _resolve_table_reference(
-            self._destination, self._project, allow_value_provider=True)
+      if expected_ref is not None:
         if (parsed_ref.projectId != expected_ref.projectId or
             parsed_ref.datasetId != expected_ref.datasetId):
           raise ValueError(
@@ -1078,9 +1116,14 @@ class DeleteTablesFn(beam.DoFn):
       self._invalid_temp_table_counter.inc()
       return
 
+    project_id = (
+        expected_ref.projectId
+        if expected_ref is not None else parsed_ref.projectId)
+    dataset_id = (
+        expected_ref.datasetId
+        if expected_ref is not None else parsed_ref.datasetId)
     _LOGGER.info("Deleting table %s", table_reference)
-    self.bq_wrapper._delete_table(
-        parsed_ref.projectId, parsed_ref.datasetId, parsed_ref.tableId)
+    self.bq_wrapper._delete_table(project_id, dataset_id, parsed_ref.tableId)
 
 
 class BigQueryBatchFileLoads(beam.PTransform):
