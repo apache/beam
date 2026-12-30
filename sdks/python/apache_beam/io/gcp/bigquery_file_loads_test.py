@@ -1094,7 +1094,7 @@ class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
 
     job_reference = bigquery_api.JobReference()
     job_reference.projectId = 'project1'
-    job_reference.jobId = 'job_name1'
+    job_reference.jobId = _VALID_AUTO_LOAD_JOB_ID
     result_job = mock.Mock()
     result_job.jobReference = job_reference
 
@@ -1479,6 +1479,7 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
       job_name=None,
       write_disposition=BigQueryDisposition.WRITE_APPEND,
       additional_bq_parameters=None,
+      load_job_project_id=None,
       test_client=None,
       label_substring=None):
     flags = []
@@ -1491,6 +1492,7 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
         schema=_ELEMENTS_SCHEMA,
         write_disposition=write_disposition,
         additional_bq_parameters=additional_bq_parameters,
+        load_job_project_id=load_job_project_id,
         custom_gcs_temp_location=self._new_tempdir(),
         test_client=test_client,
         validate=False,
@@ -1570,6 +1572,195 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
           bigquery_api.JobReference(projectId='project1', jobId=bad_job_id)),
                          'copy_prefix')
     client.jobs.Insert.assert_not_called()
+
+  @parameterized.expand([
+      param('non_temp_table', 'existing_table'),
+      param('none_job_id', None),
+      param(
+          'other_job_name',
+          'beam_bq_job_LOAD_otherjob_LOAD_STEP_%s_%s_pane0_partition0' %
+          ('a' * 32, 'b' * 32)),
+      param(
+          'wrong_step_id',
+          'beam_bq_job_LOAD_bqingestprod_COPY_STEP_%s_%s_pane0_partition0' %
+          ('a' * 32, 'b' * 32)),
+  ])
+  def test_update_destination_schema_rejects_unexpected_temp_table_ids(
+      self, unused_name, bad_job_id):
+    client = mock.Mock()
+    schema_updater = self._expand_and_find(
+        bqfl.UpdateDestinationSchema,
+        destination='project1:dataset1.table1',
+        job_name='bq-ingest-prod',
+        write_disposition=BigQueryDisposition.WRITE_APPEND,
+        additional_bq_parameters={
+            'schemaUpdateOptions': ['ALLOW_FIELD_ADDITION']
+        },
+        test_client=client)
+    schema_updater.setup()
+    schema_updater.start_bundle()
+
+    with self.assertRaises(ValueError):
+      schema_updater.process((
+          'project1:dataset1.table1',
+          bigquery_api.JobReference(
+              projectId='other-project', jobId=bad_job_id, location='US')),
+                             'schema_prefix')
+    client.tables.Get.assert_not_called()
+    client.jobs.Get.assert_not_called()
+    client.jobs.Insert.assert_not_called()
+
+  @parameterized.expand([
+      param('destination_project', None, 'project1'),
+      param(
+          'explicit_load_job_project', 'load-job-project', 'load-job-project'),
+  ])
+  def test_update_destination_schema_binds_get_job_project(
+      self, unused_name, load_job_project_id, expected_job_project):
+    valid_job_id = (
+        'beam_bq_job_LOAD_bqschemajob_LOAD_STEP_%s_%s_pane0_partition0' %
+        ('a' * 32, 'b' * 32))
+    temp_schema = bigquery_tools.parse_table_schema_from_json(
+        '{"fields": [{"name": "name", "type": "STRING"}]}')
+
+    client = mock.Mock()
+    client.tables.Get.return_value = bigquery_api.Table(
+        schema=bigquery_api.TableSchema())
+    client.jobs.Get.return_value = bigquery_api.Job(
+        configuration=bigquery_api.JobConfiguration(
+            load=bigquery_api.JobConfigurationLoad(schema=temp_schema)),
+        status=bigquery_api.JobStatus(state='DONE'))
+    client.jobs.Insert.side_effect = lambda req, upload=None: bigquery_api.Job(
+        jobReference=req.job.jobReference, status=bigquery_api.JobStatus(
+            state='DONE'))
+
+    schema_updater = self._expand_and_find(
+        bqfl.UpdateDestinationSchema,
+        destination='project1:dataset1.table1',
+        job_name='bq-schema-job',
+        write_disposition=BigQueryDisposition.WRITE_APPEND,
+        additional_bq_parameters={
+            'schemaUpdateOptions': ['ALLOW_FIELD_ADDITION']
+        },
+        load_job_project_id=load_job_project_id,
+        test_client=client)
+    schema_updater.setup()
+    schema_updater.start_bundle()
+
+    schema_updater.process((
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(
+            projectId='other-project', jobId=valid_job_id, location='US')),
+                           'schema_prefix')
+
+    client.jobs.Get.assert_called_once()
+    get_job_req = client.jobs.Get.call_args.args[0]
+    self.assertEqual(expected_job_project, get_job_req.projectId)
+    self.assertEqual(valid_job_id, get_job_req.jobId)
+    self.assertEqual('US', get_job_req.location)
+    client.jobs.Insert.assert_called_once()
+    self.assertEqual(
+        expected_job_project, client.jobs.Insert.call_args.args[0].projectId)
+
+  @parameterized.expand([
+      param('partition_decorator_str', '0$20200101'),
+      param('suffix_str', '0_extra'),
+      param('negative_int', -1),
+      param('bool_true', True),
+      param('bool_false', False),
+      param('none', None),
+  ])
+  def test_trigger_load_jobs_rejects_invalid_partition_keys(
+      self, unused_name, bad_partition_key):
+    client = mock.Mock()
+    prefix = 'beam_bq_job_LOAD_bqloadjob_LOAD_STEP_' + 'a' * 32
+    for label in ('TriggerLoadJobsWithTempTables',
+                  'TriggerLoadJobsWithoutTempTables'):
+      loader = self._expand_and_find(
+          bqfl.TriggerLoadJobs,
+          destination='project1:dataset1.table1',
+          job_name='bq-load-job',
+          test_client=client,
+          label_substring=label)
+      loader.setup()
+      loader.start_bundle()
+      with self.assertRaises(ValueError):
+        list(
+            loader.process((
+                'project1:dataset1.table1',
+                (bad_partition_key, ['gs://bucket/file0'])),
+                           prefix,
+                           pane_info=mock.Mock(index=0)))
+    client.tables.Get.assert_not_called()
+    client.jobs.Insert.assert_not_called()
+
+  @parameterized.expand([
+      param('arbitrary_prefix', 'bad_prefix'),
+      param(
+          'other_job_name', 'beam_bq_job_LOAD_otherjob_LOAD_STEP_' + 'a' * 32),
+      param(
+          'wrong_step_id', 'beam_bq_job_LOAD_bqloadjob_COPY_STEP_' + 'a' * 32),
+  ])
+  def test_trigger_load_jobs_rejects_malformed_temp_table_prefix(
+      self, unused_name, bad_prefix):
+    client = mock.Mock()
+    loader = self._expand_and_find(
+        bqfl.TriggerLoadJobs,
+        destination='project1:dataset1.table1',
+        job_name='bq-load-job',
+        test_client=client,
+        label_substring='TriggerLoadJobsWithTempTables')
+    loader.setup()
+    loader.start_bundle()
+
+    with self.assertRaises(ValueError):
+      list(
+          loader.process(
+              ('project1:dataset1.table1', (0, ['gs://bucket/file0'])),
+              bad_prefix,
+              pane_info=mock.Mock(index=0)))
+    client.tables.Get.assert_not_called()
+    client.jobs.Insert.assert_not_called()
+
+  def test_hyphen_only_and_empty_job_name_normalized(self):
+    bqfl._validate_temp_table_id(_VALID_AUTO_LOAD_JOB_ID, job_name=None)
+    bqfl._validate_temp_table_id(_VALID_AUTO_LOAD_JOB_ID, job_name='')
+    bqfl._validate_temp_table_id(_VALID_AUTO_LOAD_JOB_ID, job_name='---')
+    with self.assertRaises(ValueError):
+      bqfl._validate_temp_table_id('existing_table', job_name='---')
+
+    client = mock.Mock()
+    client.jobs.Insert.side_effect = lambda req, upload=None: bigquery_api.Job(
+        jobReference=req.job.jobReference, status=bigquery_api.JobStatus(
+            state='DONE'))
+    client.jobs.Get.return_value = bigquery_api.Job(
+        status=bigquery_api.JobStatus(state='DONE'))
+
+    loader = self._expand_and_find(
+        bqfl.TriggerLoadJobs,
+        destination='project1:dataset1.table1',
+        job_name='---',
+        test_client=client,
+        label_substring='TriggerLoadJobsWithTempTables')
+    copier = self._expand_and_find(
+        bqfl.TriggerCopyJobs,
+        destination='project1:dataset1.table1',
+        job_name='---',
+        test_client=client)
+    for dofn in (loader, copier):
+      dofn.setup()
+      dofn.start_bundle()
+
+    list(
+        loader.process(('project1:dataset1.table1', (0, ['gs://bucket/file0'])),
+                       _VALID_AUTO_LOAD_PREFIX,
+                       pane_info=mock.Mock(index=0)))
+    copier.process_one((
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(
+            projectId='project1', jobId=_VALID_AUTO_LOAD_JOB_ID)),
+                       'copy_prefix')
+    self.assertEqual(2, client.jobs.Insert.call_count)
 
   @mock.patch.object(BigQueryWrapper, '_bigquery_client')
   def test_delete_tables_fn_validates_and_skips_unexpected_tables(
@@ -1653,20 +1844,108 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
     ],
                           dyn_deleted_ids)
 
+  def test_delete_tables_fn_table_reference_project_and_vp_variants(self):
+    valid_id_1 = (
+        'beam_bq_job_LOAD_bqcleanupjob_LOAD_STEP_%s_%s_pane0_partition0' %
+        ('a' * 32, 'b' * 32))
+    valid_id_2 = (
+        'beam_bq_job_LOAD_bqcleanupjob_LOAD_STEP_%s_%s_pane0_partition1' %
+        ('c' * 32, 'd' * 32))
+    valid_id_3 = (
+        'beam_bq_job_LOAD_bqcleanupjob_LOAD_STEP_%s_%s_pane0_partition2' %
+        ('e' * 32, 'f' * 32))
+
+    # Static ValueProvider destination with ValueProvider default project:
+    # accepts TableReference (explicit and project-less) and project-less str,
+    # and skips non-string/None inputs and mismatched project/dataset.
+    client = mock.Mock()
+    client.tables.Delete.return_value = None
+    delete_fn = self._expand_and_find(
+        bqfl.DeleteTablesFn,
+        destination=vp.StaticValueProvider(str, 'dataset1.table1'),
+        project=vp.StaticValueProvider(str, 'project1'),
+        job_name='bq-cleanup-job',
+        test_client=client)
+    delete_fn.start_bundle()
+
+    inputs = [
+        bigquery_api.TableReference(
+            projectId='project1', datasetId='dataset1', tableId=valid_id_1),
+        bigquery_api.TableReference(
+            projectId=None, datasetId='dataset1', tableId=valid_id_2),
+        'dataset1.%s' % valid_id_3,
+        None,
+        12345,
+        bigquery_api.TableReference(
+            projectId='other-project', datasetId='dataset1',
+            tableId=valid_id_1),
+    ]
+    with self.assertLogs(bqfl._LOGGER, level='ERROR'):
+      for item in inputs:
+        delete_fn.process(item)
+
+    deleted = [
+        (req.args[0].projectId, req.args[0].datasetId, req.args[0].tableId)
+        for req in client.tables.Delete.call_args_list
+    ]
+    self.assertCountEqual([
+        ('project1', 'dataset1', valid_id_1),
+        ('project1', 'dataset1', valid_id_2),
+        ('project1', 'dataset1', valid_id_3),
+    ],
+                          deleted)
+
+    # Static destination in a different project rejects project-less inputs
+    # whose default project resolves to project1.
+    cross_proj_client = mock.Mock()
+    cross_proj_delete_fn = self._expand_and_find(
+        bqfl.DeleteTablesFn,
+        destination='other-project:dataset1.table1',
+        project='project1',
+        job_name='bq-cleanup-job',
+        test_client=cross_proj_client)
+    cross_proj_delete_fn.start_bundle()
+    with self.assertLogs(bqfl._LOGGER, level='ERROR'):
+      cross_proj_delete_fn.process('dataset1.%s' % valid_id_1)
+    cross_proj_client.tables.Delete.assert_not_called()
+
+    # Dynamic destination resolves omitted project via default project.
+    dynamic_client = mock.Mock()
+    dynamic_client.tables.Delete.return_value = None
+    dynamic_delete_fn = self._expand_and_find(
+        bqfl.DeleteTablesFn,
+        destination=lambda _: 'dataset1.table1',
+        project='project1',
+        job_name='bq-cleanup-job',
+        test_client=dynamic_client)
+    dynamic_delete_fn.start_bundle()
+    dynamic_delete_fn.process('dataset1.%s' % valid_id_1)
+    dynamic_client.tables.Delete.assert_called_once()
+    delete_req = dynamic_client.tables.Delete.call_args.args[0]
+    self.assertEqual(
+        ('project1', 'dataset1', valid_id_1),
+        (delete_req.projectId, delete_req.datasetId, delete_req.tableId))
+
   def test_static_destination_validation_and_rebinding(self):
     valid_job_id = (
         'beam_bq_job_LOAD_bqstaticjob_LOAD_STEP_%s_%s_pane0_partition0' %
         ('a' * 32, 'b' * 32))
+    temp_schema = bigquery_tools.parse_table_schema_from_json(
+        '{"fields": [{"name": "name", "type": "STRING"}]}')
 
     # Static destination via ValueProvider with dot syntax; verify canonical
     # matching succeeds and mismatched destinations raise ValueError across all
     # post-shuffle DoFns.
     static_vp = vp.StaticValueProvider(str, 'project1.dataset1.table1')
     client = mock.Mock()
+    client.tables.Get.return_value = bigquery_api.Table(
+        schema=bigquery_api.TableSchema())
     client.jobs.Insert.side_effect = lambda req, upload=None: bigquery_api.Job(
         jobReference=req.job.jobReference, status=bigquery_api.JobStatus(
             state='DONE'))
     client.jobs.Get.return_value = bigquery_api.Job(
+        configuration=bigquery_api.JobConfiguration(
+            load=bigquery_api.JobConfigurationLoad(schema=temp_schema)),
         status=bigquery_api.JobStatus(state='DONE'))
 
     loader_temp = self._expand_and_find(
@@ -1701,32 +1980,42 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
       dofn.setup()
       dofn.start_bundle()
 
-    mismatched_dest = 'other-project:other_dataset.other_table'
-    with self.assertRaises(ValueError):
-      list(
-          loader_temp.process((mismatched_dest, (0, ['gs://bucket/file0'])),
-                              'load_prefix',
-                              pane_info=mock.Mock(index=0)))
-    with self.assertRaises(ValueError):
-      list(
-          loader_direct.process((mismatched_dest, (0, ['gs://bucket/file1'])),
+    mismatched_destinations = [
+        'other-project:dataset1.table1',
+        'project1:other_dataset.table1',
+        'project1:dataset1.other_table',
+        'other-project:other_dataset.other_table',
+    ]
+    for mismatched_dest in mismatched_destinations:
+      with self.assertRaises(ValueError):
+        list(
+            loader_temp.process((mismatched_dest, (0, ['gs://bucket/file0'])),
                                 'load_prefix',
                                 pane_info=mock.Mock(index=0)))
-    with self.assertRaises(ValueError):
-      schema_updater.process((
-          mismatched_dest,
-          bigquery_api.JobReference(projectId='project1', jobId=valid_job_id)),
-                             'schema_prefix')
-    with self.assertRaises(ValueError):
-      copier.process_one((
-          mismatched_dest,
-          bigquery_api.JobReference(projectId='project1', jobId=valid_job_id)),
-                         'copy_prefix')
+      with self.assertRaises(ValueError):
+        list(
+            loader_direct.process((mismatched_dest, (0, ['gs://bucket/file1'])),
+                                  'load_prefix',
+                                  pane_info=mock.Mock(index=0)))
+      with self.assertRaises(ValueError):
+        schema_updater.process((
+            mismatched_dest,
+            bigquery_api.JobReference(projectId='project1',
+                                      jobId=valid_job_id)),
+                               'schema_prefix')
+      with self.assertRaises(ValueError):
+        copier.process_one((
+            mismatched_dest,
+            bigquery_api.JobReference(projectId='project1',
+                                      jobId=valid_job_id)),
+                           'copy_prefix')
 
     client.jobs.Insert.assert_not_called()
     client.tables.Get.assert_not_called()
+    client.jobs.Get.assert_not_called()
 
-    # Equivalent colon spelling matches dot-syntax ValueProvider.
+    # Equivalent colon spelling matches dot-syntax ValueProvider across all
+    # post-shuffle DoFns.
     list(
         loader_temp.process(
             ('project1:dataset1.table1', (0, ['gs://bucket/file0'])),
@@ -1738,7 +2027,18 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
             ('dataset1.table1', (0, ['gs://bucket/file1'])),
             'beam_bq_job_LOAD_bqstaticjob_LOAD_STEP_' + 'a' * 32,
             pane_info=mock.Mock(index=0)))
-    self.assertEqual(2, client.jobs.Insert.call_count)
+    schema_updater.process((
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(
+            projectId='other-project', jobId=valid_job_id)),
+                           'schema_prefix')
+    copier.process_one((
+        'project1:dataset1.table1',
+        bigquery_api.JobReference(
+            projectId='other-project', jobId=valid_job_id)),
+                       'copy_prefix')
+
+    self.assertEqual(4, client.jobs.Insert.call_count)
     temp_dest_ref = (
         client.jobs.Insert.call_args_list[0].args[0].job.configuration.load.
         destinationTable)
@@ -1752,6 +2052,28 @@ class TestFileLoadsTableValidation(_TestCaseWithTempDirCleanUp):
                          direct_dest_ref.projectId,
                          direct_dest_ref.datasetId,
                          direct_dest_ref.tableId))
+    schema_dest_ref = (
+        client.jobs.Insert.call_args_list[2].args[0].job.configuration.load.
+        destinationTable)
+    self.assertEqual(('project1', 'dataset1', 'table1'),
+                     (
+                         schema_dest_ref.projectId,
+                         schema_dest_ref.datasetId,
+                         schema_dest_ref.tableId))
+    self.assertEqual(
+        'project1', client.jobs.Get.call_args_list[0].args[0].projectId)
+    copy_cfg = (
+        client.jobs.Insert.call_args_list[3].args[0].job.configuration.copy)
+    self.assertEqual(('project1', 'dataset1', 'table1'),
+                     (
+                         copy_cfg.destinationTable.projectId,
+                         copy_cfg.destinationTable.datasetId,
+                         copy_cfg.destinationTable.tableId))
+    self.assertEqual(('project1', 'dataset1', valid_job_id),
+                     (
+                         copy_cfg.sourceTable.projectId,
+                         copy_cfg.sourceTable.datasetId,
+                         copy_cfg.sourceTable.tableId))
 
 
 class BigQueryFileLoadsIT(unittest.TestCase):

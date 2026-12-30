@@ -130,14 +130,14 @@ def _validate_and_resolve_destination(
   return expected_ref
 
 
+def _normalize_job_name(job_name):
+  sanitized_job_name = (job_name or '').replace('-', '')
+  return sanitized_job_name or _AUTOMATIC_JOB_NAME
+
+
 def _validate_temp_table_id(table_id, job_name=None):
   """Validates that a temporary load job/table ID matches Beam's naming."""
-  if job_name is None:
-    sanitized_job_name = _AUTOMATIC_JOB_NAME
-  else:
-    sanitized_job_name = job_name.replace('-', '')
-    if not sanitized_job_name:
-      raise ValueError('Job name must be non-empty.')
+  sanitized_job_name = _normalize_job_name(job_name)
   if sanitized_job_name == _AUTOMATIC_JOB_NAME:
     job_name_pattern = re.escape(_AUTOMATIC_JOB_NAME)
   else:
@@ -151,7 +151,7 @@ def _validate_temp_table_id(table_id, job_name=None):
   if not isinstance(table_id, str) or not re.match(pattern, table_id):
     raise ValueError(
         'Temporary table ID %r does not match expected temporary table naming '
-        'pattern for job %r.' % (table_id, job_name or _AUTOMATIC_JOB_NAME))
+        'pattern for job %r.' % (table_id, sanitized_job_name))
 
 
 def _has_partitioning_load_parameters(additional_parameters):
@@ -458,6 +458,7 @@ class UpdateDestinationSchema(beam.DoFn):
       load_job_project_id=None,
       quota_project_id=None,
       bigquery_job_labels=None,
+      job_name=None,
       destination=None):
     self.project = project
     self.bigquery_job_labels = dict(bigquery_job_labels or {})
@@ -467,6 +468,7 @@ class UpdateDestinationSchema(beam.DoFn):
     self._additional_bq_parameters = additional_bq_parameters or {}
     self._step_name = step_name
     self._load_job_project_id = load_job_project_id
+    self._job_name = job_name
     self._destination = destination
 
   def start_bundle(self):
@@ -487,6 +489,7 @@ class UpdateDestinationSchema(beam.DoFn):
     temp_table_load_job_reference = element[1]
     table_reference = _validate_and_resolve_destination(
         destination, self._destination, self.project)
+    _validate_temp_table_id(temp_table_load_job_reference.jobId, self._job_name)
 
     if callable(self._additional_bq_parameters):
       additional_parameters = self._additional_bq_parameters(destination)
@@ -518,8 +521,11 @@ class UpdateDestinationSchema(beam.DoFn):
       else:
         raise
 
+    load_job_project_id = (
+        table_reference.projectId
+        if self._load_job_project_id is None else self._load_job_project_id)
     temp_table_load_job = self.bq_wrapper.get_job(
-        project=temp_table_load_job_reference.projectId,
+        project=load_job_project_id,
         job_id=temp_table_load_job_reference.jobId,
         location=temp_table_load_job_reference.location)
     temp_table_schema = temp_table_load_job.configuration.load.schema
@@ -766,6 +772,7 @@ class TriggerLoadJobs(beam.DoFn):
       load_job_project_id=None,
       quota_project_id=None,
       bigquery_job_labels=None,
+      job_name=None,
       destination=None):
     self.schema = schema
     self.project = project
@@ -778,6 +785,7 @@ class TriggerLoadJobs(beam.DoFn):
     self.bq_io_metadata = None
     self._step_name = step_name
     self.load_job_project_id = load_job_project_id
+    self._job_name = job_name
     self._destination = destination
     if self.temporary_tables:
       # If we are loading into temporary tables, we rely on the default create
@@ -825,6 +833,11 @@ class TriggerLoadJobs(beam.DoFn):
     partition_key, files = element[1]
     table_reference = _validate_and_resolve_destination(
         destination, self._destination, self.project)
+    if (isinstance(partition_key, bool) or not isinstance(partition_key, int) or
+        partition_key < 0):
+      raise ValueError(
+          'Expected partition_key to be a non-negative integer, got %r.' %
+          (partition_key, ))
 
     if callable(self.schema):
       schema = self.schema(destination, *schema_side_inputs)
@@ -848,6 +861,8 @@ class TriggerLoadJobs(beam.DoFn):
         bigquery_tools.get_hashable_destination(destination))
     job_name = '%s_%s_pane%s_partition%s' % (
         load_job_name_prefix, destination_hash, pane_info.index, partition_key)
+    if self.temporary_tables and self._job_name is not None:
+      _validate_temp_table_id(job_name, self._job_name)
     _LOGGER.info('Load job has %s files. Job name is %s.', len(files), job_name)
 
     create_disposition = self.create_disposition
@@ -1041,11 +1056,8 @@ class DeleteTablesFn(beam.DoFn):
 
   def process(self, table_reference):
     try:
-      if not isinstance(table_reference, (str, bigquery_tools.TableReference)):
-        raise ValueError(
-            'Expected table reference to be a string or TableReference, '
-            'got %r.' % (table_reference, ))
-      parsed_ref = bigquery_tools.parse_table_reference(table_reference)
+      parsed_ref = _resolve_table_reference(
+          table_reference, self._project, allow_value_provider=False)
       _validate_temp_table_id(parsed_ref.tableId, self._job_name)
       if self._destination is not None:
         expected_ref = _resolve_table_reference(
@@ -1344,6 +1356,7 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
                 bigquery_job_labels=self.bigquery_job_labels,
+                job_name=job_name,
                 destination=static_destination),
             load_job_name_pcv,
             *self.schema_side_inputs).with_outputs(
@@ -1368,6 +1381,7 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 load_job_project_id=self.load_job_project_id,
                 quota_project_id=self.quota_project_id,
                 bigquery_job_labels=self.bigquery_job_labels,
+                job_name=job_name,
                 destination=static_destination),
             schema_mod_job_name_pcv))
 
@@ -1467,8 +1481,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
       BigQueryBatchFileLoads.COUNT += 1
 
     temp_location = p.options.view_as(GoogleCloudOptions).temp_location
-    job_name = (
-        p.options.view_as(GoogleCloudOptions).job_name or _AUTOMATIC_JOB_NAME)
+    job_name = _normalize_job_name(
+        p.options.view_as(GoogleCloudOptions).job_name)
 
     empty_pc = p | "ImpulseEmptyPC" >> beam.Create([])
     singleton_pc = p | "ImpulseSingleElementPC" >> beam.Create([None])
