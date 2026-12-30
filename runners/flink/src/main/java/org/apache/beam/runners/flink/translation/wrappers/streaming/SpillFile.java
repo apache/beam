@@ -93,6 +93,7 @@ final class SpillFile implements Closeable {
   void finishWriting() throws IOException {
     outputStream.writeLastSegment();
     writer.close();
+    writer.getReturnQueue().clear();
   }
 
   /**
