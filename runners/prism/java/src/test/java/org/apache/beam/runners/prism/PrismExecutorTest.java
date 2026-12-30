@@ -20,6 +20,7 @@ package org.apache.beam.runners.prism;
 import static com.google.common.truth.Truth.assertThat;
 import static org.apache.beam.runners.prism.PrismPipelineOptions.JOB_PORT_FLAG_NAME;
 import static org.apache.beam.runners.prism.PrismRunnerTest.getLocalPrismBuildOrIgnoreTest;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -30,8 +31,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.Rule;
@@ -76,6 +81,29 @@ public class PrismExecutorTest {
     } finally {
       Thread.interrupted();
     }
+  }
+
+  @Test
+  public void onStopRunsOnStopAndProcessExit() throws Exception {
+    assumeTrue("requires a POSIX shell", Files.isExecutable(Path.of("/bin/sh")));
+    CountDownLatch exited = new CountDownLatch(1);
+    AtomicInteger stopCalls = new AtomicInteger();
+    PrismExecutor executor =
+        PrismExecutor.builder()
+            .setCommand("/bin/sh")
+            .setArguments(Collections.singletonList("-c"))
+            .addArguments(Collections.singletonList("exit 0"))
+            .setOnStop(
+                () -> {
+                  stopCalls.incrementAndGet();
+                  exited.countDown();
+                })
+            .build();
+    executor.execute();
+    assertThat(exited.await(5, TimeUnit.SECONDS)).isTrue();
+    executor.stop();
+    executor.stop();
+    assertThat(stopCalls.get()).isEqualTo(1);
   }
 
   @Test

@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
@@ -55,6 +56,7 @@ abstract class PrismExecutor {
   protected @MonotonicNonNull Process process;
   protected ExecutorService executorService = Executors.newSingleThreadExecutor();
   protected @MonotonicNonNull Future<?> future = null;
+  private final AtomicBoolean onStopRun = new AtomicBoolean(false);
 
   static Builder builder() {
     return new AutoValue_PrismExecutor.Builder();
@@ -68,6 +70,9 @@ abstract class PrismExecutor {
    * Collections#emptyList()}.
    */
   abstract List<String> getArguments();
+
+  /** Callback invoked once the Prism process exits or {@link #stop()} finishes cleanup. */
+  abstract Runnable getOnStop();
 
   /** Stops the execution of the {@link Process}, created as a result of {@link #execute}. */
   void stop() {
@@ -96,8 +101,14 @@ abstract class PrismExecutor {
         interrupted = true;
       }
     } finally {
-      if (interrupted) {
-        Thread.currentThread().interrupt();
+      try {
+        if (process == null || !process.isAlive()) {
+          runOnStopOnce();
+        }
+      } finally {
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
       }
     }
   }
@@ -145,9 +156,33 @@ abstract class PrismExecutor {
             .redirectOutput(ProcessBuilder.Redirect.appendTo(file)));
   }
 
+  private static void noOp() {}
+
   private void execute(ProcessBuilder processBuilder) throws IOException {
-    this.process = processBuilder.start();
+    Process started = processBuilder.start();
+    this.process = started;
+    registerOnExit(started);
     LOG.info("started {}", String.join(" ", getCommandWithArguments()));
+  }
+
+  private void runOnStopOnce() {
+    if (onStopRun.compareAndSet(false, true)) {
+      getOnStop().run();
+    }
+  }
+
+  @SuppressWarnings("FutureReturnValueIgnored")
+  private void registerOnExit(Process started) {
+    started
+        .onExit()
+        .whenComplete(
+            (ignoredProcess, ignoredError) -> {
+              try {
+                runOnStopOnce();
+              } catch (RuntimeException e) {
+                LOG.warn("Error running Prism onStop callback", e);
+              }
+            });
   }
 
   private List<String> getCommandWithArguments() {
@@ -169,6 +204,8 @@ abstract class PrismExecutor {
 
     abstract Builder setArguments(List<String> arguments);
 
+    abstract Builder setOnStop(Runnable onStop);
+
     Builder addArguments(List<String> arguments) {
       Optional<List<String>> original = getArguments();
       if (!original.isPresent()) {
@@ -181,11 +218,16 @@ abstract class PrismExecutor {
 
     abstract Optional<List<String>> getArguments();
 
+    abstract Optional<Runnable> getOnStop();
+
     abstract PrismExecutor autoBuild();
 
     final PrismExecutor build() {
       if (!getArguments().isPresent()) {
         setArguments(Collections.emptyList());
+      }
+      if (!getOnStop().isPresent()) {
+        setOnStop(PrismExecutor::noOp);
       }
       return autoBuild();
     }

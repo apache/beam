@@ -20,6 +20,8 @@ package org.apache.beam.runners.prism;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.google.common.base.Strings;
 import java.io.IOException;
@@ -31,9 +33,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.model.jobmanagement.v1.JobApi.GetJobsRequest;
 import org.apache.beam.model.jobmanagement.v1.JobServiceGrpc;
 import org.apache.beam.model.pipeline.v1.Endpoints.ApiServiceDescriptor;
+import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.fn.channel.ManagedChannelFactory;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.testing.PAssert;
@@ -67,6 +71,81 @@ public class PrismRunnerTest {
 
   // See build.gradle for test task configuration.
   private static final String PRISM_BUILD_TARGET_PROPERTY_NAME = "prism.buildTarget";
+
+  @Test
+  public void startPrismSkipsPortReservedByActivePrism() throws Exception {
+    TestPrismPipelineOptions options1 = options();
+    options1.setJobServerTimeout(5);
+    PrismRunner runner1 = new PrismRunner(options1);
+    PrismExecutor executor1 = runner1.startPrism();
+    PrismExecutor executor2 = null;
+    int port1 = Integer.parseInt(options1.getJobEndpoint().substring("localhost:".length()));
+    int port2 = -1;
+    try {
+      assertThat(PrismRunner.isPortReserved(port1)).isTrue();
+
+      TestPrismPipelineOptions options2 = options();
+      options2.setJobServerTimeout(5);
+      AtomicInteger portLookups = new AtomicInteger();
+      PrismRunner runner2 =
+          new PrismRunner(options2) {
+            @Override
+            int findAvailablePort() throws IOException {
+              return portLookups.getAndIncrement() == 0 ? port1 : super.findAvailablePort();
+            }
+          };
+      executor2 = runner2.startPrism();
+      port2 = Integer.parseInt(options2.getJobEndpoint().substring("localhost:".length()));
+
+      assertThat(portLookups.get()).isAtLeast(2);
+      assertThat(port2).isNotEqualTo(port1);
+      assertThat(PrismRunner.isPortReserved(port2)).isTrue();
+
+      // Stopping the first Prism releases port1 without affecting the second Prism or port2.
+      executor1.stop();
+      executor1.stop();
+      assertThat(PrismRunner.isPortReserved(port1)).isFalse();
+      assertThat(PrismRunner.isPortReserved(port2)).isTrue();
+
+      ManagedChannel channel =
+          ManagedChannelFactory.createDefault()
+              .forDescriptor(
+                  ApiServiceDescriptor.newBuilder().setUrl(options2.getJobEndpoint()).build());
+      try {
+        JobServiceGrpc.newBlockingStub(channel)
+            .withDeadlineAfter(5, java.util.concurrent.TimeUnit.SECONDS)
+            .getJobs(GetJobsRequest.getDefaultInstance());
+      } finally {
+        channel.shutdownNow();
+      }
+    } finally {
+      executor1.stop();
+      if (executor2 != null) {
+        executor2.stop();
+      }
+      assertThat(PrismRunner.isPortReserved(port1)).isFalse();
+      if (port2 != -1) {
+        assertThat(PrismRunner.isPortReserved(port2)).isFalse();
+      }
+    }
+  }
+
+  @Test
+  public void prismPipelineResultRunsCleanupWhenDelegateThrows() throws Exception {
+    PipelineResult delegate = mock(PipelineResult.class);
+    when(delegate.waitUntilFinish()).thenThrow(new RuntimeException("boom"));
+    when(delegate.waitUntilFinish(Duration.standardSeconds(1)))
+        .thenThrow(new RuntimeException("boom"));
+    when(delegate.cancel()).thenThrow(new IOException("boom"));
+
+    AtomicInteger cleanups = new AtomicInteger();
+    PrismPipelineResult result = new PrismPipelineResult(delegate, cleanups::incrementAndGet);
+
+    assertThrows(RuntimeException.class, result::waitUntilFinish);
+    assertThrows(RuntimeException.class, () -> result.waitUntilFinish(Duration.standardSeconds(1)));
+    assertThrows(IOException.class, result::cancel);
+    assertThat(cleanups.get()).isEqualTo(3);
+  }
 
   @Test
   public void startPrismRetriesAfterPortConflict() throws Exception {
@@ -132,6 +211,7 @@ public class PrismRunnerTest {
         };
     try {
       assertThrows(IOException.class, () -> runner.startPrism().stop());
+      assertThat(PrismRunner.isPortReserved(otherService.getPort())).isFalse();
       if (Files.exists(pids)) {
         for (String pid : Files.readAllLines(pids)) {
           assertThat(

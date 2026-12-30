@@ -57,9 +57,11 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State cancel() throws IOException {
-    State state = delegate.cancel();
-    this.cleanup.run();
-    return state;
+    try {
+      return delegate.cancel();
+    } finally {
+      this.cleanup.run();
+    }
   }
 
   /**
@@ -69,9 +71,11 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State waitUntilFinish(Duration duration) {
-    State state = delegate.waitUntilFinish(duration);
-    this.cleanup.run();
-    return state;
+    try {
+      return delegate.waitUntilFinish(duration);
+    } finally {
+      this.cleanup.run();
+    }
   }
 
   /**
@@ -81,9 +85,11 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State waitUntilFinish() {
-    State state = delegate.waitUntilFinish();
-    this.cleanup.run();
-    return state;
+    try {
+      return delegate.waitUntilFinish();
+    } finally {
+      this.cleanup.run();
+    }
   }
 
   /** Forwards the result of the delegate {@link PipelineResult#metrics}. */
