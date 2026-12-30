@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['master', 'release-*']
-    tags: 'v*'
+    tags: ['v*']
     paths: 
       - '.github/workflows/tour_of_beam_backend_integration.yml'
       - 'learning/tour-of-beam/backend/**'
