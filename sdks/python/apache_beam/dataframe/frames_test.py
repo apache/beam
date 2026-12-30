@@ -1012,6 +1012,23 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(
         lambda df, df2: df.corrwith(df2, axis=1), df, df2, check_proxy=False)
 
+  @parameterized.expand([(False, ), (True, )])
+  def test_corrwith_multiple_shared_columns(self, drop):
+    # Each shared column has a different correlation, so a result under the
+    # wrong column name fails the test.
+    x = np.arange(20.0)
+    columns = list('abcdefgh')
+    df = pd.DataFrame({col: x for col in columns})
+    df2 = pd.DataFrame({
+        col: (-1)**i * x**(i + 1)
+        for i, col in enumerate(columns)
+    })
+    self._run_test(lambda df, df2: df.corrwith(df2, drop=drop), df, df2)
+
+    # Columns in only one of the DataFrames are NaN, or dropped.
+    df2 = df2.drop(columns='a').assign(z=x)
+    self._run_test(lambda df, df2: df.corrwith(df2, drop=drop), df, df2)
+
   def test_dataframe_cov_corr_diagonal(self):
     df = pd.DataFrame(np.random.randn(20, 3), columns=['a', 'b', 'c'])
     self._run_test(lambda df: df.cov(ddof=0), df)

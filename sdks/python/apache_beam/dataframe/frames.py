@@ -3249,10 +3249,9 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
       proxy = self._expr.proxy().corrwith(
           other._expr.proxy(), axis=axis, method=method, drop=drop)
       self, other = self.align(other, axis=0, join='inner')
-      col_names = list(
-          set(self.columns)
-          .intersection(other.columns)
-          .intersection(proxy.index))
+      col_names = [
+          col_name for col_name in proxy.index
+          if col_name in self.columns and col_name in other.columns]
       other_cols = [other[col_name] for col_name in col_names]
     else:
       # Raise the right error.
@@ -3270,8 +3269,8 @@ class DeferredDataFrame(DeferredDataFrameOrSeries):
     # Combine the results
     def fill_dataframe(*args):
       result = proxy.copy(deep=True)
-      for col, value in zip(proxy.index, args):
-        result[col] = value
+      for col_name, value in zip(col_names, args):
+        result[col_name] = value
       return result
     with expressions.allow_non_parallel_operations(True):
       return frame_base.DeferredFrame.wrap(
