@@ -226,13 +226,23 @@ def to_parquet(df, path, *args, **kwargs):
   index_levels = []
   if columns:
     proxy = df._expr.proxy()
-    index_levels = [name for name in columns if name not in proxy.columns]
-    for name in index_levels:
-      if kwargs.get('index') is False or name not in proxy.index.names:
+    index = kwargs.get('index')
+    column_names = list(proxy.columns)
+    for name in columns:
+      column_count = column_names.count(name)
+      level_count = 0 if index is False else proxy.index.names.count(name)
+      if column_count + level_count == 0:
         raise ValueError(
             f'partition_cols contains an unavailable field: {name!r}')
-    if len(index_levels) == proxy.index.nlevels:
-      # Resetting the last real index level creates a synthetic RangeIndex.
+      if column_count + level_count > 1:
+        raise ValueError(
+            f'partition_cols contains an ambiguous field: {name!r}')
+      if level_count:
+        index_levels.append(name)
+    if (len(index_levels) == proxy.index.nlevels or
+        (index is None and isinstance(proxy.index, pd.RangeIndex) and
+         proxy.index.name is None)):
+      # Grouping can materialize batch-local offsets from a default RangeIndex.
       kwargs['index'] = False
   return _as_pc(df) | _WriteToPandas(
       'to_parquet',
@@ -744,7 +754,8 @@ def _parquet_partitions(df, columns, index_levels, num_shards):
   if index_levels:
     df = df.reset_index(level=index_levels)
   groupers = [df[name] for name in columns]
-  for keys, group in df.groupby(groupers, sort=False, observed=True, dropna=False):
+  groups = df.groupby(groupers, sort=False, observed=True, dropna=False)
+  for keys, group in groups:
     if len(columns) == 1 and not isinstance(keys, tuple):
       keys = (keys, )
     parts = []

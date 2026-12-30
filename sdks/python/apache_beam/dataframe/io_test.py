@@ -32,6 +32,7 @@ import pandas as pd
 import pandas.testing
 import pyarrow
 import pyarrow.dataset as ds
+import pyarrow.parquet
 import pytest
 from pandas.testing import assert_frame_equal
 from parameterized import parameterized
@@ -226,7 +227,7 @@ A     B
           ['part-00000-of-00002.parquet', 'part-00001-of-00002.parquet'])
       self.assertTrue(all(len(pd.read_parquet(path)) for path in paths))
       for path in paths:
-        self.assertEqual(list(pd.read_parquet(path).columns), ['id'])
+        self.assertEqual(pyarrow.parquet.read_schema(path).names, ['id'])
     rows = pd.read_parquet(output)
     self.assertCountEqual(
         zip(rows.region, rows.id),
@@ -244,6 +245,7 @@ A     B
           output,
           partition_cols=['region'],
           index=index,
+          num_shards=1,
           file_naming=fileio.single_file_naming('sub/rows.parquet'))
     shard = pd.read_parquet(os.path.join(output, 'region=x/sub/rows.parquet'))
     pd.testing.assert_frame_equal(shard, data.droplevel('region'))
@@ -296,6 +298,21 @@ A     B
       with self.subTest(columns=columns), self.assertRaisesRegex(
           error, 'partition_cols'):
         df.to_parquet(self.temp_dir(), partition_cols=columns, index=False)
+
+  @pytest.mark.uses_pyarrow
+  def test_ambiguous_parquet_partition_fields(self):
+    schemas = [
+        pd.DataFrame(columns=['k'], index=pd.Index([], name='k')),
+        pd.DataFrame(columns=['k', 'k']),
+        pd.DataFrame(
+            index=pd.MultiIndex.from_arrays([[], []], names=['k', 'k']))
+    ]
+    for proxy in schemas:
+      df = convert.to_dataframe(beam.Pipeline() | beam.Create([]), proxy=proxy)
+      for index in (None, True):
+        with self.subTest(proxy=proxy, index=index), self.assertRaisesRegex(
+            ValueError, 'partition_cols'):
+          df.to_parquet(self.temp_dir(), partition_cols='k', index=index)
 
   def test_parquet_object_store_naming(self):
     with mock.patch.object(io.io.filesystems.FileSystems,
