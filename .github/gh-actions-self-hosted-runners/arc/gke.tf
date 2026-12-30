@@ -48,12 +48,20 @@ resource "google_container_node_pool" "system_pool" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    # Changing service_account forces a GKE node pool replacement (-/+).
+    # Changing service_account or metadata forces a GKE node pool replacement (-/+).
     # Because system_pool uses a static name without create_before_destroy,
     # replacing it while runner pools are tainted performs a destroy-before-create
     # outage of the sole untainted node pool (evicting cluster system pods,
     # cert-manager, and the ARC controller/webhook) and requires a planned
     # maintenance window or a temporary untainted pool during cutover.
+    metadata = merge(
+      {
+        "disable-legacy-endpoints" = "true"
+      },
+      var.system_pool.block_project_ssh_keys == true ? {
+        "block-project-ssh-keys" = "true"
+      } : {},
+    )
     service_account = var.system_pool.service_account != null ? data.google_service_account.pool_service_accounts[var.system_pool.service_account].email : data.google_service_account.service_account[0].email
     tags            = ["actions-runner-pool"]
   }
@@ -84,7 +92,15 @@ resource "google_container_node_pool" "main-actions-runner-pool" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    # Changing service_account forces a GKE node pool replacement (-/+).
+    # Changing service_account or metadata forces a GKE node pool replacement (-/+).
+    metadata = merge(
+      {
+        "disable-legacy-endpoints" = "true"
+      },
+      var.main_runner.block_project_ssh_keys == true ? {
+        "block-project-ssh-keys" = "true"
+      } : {},
+    )
     service_account = var.main_runner.service_account != null ? data.google_service_account.pool_service_accounts[var.main_runner.service_account].email : data.google_service_account.service_account[0].email
     tags = ["actions-runner-pool"]
     labels = {
@@ -135,7 +151,15 @@ resource "google_container_node_pool" "additional_runner_pools" {
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform"
     ]
-    # Changing service_account forces a GKE node pool replacement (-/+).
+    # Changing service_account or metadata forces a GKE node pool replacement (-/+).
+    metadata = merge(
+      {
+        "disable-legacy-endpoints" = "true"
+      },
+      each.value.block_project_ssh_keys == true ? {
+        "block-project-ssh-keys" = "true"
+      } : {},
+    )
     service_account = each.value.service_account != null ? data.google_service_account.pool_service_accounts[each.value.service_account].email : data.google_service_account.service_account[0].email
     tags = ["actions-runner-pool"]
     labels = {
