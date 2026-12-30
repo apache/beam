@@ -18,6 +18,7 @@ name: PreCommit Flink Container
 on:
   pull_request:
     paths:
+      - '.test-infra/dataproc/**'
       - 'model/**'
       - 'sdks/python/apache_beam/runners/portability/**'
       - 'release/**'
@@ -30,6 +31,7 @@ on:
       tags: [ 'v*' ]
       branches: [ 'master', 'release-*' ]
       paths:
+      - '.test-infra/dataproc/**'
       - 'model/**'
       - 'sdks/python/apache_beam/runners/portability/**'
       - 'release/**'
