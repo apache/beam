@@ -91,7 +91,7 @@ variable "system_pool" {
       disk_type = optional(string, "pd-balanced")
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
-      # When true, sets GKE node metadata block-project-ssh-keys = "true" (preserving disable-legacy-endpoints = "true").
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
     })
     default = null
@@ -122,7 +122,7 @@ variable "main_runner" {
       enable_taint = optional(bool, false)
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
-      # When true, sets GKE node metadata block-project-ssh-keys = "true" (preserving disable-legacy-endpoints = "true").
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
       requests = optional(object({
         cpu = string
@@ -169,7 +169,7 @@ variable "additional_runner_pools" {
       enable_taint = optional(bool, true)
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
-      # When true, sets GKE node metadata block-project-ssh-keys = "true" (preserving disable-legacy-endpoints = "true").
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
       block_project_ssh_keys = optional(bool, false)
       requests = optional(object({
         cpu = string
