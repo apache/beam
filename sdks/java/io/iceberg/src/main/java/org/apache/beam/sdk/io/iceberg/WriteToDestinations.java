@@ -60,6 +60,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
   private final DynamicDestinations dynamicDestinations;
   private final @Nullable Duration triggeringFrequency;
   private final String filePrefix;
+  private final @Nullable OverwriteFilesToTables overwrite;
   private final @Nullable Integer directWriteByteLimit;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
@@ -69,13 +70,15 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
       DynamicDestinations dynamicDestinations,
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
-      @Nullable Map<String, String> writeProperties) {
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
     this(
         catalogConfig,
         dynamicDestinations,
         triggeringFrequency,
         directWriteByteLimit,
         writeProperties,
+        metadataView,
         null);
   }
 
@@ -85,19 +88,24 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
       @Nullable Duration triggeringFrequency,
       @Nullable Integer directWriteByteLimit,
       @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      @Nullable OverwriteFilesToTables overwrite) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
     this.directWriteByteLimit = directWriteByteLimit;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.overwrite = overwrite;
     // single unique prefix per write transform
     this.filePrefix = UUID.randomUUID().toString();
   }
 
   @Override
   public IcebergWriteResult expand(PCollection<KV<String, Row>> input) {
+    if (overwrite != null) {
+      input = input.apply("Globalize assigned rows", OverwriteFilesToTables.globalWindow());
+    }
     // Write records to files
     PCollection<FileWriteResult> writtenFiles;
     if (IcebergUtils.isUnbounded(input)) {
@@ -111,7 +119,8 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
 
     // Commit files to tables
     PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+        writtenFiles.apply(
+            overwrite != null ? overwrite : new AppendFilesToTables(catalogConfig, filePrefix));
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }
@@ -215,6 +224,10 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         triggeringFrequency == null,
         "Triggering frequency is only applicable for streaming pipelines.");
 
+    RecordWriterManager.TableLoader tableLoader =
+        new RecordWriterManager.TableLoader(
+            catalogConfig, overwrite != null && overwrite.requiresPartitionedTable());
+
     // First, attempt to write directly to files without shuffling. If there are
     // too many distinct destinations in a single bundle, the remaining
     // elements will be emitted to take the "slow path" that involves a shuffle
@@ -222,7 +235,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
         input.apply(
             "Fast-path write rows",
             new WriteUngroupedRowsToFiles(
-                catalogConfig,
+                tableLoader,
                 dynamicDestinations,
                 filePrefix,
                 DEFAULT_MAX_BYTES_PER_FILE,
@@ -237,7 +250,7 @@ class WriteToDestinations extends PTransform<PCollection<KV<String, Row>>, Icebe
             .apply(
                 "Write remaining rows to files",
                 new WriteGroupedRowsToFiles(
-                    catalogConfig,
+                    tableLoader,
                     dynamicDestinations,
                     filePrefix,
                     DEFAULT_MAX_BYTES_PER_FILE,

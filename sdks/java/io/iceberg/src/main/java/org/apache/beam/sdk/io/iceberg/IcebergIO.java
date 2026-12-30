@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.io.iceberg.OverwriteFilesToTables.Mode;
 import org.apache.beam.sdk.io.iceberg.cdc.IncrementalChangelogSource;
 import org.apache.beam.sdk.io.iceberg.cdc.sink.WriteCdcRows;
 import org.apache.beam.sdk.options.StreamingOptions;
@@ -269,6 +270,17 @@ import org.joda.time.Duration;
  * or an equality column.
  *
  * <h2>Writing to Tables</h2>
+ *
+ * <h3>Replacing data</h3>
+ *
+ * <p>By default, Beam appends rows. For bounded input, set {@code mode} to {@code overwrite} to
+ * replace all rows in each destination table. An empty input will simply clear the table. With a
+ * table template, Beam only replaces tables that receive rows.
+ *
+ * <p>Use {@code overwrite-partitions} to replace just the partitions represented by the input data.
+ * For example, if you partition by day and send rows for Monday, include all the rows you want to
+ * keep for Monday. Other days stay unchanged. The table must be partitioned and all live data files
+ * must use its current partition spec. An empty input will NOT replace any partitions.
  *
  * <h3>Creating Tables</h3>
  *
@@ -516,6 +528,8 @@ public class IcebergIO {
 
     abstract @Nullable DynamicDestinations getDynamicDestinations();
 
+    abstract @Nullable Mode getOverwriteMode();
+
     abstract @Nullable Duration getTriggeringFrequency();
 
     abstract @Nullable Integer getDirectWriteByteLimit();
@@ -548,6 +562,8 @@ public class IcebergIO {
 
       abstract Builder setDynamicDestinations(DynamicDestinations destinations);
 
+      abstract Builder setOverwriteMode(Mode mode);
+
       abstract Builder setTriggeringFrequency(Duration triggeringFrequency);
 
       abstract Builder setDirectWriteByteLimit(Integer directWriteByteLimit);
@@ -579,6 +595,26 @@ public class IcebergIO {
 
     public WriteRows to(DynamicDestinations destinations) {
       return toBuilder().setDynamicDestinations(destinations).build();
+    }
+
+    /**
+     * Replaces each destination table's contents with the bounded input. Empty input clears a fixed
+     * table. Dynamic destinations only replace tables that receive rows.
+     */
+    public WriteRows overwrite() {
+      return toBuilder().setOverwriteMode(Mode.TABLE).build();
+    }
+
+    /**
+     * Replaces each partition in the bounded input. Supply all rows to keep in each partition. The
+     * table must be partitioned and all live data files must use its current partition spec.
+     *
+     * <p>If Beam needs to create the table, supply partition fields through {@link
+     * #withPartitionFields} for a fixed table or through the destination's {@link
+     * IcebergTableCreateConfig} for dynamic destinations.
+     */
+    public WriteRows overwritePartitions() {
+      return toBuilder().setOverwriteMode(Mode.PARTITIONS).build();
     }
 
     /**
@@ -735,8 +771,17 @@ public class IcebergIO {
                 getSortFields());
       }
 
-      // Assign destinations before re-windowing to global in WriteToDestinations because
-      // user's dynamic destination may depend on windowing properties
+      @Nullable OverwriteFilesToTables overwrite = null;
+      @Nullable Mode overwriteMode = getOverwriteMode();
+      if (overwriteMode != null) {
+        Preconditions.checkArgument(
+            !IcebergUtils.isUnbounded(input), "Overwrite requires bounded input.");
+        Preconditions.checkArgument(
+            getTriggeringFrequency() == null && getDirectWriteByteLimit() == null,
+            "Overwrite does not support a triggering frequency or a direct write limit.");
+        overwrite = new OverwriteFilesToTables(getCatalogConfig(), destinations, overwriteMode);
+      }
+
       if (IcebergUtils.validDirectWriteLimit(getDirectWriteByteLimit())) {
         Preconditions.checkArgument(
             IcebergUtils.isUnbounded(input),
@@ -787,7 +832,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getDirectWriteByteLimit(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      overwrite));
         case HASH:
           return input
               .apply(
@@ -802,7 +848,8 @@ public class IcebergIO {
                       getTriggeringFrequency(),
                       getAutoSharding(),
                       getWriteProperties(),
-                      metadataView));
+                      metadataView,
+                      overwrite));
         default:
           throw new UnsupportedOperationException(
               "Unsupported distribution mode: " + getDistributionMode());

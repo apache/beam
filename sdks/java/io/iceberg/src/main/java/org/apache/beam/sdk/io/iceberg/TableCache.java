@@ -95,8 +95,18 @@ public class TableCache {
   /** Returns the cached table, using the loader on a miss and refreshing stale entries. */
   public static Table getAndRefreshIfStale(
       IcebergCatalogConfig catalogConfig, TableIdentifier identifier, Callable<Table> loader) {
+    return getAndRefreshIfStale(catalogConfig, identifier, loader, null);
+  }
+
+  static Table getAndRefreshIfStale(
+      IcebergCatalogConfig catalogConfig,
+      TableIdentifier identifier,
+      Callable<Table> loader,
+      @Nullable Instant notBefore) {
     CachedTable cachedTable = getEntry(catalogConfig, identifier, loader);
-    cachedTable.refreshIfOlderThan(Instant.now().minus(DEFAULT_REFRESH_INTERVAL));
+    Instant cutoff = Instant.now().minus(DEFAULT_REFRESH_INTERVAL);
+    cachedTable.refreshIfOlderThan(
+        notBefore != null && notBefore.isAfter(cutoff) ? notBefore : cutoff);
     return cachedTable.table;
   }
 

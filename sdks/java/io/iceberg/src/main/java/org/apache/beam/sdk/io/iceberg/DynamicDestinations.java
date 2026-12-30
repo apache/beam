@@ -35,6 +35,14 @@ public interface DynamicDestinations extends Serializable {
 
   String getTableStringIdentifier(ValueInSingleWindow<Row> element);
 
+  /**
+   * Returns the table identifier if every row goes to the same table, or null if it depends on the
+   * row or window. A full overwrite clears this table even when the input is empty.
+   */
+  default @Nullable String getStaticTableIdentifier() {
+    return null;
+  }
+
   static DynamicDestinations singleTable(TableIdentifier tableId, Schema inputSchema) {
     return new OneTableDynamicDestinations(tableId, inputSchema, null, null);
   }

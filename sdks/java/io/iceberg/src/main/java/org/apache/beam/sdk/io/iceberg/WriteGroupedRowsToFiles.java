@@ -40,7 +40,7 @@ class WriteGroupedRowsToFiles
   private final long maxBytesPerFile;
 
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
+  private final RecordWriterManager.TableLoader tableLoader;
   private final String filePrefix;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
@@ -50,18 +50,25 @@ class WriteGroupedRowsToFiles
       DynamicDestinations dynamicDestinations,
       String filePrefix,
       long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        new RecordWriterManager.TableLoader(catalogConfig, false),
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView);
   }
 
   WriteGroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.TableLoader tableLoader,
       DynamicDestinations dynamicDestinations,
       String filePrefix,
       long maxBytesPerFile,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.tableLoader = tableLoader;
     this.dynamicDestinations = dynamicDestinations;
     this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
@@ -75,7 +82,7 @@ class WriteGroupedRowsToFiles
     ParDo.SingleOutput<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> parDo =
         ParDo.of(
             new WriteGroupedRowsToFilesDoFn(
-                catalogConfig,
+                tableLoader,
                 dynamicDestinations,
                 maxBytesPerFile,
                 filePrefix,
@@ -91,29 +98,20 @@ class WriteGroupedRowsToFiles
       extends DoFn<KV<ShardedKey<String>, Iterable<Row>>, FileWriteResult> {
 
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
+    private final RecordWriterManager.TableLoader tableLoader;
     private final String filePrefix;
     private final long maxFileSize;
     private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
 
     WriteGroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
-        DynamicDestinations dynamicDestinations,
-        long maxFileSize,
-        String filePrefix,
-        @Nullable Map<String, String> writeProperties) {
-      this(catalogConfig, dynamicDestinations, maxFileSize, filePrefix, writeProperties, null);
-    }
-
-    WriteGroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.TableLoader tableLoader,
         DynamicDestinations dynamicDestinations,
         long maxFileSize,
         String filePrefix,
         @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.tableLoader = tableLoader;
       this.dynamicDestinations = dynamicDestinations;
       this.filePrefix = filePrefix;
       this.maxFileSize = maxFileSize;
@@ -138,7 +136,7 @@ class WriteGroupedRowsToFiles
       RecordWriterManager writer;
       try (RecordWriterManager openWriter =
           new RecordWriterManager(
-              catalogConfig,
+              tableLoader,
               filePrefix,
               maxFileSize,
               Integer.MAX_VALUE,

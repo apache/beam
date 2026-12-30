@@ -71,7 +71,7 @@ class WriteUngroupedRowsToFiles
 
   private final String filePrefix;
   private final DynamicDestinations dynamicDestinations;
-  private final IcebergCatalogConfig catalogConfig;
+  private final RecordWriterManager.TableLoader tableLoader;
   private final long maxBytesPerFile;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
@@ -81,18 +81,25 @@ class WriteUngroupedRowsToFiles
       DynamicDestinations dynamicDestinations,
       String filePrefix,
       long maxBytesPerFile,
-      @Nullable Map<String, String> writeProperties) {
-    this(catalogConfig, dynamicDestinations, filePrefix, maxBytesPerFile, writeProperties, null);
+      @Nullable Map<String, String> writeProperties,
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+    this(
+        new RecordWriterManager.TableLoader(catalogConfig, false),
+        dynamicDestinations,
+        filePrefix,
+        maxBytesPerFile,
+        writeProperties,
+        metadataView);
   }
 
   WriteUngroupedRowsToFiles(
-      IcebergCatalogConfig catalogConfig,
+      RecordWriterManager.TableLoader tableLoader,
       DynamicDestinations dynamicDestinations,
       String filePrefix,
       long maxBytesPerFile,
       @Nullable Map<String, String> writeProperties,
       @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-    this.catalogConfig = catalogConfig;
+    this.tableLoader = tableLoader;
     this.dynamicDestinations = dynamicDestinations;
     this.filePrefix = filePrefix;
     this.maxBytesPerFile = maxBytesPerFile;
@@ -106,7 +113,7 @@ class WriteUngroupedRowsToFiles
     ParDo.MultiOutput<KV<String, Row>, FileWriteResult> parDo =
         ParDo.of(
                 new WriteUngroupedRowsToFilesDoFn(
-                    catalogConfig,
+                    tableLoader,
                     dynamicDestinations,
                     filePrefix,
                     DEFAULT_MAX_WRITERS_PER_BUNDLE,
@@ -213,38 +220,21 @@ class WriteUngroupedRowsToFiles
     private final int maxWritersPerBundle;
     private final long maxFileSize;
     private final DynamicDestinations dynamicDestinations;
-    private final IcebergCatalogConfig catalogConfig;
+    private final RecordWriterManager.TableLoader tableLoader;
     private final @Nullable Map<String, String> writeProperties;
     private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
     private transient @Nullable RecordWriterManager recordWriterManager;
     private int spilledShardNumber;
 
     public WriteUngroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
-        DynamicDestinations dynamicDestinations,
-        String filename,
-        int maximumWritersPerBundle,
-        long maxFileSize,
-        @Nullable Map<String, String> writeProperties) {
-      this(
-          catalogConfig,
-          dynamicDestinations,
-          filename,
-          maximumWritersPerBundle,
-          maxFileSize,
-          writeProperties,
-          null);
-    }
-
-    public WriteUngroupedRowsToFilesDoFn(
-        IcebergCatalogConfig catalogConfig,
+        RecordWriterManager.TableLoader tableLoader,
         DynamicDestinations dynamicDestinations,
         String filename,
         int maximumWritersPerBundle,
         long maxFileSize,
         @Nullable Map<String, String> writeProperties,
         @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
-      this.catalogConfig = catalogConfig;
+      this.tableLoader = tableLoader;
       this.dynamicDestinations = dynamicDestinations;
       this.filename = filename;
       this.maxWritersPerBundle = maximumWritersPerBundle;
@@ -257,7 +247,7 @@ class WriteUngroupedRowsToFiles
     public void startBundle() {
       recordWriterManager =
           new RecordWriterManager(
-              catalogConfig, filename, maxFileSize, maxWritersPerBundle, writeProperties);
+              tableLoader, filename, maxFileSize, maxWritersPerBundle, writeProperties, null);
       this.spilledShardNumber = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
     }
 
