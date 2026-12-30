@@ -46,6 +46,9 @@ import com.google.api.services.bigquery.model.Clustering;
 import com.google.api.services.bigquery.model.ErrorProto;
 import com.google.api.services.bigquery.model.Job;
 import com.google.api.services.bigquery.model.JobConfigurationLoad;
+import com.google.api.services.bigquery.model.JobConfigurationTableCopy;
+import com.google.api.services.bigquery.model.JobReference;
+import com.google.api.services.bigquery.model.JobStatus;
 import com.google.api.services.bigquery.model.Table;
 import com.google.api.services.bigquery.model.TableCell;
 import com.google.api.services.bigquery.model.TableDataInsertAllResponse;
@@ -98,6 +101,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongFunction;
@@ -117,12 +121,15 @@ import org.apache.avro.generic.GenericRecordBuilder;
 import org.apache.avro.io.DatumWriter;
 import org.apache.avro.io.Encoder;
 import org.apache.beam.runners.direct.DirectOptions;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.coders.AtomicCoder;
 import org.apache.beam.sdk.coders.BigEndianIntegerCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
@@ -134,6 +141,7 @@ import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.Method;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.SchemaUpdateOption;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryResourceNaming.JobType;
 import org.apache.beam.sdk.io.gcp.bigquery.WritePartition.ResultCoder;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteRename.TempTableCleanupFn;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteTables.Result;
@@ -142,10 +150,15 @@ import org.apache.beam.sdk.io.gcp.testing.FakeBigQueryServices;
 import org.apache.beam.sdk.io.gcp.testing.FakeDatasetService;
 import org.apache.beam.sdk.io.gcp.testing.FakeJobService;
 import org.apache.beam.sdk.metrics.Lineage;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.MetricResult;
+import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.options.ValueProvider;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -188,6 +201,7 @@ import org.apache.beam.sdk.transforms.windowing.WindowFn;
 import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
 import org.apache.beam.sdk.util.CoderUtils;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.OutputBuilder;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
@@ -3695,7 +3709,9 @@ public class BigQueryIOWriteTest implements Serializable {
     final int numRecordsPerTempTable = 10;
 
     Multimap<TableDestination, TableRow> expectedRowsPerTable = ArrayListMultimap.create();
-    String jobIdToken = "jobIdToken";
+    String tempLoadJobIdPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            options.getJobName(), BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
     Multimap<TableDestination, String> tempTables = ArrayListMultimap.create();
     List<KV<TableDestination, WriteTables.Result>> tempTablesElement = Lists.newArrayList();
     for (int i = 0; i < numFinalTables; ++i) {
@@ -3706,7 +3722,9 @@ public class BigQueryIOWriteTest implements Serializable {
             new TableReference()
                 .setProjectId("project-id")
                 .setDatasetId("dataset-id")
-                .setTableId(String.format("%s_%05d_%05d", jobIdToken, i, j));
+                .setTableId(
+                    BigQueryResourceNaming.createJobIdWithDestination(
+                        tempLoadJobIdPrefix, tableDestination, j + 1, 0));
         fakeDatasetService.createTable(new Table().setTableReference(tempTable));
 
         List<TableRow> rows = Lists.newArrayList();
@@ -5552,5 +5570,679 @@ public class BigQueryIOWriteTest implements Serializable {
     assertThat(
         fakeDatasetService.getAllRows("project-id", "dataset-id", "table-id"),
         containsInAnyOrder(new TableRow().set("name", "a"), new TableRow().set("name", "b")));
+  }
+
+  private static ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination>
+      extractRemoveTempTablesParDo(PipelineOptions opts, BigQueryIO.Write<TableRow> write) {
+    Pipeline inspectPipeline = Pipeline.create(opts);
+    inspectPipeline.apply(Create.empty(TableRowJsonCoder.of())).apply(write);
+    AtomicReference<ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination>> found =
+        new AtomicReference<>();
+    inspectPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getTransform() instanceof ParDo.MultiOutput) {
+              ParDo.MultiOutput<?, ?> parDo = (ParDo.MultiOutput<?, ?>) node.getTransform();
+              if (parDo.getFn() instanceof TempTableCleanupFn) {
+                @SuppressWarnings("unchecked")
+                ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> typed =
+                    (ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination>) parDo;
+                found.set(typed);
+              }
+            }
+          }
+        });
+    return checkNotNull(found.get(), "Expected TempTableCleanupFn in expanded pipeline");
+  }
+
+  private static ParDo.MultiOutput<
+          Iterable<KV<TableDestination, WriteTables.Result>>, KV<TableDestination, List<String>>>
+      extractWriteRenameParDo(Pipeline targetPipeline, BigQueryIO.Write<TableRow> write) {
+    targetPipeline
+        .apply("EmptyForWriteRenameInspect", Create.empty(TableRowJsonCoder.of()))
+        .apply(write);
+    AtomicReference<
+            ParDo.MultiOutput<
+                Iterable<KV<TableDestination, WriteTables.Result>>,
+                KV<TableDestination, List<String>>>>
+        found = new AtomicReference<>();
+    targetPipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getTransform() instanceof ParDo.MultiOutput) {
+              ParDo.MultiOutput<?, ?> parDo = (ParDo.MultiOutput<?, ?>) node.getTransform();
+              if (parDo.getFn() instanceof WriteRename.WriteRenameFn) {
+                @SuppressWarnings("unchecked")
+                ParDo.MultiOutput<
+                        Iterable<KV<TableDestination, WriteTables.Result>>,
+                        KV<TableDestination, List<String>>>
+                    typed =
+                        (ParDo.MultiOutput<
+                                Iterable<KV<TableDestination, WriteTables.Result>>,
+                                KV<TableDestination, List<String>>>)
+                            parDo;
+                found.set(typed);
+              }
+            }
+          }
+        });
+    return checkNotNull(found.get(), "Expected WriteRenameFn in expanded pipeline");
+  }
+
+  private static class RecordingCopyJobService extends FakeJobService {
+    private static final List<JobConfigurationTableCopy> COPY_CONFIGS =
+        Collections.synchronizedList(Lists.newArrayList());
+
+    static void clearCopyConfigs() {
+      COPY_CONFIGS.clear();
+    }
+
+    static List<JobConfigurationTableCopy> getCopyConfigs() {
+      return ImmutableList.copyOf(COPY_CONFIGS);
+    }
+
+    @Override
+    public void startCopyJob(
+        JobReference jobRef, JobConfigurationTableCopy copyConfig, @Nullable String reservation) {
+      COPY_CONFIGS.add(copyConfig);
+    }
+
+    @Override
+    public Job pollJob(JobReference jobRef, int maxAttempts) {
+      return new Job().setJobReference(jobRef).setStatus(new JobStatus().setState("DONE"));
+    }
+  }
+
+  @Test
+  public void testWriteRenameAcceptsValidTempTablesWithSpecialJobNameAndPartitionDecorator()
+      throws Exception {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    // End-to-end multi-partition FILE_LOADS with tempDataset and hyphenated job name.
+    options.setJobName("bq-ingest-prod_1");
+    Pipeline localPipeline = Pipeline.create(options);
+    List<TableRow> rows =
+        ImmutableList.of(
+            new TableRow().set("name", "a").set("number", 1),
+            new TableRow().set("name", "b").set("number", 2),
+            new TableRow().set("name", "c").set("number", 3));
+    TableSchema schema =
+        new TableSchema()
+            .setFields(
+                ImmutableList.of(
+                    new TableFieldSchema().setName("name").setType("STRING"),
+                    new TableFieldSchema().setName("number").setType("INTEGER")));
+
+    WriteResult writeResult =
+        localPipeline
+            .apply(Create.of(rows).withCoder(TableRowJsonCoder.of()))
+            .apply(
+                BigQueryIO.writeTableRows()
+                    .to("project-id:dataset-id.table-id")
+                    .withSchema(schema)
+                    .withWriteTempDataset("temp-dataset-id")
+                    .withMethod(Method.FILE_LOADS)
+                    .withMaxFileSize(1)
+                    .withMaxFilesPerPartition(1)
+                    .withMaxBytesPerPartition(1)
+                    .withTestServices(fakeBqServices)
+                    .withoutValidation());
+
+    PAssert.that(writeResult.getSuccessfulTableLoads())
+        .containsInAnyOrder(new TableDestination("project-id:dataset-id.table-id", null));
+    localPipeline.run().waitUntilFinish();
+
+    assertThat(
+        fakeDatasetService.getAllRows("project-id", "dataset-id", "table-id"),
+        containsInAnyOrder(Iterables.toArray(rows, TableRow.class)));
+
+    // Direct WriteRename with regex-special chars in jobName, $YYYYMMDD partition decorator,
+    // and omitted pane index (negative index).
+    RecordingCopyJobService.clearCopyConfigs();
+    options.setJobName("bq-ingest.job+1");
+    TableDestination decoratedDest =
+        new TableDestination("project-id:dataset-id.table-id$20200101", null);
+    String specialPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            options.getJobName(), BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    TableReference validDecoratedTemp =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    specialPrefix, decoratedDest, 1, -1));
+
+    FakeBigQueryServices recordingServices =
+        new FakeBigQueryServices()
+            .withDatasetService(fakeDatasetService)
+            .withJobService(new RecordingCopyJobService());
+    Pipeline decoratedPipeline = Pipeline.create(options);
+    PCollectionView<String> copyJobIdView =
+        decoratedPipeline.apply("CopyJobId", Create.of("copyJobId")).apply(View.asSingleton());
+    List<KV<TableDestination, WriteTables.Result>> decoratedElement =
+        ImmutableList.of(
+            KV.of(decoratedDest, WriteTables.Result.of(toJsonString(validDecoratedTemp), true)));
+    decoratedPipeline
+        .apply(
+            Create.of(
+                    ImmutableList.of(
+                        (Iterable<KV<TableDestination, WriteTables.Result>>) decoratedElement))
+                .withCoder(
+                    IterableCoder.of(
+                        KvCoder.of(TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+        .apply(
+            new WriteRename(
+                recordingServices,
+                copyJobIdView,
+                BigQueryIO.Write.WriteDisposition.WRITE_EMPTY,
+                BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED,
+                3,
+                null,
+                null,
+                null,
+                copyJobIdView));
+    decoratedPipeline.run().waitUntilFinish();
+
+    assertEquals(1, RecordingCopyJobService.getCopyConfigs().size());
+    assertEquals(
+        ImmutableList.of(validDecoratedTemp),
+        RecordingCopyJobService.getCopyConfigs().get(0).getSourceTables());
+  }
+
+  @Test
+  public void testWriteRenameRejectsUnexpectedTempTableReferences() throws Exception {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    options.setJobName("bq-ingest-prod");
+    fakeDatasetService.createDataset("other-project", "dataset-id", "", "", null);
+    fakeDatasetService.createDataset("project-id", "other-dataset", "", "", null);
+
+    TableDestination destination = new TableDestination("project-id:dataset-id.target_table", null);
+    String validPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            options.getJobName(), BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    String validTempTableId =
+        BigQueryResourceNaming.createJobIdWithDestination(validPrefix, destination, 1, 0);
+    String otherJobPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            "other-job", BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    String otherJobTempTableId =
+        BigQueryResourceNaming.createJobIdWithDestination(otherJobPrefix, destination, 1, 0);
+
+    List<TableReference> invalidSources =
+        ImmutableList.of(
+            new TableReference()
+                .setProjectId("other-project")
+                .setDatasetId("dataset-id")
+                .setTableId(validTempTableId),
+            new TableReference()
+                .setProjectId("project-id")
+                .setDatasetId("other-dataset")
+                .setTableId(validTempTableId),
+            new TableReference()
+                .setProjectId("project-id")
+                .setDatasetId("dataset-id")
+                .setTableId("existing_table"),
+            new TableReference()
+                .setProjectId("project-id")
+                .setDatasetId("dataset-id")
+                .setTableId(otherJobTempTableId));
+
+    for (TableReference invalidSource : invalidSources) {
+      FakeJobService.setUp();
+      fakeDatasetService.createTable(new Table().setTableReference(invalidSource));
+      fakeDatasetService.insertAll(
+          invalidSource, ImmutableList.of(new TableRow().set("number", 1)), null);
+
+      Pipeline subPipeline = Pipeline.create(options);
+      PCollectionView<String> copyJobIdView =
+          subPipeline.apply("CopyJobId", Create.of("copyJobId")).apply(View.asSingleton());
+      WriteRename writeRename =
+          new WriteRename(
+              fakeBqServices,
+              copyJobIdView,
+              BigQueryIO.Write.WriteDisposition.WRITE_EMPTY,
+              BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED,
+              3,
+              null,
+              null,
+              null,
+              copyJobIdView);
+
+      List<KV<TableDestination, WriteTables.Result>> element =
+          ImmutableList.of(
+              KV.of(destination, WriteTables.Result.of(toJsonString(invalidSource), true)));
+      subPipeline
+          .apply(
+              Create.of(
+                      ImmutableList.of(
+                          (Iterable<KV<TableDestination, WriteTables.Result>>) element))
+                  .withCoder(
+                      IterableCoder.of(
+                          KvCoder.of(
+                              TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+          .apply(writeRename);
+
+      try {
+        subPipeline.run().waitUntilFinish();
+        fail("Expected IllegalArgumentException for source table " + invalidSource);
+      } catch (PipelineExecutionException e) {
+        assertTrue(
+            "Expected IllegalArgumentException cause for "
+                + invalidSource
+                + ", got "
+                + e.getCause(),
+            e.getCause() instanceof IllegalArgumentException);
+      }
+      assertTrue(
+          "Expected zero copy jobs for invalid source " + invalidSource,
+          fakeJobService.getAllJobs().isEmpty());
+    }
+
+    // Also verify WriteRenameFn wired with withWriteTempDataset rejects a temp table in the
+    // destination dataset rather than the configured temp dataset.
+    FakeJobService.setUp();
+    TableReference wrongDatasetTemp =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId(validTempTableId);
+    fakeDatasetService.createTable(new Table().setTableReference(wrongDatasetTemp));
+    fakeDatasetService.insertAll(
+        wrongDatasetTemp, ImmutableList.of(new TableRow().set("number", 1)), null);
+
+    Pipeline tempDatasetPipeline = Pipeline.create(options);
+    BigQueryIO.Write<TableRow> writeWithTempDataset =
+        BigQueryIO.writeTableRows()
+            .to(e -> new TableDestination("project-id:dataset-id.target_table", null))
+            .withWriteTempDataset("temp-dataset-id")
+            .withMethod(Method.FILE_LOADS)
+            .withCreateDisposition(CreateDisposition.CREATE_NEVER)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    ParDo.MultiOutput<
+            Iterable<KV<TableDestination, WriteTables.Result>>, KV<TableDestination, List<String>>>
+        writeRenameParDo = extractWriteRenameParDo(tempDatasetPipeline, writeWithTempDataset);
+
+    List<KV<TableDestination, WriteTables.Result>> wrongDatasetElement =
+        ImmutableList.of(
+            KV.of(destination, WriteTables.Result.of(toJsonString(wrongDatasetTemp), true)));
+    tempDatasetPipeline
+        .apply(
+            "InvalidTempDatasetInput",
+            Create.of(
+                    ImmutableList.of(
+                        (Iterable<KV<TableDestination, WriteTables.Result>>) wrongDatasetElement))
+                .withCoder(
+                    IterableCoder.of(
+                        KvCoder.of(TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+        .apply(
+            "RunExtractedWriteRename",
+            ParDo.of(writeRenameParDo.getFn())
+                .withSideInputs(writeRenameParDo.getSideInputs().values()));
+
+    try {
+      tempDatasetPipeline.run().waitUntilFinish();
+      fail("Expected IllegalArgumentException when temp table is not in configured tempDataset");
+    } catch (PipelineExecutionException e) {
+      assertTrue(
+          "Expected IllegalArgumentException cause, got " + e.getCause(),
+          e.getCause() instanceof IllegalArgumentException);
+    }
+    assertTrue(fakeJobService.getAllJobs().isEmpty());
+
+    // Also verify WriteRenameFn with static destination rejects a mismatched final destination
+    // even when paired with a valid temporary table from the same job.
+    FakeJobService.setUp();
+    TableReference validTempInTempDataset =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(validTempTableId);
+    fakeDatasetService.createTable(new Table().setTableReference(validTempInTempDataset));
+    fakeDatasetService.insertAll(
+        validTempInTempDataset, ImmutableList.of(new TableRow().set("number", 1)), null);
+
+    Pipeline staticDestPipeline = Pipeline.create(options);
+    BigQueryIO.Write<TableRow> staticWrite =
+        BigQueryIO.writeTableRows()
+            .to("project-id:dataset-id.target_table")
+            .withWriteTempDataset("temp-dataset-id")
+            .withMethod(Method.FILE_LOADS)
+            .withCreateDisposition(CreateDisposition.CREATE_NEVER)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    ParDo.MultiOutput<
+            Iterable<KV<TableDestination, WriteTables.Result>>, KV<TableDestination, List<String>>>
+        staticWriteRenameParDo = extractWriteRenameParDo(staticDestPipeline, staticWrite);
+
+    List<KV<TableDestination, WriteTables.Result>> mismatchedDestElement =
+        ImmutableList.of(
+            KV.of(
+                new TableDestination("project-id:dataset-id.other_target", null),
+                WriteTables.Result.of(toJsonString(validTempInTempDataset), true)));
+    staticDestPipeline
+        .apply(
+            "MismatchedStaticDestInput",
+            Create.of(
+                    ImmutableList.of(
+                        (Iterable<KV<TableDestination, WriteTables.Result>>) mismatchedDestElement))
+                .withCoder(
+                    IterableCoder.of(
+                        KvCoder.of(TableDestinationCoder.of(), WriteTables.ResultCoder.INSTANCE))))
+        .apply(
+            "RunStaticWriteRename",
+            ParDo.of(staticWriteRenameParDo.getFn())
+                .withSideInputs(staticWriteRenameParDo.getSideInputs().values()));
+
+    try {
+      staticDestPipeline.run().waitUntilFinish();
+      fail("Expected IllegalArgumentException for mismatched static final destination");
+    } catch (PipelineExecutionException e) {
+      assertTrue(
+          "Expected IllegalArgumentException cause, got " + e.getCause(),
+          e.getCause() instanceof IllegalArgumentException);
+    }
+    assertTrue(fakeJobService.getAllJobs().isEmpty());
+  }
+
+  @Test
+  public void testTempTableCleanupValidatesAndSkipsUnexpectedTables() throws Exception {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    options.setJobName("bq-cleanup-job");
+    TableDestination destination = new TableDestination("project-id:dataset-id.table-id", null);
+    String validPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            options.getJobName(), BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    TableReference validTempTable =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(validPrefix, destination, 1, 0));
+    TableReference existingTable =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId("existing_table");
+    TableReference wrongDatasetTemp =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(validPrefix, destination, 2, 0));
+    fakeDatasetService.createTable(new Table().setTableReference(validTempTable));
+    fakeDatasetService.createTable(new Table().setTableReference(existingTable));
+    fakeDatasetService.createTable(new Table().setTableReference(wrongDatasetTemp));
+
+    BigQueryIO.Write<TableRow> write =
+        BigQueryIO.writeTableRows()
+            .to("project-id:dataset-id.table-id")
+            .withWriteTempDataset("temp-dataset-id")
+            .withMethod(Method.FILE_LOADS)
+            .withCreateDisposition(CreateDisposition.CREATE_NEVER)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> cleanupParDo =
+        extractRemoveTempTablesParDo(options, write);
+    assertTrue(
+        "TempTableCleanupFn must have zero side inputs for streaming update compatibility",
+        cleanupParDo.getSideInputs().isEmpty());
+
+    Pipeline cleanupPipeline = Pipeline.create(options);
+    PCollection<TableDestination> cleaned =
+        cleanupPipeline
+            .apply(
+                Create.of(
+                        KV.<TableDestination, List<String>>of(
+                            destination,
+                            ImmutableList.of(
+                                toJsonString(validTempTable),
+                                toJsonString(existingTable),
+                                toJsonString(wrongDatasetTemp))))
+                    .withCoder(
+                        KvCoder.of(TableDestinationCoder.of(), ListCoder.of(StringUtf8Coder.of()))))
+            .apply(ParDo.of(cleanupParDo.getFn()))
+            .setCoder(TableDestinationCoder.of());
+
+    PAssert.that(cleaned).containsInAnyOrder(destination);
+    PipelineResult result = cleanupPipeline.run();
+    result.waitUntilFinish();
+
+    assertNull("Valid temp table should be deleted", fakeDatasetService.getTable(validTempTable));
+    assertNotNull(
+        "Unexpected non-temp table must remain intact", fakeDatasetService.getTable(existingTable));
+    assertNotNull(
+        "Temp table outside tempDataset must remain intact",
+        fakeDatasetService.getTable(wrongDatasetTemp));
+    loggedWriteRename.verifyError("Skipping deletion of unexpected table reference");
+
+    MetricQueryResults metrics =
+        result
+            .metrics()
+            .queryMetrics(
+                MetricsFilter.builder()
+                    .addNameFilter(
+                        MetricNameFilter.named(
+                            TempTableCleanupFn.class, "skippedInvalidTempTables"))
+                    .build());
+    long skippedCount = 0;
+    for (MetricResult<Long> counter : metrics.getCounters()) {
+      skippedCount += counter.getAttempted();
+    }
+    assertEquals(2L, skippedCount);
+
+    // Dynamic-destination cleanup must also skip a destination with null tableSpec without
+    // throwing or deleting tables.
+    List<TableDestination> nullSpecOutputs = new ArrayList<>();
+    new TempTableCleanupFn(fakeBqServices)
+        .processElement(
+            options,
+            KV.of(
+                new TableDestination((String) null, null),
+                ImmutableList.of(toJsonString(existingTable))),
+            new DoFn.OutputReceiver<TableDestination>() {
+              @Override
+              public OutputBuilder<TableDestination> builder(TableDestination value) {
+                throw new UnsupportedOperationException();
+              }
+
+              @Override
+              public void output(TableDestination output) {
+                nullSpecOutputs.add(output);
+              }
+            });
+    assertTrue(nullSpecOutputs.isEmpty());
+    assertNotNull(
+        "Table must remain intact when destination tableSpec is null",
+        fakeDatasetService.getTable(existingTable));
+  }
+
+  @Test
+  public void testTempTableCleanupRebindsAndSuppressesMismatchedStaticDestination()
+      throws Exception {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    options.setJobName("bq-cleanup-static");
+    TableDestination configuredDestination =
+        new TableDestination("project-id:dataset-id.table-id", "configured-desc");
+    TableDestination mismatchedDestination =
+        new TableDestination("other-project:other-dataset.other_table", "other-desc");
+
+    String validPrefix =
+        BigQueryResourceNaming.createJobIdPrefix(
+            options.getJobName(), BigQueryHelpers.randomUUIDString(), JobType.TEMP_TABLE_LOAD);
+    TableReference validTempTable =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("temp-dataset-id")
+            .setTableId(
+                BigQueryResourceNaming.createJobIdWithDestination(
+                    validPrefix, configuredDestination, 1, 0));
+    TableReference existingTable =
+        new TableReference()
+            .setProjectId("project-id")
+            .setDatasetId("dataset-id")
+            .setTableId("existing_table");
+    fakeDatasetService.createTable(new Table().setTableReference(validTempTable));
+    fakeDatasetService.createTable(new Table().setTableReference(existingTable));
+
+    BigQueryIO.Write<TableRow> write =
+        BigQueryIO.writeTableRows()
+            .to("project-id:dataset-id.table-id")
+            .withTableDescription("configured-desc")
+            .withWriteTempDataset("temp-dataset-id")
+            .withMethod(Method.FILE_LOADS)
+            .withCreateDisposition(CreateDisposition.CREATE_NEVER)
+            .withTestServices(fakeBqServices)
+            .withoutValidation();
+    ParDo.MultiOutput<KV<TableDestination, List<String>>, TableDestination> cleanupParDo =
+        extractRemoveTempTablesParDo(options, write);
+
+    // Case 1: mismatched key + valid temp table -> deletes valid temp table and emits re-bound
+    // configured destination.
+    // Case 2: mismatched key + only invalid table -> preserves invalid table and suppresses output.
+    // Case 3: mismatched key + empty temp table list -> suppresses output.
+    Pipeline cleanupPipeline = Pipeline.create(options);
+    PCollection<TableDestination> emitted =
+        cleanupPipeline
+            .apply(
+                Create.of(
+                        KV.<TableDestination, List<String>>of(
+                            mismatchedDestination, ImmutableList.of(toJsonString(validTempTable))),
+                        KV.<TableDestination, List<String>>of(
+                            mismatchedDestination, ImmutableList.of(toJsonString(existingTable))),
+                        KV.<TableDestination, List<String>>of(
+                            mismatchedDestination, ImmutableList.of()))
+                    .withCoder(
+                        KvCoder.of(TableDestinationCoder.of(), ListCoder.of(StringUtf8Coder.of()))))
+            .apply(ParDo.of(cleanupParDo.getFn()))
+            .setCoder(TableDestinationCoder.of());
+
+    PAssert.that(emitted).containsInAnyOrder(configuredDestination);
+    cleanupPipeline.run().waitUntilFinish();
+
+    assertNull(fakeDatasetService.getTable(validTempTable));
+    assertNotNull(fakeDatasetService.getTable(existingTable));
+  }
+
+  @Test
+  public void testConstantTableDestinationsGetTableValidatesAndRebinds() {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    DynamicDestinationsHelpers.ConstantTableDestinations<TableRow> dotSpecDestinations =
+        DynamicDestinationsHelpers.ConstantTableDestinations.fromTableSpec(
+            ValueProvider.StaticValueProvider.of("project-id.dataset-id.table-id"),
+            "configured-desc",
+            false);
+
+    TableDestination rebound =
+        dotSpecDestinations.getTable(
+            new TableDestination("project-id:dataset-id.table-id", "other-desc"));
+    assertEquals("project-id.dataset-id.table-id", rebound.getTableSpec());
+    assertEquals("configured-desc", rebound.getTableDescription());
+
+    try {
+      dotSpecDestinations.getTable(
+          new TableDestination("other-project:other-dataset.other_table", null));
+      fail("Expected IllegalArgumentException for mismatched table destination");
+    } catch (IllegalArgumentException expected) {
+      // Expected.
+    }
+
+    DynamicDestinationsHelpers.ConstantTableDestinations<TableRow> singletonDestinations =
+        DynamicDestinationsHelpers.ConstantTableDestinations.fromTableSpec(
+            ValueProvider.StaticValueProvider.of("SINGLETON"), "", false);
+    assertEquals(
+        new TableDestination("SINGLETON", ""),
+        singletonDestinations.getTable(new TableDestination("SINGLETON", "ignored")));
+  }
+
+  @Test
+  public void testConstantTimePartitioningClusteringDestinationsGetTable() {
+    assumeTrue(!useStreaming);
+    assumeTrue(!useStorageApi);
+    p.enableAbandonedNodeEnforcement(false);
+
+    TimePartitioning configuredPartitioning =
+        new TimePartitioning().setType("DAY").setField("event_ts");
+    Clustering configuredClustering = new Clustering().setFields(ImmutableList.of("user_id"));
+
+    DynamicDestinations<TableRow, TableDestination> staticWrapped =
+        new DynamicDestinationsHelpers.ConstantTimePartitioningClusteringDestinations<>(
+            DynamicDestinationsHelpers.ConstantTableDestinations.fromTableSpec(
+                ValueProvider.StaticValueProvider.of("project-id:dataset-id.table-id"),
+                "configured-desc",
+                true),
+            ValueProvider.StaticValueProvider.of(toJsonString(configuredPartitioning)),
+            ValueProvider.StaticValueProvider.of(toJsonString(configuredClustering)));
+
+    TimePartitioning otherPartitioning =
+        new TimePartitioning().setType("HOUR").setField("other_ts");
+    Clustering otherClustering = new Clustering().setFields(ImmutableList.of("other_col"));
+    TableDestination resolvedStatic =
+        staticWrapped.getTable(
+            new TableDestination(
+                "project-id:dataset-id.table-id", "other", otherPartitioning, otherClustering));
+    assertEquals("project-id:dataset-id.table-id", resolvedStatic.getTableSpec());
+    assertEquals("configured-desc", resolvedStatic.getTableDescription());
+    assertEquals(configuredPartitioning, resolvedStatic.getTimePartitioning());
+    assertEquals(configuredClustering, resolvedStatic.getClustering());
+
+    // Partitioning-only static wrapper clears unexpected incoming Clustering.
+    DynamicDestinations<TableRow, TableDestination> staticPartitioningOnly =
+        new DynamicDestinationsHelpers.ConstantTimePartitioningClusteringDestinations<>(
+            DynamicDestinationsHelpers.ConstantTableDestinations.fromTableSpec(
+                ValueProvider.StaticValueProvider.of("project-id:dataset-id.table-id"),
+                "configured-desc",
+                true),
+            ValueProvider.StaticValueProvider.of(toJsonString(configuredPartitioning)),
+            null);
+    TableDestination resolvedPartitioningOnly =
+        staticPartitioningOnly.getTable(
+            new TableDestination(
+                "project-id:dataset-id.table-id", "other", otherPartitioning, otherClustering));
+    assertEquals(configuredPartitioning, resolvedPartitioningOnly.getTimePartitioning());
+    assertNull(resolvedPartitioningOnly.getClustering());
+
+    try {
+      staticWrapped.getTable(new TableDestination("other-project:other-dataset.other_table", null));
+      fail("Expected IllegalArgumentException for mismatched table destination");
+    } catch (IllegalArgumentException expected) {
+      // Expected.
+    }
+
+    // Wrapping TableFunctionDestinations with Clustering only must preserve per-element
+    // TimePartitioning while applying configured Clustering.
+    TimePartitioning perElementPartitioning = new TimePartitioning().setType("HOUR").setField("ts");
+    DynamicDestinations<TableRow, TableDestination> dynamicWrapped =
+        new DynamicDestinationsHelpers.ConstantTimePartitioningClusteringDestinations<>(
+            new DynamicDestinationsHelpers.TableFunctionDestinations<>(
+                element -> new TableDestination("project-id:dataset-id.dyn_table", null), true),
+            null,
+            ValueProvider.StaticValueProvider.of(toJsonString(configuredClustering)));
+
+    TableDestination resolvedDynamic =
+        dynamicWrapped.getTable(
+            new TableDestination(
+                "project-id:dataset-id.dyn_table", "dyn-desc", perElementPartitioning));
+    assertEquals("project-id:dataset-id.dyn_table", resolvedDynamic.getTableSpec());
+    assertEquals("dyn-desc", resolvedDynamic.getTableDescription());
+    assertEquals(perElementPartitioning, resolvedDynamic.getTimePartitioning());
+    assertEquals(configuredClustering, resolvedDynamic.getClustering());
   }
 }

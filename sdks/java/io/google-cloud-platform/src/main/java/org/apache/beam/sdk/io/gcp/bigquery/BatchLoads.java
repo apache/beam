@@ -455,7 +455,12 @@ class BatchLoads<DestinationT, ElementT>
                     kmsKey,
                     loadJobProjectId,
                     loadJobReservation,
-                    copyJobIdPrefixView));
+                    copyJobIdPrefixView,
+                    tempDataset,
+                    singletonTable
+                        ? DynamicDestinationsHelpers.extractStaticTableDestinations(
+                            dynamicDestinations)
+                        : null));
 
     PCollection<TableDestination> successfulSinglePartitionWrites =
         writeSinglePartition(partitions.get(singlePartitionTag), loadJobIdPrefixView)
@@ -563,7 +568,12 @@ class BatchLoads<DestinationT, ElementT>
                     kmsKey,
                     loadJobProjectId,
                     loadJobReservation,
-                    copyJobIdPrefixView))
+                    copyJobIdPrefixView,
+                    tempDataset,
+                    singletonTable
+                        ? DynamicDestinationsHelpers.extractStaticTableDestinations(
+                            dynamicDestinations)
+                        : null))
             .setCoder(tableDestinationCoder);
 
     PCollectionList<TableDestination> allSuccessfulWrites =
@@ -574,6 +584,8 @@ class BatchLoads<DestinationT, ElementT>
 
   // Generate the base job id string.
   private PCollectionView<String> createJobIdPrefixView(Pipeline p, final JobType type) {
+    // Materialize default jobName before execution so all stages observe a consistent value.
+    p.getOptions().getJobName();
     // Create a singleton job ID token at execution time. This will be used as the base for all
     // load jobs issued from this instance of the transform.
     return p.apply("JobIdCreationRoot_" + type.toString(), Create.of((Void) null))

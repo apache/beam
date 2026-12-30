@@ -24,6 +24,7 @@ import com.google.api.services.bigquery.model.JobConfigurationTableCopy;
 import com.google.api.services.bigquery.model.JobReference;
 import com.google.api.services.bigquery.model.TableReference;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
@@ -41,7 +42,9 @@ import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.WriteDisposition;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.JobService;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteTables.Result;
+import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Lineage;
+import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -79,6 +82,8 @@ class WriteRename
   private final @Nullable ValueProvider<String> loadJobProjectId;
   private final @Nullable ValueProvider<String> loadJobReservation;
   private final PCollectionView<String> copyJobIdPrefixView;
+  private final @Nullable String tempDataset;
+  private final @Nullable DynamicDestinations<?, TableDestination> staticDestinations;
 
   public WriteRename(
       BigQueryServices bqServices,
@@ -90,6 +95,32 @@ class WriteRename
       @Nullable ValueProvider<String> loadJobProjectId,
       @Nullable ValueProvider<String> loadJobReservation,
       PCollectionView<String> copyJobIdPrefixView) {
+    this(
+        bqServices,
+        jobIdToken,
+        writeDisposition,
+        createDisposition,
+        maxRetryJobs,
+        kmsKey,
+        loadJobProjectId,
+        loadJobReservation,
+        copyJobIdPrefixView,
+        null,
+        null);
+  }
+
+  WriteRename(
+      BigQueryServices bqServices,
+      PCollectionView<String> jobIdToken,
+      WriteDisposition writeDisposition,
+      CreateDisposition createDisposition,
+      int maxRetryJobs,
+      @Nullable String kmsKey,
+      @Nullable ValueProvider<String> loadJobProjectId,
+      @Nullable ValueProvider<String> loadJobReservation,
+      PCollectionView<String> copyJobIdPrefixView,
+      @Nullable String tempDataset,
+      @Nullable DynamicDestinations<?, TableDestination> staticDestinations) {
     this.bqServices = bqServices;
     this.jobIdToken = jobIdToken;
     this.firstPaneWriteDisposition = writeDisposition;
@@ -99,6 +130,8 @@ class WriteRename
     this.loadJobProjectId = loadJobProjectId;
     this.loadJobReservation = loadJobReservation;
     this.copyJobIdPrefixView = copyJobIdPrefixView;
+    this.tempDataset = tempDataset;
+    this.staticDestinations = staticDestinations;
   }
 
   @Override
@@ -116,12 +149,16 @@ class WriteRename
                         maxRetryJobs,
                         kmsKey,
                         loadJobProjectId,
-                        loadJobReservation))
+                        loadJobReservation,
+                        tempDataset,
+                        staticDestinations))
                 .withSideInputs(copyJobIdPrefixView))
         // We apply a fusion break here to ensure that on retries, the temp table renaming won't
         // attempt to rename a temp table that was previously deleted in TempTableCleanupFn
         .apply(Reshuffle.viaRandomKey())
-        .apply("RemoveTempTables", ParDo.of(new TempTableCleanupFn(bqServices)))
+        .apply(
+            "RemoveTempTables",
+            ParDo.of(new TempTableCleanupFn(bqServices, tempDataset, staticDestinations)))
         .setCoder(TableDestinationCoder.of());
   }
 
@@ -161,6 +198,8 @@ class WriteRename
     private final @Nullable String kmsKey;
     private final @Nullable ValueProvider<String> loadJobProjectId;
     private final @Nullable ValueProvider<String> loadJobReservation;
+    private final @Nullable String tempDataset;
+    private final @Nullable DynamicDestinations<?, TableDestination> staticDestinations;
     private transient @Nullable DatasetService datasetService;
 
     // All pending copy jobs.
@@ -175,6 +214,30 @@ class WriteRename
         @Nullable String kmsKey,
         @Nullable ValueProvider<String> loadJobProjectId,
         @Nullable ValueProvider<String> loadJobReservation) {
+      this(
+          bqServices,
+          jobIdToken,
+          writeDisposition,
+          createDisposition,
+          maxRetryJobs,
+          kmsKey,
+          loadJobProjectId,
+          loadJobReservation,
+          null,
+          null);
+    }
+
+    WriteRenameFn(
+        BigQueryServices bqServices,
+        PCollectionView<String> jobIdToken,
+        WriteDisposition writeDisposition,
+        CreateDisposition createDisposition,
+        int maxRetryJobs,
+        @Nullable String kmsKey,
+        @Nullable ValueProvider<String> loadJobProjectId,
+        @Nullable ValueProvider<String> loadJobReservation,
+        @Nullable String tempDataset,
+        @Nullable DynamicDestinations<?, TableDestination> staticDestinations) {
       this.bqServices = bqServices;
       this.jobIdToken = jobIdToken;
       this.firstPaneWriteDisposition = writeDisposition;
@@ -183,6 +246,8 @@ class WriteRename
       this.kmsKey = kmsKey;
       this.loadJobProjectId = loadJobProjectId;
       this.loadJobReservation = loadJobReservation;
+      this.tempDataset = tempDataset;
+      this.staticDestinations = staticDestinations;
     }
 
     @StartBundle
@@ -217,13 +282,14 @@ class WriteRename
         // Process each destination table.
         // Do not copy if no temp tables are provided.
         if (!entry.getValue().isEmpty()) {
+          PendingJobData pendingJob = startWriteRename(entry.getKey(), entry.getValue(), c, window);
+          pendingJobs.add(pendingJob);
           Lineage.getSinks()
               .add(
                   "bigquery",
                   BigQueryHelpers.dataCatalogSegments(
-                      entry.getKey().getTableReference(),
+                      pendingJob.tableDestination.getTableReference(),
                       c.getPipelineOptions().as(BigQueryOptions.class)));
-          pendingJobs.add(startWriteRename(entry.getKey(), entry.getValue(), c, window));
         }
       }
     }
@@ -284,11 +350,41 @@ class WriteRename
           isFirstPane ? firstPaneWriteDisposition : WriteDisposition.WRITE_APPEND;
       CreateDisposition createDisposition =
           isFirstPane ? firstPaneCreateDisposition : CreateDisposition.CREATE_NEVER;
+      BigQueryOptions options = c.getPipelineOptions().as(BigQueryOptions.class);
+      TableReference finalTableRef;
+      if (staticDestinations != null) {
+        TableDestination configuredDestination = staticDestinations.getDestination(null);
+        finalTableRef = resolveTableReferenceWithDefaultProject(configuredDestination, options);
+        if (!matchesResolvedTable(finalTableDestination, finalTableRef, options)) {
+          throw new IllegalArgumentException(
+              String.format(
+                  "Table destination %s does not match configured table %s.",
+                  finalTableDestination, configuredDestination));
+        }
+        // Re-bind the destination table reference while preserving finalTableDestination metadata
+        // (such as description populated by MatchTableDynamicDestinations for existing tables).
+        finalTableDestination = finalTableDestination.withTableReference(finalTableRef);
+      } else {
+        if (finalTableDestination == null || finalTableDestination.getTableSpec() == null) {
+          throw new IllegalArgumentException("Final table destination must not be null.");
+        }
+        finalTableRef = finalTableDestination.getTableReference();
+      }
+      @Nullable String expectedProject =
+          BigQueryResourceNaming.resolveProjectId(finalTableRef, options);
+      @Nullable String expectedDataset =
+          tempDataset != null ? tempDataset : finalTableRef.getDatasetId();
+      @Nullable String jobName = options.getJobName();
       List<TableReference> tempTables =
           StreamSupport.stream(tempTableNames.spliterator(), false)
               .map(
-                  result ->
-                      BigQueryHelpers.fromJsonString(result.getTableName(), TableReference.class))
+                  result -> {
+                    TableReference tempTable =
+                        BigQueryHelpers.fromJsonString(result.getTableName(), TableReference.class);
+                    BigQueryResourceNaming.validateTempTableReference(
+                        tempTable, expectedProject, expectedDataset, jobName);
+                    return tempTable;
+                  })
               .collect(Collectors.toList());
 
       // We maintain string versions of the temp tables in order to make pendingJobData serializable
@@ -308,7 +404,7 @@ class WriteRename
               bqServices.getJobService(c.getPipelineOptions().as(BigQueryOptions.class)),
               getDatasetService(c.getPipelineOptions().as(BigQueryOptions.class)),
               jobIdPrefix,
-              finalTableDestination.getTableReference(),
+              finalTableRef,
               tempTables,
               writeDisposition,
               createDisposition,
@@ -435,12 +531,26 @@ class WriteRename
       extends DoFn<KV<TableDestination, List<String>>, TableDestination> {
 
     private static final Logger LOG = LoggerFactory.getLogger(TempTableCleanupFn.class);
+    static final String INVALID_TEMP_TABLE_COUNTER_NAME = "skippedInvalidTempTables";
 
     private final BigQueryServices bqServices;
+    private final @Nullable String tempDataset;
+    private final @Nullable DynamicDestinations<?, TableDestination> staticDestinations;
+    private final Counter invalidTempTableCounter =
+        Metrics.counter(TempTableCleanupFn.class, INVALID_TEMP_TABLE_COUNTER_NAME);
     private transient @Nullable DatasetService datasetService;
 
     public TempTableCleanupFn(BigQueryServices bqServices) {
+      this(bqServices, null, null);
+    }
+
+    TempTableCleanupFn(
+        BigQueryServices bqServices,
+        @Nullable String tempDataset,
+        @Nullable DynamicDestinations<?, TableDestination> staticDestinations) {
       this.bqServices = bqServices;
+      this.tempDataset = tempDataset;
+      this.staticDestinations = staticDestinations;
     }
 
     @ProcessElement
@@ -448,12 +558,78 @@ class WriteRename
         PipelineOptions pipelineOptions,
         @Element KV<TableDestination, List<String>> tempTable,
         OutputReceiver<TableDestination> destinationOutputReceiver) {
-      List<TableReference> tableReferences =
-          tempTable.getValue().stream()
-              .map(tableName -> BigQueryHelpers.fromJsonString(tableName, TableReference.class))
-              .collect(Collectors.toList());
-      removeTemporaryTables(getDatasetService(pipelineOptions), tableReferences);
-      destinationOutputReceiver.output(tempTable.getKey());
+      BigQueryOptions bqOptions = pipelineOptions.as(BigQueryOptions.class);
+      @Nullable String jobName = bqOptions.getJobName();
+
+      TableDestination outputDestination;
+      TableReference expectedDestRef;
+      boolean destinationMatched = true;
+      if (staticDestinations != null) {
+        TableDestination configuredDestination = staticDestinations.getDestination(null);
+        expectedDestRef = resolveTableReferenceWithDefaultProject(configuredDestination, bqOptions);
+        outputDestination = configuredDestination.withTableReference(expectedDestRef);
+        destinationMatched = matchesResolvedTable(tempTable.getKey(), expectedDestRef, bqOptions);
+        if (!destinationMatched) {
+          LOG.error(
+              "Destination {} does not match configured destination {} during temp table cleanup.",
+              tempTable.getKey(),
+              outputDestination);
+          invalidTempTableCounter.inc();
+        }
+      } else {
+        @Nullable TableDestination elementDestination = tempTable.getKey();
+        if (elementDestination == null || elementDestination.getTableSpec() == null) {
+          LOG.error("Skipping temp table cleanup for null destination.");
+          invalidTempTableCounter.inc();
+          return;
+        }
+        try {
+          expectedDestRef = resolveTableReferenceWithDefaultProject(elementDestination, bqOptions);
+        } catch (IllegalArgumentException e) {
+          LOG.error(
+              "Skipping temp table cleanup for invalid destination {}.", elementDestination, e);
+          invalidTempTableCounter.inc();
+          return;
+        }
+        outputDestination = elementDestination;
+      }
+
+      @Nullable String expectedProject = expectedDestRef.getProjectId();
+      @Nullable String expectedDataset =
+          tempDataset != null ? tempDataset : expectedDestRef.getDatasetId();
+
+      List<String> rawTempTables = tempTable.getValue();
+      List<TableReference> validTableReferences = Lists.newArrayList();
+      for (String tableName : rawTempTables) {
+        TableReference tableRef;
+        try {
+          tableRef = BigQueryHelpers.fromJsonString(tableName, TableReference.class);
+          BigQueryResourceNaming.validateTempTableReference(
+              tableRef, expectedProject, expectedDataset, jobName);
+        } catch (RuntimeException e) {
+          LOG.error("Skipping deletion of unexpected table reference {}.", tableName, e);
+          invalidTempTableCounter.inc();
+          continue;
+        }
+        validTableReferences.add(tableRef);
+      }
+
+      if (!validTableReferences.isEmpty()) {
+        removeTemporaryTables(getDatasetService(pipelineOptions), validTableReferences);
+      }
+
+      // Skip emitting WriteResult when a non-empty batch had no valid temporary tables or an
+      // empty batch had a mismatched static destination key.
+      if (!rawTempTables.isEmpty() && validTableReferences.isEmpty()) {
+        LOG.error(
+            "Suppressing output for destination {} because no temporary tables passed validation.",
+            outputDestination);
+        return;
+      }
+      if (rawTempTables.isEmpty() && !destinationMatched) {
+        return;
+      }
+      destinationOutputReceiver.output(outputDestination);
     }
 
     private DatasetService getDatasetService(PipelineOptions pipelineOptions) {
@@ -486,6 +662,34 @@ class WriteRename
       } catch (Exception e) {
         throw new RuntimeException(e);
       }
+    }
+  }
+
+  private static TableReference resolveTableReferenceWithDefaultProject(
+      TableDestination destination, BigQueryOptions options) {
+    TableReference ref = destination.getTableReference();
+    @Nullable String resolvedProject = BigQueryResourceNaming.resolveProjectId(ref, options);
+    if (Strings.isNullOrEmpty(ref.getProjectId())
+        && resolvedProject != null
+        && !resolvedProject.isEmpty()) {
+      ref.setProjectId(resolvedProject);
+    }
+    return ref;
+  }
+
+  private static boolean matchesResolvedTable(
+      @Nullable TableDestination actualDestination,
+      TableReference expectedResolvedRef,
+      BigQueryOptions options) {
+    if (actualDestination == null || actualDestination.getTableSpec() == null) {
+      return false;
+    }
+    try {
+      TableReference actualRef =
+          resolveTableReferenceWithDefaultProject(actualDestination, options);
+      return expectedResolvedRef.equals(actualRef);
+    } catch (IllegalArgumentException e) {
+      return false;
     }
   }
 }

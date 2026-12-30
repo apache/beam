@@ -20,8 +20,10 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import static org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.BIGQUERY_JOB_TEMPLATE;
 
 import com.google.api.services.bigquery.model.TableReference;
+import com.google.common.base.Strings;
 import com.google.common.hash.Hashing;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -105,6 +107,9 @@ class BigQueryResourceNaming {
     return createJobIdPrefix(jobName, stepUuid, type, null);
   }
 
+  private static final Pattern TEMP_TABLE_SUFFIX_PATTERN =
+      Pattern.compile("_[0-9a-f]{32}_[0-9a-f]{32}_[0-9]{5,}(_[0-9]{5,})?");
+
   static TableReference createTempTableReference(
       String projectId, String jobUuid, Optional<String> tempDatasetIdOpt) {
     String tempDatasetId = tempDatasetIdOpt.orElse("temp_dataset_" + jobUuid);
@@ -113,5 +118,72 @@ class BigQueryResourceNaming {
         .setProjectId(projectId)
         .setDatasetId(tempDatasetId)
         .setTableId(queryTempTableId);
+  }
+
+  /**
+   * Resolves the effective project ID for {@code tableRef}, falling back to {@link
+   * BigQueryOptions#getBigQueryProject()} and then {@link BigQueryOptions#getProject()}.
+   */
+  static @Nullable String resolveProjectId(TableReference tableRef, BigQueryOptions options) {
+    if (!Strings.isNullOrEmpty(tableRef.getProjectId())) {
+      return tableRef.getProjectId();
+    }
+    return options.getBigQueryProject() == null
+        ? options.getProject()
+        : options.getBigQueryProject();
+  }
+
+  /**
+   * Validates that {@code tempTable} matches the expected project, dataset, and temporary load
+   * table naming pattern for {@code jobName}.
+   */
+  static void validateTempTableReference(
+      @Nullable TableReference tempTable,
+      @Nullable String expectedProject,
+      @Nullable String expectedDataset,
+      @Nullable String jobName) {
+    if (tempTable == null) {
+      throw new IllegalArgumentException("Temporary table reference must not be null.");
+    }
+    if (expectedProject == null || expectedProject.isEmpty()) {
+      throw new IllegalArgumentException("Expected project ID must be non-empty.");
+    }
+    if (expectedDataset == null || expectedDataset.isEmpty()) {
+      throw new IllegalArgumentException("Expected dataset ID must be non-empty.");
+    }
+    if (jobName == null || jobName.isEmpty()) {
+      throw new IllegalArgumentException("Job name must be non-empty.");
+    }
+    String sanitizedJobName = jobName.replace("-", "");
+    if (sanitizedJobName.isEmpty()) {
+      throw new IllegalArgumentException("Sanitized job name must be non-empty.");
+    }
+    String actualProject = tempTable.getProjectId();
+    if (!expectedProject.equals(actualProject)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Temporary table project %s does not match expected project %s.",
+              actualProject, expectedProject));
+    }
+    String actualDataset = tempTable.getDatasetId();
+    if (!expectedDataset.equals(actualDataset)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Temporary table dataset %s does not match expected dataset %s.",
+              actualDataset, expectedDataset));
+    }
+    String expectedPrefix = "beam_bq_job_" + JobType.TEMP_TABLE_LOAD + "_" + sanitizedJobName;
+    String actualTableId = tempTable.getTableId();
+    if (actualTableId == null
+        || !actualTableId.startsWith(expectedPrefix)
+        || !TEMP_TABLE_SUFFIX_PATTERN
+            .matcher(actualTableId.substring(expectedPrefix.length()))
+            .matches()) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Temporary table ID %s does not match expected temporary table naming pattern for"
+                  + " job %s.",
+              actualTableId, jobName));
+    }
   }
 }

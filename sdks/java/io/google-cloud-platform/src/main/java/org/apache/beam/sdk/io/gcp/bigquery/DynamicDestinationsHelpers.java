@@ -57,6 +57,60 @@ import org.slf4j.LoggerFactory;
 class DynamicDestinationsHelpers {
   private static final Logger LOG = LoggerFactory.getLogger(DynamicDestinationsHelpers.class);
 
+  /**
+   * Returns true if {@code destinationTableSpec} matches {@code configuredTableSpec} either
+   * literally or after canonical table spec parsing.
+   */
+  static boolean matchesTableSpec(
+      String configuredTableSpec, @Nullable String destinationTableSpec) {
+    if (configuredTableSpec.equals(destinationTableSpec)) {
+      return true;
+    }
+    if (destinationTableSpec == null) {
+      return false;
+    }
+    try {
+      return BigQueryHelpers.parseTableSpec(configuredTableSpec)
+          .equals(BigQueryHelpers.parseTableSpec(destinationTableSpec));
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Extracts a side-input-free static {@link DynamicDestinations} preserving configured table,
+   * partitioning, and clustering metadata when {@code destinations} wraps a {@link
+   * ConstantTableDestinations}.
+   */
+  static @Nullable DynamicDestinations<?, TableDestination> extractStaticTableDestinations(
+      DynamicDestinations<?, ?> destinations) {
+    ConstantTimePartitioningClusteringDestinations<?> partitioningClustering = null;
+    DynamicDestinations<?, ?> current = destinations;
+    while (current instanceof DelegatingDynamicDestinations) {
+      if (current instanceof ConstantTimePartitioningClusteringDestinations) {
+        partitioningClustering = (ConstantTimePartitioningClusteringDestinations<?>) current;
+      }
+      current = ((DelegatingDynamicDestinations<?, ?>) current).inner;
+    }
+    if (!(current instanceof ConstantTableDestinations)) {
+      return null;
+    }
+    ConstantTableDestinations<?> constantTable = (ConstantTableDestinations<?>) current;
+    if (partitioningClustering != null) {
+      return wrapWithPartitioningClustering(constantTable, partitioningClustering);
+    }
+    return constantTable;
+  }
+
+  private static <T> DynamicDestinations<T, TableDestination> wrapWithPartitioningClustering(
+      ConstantTableDestinations<T> constantTable,
+      ConstantTimePartitioningClusteringDestinations<?> partitioningClustering) {
+    return new ConstantTimePartitioningClusteringDestinations<>(
+        constantTable,
+        partitioningClustering.jsonTimePartitioning,
+        partitioningClustering.jsonClustering);
+  }
+
   /** Always returns a constant table destination. */
   static class ConstantTableDestinations<T> extends DynamicDestinations<T, TableDestination> {
     private final ValueProvider<String> tableSpec;
@@ -103,7 +157,15 @@ class DynamicDestinationsHelpers {
 
     @Override
     public TableDestination getTable(TableDestination destination) {
-      return destination;
+      String tableSpec = this.tableSpec.get();
+      checkArgument(tableSpec != null, "tableSpec can not be null");
+      checkArgument(destination != null, "destination can not be null");
+      checkArgument(
+          matchesTableSpec(tableSpec, destination.getTableSpec()),
+          "Table destination %s does not match configured table %s",
+          destination.getTableSpec(),
+          tableSpec);
+      return new TableDestination(tableSpec, tableDescription);
     }
 
     @Override
@@ -343,13 +405,7 @@ class DynamicDestinationsHelpers {
       initialized.set(true);
     }
 
-    @Override
-    public TableDestination getDestination(@Nullable ValueInSingleWindow<T> element) {
-      if (!initialized.get()) {
-        evaluateOncePartitioningAndClustering();
-      }
-      TableDestination destination = super.getDestination(element);
-
+    private TableDestination applyPartitioningAndClustering(TableDestination destination) {
       String partitioning =
           evaluatedPartitioning != null
               ? evaluatedPartitioning
@@ -359,6 +415,22 @@ class DynamicDestinationsHelpers {
 
       return new TableDestination(
           destination.getTableSpec(), destination.getTableDescription(), partitioning, clustering);
+    }
+
+    @Override
+    public TableDestination getDestination(@Nullable ValueInSingleWindow<T> element) {
+      if (!initialized.get()) {
+        evaluateOncePartitioningAndClustering();
+      }
+      return applyPartitioningAndClustering(super.getDestination(element));
+    }
+
+    @Override
+    public TableDestination getTable(TableDestination destination) {
+      if (!initialized.get()) {
+        evaluateOncePartitioningAndClustering();
+      }
+      return applyPartitioningAndClustering(super.getTable(destination));
     }
 
     @Override
