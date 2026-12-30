@@ -170,6 +170,12 @@ def _bigquery_vector_search(
       config.pop('input_fields', None), available)
   _check_restriction_template(
       config.get('metadata_restriction_template'), metadata_fields)
+  columns = config.get('columns')
+  if not isinstance(columns, list) or not columns:
+    # A string would be treated as one column for each character.
+    raise ValueError(
+        "BigQueryVectorSearch requires 'columns' to be a non-empty list, got "
+        f"{columns!r}.")
   # A null batch size means the handler's default.
   batch_sizes = {
       name: config.pop(name, None)
@@ -236,8 +242,8 @@ def enrichment_transform(
     `min_batch_size` and `max_batch_size`. The output is the input row with an
     `enrichment_data` field added, which holds a list with one dictionary for
     each match, or an empty list if there are none. This field has no portable
-    type, so use a Python `MapToFields` to extract typed fields from it, or to
-    drop it, before a cross-language transform such as `Sql`.
+    type, so use a Python MapToFields to extract typed fields from it, or to
+    drop it, before a cross-language transform such as Sql.
 
     For more information on Enrichment, see the [Beam docs](
     https://beam.apache.org/documentation/transforms/python/elementwise/enrichment/).

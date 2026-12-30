@@ -349,6 +349,13 @@ class BigQueryVectorSearchTest(unittest.TestCase):
           'embedding': 'e', 1: 'a', 'x': 'b'
       }, ['e'])
 
+  def test_invalid_columns(self):
+    for columns in ('content', [], None):
+      with self.subTest(columns=columns):
+        self.config['columns'] = columns
+        with self.assertRaisesRegex(ValueError, "'columns' to be a non-empty"):
+          self._expand(self._pipeline())
+
   def test_existing_enrichment_data_field(self):
     self.rows = [Row(query_embedding=[0.1], enrichment_data='x')]
     with self.assertRaisesRegex(ValueError, 'already has a field'):
