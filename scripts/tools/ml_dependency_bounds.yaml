@@ -222,6 +222,14 @@ sites:
     pattern: '(?<![\w-])(?P<req>transformers>=[0-9.]+,!=[0-9.*]+,<[0-9.]+)'
     role: high
 
+  - id: setup_transformers_ml_cpu
+    file: sdks/python/setup.py
+    package: transformers
+    pypi: transformers
+    section: "(?s)'ml_cpu':\\s*\\[.*?\\]"
+    pattern: '(?<![\w-])(?P<req>transformers>=[0-9.]+,!=[0-9.*]+,<[0-9.]+)'
+    role: high
+
   - id: tox_transformers_latest
     file: sdks/python/tox.ini
     package: transformers
