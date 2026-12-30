@@ -26,10 +26,11 @@ spec='upgrade-ensurepip'
 if (( $# )); then
   spec="${1#*=}"
 fi
+export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"
 # Python 3.12+ no longer bundles setuptools; upgrade_ensurepip targets 3.11.
 version="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 if [[ "${version}" == 3.11 ]]; then
-  pip install "${spec}"
+  python3 -m pip install "${spec}"
   python3 -m upgrade_ensurepip
   bundled="$(python3 -c 'import ensurepip, pathlib; print(pathlib.Path(ensurepip.__file__).parent / "_bundled")')"
   for package in setuptools pip; do
@@ -42,7 +43,7 @@ if [[ "${version}" == 3.11 ]]; then
       fi
     done
   done
-  pip uninstall -y upgrade-ensurepip
+  python3 -m pip uninstall -y upgrade-ensurepip
 else
   python3 /tmp/upgrade_bundled_pip.py
 fi

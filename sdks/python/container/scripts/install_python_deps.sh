@@ -22,9 +22,13 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --nltk-stopwords-zip=?* ]]; then
   echo "Usage: $0 [--nltk-stopwords-zip=PATH]" >&2
   exit 2
 fi
+if (( $# )) && [[ ! -f "${1#*=}" ]]; then
+  echo "Expected NLTK stopwords archive at ${1#*=}" >&2
+  exit 2
+fi
 
 # Require all transitive dependencies and prefer prebuilt wheels.
-pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt
+python3 -m pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt
 rm -f /tmp/base_image_requirements.txt
 if (( $# )); then
   mkdir -p /root/nltk_data/corpora

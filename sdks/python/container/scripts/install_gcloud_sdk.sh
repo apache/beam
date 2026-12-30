@@ -45,7 +45,7 @@ if (( $# )); then
 else
   mkdir -p /usr/local/gcloud
   cd /usr/local/gcloud
-  curl -s -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz
+  curl -fsSL -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz
   tar -xf google-cloud-sdk.tar.gz
   "${dest}/install.sh"
   rm -rf "${dest}/.install/.backup"

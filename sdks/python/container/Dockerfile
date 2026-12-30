@@ -71,6 +71,7 @@ RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scri
 
 # BEGIN: UPGRADE_ENSUREPIP
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
+    --mount=type=cache,target=/root/.cache/pip \
     bash /tmp/container_scripts/upgrade_ensurepip.sh
 # END: UPGRADE_ENSUREPIP
 

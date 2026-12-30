@@ -28,9 +28,14 @@ for arg in "$@"; do
   esac
 done
 if [[ -z "${wheels}" ]]; then
-  pip install "${spec}" pyyaml tenacity
+  python3 -m pip install "${spec}" pyyaml tenacity
   python3 /tmp/license_scripts/pull_licenses_py.py
   exit 0
+fi
+
+if [[ ! -d "${wheels}" ]]; then
+  echo "Expected license wheels directory at ${wheels}" >&2
+  exit 2
 fi
 
 # Exclude only the packages added by license tooling.
@@ -40,12 +45,14 @@ list_packages() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 list_packages > "${tmp}/before"
-pip install --no-cache-dir --no-index --find-links="${wheels}" "${spec}"
+python3 -m pip install --no-cache-dir --no-index --find-links="${wheels}" "${spec}"
 list_packages > "${tmp}/after"
 comm -13 "${tmp}/before" "${tmp}/after" > "${tmp}/added"
 added=()
 while IFS= read -r pkg || [[ -n "${pkg}" ]]; do
-  [[ -n "${pkg}" ]] && added+=("${pkg}")
+  if [[ -n "${pkg}" ]]; then
+    added+=("${pkg}")
+  fi
 done < "${tmp}/added"
 ignore=()
 if (( ${#added[@]} )); then

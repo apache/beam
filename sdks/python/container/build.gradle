@@ -39,6 +39,9 @@ goBuild {
 }
 
 def testContainerScripts = tasks.register("testContainerScripts", Exec) {
+  inputs.file("container_scripts_test.sh")
+  inputs.dir("scripts")
+  outputs.upToDateWhen { true }
   commandLine "bash", "container_scripts_test.sh"
 }
 
