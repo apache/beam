@@ -239,6 +239,7 @@ public class StreamingWorkScheduler {
     long processingStartTimeNanos = System.nanoTime();
     StageInfo stageInfo = getStageInfo(computationState);
 
+    boolean commitQueued = false;
     try {
       if (work.isFailed()) {
         throw new WorkItemCancelledException(workItem.getShardingKey());
@@ -258,10 +259,18 @@ public class StreamingWorkScheduler {
 
       commitWorkBatch(
           computationState, workBatch, workItemCommits, bundleOutputMessages, bundlePubsubMessages);
+      commitQueued = true;
 
       recordProcessingStats(workBatch, workItemCommits, executeWorkResult.stateBytesRead());
       LOG.debug("Processing done for work batch size: {}", workBatch.size());
     } catch (Throwable t) {
+      if (!commitQueued) {
+        // Guard against failures thrown after flushStateAndReset() released the executor but before
+        // the commit was queued: otherwise DO_NOT_RETRY completion could run subsequent work for
+        // the key against uncommitted cached state.
+        computationWorkExecutorFactory.invalidateCacheForBatch(
+            computationId, handle.getWorkBatch());
+      }
       handleProcessWorkFailure(
           computationState, handle.getWorkBatch(), computationId, systemName, work, t);
     } finally {

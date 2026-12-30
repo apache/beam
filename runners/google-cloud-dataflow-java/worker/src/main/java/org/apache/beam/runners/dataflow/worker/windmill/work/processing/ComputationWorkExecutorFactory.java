@@ -23,6 +23,7 @@ import com.google.api.services.dataflow.model.MapTask;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.graph.MutableNetwork;
+import java.util.List;
 import java.util.function.Function;
 import org.apache.beam.runners.dataflow.internal.CustomSources;
 import org.apache.beam.runners.dataflow.options.DataflowWorkerHarnessOptions;
@@ -40,6 +41,7 @@ import org.apache.beam.runners.dataflow.worker.ReaderRegistry;
 import org.apache.beam.runners.dataflow.worker.SinkRegistry;
 import org.apache.beam.runners.dataflow.worker.StreamingDataflowWorker;
 import org.apache.beam.runners.dataflow.worker.StreamingModeExecutionContext;
+import org.apache.beam.runners.dataflow.worker.WindmillComputationKey;
 import org.apache.beam.runners.dataflow.worker.WindmillKeyedWorkItem;
 import org.apache.beam.runners.dataflow.worker.counters.CounterSet;
 import org.apache.beam.runners.dataflow.worker.counters.NameContext;
@@ -52,6 +54,7 @@ import org.apache.beam.runners.dataflow.worker.profiler.ScopedProfiler;
 import org.apache.beam.runners.dataflow.worker.streaming.ComputationState;
 import org.apache.beam.runners.dataflow.worker.streaming.ComputationWorkExecutor;
 import org.apache.beam.runners.dataflow.worker.streaming.StageInfo;
+import org.apache.beam.runners.dataflow.worker.streaming.Work;
 import org.apache.beam.runners.dataflow.worker.streaming.config.StreamingGlobalConfigHandle;
 import org.apache.beam.runners.dataflow.worker.streaming.harness.StreamingCounters;
 import org.apache.beam.runners.dataflow.worker.streaming.sideinput.SideInputStateFetcherFactory;
@@ -184,6 +187,19 @@ final class ComputationWorkExecutorFactory {
         mapTaskExecutor.supportsRestart(),
         "Streaming runner requires all operations support restart.");
     return readOperation;
+  }
+
+  void invalidateCacheForBatch(String computationId, List<Work> workBatch) {
+    if (workBatch.isEmpty()) {
+      return;
+    }
+    WindmillStateCache.ForComputation stateCache = stateCacheFactory.apply(computationId);
+    for (Work w : workBatch) {
+      readerCache.invalidateReader(WindmillComputationKey.create(computationId, w.getShardedKey()));
+      if (stateCache != null) {
+        stateCache.invalidate(w.getShardedKey());
+      }
+    }
   }
 
   ComputationWorkExecutor createComputationWorkExecutor(
