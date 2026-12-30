@@ -1,0 +1,324 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# metrics_dataset is the InfluxDB database, metrics_table the measurement
+# and metric_name the exact runner-specific metric tag. The project is
+# used for BigQuery issue history when publishing is enabled.
+
+go_dataflow_batch_cogbk_1:
+  test_description: Go Dataflow batch CoGBK load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_1
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_cogbk_2:
+  test_description: Go Dataflow batch CoGBK load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_2
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_cogbk_3:
+  test_description: Go Dataflow batch CoGBK load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_3
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_cogbk_4:
+  test_description: Go Dataflow batch CoGBK load test 4 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_4
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_combine_1:
+  test_description: Go Dataflow batch Combine load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_1
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_combine_2:
+  test_description: Go Dataflow batch Combine load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_2
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_combine_3:
+  test_description: Go Dataflow batch Combine load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_3
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_1:
+  test_description: Go Dataflow batch GBK load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_1
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_2:
+  test_description: Go Dataflow batch GBK load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_2
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_3:
+  test_description: Go Dataflow batch GBK load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_3
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_4:
+  test_description: Go Dataflow batch GBK load test 4 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_4
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_5:
+  test_description: Go Dataflow batch GBK load test 5 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_5
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_6:
+  test_description: Go Dataflow batch GBK load test 6 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_6
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_gbk_7:
+  test_description: Go Dataflow batch GBK load test 7 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_7
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_pardo_1:
+  test_description: Go Dataflow batch ParDo load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_1
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_pardo_2:
+  test_description: Go Dataflow batch ParDo load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_2
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_pardo_3:
+  test_description: Go Dataflow batch ParDo load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_3
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_pardo_4:
+  test_description: Go Dataflow batch ParDo load test 4 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_4
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_sideinput_1:
+  test_description: Go Dataflow batch SideInput load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_sideinput_1
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_dataflow_batch_sideinput_2:
+  test_description: Go Dataflow batch SideInput load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_sideinput_2
+  metric_name: dataflow_runtime
+  labels: ['go']
+
+go_flink_batch_cogbk_1:
+  test_description: Go Flink batch CoGBK load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_1
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_cogbk_2:
+  test_description: Go Flink batch CoGBK load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_2
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_cogbk_3:
+  test_description: Go Flink batch CoGBK load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_cogbk_3
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_combine_1:
+  test_description: Go Flink batch Combine load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_1
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_combine_2:
+  test_description: Go Flink batch Combine load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_2
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_combine_3:
+  test_description: Go Flink batch Combine load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_combine_3
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_1:
+  test_description: Go Flink batch GBK load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_1
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_2:
+  test_description: Go Flink batch GBK load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_2
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_3:
+  test_description: Go Flink batch GBK load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_3
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_4:
+  test_description: Go Flink batch GBK load test 4 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_4
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_5:
+  test_description: Go Flink batch GBK load test 5 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_5
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_gbk_6:
+  test_description: Go Flink batch GBK load test 6 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_gbk_6
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_pardo_1:
+  test_description: Go Flink batch ParDo load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_1
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_pardo_2:
+  test_description: Go Flink batch ParDo load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_2
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_pardo_3:
+  test_description: Go Flink batch ParDo load test 3 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_3
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_pardo_4:
+  test_description: Go Flink batch ParDo load test 4 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_pardo_4
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_sideinput_1:
+  test_description: Go Flink batch SideInput load test 1 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_sideinput_1
+  metric_name: flink_runtime
+  labels: ['go']
+
+go_flink_batch_sideinput_2:
+  test_description: Go Flink batch SideInput load test 2 (runtime in seconds).
+  project: apache-beam-testing
+  metrics_dataset: beam_test_metrics
+  metrics_table: go_batch_sideinput_2
+  metric_name: flink_runtime
+  labels: ['go']

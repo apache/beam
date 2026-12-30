@@ -17,7 +17,7 @@
     under the License.
 -->
 
-# Performance alerts for Beam Python performance and load tests
+# Performance alerts for Beam performance and load tests
 
 ## Alerts
 
@@ -38,7 +38,9 @@ update already created GitHub issue or ignore performance alert by not creating 
 The yaml defines the structure to run change point analysis on a given test. To add a test config to the yaml file,
 please follow the below structure.
 
-**NOTE**: The Change point analysis only supports reading the metric data from `BigQuery` only.
+The analyzer reads metrics from BigQuery by default. Use
+`--metrics_source=influxdb` to read from InfluxDB 1.x instead.
+Both sources use BigQuery for issue history when publishing alerts.
 
 ```
 test_1: # a unique id for each test config.
@@ -85,18 +87,21 @@ If a new test needs to be registered for the performance alerting tool,
 
 ## Integrating the Perf Alert Tool with a Custom BigQuery Schema
 
-By default, the Perf Alert Tool retrieves metrics from the `apache-beam-testing` BigQuery projects. All performance and load tests within Beam utilize a standard [schema](https://github.com/apache/beam/blob/a7e12db9b5977c4a7b13554605c0300389a3d6da/sdks/python/apache_beam/testing/load_tests/load_test_metrics_utils.py#L70) for metrics publication. The tool inherently recognizes and operates with this schema when extracting metrics from BigQuery tables.
+By default, the Perf Alert Tool retrieves metrics from the `apache-beam-testing` BigQuery projects. The default BigQuery fetcher expects a standard [schema](https://github.com/apache/beam/blob/a7e12db9b5977c4a7b13554605c0300389a3d6da/sdks/python/apache_beam/testing/load_tests/load_test_metrics_utils.py#L70) for metrics publication. The tool inherently recognizes and operates with this schema when extracting metrics from BigQuery tables.
 
-To fetch the data from a BigQuery dataset that is not a default setting of the Apache Beam's setting, One can inherit the `MetricsFetcher` class and implement the abstract method `fetch_metric_data`. This method should return a tuple of desired metric values and timestamps of the metric values of when it was published.
+To read metrics from another source or a custom BigQuery schema, subclass
+`MetricsFetcher` and implement `fetch_metric_data(self, *, test_config)`.
+Return a `MetricContainer(values=values, timestamps=timestamps)` with each
+value paired with its timestamp at the same index.
 
-```
+```python
 from apache_beam.testing.analyzers import perf_analysis
-config_file_path = <path_to_config_file>
-my_metric_fetcher = MyMetricsFetcher() # inherited from MetricsFetcher
-perf_analysis.run(config_file_path, my_metrics_fetcher)
-```
 
-``Note``: The metrics and timestamps should be sorted based on the timestamps values in ascending order.
+my_metrics_fetcher = MyMetricsFetcher()
+perf_analysis.run(
+    config_file_path='path/to/config.yaml',
+    big_query_metrics_fetcher=my_metrics_fetcher)
+```
 
 ### Configuring GitHub Parameters
 
@@ -126,3 +131,32 @@ If you confirm there is a change in the pattern of the values for a test, find t
 and use that timestamp to find possible culprit commit.
 
 If the performance alert is a `false positive`, close the issue as `Close as not planned`.
+
+## Go batch load tests in InfluxDB
+
+The Go configuration covers 20 Dataflow and 18 Flink runtime series.
+Each entry maps `metrics_dataset` to the InfluxDB database, `metrics_table`
+to the measurement, and `metric_name` to the runner-specific `metric` tag.
+The fetcher reads the latest 100 values in seconds. The measurement and tag
+together identify the issue history, so the runners have separate alerts.
+
+To run locally, install the analyzer dependencies as in
+`run_perf_alert_tool.yml` and set `INFLUXDB_HOST` to the InfluxDB 1.x base URL
+(for example, `http://127.0.0.1:8086` for a local port forward). Supply
+`INFLUXDB_USER` and `INFLUXDB_USER_PASSWORD` through the environment using an
+account with read access to `beam_test_metrics`. From the repository root, run
+
+```sh
+python -m apache_beam.testing.analyzers.perf_analysis \
+  --metrics_source=influxdb \
+  --config_file_path=.test-infra/performance/go_tests_config.yaml
+```
+
+This dry run logs candidate changes without reading or writing BigQuery issue
+history or contacting GitHub. The same candidate may appear on successive
+dry runs. BigQuery remains the default source when the flag is omitted.
+
+Scheduled and manual runs on apache/beam master automatically check
+BigQuery issue history, create or update GitHub issues, and record
+reported changes. Pull requests run the fetcher tests without
+InfluxDB credentials.

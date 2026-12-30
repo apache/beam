@@ -22,6 +22,7 @@
 
 import argparse
 import logging
+import os
 import uuid
 from datetime import datetime
 from datetime import timezone
@@ -30,6 +31,7 @@ from typing import Any
 import pandas as pd
 
 from apache_beam.testing.analyzers import constants
+from apache_beam.testing.analyzers.influxdb_metrics_fetcher import InfluxDBMetricsFetcher
 from apache_beam.testing.analyzers.perf_analysis_utils import BigQueryMetricsFetcher
 from apache_beam.testing.analyzers.perf_analysis_utils import ChangePointConfig
 from apache_beam.testing.analyzers.perf_analysis_utils import GitHubIssueMetaData
@@ -93,17 +95,20 @@ def run_change_point_analysis(
     big_query_metrics_fetcher: MetricsFetcher,
     change_point_config: ChangePointConfig = ChangePointConfig(),
     save_alert_metadata: bool = False,
+    check_issue_history: bool = True,
 ):
   """
   Args:
    test_config_container: TestConfigContainer containing test metadata for
     fetching data and running change point analysis.
-   big_query_metrics_fetcher: BigQuery metrics fetcher used to fetch data for
+   big_query_metrics_fetcher: Metrics fetcher used to fetch data for
     change point analysis.
     change_point_config: ChangePointConfig containing parameters to run
       change point analysis.
     save_alert_metadata: bool indicating if issue metadata
       should be published to BigQuery table.
+    check_issue_history: Read issue history during a dry run. Publishing
+      always checks history.
   Returns:
      bool indicating if a change point is observed and alerted on GitHub.
   """
@@ -126,6 +131,9 @@ def run_change_point_analysis(
 
   metric_container = big_query_metrics_fetcher.fetch_metric_data(
       test_config=test_config_container)
+  if len(metric_container.values) == 0:
+    logging.warning('No samples for %s', test_config_container.test_id)
+    return False
   metric_container.sort_by_timestamp()
 
   metric_values = metric_container.values
@@ -157,6 +165,14 @@ def run_change_point_analysis(
             latest_change_point_run + 1,
             num_runs_in_change_point_window))
     return False
+
+  if not save_alert_metadata and not check_issue_history:
+    logging.info(
+        'Dry run: candidate change for %s (%s) at %s',
+        test_config_container.test_id,
+        test_config_container.metric_name,
+        timestamps[change_point_index])
+    return True
 
   is_valid_change_point = True
   last_reported_issue_number = None
@@ -227,6 +243,7 @@ def run(
     config_file_path: str,
     big_query_metrics_fetcher: MetricsFetcher = BigQueryMetricsFetcher(),
     save_alert_metadata: bool = False,
+    check_issue_history: bool = True,
 ) -> None:
   """
   run is the entry point to run change point analysis on test metric
@@ -259,12 +276,12 @@ def run(
           test_config_container=test_config_container,
           big_query_metrics_fetcher=big_query_metrics_fetcher,
           change_point_config=change_point_config,
-          save_alert_metadata=save_alert_metadata)
+          save_alert_metadata=save_alert_metadata,
+          check_issue_history=check_issue_history)
 
 
-if __name__ == '__main__':
-  logging.basicConfig(level=logging.INFO)
-
+def main(argv=None):
+  """Run the analyzer with the selected metrics source."""
   parser = argparse.ArgumentParser()
   parser.add_argument(
       '--config_file_path',
@@ -281,13 +298,34 @@ if __name__ == '__main__':
       '--save_alert_metadata',
       action='store_true',
       help='Save perf alert/ GH Issue metadata to BigQuery table.')
-  known_args, unknown_args = parser.parse_known_args()
+  parser.add_argument(
+      '--metrics_source',
+      choices=['bigquery', 'influxdb'],
+      default='bigquery',
+      help='Source of the metrics for all tests in the config file.')
+  known_args, unknown_args = parser.parse_known_args(argv)
 
   if unknown_args:
     logging.warning('Discarding unknown arguments : %s ' % unknown_args)
 
+  fetcher: MetricsFetcher
+  if known_args.metrics_source == 'influxdb':
+    fetcher = InfluxDBMetricsFetcher(
+        host=os.environ.get('INFLUXDB_HOST', ''),
+        user=os.environ.get('INFLUXDB_USER', ''),
+        password=os.environ.get('INFLUXDB_USER_PASSWORD', ''))
+  else:
+    fetcher = BigQueryMetricsFetcher()
+
   run(
       config_file_path=known_args.config_file_path,
-      # Set this to true while running in production.
-      save_alert_metadata=known_args.save_alert_metadata  # pylint: disable=line-too-long
-  )
+      big_query_metrics_fetcher=fetcher,
+      check_issue_history=(
+          known_args.save_alert_metadata or
+          known_args.metrics_source != 'influxdb'),
+      save_alert_metadata=known_args.save_alert_metadata)
+
+
+if __name__ == '__main__':
+  logging.basicConfig(level=logging.INFO)
+  main()

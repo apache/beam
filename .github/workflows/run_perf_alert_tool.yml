@@ -17,7 +17,7 @@
 
 # To learn more about GitHub Actions in Apache Beam check the CI.md
 
-name: Performance alerting tool on Python load/performance/benchmark tests.
+name: Performance alerting tool on Python and Go load/performance/benchmark tests.
 
 on:
   workflow_dispatch:
@@ -25,8 +25,10 @@ on:
     - cron: '5 22 * * *'
   pull_request:
     branches: ['master']
-    tags: 'v*'
-    paths: ['sdks/python/apache_beam/testing/**']
+    paths:
+      - 'sdks/python/apache_beam/testing/**'
+      - '.test-infra/performance/**'
+      - '.github/workflows/run_perf_alert_tool.yml'
 jobs:
   python_run_change_point_analysis:
     name: Run Change Point Analysis.
@@ -49,6 +51,14 @@ jobs:
         # TODO: Remove the "pyarrow<26" pin once a version of signal-processing-algorithms
         # supports NumPy 2.
         run: pip install -e .[gcp,test] signal-processing-algorithms pandas db-dtypes "pyarrow<26" PyYAML requests
+      - name: Run change point analysis tests.
+        id: unit_tests
+        working-directory: ./sdks/python/apache_beam/testing/analyzers
+        shell: bash
+        run: pytest perf_analysis_test.py influxdb_metrics_fetcher_test.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Run Change Point Analysis.
         working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
@@ -63,9 +73,21 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Run change point analysis tests.
-        working-directory: ./sdks/python/apache_beam/testing/analyzers
+      - name: Analyze Go load tests
+        if: >-
+          ${{ !cancelled() &&
+          steps.unit_tests.outcome == 'success' &&
+          github.repository == 'apache/beam' &&
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         shell: bash
-        run: pytest perf_analysis_test.py
         env:
+          INFLUXDB_HOST: http://10.128.0.96:8086
+          INFLUXDB_USER: ${{ secrets.INFLUXDB_USER }}
+          INFLUXDB_USER_PASSWORD: ${{ secrets.INFLUXDB_USER_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -m apache_beam.testing.analyzers.perf_analysis \
+            --metrics_source=influxdb \
+            --config_file_path=.test-infra/performance/go_tests_config.yaml \
+            --save_alert_metadata
