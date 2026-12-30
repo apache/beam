@@ -396,12 +396,12 @@ class RustSdkBuildTest {
         rustdocTask.mustRunAfter.getDependencies(rustdocTask).collect { Task t -> t.name } as Set
     assertTrue(rustdocAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'cleanWorkspace', 'cleanSdk']))
 
-    Task checkFeaturesTask = project.tasks.named('checkFeatures').get()
+    TaskInternal checkFeaturesTask = (TaskInternal) project.tasks.named('checkFeatures').get()
     Set<String> checkFeaturesAfter =
         checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
     assertTrue(checkFeaturesAfter.containsAll(
         ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
-    assertFalse(((TaskInternal) checkFeaturesTask).onlyIf.isSatisfiedBy(checkFeaturesTask))
+    assertFalse(checkFeaturesTask.onlyIf.isSatisfiedBy(checkFeaturesTask))
     // No feature crates in ws: doLast runs no cargo commands without needing a real rustDir.
     checkFeaturesTask.actions.each { it.execute(checkFeaturesTask) }
 
@@ -411,13 +411,15 @@ class RustSdkBuildTest {
         ['crate-feat'])
     RustSdkBuild activeFeatBuild = createWorkspaceBuild(
         tempDir.newFolder('active-feat-repo'), [:], featWs, [])
-    Task activeCheckFeatures = activeFeatBuild.project.tasks.named('checkFeatures').get()
-    assertTrue(((TaskInternal) activeCheckFeatures).onlyIf.isSatisfiedBy(activeCheckFeatures))
+    TaskInternal activeCheckFeatures =
+        (TaskInternal) activeFeatBuild.project.tasks.named('checkFeatures').get()
+    assertTrue(activeCheckFeatures.onlyIf.isSatisfiedBy(activeCheckFeatures))
 
     RustSdkBuild excludedFeatBuild = createWorkspaceBuild(
         tempDir.newFolder('excluded-feat-repo'), [:], featWs, ['crate-feat'])
-    Task excludedCheckFeatures = excludedFeatBuild.project.tasks.named('checkFeatures').get()
-    assertFalse(((TaskInternal) excludedCheckFeatures).onlyIf.isSatisfiedBy(excludedCheckFeatures))
+    TaskInternal excludedCheckFeatures =
+        (TaskInternal) excludedFeatBuild.project.tasks.named('checkFeatures').get()
+    assertFalse(excludedCheckFeatures.onlyIf.isSatisfiedBy(excludedCheckFeatures))
     // Benchmark crates are excluded from checkFeatures, so doLast runs no cargo commands.
     excludedCheckFeatures.actions.each { it.execute(excludedCheckFeatures) }
 
