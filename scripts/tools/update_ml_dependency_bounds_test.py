@@ -219,7 +219,10 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
                      {'transformers': ['5.23.1']})
     setup_py = self.read('sdks/python/setup.py')
     self.assertIn(
-        "'ml_cpu': [\n        'tensorflow>=2.12.0',\n        'torch==2.8.0+cpu',\n        'transformers>=4.41.0,!=4.56.*,<5.24.0',",
+        "'ml_cpu': [\n"
+        "        'tensorflow>=2.12.0',\n"
+        "        'torch==2.8.0+cpu',\n"
+        "        'transformers>=4.41.0,!=4.56.*,<5.24.0',",
         setup_py)
 
   def test_transformers_base_core_holds_across_major(self):
@@ -235,9 +238,8 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
   def test_transformers_extra_holds_across_major_by_default(self):
     report = self.run_updates(['setup_transformers_extra'],
                               {'transformers': ['5.23.1', '6.0.0']})
-    self.assertIn(
-        "'transformers>=4.41.0,!=4.56.*,<5.21.0'",
-        self.read('sdks/python/setup.py'))
+    self.assertEqual(self.read('sdks/python/setup.py'), SETUP_PY)
+    self.assertEqual(report.changes, [])
     self.assertEqual([h.site for h in report.holds],
                      ['setup_transformers_extra'])
     self.assertIn('crosses major', report.holds[0].reason)
