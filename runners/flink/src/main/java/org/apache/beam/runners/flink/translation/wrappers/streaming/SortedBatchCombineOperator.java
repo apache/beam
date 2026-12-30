@@ -22,6 +22,7 @@ import com.google.common.collect.Iterators;
 import com.google.common.io.Closer;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Serializable;
 import java.lang.ref.PhantomReference;
 import java.lang.ref.Reference;
@@ -54,7 +55,7 @@ import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
-import org.apache.flink.core.memory.DataInputView;
+import org.apache.flink.core.memory.DataInputViewStreamWrapper;
 import org.apache.flink.core.memory.MemorySegment;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
@@ -204,6 +205,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     private transient long spilledCount;
     private transient @Nullable Set<EmittedSpill> emittedSpills;
     private transient @Nullable ReferenceQueue<Iterable<?>> unreachableIterables;
+    private transient @Nullable ReferenceQueue<InputStream> abandonedReaders;
 
     public BufferingCombiner() {
       this(null, Long.MAX_VALUE, Integer.MAX_VALUE);
@@ -227,6 +229,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       this.ioManager = ioManager;
       this.emittedSpills = new HashSet<>();
       this.unreachableIterables = new ReferenceQueue<>();
+      this.abandonedReaders = new ReferenceQueue<>();
       if (accumulatorCoder != null) {
         this.spillSerializer = new LengthPrefixedCoderTypeSerializer<>(accumulatorCoder, true);
       }
@@ -293,7 +296,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       if (spillSegments == null) {
         spillSegments = SpillFile.allocateSegments();
       }
-      currentSpillFile = new SpillFile(ioManager, spillSegments);
+      currentSpillFile = new SpillFile(ioManager, spillSegments, abandonedReaders);
       if (pending != null) {
         for (Iterable<InputT> acc : pending) {
           writeSpilled(acc);
@@ -328,14 +331,19 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     }
 
     private void releaseUnreachableSpills() throws IOException {
-      if (emittedSpills == null || emittedSpills.isEmpty() || unreachableIterables == null) {
+      if (emittedSpills == null || emittedSpills.isEmpty()) {
         return;
       }
-      Reference<?> reference;
-      while ((reference = unreachableIterables.poll()) != null) {
-        EmittedSpill emitted = (EmittedSpill) reference;
-        emittedSpills.remove(emitted);
-        emitted.file.close();
+      if (unreachableIterables != null) {
+        Reference<?> reference;
+        while ((reference = unreachableIterables.poll()) != null) {
+          EmittedSpill emitted = (EmittedSpill) reference;
+          emittedSpills.remove(emitted);
+          emitted.file.close();
+        }
+      }
+      if (abandonedReaders != null) {
+        SpillFile.releaseAbandonedReaders(abandonedReaders);
       }
     }
 
@@ -396,10 +404,10 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
 
     // Also keeps the iterable reachable, and so its file open, while only the iterator is used.
     private final class AccumulatorIterator implements Iterator<Iterable<InputT>> {
-      private final DataInputView inView;
+      private final DataInputViewStreamWrapper inView;
       private long remaining = count;
 
-      AccumulatorIterator(DataInputView inView) {
+      AccumulatorIterator(DataInputViewStreamWrapper inView) {
         this.inView = inView;
       }
 
@@ -418,10 +426,15 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
           Iterable<InputT> accumulator = serializer.deserialize(inView);
           remaining--;
           if (remaining == 0) {
-            file.finishReading();
+            inView.close();
           }
           return accumulator;
         } catch (IOException e) {
+          try {
+            inView.close();
+          } catch (IOException closeError) {
+            e.addSuppressed(closeError);
+          }
           throw new RuntimeException("Failed to read spilled GroupByKey record", e);
         }
       }

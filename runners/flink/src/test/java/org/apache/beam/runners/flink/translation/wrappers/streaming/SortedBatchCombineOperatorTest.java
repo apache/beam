@@ -900,15 +900,64 @@ public class SortedBatchCombineOperatorTest {
 
       long openBefore = unix.getOpenFileDescriptorCount();
       List<Iterable<String>> retained = new ArrayList<>();
+      // Garbage collection would also close the files of unreachable iterators.
+      List<Iterator<String>> retainedIterators = new ArrayList<>();
       for (int i = 0; i < numSpills; i++) {
         Iterable<String> spilled = spill(combiner, values);
-        assertThat(Lists.newArrayList(spilled), is(values));
+        Iterator<String> iterator = spilled.iterator();
+        for (String value : values) {
+          assertThat(iterator.next(), is(value));
+        }
         retained.add(spilled);
+        retainedIterators.add(iterator);
       }
       // Other threads may open a few files in the meantime.
       assertThat(unix.getOpenFileDescriptorCount() - openBefore, lessThan(numSpills / 2L));
 
+      retainedIterators.forEach(iterator -> assertThat(iterator.hasNext(), is(false)));
+
       // The values can still be read again.
+      for (Iterable<String> spilled : retained) {
+        assertThat(Lists.newArrayList(spilled), is(values));
+      }
+      combiner.close();
+    }
+  }
+
+  @Test
+  public void abandonedIteratorsDoNotKeepSpillsOpen() throws Exception {
+    OperatingSystemMXBean system = ManagementFactory.getOperatingSystemMXBean();
+    assumeTrue(system instanceof UnixOperatingSystemMXBean);
+    UnixOperatingSystemMXBean unix = (UnixOperatingSystemMXBean) system;
+    int numSpills = 200;
+    List<String> values = Arrays.asList("a", "b", "c");
+
+    try (IOManagerAsync ioManager = new IOManagerAsync(tempFolder.getRoot().getPath())) {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), Long.MAX_VALUE, 2);
+      combiner.open(ioManager);
+
+      long openBefore = unix.getOpenFileDescriptorCount();
+      List<Iterable<String>> retained = new ArrayList<>();
+      for (int i = 0; i < numSpills; i++) {
+        Iterable<String> spilled = spill(combiner, values);
+        // Large CoGbkResults stop reading early, then read the values again while still reachable.
+        assertThat(Iterables.getFirst(spilled, null), is("a"));
+        assertThat(Lists.newArrayList(spilled), is(values));
+        retained.add(spilled);
+      }
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      long stillOpen;
+      do {
+        System.gc();
+        Thread.sleep(10);
+        combiner.finish(options());
+        stillOpen = unix.getOpenFileDescriptorCount() - openBefore;
+      } while (stillOpen >= numSpills / 2 && System.nanoTime() < deadline);
+      assertThat(stillOpen, lessThan(numSpills / 2L));
+
       for (Iterable<String> spilled : retained) {
         assertThat(Lists.newArrayList(spilled), is(values));
       }

@@ -17,17 +17,22 @@
  */
 package org.apache.beam.runners.flink.translation.wrappers.streaming;
 
+import com.google.common.io.Closer;
 import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.PhantomReference;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
-import org.apache.flink.core.memory.DataInputView;
+import java.util.Set;
 import org.apache.flink.core.memory.DataInputViewStreamWrapper;
 import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.core.memory.DataOutputViewStreamWrapper;
@@ -52,8 +57,9 @@ final class SpillFile implements Closeable {
   private final BlockChannelWriter<MemorySegment> writer;
   private final SegmentOutputStream outputStream = new SegmentOutputStream();
   private final DataOutputView output = new DataOutputViewStreamWrapper(outputStream);
+  private final ReferenceQueue<InputStream> abandonedReaders;
+  private final Set<ActiveReader> activeReaders = new HashSet<>();
   private @Nullable FileChannel readChannel;
-  private int activeReaders;
   private boolean closed;
 
   /** Allocates write buffers, which can be reused once {@link #finishWriting} was called. */
@@ -66,8 +72,17 @@ final class SpillFile implements Closeable {
   }
 
   SpillFile(IOManager ioManager, List<MemorySegment> segments) throws IOException {
+    this(ioManager, segments, new ReferenceQueue<>());
+  }
+
+  SpillFile(
+      IOManager ioManager,
+      List<MemorySegment> segments,
+      ReferenceQueue<InputStream> abandonedReaders)
+      throws IOException {
     writer = ioManager.createBlockChannelWriter(ioManager.createChannel());
     writer.getReturnQueue().addAll(segments);
+    this.abandonedReaders = abandonedReaders;
   }
 
   DataOutputView output() {
@@ -82,31 +97,39 @@ final class SpillFile implements Closeable {
 
   /**
    * Returns a view that reads the file from its start. The last segment is written as a whole, so
-   * readers have to know how much to read, and call {@link #finishReading} afterwards.
+   * readers have to know how much to read, and close the view afterwards.
    */
-  DataInputView newReader() throws IOException {
+  DataInputViewStreamWrapper newReader() throws IOException {
     checkNotClosed();
+    releaseAbandonedReaders(abandonedReaders);
     FileChannel channel = readChannel;
     if (channel == null) {
       channel =
           FileChannel.open(writer.getChannelID().getPathFile().toPath(), StandardOpenOption.READ);
       readChannel = channel;
     }
-    activeReaders++;
-    return new DataInputViewStreamWrapper(
-        new BufferedInputStream(new PositionalInputStream(channel), SEGMENT_SIZE));
+    PositionalInputStream stream = new PositionalInputStream(channel);
+    ActiveReader reader = new ActiveReader(stream);
+    activeReaders.add(reader);
+    stream.activeReader = reader;
+    return new DataInputViewStreamWrapper(new BufferedInputStream(stream, SEGMENT_SIZE));
   }
 
   /**
-   * Closes the file handle once every reader has finished. Otherwise it would stay open until the
-   * file is deleted, and many spilled groups could exhaust the file handles of the process.
+   * Releases any reader whose stream became unreachable without being closed (for example, an
+   * iterator abandoned mid-stream), closing its file's read channel if no other readers remain.
    */
-  void finishReading() throws IOException {
-    activeReaders--;
-    if (activeReaders == 0 && readChannel != null) {
-      readChannel.close();
-      readChannel = null;
+  static void releaseAbandonedReaders(ReferenceQueue<InputStream> queue) throws IOException {
+    Reference<?> reference = queue.poll();
+    if (reference == null) {
+      return;
     }
+    Closer closer = Closer.create();
+    do {
+      ActiveReader reader = (ActiveReader) reference;
+      closer.register(reader::release);
+    } while ((reference = queue.poll()) != null);
+    closer.close();
   }
 
   void checkNotClosed() {
@@ -120,9 +143,30 @@ final class SpillFile implements Closeable {
   @Override
   public void close() throws IOException {
     closed = true;
+    for (ActiveReader reader : activeReaders) {
+      reader.clear();
+    }
+    activeReaders.clear();
+    FileChannel channel = readChannel;
+    readChannel = null;
     try (Closeable ignored = writer::closeAndDelete) {
-      if (readChannel != null) {
-        readChannel.close();
+      if (channel != null) {
+        channel.close();
+      }
+    }
+  }
+
+  private final class ActiveReader extends PhantomReference<InputStream> {
+    ActiveReader(InputStream stream) {
+      super(stream, abandonedReaders);
+    }
+
+    void release() throws IOException {
+      clear();
+      if (activeReaders.remove(this) && activeReaders.isEmpty() && readChannel != null) {
+        FileChannel channel = readChannel;
+        readChannel = null;
+        channel.close();
       }
     }
   }
@@ -170,6 +214,7 @@ final class SpillFile implements Closeable {
   /** Reads a channel from its own position, so that several streams can share the channel. */
   private static final class PositionalInputStream extends InputStream {
     private final FileChannel channel;
+    private @Nullable ActiveReader activeReader;
     private long position;
 
     PositionalInputStream(FileChannel channel) {
@@ -191,6 +236,13 @@ final class SpillFile implements Closeable {
         position += read;
       }
       return read;
+    }
+
+    @Override
+    public void close() throws IOException {
+      if (activeReader != null) {
+        activeReader.release();
+      }
     }
   }
 }
