@@ -147,10 +147,11 @@ class _EqualToPerWindowMatcher(object):
 
 
 def equal_to_per_window(expected_window_to_elements):
-  """Matcher used by assert_that to check to assert expected windows.
+  """Matcher for :func:`assert_that` that checks elements in each window.
 
-  The 'assert_that' statement must have reify_windows=True. This assertion works
-  when elements are emitted and are finally checked at the end of the window.
+  :func:`assert_that` automatically sets ``reify_windows=True`` and
+  ``use_global_window=True`` for this matcher so it receives
+  :class:`TestWindowedValue` instances.
 
   Arguments:
     expected_window_to_elements: A dictionary where the keys are the windows
@@ -235,26 +236,30 @@ def row_namedtuple_equals_fn(expected, actual, fallback_equals_fn=None):
 
 
 def equal_to_approx(expected, rel_tol=1e-09, abs_tol=0.0):
-  """Matcher used by assert_that that compares numeric elements approximately.
+  """Matcher for :func:`assert_that` that compares numbers approximately.
 
-  Behaves similarly to `equal_to` for sequence ordering and membership, but any
-  real number elements (integers and floats) are compared using `math.isclose`
+  Like :func:`equal_to`, this ignores top-level ordering but compares
+  real numbers (integers and floats) using :func:`math.isclose`
   instead of exact equality.
 
-  Approximate comparisons are also applied to real numbers nested within lists
-  and tuples. Note that `equal_to`'s advanced handling for Beam `Row` and
-  `NamedTuple` is not supported here. All other elements are compared using
-  standard `==` equality.
+  Approximate comparisons also apply to nested real numbers when both
+  containers are lists or tuples of the same type, including named tuples.
+  Other elements use ``==``. Unlike :func:`equal_to`, this matcher does not
+  treat Beam :class:`~apache_beam.pvalue.Row` and named tuples as equivalent
+  or recursively compare fields of a Beam Row.
 
   Args:
     expected: The expected output or sequence to compare against.
-    rel_tol: The relative tolerance used by `math.isclose` (default: 1e-09).
-    abs_tol: The absolute tolerance used by `math.isclose` (default: 0.0).
+    rel_tol: Relative tolerance for :func:`math.isclose` (default: 1e-09).
+    abs_tol: The absolute tolerance used by :func:`math.isclose` (default: 0.0).
 
   Example:
-    assert_that(
-        pipeline | beam.Create([1.000000001, 2.0]),
-        equal_to_approx([1.0, 2.0]))
+
+    .. code-block:: python
+
+      assert_that(
+          pipeline | beam.Create([1.0000000001, 2.0]),
+          equal_to_approx([1.0, 2.0]))
   """
   def _approx_equals(expected_element, actual_element):
     return _elements_approx_equal(
@@ -275,7 +280,7 @@ def _elements_approx_equal(expected, actual, rel_tol, abs_tol):
 
 
 def matches_all(expected):
-  """Matcher used by assert_that to check a set of matchers.
+  """Matcher for :func:`assert_that` that checks a set of matchers.
 
   Args:
     expected: A list of elements or hamcrest matchers to be used to match
@@ -320,21 +325,21 @@ def assert_that(
     label='assert_that',
     reify_windows=False,
     use_global_window=True):
-  """A PTransform that checks a PCollection has an expected value.
+  """Check the elements of a :class:`~apache_beam.pvalue.PCollection`.
 
-  Note that assert_that should be used only for testing pipelines since the
-  check relies on materializing the entire PCollection being checked.
+  Use :func:`assert_that` only in tests. It materializes the entire collection.
 
   Args:
-    actual: A PCollection.
+    actual: The :class:`~apache_beam.pvalue.PCollection` to check.
     matcher: A matcher function taking as argument the actual value of a
       materialized PCollection. The matcher validates this actual value against
       expectations and raises BeamAssertException if they are not met.
-    label: Optional string label. This is needed in case several assert_that
-      transforms are introduced in the same pipeline.
-    reify_windows: If True, matcher is passed a list of TestWindowedValue.
-    use_global_window: If False, matcher is passed a dictionary of
-      (k, v) = (window, elements in the window).
+    label: Optional label to distinguish multiple calls to :func:`assert_that`
+      in the same pipeline.
+    reify_windows: If True, wrap each element in a :class:`TestWindowedValue`
+      for the matcher. Always enabled for :func:`equal_to_per_window`.
+    use_global_window: If False, invoke the matcher once per window with a
+      ``(elements, window)`` tuple. Ignored for :func:`equal_to_per_window`.
 
   Returns:
     Ignored.
