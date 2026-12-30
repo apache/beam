@@ -253,10 +253,18 @@
  *
  * <p>If the sink has already logged a WARN about mixed specs, some deletes may have missed their
  * rows. The sink won't replay them, because it counts their window as committed. So stop the
- * pipeline and roll the table back to the last snapshot whose files all use the old spec. You can
- * check that with the {@code spec_id} column of Iceberg's {@code files} metadata table. Rolling
- * back also undoes anything other writers have committed since then. Then do steps 3 and 4, but
- * relaunch from the last change in the snapshot that you rolled back to.
+ * pipeline and roll the table back to the last snapshot whose files all use the old spec. To find
+ * it, query Iceberg's {@code files} metadata table as of each snapshot, newest first, and check the
+ * {@code spec_id} column. Rolling back also undoes anything other writers have committed since.
+ *
+ * <p>Then do steps 3 and 4. For step 4, use the sink's latest snapshot at or before the one you
+ * rolled back to. If the sink hadn't committed anything by then, relaunch from where the pipeline
+ * first started. And if the table was still empty, there's nothing to roll back to, so recreate it.
+ *
+ * <p>With {@code shards_per_partition} set, the sink fails when it notices the new spec. By then it
+ * may have split one key's changes between two writers, which leaves stale rows even if every file
+ * uses the old spec. So recover the same way, but roll back to the last snapshot from before the
+ * spec change.
  *
  * <h2>Partitioning</h2>
  *

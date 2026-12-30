@@ -381,8 +381,8 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
                 + "specs {} and {}, so some equality deletes may have missed their rows. To "
                 + "recover, cancel the pipeline and roll the table back to the last snapshot whose "
                 + "files all use the old spec, which also undoes other writers' commits since "
-                + "then. Then run rewrite_data_files with rewrite-all, and restart from the last "
-                + "change in that snapshot (summary key {}).",
+                + "then. Then run rewrite_data_files with rewrite-all, and restart from the "
+                + "sink's last committed change at or before that snapshot (summary key {}).",
             sinkId,
             wc.getWindowEndMs(),
             dest,
