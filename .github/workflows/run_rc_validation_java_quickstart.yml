@@ -39,7 +39,6 @@ concurrency:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
   pull-requests: write # Needed for setup-action potentially
   checks: write
   contents: read # Needs read to checkout the code

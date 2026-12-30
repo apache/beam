@@ -58,14 +58,11 @@ configurations.runtimeClasspath {
   // Pin nimbus-jose-jwt to 9.37.4 to fix CVE-2025-53864 (transitive via hadoop-auth)
   resolutionStrategy.force 'com.nimbusds:nimbus-jose-jwt:9.37.4'
 
-  // [iceberg]
-  // TODO(https://github.com/apache/beam/issues/38515):
-  //  Remove below pins when parquet-hadoop upgrades to hadoop-common:3.4.2
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-common:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-client:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-hdfs-client:3.3.6'
-  resolutionStrategy.force 'org.apache.hadoop:hadoop-aws:3.3.6'
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
 }
 
 shadowJar {
@@ -94,7 +91,7 @@ dependencies {
   runtimeOnly project(":sdks:java:io:iceberg")
   runtimeOnly project(":sdks:java:io:iceberg:hive")
   runtimeOnly project(path: ":sdks:java:io:iceberg:bqms", configuration: "shadow")
-  runtimeOnly library.java.bigdataoss_util_hadoop
+  runtimeOnly "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
 
   runtimeOnly project(":sdks:java:io:datadog")
   runtimeOnly project(":sdks:java:io:mongodb")

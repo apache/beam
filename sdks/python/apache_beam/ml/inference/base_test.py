@@ -2886,6 +2886,50 @@ class RunInferenceRemoteTest(unittest.TestCase):
     with self.assertRaises(base.RateLimitExceeded):
       model_handler.run_inference([1], FakeModel())
 
+  def test_remote_model_handler_env_vars(self):
+    class ConcreteRemoteModelHandler(base.RemoteModelHandler):
+      def create_client(self):
+        client = FakeModel()
+        client.env_val = os.environ.get('REMOTE_TEST_VAR')
+        return client
+
+      def request(self, batch, model, inference_args=None):
+        return [(model.env_val, os.environ.get('REMOTE_TEST_VAR'))
+                for _ in batch]
+
+    handler = ConcreteRemoteModelHandler(
+        namespace='test_namespace', env_vars={'REMOTE_TEST_VAR': 'val1'})
+    self.assertEqual(handler._env_vars, {'REMOTE_TEST_VAR': 'val1'})
+
+    with unittest.mock.patch.dict(os.environ):
+      os.environ.pop('REMOTE_TEST_VAR', None)
+      with TestPipeline() as pipeline:
+        actual = pipeline | beam.Create([1, 2]) | base.RunInference(handler)
+        assert_that(actual, equal_to([('val1', 'val1'), ('val1', 'val1')]))
+
+    # Existing _env_vars on subclass should be preserved when env_vars is None,
+    # normalized to {} when None, and overridden when env_vars is explicitly set.
+    _unset = object()
+
+    class PresetEnvRemoteModelHandler(base.RemoteModelHandler):
+      def __init__(self, preset=_unset, **kwargs):
+        self._env_vars = {'PRESET': '1'} if preset is _unset else preset
+        super().__init__(namespace='test_namespace', **kwargs)
+
+      def create_client(self):
+        return FakeModel()
+
+      def request(self, batch, model, inference_args=None):
+        return []
+
+    self.assertEqual(PresetEnvRemoteModelHandler()._env_vars, {'PRESET': '1'})
+    self.assertEqual(PresetEnvRemoteModelHandler(env_vars={})._env_vars, {})
+    self.assertEqual(
+        PresetEnvRemoteModelHandler(env_vars={
+            'OVERRIDE': '2'
+        })._env_vars, {'OVERRIDE': '2'})
+    self.assertEqual(PresetEnvRemoteModelHandler(preset=None)._env_vars, {})
+
 
 class FakeModelHandlerForSizing(base.ModelHandler[int, int, FakeModel]):
   """A ModelHandler used to test element sizing behavior."""

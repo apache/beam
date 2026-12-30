@@ -215,6 +215,14 @@ class GreedyPCollectionFusers {
           .contains(candidate.getId())) {
         // Allow fusion across timer PCollections because they are a self loop.
         return true;
+      } else if (pipeline.breakBeforeStableInput()
+          && PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(
+              parDo.getTransform().getSpec().getUrn())
+          && payload.getRequiresStableInput()) {
+        // A ParDo that requires stable input starts a new stage, so that its input is the
+        // materialized output of the upstream stage rather than the output of transforms that may
+        // produce different elements when the stage is retried.
+        return false;
       } else if (payload.getStateSpecsCount() > 0 || payload.getTimerFamilySpecsCount() > 0) {
         // Inputs to a ParDo that uses State or Timers must be key-partitioned, and elements for
         // a key must execute serially. To avoid checking if the rest of the stage is
@@ -242,10 +250,13 @@ class GreedyPCollectionFusers {
     // Implicitly true if we are attempting to fuse against oneself. This case comes up for
     // PCollections representing timers since they create a self-loop in the graph.
     return parDo.equals(other)
-        // This is a convenience rather than a strict requirement. In general, a ParDo that consumes
-        // side inputs can be fused with other transforms in the same environment which are not
-        // upstream of any of the side inputs.
-        || (pipeline.getSideInputs(parDo).isEmpty()
+        // A ParDo that requires stable input gets a stage of its own, so that transforms
+        // consuming the same input are not delayed until the input is stable.
+        || (!(pipeline.breakBeforeStableInput() && requiresStableInput(parDo))
+            // This is a convenience rather than a strict requirement. In general, a ParDo that
+            // consumes side inputs can be fused with other transforms in the same environment which
+            // are not upstream of any of the side inputs.
+            && pipeline.getSideInputs(parDo).isEmpty()
             // We purposefully break fusion here to provide runners the opportunity to insert a
             // grouping operation to simplify implementing support for ParDo's that contain user
             // state.
@@ -261,6 +272,26 @@ class GreedyPCollectionFusers {
             // fashion for a single key.
             && pipeline.getTimers(parDo).isEmpty()
             && compatibleEnvironments(parDo, other, pipeline));
+  }
+
+  /**
+   * Returns true if the transform is a ParDo that requires stable input.
+   *
+   * <p>Only plain ParDos are considered. The expanded steps of a splittable ParDo carry a copy of
+   * the original payload, but runners such as portable Flink only enable stable input buffering for
+   * plain ParDos, so breaking fusion before those steps would add stages without effect.
+   */
+  static boolean requiresStableInput(PipelineNode.PTransformNode transform) {
+    if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(
+        transform.getTransform().getSpec().getUrn())) {
+      return false;
+    }
+    try {
+      return ParDoPayload.parseFrom(transform.getTransform().getSpec().getPayload())
+          .getRequiresStableInput();
+    } catch (InvalidProtocolBufferException e) {
+      throw new IllegalArgumentException(e);
+    }
   }
 
   /**

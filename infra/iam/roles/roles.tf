@@ -43,3 +43,10 @@ resource "google_project_iam_custom_role" "custom_roles" {
   permissions = each.value.permissions
   stage       = lookup(each.value, "stage", "GA")
 }
+
+output "role_names" {
+  description = "Map of custom role ID (filename stem) to full GCP role resource name."
+  value = {
+    for k, role in google_project_iam_custom_role.custom_roles : k => role.name
+  }
+}

@@ -19,7 +19,7 @@
 
 # Infrastructure rules enforcement
 
-This module is used to check that the infrastructure rules are being used and provides automated notifications for compliance violations.
+This module is used to check that the infrastructure rules are being followed and supports optional notifications for compliance violations.
 
 The enforcement tools support multiple notification methods:
 - **GitHub Issues**: Automatically create GitHub issues with detailed compliance reports
@@ -77,6 +77,7 @@ The `config.yml` file supports the following parameters for IAM policies:
 
 - `project_id`: GCP project ID to check (default: `apache-beam-testing`)
 - `users_file`: Path to the YAML file containing expected IAM policies (default: `../iam/users.yml`)
+- `excluded_users`: Optional list of email addresses excluded from `users.yml` compliance checks (for example, service accounts managed in dedicated Terraform files such as `../iam/runner_service_accounts.tf`)
 - `action`: Default action to perform (`check`, `announce`, `print`, or `generate`)
 - `logging`: Logging configuration (level and format)
 
@@ -87,7 +88,7 @@ When using the `announce` action, the following environment variables are requir
 - `GITHUB_TOKEN`: GitHub personal access token for creating issues
 - `GITHUB_REPOSITORY`: Repository in format `owner/repo` (default: `apache/beam`)
 - `SMTP_SERVER`: SMTP server for email notifications
-- `SMTP_PORT`: SMTP port (default: 587)
+- `SMTP_PORT`: SMTP port (`sending.py` uses `smtplib.SMTP_SSL`, so set an implicit-TLS port such as `465` rather than the `587` fallback)
 - `EMAIL_ADDRESS`: Email address for sending notifications
 - `EMAIL_PASSWORD`: Email password for authentication
 - `EMAIL_RECIPIENT`: Email address to receive notifications
@@ -128,18 +129,33 @@ The `print` action can be used for testing notification content without actually
 
 Command-line arguments take precedence over configuration file settings.
 
-## GitHub Actions Integration
+### Running Unit Tests
 
-The enforcement tools are integrated with GitHub Actions to provide automated compliance monitoring. The workflow is configured to run weekly and automatically create GitHub issues and send email notifications for any policy violations.
+Install dependencies and run the unit tests from `infra/enforcement`:
 
-### Workflow Configuration
+```bash
+pip install -r requirements.txt
+python -m unittest discover -p 'test_*.py'
+```
 
-The enforcement tool runs via `.github/workflows/beam_Infrastructure_PolicyEnforcer.yml` on a weekly schedule (Mondays at 09:00 UTC):
-- **IAM Policy Enforcement:** Validates user bindings against the defined policies.
+## Manual Execution
 
-**Note**:
-- **Manual trigger**: The workflow can also be triggered manually via `workflow_dispatch`.
-- **Actions**: It executes `iam.py` using the `announce` action on scheduled runs (defaulting to `print` on manual `workflow_dispatch`).
-- The email service is configured to use gmail.
-- The recipient email is set to `dev@beam.apache.org` for Apache Beam project notifications.
-- The `GITHUB_TOKEN` is automatically provided by GitHub Actions and doesn't need to be configured manually.
+The enforcement scripts are intended to be run manually by a project administrator with appropriate GCP IAM read permissions rather than from an automated GitHub Actions workflow. This avoids granting shared CI runners project-wide IAM policy read access (such as `resourcemanager.projects.getIamPolicy`), matching how `infra/iam/` Terraform applies are run manually.
+
+First, authenticate with `gcloud auth application-default login` (and run `gcloud auth application-default set-quota-project apache-beam-testing` if no default `gcloud` project is configured or your active project does not have `cloudresourcemanager.googleapis.com` enabled) and install dependencies from this directory:
+
+```bash
+cd infra/enforcement
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Then run a local check (read-only) or print a formatted report without creating GitHub issues or sending emails:
+
+```bash
+python iam.py --action check
+python iam.py --action print
+```
+
+To create/update GitHub issues and send email alerts using `--action announce`, export `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `SMTP_SERVER`, `SMTP_PORT`, `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, and `EMAIL_RECIPIENT`. Note that `sending.py` connects with `smtplib.SMTP_SSL` (implicit TLS), so explicitly set `SMTP_PORT=465` (e.g., for `smtp.gmail.com`) rather than relying on the `587` default, and note that `config.yml` defaults `action` to `check` (still pass `--action` explicitly to be sure).

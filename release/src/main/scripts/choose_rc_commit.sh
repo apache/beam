@@ -143,6 +143,10 @@ fi
   if [[ "$PUSH_TAG" == yes ]] ; then
     git push --follow-tags origin "sdks/$RC_TAG"
     git push --follow-tags origin "$RC_TAG"
+    echo ""
+    echo "Next step: trigger Python wheel builds from master for ${RC_TAG}:"
+    echo "  gh workflow run build_wheels.yml --repo apache/beam --ref master -f RC_TAG=${RC_TAG}"
+    echo "  (or run 'Build python source distribution and wheels' from the 'master' branch in GitHub Actions with RC_TAG=${RC_TAG})"
   else 
     echo "Not pushing tag $RC_TAG. You can push it manually or run with --push-tag."
   fi
