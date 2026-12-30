@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/apache/beam/sdks/v2/go/pkg/beam"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/util/reflectx"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/io/xlang/debeziumio"
 	_ "github.com/apache/beam/sdks/v2/go/pkg/beam/runners/dataflow"
 	_ "github.com/apache/beam/sdks/v2/go/pkg/beam/runners/flink"
@@ -85,6 +86,30 @@ func TestDebeziumIO_BasicRead(t *testing.T) {
 	}
 	read := ReadPipeline(expansionAddr, username, password, dbname, host, port, debeziumio.PostgreSQL, 1, connectionProperties)
 	ptest.RunAndValidate(t, read)
+}
+
+// TestDebeziumIO_ExpandAllConnectors tests that the expansion service accepts every connector name.
+func TestDebeziumIO_ExpandAllConnectors(t *testing.T) {
+	integration.CheckFilters(t)
+	checkFlags(t)
+
+	for _, c := range []debeziumio.DriverClassName{
+		debeziumio.MySQL,
+		debeziumio.PostgreSQL,
+		debeziumio.SQLServer,
+		debeziumio.Oracle,
+		debeziumio.DB2,
+	} {
+		t.Run(string(c), func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("expansion failed: %v", r)
+				}
+			}()
+			_, s := beam.NewPipelineWithRoot()
+			debeziumio.Read(s, "user", "password", "localhost", "1234", c, reflectx.String, debeziumio.ExpansionAddr(expansionAddr))
+		})
+	}
 }
 
 func TestMain(m *testing.M) {
