@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/apache/beam/sdks/v2/go/container/tools"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam"
@@ -29,6 +30,8 @@ import (
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/log"
 	jobpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/jobmanagement_v1"
 	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/util/grpcx"
+	"google.golang.org/grpc"
 )
 
 // JobOptions capture the various options for submitting jobs
@@ -50,6 +53,33 @@ type JobOptions struct {
 
 	// Loopback indicates this job is running in loopback mode and will reconnect to the local process.
 	Loopback bool
+
+	// Dial, if set, opens connections to the job service and artifact
+	// staging endpoint. Execute does not close what Dial returns; the
+	// caller owns the connection. Dial is invoked once per endpoint
+	// (job and artifact may differ). Returning a new connection each
+	// call leaks those connections. If nil, Execute uses grpcx.Dial
+	// and closes the connection when done.
+	Dial DialFunc
+}
+
+// DialFunc opens a gRPC connection to a job or artifact endpoint.
+type DialFunc func(ctx context.Context, endpoint string, timeout time.Duration) (*grpc.ClientConn, error)
+
+func dialEndpoint(ctx context.Context, endpoint string, timeout time.Duration, dial DialFunc) (*grpc.ClientConn, func(), error) {
+	noop := func() {}
+	if dial == nil {
+		cc, err := grpcx.Dial(ctx, endpoint, timeout)
+		if err != nil {
+			return nil, noop, err
+		}
+		return cc, func() { _ = cc.Close() }, nil
+	}
+	cc, err := dial(ctx, endpoint, timeout)
+	if err != nil {
+		return nil, noop, err
+	}
+	return cc, noop, nil
 }
 
 // Prepare prepares a job to the given job service. It returns the preparation id
