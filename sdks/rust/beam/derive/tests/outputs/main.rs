@@ -132,6 +132,7 @@ impl stub::coders::DefaultCoder for u64 {}
 #[beam(crate = "crate::stub")]
 enum Split<T> {
     Main(u64),
+    #[output(id = "custom_type")]
     Type(T),
 }
 
@@ -142,18 +143,25 @@ fn generated_collections_implements_debug_without_element_debug_bound() {
         declared: &mut declared,
     };
     let collections: SplitPCollections<Opaque> = Split::<Opaque>::declare(&mut declarer);
-    assert_eq!(declared, vec![String::from("main"), String::from("type")]);
+    assert_eq!(
+        declared,
+        vec![String::from("main"), String::from("custom_type")]
+    );
 
     let formatted = format!("{collections:?}");
     assert_eq!(
         formatted,
-        "SplitPCollections { main: PCollection { id: \"main\" }, type: PCollection { id: \"type\" } }"
+        "SplitPCollections { main: PCollection { id: \"main\" }, type: PCollection { id: \"custom_type\" } }"
     );
 
     let _pipeline = collections.pipeline();
     let ids = collections.pcollection_ids();
     assert_eq!(ids.get("main").map(String::as_str), Some("main"));
-    assert_eq!(ids.get("type").map(String::as_str), Some("type"));
+    assert_eq!(
+        ids.get("custom_type").map(String::as_str),
+        Some("custom_type")
+    );
+    assert_eq!(ids.get("type"), None);
 
     let mut pushed = Vec::new();
     Split::<Opaque>::Main(1)
@@ -168,6 +176,9 @@ fn generated_collections_implements_debug_without_element_debug_bound() {
         .unwrap();
     assert_eq!(
         pushed,
-        vec![Some(String::from("main")), Some(String::from("type"))]
+        vec![
+            Some(String::from("main")),
+            Some(String::from("custom_type"))
+        ]
     );
 }

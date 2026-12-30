@@ -166,7 +166,7 @@ pub(crate) fn expand_outputs(input: &DeriveInput) -> syn::Result<TokenStream2> {
         let (variant, tag) = (&o.variant, o.tag());
         quote!(Self::#variant(value) => emitter.push(::core::option::Option::Some(#tag), value))
     });
-    let struct_doc = format!("The outputs of a transform that emits [`{unraw_name}`].");
+    let struct_doc = format!("The outputs of a transform that emits [`{name}`].");
     Ok(quote! {
         #[doc = #struct_doc]
         #vis struct #collections #impl_generics #where_clause {
