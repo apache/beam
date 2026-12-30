@@ -495,3 +495,97 @@ fn row_builder_checks_logical_field_representation_and_nullability() {
         Err(type_mismatch("strict", "INT64", "INT32"))
     );
 }
+
+#[test]
+fn row_builder_checks_container_backed_logical_fields() {
+    let inner = Arc::new(Schema::builder().field("x", FieldType::int32()).build());
+    let row_logical = FieldType::logical(
+        "beam:logical_type:row_wrapper:v1",
+        Vec::new(),
+        FieldType::row(Arc::clone(&inner)),
+    )
+    .with_nullable(true);
+    let valid_inner = Row::builder(Arc::clone(&inner))
+        .with_value(5i32)
+        .build()
+        .expect("inner row");
+    let built_row = build_single(
+        "wrapped",
+        row_logical.clone(),
+        Some(FieldValue::Row(valid_inner.clone())),
+    )
+    .expect("row-backed logical field builds");
+    assert_eq!(built_row.get_row("wrapped"), Ok(Some(&valid_inner)));
+    assert_eq!(
+        build_single("wrapped", row_logical.clone(), None)
+            .expect("nullable row-backed logical builds")
+            .get_row("wrapped"),
+        Ok(None)
+    );
+    let wrong_schema = Arc::new(Schema::builder().field("y", FieldType::int64()).build());
+    let wrong_inner = Row::builder(wrong_schema)
+        .with_value(1i64)
+        .build()
+        .expect("other row");
+    assert_eq!(
+        build_single("wrapped", row_logical, Some(FieldValue::Row(wrong_inner))),
+        Err(type_mismatch(
+            "wrapped",
+            &format!("{}?", FieldType::row(inner)),
+            "ROW",
+        ))
+    );
+
+    // Outer logical nullability must not leak into non-nullable inner array or map elements.
+    let array_logical = FieldType::logical(
+        "beam:logical_type:ints:v1",
+        Vec::new(),
+        FieldType::array(FieldType::int32()),
+    )
+    .with_nullable(true);
+    let built_array = build_single(
+        "nums",
+        array_logical.clone(),
+        Some(FieldValue::Array(vec![Some(FieldValue::Int32(4))])),
+    )
+    .expect("array-backed logical field builds");
+    assert_eq!(
+        built_array.get_array("nums"),
+        Ok(Some(&[Some(FieldValue::Int32(4))][..]))
+    );
+    assert_eq!(
+        build_single(
+            "nums",
+            array_logical.clone(),
+            Some(FieldValue::Array(vec![None])),
+        ),
+        Err(unexpected_null("INT32 (field 'nums')"))
+    );
+    assert_eq!(
+        build_single("nums", array_logical, Some(FieldValue::Int32(1))),
+        Err(type_mismatch("nums", "ARRAY<INT32>?", "INT32"))
+    );
+
+    let map_logical = FieldType::logical(
+        "beam:logical_type:counts:v1",
+        Vec::new(),
+        FieldType::map(FieldType::string(), FieldType::int64()),
+    )
+    .with_nullable(true);
+    let valid_entry = (FieldValue::from("k"), Some(FieldValue::Int64(2)));
+    let built_map = build_single(
+        "kv",
+        map_logical.clone(),
+        Some(FieldValue::Map(vec![valid_entry.clone()])),
+    )
+    .expect("map-backed logical field builds");
+    assert_eq!(built_map.get_map("kv"), Ok(Some(&[valid_entry][..])));
+    assert_eq!(
+        build_single(
+            "kv",
+            map_logical,
+            Some(FieldValue::Map(vec![(FieldValue::from("k"), None)])),
+        ),
+        Err(unexpected_null("INT64 (field 'kv')"))
+    );
+}
