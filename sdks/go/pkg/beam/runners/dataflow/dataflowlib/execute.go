@@ -142,6 +142,9 @@ func Execute(ctx context.Context, raw *pipepb.Pipeline, opts *JobOptions, worker
 
 	// (4) Wait for completion.
 	err = WaitForCompletion(ctx, client, opts.Project, opts.Region, upd.Id)
+	if err != nil && ctx.Err() != nil {
+		return presult, err
+	}
 
 	res, presultErr := newDataflowPipelineResult(ctx, client, raw, opts.Project, opts.Region, upd.Id)
 	if presultErr != nil {
