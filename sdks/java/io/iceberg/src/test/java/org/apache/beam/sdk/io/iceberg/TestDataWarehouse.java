@@ -52,7 +52,6 @@ import org.apache.iceberg.deletes.BaseDVFileWriter;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
-import org.apache.iceberg.encryption.EncryptedFiles;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.io.FileAppender;
@@ -259,12 +258,12 @@ public class TestDataWarehouse extends ExternalResource {
   /** Writes a position delete file that deletes {@code positions} of {@code dataFile}. */
   public DeleteFile writePositionDeletes(
       Table table, String filename, DataFile dataFile, long... positions) throws IOException {
+    String path = table.locationProvider().newDataLocation(filename);
     PositionDeleteWriter<Record> writer =
         new GenericFileWriterFactory.Builder(table)
             .build()
             .newPositionDeleteWriter(
-                EncryptedFiles.plainAsEncryptedOutput(
-                    table.io().newOutputFile(table.locationProvider().newDataLocation(filename))),
+                table.encryption().encrypt(table.io().newOutputFile(path)),
                 table.specs().get(dataFile.specId()),
                 dataFile.partition());
     try (PositionDeleteWriter<Record> closing = writer) {
