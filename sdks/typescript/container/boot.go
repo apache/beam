@@ -84,6 +84,8 @@ func main() {
 	logger := &tools.Logger{Endpoint: *loggingEndpoint}
 	logger.Printf(ctx, "Initializing typescript harness: %v", strings.Join(os.Args, " "))
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	// (1) Obtain the pipeline options
 
 	options, err := tools.ProtoToJSON(info.GetPipelineOptions())

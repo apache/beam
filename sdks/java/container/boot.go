@@ -139,6 +139,8 @@ func main() {
 		os.Setenv("STATUS_API_SERVICE_DESCRIPTOR", info.GetStatusEndpoint().String())
 	}
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	const jarsDir = "/opt/apache/beam/jars"
 	const javaHarnessJar = "beam-sdks-java-harness.jar"
 	defaultLoggingJars := []string{

@@ -165,6 +165,8 @@ func launchSDKProcess() error {
 	logger := &tools.Logger{Endpoint: *loggingEndpoint}
 	logger.Printf(ctx, "Initializing python harness: %v", strings.Join(os.Args, " "))
 
+	tools.ConfigureGPUEnvironment(ctx, logger)
+
 	// (1) Obtain the pipeline options
 
 	po := tools.ParseOptionsFromProto(info.GetPipelineOptions(), "")
