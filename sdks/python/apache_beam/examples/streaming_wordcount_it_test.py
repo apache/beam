@@ -40,7 +40,12 @@ INPUT_SUB = 'wc_subscription_input'
 OUTPUT_SUB = 'wc_subscription_output'
 
 DEFAULT_INPUT_NUMBERS = 500
-WAIT_UNTIL_FINISH_DURATION = 20 * 60 * 1000  # in milliseconds
+# The streaming job never finishes by itself, so the runner waits only this
+# long before it runs the checks. The Pub/Sub check then pulls until all
+# expected counts have arrived, or PUBSUB_TIMEOUT_SECS have passed, so the test
+# ends as soon as the output is complete.
+WAIT_UNTIL_FINISH_DURATION = 60 * 1000  # in milliseconds
+PUBSUB_TIMEOUT_SECS = 10 * 60
 
 
 class StreamingWordCountIT(unittest.TestCase):
@@ -103,7 +108,10 @@ class StreamingWordCountIT(unittest.TestCase):
     # Set extra options to the pipeline for test purpose
     state_verifier = PipelineStateMatcher(PipelineState.RUNNING)
     pubsub_msg_verifier = PubSubMessageMatcher(
-        self.project, self.output_sub.name, expected_msg, timeout=600)
+        self.project,
+        self.output_sub.name,
+        expected_msg,
+        timeout=PUBSUB_TIMEOUT_SECS)
     extra_opts = {
         'input_subscription': self.input_sub.name,
         'output_topic': self.output_topic.name,

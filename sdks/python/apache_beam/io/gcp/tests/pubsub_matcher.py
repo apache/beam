@@ -31,8 +31,10 @@ __all__ = ['PubSubMessageMatcher']
 
 # Protect against environments where pubsub library is not available.
 try:
+  from google.api_core import exceptions as gexc
   from google.cloud import pubsub
 except ImportError:
+  gexc = None
   pubsub = None
 
 DEFAULT_TIMEOUT = 5 * 60
@@ -128,10 +130,14 @@ class PubSubMessageMatcher(BaseMatcher):
     sub_client = pubsub.SubscriberClient()
     start_time = time.time()
     while time.time() - start_time <= timeout:
-      response = sub_client.pull(
-          subscription=self.sub_name,
-          max_messages=self.max_messages_in_one_pull,
-          timeout=self.pull_timeout)
+      try:
+        response = sub_client.pull(
+            subscription=self.sub_name,
+            max_messages=self.max_messages_in_one_pull,
+            timeout=self.pull_timeout)
+      except gexc.DeadlineExceeded:
+        # No message arrived within pull_timeout: pull again.
+        continue
       for rm in response.received_messages:
         msg = PubsubMessage._from_message(rm.message)
         full_message = (
