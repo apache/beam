@@ -40,4 +40,4 @@ excluded_users:
 #   - announce: Create/update GitHub issue and send email if compliance violations are found
 #   - print: Print announcement details for testing purposes
 #   - generate: Generate new compliance file based on current IAM policy
-action: announce
+action: check

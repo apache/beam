@@ -19,7 +19,7 @@
 
 # Infrastructure rules enforcement
 
-This module is used to check that the infrastructure rules are being used and provides automated notifications for compliance violations.
+This module is used to check that the infrastructure rules are being followed and supports optional notifications for compliance violations.
 
 The enforcement tools support multiple notification methods:
 - **GitHub Issues**: Automatically create GitHub issues with detailed compliance reports
@@ -88,7 +88,7 @@ When using the `announce` action, the following environment variables are requir
 - `GITHUB_TOKEN`: GitHub personal access token for creating issues
 - `GITHUB_REPOSITORY`: Repository in format `owner/repo` (default: `apache/beam`)
 - `SMTP_SERVER`: SMTP server for email notifications
-- `SMTP_PORT`: SMTP port (default: 587)
+- `SMTP_PORT`: SMTP port (`sending.py` uses `smtplib.SMTP_SSL`, so set an implicit-TLS port such as `465` rather than the `587` fallback)
 - `EMAIL_ADDRESS`: Email address for sending notifications
 - `EMAIL_PASSWORD`: Email password for authentication
 - `EMAIL_RECIPIENT`: Email address to receive notifications
@@ -138,18 +138,24 @@ pip install -r requirements.txt
 python -m unittest discover -p 'test_*.py'
 ```
 
-## GitHub Actions Integration
+## Manual Execution
 
-The enforcement tools are integrated with GitHub Actions to provide automated compliance monitoring. The workflow is configured to run weekly and automatically create GitHub issues and send email notifications for any policy violations.
+The enforcement scripts are intended to be run manually by a project administrator with appropriate GCP IAM read permissions rather than from an automated GitHub Actions workflow. This avoids granting shared CI runners project-wide IAM policy read access (such as `resourcemanager.projects.getIamPolicy`), matching how `infra/iam/` Terraform applies are run manually.
 
-### Workflow Configuration
+First, authenticate with `gcloud auth application-default login` (and run `gcloud auth application-default set-quota-project apache-beam-testing` if no default `gcloud` project is configured or your active project does not have `cloudresourcemanager.googleapis.com` enabled) and install dependencies from this directory:
 
-The enforcement tool runs via `.github/workflows/beam_Infrastructure_PolicyEnforcer.yml` on a weekly schedule (Mondays at 09:00 UTC):
-- **IAM Policy Enforcement:** Validates user bindings against the defined policies.
+```bash
+cd infra/enforcement
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-**Note**:
-- **Manual trigger**: The workflow can also be triggered manually via `workflow_dispatch`.
-- **Actions**: It executes `iam.py` using the `announce` action on scheduled runs (defaulting to `print` on manual `workflow_dispatch`).
-- The email service is configured to use gmail.
-- The recipient email is set to `dev@beam.apache.org` for Apache Beam project notifications.
-- The `GITHUB_TOKEN` is automatically provided by GitHub Actions and doesn't need to be configured manually.
+Then run a local check (read-only) or print a formatted report without creating GitHub issues or sending emails:
+
+```bash
+python iam.py --action check
+python iam.py --action print
+```
+
+To create/update GitHub issues and send email alerts using `--action announce`, export `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `SMTP_SERVER`, `SMTP_PORT`, `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, and `EMAIL_RECIPIENT`. Note that `sending.py` connects with `smtplib.SMTP_SSL` (implicit TLS), so explicitly set `SMTP_PORT=465` (e.g., for `smtp.gmail.com`) rather than relying on the `587` default, and note that `config.yml` defaults `action` to `check` (still pass `--action` explicitly to be sure).
