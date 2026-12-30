@@ -70,7 +70,10 @@ locals {
     "roles/alloydb.client",
     "roles/automlrecommendations.editor",
     "roles/biglake.editor",
-    "roles/bigquery.dataEditor",
+    # Uses dataOwner (rather than dataEditor) for bigquery.datasets.delete so
+    # beam_CleanUpGCPResources.yml (stale_bq_datasets_cleaner.sh) can clean up
+    # Dataflow worker-created and legacy temporary BigQuery datasets.
+    "roles/bigquery.dataOwner",
     "roles/bigquery.readSessionUser",
     "roles/bigquery.user",
     "roles/bigtable.admin",
