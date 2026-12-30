@@ -137,7 +137,9 @@ resource "google_tags_location_tag_binding" "no_access_buckets" {
 resource "google_tags_location_tag_binding" "no_access_gke_clusters" {
   for_each = local.no_access_gke_clusters
 
-  parent    = "//container.googleapis.com/projects/${data.google_project.current.number}/locations/${each.value}/clusters/${each.key}"
+  # GCP canonicalizes GKE cluster tag-binding parents using the project ID
+  # (rather than project number); using var.project_id avoids a ForceNew permadiff.
+  parent    = "//container.googleapis.com/projects/${var.project_id}/locations/${each.value}/clusters/${each.key}"
   location  = each.value
   tag_value = google_tags_tag_value.no_access.id
 }
