@@ -183,7 +183,7 @@ abstract class PrismExecutor {
   private void registerOnExit(Process started) {
     started
         .onExit()
-        .whenComplete(
+        .whenCompleteAsync(
             (ignoredProcess, ignoredError) -> {
               try {
                 runOnStopOnce();

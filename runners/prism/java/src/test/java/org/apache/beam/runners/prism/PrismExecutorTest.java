@@ -147,10 +147,12 @@ public class PrismExecutorTest {
                   onStopCompleted.set(true);
                 })
             .build();
+    CountDownLatch stopStarted = new CountDownLatch(1);
     CountDownLatch stopReturned = new CountDownLatch(1);
     Thread stopper =
         new Thread(
             () -> {
+              stopStarted.countDown();
               executor.stop();
               stopReturned.countDown();
             });
@@ -158,6 +160,7 @@ public class PrismExecutorTest {
       executor.execute();
       assertThat(enteredOnStop.await(5, TimeUnit.SECONDS)).isTrue();
       stopper.start();
+      assertThat(stopStarted.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(stopReturned.await(150, TimeUnit.MILLISECONDS)).isFalse();
       assertThat(onStopCompleted.get()).isFalse();
 
