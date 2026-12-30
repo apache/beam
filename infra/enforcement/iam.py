@@ -21,12 +21,26 @@ import sys
 import yaml
 from google.api_core import exceptions
 from google.cloud import resourcemanager_v3
-from typing import Optional, List, Dict
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
 from sending import SendingClient
-from datetime import datetime, timezone
 
 CONFIG_FILE = "config.yml"
 IAC_DRIFT_IAM_USER = "IAC_DRIFT_IAM_USER"
+
+
+def _normalize_excluded_users(excluded_users: Optional[Iterable[str]]) -> Set[str]:
+    if excluded_users is None:
+        return set()
+    if isinstance(excluded_users, (str, bytes, Mapping)):
+        raise TypeError("'excluded_users' must be an iterable of email strings, not a string or mapping.")
+    normalized: Set[str] = set()
+    for email in excluded_users:
+        if not isinstance(email, str) or not email.strip() or ":" in email:
+            raise ValueError(
+                "'excluded_users' must contain non-empty email strings without IAM member prefixes."
+            )
+        normalized.add(email.strip().lower())
+    return normalized
 
 class IAMPolicyComplianceChecker:
 
@@ -34,16 +48,26 @@ class IAMPolicyComplianceChecker:
         """
         Returns True if the email is not a service account, or if it is a service account and the email contains the project_id.
         """
-        if email and email.endswith('.gserviceaccount.com'):
-            return self.project_id in email
+        if email:
+            normalized = email.strip().lower()
+            if normalized.endswith('.gserviceaccount.com'):
+                return self.project_id.lower() in normalized
         return True
 
-    def __init__(self, project_id: str, users_file: str, logger: logging.Logger, sending_client: Optional[SendingClient] = None):
+    def __init__(
+        self,
+        project_id: str,
+        users_file: str,
+        logger: logging.Logger,
+        sending_client: Optional[SendingClient] = None,
+        excluded_users: Optional[Iterable[str]] = None,
+    ):
         self.project_id = project_id
         self.users_file = users_file
         self.client = resourcemanager_v3.ProjectsClient()
         self.logger = logger
         self.sending_client = sending_client
+        self.excluded_users = _normalize_excluded_users(excluded_users)
 
     def _parse_member(self, member: str) -> tuple[str, Optional[str], str]:
         """Parses an IAM member string to extract type, email, and a derived username.
@@ -112,6 +136,9 @@ class IAMPolicyComplianceChecker:
                     if member_type == "unknown":
                         self.logger.warning(f"Skipping member {member_str} with no email address")
                         continue  # Skip if no email address is found, probably a malformed member
+                    if email_address and email_address.strip().lower() in self.excluded_users:
+                        self.logger.debug(f"Skipping excluded member: {email_address}")
+                        continue
                     members_data[member_str] = {
                         "username": username,
                         "email": email_address,
@@ -221,6 +248,12 @@ class IAMPolicyComplianceChecker:
         all_emails = set(current_users.keys()) | set(existing_users.keys())
 
         for email in sorted(list(all_emails)):
+            if email and email.strip().lower() in self.excluded_users:
+                differences.append(
+                    f"User '{email}' is listed in excluded_users and must not also be defined in {self.users_file}."
+                )
+                continue
+
             current_user = current_users.get(email)
             existing_user = existing_users.get(email)
 
@@ -341,7 +374,7 @@ class IAMPolicyComplianceChecker:
             self.logger.info("No existing IAM policy found.")
             diff = ["No existing policy found"]
 
-        if not diff or (len(diff) == 1 and "No existing policy found" not in diff[0]):
+        if not diff:
             self.logger.info("No compliance issues found, no changes will be made.")
             return
 
@@ -351,7 +384,7 @@ class IAMPolicyComplianceChecker:
         self._to_yaml_file(current_policy, self.users_file, header_info)
         self.logger.info(f"Generated new compliance file: {self.users_file}")
 
-def config_process() -> Dict[str, str]:
+def config_process() -> Dict[str, Any]:
     with open(CONFIG_FILE, "r") as file:
         config = yaml.safe_load(file)
 
@@ -364,6 +397,13 @@ def config_process() -> Dict[str, str]:
     config_res["logging_level"] = config.get("logging", {}).get("level", "INFO")
     config_res["logging_format"] = config.get("logging", {}).get("format", "[%(asctime)s] %(levelname)s: %(message)s")
     config_res["users_file"] = config.get("users_file", "../iam/users.yml")
+    excluded_users = config.get("excluded_users")
+    if excluded_users is None:
+        excluded_users = []
+    if not isinstance(excluded_users, list):
+        raise ValueError("'excluded_users' must be a list of non-empty email strings without IAM member prefixes.")
+    _normalize_excluded_users(excluded_users)
+    config_res["excluded_users"] = excluded_users
     config_res["action"] = config.get("action", "check")
 
     # SendingClient configuration
@@ -419,7 +459,13 @@ def main():
             return 1
 
     logger.info(f"Starting IAM policy compliance check with action: {action}")
-    iam_checker = IAMPolicyComplianceChecker(config["project_id"], config["users_file"], logger, sending_client)
+    iam_checker = IAMPolicyComplianceChecker(
+        config["project_id"],
+        config["users_file"],
+        logger,
+        sending_client,
+        excluded_users=config["excluded_users"],
+    )
 
     try:
         if action == "check":

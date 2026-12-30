@@ -22,6 +22,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -392,6 +393,25 @@ class TextEmbeddingHandlerTest(unittest.TestCase):
     self.assertFalse(text_handler.share_model_across_processes())
     text_handler._underlying.share_model_across_processes = lambda: True
     self.assertTrue(text_handler.share_model_across_processes())
+
+  def test_set_environment_vars_delegates_to_underlying_handler(self):
+    manager_with_env = FakeEmbeddingsManager(columns=['x'])
+    manager_with_env.get_model_handler = (
+        lambda: FakeModelHandler(env_vars={'EMBEDDING_TEST_ENV': 'value1'}))
+    text_handler = base._TextEmbeddingHandler(
+        embeddings_manager=manager_with_env)
+    self.assertEqual(text_handler._env_vars, {'EMBEDDING_TEST_ENV': 'value1'})
+
+    with unittest.mock.patch.dict(os.environ):
+      os.environ.pop('EMBEDDING_TEST_ENV', None)
+      text_handler.set_environment_vars()
+      self.assertEqual(os.environ.get('EMBEDDING_TEST_ENV'), 'value1')
+
+    called = []
+    text_handler._underlying.set_environment_vars = (
+        lambda: called.append(True))
+    text_handler.set_environment_vars()
+    self.assertEqual(called, [True])
 
   def test_handler_with_incompatible_datatype(self):
     text_handler = base._TextEmbeddingHandler(

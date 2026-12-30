@@ -42,6 +42,7 @@ import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
+import org.apache.beam.sdk.values.TupleTag;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -85,6 +86,8 @@ class CommitRewriteFn extends DoFn<KV<KV<String, String>, Iterable<RewriteResult
           .addInt64Field("rewritten_bytes_count")
           .addInt64Field("removed_delete_files_count")
           .build();
+
+  static final TupleTag<Row> OUTPUT = new TupleTag<>();
 
   private static final String ANOTHER_ATTEMPT =
       " Another planning attempt of this job may have landed the rewrite, which a snapshot"

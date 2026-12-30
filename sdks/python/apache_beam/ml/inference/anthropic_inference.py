@@ -266,11 +266,12 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
       max_batch_weight: optional. the maximum total weight of a batch.
       element_size_fn: optional. a function that returns the size
         (weight) of an element.
+      **kwargs: optional arguments passed to RemoteModelHandler (e.g.
+        num_retries, throttle_delay_secs, rate_limiter, env_vars).
     """
     _validate_batching_args(
         max_batch_weight=max_batch_weight, element_size_fn=element_size_fn)
     self._batching_kwargs = {}
-    self._env_vars = kwargs.get('env_vars', {})
     if min_batch_size is not None:
       self._batching_kwargs["min_batch_size"] = min_batch_size
     # With element_size_fn and no max_batch_weight, BatchElements counts

@@ -32,6 +32,10 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Types;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.io.ByteOrderValues;
+import org.locationtech.jts.io.WKBWriter;
 
 public class TestFixtures {
   /**
@@ -172,5 +176,11 @@ public class TestFixtures {
 
   public static Record createRecord(org.apache.iceberg.Schema schema, Map<String, Object> values) {
     return org.apache.iceberg.data.GenericRecord.create(schema).copy(values);
+  }
+
+  /** {@code POINT (x y)} in little-endian ISO WKB. */
+  public static byte[] wkbPoint(double x, double y) {
+    return new WKBWriter(2, ByteOrderValues.LITTLE_ENDIAN)
+        .write(new GeometryFactory().createPoint(new Coordinate(x, y)));
   }
 }

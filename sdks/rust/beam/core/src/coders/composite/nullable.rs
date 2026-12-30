@@ -29,13 +29,13 @@ use crate::coders::traits::{
 };
 
 fn decode_nullable<T>(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     decode_some: impl FnOnce(&mut &[u8]) -> Result<T, CoderError>,
 ) -> Result<Option<T>, CoderError> {
-    let [tag] = read_array(reader)?;
+    let [tag] = read_array(input)?;
     match tag {
         0x00 => Ok(None),
-        0x01 => decode_some(reader).map(Some),
+        0x01 => decode_some(input).map(Some),
         other => Err(CoderError::Format(format!("Invalid nullable tag: {other}"))),
     }
 }
@@ -81,20 +81,20 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<Option<T>> for NullableCoder<T
     fn encode(
         &self,
         value: &Option<T>,
-        writer: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         context: Context,
     ) -> Result<(), CoderError> {
         match value {
-            None => Ok(writer.write_all(&[0x00])?),
+            None => Ok(output.write_all(&[0x00])?),
             Some(inner) => {
-                writer.write_all(&[0x01])?;
-                self.inner.encode(inner, writer, context)
+                output.write_all(&[0x01])?;
+                self.inner.encode(inner, output, context)
             }
         }
     }
 
-    fn decode(&self, reader: &mut &[u8], context: Context) -> Result<Option<T>, CoderError> {
-        decode_nullable(reader, |r| self.inner.decode(r, context))
+    fn decode(&self, input: &mut &[u8], context: Context) -> Result<Option<T>, CoderError> {
+        decode_nullable(input, |i| self.inner.decode(i, context))
     }
 }
 
@@ -106,30 +106,30 @@ impl<T: DefaultCoder> DefaultCoder for Option<T> {
         NullableCoder::new(T::coder())
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
         match self {
-            None => Ok(writer.write_all(&[0x00])?),
+            None => Ok(output.write_all(&[0x00])?),
             Some(inner) => {
-                writer.write_all(&[0x01])?;
-                inner.encode_element(writer)
+                output.write_all(&[0x01])?;
+                inner.encode_element(output)
             }
         }
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        decode_nullable(reader, T::skip_nested).map(|_| ())
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        decode_nullable(input, T::skip_nested).map(|_| ())
     }
 
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
-        decode_nullable(reader, |r| T::decode_in_context(r, context, decode_cx))
+        decode_nullable(input, |i| T::decode_in_context(i, context, decode_cx))
     }
 
     fn resolve_field_map(
