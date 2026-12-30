@@ -20,6 +20,7 @@ package org.apache.beam.runners.prism;
 import java.io.IOException;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.metrics.MetricResults;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 
 /**
@@ -57,10 +58,14 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State cancel() throws IOException {
+    Throwable primary = null;
     try {
       return delegate.cancel();
+    } catch (IOException | RuntimeException | Error t) {
+      primary = t;
+      throw t;
     } finally {
-      this.cleanup.run();
+      runCleanup(primary);
     }
   }
 
@@ -71,10 +76,14 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State waitUntilFinish(Duration duration) {
+    Throwable primary = null;
     try {
       return delegate.waitUntilFinish(duration);
+    } catch (RuntimeException | Error t) {
+      primary = t;
+      throw t;
     } finally {
-      this.cleanup.run();
+      runCleanup(primary);
     }
   }
 
@@ -85,10 +94,26 @@ class PrismPipelineResult implements PipelineResult {
    */
   @Override
   public State waitUntilFinish() {
+    Throwable primary = null;
     try {
       return delegate.waitUntilFinish();
+    } catch (RuntimeException | Error t) {
+      primary = t;
+      throw t;
     } finally {
+      runCleanup(primary);
+    }
+  }
+
+  private void runCleanup(@Nullable Throwable primary) {
+    try {
       this.cleanup.run();
+    } catch (RuntimeException | Error cleanupError) {
+      if (primary != null) {
+        primary.addSuppressed(cleanupError);
+      } else {
+        throw cleanupError;
+      }
     }
   }
 

@@ -210,13 +210,20 @@ public class PrismRunnerTest {
               throw new RuntimeException("delegate boom");
             });
 
-    RuntimeException thrown =
-        assertThrows(RuntimeException.class, () -> runner.run(failingPipeline));
-    assertThat(thrown).hasMessageThat().isEqualTo("delegate boom");
-    assertThat(startedExecutor.get()).isNotNull();
-    assertThat(startedExecutor.get().isAlive()).isFalse();
-    int port = Integer.parseInt(options.getJobEndpoint().substring("localhost:".length()));
-    assertThat(PrismRunner.isPortReserved(port)).isFalse();
+    try {
+      RuntimeException thrown =
+          assertThrows(RuntimeException.class, () -> runner.run(failingPipeline));
+      assertThat(thrown).hasMessageThat().isEqualTo("delegate boom");
+      assertThat(startedExecutor.get()).isNotNull();
+      assertThat(startedExecutor.get().isAlive()).isFalse();
+      int port = Integer.parseInt(options.getJobEndpoint().substring("localhost:".length()));
+      assertThat(PrismRunner.isPortReserved(port)).isFalse();
+    } finally {
+      PrismExecutor started = startedExecutor.get();
+      if (started != null) {
+        started.stop();
+      }
+    }
   }
 
   @Test
@@ -266,6 +273,39 @@ public class PrismRunnerTest {
     assertThrows(RuntimeException.class, () -> result.waitUntilFinish(Duration.standardSeconds(1)));
     assertThrows(IOException.class, result::cancel);
     assertThat(cleanups.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void prismPipelineResultPreservesDelegateExceptionWhenCleanupThrows() throws Exception {
+    PipelineResult delegate = mock(PipelineResult.class);
+    RuntimeException waitFailure = new RuntimeException("wait boom");
+    RuntimeException timedWaitFailure = new RuntimeException("timed wait boom");
+    IOException cancelFailure = new IOException("cancel boom");
+    when(delegate.waitUntilFinish()).thenThrow(waitFailure);
+    when(delegate.waitUntilFinish(Duration.standardSeconds(1))).thenThrow(timedWaitFailure);
+    when(delegate.cancel()).thenThrow(cancelFailure);
+
+    IllegalStateException cleanupFailure = new IllegalStateException("cleanup boom");
+    PrismPipelineResult result =
+        new PrismPipelineResult(
+            delegate,
+            () -> {
+              throw cleanupFailure;
+            });
+
+    RuntimeException thrownWait = assertThrows(RuntimeException.class, result::waitUntilFinish);
+    assertThat(thrownWait).isSameInstanceAs(waitFailure);
+    assertThat(Arrays.asList(thrownWait.getSuppressed())).containsExactly(cleanupFailure);
+
+    RuntimeException thrownTimedWait =
+        assertThrows(
+            RuntimeException.class, () -> result.waitUntilFinish(Duration.standardSeconds(1)));
+    assertThat(thrownTimedWait).isSameInstanceAs(timedWaitFailure);
+    assertThat(Arrays.asList(thrownTimedWait.getSuppressed())).containsExactly(cleanupFailure);
+
+    IOException thrownCancel = assertThrows(IOException.class, result::cancel);
+    assertThat(thrownCancel).isSameInstanceAs(cancelFailure);
+    assertThat(Arrays.asList(thrownCancel.getSuppressed())).containsExactly(cleanupFailure);
   }
 
   @Test

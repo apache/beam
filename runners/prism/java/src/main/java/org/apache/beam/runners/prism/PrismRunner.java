@@ -138,7 +138,6 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
       int port = reserveAvailablePort(reservationToken);
       Runnable releasePort = () -> RESERVED_PORTS.remove(port, reservationToken);
       String endpoint = "localhost:" + port;
-      boolean ready = false;
       PrismExecutor executor = null;
       try {
         prismPipelineOptions.setJobEndpoint(endpoint);
@@ -154,19 +153,22 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
                 .setOnStop(releasePort)
                 .build();
         executor.execute();
-        ready = waitForJobService(executor, port, endpoint);
-        if (ready) {
+        if (waitForJobService(executor, port, endpoint)) {
           return executor;
         }
-      } finally {
-        if (!ready) {
+      } catch (IOException | RuntimeException | Error t) {
+        try {
           if (executor != null) {
             executor.stop();
           } else {
             releasePort.run();
           }
+        } catch (Throwable cleanupError) {
+          t.addSuppressed(cleanupError);
         }
+        throw t;
       }
+      executor.stop();
       LOG.warn("Prism did not start its JobService at {} (attempt {})", endpoint, attempt);
     }
     throw new IOException(

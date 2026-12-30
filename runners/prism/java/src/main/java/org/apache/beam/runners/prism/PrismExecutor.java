@@ -71,7 +71,12 @@ abstract class PrismExecutor {
    */
   abstract List<String> getArguments();
 
-  /** Callback invoked once the Prism process exits or {@link #stop()} finishes cleanup. */
+  /**
+   * Callback invoked at most once after the Prism process exits (and before {@link #stop()} returns
+   * once the process is no longer alive), or during {@link #stop()} if no process was started. If
+   * {@link #stop()} is interrupted while the process is still alive, invocation is deferred until
+   * the process exits.
+   */
   abstract Runnable getOnStop();
 
   /** Stops the execution of the {@link Process}, created as a result of {@link #execute}. */

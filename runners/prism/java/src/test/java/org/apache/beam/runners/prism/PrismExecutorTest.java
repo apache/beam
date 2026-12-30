@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -116,6 +117,57 @@ public class PrismExecutorTest {
       assertThat(stopCalls.get()).isEqualTo(1);
     } finally {
       executor.stop();
+    }
+  }
+
+  @Test
+  public void stopBlocksUntilInFlightOnExitCallbackCompletes() throws Exception {
+    assumeTrue("requires a POSIX shell", Files.isExecutable(Path.of("/bin/sh")));
+    CountDownLatch enteredOnStop = new CountDownLatch(1);
+    CountDownLatch releaseOnStop = new CountDownLatch(1);
+    AtomicBoolean onStopCompleted = new AtomicBoolean(false);
+    AtomicInteger stopCalls = new AtomicInteger();
+    PrismExecutor executor =
+        PrismExecutor.builder()
+            .setCommand("/bin/sh")
+            .setArguments(Collections.singletonList("-c"))
+            .addArguments(Collections.singletonList("exit 0"))
+            .setOnStop(
+                () -> {
+                  stopCalls.incrementAndGet();
+                  enteredOnStop.countDown();
+                  try {
+                    if (!releaseOnStop.await(5, TimeUnit.SECONDS)) {
+                      throw new AssertionError("Timed out waiting to release onStop");
+                    }
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                  }
+                  onStopCompleted.set(true);
+                })
+            .build();
+    CountDownLatch stopReturned = new CountDownLatch(1);
+    Thread stopper =
+        new Thread(
+            () -> {
+              executor.stop();
+              stopReturned.countDown();
+            });
+    try {
+      executor.execute();
+      assertThat(enteredOnStop.await(5, TimeUnit.SECONDS)).isTrue();
+      stopper.start();
+      assertThat(stopReturned.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(onStopCompleted.get()).isFalse();
+
+      releaseOnStop.countDown();
+      assertThat(stopReturned.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(onStopCompleted.get()).isTrue();
+      assertThat(stopCalls.get()).isEqualTo(1);
+    } finally {
+      releaseOnStop.countDown();
+      stopper.join(5000L);
     }
   }
 
