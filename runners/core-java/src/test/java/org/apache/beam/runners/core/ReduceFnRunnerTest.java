@@ -2457,6 +2457,9 @@ public class ReduceFnRunnerTest {
 
     IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(10));
     Instant gcTime = window.maxTimestamp().plus(allowedLateness);
+    // Keep output watermark from auto-advancing so we specifically exercise the inputWM-only
+    // fallback branch in WatermarkHold.addElementHold.
+    tester.setAutoAdvanceOutputWatermark(false);
     tester.advanceInputWatermark(new Instant(15));
 
     ReduceFnRunner<String, Integer, Integer, IntervalWindow> runner = tester.createRunner();
