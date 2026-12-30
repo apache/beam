@@ -135,13 +135,23 @@ public class BeamSortRel extends Sort implements BeamRelNode {
       count = -1;
     } else {
       RexLiteral fetchLiteral = (RexLiteral) fetch;
-      count = ((BigDecimal) fetchLiteral.getValue()).intValue();
+      count = clampNonNegativeInt((BigDecimal) fetchLiteral.getValue());
     }
 
     if (offset != null) {
       RexLiteral offsetLiteral = (RexLiteral) offset;
-      startIndex = ((BigDecimal) offsetLiteral.getValue()).intValue();
+      startIndex = clampNonNegativeInt((BigDecimal) offsetLiteral.getValue());
     }
+  }
+
+  private static int clampNonNegativeInt(BigDecimal value) {
+    if (value.compareTo(BigDecimal.ZERO) <= 0) {
+      return 0;
+    }
+    if (value.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) >= 0) {
+      return Integer.MAX_VALUE;
+    }
+    return value.intValue();
   }
 
   @Override
@@ -161,7 +171,7 @@ public class BeamSortRel extends Sort implements BeamRelNode {
   }
 
   public boolean isLimitOnly() {
-    return fieldIndices.isEmpty();
+    return fieldIndices.isEmpty() && count >= 0;
   }
 
   public int getCount() {
@@ -207,39 +217,37 @@ public class BeamSortRel extends Sort implements BeamRelNode {
                   GlobalWindows.class.getSimpleName(), windowingStrategy));
         }
 
-        // When no limit is specified (count == -1), we must sort the entire dataset.
-        // To achieve this globally, we key all rows by a single dummy key, group them together
-        // using GroupByKey to ensure they are processed together, and then sort them in-memory
-        // via SortInMemoryFn. Note: This can be memory-intensive for large datasets. It should
-        // only be done as a final step when the remaining data is small
-        if (count == -1) {
+        // When no limit is specified (count == -1) or startIndex + count reaches/exceeds
+        // Integer.MAX_VALUE (where Top.BoundedHeap would preallocate an Integer.MAX_VALUE-sized
+        // PriorityQueue and throw OutOfMemoryError), sort in-memory via SortInMemoryFn. Note: This
+        // can be memory-intensive for large datasets. It should only be done as a final step when
+        // the remaining data is small.
+        if (count == -1 || (long) startIndex + count >= Integer.MAX_VALUE) {
           BeamSqlRowComparator comparator =
               new BeamSqlRowComparator(fieldIndices, orientation, nullsFirst);
           return upstream
               .apply("WithDummyKey", WithKeys.of("DummyKey"))
               .apply("GroupByKey", GroupByKey.create())
-              .apply("SortInMemory", ParDo.of(new SortInMemoryFn(comparator)))
+              .apply("SortInMemory", ParDo.of(new SortInMemoryFn(comparator, startIndex, count)))
               .setRowSchema(CalciteUtils.toSchema(getRowType()));
         }
 
         ReversedBeamSqlRowComparator comparator =
             new ReversedBeamSqlRowComparator(fieldIndices, orientation, nullsFirst);
 
+        int topCount = startIndex + count;
+
         // first find the top (offset + count)
         PCollection<List<Row>> rawStream =
             upstream
-                .apply(
-                    "extractTopOffsetAndFetch",
-                    Top.of(startIndex + count, comparator).withoutDefaults())
+                .apply("extractTopOffsetAndFetch", Top.of(topCount, comparator).withoutDefaults())
                 .setCoder(ListCoder.of(upstream.getCoder()));
 
         // strip the `leading offset`
         if (startIndex > 0) {
           rawStream =
               rawStream
-                  .apply(
-                      "stripLeadingOffset",
-                      ParDo.of(new SubListFn<>(startIndex, startIndex + count)))
+                  .apply("stripLeadingOffset", ParDo.of(new SubListFn<>(startIndex, topCount)))
                   .setCoder(ListCoder.of(upstream.getCoder()));
         }
 
@@ -288,12 +296,16 @@ public class BeamSortRel extends Sort implements BeamRelNode {
         ProcessContext context,
         @StateId("counter") ValueState<Integer> counterState,
         @StateId("skipped_rows") ValueState<Integer> skippedRowsState) {
-      Integer toSkipRows = firstNonNull(skippedRowsState.read(), startIndex);
-      if (toSkipRows == 0) {
-        int current = firstNonNull(counterState.read(), 0);
-        if (current < limitCount) {
-          counterState.write(current + 1);
+      int toSkipRows = firstNonNull(skippedRowsState.read(), startIndex);
+      if (toSkipRows <= 0) {
+        if (limitCount < 0) {
           context.output(context.element().getValue());
+        } else {
+          int current = firstNonNull(counterState.read(), 0);
+          if (current < limitCount) {
+            counterState.write(current + 1);
+            context.output(context.element().getValue());
+          }
         }
       } else {
         skippedRowsState.write(toSkipRows - 1);
@@ -312,19 +324,27 @@ public class BeamSortRel extends Sort implements BeamRelNode {
 
     @ProcessElement
     public void processElement(ProcessContext ctx) {
-      ctx.output(ctx.element().subList(startIndex, endIndex));
+      List<T> list = ctx.element();
+      int from = Math.min(Math.max(startIndex, 0), list.size());
+      int to = Math.min(Math.max(endIndex, from), list.size());
+      ctx.output(new ArrayList<>(list.subList(from, to)));
     }
   }
 
   /**
    * A {@link DoFn} that sorts all elements in-memory. Expects input grouped by a dummy key, sorts
-   * the iterable values, and outputs them.
+   * the iterable values, skips the first {@code startIndex} rows, and outputs up to {@code count}
+   * rows (or all remaining rows when {@code count < 0}).
    */
   private static class SortInMemoryFn extends DoFn<KV<String, Iterable<Row>>, Row> {
     private final BeamSqlRowComparator comparator;
+    private final int startIndex;
+    private final int count;
 
-    public SortInMemoryFn(BeamSqlRowComparator comparator) {
+    public SortInMemoryFn(BeamSqlRowComparator comparator, int startIndex, int count) {
       this.comparator = comparator;
+      this.startIndex = startIndex;
+      this.count = count;
     }
 
     @ProcessElement
@@ -335,8 +355,10 @@ public class BeamSortRel extends Sort implements BeamRelNode {
         list.add(r);
       }
       list.sort(comparator);
-      for (Row r : list) {
-        ctx.output(r);
+      int from = Math.min(Math.max(startIndex, 0), list.size());
+      int to = count < 0 ? list.size() : (int) Math.min((long) from + count, (long) list.size());
+      for (int i = from; i < to; i++) {
+        ctx.output(list.get(i));
       }
     }
   }
