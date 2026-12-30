@@ -41,6 +41,20 @@ class HistogramTest(unittest.TestCase):
     self.assertEqual(histogram._buckets[0], 1)
     self.assertEqual(histogram._buckets[4], 1)
 
+  def test_value_just_below_range_to(self):
+    # 6.999999999999999 < 0.7 * 10, but 6.999999999999999 / 0.7 == 10.0.
+    bucket = LinearBucket(0, 0.7, 10)
+    value = 6.999999999999999
+    self.assertLess(value, bucket.range_to())
+    self.assertEqual(bucket.bucket_index(value), 9)
+
+    histogram = Histogram(bucket)
+    histogram.record(value)
+    self.assertEqual(histogram._buckets[9], 1)
+    self.assertEqual(
+        sum(histogram.to_runner_api().bucket_counts), histogram.total_count())
+    self.assertLess(histogram.p99(), bucket.range_to())
+
   def test_fractional_buckets(self):
     histogram1 = Histogram(LinearBucket(0, 10 / 3, 3))
     histogram1.record(3.33)

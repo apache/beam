@@ -276,7 +276,10 @@ class LinearBucket(BucketType):
     return self._num_buckets
 
   def bucket_index(self, value):
-    return math.floor((value - self._start) / self._width)
+    # For a value just below range_to(), the division can round up to
+    # num_buckets, so keep the index within the last bucket.
+    return min(
+        math.floor((value - self._start) / self._width), self._num_buckets - 1)
 
   def bucket_size(self, index):
     return self._width
