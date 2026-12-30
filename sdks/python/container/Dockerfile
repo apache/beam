@@ -16,9 +16,13 @@
 # limitations under the License.
 ###############################################################################
 
+# Downstream consumers parse the `# BEGIN: <NAME>` / `# END: <NAME>` marker
+# blocks below to generate similar Dockerfiles with staged or offline inputs
+# while keeping the rest of this Dockerfile in sync. The markers are
+# load-bearing; preserve their exact names, order, and boundaries when editing.
+
 ARG py_version
 ARG BASE_IMAGE=python:${py_version}-trixie
-# Downstream builds can replace the marked sections to supply staged inputs.
 FROM ${BASE_IMAGE} AS beam
 LABEL Author "Apache Beam <dev@beam.apache.org>"
 ARG TARGETOS
@@ -47,6 +51,9 @@ RUN  \
        && \
     rm -rf /var/lib/apt/lists/*
 
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to install Python dependencies, NLTK corpora, and the Google Cloud SDK
+# from staged or offline inputs.
 # BEGIN: INSTALL_PYTHON_DEPS_AND_GCLOUD
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -64,12 +71,17 @@ RUN ln -s /usr/bin/ccache /usr/local/bin/gcc && \
     # These parameters are needed as pip compiles artifacts in random temporary directories.
     ccache --set-config=sloppiness=file_macro && ccache --set-config=hash_dir=false
 
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to install Apache Beam from a staged distribution (e.g., a prebuilt
+# wheel) instead of the source tarball.
 # BEGIN: INSTALL_BEAM_SDK
 COPY target/apache-beam.tar.gz /opt/apache/beam/tars/
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
     bash /tmp/container_scripts/install_beam_sdk.sh /opt/apache/beam/tars/apache-beam.tar.gz
 # END: INSTALL_BEAM_SDK
 
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to upgrade bundled ensurepip wheels using pinned or staged packages.
 # BEGIN: UPGRADE_ENSUREPIP
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -90,6 +102,9 @@ ARG pull_licenses
 COPY  target/go-licenses/* /opt/apache/beam/third_party_licenses/golang/
 
 COPY target/license_scripts /tmp/license_scripts/
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to generate third-party Python licenses from staged tooling wheels
+# instead of fetching from PyPI.
 # BEGIN: GENERATE_LICENSES
 RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
     if [ "$pull_licenses" = "true" ]; then \
