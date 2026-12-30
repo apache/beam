@@ -25,6 +25,7 @@ import com.google.common.base.MoreObjects;
 import com.google.common.base.Predicates;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors;
+import com.google.protobuf.UnsafeByteOperations;
 import java.io.IOException;
 import java.util.Optional;
 import org.apache.beam.sdk.metrics.Counter;
@@ -103,13 +104,21 @@ class SchemaChangeDetectorHelper {
     return Optional.empty();
   }
 
+  boolean isAutoUpdateSchema() {
+    return autoUpdateSchema;
+  }
+
+  boolean isCheckPayloadUnknownFields() {
+    return checkPayloadUnknownFields;
+  }
+
   MergePayloadResult getMergedPayload(
       StorageApiWritePayload payload,
       Instant elementTimestamp,
       @Nullable TableRow failsafeTableRow,
       AppendClientInfo appendClientInfo)
       throws IOException {
-    ByteString byteString = ByteString.copyFrom(payload.getPayload());
+    ByteString byteString = UnsafeByteOperations.unsafeWrap(payload.getPayload());
 
     if (autoUpdateSchema) {
       @Nullable TableRow unknownFields = payload.getUnknownFields();
