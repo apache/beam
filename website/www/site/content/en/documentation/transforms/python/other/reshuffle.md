@@ -34,7 +34,15 @@ limitations under the License.
  preventing coupled failures.
 
 ## Examples
-See [Issue 19498](https://github.com/apache/beam/issues/19498) for updates.
+Each seed order contains several plants. After `FlatMap` unpacks the orders,
+`Reshuffle` lets the runner distribute individual plants across workers.
+Both orders contain a pea, so the output includes `pea` twice. The order of
+the printed plants can vary.
+
+{{< playground height="700px" >}}
+{{< playground_snippet language="py" path="SDK_PYTHON_Reshuffle" show="reshuffle" >}}
+{{< /playground >}}
 
 ## Related transforms
-N/A
+
+* [FlatMap](/documentation/transforms/python/elementwise/flatmap) produces zero or more output elements for each input element.
