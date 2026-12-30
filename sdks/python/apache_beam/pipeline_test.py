@@ -33,6 +33,7 @@ from apache_beam import typehints
 from apache_beam.coders import BytesCoder
 from apache_beam.io import Read
 from apache_beam.io.iobase import SourceBase
+from apache_beam.options.pipeline_options import DebugOptions
 from apache_beam.options.pipeline_options import PortableOptions
 from apache_beam.pipeline import Pipeline
 from apache_beam.pipeline import PipelineOptions
@@ -122,6 +123,14 @@ class AddThenMultiply(beam.PTransform):
 
 
 class PipelineTest(unittest.TestCase):
+  def test_fn_api_experiment(self):
+    for args in ([], ['--experiments=beam_fn_api']):
+      with self.subTest(args=args):
+        options = PipelineOptions(args)
+        pipeline = beam.Pipeline(runner='FnApiRunner', options=options)
+        experiments = pipeline._options.view_as(DebugOptions).experiments
+        self.assertEqual(experiments.count('beam_fn_api'), 1)
+
   @staticmethod
   def custom_callable(pcoll):
     return pcoll | '+1' >> FlatMap(lambda x: [x + 1])

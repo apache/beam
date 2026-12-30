@@ -1074,6 +1074,16 @@ class UtilTest(unittest.TestCase):
     self.assertTrue('count' in job.proto.labels.keys())
     self.assertEqual('3', job.proto.labels['count'])
 
+  def test_experiment_use_multiple_sdk_containers_default(self):
+    options = PipelineOptions([
+        '--project=test_project',
+        '--job_name=test_job_name',
+        '--temp_location=gs://test-location/temp'
+    ])
+    environment = apiclient.Environment([], options, '1', FAKE_PIPELINE_URL)
+    experiments = list(environment.proto.experiments)
+    self.assertEqual(experiments.count('use_multiple_sdk_containers'), 1)
+
   def test_experiment_use_multiple_sdk_containers(self):
     pipeline_options = PipelineOptions([
         '--project',
@@ -1089,7 +1099,8 @@ class UtilTest(unittest.TestCase):
                                         pipeline_options,
                                         '1',
                                         FAKE_PIPELINE_URL)
-    self.assertIn('use_multiple_sdk_containers', environment.proto.experiments)
+    experiments = list(environment.proto.experiments)
+    self.assertEqual(experiments.count('use_multiple_sdk_containers'), 1)
 
     pipeline_options = PipelineOptions([
         '--project',
@@ -1107,7 +1118,8 @@ class UtilTest(unittest.TestCase):
                                         pipeline_options,
                                         '1',
                                         FAKE_PIPELINE_URL)
-    self.assertIn('use_multiple_sdk_containers', environment.proto.experiments)
+    experiments = list(environment.proto.experiments)
+    self.assertEqual(experiments.count('use_multiple_sdk_containers'), 1)
 
     pipeline_options = PipelineOptions([
         '--project',

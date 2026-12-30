@@ -105,6 +105,18 @@ def has_urn_and_labels(mi, urn, labels):
   return contains_labels(mi, labels) and mi.urn == urn
 
 
+class FnApiRunnerOptionsTest(unittest.TestCase):
+  def test_fn_api_experiment(self):
+    for args in ([], ['--experiments=beam_fn_api']):
+      with self.subTest(args=args):
+        options = PipelineOptions(args)
+        runner = fn_api_runner.FnApiRunner()
+        pipeline = beam.Pipeline(runner=runner)
+        runner.run_pipeline(pipeline, options).wait_until_finish()
+        experiments = options.view_as(DebugOptions).experiments
+        self.assertEqual(experiments.count('beam_fn_api'), 1)
+
+
 class FnApiRunnerTest(unittest.TestCase):
   def create_pipeline(self, is_drain=False):
     return beam.Pipeline(runner=fn_api_runner.FnApiRunner(is_drain=is_drain))
