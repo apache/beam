@@ -324,7 +324,7 @@ func waitForCompletion(ctx context.Context, client *df.Service, project, region,
 			retry.Context(ctx), retry.LastErrorOnly(true), retry.RetryIf(retryPollError),
 			retry.OnRetry(func(n uint, err error) {
 				if n+1 < attempts && ctx.Err() == nil {
-					log.Warnf(ctx, "Status request for job %s failed, retrying (attempt %d of %d)", jobID, n+2, attempts)
+					log.Warnf(ctx, "Status request for job %s failed: %v, retrying (attempt %d of %d)", jobID, err, n+2, attempts)
 				}
 			}))
 		if err != nil {
@@ -348,6 +348,15 @@ func waitForCompletion(ctx context.Context, client *df.Service, project, region,
 	}
 }
 
+// jobFailedError means the job reached a terminal state and has final metrics.
+type jobFailedError struct {
+	jobID string
+}
+
+func (e *jobFailedError) Error() string {
+	return fmt.Sprintf("Job %s failed", e.jobID)
+}
+
 // currentStateMessage indicates if the state is terminal, and provides a message to log, or an error.
 // Errors are always terminal.
 func currentStateMessage(currentState, jobID string) (bool, string, error) {
@@ -367,7 +376,7 @@ func currentStateMessage(currentState, jobID string) (bool, string, error) {
 		}
 		return true, fmt.Sprintf("Job %v %v", jobID, state), nil
 	case "JOB_STATE_FAILED":
-		return true, "", errors.Errorf("Job %s failed", jobID)
+		return true, "", &jobFailedError{jobID: jobID}
 	case "JOB_STATE_RUNNING":
 		return false, "Job still running ...", nil
 	default:
