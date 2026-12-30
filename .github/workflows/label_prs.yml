@@ -91,6 +91,7 @@ jobs:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
           configuration-path: '.github/autolabeler.yml'
           sync-labels: true # Remove labels when matching files are reverted
+          dot: false # Wildcards skip dotfiles; match them explicitly in autolabeler.yml
           pr-number: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
 
       - name: Sync PR template attestation and Beam-user impact labels
