@@ -74,7 +74,7 @@ public class StreamingKeyedWorkItemSideInputDoFnRunnerTest {
   private static final FixedWindows WINDOW_FN = FixedWindows.of(Duration.millis(10));
   private static TupleTag<KV<String, Integer>> mainOutputTag = new TupleTag<>();
 
-  private final InMemoryStateInternals<String> state = InMemoryStateInternals.forKey("dummyKey");
+  private final InMemoryStateInternals<String> state = InMemoryStateInternals.forKey("a");
 
   @Mock private StreamingModeExecutionContext.StepContext stepContext;
   @Mock private StreamingSideInputFetcher<Integer, IntervalWindow> sideInputFetcher;
@@ -127,7 +127,6 @@ public class StreamingKeyedWorkItemSideInputDoFnRunnerTest {
     WindowedValue<KV<String, Integer>> item0 = result.get(0);
     assertEquals("a", item0.getValue().getKey());
     assertEquals(31, item0.getValue().getValue().intValue());
-    assertEquals("a", runner.keyValue().read());
   }
 
   @Test
@@ -136,7 +135,6 @@ public class StreamingKeyedWorkItemSideInputDoFnRunnerTest {
     StreamingKeyedWorkItemSideInputDoFnRunner<String, Integer, KV<String, Integer>, IntervalWindow>
         runner = createRunner(outputManager);
 
-    runner.keyValue().write("a");
     Set<IntervalWindow> readyWindows = ImmutableSet.of(window(10, 20));
     when(sideInputFetcher.getReadyWindows()).thenReturn(readyWindows);
     when(sideInputFetcher.prefetchElements(readyWindows)).thenReturn(ImmutableList.of(elemsBag));

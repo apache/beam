@@ -19,22 +19,17 @@ package org.apache.beam.runners.dataflow.worker;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 import java.util.List;
 import java.util.Set;
 import org.apache.beam.runners.core.DoFnRunner;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.KeyedWorkItems;
-import org.apache.beam.runners.core.StateNamespaces;
-import org.apache.beam.runners.core.StateTag;
-import org.apache.beam.runners.core.StateTags;
 import org.apache.beam.runners.core.StepContext;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.runners.dataflow.worker.util.ValueInEmptyWindows;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.TimeDomain;
-import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.CausedByDrain;
@@ -63,9 +58,7 @@ public class StreamingKeyedWorkItemSideInputDoFnRunner<K, InputT, OutputT, W ext
     implements DoFnRunner<KeyedWorkItem<K, InputT>, OutputT> {
   private final DoFnRunner<KeyedWorkItem<K, InputT>, OutputT> simpleDoFnRunner;
   private final StreamingSideInputFetcher<InputT, W> sideInputFetcher;
-  private final StateTag<ValueState<K>> keyAddr;
   private final StepContext stepContext;
-  private final Set<K> storedKeys;
 
   public StreamingKeyedWorkItemSideInputDoFnRunner(
       DoFnRunner<KeyedWorkItem<K, InputT>, OutputT> simpleDoFnRunner,
@@ -74,9 +67,7 @@ public class StreamingKeyedWorkItemSideInputDoFnRunner<K, InputT, OutputT, W ext
       StepContext stepContext) {
     this.simpleDoFnRunner = simpleDoFnRunner;
     this.sideInputFetcher = sideInputFetcher;
-    this.keyAddr = StateTags.makeSystemTagInternal(StateTags.value("key", keyCoder));
     this.stepContext = stepContext;
-    this.storedKeys = Sets.newHashSet();
   }
 
   @Override
@@ -90,13 +81,14 @@ public class StreamingKeyedWorkItemSideInputDoFnRunner<K, InputT, OutputT, W ext
         sideInputFetcher.prefetchElements(readyWindows);
     Iterable<BagState<TimerData>> timersBags = sideInputFetcher.prefetchTimers(readyWindows);
 
-    K key = keyValue().read();
     Iterable<TimerData> timers = Iterables.concat(Iterables.transform(timersBags, BagState::read));
 
     Iterable<WindowedValue<InputT>> elements =
         Iterables.concat(Iterables.transform(elementsBags, BagState::read));
 
     if (!isEmpty(timers, elements)) {
+      @SuppressWarnings("unchecked")
+      K key = (K) stepContext.stateInternals().getKey();
       simpleDoFnRunner.processElement(
           new ValueInEmptyWindows<>(KeyedWorkItems.workItem(key, timers, elements)));
       for (BagState<WindowedValue<InputT>> bag : elementsBags) {
@@ -111,12 +103,6 @@ public class StreamingKeyedWorkItemSideInputDoFnRunner<K, InputT, OutputT, W ext
 
   @Override
   public void processElement(WindowedValue<KeyedWorkItem<K, InputT>> elem) {
-    final K key = elem.getValue().key();
-    if (!storedKeys.contains(key)) {
-      keyValue().write(key);
-      storedKeys.add(key);
-    }
-
     List<WindowedValue<InputT>> readyInputs =
         Lists.newArrayList(
             Iterables.filter(
@@ -164,10 +150,6 @@ public class StreamingKeyedWorkItemSideInputDoFnRunner<K, InputT, OutputT, W ext
   @Override
   public <KeyT> void onWindowExpiration(BoundedWindow window, Instant timestamp, KeyT key) {
     simpleDoFnRunner.onWindowExpiration(window, timestamp, key);
-  }
-
-  ValueState<K> keyValue() {
-    return stepContext.stateInternals().state(StateNamespaces.global(), keyAddr);
   }
 
   private boolean isEmpty(Iterable<TimerData> timers, Iterable<WindowedValue<InputT>> elements) {

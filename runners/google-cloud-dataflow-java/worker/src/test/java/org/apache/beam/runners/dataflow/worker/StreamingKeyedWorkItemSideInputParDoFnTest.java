@@ -213,7 +213,10 @@ public class StreamingKeyedWorkItemSideInputParDoFnTest {
   }
 
   @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
   public void testSplittableProcessElement() throws Exception {
+    InMemoryStateInternals<byte[]> byteKeyState = InMemoryStateInternals.forKey(new byte[] {1});
+    when(stepContext.stateInternals()).thenReturn((StateInternals) byteKeyState);
     PCollectionView<String> view = createView();
 
     when(stepContext.issueSideInputFetch(
