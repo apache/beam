@@ -29,9 +29,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>This is the {@link WindowFn} used for data coming from a source, before a {@link Window}
  * transform has been applied.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class GlobalWindows extends NonMergingWindowFn<Object, GlobalWindow> {
 
   private static final Collection<GlobalWindow> GLOBAL_WINDOWS =
@@ -93,6 +90,6 @@ public class GlobalWindows extends NonMergingWindowFn<Object, GlobalWindow> {
 
   @Override
   public String toString() {
-    return getClass().getCanonicalName();
+    return getClass().getName();
   }
 }

@@ -621,7 +621,7 @@ class BeamModulePlugin implements Plugin<Project> {
     def dbcp2_version = "2.9.0"
     def errorprone_version = "2.31.0"
     // [bomupgrader] determined by: com.google.api:gax, consistent with: google_cloud_platform_libraries_bom
-    def gax_version = "2.93.0"
+    def gax_version = "2.94.0"
     def google_ads_version = "33.0.0"
     // [bomupgrader] determined by: com.google.api-client:google-api-client, consistent with: google_cloud_platform_libraries_bom
     def google_api_client_version = "2.9.4"
@@ -629,13 +629,15 @@ class BeamModulePlugin implements Plugin<Project> {
     // (e.g. v1b3-rev20260503-2.0.0). This is NOT the google-api-client version.
     def google_api_services_version_suffix = "2.0.0"
     def google_cloud_bigdataoss_version = "3.1.16"
+    // Bigdataoss 4.x requires Java 17+ and is binary-compatible with Hadoop 3.4+.
+    def google_cloud_bigdataoss_java17_version = "4.0.4"
     def google_code_gson_version = "2.10.1"
     def google_oauth_clients_version = "1.34.1"
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
     def grpc_version = "1.85.1"
     // [bomupgrader] determined by: com.google.guava:guava, consistent with: google_cloud_platform_libraries_bom
     def guava_version = "33.8.0-jre"
-    def hadoop_version = "3.4.2"
+    def hadoop_version = "3.4.3"
     def hamcrest_version = "2.1"
     def influxdb_version = "2.19"
     def httpclient_version = "4.5.13"
@@ -677,6 +679,9 @@ class BeamModulePlugin implements Plugin<Project> {
     // Export Spark versions, so they are defined in a single place only
     project.ext.spark3_version = spark3_version
     project.ext.spark4_version = spark4_version
+    // Export Hadoop and Java 17+ bigdataoss versions, so they are defined in a single place only
+    project.ext.hadoop_version = hadoop_version
+    project.ext.google_cloud_bigdataoss_java17_version = google_cloud_bigdataoss_java17_version
     // version for BigQueryMetastore catalog (used by sdks:java:io:iceberg:bqms)
     // TODO: remove this and download the jar normally when the catalog gets
     // open-sourced (https://github.com/apache/iceberg/pull/11039)
@@ -779,14 +784,14 @@ class BeamModulePlugin implements Plugin<Project> {
         google_cloud_core_grpc                      : "com.google.cloud:google-cloud-core-grpc", // google_cloud_platform_libraries_bom sets version
         google_cloud_core_http                      : "com.google.cloud:google-cloud-core-http", // google_cloud_platform_libraries_bom sets version
         google_cloud_dataflow_java_proto_library_all: "com.google.cloud.dataflow:google-cloud-dataflow-java-proto-library-all:0.5.160304",
-        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.13.0",   // [bomupgrader] sets version
+        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.14.0",   // [bomupgrader] sets version
         google_cloud_firestore                      : "com.google.cloud:google-cloud-firestore", // google_cloud_platform_libraries_bom sets version
         google_cloud_kms                            : "com.google.cloud:google-cloud-kms", // google_cloud_platform_libraries_bom sets version
         google_cloud_logging                        : "com.google.cloud:google-cloud-logging", // google_cloud_platform_libraries_bom sets version
         google_cloud_pubsub                         : "com.google.cloud:google-cloud-pubsub", // google_cloud_platform_libraries_bom sets version
         // [bomupgrader] the BOM version is set by scripts/tools/bomupgrader.py. If update manually, also update
         // libraries-bom version on sdks/java/container/license_scripts/dep_urls_java.yaml
-        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.96.0",
+        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.97.0",
         google_cloud_secret_manager                 : "com.google.cloud:google-cloud-secretmanager", // google_cloud_platform_libraries_bom sets version
         google_cloud_spanner                        : "com.google.cloud:google-cloud-spanner", // google_cloud_platform_libraries_bom sets version
         google_cloud_storage                        : "com.google.cloud:google-cloud-storage", // google_cloud_platform_libraries_bom sets version
@@ -1307,6 +1312,11 @@ class BeamModulePlugin implements Plugin<Project> {
         // Only skip checkerframework if explicitly requested
         skipCheckerFramework = project.hasProperty('enableCheckerFramework') &&
             !parseBooleanProperty(project, 'enableCheckerFramework')
+        if (isRelease(project)) {
+          // disable Checker Framework for release build (significant overhead
+          // when compiling full codes)
+          skipCheckerFramework = true
+        }
 
         // Always exclude checkerframework on tests. It's slow, and it often
         // raises erroneous error because we don't have checker annotations for
@@ -1533,6 +1543,10 @@ class BeamModulePlugin implements Plugin<Project> {
       // command-line. This is useful for pre-commit which runs spotless separately.
       def disableSpotlessCheck = project.hasProperty('disableSpotlessCheck') &&
           project.disableSpotlessCheck == 'true'
+      // skip spotlessCheck and reduce overhead in release build
+      if (isRelease(project)) {
+        disableSpotlessCheck = true
+      }
       project.spotless {
         enforceCheck !disableSpotlessCheck
         java {

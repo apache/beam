@@ -19,14 +19,35 @@ package org.apache.beam.sdk.transforms;
 
 import static org.apache.beam.sdk.transforms.display.DisplayDataMatchers.hasDisplayItem;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.NeedsRunner;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.ValueKind;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
+import org.joda.time.Instant;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -226,6 +247,59 @@ public class FilterTest implements Serializable {
 
     PAssert.that(output).containsInAnyOrder(2, 4, 6);
     p.run();
+  }
+
+  @Test
+  public void testFilterDirectWindowedElementFnAndNames() throws Exception {
+    Pipeline pipeline = Pipeline.create();
+    pipeline.apply(Create.of(1, 2, 3)).apply("MyFilter", Filter.by((Integer i) -> i % 2 == 0));
+
+    List<String> compositeNames = new ArrayList<>();
+    AtomicReference<String> primitiveName = new AtomicReference<>();
+    AtomicReference<DoFn<?, ?>> capturedDoFn = new AtomicReference<>();
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public CompositeBehavior enterCompositeTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyFilter/")) {
+              compositeNames.add(node.getFullName());
+            }
+            return CompositeBehavior.ENTER_TRANSFORM;
+          }
+
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            if (node.getFullName().startsWith("MyFilter/")
+                && node.getTransform() instanceof ParDo.MultiOutput) {
+              primitiveName.set(node.getFullName());
+              capturedDoFn.set(((ParDo.MultiOutput<?, ?>) node.getTransform()).getFn());
+            }
+          }
+        });
+
+    assertThat(compositeNames, hasItem("MyFilter/ParDo(Anonymous)"));
+    assertEquals("MyFilter/ParDo(Anonymous)/ParMultiDo(Anonymous)", primitiveName.get());
+    assertThat(capturedDoFn.get(), instanceOf(DirectWindowedElementFn.class));
+
+    @SuppressWarnings("unchecked")
+    DirectWindowedElementFn<Integer, Integer> directFn =
+        (DirectWindowedElementFn<Integer, Integer>) SerializableUtils.clone(capturedDoFn.get());
+    Context otel = Context.root().with(ContextKey.named("k"), "v");
+    WindowedValue<Integer> evenElem =
+        WindowedValues.of(
+            4,
+            new Instant(12345L),
+            Collections.singletonList(new IntervalWindow(new Instant(0L), new Instant(60_000L))),
+            PaneInfo.createPane(true, false, PaneInfo.Timing.ON_TIME, 0, 0),
+            "rec-1",
+            42L,
+            CausedByDrain.CAUSED_BY_DRAIN,
+            otel,
+            ValueKind.DELETE);
+    WindowedValue<Integer> oddElem = evenElem.withValue(5);
+
+    assertSame(evenElem, directFn.processElementDirect(evenElem));
+    assertNull(directFn.processElementDirect(oddElem));
   }
 
   private static class EvenFilter implements Serializable {

@@ -231,26 +231,26 @@ impl<T: DefaultCoder> DefaultCoder for BeamIterable<T> {
         IterableCoder::new(T::coder())
     }
 
-    fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError> {
-        encode_iterable_elements(self.in_memory_slice()?, writer, T::encode_element)
+    fn encode_element(&self, output: &mut Vec<u8>) -> Result<(), CoderError> {
+        encode_iterable_elements(self.in_memory_slice()?, output, T::encode_element)
     }
 
-    fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError> {
-        Self::decode_in_context(reader, Context::Nested, &DecodeContext::default())
+    fn decode_element(input: &mut &[u8]) -> Result<Self, CoderError> {
+        Self::decode_in_context(input, Context::Nested, &DecodeContext::default())
     }
 
-    fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        skip_iterable(reader, T::skip_nested)
+    fn skip_nested(input: &mut &[u8]) -> Result<(), CoderError> {
+        skip_iterable(input, T::skip_nested)
     }
 
     fn decode_in_context(
-        reader: &mut &[u8],
+        input: &mut &[u8],
         _context: Context,
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         // The elements are nested in each context.
-        let (prefix, token) = read_iterable_prefix(reader, |r| {
-            T::decode_in_context(r, Context::Nested, decode_cx)
+        let (prefix, token) = read_iterable_prefix(input, |i| {
+            T::decode_in_context(i, Context::Nested, decode_cx)
         })?;
         let Some(token) = token else {
             return Ok(Self::from_vec(prefix));
@@ -263,13 +263,13 @@ impl<T: DefaultCoder> DefaultCoder for BeamIterable<T> {
         open_beam_iterable_suffix(
             prefix,
             token,
-            move |r| {
+            move |i| {
                 let cx = DecodeContext {
                     schema: schema.as_ref(),
                     field_map: field_map.as_ref(),
                     state_reader: suffix_state_reader.as_ref(),
                 };
-                T::decode_in_context(r, Context::Nested, &cx)
+                T::decode_in_context(i, Context::Nested, &cx)
             },
             decode_cx.state_reader.map(|r| r.as_ref()),
         )

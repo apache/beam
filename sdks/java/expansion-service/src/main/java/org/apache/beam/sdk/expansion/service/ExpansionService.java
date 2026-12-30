@@ -272,15 +272,13 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
           } else {
             throw new RuntimeException(
                 String.format(
-                    "A transform cannot be initiated using the provided config row %s and the"
-                        + " TransformPayloadTranslator %s",
-                    configRow, payloadTranslator));
+                    "A transform cannot be initiated using the provided config row with fields %s"
+                        + " and the TransformPayloadTranslator %s",
+                    configRow.getSchema().getFieldNames(), payloadTranslator.getClass().getName()));
           }
         } catch (Exception e) {
           throw new RuntimeException(
-              String.format(
-                  "Failed to build transform %s from spec %s: %s",
-                  spec.getUrn(), spec, e.getMessage()),
+              String.format("Failed to build transform %s: %s", describeSpec(spec), e.getMessage()),
               e);
         }
       }
@@ -335,7 +333,8 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
                 ExternalConfigurationPayload.parseFrom(spec.getPayload()), configClass));
       } catch (Exception e) {
         throw new RuntimeException(
-            String.format("Failed to build transform from spec %s: %s", spec, e.getMessage()), e);
+            String.format("Failed to build transform %s: %s", describeSpec(spec), e.getMessage()),
+            e);
       }
     }
 
@@ -351,7 +350,7 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
         return dependencies.orElseGet(() -> TransformProvider.super.getDependencies(spec, options));
       } catch (Exception e) {
         throw new RuntimeException(
-            String.format("Failed to get dependencies for spec %s", spec), e);
+            String.format("Failed to get dependencies for %s", describeSpec(spec)), e);
       }
     }
 
@@ -365,6 +364,24 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
     @Override
     public int hashCode() {
       return transformBuilder.hashCode();
+    }
+  }
+
+  /** Describes a {@link RunnerApi.FunctionSpec} without exposing configuration values. */
+  private static String describeSpec(RunnerApi.FunctionSpec spec) {
+    try {
+      ExternalConfigurationPayload payload =
+          ExternalConfigurationPayload.parseFrom(spec.getPayload());
+      List<String> fieldNames =
+          payload.getSchema().getFieldsList().stream()
+              .map(SchemaApi.Field::getName)
+              .collect(Collectors.toList());
+      if (fieldNames.isEmpty()) {
+        return spec.getUrn();
+      }
+      return spec.getUrn() + " with configuration fields " + fieldNames;
+    } catch (InvalidProtocolBufferException e) {
+      return spec.getUrn();
     }
   }
 
@@ -580,7 +597,7 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
   /*package*/ ExpansionApi.ExpansionResponse expand(ExpansionApi.ExpansionRequest request) {
     final String urn = request.getTransform().getSpec().getUrn();
     LOG.info("Expanding '{}' with URN '{}'", request.getTransform().getUniqueName(), urn);
-    LOG.debug("Full transform: {}", request.getTransform());
+    LOG.debug("Transform inputs: {}", request.getTransform().getInputsMap());
     Set<String> existingTransformIds = request.getComponents().getTransformsMap().keySet();
 
     PipelineOptions pipelineOptionsFromRequest =
@@ -689,7 +706,7 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
           Environments.createAnyOfEnvironment(
               defaultEnvironment, Environments.createOrGetDefaultEnvironment(externalOptions));
     }
-    sdkComponents.registerEnvironment(defaultEnvironment);
+    String defaultEnvironmentId = sdkComponents.registerEnvironment(defaultEnvironment);
     Map<String, String> outputMap =
         outputs.entrySet().stream()
             .collect(
@@ -714,13 +731,29 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
                 .filter(id -> !existingTransformIds.contains(id))
                 .collect(Collectors.toList()));
     RunnerApi.Components components = pipelineProto.getComponents();
-    RunnerApi.PTransform expandedTransform =
+    RunnerApi.PTransform.Builder expandedTransformBuilder =
         components.getTransformsOrThrow(expandedTransformId).toBuilder()
             .setUniqueName(expandedTransformId)
             .clearOutputs()
-            .putAllOutputs(outputMap)
-            .build();
-    LOG.debug("Expanded to {}", expandedTransform);
+            .putAllOutputs(outputMap);
+    if (getUrn(SCHEMA_TRANSFORM).equals(urn)
+        && (!expandedTransformBuilder.hasSpec()
+            || expandedTransformBuilder.getSpec().getUrn().isEmpty())) {
+      RunnerApi.FunctionSpec requestSpec = request.getTransform().getSpec();
+      expandedTransformBuilder.setSpec(requestSpec);
+      if (expandedTransformBuilder.getEnvironmentId().isEmpty()) {
+        expandedTransformBuilder.setEnvironmentId(defaultEnvironmentId);
+      }
+      try {
+        PTransformTranslation.addSchemaTransformAnnotations(expandedTransformBuilder, requestSpec);
+      } catch (IOException e) {
+        throw new RuntimeException(
+            "Failed to attach SchemaTransform annotations for transform " + expandedTransformId, e);
+      }
+    }
+    RunnerApi.PTransform expandedTransform = expandedTransformBuilder.build();
+    LOG.debug(
+        "Expanded to '{}' with outputs {}", expandedTransformId, expandedTransform.getOutputsMap());
 
     return ExpansionApi.ExpansionResponse.newBuilder()
         .setComponents(components.toBuilder().removeTransforms(expandedTransformId))

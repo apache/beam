@@ -34,7 +34,6 @@ env:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
   pull-requests: read
   checks: read
   contents: read

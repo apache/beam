@@ -39,6 +39,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
@@ -55,6 +56,8 @@ import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
@@ -62,6 +65,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.util.RowFilter;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
@@ -359,6 +363,57 @@ public class IcebergIOReadTest {
             required(2, "data", StructType.of(required(4, "value", StringType.get()))),
             required(5, "metadata", StringType.get()));
     assertTrue(projectDrop.sameSchema(expectedDrop));
+  }
+
+  @Test
+  public void testScanWithSecretPlaceholders() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default", "secret_table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Table simpleTable = warehouse.createTable(tableId, schemaForMode(TestFixtures.SCHEMA, 1));
+    final Schema schema = icebergSchemaToBeamSchema(simpleTable.schema());
+
+    List<List<Record>> expectedRecords = warehouse.commitData(simpleTable);
+
+    // The warehouse is only found if the placeholder is resolved, at expansion (to read the
+    // schema) and on workers (to scan the table).
+    String hadoopSecret = "read-hadoop-secret-" + UUID.randomUUID();
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("secret_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    "${type:TestSecret;secret:" + warehouse.location + "}"))
+            .setConfigProperties(
+                ImmutableMap.of(
+                    "beam.test.secret", "${type:CountingTestSecret;secret:" + hadoopSecret + "}"))
+            .build();
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig).from(tableId);
+
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(simpleTable.currentSnapshot().snapshotId());
+    }
+    final List<Row> expectedRows =
+        expectedRecords.stream()
+            .flatMap(List::stream)
+            .map(record -> IcebergUtils.icebergRecordToBeamRow(schema, record))
+            .collect(Collectors.toList());
+
+    PCollection<Row> output = testPipeline.apply(read);
+
+    PAssert.that(output)
+        .satisfies(
+            (Iterable<Row> rows) -> {
+              assertThat(rows, containsInAnyOrder(expectedRows.toArray()));
+              return null;
+            });
+
+    testPipeline.run().waitUntilFinish();
+    // The Hadoop configuration placeholder was resolved, and fetched once in this JVM.
+    assertEquals(1, TestSecretRegistrar.fetches(hadoopSecret));
   }
 
   @Test
@@ -740,6 +795,73 @@ public class IcebergIOReadTest {
         .containsInAnyOrder(
             Row.withSchema(beamSchema).addValues(2L, ts.toInstant(), local.plusNanos(1)).build(),
             Row.withSchema(beamSchema).addValues(3L, beforeEpoch.toInstant(), max).build());
+    testPipeline.run();
+  }
+
+  /** Geo values read back with their CRS, also inside a list and a map. */
+  @Test
+  public void testGeoScan() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        schemaForMode(
+            new org.apache.iceberg.Schema(
+                required(1, "id", Types.LongType.get()),
+                required(2, "shape", Types.GeometryType.of("EPSG:3857")),
+                required(3, "place", Types.GeographyType.crs84()),
+                required(4, "shapes", Types.ListType.ofRequired(6, Types.GeometryType.crs84())),
+                required(
+                    5,
+                    "places",
+                    Types.MapType.ofRequired(
+                        7, 8, Types.StringType.get(), Types.GeographyType.crs84()))),
+            1);
+    Table table =
+        warehouse.createTable(
+            tableId,
+            schema,
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+    Record record =
+        createRecord(
+            schema,
+            ImmutableMap.of(
+                "id",
+                1L,
+                "shape",
+                ByteBuffer.wrap(point),
+                "place",
+                ByteBuffer.wrap(other),
+                "shapes",
+                Arrays.asList(ByteBuffer.wrap(point)),
+                "places",
+                ImmutableMap.of("a", ByteBuffer.wrap(other))));
+    table
+        .newFastAppend()
+        .appendFile(warehouse.writeRecords("geo.parquet", schema, Arrays.asList(record)))
+        .commit();
+
+    Schema beamSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("place", Geography.of())
+            .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
+            .addMapField(
+                "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
+            .build();
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig()).from(tableId);
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+    }
+    PAssert.that(testPipeline.apply(read))
+        .containsInAnyOrder(
+            Row.withSchema(beamSchema)
+                .addValues(
+                    1L, point, other, Collections.singletonList(point), ImmutableMap.of("a", other))
+                .build());
     testPipeline.run();
   }
 

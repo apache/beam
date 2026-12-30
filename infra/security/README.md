@@ -25,7 +25,7 @@ This document describes the implementation of a security analyzer for Google Clo
 
 1.  **Log Sinks**: The system uses [GCP Log Sinks](https://cloud.google.com/logging/docs/export/configure_export_v2) to capture specific security-related log entries. These sinks are configured to filter for events like IAM policy changes or service account key creation.
 2.  **Log Storage**: The filtered logs are routed to a dedicated Google Cloud Storage (GCS) bucket for persistence and analysis.
-3.  **Report Generation**: A scheduled job runs weekly, executing the `log_analyzer.py` script.
+3.  **Report Generation**: A project administrator runs the `log_analyzer.py` script locally on demand.
 4.  **Email Alerts**: The script analyzes the logs from the past week, compiles a summary of security events, and sends a report to a configured email address.
 
 ## Configuration
@@ -58,7 +58,15 @@ sinks:
 
 ## Usage
 
-The `log_analyzer.py` script provides two main commands for managing the security analyzer.
+The `log_analyzer.py` script is intended to be run manually by a project administrator with appropriate GCP credentials (it is not run from automated CI workflows, avoiding granting shared CI runners write access to the security logging bucket or log sinks).
+
+First, authenticate with `gcloud auth application-default login` and install dependencies from this directory:
+
+```bash
+pip install -r requirements.txt
+```
+
+The script provides two main commands for managing the security analyzer.
 
 ### Initializing Sinks
 
@@ -68,17 +76,25 @@ To create or update the log sinks in GCP based on your `config.yml` file, run th
 python log_analyzer.py --config config.yml initialize
 ```
 
-This command ensures that the log sinks are correctly configured to capture the desired security events.
+This command ensures that the log sinks are correctly configured to capture the desired security events. Because `config.yml` is no longer synced automatically on push, a project administrator must re-run `initialize` after updating `config.yml` for sink changes to take effect in GCP (note: `initialize` creates new sinks and updates `filter_methods`/`excluded_principals` on existing ones; it does not delete removed sinks or change an existing sink's destination/description).
 
 ### Generating Weekly Reports
 
-To generate and send the weekly security report, run this command:
+To generate the weekly security report locally without sending email, run this command:
 
 ```bash
-python log_analyzer.py --config config.yml generate-report
+python log_analyzer.py --config config.yml generate-report --dry-run
 ```
 
-This is typically run as a scheduled job (GitHub Action) to automate the delivery of weekly security reports.
+To email the report instead of logging it locally, omit `--dry-run` and set all five of the following environment variables (matching `LogAnalyzer.send_email()`):
+
+- `SMTP_SERVER`: SMTP hostname (for example, `smtp.gmail.com`).
+- `SMTP_PORT`: SMTP-over-SSL port (for example, `465`, since the script connects using `smtplib.SMTP_SSL`).
+- `EMAIL_ADDRESS`: Sender email address used for SMTP login.
+- `EMAIL_PASSWORD`: Password or app password for `EMAIL_ADDRESS`.
+- `EMAIL_RECIPIENT`: Recipient email address for the report.
+
+If any of these variables is unset, omitting `--dry-run` logs a warning and prints the report to stdout without sending email.
 
 
 

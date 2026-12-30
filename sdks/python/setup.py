@@ -454,8 +454,9 @@ if __name__ == '__main__':
           # numpy can have breaking changes in minor versions.
           # Use a strict upper bound.
           # Increment the lower bound when the minimum Python version is
-          # updated.
-          'numpy>=1.23.2,<2.6.0; python_version >= "3.12"',  # Update pyproject.toml as well.
+          # updated. Also update pyproject.toml and
+          # .github/actions/build-python-wheels/action.yml.
+          'numpy>=1.23.2,<2.6.0; python_version >= "3.12"',
           'numpy>=1.23.2,<2.5.0; python_version < "3.12"',
           'objsize>=0.6.1,<0.8.0',
           'packaging>=22.0',
@@ -566,8 +567,7 @@ if __name__ == '__main__':
               'google-cloud-core>=2.0.0,<3',
               # 2.44.0 changed DirectRow mutation storage; native WriteToBigTable
               # requires this version on both driver and workers.
-              # TODO: restore upper bound to "<3". Tests breaking in 2.48.0.
-              'google-cloud-bigtable>=2.44.0,<2.48.0',
+              'google-cloud-bigtable>=2.44.0,<3',
               'google-cloud-build>=3.35.0,<4',
               'google-cloud-spanner>=3.0.0,<4',
               # GCP Packages required by ML functionality
@@ -588,7 +588,6 @@ if __name__ == '__main__':
               # Dataflow, which allows installing python packages from private
               # Python repositories in GAR.
               'keyrings.google-artifactregistry-auth',
-              'orjson>=3.9.7,<4',
               'regex>=2020.6.8',
           ],
           # GCP packages used only by tests/ITs (not native Python IO).
