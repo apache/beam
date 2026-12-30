@@ -88,7 +88,7 @@ import org.slf4j.LoggerFactory;
 class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static final Logger LOG = LoggerFactory.getLogger(PlanRewriteFn.class);
 
-  static final String METRICS_NAMESPACE = "RewriteDataFiles";
+  static final String METRICS_NAMESPACE = "RewriteDataFilesAction";
 
   static final TupleTag<PlannedChunk> CHUNKS = new TupleTag<>();
   static final TupleTag<SerializableTableSpec> SPEC = new TupleTag<>();
@@ -100,8 +100,9 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static final long OUTPUT_FILE_BYTES = 1300;
   private static final long METRIC_COLUMN_BYTES = 500;
   private static final long PLANNED_FILE_BYTES = 1600;
-  // Above this heap the JVM loses compressed pointers
-  private static final long COMPRESSED_POINTERS_MAX_HEAP = 32L << 30;
+  // What maxMemory() returns at -Xmx32g, where the JVM loses compressed pointers. Beam's Java
+  // container runs ParallelGC, which leaves a ninth of the heap out.
+  private static final long COMPRESSED_POINTERS_MAX_HEAP = (32L << 30) / 9 * 8;
 
   private final Counter plannedGroups = Metrics.counter(METRICS_NAMESPACE, "plannedGroups");
   private final Counter plannedFiles = Metrics.counter(METRICS_NAMESPACE, "plannedFiles");
@@ -285,15 +286,20 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
           RewriteOptions.CACHE_DELETE_FILES);
     }
     if (estimate > heap) {
+      // min_ram is a minimum, so size it for a worker too large for compressed pointers
+      long largestEstimate =
+          commitHeapEstimate(
+              copy, expectedOutputFiles, plannedFileCount + plannedDVs, Long.MAX_VALUE);
       LOG.warn(
           "{}the commit may need about {} of heap, and this worker has {}. This rewrite may run"
               + " into memory issues at commit time. Split the run into at least {} with a"
               + " partition filter or max-files-to-rewrite, or give planning and the commit more"
-              + " memory.",
+              + " memory, such as withPlanAndCommitMinRam(\"{}\") on Dataflow.",
           prefix,
           size(estimate),
           size(heap),
-          LongMath.divide(estimate, heap, RoundingMode.CEILING));
+          LongMath.divide(estimate, heap, RoundingMode.CEILING),
+          minRam(largestEstimate));
     }
     return new Planned(
         SerializableTableSpec.fromTable(table, copy, catalogConfig),
@@ -308,12 +314,13 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
   private static void validate(String prefix, Table table) {
     if (TableUtil.formatVersion(table) == 1) {
       throw new UnsupportedOperationException(
-          prefix + "this version of RewriteDataFiles doesn't support format version 1 tables.");
+          prefix
+              + "this version of RewriteDataFilesAction doesn't support format version 1 tables.");
     }
     MaintenanceChecks.checkFormatVersionSupported(table, "rewrite data files");
     if (table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)) {
       throw new UnsupportedOperationException(
-          prefix + "this version of RewriteDataFiles doesn't support encrypted tables.");
+          prefix + "this version of RewriteDataFilesAction doesn't support encrypted tables.");
     }
     FileFormat writeFormat =
         FileFormat.fromString(
@@ -324,7 +331,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     if (writeFormat == FileFormat.ORC || writeFormat == FileFormat.AVRO) {
       throw new UnsupportedOperationException(
           prefix
-              + "this version of RewriteDataFiles doesn't support "
+              + "this version of RewriteDataFilesAction doesn't support "
               + formatName(writeFormat)
               + " tables.");
     }
@@ -409,7 +416,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
               + kind
               + " "
               + file.location()
-              + " is encrypted, which this version of RewriteDataFiles doesn't support. "
+              + " is encrypted, which this version of RewriteDataFilesAction doesn't support. "
               + FILTER_HINT);
     }
     if (file.format() == FileFormat.ORC || file.format() == FileFormat.AVRO) {
@@ -420,7 +427,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
               + file.location()
               + " is "
               + formatName(file.format())
-              + ", which this version of RewriteDataFiles doesn't support. "
+              + ", which this version of RewriteDataFilesAction doesn't support. "
               + FILTER_HINT);
     }
   }
@@ -584,7 +591,7 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
     long estimate =
         expectedOutputFiles * (OUTPUT_FILE_BYTES + metricColumns * METRIC_COLUMN_BYTES)
             + plannedFilesAndDVs * PLANNED_FILE_BYTES;
-    return heap > COMPRESSED_POINTERS_MAX_HEAP ? estimate + estimate / 4 : estimate;
+    return heap >= COMPRESSED_POINTERS_MAX_HEAP ? estimate + estimate / 4 : estimate;
   }
 
   private static RewriteResult count(
@@ -605,6 +612,15 @@ class PlanRewriteFn extends DoFn<String, PlannedChunk> {
 
   static String prefix(String table, String runId) {
     return table + " run " + runId + ": ";
+  }
+
+  /**
+   * The min_ram, in whole GiB, of a worker with this much heap. Beam's Java container gives the JVM
+   * 70% of the memory, and ParallelGC leaves a ninth of that out of maxMemory(), so about 62% is
+   * left. This counts on 60%, because a VM has a bit less memory than its nominal size.
+   */
+  static String minRam(long heap) {
+    return LongMath.divide(heap * 5, 3L << 30, RoundingMode.CEILING) + " GiB";
   }
 
   /** A size in MiB, or in GiB from 1 GiB. */

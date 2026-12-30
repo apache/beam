@@ -23,6 +23,7 @@ const path = require('path');
 
 const ALLOWED_ACTIONS = new Set([
   'opened',
+  'edited',
   'synchronize',
   'reopened',
   'converted_to_draft',

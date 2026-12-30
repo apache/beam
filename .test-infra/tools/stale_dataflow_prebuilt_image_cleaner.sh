@@ -19,6 +19,38 @@
 #
 set -euo pipefail
 
+# Parse optional --scope (all|private|public). Defaults to 'all' for backwards compatibility.
+SCOPE="all"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --scope)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --scope requires a value (all, private, or public)." >&2
+        exit 1
+      fi
+      SCOPE="$2"
+      shift 2
+      ;;
+    --scope=*)
+      SCOPE="${1#*=}"
+      shift
+      ;;
+    *)
+      echo "Error: Unknown argument '$1'. Usage: $0 [--scope all|private|public]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "${SCOPE}" in
+  all|private|public)
+    ;;
+  *)
+    echo "Error: Invalid --scope '${SCOPE}'. Expected one of: all, private, public." >&2
+    exit 1
+    ;;
+esac
+
 # Clean up private registry (us.gcr.io)
 # Images more than 5 day old and not the latest (either has latest label or newest)
 
@@ -34,7 +66,13 @@ elif [[ $OSTYPE == "darwin"* ]]; then
   DELETE_BEFORE_PRIVATE=$(date -j -v-3d '+%Y-%m-%dT%H:%M:%S')
 fi
 
-REPOSITORIES=("${PRIVATE_REPOSITORIES[@]/#/us.gcr.io/apache-beam-testing/}" "${PUBLIC_REPOSITORIES[@]/#/gcr.io/apache-beam-testing/}")
+REPOSITORIES=()
+if [[ "${SCOPE}" == "all" || "${SCOPE}" == "private" ]]; then
+  REPOSITORIES+=("${PRIVATE_REPOSITORIES[@]/#/us.gcr.io/apache-beam-testing/}")
+fi
+if [[ "${SCOPE}" == "all" || "${SCOPE}" == "public" ]]; then
+  REPOSITORIES+=("${PUBLIC_REPOSITORIES[@]/#/gcr.io/apache-beam-testing/}")
+fi
 
 # walk repos recursively
 IMAGE_NAMES=""

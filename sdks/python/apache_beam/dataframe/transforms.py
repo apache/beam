@@ -482,7 +482,7 @@ def _total_memory_usage(frame):
     return size
   except AttributeError:
     # Don't know, assume it's really big.
-    float('inf')
+    return float('inf')
 
 
 class _PreBatch(beam.DoFn):

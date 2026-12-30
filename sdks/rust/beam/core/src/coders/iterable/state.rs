@@ -40,19 +40,19 @@ fn state_backed_iterable_message(decoded_so_far: usize) -> String {
 /// Runs `on_element` `count` times, stopping if empty-encoded elements exceed
 /// `MAX_EMPTY_ELEMENTS` across the iterable or the callback replaces the slice with a longer one.
 fn walk_elements<A>(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     count: usize,
     empty_elements: &mut usize,
     acc: &mut A,
     mut on_element: impl FnMut(&mut A, &mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
     for _ in 0..count {
-        let before = reader.len();
-        on_element(acc, reader)?;
-        let after = reader.len();
+        let before = input.len();
+        on_element(acc, input)?;
+        let after = input.len();
         if after > before {
             return Err(CoderError::Format(
-                "iterable element decoder replaced reader with a longer slice".to_string(),
+                "iterable element decoder replaced input with a longer slice".to_string(),
             ));
         }
         if after == before {
@@ -70,18 +70,18 @@ fn walk_elements<A>(
 /// Parses one fixed-count, chunked, or state-backed iterable framing and returns any
 /// continuation token bytes.
 fn walk_iterable<'a, A>(
-    reader: &mut &'a [u8],
+    input: &mut &'a [u8],
     acc: &mut A,
     mut on_block_len: impl FnMut(&mut A, usize, usize),
     mut on_element: impl FnMut(&mut A, &mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<Option<&'a [u8]>, CoderError> {
     let mut empty_elements = 0usize;
-    let raw_count = read_be_i32(reader)?;
+    let raw_count = read_be_i32(input)?;
     if raw_count >= 0 {
         let count = usize::try_from(raw_count)
             .map_err(|_| CoderError::Format(format!("Invalid iterable count: {raw_count}")))?;
-        on_block_len(acc, count, reader.len());
-        walk_elements(reader, count, &mut empty_elements, acc, on_element)?;
+        on_block_len(acc, count, input.len());
+        walk_elements(input, count, &mut empty_elements, acc, on_element)?;
         return Ok(None);
     }
     if raw_count != -1 {
@@ -90,14 +90,14 @@ fn walk_iterable<'a, A>(
         )));
     }
     loop {
-        match VarIntCoder::decode_varint(reader)? {
+        match VarIntCoder::decode_varint(input)? {
             0 => return Ok(None),
             -1 => {
-                let raw_len = VarIntCoder::decode_varint(reader)?;
+                let raw_len = VarIntCoder::decode_varint(input)?;
                 let token_len = usize::try_from(raw_len).map_err(|_| {
                     CoderError::Format(format!("Invalid continuation token length: {raw_len}"))
                 })?;
-                return Ok(Some(take_bytes(reader, token_len)?));
+                return Ok(Some(take_bytes(input, token_len)?));
             }
             n if n < 0 => {
                 return Err(CoderError::Format(format!(
@@ -108,8 +108,8 @@ fn walk_iterable<'a, A>(
                 let chunk_len = usize::try_from(n).map_err(|_| {
                     CoderError::Format(format!("Invalid iterable chunk header: {n}"))
                 })?;
-                on_block_len(acc, chunk_len, reader.len());
-                walk_elements(reader, chunk_len, &mut empty_elements, acc, &mut on_element)?;
+                on_block_len(acc, chunk_len, input.len());
+                walk_elements(input, chunk_len, &mut empty_elements, acc, &mut on_element)?;
             }
         }
     }
@@ -118,19 +118,19 @@ fn walk_iterable<'a, A>(
 /// Skips one wire iterable (fixed count, chunked, or state-backed with a token) without
 /// allocating elements or opening a state stream.
 pub(in crate::coders) fn skip_iterable(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     skip_element: impl Fn(&mut &[u8]) -> Result<(), CoderError>,
 ) -> Result<(), CoderError> {
-    walk_iterable(reader, &mut (), |(), _, _| {}, |(), r| skip_element(r))?;
+    walk_iterable(input, &mut (), |(), _, _| {}, |(), i| skip_element(i))?;
     Ok(())
 }
 
 /// Decodes a fixed-count or chunked iterable without a state channel.
 pub(in crate::coders) fn decode_inline_iterable<T>(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
 ) -> Result<Vec<T>, CoderError> {
-    let (result, token) = read_iterable_prefix(reader, decode_element)?;
+    let (result, token) = read_iterable_prefix(input, decode_element)?;
     if token.is_some() {
         return Err(CoderError::StateStream(state_backed_iterable_message(
             result.len(),
@@ -141,18 +141,18 @@ pub(in crate::coders) fn decode_inline_iterable<T>(
 
 /// Reads the inlined elements of an iterable and returns `(elements, continuation_token)`.
 pub(super) fn read_iterable_prefix<'a, T>(
-    reader: &mut &'a [u8],
+    input: &mut &'a [u8],
     mut decode_element: impl FnMut(&mut &[u8]) -> Result<T, CoderError>,
 ) -> Result<(Vec<T>, Option<&'a [u8]>), CoderError> {
     let mut prefix = Vec::new();
     let token = walk_iterable(
-        reader,
+        input,
         &mut prefix,
         // `n` is the upcoming block's count from the wire; cap each reservation to bound
         // hostile counts while keeping `Vec::reserve` geometric growth across chunks.
         |buf, n, remaining| buf.reserve(n.min(remaining).min(1024)),
-        |buf, r| {
-            buf.push(decode_element(r)?);
+        |buf, i| {
+            buf.push(decode_element(i)?);
             Ok(())
         },
     )?;
@@ -195,17 +195,17 @@ pub(super) fn open_beam_iterable_suffix<T: 'static>(
 
 /// Decodes an iterable into a `Vec<T>` and fetches all state suffix elements.
 ///
-/// `decode_element` decodes elements in [`Context::Nested`](crate::coders::Context::Nested) and
-/// must advance `reader` by at least one byte on non-empty state pages. Decoding rejects more
-/// than 1,024 empty-encoded elements per iterable and fails if a token arrives when `state_reader`
-/// is `None`.
+/// `decode_element` decodes elements in [`Context::Nested`](crate::coders::Context::Nested),
+/// follows the [`Coder::decode`](crate::coders::Coder::decode) `UnexpectedEof` contract, and must
+/// advance `input` by at least one byte on non-empty state pages. Decoding rejects more than 1,024
+/// empty-encoded elements per iterable and fails if a token arrives when `state_reader` is `None`.
 #[doc(hidden)]
 pub fn decode_iterable_with_state<T>(
-    reader: &mut &[u8],
+    input: &mut &[u8],
     decode_element: impl Fn(&mut &[u8]) -> Result<T, CoderError>,
     state_reader: Option<&dyn StateStreamReader>,
 ) -> Result<Vec<T>, CoderError> {
-    let (mut result, token) = read_iterable_prefix(reader, &decode_element)?;
+    let (mut result, token) = read_iterable_prefix(input, &decode_element)?;
     let Some(token) = token else {
         return Ok(result);
     };
@@ -317,7 +317,7 @@ impl PageStreamReader {
                     else {
                         self.finish();
                         return Some(Err(CoderError::Format(
-                            "state-backed iterable element decoder did not advance reader"
+                            "state-backed iterable element decoder did not advance input"
                                 .to_string(),
                         )));
                     };

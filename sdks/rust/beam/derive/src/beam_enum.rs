@@ -135,16 +135,16 @@ pub(crate) fn expand_enum(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
             fn encode_field(
                 &self,
-                writer: &mut ::std::vec::Vec<u8>,
+                output: &mut ::std::vec::Vec<u8>,
             ) -> ::core::result::Result<(), #krate::coders::CoderError> {
                 let label = match self { #(#to_arms),* };
-                #krate::schema::derive_support::encode_str_field(label, writer)
+                #krate::schema::derive_support::encode_str_field(label, output)
             }
 
             fn decode_field(
-                reader: &mut &[u8],
+                input: &mut &[u8],
             ) -> ::core::result::Result<Self, #krate::coders::CoderError> {
-                let label = #krate::schema::derive_support::read_str_field(reader)?;
+                let label = #krate::schema::derive_support::read_str_field(input)?;
                 match label {
                     #(#from_arms,)*
                     other => ::core::result::Result::Err(#krate::coders::CoderError::Schema(

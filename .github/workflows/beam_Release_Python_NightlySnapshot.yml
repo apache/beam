@@ -22,27 +22,16 @@ on:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
-  pull-requests: read
-  checks: read
   contents: read
-  deployments: read
-  id-token: none
-  issues: read
-  discussions: read
-  packages: read
-  pages: read
-  repository-projects: read
-  security-events: read
-  statuses: read
 
 env:
   DEVELOCITY_ACCESS_KEY: ${{ secrets.BEAM_DEVELOCITY_ACCESS_KEY }}
+  BEAM_DISABLE_REMOTE_CACHE: 'true'
 
 jobs:
   beam_Release_Python_NightlySnapshot:
     name: ${{ matrix.job_name }}
-    runs-on: [self-hosted, ubuntu-24.04, main]
+    runs-on: [self-hosted, ubuntu-24.04, release]
     strategy:
       matrix:
         job_name: [beam_Release_Python_NightlySnapshot]
@@ -60,14 +49,19 @@ jobs:
         with:
           java-version: default
           python-version: default
+          disable-cache: true
+          python-cache: false
+          tox-cache: false
       - name: run Cleanup script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:clean
+          arguments: --no-build-cache
       - name: run Snapshot script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:
           gradle-command: :sdks:python:buildSnapshot
+          arguments: --no-build-cache
       - name: Publish Python Artifacts
         run: |
           bash scripts/ci/run_snapshot_publish.sh snapshot
