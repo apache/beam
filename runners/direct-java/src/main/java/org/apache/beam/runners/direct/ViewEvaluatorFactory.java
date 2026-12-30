@@ -27,7 +27,7 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.WindowedValue;
 
 /**
- * The {@link DirectRunner} {@link TransformEvaluatorFactory} for the {@link DirectRunner-specific}
+ * The {@link DirectRunner} {@link TransformEvaluatorFactory} for the {@link DirectRunner}-specific
  * {@link WriteView} step.
  */
 @SuppressWarnings({
