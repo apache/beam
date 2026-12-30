@@ -102,12 +102,17 @@ class Secret(abc.ABC):
 
     For example, ``GcpSecret('projects/p/secrets/s/versions/1')`` returns
     ``'type:GcpSecret;version_name:projects/p/secrets/s/versions/1'``. The
-    string is accepted by :meth:`parse_secret_option` and by the Java SDK. It
-    only references the secret, and doesn't contain the secret value.
+    string is accepted by :meth:`parse_secret_option`. It only references the
+    secret, and doesn't contain the secret value.
+
+    The Java SDK only resolves secret types with a registered Java
+    ``SecretRegistrar``, currently :class:`GcpSecret` and
+    :class:`GcpHsmGeneratedSecret`, but not :class:`AwsSecret`.
 
     Raises:
       NotImplementedError: If this secret can't be referenced by a secret
         option, e.g. a :class:`RawSecret`.
+      ValueError: If a parameter is empty or contains ';' or '}'.
     """
     raise NotImplementedError(
         f'{type(self).__name__} cannot be converted to a secret option.')
@@ -497,7 +502,7 @@ class AwsSecret(Secret):
         self._client_settings == other._client_settings)
 
   # Client settings that can be written in a secret option. Other settings,
-  # e.g. verify and disable_ssl, aren't supported by the Java SDK.
+  # e.g. verify and disable_ssl, can only be set with pipeline options.
   _SECRET_OPTION_CLIENT_SETTINGS = frozenset({'region_name', 'endpoint_url'})
 
   def to_secret_option(self) -> str:
@@ -505,6 +510,9 @@ class AwsSecret(Secret):
 
     AWS credentials and settings from pipeline options are not part of the
     secret option; they are applied where the secret option is parsed.
+
+    Note that the Java SDK can't resolve ``AwsSecret`` secret options or
+    placeholders yet, e.g. in Managed Iceberg transforms.
 
     Raises:
       ValueError: If the secret has client settings other than
@@ -523,8 +531,9 @@ class AwsSecret(Secret):
           "instead.")
     params = {
         'secret_id': self._secret_id,
-        'version_id': self._version_id,
-        'version_stage': self._version_stage,
+        # Empty optional values are unset, as in get_secret_bytes.
+        'version_id': self._version_id or None,
+        'version_stage': self._version_stage or None,
     }
     params.update(sorted(client_settings.items()))
     return _format_secret_option('AwsSecret', params)
@@ -730,13 +739,17 @@ def _format_secret_option(
   """Formats 'type:<secret_type>;<param>:<value>;...', skipping None values.
 
   Raises:
-    ValueError: If a value contains ';' or '}', which secret options and
-      placeholders cannot hold.
+    ValueError: If a value is empty or contains ';' or '}', which secret
+      options and placeholders cannot hold.
   """
   parts = [f'type:{secret_type}']
   for name, value in params.items():
     if value is None:
       continue
+    if not value:
+      raise ValueError(
+          f"{secret_type} parameter '{name}' cannot be empty in a secret "
+          "option.")
     if ';' in value or '}' in value:
       raise ValueError(
           f"{secret_type} parameter '{name}' cannot be written in a secret "

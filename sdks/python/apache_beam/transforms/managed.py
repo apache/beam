@@ -63,8 +63,12 @@ Secrets in Iceberg properties
 =============================
 For the Iceberg transforms (``ICEBERG``, ``ICEBERG_CDC`` and
 ``ICEBERG_ADD_FILES``), values in ``catalog_properties`` and
-``config_properties`` can be :class:`apache_beam.utils.secret.Secret` objects
-instead of plain-text credentials::
+``config_properties`` can be Google Cloud secrets
+(:class:`apache_beam.utils.secret.GcpSecret` or
+:class:`apache_beam.utils.secret.GcpHsmGeneratedSecret`) instead of plain-text
+credentials. Other secrets aren't supported yet: a ``RawSecret`` raises
+``NotImplementedError``, and the Java transforms can't resolve an
+``AwsSecret``::
 
   from apache_beam.utils.secret import GcpSecret
 

@@ -675,6 +675,30 @@ class SecretOptionTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, 'disable_ssl'):
       secret.to_secret_option()
 
+  def test_aws_secret_with_version_id(self):
+    secret = AwsSecret('my-secret', version_id='v1')
+    self.assertEqual(
+        'type:AwsSecret;secret_id:my-secret;version_id:v1',
+        secret.to_secret_option())
+    self.assertEqual(
+        secret, Secret.parse_secret_option(secret.to_secret_option()))
+
+  def test_aws_secret_empty_optional_values_are_unset(self):
+    secret = AwsSecret('my-secret', version_id='', version_stage='')
+    self.assertEqual(
+        'type:AwsSecret;secret_id:my-secret', secret.to_secret_option())
+
+  def test_aws_secret_pipeline_options_are_not_written(self):
+    secret = AwsSecret('my-secret')
+    secret.apply_pipeline_options({
+        'aws_access_key_id': 'test-access-key-id',
+        'aws_secret_access_key': 'test-secret-access-key',
+        'aws_disable_ssl': True,
+    })
+    # Neither credentials nor other settings from pipeline options are written.
+    self.assertEqual(
+        'type:AwsSecret;secret_id:my-secret', secret.to_secret_option())
+
   def test_raw_secret_raises(self):
     secret = RawSecret('plain')
     with self.assertRaises(NotImplementedError):
@@ -683,9 +707,11 @@ class SecretOptionTest(unittest.TestCase):
       secret.to_placeholder()
 
   def test_value_that_cannot_be_written_raises(self):
-    for version_name in ['projects/p/secrets/s;x', 'projects/p/secrets/s}']:
+    for version_name in ['projects/p/secrets/s;x', 'projects/p/secrets/s}', '']:
       with self.assertRaises(ValueError):
         GcpSecret(version_name).to_secret_option()
+    with self.assertRaises(ValueError):
+      AwsSecret('').to_secret_option()
 
 
 if __name__ == "__main__":
