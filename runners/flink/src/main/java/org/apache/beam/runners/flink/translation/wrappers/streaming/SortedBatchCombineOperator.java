@@ -200,6 +200,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     private transient @Nullable LengthPrefixedCoderTypeSerializer<Iterable<InputT>> spillSerializer;
     private transient @Nullable List<Iterable<InputT>> pending;
     private transient long bufferedBytes;
+    private transient boolean hasUnknownSize;
     private transient @Nullable List<MemorySegment> spillSegments;
     private transient @Nullable SpillFile currentSpillFile;
     private transient long spilledCount;
@@ -247,7 +248,8 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
         return false;
       }
       if (currentSpillFile == null) {
-        if (bufferedBytes + encodedSize < spillThresholdBytes) {
+        int nextCount = (pending == null ? 0 : pending.size()) + 1;
+        if (!shouldSpill(bufferedBytes + encodedSize, nextCount)) {
           return false;
         }
         bufferedBytes += encodedSize;
@@ -278,17 +280,21 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       pending.add(accumulator);
       if (encodedSize >= 0) {
         bufferedBytes += encodedSize;
+      } else {
+        hasUnknownSize = true;
       }
-      if (ioManager != null && spillSerializer != null && shouldSpill(encodedSize)) {
+      if (ioManager != null
+          && spillSerializer != null
+          && shouldSpill(bufferedBytes, pending.size())) {
         spillPending();
       }
     }
 
-    private boolean shouldSpill(int encodedSize) {
-      if (encodedSize >= 0) {
-        return bufferedBytes >= spillThresholdBytes;
+    private boolean shouldSpill(long bytes, int count) {
+      if (bytes >= spillThresholdBytes) {
+        return true;
       }
-      return pending != null && pending.size() >= spillThresholdCount;
+      return hasUnknownSize && count >= spillThresholdCount;
     }
 
     private void spillPending() throws IOException {
@@ -314,6 +320,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
     @Override
     public Iterable<InputT> finish(PipelineOptions options) throws IOException {
       bufferedBytes = 0;
+      hasUnknownSize = false;
       releaseUnreachableSpills();
       if (currentSpillFile != null) {
         SpillFile file = currentSpillFile;
@@ -362,6 +369,7 @@ public class SortedBatchCombineOperator<K, AccumT, OutputT>
       spillSegments = null;
       spilledCount = 0;
       bufferedBytes = 0;
+      hasUnknownSize = false;
       pending = null;
       closer.close();
     }

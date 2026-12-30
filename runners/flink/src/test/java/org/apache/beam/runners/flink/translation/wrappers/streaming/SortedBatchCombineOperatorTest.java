@@ -626,6 +626,33 @@ public class SortedBatchCombineOperatorTest {
     }
   }
 
+  @Test
+  public void mixedUnknownAndKnownSizeRecordsUseCountThreshold() throws Exception {
+    try (IOManagerAsync ioManager = new IOManagerAsync(tempFolder.getRoot().getPath())) {
+      SortedBatchCombineOperator.BufferingCombiner<String> combiner =
+          new SortedBatchCombineOperator.BufferingCombiner<>(
+              IterableCoder.of(StringUtf8Coder.of()), 1024L * 1024L, 2);
+      combiner.open(ioManager);
+      FlinkPipelineOptions opts = options();
+
+      // Unknown-size record followed by a small known-size record hits the count threshold.
+      combiner.add(singletonList("a"), opts);
+      combiner.add(singletonList("b"), 50, opts);
+      Iterable<String> first = combiner.finish(opts);
+      assertThat(first, instanceOf(DiskBackedIterable.class));
+      assertThat(first, contains("a", "b"));
+
+      // Next key has only small known-size records and stays in memory.
+      combiner.add(singletonList("c"), 50, opts);
+      combiner.add(singletonList("d"), 50, opts);
+      Iterable<String> second = combiner.finish(opts);
+      assertThat(second, not(instanceOf(DiskBackedIterable.class)));
+      assertThat(second, contains("c", "d"));
+
+      combiner.close();
+    }
+  }
+
   private static WindowedValue<KV<Long, Iterable<String>>> lazyElement(
       LengthPrefixedCoderTypeSerializer<WindowedValue<KV<Long, Iterable<String>>>> serializer,
       long key,
