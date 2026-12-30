@@ -422,6 +422,40 @@ class TestParquet(unittest.TestCase):
             | Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
+  def test_read_rows_reordered_projection(self):
+    path = os.path.join(self.temp_dir, 'data.parquet')
+    pq.write_table(
+        pa.table({
+            'prompt': ['p0', 'p1'], 'extra': [1, 2], 'label': ['l0', 'l1']
+        }),
+        path,
+        row_group_size=1)
+    with TestPipeline() as p:
+      pairs = (
+          p
+          | ReadFromParquet(path, columns=['label', 'prompt'], as_rows=True)
+          | Map(lambda row: (row.prompt, row.label)))
+      assert_that(pairs, equal_to([('p0', 'l0'), ('p1', 'l1')]))
+
+  def test_read_rows_across_files_with_different_column_order(self):
+    pq.write_table(
+        pa.table({
+            'prompt': ['p0'], 'label': ['l0']
+        }),
+        os.path.join(self.temp_dir, 'a.parquet'))
+    pq.write_table(
+        pa.table({
+            'label': ['l1'], 'prompt': ['p1']
+        }),
+        os.path.join(self.temp_dir, 'b.parquet'))
+    with TestPipeline() as p:
+      pairs = (
+          p
+          | ReadFromParquet(
+              os.path.join(self.temp_dir, '*.parquet'), as_rows=True)
+          | Map(lambda row: (row.prompt, row.label)))
+      assert_that(pairs, equal_to([('p0', 'l0'), ('p1', 'l1')]))
+
   def test_schema_read_write_with_pathlike(self):
     with TemporaryDirectory() as tmp_dirname:
       path = pathlib.Path(tmp_dirname) / 'tmp_filename'

@@ -194,9 +194,14 @@ class _RowDictionariesToArrowTable(DoFn):
 class _ArrowTableToBeamRows(DoFn):
   def __init__(self, beam_type):
     self._beam_type = beam_type
+    self._column_names = list(beam_type._fields)
 
   @DoFn.yields_batches
   def process(self, element) -> Iterator[paTable]:
+    # The batch converter pairs fields and columns by position. A projection or
+    # a different file in the same glob can change the physical column order.
+    if element.column_names != self._column_names:
+      element = element.select(self._column_names)
     yield element
 
   def infer_output_type(self, input_type):
