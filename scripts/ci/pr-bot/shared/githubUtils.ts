@@ -88,6 +88,31 @@ export async function requestPrReviewers(
   }
 }
 
+export async function removeRequestedReviewers(
+  pullNumber: number,
+  reviewers: string[],
+  githubClient?: any
+) {
+  if (!reviewers || reviewers.length === 0) {
+    return;
+  }
+  const client = githubClient || getGitHubClient();
+  for (const reviewer of reviewers) {
+    try {
+      await client.rest.pulls.removeRequestedReviewers({
+        owner: REPO_OWNER,
+        repo: REPO,
+        pull_number: pullNumber,
+        reviewers: [reviewer],
+      });
+    } catch (err) {
+      console.log(
+        `Unable to remove requested reviewer ${reviewer} on PR ${pullNumber} (best effort): ${err}`
+      );
+    }
+  }
+}
+
 export async function nextActionReviewers(
   pullNumber: number,
   existingLabels: Label[]
@@ -114,6 +139,46 @@ export async function nextActionAuthor(
     issue_number: pullNumber,
     labels: newLabels,
   });
+}
+
+export async function addLabels(
+  pullNumber: number,
+  labels: string[],
+  githubClient?: any
+) {
+  if (!labels || labels.length === 0) {
+    return;
+  }
+  const client = githubClient || getGitHubClient();
+  await client.rest.issues.addLabels({
+    owner: REPO_OWNER,
+    repo: REPO,
+    issue_number: pullNumber,
+    labels,
+  });
+}
+
+export async function removeLabelSafe(
+  pullNumber: number,
+  labelName: string,
+  githubClient?: any
+) {
+  const client = githubClient || getGitHubClient();
+  try {
+    await client.rest.issues.removeLabel({
+      owner: REPO_OWNER,
+      repo: REPO,
+      issue_number: pullNumber,
+      name: labelName,
+    });
+  } catch (err: any) {
+    if (err?.status === 404) {
+      return;
+    }
+    console.log(
+      `Unable to remove label '${labelName}' from PR ${pullNumber} (best effort): ${err}`
+    );
+  }
 }
 
 export async function closePr(pullNumber: number) {
@@ -261,4 +326,57 @@ export function hasLabel(pull: any, labelName: string): boolean {
       (typeof label === "string" ? label : label?.name || "").toLowerCase() ===
       labelName.toLowerCase()
   );
+}
+
+// Reduces a chronological list of PR reviews per reviewer (case-insensitively),
+// updating each reviewer's latest decisive state on APPROVED, CHANGES_REQUESTED,
+// or DISMISSED (ignoring COMMENTED/PENDING), and returns logins whose latest
+// decisive state is APPROVED.
+export function reduceActiveApprovedReviewers(reviews: any[]): string[] {
+  const latestByUser = new Map<string, { login: string; state: string }>();
+  for (const review of reviews || []) {
+    const login = review?.user?.login;
+    const state = (review?.state || "").toUpperCase();
+    if (!login) {
+      continue;
+    }
+    if (
+      state === "APPROVED" ||
+      state === "CHANGES_REQUESTED" ||
+      state === "DISMISSED"
+    ) {
+      latestByUser.set(login.toLowerCase(), { login, state });
+    }
+  }
+  const approved: string[] = [];
+  for (const entry of latestByUser.values()) {
+    if (entry.state === "APPROVED") {
+      approved.push(entry.login);
+    }
+  }
+  return approved;
+}
+
+export async function getActiveApprovedReviewers(
+  pullNumber: number,
+  client?: any
+): Promise<string[]> {
+  const ghClient = client || getGitHubClient();
+  const reviews =
+    typeof ghClient.paginate === "function"
+      ? await ghClient.paginate(ghClient.rest.pulls.listReviews, {
+          owner: REPO_OWNER,
+          repo: REPO,
+          pull_number: pullNumber,
+          per_page: 100,
+        })
+      : (
+          await ghClient.rest.pulls.listReviews({
+            owner: REPO_OWNER,
+            repo: REPO,
+            pull_number: pullNumber,
+            per_page: 100,
+          })
+        ).data || [];
+  return reduceActiveApprovedReviewers(reviews);
 }

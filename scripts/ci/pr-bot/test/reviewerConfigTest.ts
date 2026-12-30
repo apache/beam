@@ -42,6 +42,11 @@ const configContents = `labels:
   exclusionList: []
 fallbackReviewers: ["testReviewer5", "testReviewer1", "testReviewer3"] # List of committers to use when no label matches
 trustedContributors: ["TrustedUser1", "trustedUser2"]
+rateLimit:
+  maxReviewsPerWindow: 10
+  windowDays: 10
+  reviewerOverrides:
+    testReviewer1: 5
 `;
 describe("ReviewerConfig", function () {
   before(function () {
@@ -313,6 +318,85 @@ describe("ReviewerConfig", function () {
           "testReviewer1",
           "newReviewer",
         ]);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("getRateLimitConfig()", function () {
+    it("should return configured rateLimit settings and overrides", function () {
+      const config = new ReviewerConfig(configPath);
+      assert.deepEqual(config.getRateLimitConfig(), {
+        maxReviewsPerWindow: 10,
+        windowDays: 10,
+        reviewerOverrides: { testReviewer1: 5 },
+      });
+    });
+
+    it("should ignore non-finite or array rateLimit overrides and fall back to defaults", function () {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-rl-"));
+      try {
+        const badPath = path.join(tmpDir, "bad.yml");
+        fs.writeFileSync(
+          badPath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: .nan
+  windowDays: .inf
+  reviewerOverrides:
+    - 1
+    - 2
+`
+        );
+        const badCfg = new ReviewerConfig(badPath);
+        assert.deepEqual(badCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 10,
+          windowDays: 10,
+          reviewerOverrides: {},
+        });
+
+        const mixedOverridesPath = path.join(tmpDir, "mixed.yml");
+        fs.writeFileSync(
+          mixedOverridesPath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: 8
+  windowDays: 7
+  reviewerOverrides:
+    goodUser: 3
+    nanUser: .nan
+    infUser: .inf
+    strUser: "5"
+`
+        );
+        const mixedCfg = new ReviewerConfig(mixedOverridesPath);
+        assert.deepEqual(mixedCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 8,
+          windowDays: 7,
+          reviewerOverrides: { goodUser: 3 },
+        });
+
+        const negativePath = path.join(tmpDir, "negative.yml");
+        fs.writeFileSync(
+          negativePath,
+          `labels: []
+fallbackReviewers: []
+rateLimit:
+  maxReviewsPerWindow: -2
+  windowDays: 0
+  reviewerOverrides:
+    negUser: -5
+`
+        );
+        const negativeCfg = new ReviewerConfig(negativePath);
+        assert.deepEqual(negativeCfg.getRateLimitConfig(), {
+          maxReviewsPerWindow: 10,
+          windowDays: 10,
+          reviewerOverrides: { negUser: 0 },
+        });
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

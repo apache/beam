@@ -19,7 +19,17 @@
 const yaml = require("js-yaml");
 const fs = require("fs");
 import { Label } from "./githubUtils";
-const { NO_MATCHING_LABEL } = require("./constants");
+const {
+  NO_MATCHING_LABEL,
+  DEFAULT_MAX_REVIEWS_PER_WINDOW,
+  DEFAULT_RATE_LIMIT_WINDOW_DAYS,
+} = require("./constants");
+
+export interface RateLimitConfig {
+  maxReviewsPerWindow: number;
+  windowDays: number;
+  reviewerOverrides: { [reviewer: string]: number };
+}
 
 export class ReviewerConfig {
   private config: any;
@@ -44,39 +54,71 @@ export class ReviewerConfig {
   }
 
   // Given a list of labels and an exclusion list of reviewers not to include (e.g. the author)
+  // returns all matching labels ordered by priority ascending (lower priority number = higher
+  // priority; ties within the same priority tier are shuffled). Falls back to
+  // NO_MATCHING_LABEL with fallbackReviewers only when no configured label has reviewers.
+  getOrderedReviewersForLabels(
+    labels: Label[],
+    exclusionList: string[]
+  ): { label: string; reviewers: string[] }[] {
+    const byPriority = new Map<
+      number,
+      { label: string; reviewers: string[] }[]
+    >();
+    const seenLabels = new Set<string>();
+
+    for (const label of labels || []) {
+      const normalized = (label?.name || "").toLowerCase();
+      if (!normalized || seenLabels.has(normalized)) {
+        continue;
+      }
+      seenLabels.add(normalized);
+      const reviewers = this.getReviewersForLabel(label.name, exclusionList);
+      if (reviewers.length > 0) {
+        const priority = this.getPriorityForLabel(label.name);
+        const bucket = byPriority.get(priority) || [];
+        bucket.push({ label: label.name, reviewers });
+        byPriority.set(priority, bucket);
+      }
+    }
+
+    if (byPriority.size === 0) {
+      const fallbackReviewers = this.getFallbackReviewers(exclusionList);
+      if (fallbackReviewers.length > 0) {
+        return [{ label: NO_MATCHING_LABEL, reviewers: fallbackReviewers }];
+      }
+      return [];
+    }
+
+    const sortedPriorities = Array.from(byPriority.keys()).sort(
+      (a, b) => a - b
+    );
+    const ordered: { label: string; reviewers: string[] }[] = [];
+    for (const priority of sortedPriorities) {
+      const bucket = byPriority.get(priority)!;
+      for (let i = 0; i < bucket.length - 1; i++) {
+        const j = i + Math.floor(Math.random() * (bucket.length - i));
+        const tmp = bucket[i];
+        bucket[i] = bucket[j];
+        bucket[j] = tmp;
+      }
+      ordered.push(...bucket);
+    }
+    return ordered;
+  }
+
+  // Given a list of labels and an exclusion list of reviewers not to include (e.g. the author)
   // returns all possible reviewers for the single highest-priority matching label
   // (lower priority number = higher priority; ties broken randomly).
   getReviewersForLabels(
     labels: Label[],
     exclusionList: string[]
   ): { [key: string]: string[] } {
-    let labelToReviewerMapping: { [key: string]: string[] } = {};
-    let bestPriority: number = Number.MAX_SAFE_INTEGER;
-    let bestMatches: { label: string; reviewers: string[] }[] = [];
-
-    for (const label of labels || []) {
-      let reviewers = this.getReviewersForLabel(label.name, exclusionList);
-      if (reviewers.length > 0) {
-        const priority = this.getPriorityForLabel(label.name);
-        if (bestMatches.length === 0 || priority < bestPriority) {
-          bestPriority = priority;
-          bestMatches = [{ label: label.name, reviewers }];
-        } else if (priority === bestPriority) {
-          bestMatches.push({ label: label.name, reviewers });
-        }
-      }
+    const ordered = this.getOrderedReviewersForLabels(labels, exclusionList);
+    if (ordered.length === 0) {
+      return {};
     }
-    if (bestMatches.length > 0) {
-      const chosenMatch =
-        bestMatches[Math.floor(Math.random() * bestMatches.length)];
-      labelToReviewerMapping[chosenMatch.label] = chosenMatch.reviewers;
-    } else {
-      const fallbackReviewers = this.getFallbackReviewers(exclusionList);
-      if (fallbackReviewers.length > 0) {
-        labelToReviewerMapping[NO_MATCHING_LABEL] = fallbackReviewers;
-      }
-    }
-    return labelToReviewerMapping;
+    return { [ordered[0].label]: ordered[0].reviewers };
   }
 
   getPriorityForLabel(label: string): number {
@@ -133,6 +175,8 @@ export class ReviewerConfig {
 # trustedContributors lists trusted external contributors who share committer pr-bot
 # privileges (e.g., reviewer override commands). Keep in sync with .asf.yaml
 # creation_cap bypass_users where appropriate.
+# rateLimit configures the global rolling reviewer cap across all labels (never bypassed).
+# Individual reviewers may override their cap (including 0 while OOO) under reviewerOverrides.
 ${yaml.dump(this.config)}`;
 
     fs.writeFileSync(this.configPath, contents, { encoding: "utf-8" });
@@ -173,16 +217,48 @@ ${yaml.dump(this.config)}`;
     );
   }
 
+  getRateLimitConfig(): RateLimitConfig {
+    const raw = this.config.rateLimit || {};
+    const maxReviewsPerWindow =
+      Number.isFinite(raw.maxReviewsPerWindow) && raw.maxReviewsPerWindow >= 0
+        ? raw.maxReviewsPerWindow
+        : DEFAULT_MAX_REVIEWS_PER_WINDOW;
+    const windowDays =
+      Number.isFinite(raw.windowDays) && raw.windowDays > 0
+        ? raw.windowDays
+        : DEFAULT_RATE_LIMIT_WINDOW_DAYS;
+    const reviewerOverrides: { [reviewer: string]: number } = {};
+    if (
+      raw.reviewerOverrides &&
+      typeof raw.reviewerOverrides === "object" &&
+      !Array.isArray(raw.reviewerOverrides)
+    ) {
+      for (const [reviewer, cap] of Object.entries(raw.reviewerOverrides)) {
+        if (Number.isFinite(cap)) {
+          reviewerOverrides[reviewer] = Math.max(0, cap as number);
+        }
+      }
+    }
+    return {
+      maxReviewsPerWindow,
+      windowDays,
+      reviewerOverrides,
+    };
+  }
+
   private excludeFromReviewers(
     reviewers: string[],
     exclusionList: string[]
   ): string[] {
-    if (!exclusionList) {
+    if (!exclusionList || exclusionList.length === 0) {
       return reviewers;
     }
 
+    const excludedLower = new Set(
+      exclusionList.filter(Boolean).map((reviewer) => reviewer.toLowerCase())
+    );
     return reviewers.filter(
-      (reviewer) => exclusionList.indexOf(reviewer) == -1
+      (reviewer) => !excludedLower.has((reviewer || "").toLowerCase())
     );
   }
 }

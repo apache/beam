@@ -68,6 +68,7 @@ export class ReviewersForLabel {
     return earliestReviewer;
   }
 
+  // @deprecated Production callers use ReviewerRateLimiter.selectReviewerWithCapacity.
   // Given a list of available reviewers,
   // returns the next reviewer up based on who has reviewed least recently.
   // Updates this object to reflect their assignment.
@@ -103,6 +104,7 @@ export class ReviewersForLabel {
     return this.findLeastRecentlyAssignedReviewer(remainingFallbackReviewers);
   }
 
+  // @deprecated Production callers use ReviewerRateLimiter.selectCommitterWithCapacity.
   // Given the up to date list of available reviewers (excluding the author),
   // returns the next reviewer up based on who has reviewed least recently.
   // Updates this object to reflect their assignment.
@@ -128,9 +130,17 @@ export class ReviewersForLabel {
     }
 
     if (!earliestCommitter) {
+      if (
+        !fallbackReviewers ||
+        fallbackReviewers.length === 0 ||
+        fallbackReviewers === availableReviewers
+      ) {
+        console.log(`No committers available for label ${this.label}`);
+        return "";
+      }
       console.log(`No committers available for label ${this.label}`);
       console.log(`Using fallbackReviewers label instead of ${this.label}`);
-      return this.assignNextCommitter(fallbackReviewers, fallbackReviewers);
+      return this.assignNextCommitter(fallbackReviewers, []);
     }
     this.dateOfLastReviewAssignment[earliestCommitter] = Date.now();
     return earliestCommitter;

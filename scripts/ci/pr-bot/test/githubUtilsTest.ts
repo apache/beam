@@ -22,10 +22,12 @@ const {
   isBotLogin,
   isBotUser,
   isCommitterOrTrustedContributor,
+  removeRequestedReviewers,
   requestPrReviewers,
   getPullNumberFromPayload,
   getPrActionFromPayload,
   getRequestedReviewerFromPayload,
+  reduceActiveApprovedReviewers,
 } = require("../shared/githubUtils");
 
 describe("githubUtils", function () {
@@ -114,6 +116,34 @@ describe("githubUtils", function () {
         mockClient
       );
       assert.deepEqual(requested, [["collaboratorReviewer"]]);
+    });
+  });
+
+  describe("removeRequestedReviewers()", function () {
+    it("should remove each reviewer best-effort via the GitHub client", async function () {
+      const removed: string[][] = [];
+      const mockClient = {
+        rest: {
+          pulls: {
+            removeRequestedReviewers: async ({
+              reviewers,
+            }: {
+              reviewers: string[];
+            }) => {
+              if (reviewers[0] === "alreadyRemoved") {
+                throw new Error("Not found");
+              }
+              removed.push(reviewers);
+            },
+          },
+        },
+      };
+      await removeRequestedReviewers(
+        123,
+        ["alreadyRemoved", "carol"],
+        mockClient
+      );
+      assert.deepEqual(removed, [["carol"]]);
     });
   });
 
@@ -258,6 +288,19 @@ describe("githubUtils", function () {
         { login: "carol" }
       );
       assert.equal(getRequestedReviewerFromPayload({}, {}), undefined);
+    });
+    it("reduceActiveApprovedReviewers() tracks latest decisive state per reviewer", function () {
+      const reviews = [
+        { user: { login: "Alice" }, state: "APPROVED" },
+        { user: { login: "bob" }, state: "APPROVED" },
+        { user: { login: "alice" }, state: "CHANGES_REQUESTED" },
+        { user: { login: "bob" }, state: "COMMENTED" },
+        { user: { login: "carol" }, state: "APPROVED" },
+        { user: { login: "carol" }, state: "DISMISSED" },
+        { user: { login: "dave" }, state: "CHANGES_REQUESTED" },
+        { user: { login: "Dave" }, state: "APPROVED" },
+      ];
+      assert.deepEqual(reduceActiveApprovedReviewers(reviews), ["bob", "Dave"]);
     });
   });
 });

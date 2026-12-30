@@ -21,9 +21,19 @@ const fs = require("fs");
 const path = require("path");
 const { Pr } = require("./pr");
 const { ReviewersForLabel } = require("./reviewersForLabel");
-const { BOT_NAME, PR_STATE_DIR } = require("./constants");
+const { ReviewerRateLimiter } = require("./reviewerRateLimiter");
+const {
+  BOT_NAME,
+  PR_STATE_DIR,
+  REVIEWER_ASSIGNMENTS_DIR,
+} = require("./constants");
+
+function getReviewerAssignmentsFileName(reviewerLower: string): string {
+  return `${reviewerLower.toLowerCase().replace(/[^a-z0-9-]/g, "_")}.json`;
+}
 
 const MAX_PUSH_ATTEMPTS = 3;
+let remoteSyncVersion = 0;
 
 function getPrFileName(prNumber) {
   return `pr-${prNumber}.json`.toLowerCase();
@@ -89,6 +99,7 @@ export async function commitStateToRepo(
           "pr-bot-state",
         ]);
       }
+      remoteSyncVersion += 1;
     }
   }
   return true;
@@ -125,6 +136,237 @@ export class PersistentState {
       "state",
       new ReviewersForLabel(label, newState)
     );
+  }
+
+  private readAllReviewerAssignmentsFromDisk(): { [reviewer: string]: any[] } {
+    const assignments: { [reviewer: string]: any[] } = {};
+    if (fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
+      for (const file of fs.readdirSync(REVIEWER_ASSIGNMENTS_DIR)) {
+        if (!file.endsWith(".json")) {
+          continue;
+        }
+        const raw = JSON.parse(
+          fs.readFileSync(path.join(REVIEWER_ASSIGNMENTS_DIR, file), {
+            encoding: "utf-8",
+          })
+        );
+        const reviewerKey = (
+          raw?.reviewer || file.slice(0, -".json".length)
+        ).toLowerCase();
+        if (reviewerKey && Array.isArray(raw?.entries) && raw.entries.length > 0) {
+          assignments[reviewerKey] = raw.entries;
+        }
+      }
+    }
+    return assignments;
+  }
+
+  // Returns the global rolling reviewer assignment log used for rate limiting.
+  // Stored as one file per reviewer under state/reviewer-assignments/<reviewer>.json
+  // so concurrent updates to different reviewers rebase cleanly without conflicts.
+  async getReviewerAssignmentsState(): Promise<typeof ReviewerRateLimiter> {
+    await this.ensureCorrectBranch();
+    const limiter = new ReviewerRateLimiter({
+      assignments: this.readAllReviewerAssignmentsFromDisk(),
+    });
+    limiter._remoteSyncVersion = remoteSyncVersion;
+    return limiter;
+  }
+
+  // Refreshes an in-memory ReviewerRateLimiter from disk whenever any state
+  // write (`commitStateToRepo` or `writeReviewerAssignmentsState`) rebased or
+  // merged remote commits since `stateObj` was last synchronized.
+  syncReviewerAssignmentsFromDisk(stateObj: any): boolean {
+    if (!stateObj || stateObj._remoteSyncVersion === remoteSyncVersion) {
+      return false;
+    }
+    const diskAssignments = this.readAllReviewerAssignmentsFromDisk();
+    if (
+      typeof stateObj.getDirtyReviewers === "function" &&
+      typeof stateObj.mergeReviewerEntries === "function"
+    ) {
+      for (const reviewerKey of stateObj.getDirtyReviewers()) {
+        const key = (reviewerKey || "").toLowerCase();
+        if (!key) {
+          continue;
+        }
+        const merged = stateObj.mergeReviewerEntries(
+          key,
+          diskAssignments[key] || []
+        );
+        if (merged.length === 0) {
+          delete diskAssignments[key];
+        } else {
+          diskAssignments[key] = merged;
+        }
+      }
+    }
+    stateObj.assignments = diskAssignments;
+    stateObj._remoteSyncVersion = remoteSyncVersion;
+    return true;
+  }
+
+  // Persists only modified reviewers' assignment files under
+  // state/reviewer-assignments/<reviewer>.json. Each attempt re-reads the
+  // latest file on disk and merges pending deltas on top (writing empty arrays
+  // instead of deleting files to avoid Git modify/delete conflicts), and on
+  // push rejection resets our single commit, fetches/rebases origin/pr-bot-state,
+  // and replays deltas so concurrent updates to the same reviewer are preserved.
+  async writeReviewerAssignmentsState(
+    newState: any,
+    maxPushAttempts: number = MAX_PUSH_ATTEMPTS
+  ) {
+    await this.ensureCorrectBranch();
+    const hasDeltaTracking =
+      typeof newState?.getDirtyReviewers === "function" &&
+      typeof newState?.mergeReviewerEntries === "function";
+    const stateObj = hasDeltaTracking
+      ? newState
+      : new ReviewerRateLimiter(newState);
+    const reviewersToWrite: string[] = hasDeltaTracking
+      ? stateObj.getDirtyReviewers()
+      : Object.keys(stateObj.assignments || {});
+
+    if (reviewersToWrite.length === 0) {
+      return;
+    }
+
+    const readDiskEntries = (filePath: string): any[] => {
+      if (!fs.existsSync(filePath)) {
+        return [];
+      }
+      const raw = JSON.parse(fs.readFileSync(filePath, { encoding: "utf-8" }));
+      return Array.isArray(raw?.entries) ? raw.entries : [];
+    };
+
+    const syncInMemoryState = (
+      mergedByReviewer: Map<string, any[]>,
+      rebased: boolean
+    ) => {
+      if (rebased || stateObj._remoteSyncVersion !== remoteSyncVersion) {
+        stateObj.assignments = this.readAllReviewerAssignmentsFromDisk();
+      }
+      for (const [key, entries] of mergedByReviewer.entries()) {
+        if (entries.length === 0) {
+          delete stateObj.assignments[key];
+        } else {
+          stateObj.assignments[key] = entries;
+        }
+      }
+      stateObj._remoteSyncVersion = remoteSyncVersion;
+      if (typeof stateObj.clearDirtyReviewers === "function") {
+        stateObj.clearDirtyReviewers();
+      }
+    };
+
+    const attempts = Math.max(1, maxPushAttempts);
+    let syncedRemoteBeforeNoOp = false;
+    let didRebase = false;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (!fs.existsSync(REVIEWER_ASSIGNMENTS_DIR)) {
+        fs.mkdirSync(REVIEWER_ASSIGNMENTS_DIR, { recursive: true });
+      }
+
+      const mergedByReviewer = new Map<string, any[]>();
+      for (const reviewerKey of reviewersToWrite) {
+        const normalizedKey = (reviewerKey || "").toLowerCase();
+        if (!normalizedKey) {
+          continue;
+        }
+        const filePath = path.join(
+          REVIEWER_ASSIGNMENTS_DIR,
+          getReviewerAssignmentsFileName(normalizedKey)
+        );
+        const entries = hasDeltaTracking
+          ? stateObj.mergeReviewerEntries(
+              normalizedKey,
+              readDiskEntries(filePath)
+            )
+          : stateObj.assignments[normalizedKey] || [];
+        mergedByReviewer.set(normalizedKey, entries);
+        // Avoid creating brand-new empty files for reviewers who have never
+        // had a persisted file (e.g., manual-only reviewers opting out), while
+        // keeping existing emptied files as `{ entries: [] }` instead of
+        // unlinking to prevent Git modify/delete conflicts.
+        if (entries.length === 0 && !fs.existsSync(filePath)) {
+          continue;
+        }
+        fs.writeFileSync(
+          filePath,
+          JSON.stringify({ reviewer: normalizedKey, entries }, null, 2),
+          { encoding: "utf-8" }
+        );
+      }
+
+      await exec.exec("git", ["add", "-A", REVIEWER_ASSIGNMENTS_DIR]);
+      const changes = await exec.exec(
+        "git",
+        ["diff", "--quiet", "--cached", "--", REVIEWER_ASSIGNMENTS_DIR],
+        { ignoreReturnCode: true }
+      );
+      if (changes !== 1) {
+        if (!syncedRemoteBeforeNoOp) {
+          syncedRemoteBeforeNoOp = true;
+          await exec.exec("git", [
+            "fetch",
+            "--deepen=50",
+            "origin",
+            "pr-bot-state",
+          ]);
+          try {
+            await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+          } catch (rebaseErr) {
+            await exec.exec("git", ["rebase", "--abort"], {
+              ignoreReturnCode: true,
+            });
+            throw rebaseErr;
+          }
+          remoteSyncVersion += 1;
+          didRebase = true;
+          attempt--;
+          continue;
+        }
+        syncInMemoryState(mergedByReviewer, didRebase);
+        return;
+      }
+
+      await exec.exec("git", [
+        "commit",
+        "-m",
+        "Updating reviewer assignments from bot",
+      ]);
+
+      try {
+        await exec.exec("git", ["push", "origin", "pr-bot-state"]);
+        syncInMemoryState(mergedByReviewer, didRebase);
+        return;
+      } catch (pushErr) {
+        await exec.exec("git", ["reset", "--hard", "HEAD~1"]);
+        if (attempt >= attempts) {
+          throw pushErr;
+        }
+        console.log(
+          `Push of reviewer assignments to pr-bot-state failed (attempt ${attempt}/${attempts}), resetting and replaying deltas onto origin/pr-bot-state: ${pushErr}`
+        );
+        syncedRemoteBeforeNoOp = true;
+        await exec.exec("git", [
+          "fetch",
+          "--deepen=50",
+          "origin",
+          "pr-bot-state",
+        ]);
+        try {
+          await exec.exec("git", ["rebase", "origin/pr-bot-state"]);
+        } catch (rebaseErr) {
+          await exec.exec("git", ["rebase", "--abort"], {
+            ignoreReturnCode: true,
+          });
+          throw rebaseErr;
+        }
+        remoteSyncVersion += 1;
+        didRebase = true;
+      }
+    }
   }
 
   // Deletes up to maxToDelete state files for PRs that are no longer open, starting from the oldest PRs.
