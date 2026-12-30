@@ -61,31 +61,7 @@ jobs:
         load: true
         tags: beam-arc-runner:ci-test
     - name: Verify ARC release job guard hook
-      run: |
-        docker run --rm --entrypoint bash beam-arc-runner:ci-test -euo pipefail -c '
-          grep -Eq "^[[:space:]]*export[[:space:]]+ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started\.sh[[:space:]]*$" /usr/bin/startup.sh
-          GITHUB_RUN_ID=1 GITHUB_REPOSITORY=apache/beam GITHUB_EVENT_NAME=pull_request \
-            bash /etc/arc/hooks/job-started.sh
-          allow_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
-            GITHUB_RUN_ID=1 \
-            GITHUB_REPOSITORY=apache/beam \
-            GITHUB_EVENT_NAME=workflow_dispatch \
-            GITHUB_REF=refs/heads/master \
-            GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/heads/master \
-            bash /etc/arc/hooks/job-started.sh 2>&1)
-          grep -Fq "Release runner policy check passed:" <<< "${allow_out}"
-          if deny_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
-            GITHUB_RUN_ID=1 \
-            GITHUB_REPOSITORY=apache/beam \
-            GITHUB_EVENT_NAME=pull_request \
-            GITHUB_REF=refs/pull/1/merge \
-            GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/pull/1/merge \
-            bash /etc/arc/hooks/job-started.sh 2>&1); then
-            echo "ERROR: Expected /etc/arc/hooks/job-started.sh to reject pull_request when BEAM_ENABLE_RELEASE_JOB_GUARD=true" >&2
-            exit 1
-          fi
-          grep -Fq "::error::Release runner policy violation:" <<< "${deny_out}"
-        '
+      run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh --verify-image beam-arc-runner:ci-test
 
   build-and-version-runner:
     if: |
@@ -109,6 +85,14 @@ jobs:
         gcloud auth configure-docker ${{env.docker_registry}}
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Build Docker image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      with:
+        context: ${{ env.working-directory }}
+        load: true
+        tags: beam-arc-runner:ci-test
+    - name: Verify ARC release job guard hook
+      run: bash .github/gh-actions-self-hosted-runners/arc/images/release-job-guard_test.sh --verify-image beam-arc-runner:ci-test
     - name: Push Docker image
       id: docker_build
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc

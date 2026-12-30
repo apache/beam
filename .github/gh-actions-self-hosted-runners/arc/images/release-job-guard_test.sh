@@ -22,6 +22,62 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--verify-image" ]]; then
+  if [[ $# -ne 2 || -z "${2}" || "${2}" == -* ]]; then
+    echo "Usage: $0 --verify-image <docker-image>" >&2
+    exit 2
+  fi
+  IMAGE="$2"
+  docker run --rm --entrypoint bash "${IMAGE}" -euo pipefail -c '
+    if ! grep -Eq "^[[:space:]]*export[[:space:]]+ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started\.sh[[:space:]]*$" /usr/bin/startup.sh; then
+      echo "ERROR: /usr/bin/startup.sh does not export ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started.sh" >&2
+      exit 1
+    fi
+    if ! noop_out=$(GITHUB_RUN_ID=1 GITHUB_REPOSITORY=apache/beam GITHUB_EVENT_NAME=pull_request \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to succeed when BEAM_ENABLE_RELEASE_JOB_GUARD is unset, got: ${noop_out}" >&2
+      exit 1
+    fi
+    if grep -Fq "Release runner policy" <<< "${noop_out}"; then
+      echo "ERROR: Expected release-job-guard to be a no-op when BEAM_ENABLE_RELEASE_JOB_GUARD is unset, got: ${noop_out}" >&2
+      exit 1
+    fi
+    if ! allow_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+      GITHUB_RUN_ID=1 \
+      GITHUB_REPOSITORY=apache/beam \
+      GITHUB_EVENT_NAME=workflow_dispatch \
+      GITHUB_REF=refs/heads/master \
+      GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/heads/master \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to allow build_release_candidate.yml on master, got: ${allow_out}" >&2
+      exit 1
+    fi
+    if ! grep -Fq "Release runner policy check passed:" <<< "${allow_out}"; then
+      echo "ERROR: Missing policy pass output from /etc/arc/hooks/job-started.sh, got: ${allow_out}" >&2
+      exit 1
+    fi
+    if deny_out=$(BEAM_ENABLE_RELEASE_JOB_GUARD=true \
+      GITHUB_RUN_ID=1 \
+      GITHUB_REPOSITORY=apache/beam \
+      GITHUB_EVENT_NAME=pull_request \
+      GITHUB_REF=refs/pull/1/merge \
+      GITHUB_WORKFLOW_REF=apache/beam/.github/workflows/build_release_candidate.yml@refs/pull/1/merge \
+      bash /etc/arc/hooks/job-started.sh 2>&1); then
+      echo "ERROR: Expected /etc/arc/hooks/job-started.sh to reject pull_request when BEAM_ENABLE_RELEASE_JOB_GUARD=true, got: ${deny_out}" >&2
+      exit 1
+    fi
+    if ! grep -Fq "::error::Release runner policy violation:" <<< "${deny_out}"; then
+      echo "ERROR: Missing policy violation output from /etc/arc/hooks/job-started.sh, got: ${deny_out}" >&2
+      exit 1
+    fi
+  '
+  echo "Verified ARC release-job-guard hook inside ${IMAGE}."
+  exit 0
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--verify-image <docker-image>]" >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 GUARD="${SCRIPT_DIR}/release-job-guard.sh"
