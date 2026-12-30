@@ -47,7 +47,7 @@ cdef class _QuantileState(object):
   cpdef _add_unbuffered(self, elements, offset_fn)
   @cython.locals(num_new_buffers=int64_t, idx=int64_t)
   cpdef _add_unbuffered_weighted(self, elements, offset_fn)
-  cpdef finalize(self)
+  cpdef finalized_buffers(self)
   @cython.locals(min_level=int64_t)
   cpdef collapse_if_needed(self, offset_fn)
 
