@@ -19,10 +19,12 @@ package org.apache.beam.sdk.schemas.transforms;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.apache.beam.sdk.schemas.JavaFieldSchema;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
@@ -340,6 +342,19 @@ public class ConvertTest {
             .apply(Select.fieldNames("field2"))
             .apply(Convert.to(TypeDescriptors.longs()));
     PAssert.that(longs).containsInAnyOrder((Long) EXPECTED_ROW1.getValue("field2"));
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testFromRowsUnboxingNonIdentityByteBuddyConverter() {
+    Schema arraySchema = Schema.builder().addArrayField("tags", FieldType.STRING).build();
+    Row row = Row.withSchema(arraySchema).addValue(Arrays.asList("a", "b", "a")).build();
+    PCollection<Set<String>> sets =
+        pipeline
+            .apply(Create.of(row).withRowSchema(arraySchema))
+            .apply(Convert.to(TypeDescriptors.sets(TypeDescriptors.strings())));
+    PAssert.that(sets).containsInAnyOrder(ImmutableSet.of("a", "b"));
     pipeline.run();
   }
 }

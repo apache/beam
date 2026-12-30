@@ -21,9 +21,9 @@ import com.google.auto.value.AutoValue;
 import com.google.common.collect.Lists;
 import java.io.Serializable;
 import java.util.List;
-import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.SchemaUtils;
 import org.apache.beam.sdk.schemas.utils.RowSelector;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -79,12 +79,121 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * }</pre>
  */
 @SuppressWarnings({
-  "nullness", // TODO(https://github.com/apache/beam/issues/20497)
-  "rawtypes"
+  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
 })
 public class Filter {
   public static <T> Inner<T> create() {
     return new Inner<T>();
+  }
+
+  /** Precompiled per-predicate filter step avoiding enclosing-transform capture. */
+  private static final class CompiledFilter implements Serializable {
+    final boolean selectsSingle;
+    final int @Nullable [] directPath;
+    final @Nullable FieldAccessDescriptor selectorDescriptor;
+    final @Nullable SerializableFunction<Object, Boolean> singlePredicate;
+    final @Nullable SerializableFunction<Row, Boolean> rowPredicate;
+
+    private CompiledFilter(
+        boolean selectsSingle,
+        int @Nullable [] directPath,
+        @Nullable FieldAccessDescriptor selectorDescriptor,
+        @Nullable SerializableFunction<Object, Boolean> singlePredicate,
+        @Nullable SerializableFunction<Row, Boolean> rowPredicate) {
+      this.selectsSingle = selectsSingle;
+      this.directPath = directPath;
+      this.selectorDescriptor = selectorDescriptor;
+      this.singlePredicate = singlePredicate;
+      this.rowPredicate = rowPredicate;
+    }
+
+    static CompiledFilter singleDirect(
+        int[] directPath, SerializableFunction<Object, Boolean> predicate) {
+      return new CompiledFilter(true, directPath, null, predicate, null);
+    }
+
+    static CompiledFilter singleSelected(
+        FieldAccessDescriptor selectorDescriptor, SerializableFunction<Object, Boolean> predicate) {
+      return new CompiledFilter(true, null, selectorDescriptor, predicate, null);
+    }
+
+    static CompiledFilter multiField(
+        FieldAccessDescriptor selectorDescriptor, SerializableFunction<Row, Boolean> predicate) {
+      return new CompiledFilter(false, null, selectorDescriptor, null, predicate);
+    }
+  }
+
+  private static final class FilterDoFn<T> extends DoFn<T, T> {
+    private final Schema inputSchema;
+    private final CompiledFilter[] compiledFilters;
+    private final boolean hasSelectors;
+    private final @Nullable SerializableFunction<T, Row> toRowFn;
+    private transient @Nullable RowSelector[] selectors;
+
+    FilterDoFn(
+        Schema inputSchema,
+        CompiledFilter[] compiledFilters,
+        boolean hasSelectors,
+        @Nullable SerializableFunction<T, Row> toRowFn) {
+      this.inputSchema = inputSchema;
+      this.compiledFilters = compiledFilters;
+      this.hasSelectors = hasSelectors;
+      this.toRowFn = toRowFn;
+    }
+
+    @Setup
+    public void setup() {
+      if (hasSelectors) {
+        initSelectors();
+      }
+    }
+
+    private RowSelector[] initSelectors() {
+      RowSelector[] local = new RowSelector[compiledFilters.length];
+      for (int i = 0; i < compiledFilters.length; i++) {
+        FieldAccessDescriptor descriptor = compiledFilters[i].selectorDescriptor;
+        if (descriptor != null) {
+          local[i] = SelectHelpers.getRowSelectorOptimized(inputSchema, descriptor);
+        }
+      }
+      this.selectors = local;
+      return local;
+    }
+
+    @ProcessElement
+    public void process(@Element T element, OutputReceiver<T> o) {
+      if (compiledFilters.length == 0) {
+        o.output(element);
+        return;
+      }
+      RowSelector[] localSelectors = null;
+      if (hasSelectors) {
+        localSelectors = this.selectors;
+        if (localSelectors == null) {
+          localSelectors = initSelectors();
+        }
+      }
+      Row row = toRowFn != null ? toRowFn.apply(element) : (Row) element;
+      for (int i = 0; i < compiledFilters.length; i++) {
+        CompiledFilter f = compiledFilters[i];
+        if (f.selectsSingle) {
+          Object value =
+              f.directPath != null
+                  ? SchemaUtils.readFieldPath(row, f.directPath)
+                  : localSelectors[i].select(row).getValue(0);
+          if (!f.singlePredicate.apply(value)) {
+            return;
+          }
+        } else {
+          Row selected = localSelectors[i].select(row);
+          if (!f.rowPredicate.apply(selected)) {
+            return;
+          }
+        }
+      }
+      // All filters passed. Output the original element directly.
+      o.output(element);
+    }
   }
 
   /** Implementation of the filter. */
@@ -96,13 +205,7 @@ public class Filter {
 
       abstract SerializableFunction<FieldT, Boolean> getPredicate();
 
-      abstract @Nullable Schema getSelectedSchema();
-
       abstract boolean getSelectsSingleField();
-
-      abstract @Nullable Schema getInputSchema();
-
-      abstract Builder<FieldT> toBuilder();
 
       @AutoValue.Builder
       abstract static class Builder<FieldT> {
@@ -111,23 +214,9 @@ public class Filter {
 
         abstract Builder<FieldT> setPredicate(SerializableFunction<FieldT, Boolean> predicate);
 
-        abstract Builder<FieldT> setSelectedSchema(@Nullable Schema selectedSchema);
-
         abstract Builder<FieldT> setSelectsSingleField(boolean unbox);
 
-        abstract Builder<FieldT> setInputSchema(@Nullable Schema inputSchema);
-
         abstract FilterDescription<FieldT> build();
-      }
-
-      private transient RowSelector rowSelector;
-
-      public RowSelector getRowSelector() {
-        if (rowSelector == null) {
-          rowSelector =
-              SelectHelpers.getRowSelectorOptimized(getInputSchema(), getFieldAccessDescriptor());
-        }
-        return rowSelector;
       }
     }
 
@@ -182,51 +271,43 @@ public class Filter {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public PCollection<T> expand(PCollection<T> input) {
       Schema inputSchema = input.getSchema();
-      List<FilterDescription> resolvedFilters =
-          filters.stream()
-              .map(
-                  f ->
-                      f.toBuilder()
-                          .setFieldAccessDescriptor(
-                              f.getFieldAccessDescriptor().resolve(inputSchema))
-                          .build())
-              .map(
-                  f ->
-                      f.toBuilder()
-                          .setInputSchema(inputSchema)
-                          .setSelectedSchema(
-                              SelectHelpers.getOutputSchema(
-                                  inputSchema, f.getFieldAccessDescriptor()))
-                          .build())
-              .collect(Collectors.toList());
+      int count = filters.size();
+      CompiledFilter[] compiledFilters = new CompiledFilter[count];
+      boolean anySelector = false;
+      for (int i = 0; i < count; i++) {
+        FilterDescription<?> f = filters.get(i);
+        FieldAccessDescriptor resolved = f.getFieldAccessDescriptor().resolve(inputSchema);
+        if (f.getSelectsSingleField()) {
+          SerializableFunction<Object, Boolean> predicate =
+              (SerializableFunction<Object, Boolean>) f.getPredicate();
+          int[] path = SchemaUtils.tryResolveSingleFieldPath(inputSchema, resolved);
+          if (path != null) {
+            compiledFilters[i] = CompiledFilter.singleDirect(path, predicate);
+          } else {
+            // Validate output schema eagerly at pipeline construction time.
+            SelectHelpers.getOutputSchema(inputSchema, resolved);
+            compiledFilters[i] = CompiledFilter.singleSelected(resolved, predicate);
+            anySelector = true;
+          }
+        } else {
+          SelectHelpers.getOutputSchema(inputSchema, resolved);
+          SerializableFunction<Row, Boolean> predicate =
+              (SerializableFunction<Row, Boolean>) f.getPredicate();
+          compiledFilters[i] = CompiledFilter.multiField(resolved, predicate);
+          anySelector = true;
+        }
+      }
+
+      @Nullable SerializableFunction<T, Row> toRowFn =
+          SchemaUtils.isIdentityFunction(input.getToRowFunction())
+              ? null
+              : input.getToRowFunction();
 
       return input.apply(
-          ParDo.of(
-              new DoFn<T, T>() {
-                @ProcessElement
-                public void process(@Element Row row, OutputReceiver<Row> o) {
-                  for (FilterDescription filter : resolvedFilters) {
-                    Row selected = filter.getRowSelector().select(row);
-                    if (filter.getSelectsSingleField()) {
-                      SerializableFunction<Object, Boolean> predicate =
-                          (SerializableFunction<Object, Boolean>) filter.getPredicate();
-                      if (!predicate.apply(selected.getValue(0))) {
-                        return;
-                      }
-                    } else {
-                      SerializableFunction<Row, Boolean> predicate =
-                          (SerializableFunction<Row, Boolean>) filter.getPredicate();
-                      if (!predicate.apply(selected)) {
-                        return;
-                      }
-                    }
-                  }
-                  // All filters passed. Output the row.
-                  o.output(row);
-                }
-              }));
+          ParDo.of(new FilterDoFn<>(inputSchema, compiledFilters, anySelector, toRowFn)));
     }
   }
 }
