@@ -56,7 +56,7 @@ RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scri
 # END: INSTALL_PYTHON_DEPS_AND_GCLOUD
 
 # Check that the protobuf upb(also called micro protobuf) is used.
-RUN python -c "from google.protobuf.internal import api_implementation; assert api_implementation._implementation_type == 'upb'; print ('Verified fast protobuf used.')"
+RUN python3 -c "from google.protobuf.internal import api_implementation; assert api_implementation._implementation_type == 'upb'; print ('Verified fast protobuf used.')"
 
 # Configure ccache prior to installing Beam SDK. This speeds up wheels compilation when installing the SDK from sources.
 RUN ln -s /usr/bin/ccache /usr/local/bin/gcc && \

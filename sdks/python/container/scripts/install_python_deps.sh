@@ -30,6 +30,6 @@ if (( $# )); then
   mkdir -p /root/nltk_data/corpora
   python3 -m zipfile -e "${1#*=}" /root/nltk_data/corpora
 else
-  python -c "import nltk; nltk.download('stopwords')"
+  python3 -c "import nltk; nltk.download('stopwords')"
   rm /root/nltk_data/corpora/stopwords.zip
 fi

@@ -67,6 +67,7 @@ def copyDockerfileDependencies = tasks.register("copyDockerfileDependencies", Co
 }
 
 def copyContainerScripts = tasks.register("copyContainerScripts", Copy) {
+  dependsOn ':sdks:python:container:testContainerScripts'
   from("../../scripts") {
     include "*.sh"
   }

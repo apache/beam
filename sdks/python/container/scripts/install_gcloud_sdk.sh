@@ -30,8 +30,13 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --from-dir=?* ]]; then
 fi
 readonly dest=/usr/local/gcloud/google-cloud-sdk
 if (( $# )); then
+  src="${1#*=}"
+  if [[ ! -x "${src}/bin/gcloud" ]]; then
+    echo "Expected executable gcloud at ${src}/bin/gcloud" >&2
+    exit 2
+  fi
   mkdir -p "${dest}"
-  tar -C "${1#*=}" \
+  tar -C "${src}" \
     --exclude='./platform/bundledpythonunix' \
     --exclude='./.install/.backup' \
     --exclude='./deb' \

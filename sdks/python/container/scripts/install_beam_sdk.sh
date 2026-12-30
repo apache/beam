@@ -22,10 +22,9 @@ if [[ $# != 1 || ! -f $1 ]]; then
   echo "Expected exactly one Beam distribution file" >&2
   exit 2
 fi
-pip install --no-deps -v "${1}[gcp]"
+pip install --no-cache-dir --no-deps -v "${1}[gcp]"
 if ! pip check; then
   echo "Container does not include required Beam dependencies or has conflicting dependencies. If Beam dependencies have changed, you need to regenerate base_image_requirements.txt files. See: https://s.apache.org/beam-python-requirements-generate" >&2
   exit 1
 fi
 pip freeze --all
-rm -rf /root/.cache/pip

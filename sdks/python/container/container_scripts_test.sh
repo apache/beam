@@ -26,11 +26,12 @@ trap 'rm -rf "${work}"' EXIT
 run_script() (
   pip() {
     echo "pip $*"
-    if [[ "$*" == *--no-index* ]]; then touch "${work}/installed"; fi
+    if [[ "${mock_add_pkg:-true}" == "true" && "$*" == *--no-index* ]]; then
+      touch "${work}/installed"
+    fi
   }
   pip-licenses() { echo "pip-licenses $*"; }
   mktemp() { echo "${work}"; }
-  python() { echo "python $*"; }
   python3() {
     case "$*" in
       '-m pip list --format=freeze')
@@ -38,38 +39,117 @@ run_script() (
         if [[ -f "${work}/installed" ]]; then echo 'tool==1'; fi
         ;;
       *sys.version_info*) echo "${version:-3.12}" ;;
-      *pathlib.Path*) echo "${work}" ;;
+      *pathlib.Path*) echo "${bundled_dir:-${work}}" ;;
       *) echo "python3 $*" ;;
     esac
   }
+  curl() { echo "curl $*"; }
+  tar() {
+    if [[ "$*" == *"-xf -"* ]]; then
+      cat
+    fi
+    echo "tar $*"
+  }
+  cd() { echo "cd $*"; }
+  /usr/local/gcloud/google-cloud-sdk/install.sh() { echo "install.sh"; }
   mkdir() { :; }
-  rm() { :; }
+  rm() {
+    # Allow real deletion only inside ${work} (e.g., wheel pruning verification).
+    if [[ $# -eq 1 && "$1" == "${work}/"* ]]; then
+      command rm "$1"
+    fi
+  }
   local local_script="${scripts}/$1.sh"
   shift
   # shellcheck disable=SC1090
   source "${local_script}" "$@"
 )
 
+# install_beam_sdk.sh
 touch "${work}/beam.tar.gz" "${work}/beam.whl"
 for dist in "${work}/beam.tar.gz" "${work}/beam.whl"; do
   result="$(run_script install_beam_sdk "${dist}")"
-  [[ "${result}" == "pip install --no-deps -v ${dist}[gcp]"$'\npip check\npip freeze --all' ]]
+  [[ "${result}" == "pip install --no-cache-dir --no-deps -v ${dist}[gcp]"$'\npip check\npip freeze --all' ]]
 done
-if run_script install_beam_sdk "${work}"/*; then exit 1; fi
+if run_script install_beam_sdk "${work}"/beam.* 2>/dev/null; then exit 1; fi
+if run_script install_beam_sdk "${work}/does-not-exist.whl" 2>/dev/null; then exit 1; fi
+
+# install_python_deps.sh
 result="$(run_script install_python_deps)"
-[[ "${result}" == *"nltk.download"* ]]
+[[ "${result}" == *"python3 -c import nltk; nltk.download('stopwords')"* ]]
 result="$(run_script install_python_deps --nltk-stopwords-zip=/data/local.zip)"
 [[ "${result}" == *"zipfile -e /data/local.zip"* && "${result}" != *"nltk.download"* ]]
+if run_script install_python_deps --bad-flag=1 2>/dev/null; then exit 1; fi
+
+# install_gcloud_sdk.sh
+result="$(run_script install_gcloud_sdk)"
+[[ "${result}" == *"cd /usr/local/gcloud"* ]]
+[[ "${result}" == *"curl -s -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz"* ]]
+[[ "${result}" == *"tar -xf google-cloud-sdk.tar.gz"* ]]
+[[ "${result}" == *"install.sh"* ]]
+
+mkdir -p "${work}/gcloud_src/bin" "${work}/gcloud_empty"
+touch "${work}/gcloud_src/bin/gcloud"
+chmod +x "${work}/gcloud_src/bin/gcloud"
+result="$(run_script install_gcloud_sdk "--from-dir=${work}/gcloud_src")"
+[[ "${result}" == *"tar -C ${work}/gcloud_src --exclude=./platform/bundledpythonunix"* ]]
+[[ "${result}" != *"curl"* ]]
+if run_script install_gcloud_sdk "--from-dir=${work}/gcloud_empty" 2>/dev/null; then exit 1; fi
+if run_script install_gcloud_sdk --bad-flag=1 2>/dev/null; then exit 1; fi
+
+# generate_licenses.sh
+result="$(run_script generate_licenses)"
+[[ "${result}" == *"pip install pip-licenses<6 pyyaml tenacity"* ]]
+[[ "${result}" == *"python3 /tmp/license_scripts/pull_licenses_py.py"* ]]
 result="$(run_script generate_licenses --pip-licenses-spec=pip-licenses==5.5.5)"
 [[ "${result}" == *"pip install pip-licenses==5.5.5 pyyaml tenacity"* ]]
-[[ "${result}" == *"pull_licenses_py.py"* ]]
+[[ "${result}" == *"python3 /tmp/license_scripts/pull_licenses_py.py"* ]]
+
+rm -f "${work}/installed"
 result="$(run_script generate_licenses --license-wheels-dir=/wheels --pip-licenses-spec=pip-licenses==5.5.5)"
 [[ "${result}" == *"--no-index --find-links=/wheels pip-licenses==5.5.5"* ]]
 [[ "${result}" == *"--ignore-packages tool --format=json"* ]]
 [[ "${result}" != *"pull_licenses_py.py"* ]]
+
+# Offline mode when zero new packages are added (verifies empty-array expansion under set -u).
+rm -f "${work}/installed"
+result="$(mock_add_pkg=false run_script generate_licenses --license-wheels-dir=/wheels)"
+[[ "${result}" == *"pip-licenses --from=mixed --with-license-file --no-license-path --format=json"* ]]
+[[ "${result}" != *"--ignore-packages"* ]]
+if run_script generate_licenses --bad-flag=1 2>/dev/null; then exit 1; fi
+
+# upgrade_ensurepip.sh
 result="$(run_script upgrade_ensurepip)"
 [[ "${result}" == *"upgrade_bundled_pip.py"* ]]
-touch "${work}/pip-1-py3-none-any.whl" "${work}/setuptools-1-py3-none-any.whl"
-result="$(version=3.11 run_script upgrade_ensurepip --upgrade-ensurepip-spec=upgrade-ensurepip==0.2.1)"
+[[ "${result}" == *"python3 -m ensurepip"* ]]
+
+# Python 3.11 default no-arg invocation and multi-wheel pruning.
+mkdir -p "${work}/bundled_default"
+touch \
+  "${work}/bundled_default/pip-23.0-py3-none-any.whl" \
+  "${work}/bundled_default/pip-25.0-py3-none-any.whl" \
+  "${work}/bundled_default/setuptools-65.5.0-py3-none-any.whl" \
+  "${work}/bundled_default/setuptools-75.1.0-py3-none-any.whl"
+result="$(version=3.11 bundled_dir="${work}/bundled_default" run_script upgrade_ensurepip)"
+[[ "${result}" == *"pip install upgrade-ensurepip"* ]]
+[[ "${result}" == *"python3 -m upgrade_ensurepip"* ]]
+[[ "${result}" == *"pip uninstall -y upgrade-ensurepip"* ]]
+[[ "${result}" == *"python3 -m ensurepip"* ]]
+[[ ! -e "${work}/bundled_default/pip-23.0-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_default/pip-25.0-py3-none-any.whl" ]]
+[[ ! -e "${work}/bundled_default/setuptools-65.5.0-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_default/setuptools-75.1.0-py3-none-any.whl" ]]
+
+# Python 3.11 with custom --upgrade-ensurepip-spec.
+mkdir -p "${work}/bundled_custom"
+touch \
+  "${work}/bundled_custom/pip-24.0-py3-none-any.whl" \
+  "${work}/bundled_custom/pip-26.3-py3-none-any.whl" \
+  "${work}/bundled_custom/setuptools-70.0-py3-none-any.whl"
+result="$(version=3.11 bundled_dir="${work}/bundled_custom" run_script upgrade_ensurepip --upgrade-ensurepip-spec=upgrade-ensurepip==0.2.1)"
 [[ "${result}" == *"pip install upgrade-ensurepip==0.2.1"* ]]
 [[ "${result}" == *"python3 -m ensurepip"* ]]
+[[ ! -e "${work}/bundled_custom/pip-24.0-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_custom/pip-26.3-py3-none-any.whl" ]]
+[[ -f "${work}/bundled_custom/setuptools-70.0-py3-none-any.whl" ]]
+if run_script upgrade_ensurepip --bad-flag=1 2>/dev/null; then exit 1; fi
