@@ -32,6 +32,7 @@ import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.internal.TaskInternal
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.services.BuildServiceRegistration
@@ -400,6 +401,7 @@ class RustSdkBuildTest {
         checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
     assertTrue(checkFeaturesAfter.containsAll(
         ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
+    assertFalse(((TaskInternal) checkFeaturesTask).onlyIf.isSatisfiedBy(checkFeaturesTask))
     // No feature crates in ws: doLast runs no cargo commands without needing a real rustDir.
     checkFeaturesTask.actions.each { it.execute(checkFeaturesTask) }
 
@@ -407,9 +409,15 @@ class RustSdkBuildTest {
         ['crate-feat': new File(repo, 'sdks/rust/crate-feat')],
         ['crate-feat'],
         ['crate-feat'])
+    RustSdkBuild activeFeatBuild = createWorkspaceBuild(
+        tempDir.newFolder('active-feat-repo'), [:], featWs, [])
+    Task activeCheckFeatures = activeFeatBuild.project.tasks.named('checkFeatures').get()
+    assertTrue(((TaskInternal) activeCheckFeatures).onlyIf.isSatisfiedBy(activeCheckFeatures))
+
     RustSdkBuild excludedFeatBuild = createWorkspaceBuild(
         tempDir.newFolder('excluded-feat-repo'), [:], featWs, ['crate-feat'])
     Task excludedCheckFeatures = excludedFeatBuild.project.tasks.named('checkFeatures').get()
+    assertFalse(((TaskInternal) excludedCheckFeatures).onlyIf.isSatisfiedBy(excludedCheckFeatures))
     // Benchmark crates are excluded from checkFeatures, so doLast runs no cargo commands.
     excludedCheckFeatures.actions.each { it.execute(excludedCheckFeatures) }
 

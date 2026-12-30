@@ -152,6 +152,9 @@ pub(crate) fn expand_outputs(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let docs = outputs.iter().map(|o| format!("The `{}` output.", o.tag()));
     let fields = outputs.iter().map(|o| &o.field);
+    let debug_struct_name = collections.to_string();
+    let debug_fields = outputs.iter().map(|o| &o.field);
+    let debug_field_names = outputs.iter().map(|o| o.field_name.as_str());
     let id_fields = outputs.iter().map(|o| &o.field);
     let id_tags = outputs.iter().map(Output::tag);
     let types = outputs.iter().map(|o| &o.ty);
@@ -171,6 +174,14 @@ pub(crate) fn expand_outputs(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 #[doc = #docs]
                 pub #fields: #krate::values::PCollection<#types>,
             )*
+        }
+
+        impl #impl_generics ::core::fmt::Debug for #collections #ty_generics #where_clause {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.debug_struct(#debug_struct_name)
+                    #(.field(#debug_field_names, &self.#debug_fields))*
+                    .finish()
+            }
         }
 
         impl #impl_generics #krate::values::POutput for #collections #ty_generics #where_clause {

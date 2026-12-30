@@ -159,6 +159,9 @@ class RustLintTasks {
    *
    * <p>Honors Cargo's {@code CARGO_ENCODED_RUSTDOCFLAGS} precedence and preserves the inherited
    * environment key casing on Windows so {@code ExecSpec.environment} overwrites the exact entry.
+   * When neither {@code CARGO_ENCODED_RUSTDOCFLAGS} nor {@code RUSTDOCFLAGS} is set, setting
+   * {@code RUSTDOCFLAGS} supersedes Cargo's lower-precedence {@code CARGO_BUILD_RUSTDOCFLAGS} and
+   * {@code [build] rustdocflags} settings.
    */
   @PackageScope
   static Map<String, String> rustdocEnvironment(
