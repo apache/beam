@@ -80,14 +80,20 @@ class Index(Partitioning):
     else:
       return 'Index'
 
+  def _level_keys(self):
+    # True and 1 compare equal, but only 1 selects a level by position.
+    if self._levels is None:
+      return None
+    return tuple(
+        (pd.api.types.is_integer(level), level) for level in self._levels)
+
   def __eq__(self, other):
-    return type(self) == type(other) and self._levels == other._levels
+    if type(self) != type(other):
+      return False
+    return self._level_keys() == other._level_keys()
 
   def __hash__(self):
-    if self._levels:
-      return hash(tuple(sorted(self._levels)))
-    else:
-      return hash(type(self))
+    return hash(self._level_keys())
 
   def is_subpartitioning_of(self, other):
     if isinstance(other, Singleton):
@@ -98,7 +104,7 @@ class Index(Partitioning):
       elif other._levels is None:
         return False
       else:
-        return all(level in self._levels for level in other._levels)
+        return set(other._level_keys()).issubset(self._level_keys())
     elif isinstance(other, (Arbitrary, JoinIndex)):
       return False
     else:
@@ -109,9 +115,15 @@ class Index(Partitioning):
       levels = list(range(df.index.nlevels))
     else:
       levels = self._levels
-    return sum(
-        pd.util.hash_array(np.asarray(df.index.get_level_values(level)))
-        for level in levels)
+    # Integer partition levels denote positions, even when another level
+    # has the same integer as its name. Keep label lookup for named levels.
+    positional = df.index.set_names([None] * df.index.nlevels)
+
+    def level_values(level):
+      index = positional if pd.api.types.is_integer(level) else df.index
+      return index.get_level_values(level)
+
+    return sum(pd.util.hash_array(np.asarray(level_values(i))) for i in levels)
 
   def partition_fn(self, df, num_partitions):
     hashes = self._hash_index(df)

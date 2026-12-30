@@ -29,6 +29,7 @@ import apache_beam as beam
 from apache_beam.dataframe import expressions
 from apache_beam.dataframe import frame_base
 from apache_beam.dataframe import frames
+from apache_beam.dataframe import partitionings
 from apache_beam.dataframe.convert import to_dataframe
 from apache_beam.dataframe.doctests import teststring
 from apache_beam.runners.interactive import interactive_beam as ib
@@ -2033,6 +2034,696 @@ class GroupByTest(_AbstractFrameTest):
                       index=index)
 
     self._run_test(lambda df: df.groupby(['second', 'A']).sum(), df)
+    self._run_test(lambda df: df.groupby(['second', 'A'])['A'].count(), df)
+    self._run_test(
+        lambda df: df.groupby(['second', 'A'])['A'].transform(np.sum), df)
+    self._run_error_test(
+        lambda df: df.groupby(['second', 'A'])['second'].count(), df)
+
+  def test_groupby_overlapping_index_and_column_labels(self):
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([None]).median(), df)
+    self._run_test(lambda df: df.groupby([None, 'val']).median(), df)
+    ambiguous = df.rename(columns={None: 'key'}).rename_axis('key')
+    self._run_error_test(lambda df: df.groupby('key').median(), ambiguous)
+
+  def test_groupby_select_none_column(self):
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([None])[None].count(), df)
+    self._run_test(lambda df: df.groupby('val')[None].sum(), df)
+    self._run_test(lambda df: df.groupby([None])[None].transform(np.sum), df)
+
+  def test_groupby_mixed_keys_with_unnamed_level(self):
+    index = pd.MultiIndex.from_arrays([[0, 1, 2, 3], ['x', 'x', 'y', 'y']],
+                                      names=[None, 'grp'])
+    df = pd.DataFrame({None: [1, 1, 2, 2], 'v': [10, 20, 30, 40]}, index=index)
+    self._run_test(lambda df: df.groupby(['grp', None]).median(), df)
+    self._run_test(lambda df: df.groupby(['grp', 'grp', None]).sum(), df)
+
+  def test_groupby_with_repeated_unnamed_levels(self):
+    index = pd.MultiIndex.from_arrays(
+        [[0, 1, 2], [10, 20, 30], ['a', 'a', 'b']], names=[None, None, 'grp'])
+    df = pd.DataFrame({'v': [1, 2, 3]}, index=index)
+    self._run_test(lambda df: df.groupby('grp').sum(), df)
+
+  def test_groupby_transform_excludes_keys(self):
+    for keys in ([1, 1, 2, 2], ['a', 'a', 'b', 'b']):
+      with self.subTest(keys=keys):
+        df = pd.DataFrame({'key': keys, 'val': [10, 20, 30, 40]})
+        self._run_test(
+            lambda df: df.groupby('key').transform(lambda x: x + 1), df)
+
+  def test_repeated_index_grouping_apply(self):
+    df = pd.DataFrame({'v': [10, 20, 30]},
+                      index=pd.Index(['ab', 'ab', 'cd'], name='grp'))
+    self._run_test(
+        lambda d: d.groupby(['grp', 'grp']).apply(lambda group: group.v.sum()),
+        df)
+    self._run_test(
+        lambda d: d.groupby(['grp', 'grp']).apply(
+            lambda group: group[group.v > 10]),
+        df)
+
+  def test_groupby_duplicate_index_level_names(self):
+    index = pd.MultiIndex.from_arrays([[1, 1, 2], [3, 4, 5]], names=['a', 'a'])
+    df = pd.DataFrame({'v': [10, 20, 30]}, index=index)
+    self._run_test(lambda d: d.groupby(['a', 'a']).sum(), df)
+
+  def test_groupby_duplicate_levels_with_integer_name(self):
+    for names, key, position in [(['a', 'a', 0], 'a', 0), (['a', 0, 0], 0, 1)]:
+      index = pd.MultiIndex.from_arrays([[1, 1, 2], [3, 4, 4], [5, 6, 7]],
+                                        names=names)
+      df = pd.DataFrame({'v': [10, 20, 30]}, index=index)
+
+      def grouped(d):
+        if isinstance(d, pd.DataFrame):
+          values = d.index.set_names([None] * 3).get_level_values(position)
+          return d.groupby(values.rename(key))
+        return d.groupby(key)
+
+      with self.subTest(names=names):
+        self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+        self._run_test(lambda d: grouped(d).filter(lambda g: len(g) > 1), df)
+
+  def test_filter_unnamed_and_repeated_keys(self):
+    df = pd.DataFrame({None: [1, 1, 2], 'val': [10, 10, 40]})
+    for keys in ([None], ['val', 'val']):
+      with self.subTest(keys=keys):
+        self._run_test(
+            lambda d: d.groupby(keys).filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_integer_label_after_first_key(self):
+    df = pd.DataFrame({
+        'a': ['x', 'x', 'y', 'y'], 0: [10] * 4, 'v': [1, 2, 3, 4]
+    })
+    self._run_test(lambda d: d.groupby(['a', 0]).sum(), df)
+    self._run_test(lambda d: d.groupby(['a', 0])[0].count(), df)
+    indexed = df.rename_axis('row').set_index(['a', 0], append=True)
+
+    def median(d):
+      keys = ['a', 0]
+      if isinstance(d, pd.DataFrame):
+        keys = [d.index.get_level_values(key) for key in keys]
+      return d.groupby(keys).median()
+
+    self._run_test(median, indexed)
+
+  def test_groupby_shadowed_partition_level(self):
+    index = pd.MultiIndex.from_product([['a', 'b'], range(10)],
+                                       names=['grp', 0])
+    df = pd.DataFrame({'v': range(len(index))}, index=index)
+
+    def grouped(d):
+      # Use explicit values for the pandas reference to avoid integer names
+      # shadowing level positions inside pandas itself.
+      key = d.index.get_level_values('grp') if isinstance(
+          d, pd.DataFrame) else 'grp'
+      return d.groupby(key)
+
+    self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+    self._run_test(lambda d: grouped(d).transform(np.sum), df)
+    self._run_test(lambda d: grouped(d).filter(lambda g: len(g) == 10), df)
+
+  def test_groupby_external_key_preserves_index(self):
+    df = pd.DataFrame({'v': [1, 2, 3, 4]},
+                      index=pd.Index([10, 20, 30, 40], name=0))
+    for grouped in (lambda d: d.groupby(lambda x: x // 20),
+                    lambda d: d.groupby(d.v % 2)):
+      self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+      self._run_test(lambda d: grouped(d).transform(np.sum), df)
+      self._run_test(lambda d: grouped(d).filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_nonleading_level_preserves_index(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    self._run_test(lambda d: d.groupby(level=1).transform(np.sum), df)
+    self._run_test(
+        lambda d: d.groupby(level=1).filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_positional_levels(self):
+    for names, level, positions in [
+        (['a', 1], 1, [1]),
+        (['grp', 0], 'grp', [0]),
+        ([True, 'grp'], True, [0]),
+        ([True, 'grp'], 1, [0]),
+        (['grp', 0], 0, [1]),
+        (['grp', 5], 5, [1]),
+        (['a', 'b'], -1, [1]),
+        (['a', 'b'], [0, 0], [0, 0]),
+    ]:
+      with self.subTest(names=names, level=level):
+        index = pd.MultiIndex.from_product([[1, 2], [10, 20]], names=names)
+        df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
+
+        def grouped(d):
+          if isinstance(d, (pd.DataFrame, pd.Series)):
+            positional = d.index.set_names([None, None])
+            return d.groupby([
+                positional.get_level_values(i).rename(names[i])
+                for i in positions
+            ])
+          return d.groupby(level=level)
+
+        self._run_test(lambda d: grouped(d).sum(), df)
+        self._run_test(lambda d: grouped(d).sum(), df.v)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+
+  def test_groupby_ambiguous_level_name(self):
+    index = pd.MultiIndex.from_tuples([(1, 2)], names=['a', 'a'])
+    df = pd.DataFrame({'v': [1]}, index=index)
+    self._run_error_test(lambda d: d.groupby(level='a').sum(), df)
+
+  @parameterized.expand([(False, ), (np.bool_(False), ), (0.0, )])
+  def test_groupby_boolean_index_name(self, name):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['grp', name])
+    df = pd.DataFrame({'v': [1, 2, 3, 4]}, index=index)
+
+    def transform(d):
+      key = d.index.get_level_values('grp') if isinstance(
+          d, pd.DataFrame) else 'grp'
+      return d.groupby(key).transform(np.sum)
+
+    self._run_test(transform, df)
+
+  def test_groupby_partition_options(self):
+    for keys, options in [
+        ([1., 1., np.nan, np.nan], {'dropna': False}),
+        (pd.Categorical(['a', 'b', 'a', 'b'], categories=list('abc')),
+         {'observed': True})
+    ]:
+      with self.subTest(options=options):
+        df = pd.DataFrame({'k': keys, 'v': [1, 2, 3, 4]})
+
+        def grouped(d):
+          return d.groupby('k', **options)
+
+        self._run_test(lambda d: grouped(d).apply(lambda g: g.v.sum()), df)
+        self._run_test(lambda d: grouped(d).transform(np.sum), df)
+        self._run_test(lambda d: grouped(d).filter(lambda g: len(g) == 2), df)
+
+  def test_groupby_apply_categorical_key(self):
+    keys = pd.Categorical(['a', 'b', 'b'])
+    df = pd.DataFrame({'k': keys, 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', observed=True).apply(lambda g: g[g.v != 2]),
+        df)
+    df['k'] = df.k.cat.add_categories(['c'])
+    self._run_test(
+        lambda d: d.groupby('k', observed=False).apply(lambda g: g.v.sum()),
+        df,
+        nonparallel=True)
+
+  def test_groupby_apply_exclude_groups(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(lambda g: g, include_groups=False), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(lambda g: g + 1, include_groups=False),
+        df)
+    self._run_test(
+        lambda d: d.groupby('k')[['k', 'v']].apply(
+            lambda g: g, include_groups=False),
+        df)
+
+  def test_groupby_apply_series_keys(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    for group_keys in (True, False):
+      with self.subTest(group_keys=group_keys):
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys)['v'].apply(
+                lambda s: s * 2),
+            df)
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys)['v'].apply(
+                lambda s: s[s > 1]),
+            df)
+        self._run_test(
+            lambda d: d.groupby('k', group_keys=group_keys).apply(
+                lambda g: g.v * 2, include_groups=False),
+            df)
+
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(lambda s: s * 2).to_frame(), df)
+
+  def test_groupby_categorical_series_apply(self):
+    df = pd.DataFrame({'k': pd.Categorical(['a', 'b', 'b']), 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', observed=True)['v'].apply(lambda s: s[s != 2]),
+        df)
+
+  def test_groupby_categorical_row_operations(self):
+    keys = pd.Categorical(['a', 'b', 'b'], categories=list('abc'))
+    df = pd.DataFrame({'k': keys, 'v': [1, 2, 3]})
+    self._run_test(lambda d: d.groupby('k').transform(np.sum), df)
+    self._run_test(lambda d: d.groupby('k').filter(lambda g: len(g) > 1), df)
+
+  def test_groupby_partition_local_categories(self):
+    # Each partition contains just one observed category but retains both
+    # categories in its dtype. Empty local groups must not reach the callback.
+    df = pd.DataFrame({
+        'k': pd.Categorical(['a', 'a', 'b', 'b']), 'v': [1, 1, 10, 10]
+    })
+    for local in (df.iloc[:2], df.iloc[2:]):
+      for operation in (lambda g: g.filter(lambda group: group.v.iloc[0] > 1),
+                        lambda g: g.transform(lambda values: values.iloc[0])):
+        expected = operation(local.groupby('k', observed=True))
+        deferred, = _get_deferred_args(local)
+        expr = operation(deferred.groupby('k', observed=False))._expr
+        pd.testing.assert_frame_equal(
+            expressions.Session().evaluate(expr), expected)
+        pd.testing.assert_series_equal(expr.proxy().dtypes, expected.dtypes)
+
+  def test_groupby_repeated_shuffle_levels(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    deferred, = _get_deferred_args(df)
+    grouped = deferred.groupby(level=[0, 0])
+    for result in (grouped.apply(lambda g: g.v.sum()),
+                   grouped.filter(lambda g: len(g) > 1),
+                   grouped.transform(np.sum)):
+      self.assertEqual(
+          result._expr.requires_partition_by(), partitionings.Index([0]))
+    self._run_test(
+        lambda d: d.groupby(level=[0, 0]).apply(lambda g: g.v.sum()), df)
+
+  def test_groupby_apply_dropped_keys(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b', np.nan], 'v': [1, 2, 3, 4]})
+    for func in (lambda g: g.v.sum(), lambda g: g[g.v > 1], lambda g: g.v * 2):
+      with self.subTest(func=func):
+
+        def apply(d):
+          return d.groupby('k').apply(func, include_groups=False)
+
+        self._run_test(apply, df)
+        # Exercise a partition containing only the missing key, regardless
+        # of how the partitioning session hashes the other keys.
+        dropped, = _get_deferred_args(df.iloc[-1:])
+        expr = apply(dropped)._expr
+        actual = expressions.Session().evaluate(expr)
+        if isinstance(expr.proxy(), pd.Series):
+          pd.testing.assert_series_equal(actual, expr.proxy())
+        else:
+          pd.testing.assert_frame_equal(actual, expr.proxy())
+
+  def test_groupby_apply_filtered_series(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: g.v[g.v > 1], include_groups=False),
+        df)
+
+  def test_groupby_apply_varying_series_names(self):
+    df = pd.DataFrame({
+        'k': ['a', 'a', 'b', 'b'],
+        'v': [1, 2, 10, 20],
+        'w': [100, 200, 300, 400]
+    })
+
+    def apply(d):
+      return d.groupby('k').apply(
+          lambda g: g.v if g.v.sum() > 5 else g.w, include_groups=False)
+
+    # Exercise two groups on the same worker. Beam uses the name from the
+    # proxy, while pandas drops the name when it varies between groups.
+    deferred, = _get_deferred_args(df)
+    actual = expressions.Session().evaluate(apply(deferred)._expr)
+    pd.testing.assert_series_equal(actual.rename(None), apply(df))
+
+  def test_groupby_apply_renamed_axis(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: g.v.rename_axis('row'), include_groups=False),
+        df)
+
+  def test_groupby_apply_mixed_statistics(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'x': [1, 2, 3], 's': ['a', 'a', 'b']})
+    for func in (lambda g: g.sum(),
+                 lambda g: pd.Series({'n': len(g), 'label': 'ok'})):
+      self._run_test(
+          lambda d: d.groupby('k').apply(func, include_groups=False), df)
+
+  def test_groupby_apply_statistic_dtypes(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2], 'x': [1, 2, 3], 'y': [4, 5, 6], 's': ['a', 'a', 'b']
+    })
+    for func in (lambda g: g.x.min(), lambda g: g.s.sum(),
+                 lambda g: g[['x', 's']].sum(),
+                 lambda g: pd.Series({'x_min': g.x.min(), 'label': 'ok'}),
+                 lambda g: g[['x', 'y']].min()):
+      with self.subTest(func=func):
+        self._run_test(
+            lambda d: d.groupby('k').apply(func, include_groups=False), df)
+
+    for column, func in (
+        ('x', lambda s: s.min()),
+        ('s', lambda s: s.sum()),
+        ('x', lambda s: pd.Series({'min': s.min(), 'max': s.max()}))):
+      with self.subTest(column=column, func=func):
+        self._run_test(lambda d: d.groupby('k')[column].apply(func), df)
+
+  def test_groupby_callbacks_use_original_index(self):
+    dates = pd.DatetimeIndex(['2020-01-01', '2020-01-03', '2020-01-04'],
+                             tz='UTC',
+                             name='when')
+    labels = pd.Index(['a', 'b', 'c'], name='row')
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    for index in (dates, labels):
+      df.index = index
+      with self.subTest(index=index.dtype, op='apply'):
+        self._run_test(
+            lambda d: d.groupby('k').apply(
+                lambda g: g.index.max()
+                if len(g) else None, include_groups=False),
+            df)
+      with self.subTest(index=index.dtype, op='transform'):
+        self._run_test(
+            lambda d: d.groupby('k')['v'].transform(lambda s: s.idxmax()), df)
+
+    df.index = pd.MultiIndex.from_arrays([labels, dates])
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(
+            lambda s: s.index.get_level_values('when').max()),
+        df)
+
+  def test_groupby_apply_shape_preserving_reductions(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+
+    def center(group):
+      return group - group.min()
+
+    self._run_test(lambda d: d.groupby('k')['v'].apply(center), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(center, include_groups=False), df)
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g: center(g.v), include_groups=False),
+        df)
+
+  def test_groupby_apply_timezone_dropped_key(self):
+    df = pd.DataFrame({
+        'k': ['a', 'b', np.nan],
+        't': pd.date_range('2020-01-01', periods=3, tz='UTC')
+    })
+
+    def apply(d):
+      return d.groupby('k')['t'].apply(lambda s: s.min())
+
+    self._run_test(apply, df)
+    dropped, = _get_deferred_args(df.iloc[-1:])
+    empty = expressions.Session().evaluate(apply(dropped)._expr)
+    pd.testing.assert_series_equal(empty, apply(df).iloc[:0])
+
+  def test_groupby_apply_group_keyword(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda frame, group: frame.v + group, group=1, include_groups=False
+        ),
+        df)
+
+  def test_groupby_series_transform_to_frame(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(np.sum).to_frame(), df)
+
+  def test_groupby_external_series_multiindex(self):
+    index = pd.MultiIndex.from_product([[1, 2], [3, 4]], names=['a', 'b'])
+    df = pd.DataFrame({'v': range(4)}, index=index)
+    key = pd.Series([1, 2, 1, 2], index=index, name='k')
+    self._run_test(lambda d, k: d.groupby(k).apply(lambda g: g * 2), df, key)
+    self._run_test(lambda d, k: d.groupby(k).transform(np.sum), df, key)
+    self._run_test(
+        lambda d, k: d.groupby(k).filter(lambda g: len(g) > 1), df, key)
+    self._run_test(lambda d, k: d.v.groupby(k).transform(np.sum), df, key)
+
+  def test_groupby_unnamed_series_external_key(self):
+    values = pd.Series([1, 2, 3, 4])
+    key = pd.Series(['a', 'b', 'a', 'b'], name='k')
+    self._run_test(lambda s, k: s.groupby(k).sum(), values, key)
+    self._run_test(lambda s, k: s.groupby(k).transform(np.sum), values, key)
+    self._run_test(
+        lambda s, k: s.groupby(k).apply(lambda g: g.sum()), values, key)
+    self._run_test(
+        lambda s, k: s.groupby(k).filter(lambda g: len(g) > 1), values, key)
+
+  def test_groupby_series_apply_include_groups(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].apply(
+            lambda s: s.sum(), include_groups=False),
+        df)
+
+  def test_groupby_transform_sample_too_short(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b', 'b'], 'v': [1., 2., 3., 4.]})
+
+    def second(s):
+      return s.sort_values().iloc[1] if len(s) else np.nan
+
+    self._run_test(lambda d: d.groupby('k')['v'].transform(second), df)
+
+  def test_groupby_apply_arguments(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k').apply(
+            lambda g, scale, offset=0: g * scale + offset, 2, offset=0.5,
+            include_groups=False),
+        df)
+
+  def test_groupby_transform_min_dtype(self):
+    for dtype in ('int64',
+                  'Int64',
+                  'datetime64[ns, UTC]',
+                  pd.CategoricalDtype([1, 2, 3], ordered=True)):
+      with self.subTest(dtype=dtype):
+        df = pd.DataFrame({
+            'k': ['a', 'a', 'b'], 'v': pd.Series([1, 2, 3], dtype=dtype)
+        })
+        self._run_test(
+            lambda d: d.groupby('k').transform(lambda s: s.min()), df)
+        self._run_test(
+            lambda d: d.groupby('k')['v'].transform(lambda s: s.min()), df)
+
+  def test_groupby_transform_object_min(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['b', 'a', 'c']})
+    self._run_test(lambda d: d.groupby('k').transform(lambda s: s.min()), df)
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.min()), df)
+
+  def test_groupby_transform_object_numeric_reduction(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['1', '22', '333']})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.str.len().mean()),
+        df)
+    self._run_test(
+        lambda d: d.groupby('k').transform(lambda s: s.astype(float).mean()),
+        df)
+
+  def test_groupby_transform_preserves_series_name(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: s.rename('other')),
+        df)
+
+  def test_groupby_transform_frame_reduction(self):
+    df = pd.DataFrame({
+        'k': ['a', 'a', 'b'], 'x': [1, 2, 3], 'y': [10., 20., 30.]
+    })
+
+    def reduce_group(group):
+      if isinstance(group, pd.DataFrame):
+        return pd.Series({'x': group.x.min(), 'y': group.y.mean()})
+      return group.sort_values().iloc[0] if group.name == 'x' else group.mean()
+
+    self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
+
+  def test_groupby_transform_column_callbacks(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': ['a', 'bb', 'ccc']})
+    self._run_test(
+        lambda d: d.groupby('k').transform(lambda s: s.str.len()), df)
+    self._run_test(
+        lambda d: d.groupby('k')['v'].transform(lambda s: max(s)), df)
+
+  def test_groupby_transform_reordered_fallback(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'd': ['20240102', '20240101', '20240103'],
+        'x': ['a', 'a', 'b']
+    })
+
+    def reduce_group(group):
+      if isinstance(group, pd.DataFrame):
+        return pd.Series({
+            'x': 'ok', 'd': pd.to_datetime(group.d.min(), format='%Y%m%d')
+        })
+      if group.name == 'd':
+        return pd.to_datetime(group.min(), format='%Y%m%d')
+      return 'ok'
+
+    self._run_test(lambda d: d.groupby('k').transform(reduce_group), df)
+
+  def test_groupby_transform_nonempty_group(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+    for func in (lambda s: sum(s) / len(s), lambda s: {1: 2, 2: 3}[len(s)]):
+      with self.subTest(func=func):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(func), df)
+
+  def test_groupby_transform_reduction_dtypes(self):
+    df = pd.DataFrame({'k': [1, 1, 2], 'v': [1, 2, 3]})
+
+    # A shuffle can reorder rows. Shift in index order within each group.
+    def shift(s):
+      return s.sort_index().shift(1).reindex(s.index)
+
+    for func in (lambda s: s - s.min(), shift):
+      with self.subTest(func=func):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(func), df)
+        self._run_test(lambda d: d.groupby('k').transform(func), df)
+
+  def test_groupby_transform_nullable_fallback(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'v': pd.Series([1, 2, 3], dtype='Int64'),
+        'w': pd.Series([1.5, 2.5, 3.5], dtype='Float64')
+    })
+
+    def positive_minimum(group, scalar=False):
+      if group.empty and scalar:
+        return pd.NA
+      if group.empty or isinstance(group, pd.DataFrame):
+        return group.min()
+      if group.min() <= 0:
+        raise ValueError('Expected positive inputs')
+      return group.clip(upper=group.min())
+
+    for scalar in (True, False):
+      with self.subTest(projection='frame', scalar=scalar):
+        self._run_test(
+            lambda d: d.groupby('k').transform(positive_minimum, scalar=scalar),
+            df)
+    with self.subTest(projection='series'):
+      self._run_test(
+          lambda d: d.groupby('k')['v'].transform(positive_minimum), df)
+
+  def test_groupby_transform_invalid_sample(self):
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'v': pd.Series(['20240102', '20240101', '20240103'], dtype='string')
+    })
+
+    def parse_date(s):
+      return pd.to_datetime(s.min(), format='%Y%m%d')
+
+    self._run_test(lambda d: d.groupby('k').transform(parse_date), df)
+    self._run_test(lambda d: d.groupby('k')['v'].transform(parse_date), df)
+    self._run_test(
+        lambda d: d.groupby('k').transform(
+            lambda s: pd.to_datetime(s.min(), format='%Y%m%d', utc=True)),
+        df)
+
+  def test_groupby_transform_nat_fallback(self):
+    def minimum(s):
+      if not s.empty and s.min().value == 0:
+        raise ValueError('Expected a nonzero timestamp or duration')
+      return s.min()
+
+    for dtype in ('datetime64[s]', 'datetime64[ns, UTC]', 'timedelta64[ms]'):
+      df = pd.DataFrame({
+          'k': [1, 1, 2], 'v': pd.Series([2, 1, 3]).astype(dtype)
+      })
+      with self.subTest(dtype=dtype):
+        self._run_test(lambda d: d.groupby('k')['v'].transform(minimum), df)
+        self._run_test(lambda d: d.groupby('k').transform(minimum), df)
+
+    def parse_duration(s):
+      if not s.empty and (s == '0').any():
+        raise ValueError('Expected durations')
+      return pd.to_timedelta(s.min())
+
+    df = pd.DataFrame({
+        'k': [1, 1, 2],
+        'v': pd.Series(['2 days', '1 day', '3 days'], dtype='string')
+    })
+    self._run_test(lambda d: d.groupby('k').transform(parse_duration), df)
+
+  def test_groupby_projection_copies_list(self):
+    df = pd.DataFrame({'k': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+    deferred, = _get_deferred_args(df)
+    columns = ['k', 'v']
+    result = deferred.groupby('k')[columns].count()
+    columns.append('missing')
+    pd.testing.assert_frame_equal(
+        expressions.Session().evaluate(result._expr),
+        df.groupby('k')[['k', 'v']].count())
+
+  def test_groupby_apply_missing_key(self):
+    df = pd.DataFrame({'k': [1., np.nan, np.nan], 'v': [1, 2, 3]})
+    self._run_test(
+        lambda d: d.groupby('k', dropna=False).apply(lambda g: g[g.v != 2]), df)
+
+  def test_groupby_filter_duplicate_columns(self):
+    df = pd.DataFrame([[1, 10, 'a'], [1, 20, 'b'], [2, 30, 'c']],
+                      columns=['k', 'v', 'v'])
+    self._run_test(
+        lambda d: d.groupby('k').filter(lambda g: len(g) > 1, dropna=False), df)
+
+  def test_groupby_mixed_partition_preservation(self):
+    df = pd.DataFrame({'k': [1, 2], 'v': [2, 3]}).rename_axis('row')
+    deferred, = _get_deferred_args(df)
+    for keys, expected in [(['row', 'k'], True), (['k'], False)]:
+      expr = deferred.groupby(keys).transform(np.sum)._expr
+      available = expressions.output_partitioning(
+          expr.args()[0], partitionings.Index([0]))
+      self.assertEqual(
+          expr.requires_partition_by().is_subpartitioning_of(available),
+          expected)
+
+  def test_groupby_filter_with_missing_values(self):
+    df = pd.DataFrame({
+        'key': ['a', 'a', 'b'], 'val': [1, 2, 3], 'flag': [True, False, True]
+    })
+    self._run_test(
+        lambda d: d.groupby('key').filter(lambda g: len(g) > 1, dropna=False),
+        df)
+    self._run_test(
+        lambda d: d.groupby('key')['val'].filter(
+            lambda g: len(g) > 1, dropna=False),
+        df)
+
+    for predicate in (lambda g: len(g) < 2, lambda g: g.val.iloc[0] > 2):
+      self._run_test(
+          lambda d: d.groupby('key').filter(predicate, dropna=False), df)
+
+    def all_pass(d):
+      result = d.groupby('key').filter(lambda g: len(g) > 0, dropna=False)
+      if isinstance(d, pd.DataFrame):
+        return result.astype({'val': float, 'flag': object})
+      return result
+
+    self._run_test(all_pass, df)
+
+  def test_groupby_snapshots_keys(self):
+    df = pd.DataFrame({'key': ['a', 'a', 'b'], 'v': [1, 2, 3]})
+
+    def transform(d):
+      keys = ['key']
+      grouped = d.groupby(keys)
+      keys.append('v')
+      return grouped['v'].transform(np.sum)
+
+    self._run_test(transform, df)
+
+  def test_groupby_integer_column_transform(self):
+    df = pd.DataFrame({0: [1, 1, 2, 2], 'val': [10, 20, 30, 40]})
+    self._run_test(lambda df: df.groupby([0])[0].transform(np.sum), df)
+
+    def transform_after_index_grouping(df):
+      by_index = df.groupby(level=0).transform(lambda x: x)
+      return by_index.groupby([0])[0].transform(np.sum)
+
+    self._run_test(transform_after_index_grouping, df)
+    self._run_test(lambda df: df.groupby([0])[0].apply(lambda s: s.sum()), df)
 
   @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
   def test_groupby_project_series(self, agg_type):
@@ -2170,7 +2861,20 @@ class GroupByTest(_AbstractFrameTest):
             lambda x: x[x.foo > x.foo.median()]),
         df)
 
-  @unittest.skip('https://github.com/apache/beam/issues/20762')
+  def test_groupby_callable_agg_categorical(self):
+    df = pd.DataFrame({
+        'k': pd.Categorical(['a', 'b', 'a'], categories=list('abc')),
+        'v': [1, 2, 3]
+    })
+    deferred, = _get_deferred_args(df)
+    with beam.dataframe.allow_non_parallel_operations():
+      result = deferred.groupby('k', observed=False)['v'].agg(lambda s: s.sum())
+    self.assertIsInstance(result._expr.args()[0].proxy(), pd.DataFrame)
+    self._run_test(
+        lambda d: d.groupby('k', observed=False)['v'].agg(lambda s: s.sum()),
+        df,
+        nonparallel=True)
+
   def test_groupby_aggregate_grouped_column(self):
     df = pd.DataFrame({
         'group': ['a' if i % 5 == 0 or i % 3 == 0 else 'b' for i in range(100)],
@@ -2180,6 +2884,14 @@ class GroupByTest(_AbstractFrameTest):
     })
 
     self._run_test(lambda df: df.groupby('group').group.count(), df)
+    self._run_test(
+        lambda d: d.groupby('group').agg(key_count=('group', 'count')), df)
+    self._run_test(
+        lambda d: d.groupby('group')['group'].agg(lambda s: s.min()).to_frame(),
+        df)
+    self._run_test(lambda df: df.groupby(['group', 'bar'])['bar'].median(), df)
+    self._run_test(
+        lambda df: df.groupby([0])[0].count(), df.rename(columns={'group': 0}))
     self._run_test(lambda df: df.groupby('group')[['group', 'bar']].count(), df)
     self._run_test(
         lambda df: df.groupby('group')[['group', 'bar']].apply(
