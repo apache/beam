@@ -19,7 +19,6 @@ concurrency:
 
 # Setting explicit permissions (copied from Java Mobile Gaming workflow)
 permissions:
-  actions: write
   pull-requests: write
   checks: write
   contents: read

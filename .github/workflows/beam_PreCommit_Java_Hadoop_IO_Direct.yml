@@ -60,7 +60,6 @@ on:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
   pull-requests: write
   checks: write
   contents: read
