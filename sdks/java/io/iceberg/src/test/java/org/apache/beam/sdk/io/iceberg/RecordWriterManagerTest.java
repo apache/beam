@@ -26,6 +26,7 @@ import static org.hamcrest.Matchers.either;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -33,8 +34,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -43,9 +47,14 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.avro.file.DataFileReader;
+import org.apache.avro.generic.GenericDatumReader;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.values.Row;
@@ -65,9 +74,13 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortDirection;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -1460,5 +1473,488 @@ public class RecordWriterManagerTest {
     assertNotNull(dataFiles);
     assertEquals(1, dataFiles.size());
     assertEquals(2L, dataFiles.get(0).getRecordCount());
+  }
+
+  @Test
+  public void testParquetAndAvroEquivalenceWithOppositeTableDefault() throws IOException {
+    Schema nestedSchema = Schema.builder().addNullableStringField("tag").build();
+    Schema richSchema =
+        Schema.builder()
+            .addInt32Field("id")
+            .addNullableStringField("name")
+            .addLogicalTypeField("date", SqlTypes.DATE)
+            .addField("nested", Schema.FieldType.row(nestedSchema).withNullable(true))
+            .addArrayField("tags", Schema.FieldType.STRING)
+            .addMapField("attrs", Schema.FieldType.STRING, Schema.FieldType.INT32)
+            .build();
+    org.apache.iceberg.Schema icebergRichSchema =
+        IcebergUtils.beamSchemaToIcebergSchema(richSchema);
+    PartitionSpec partitionedSpec =
+        PartitionSpec.builderFor(icebergRichSchema).identity("date").build();
+    SortOrder sortOrder = SortOrder.builderFor(icebergRichSchema).desc("id").build();
+
+    Row row1 =
+        Row.withSchema(richSchema)
+            .addValues(
+                1,
+                "alpha_0123456789_long_string",
+                LocalDate.of(2026, 1, 15),
+                Row.withSchema(nestedSchema).addValue("t1").build(),
+                Arrays.asList("a", "b"),
+                ImmutableMap.of("k1", 10))
+            .build();
+    Row row2 =
+        Row.withSchema(richSchema)
+            .addValues(
+                2,
+                null,
+                LocalDate.of(2026, 1, 15),
+                null,
+                Collections.singletonList("c"),
+                ImmutableMap.of("k2", 20))
+            .build();
+    List<Record> expectedRecords =
+        ImmutableList.of(
+            IcebergUtils.beamRowToIcebergRecord(icebergRichSchema, row1),
+            IcebergUtils.beamRowToIcebergRecord(icebergRichSchema, row2));
+
+    for (FileFormat targetFormat : Arrays.asList(FileFormat.PARQUET, FileFormat.AVRO)) {
+      String oppositeDefault = targetFormat == FileFormat.PARQUET ? "avro" : "parquet";
+      for (boolean partitioned : Arrays.asList(false, true)) {
+        TableIdentifier tableId =
+            TableIdentifier.of(
+                "default",
+                String.format(
+                    "equiv_%s_%s_%s",
+                    targetFormat.name().toLowerCase(Locale.ROOT),
+                    partitioned ? "part" : "unpart",
+                    UUID.randomUUID().toString().replace("-", "").substring(0, 6)));
+        PartitionSpec spec = partitioned ? partitionedSpec : PartitionSpec.unpartitioned();
+        Table table =
+            catalogConfig
+                .catalog()
+                .buildTable(tableId, icebergRichSchema)
+                .withPartitionSpec(spec)
+                .withSortOrder(sortOrder)
+                .withProperty(TableProperties.DEFAULT_FILE_FORMAT, oppositeDefault)
+                .withProperty(TableProperties.DEFAULT_WRITE_METRICS_MODE, "full")
+                .create();
+
+        PartitionKey partitionKey = new PartitionKey(spec, icebergRichSchema);
+        if (partitioned) {
+          partitionKey.partition(
+              new InternalRecordWrapper(icebergRichSchema.asStruct()).wrap(expectedRecords.get(0)));
+        }
+
+        RecordWriter writer =
+            new RecordWriter(table, targetFormat, "equiv_file", partitionKey, null);
+        for (Record record : expectedRecords) {
+          writer.write(record);
+        }
+        writer.close();
+
+        DataFile dataFile = writer.getDataFile();
+        assertEquals(targetFormat, dataFile.format());
+        assertTrue(
+            "Expected file extension for " + targetFormat + " in " + dataFile.location(),
+            dataFile.location().endsWith("." + targetFormat.name().toLowerCase(Locale.ROOT)));
+        assertEquals(
+            "Appended DataFile must report unsorted before serialization",
+            SortOrder.unsorted().orderId(),
+            checkStateNotNull(dataFile.sortOrderId()).intValue());
+        assertEquals(2L, dataFile.recordCount());
+        assertEquals(spec.specId(), dataFile.specId());
+        assertTrue(dataFile.fileSizeInBytes() > 0L);
+
+        SerializableDataFile serializable = SerializableDataFile.from(dataFile, spec);
+        DataFile roundTripped = serializable.createDataFile(table.specs());
+        checkDataFileEquality(dataFile, roundTripped);
+        assertEquals(dataFile.fileSizeInBytes(), roundTripped.fileSizeInBytes());
+        assertEquals(dataFile.lowerBounds(), roundTripped.lowerBounds());
+        assertEquals(dataFile.upperBounds(), roundTripped.upperBounds());
+        if (targetFormat == FileFormat.PARQUET) {
+          assertEquals(
+              "alpha_0123456789_long_string",
+              Conversions.fromByteBuffer(
+                      Types.StringType.get(), checkStateNotNull(dataFile.upperBounds()).get(2))
+                  .toString());
+        }
+
+        table.newAppend().appendFile(roundTripped).commit();
+        table.refresh();
+        List<Record> actualRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+        assertThat(actualRecords, containsInAnyOrder(expectedRecords.toArray()));
+      }
+    }
+  }
+
+  @Test
+  public void testAvroRespectsMaxFileSize() throws IOException {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default",
+            "avro_roll_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    warehouse.createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
+
+    WindowedValue<IcebergDestination> avroDest =
+        WindowedValues.valueInGlobalWindow(
+            IcebergDestination.builder()
+                .setTableIdentifier(tableId)
+                .setFileFormat(FileFormat.AVRO)
+                .build());
+
+    RecordWriterManager writerManager =
+        new RecordWriterManager(catalogConfig, "avro_file", 1000, 2);
+    Row row1 = Row.withSchema(BEAM_SCHEMA).addValues(1, "aaa", true).build();
+    Row row2 =
+        Row.withSchema(BEAM_SCHEMA)
+            .addValues(2, "aaa" + RandomStringUtils.randomAlphanumeric(70_000), true)
+            .build();
+    Row row3 = Row.withSchema(BEAM_SCHEMA).addValues(3, "aaabb", true).build();
+
+    assertTrue(writerManager.write(avroDest, row1));
+    assertTrue(writerManager.write(avroDest, row2));
+    assertTrue(writerManager.write(avroDest, row3));
+    writerManager.close();
+
+    List<SerializableDataFile> files = writerManager.getSerializableDataFiles().get(avroDest);
+    assertNotNull(files);
+    assertEquals(2, files.size());
+    assertEquals(FileFormat.AVRO.name(), files.get(0).getFileFormat());
+    assertEquals(FileFormat.AVRO.name(), files.get(1).getFileFormat());
+  }
+
+  @Test
+  public void testWritePropertiesOverrideTablePropertiesForParquetAndAreIgnoredForAvro()
+      throws IOException {
+    Schema bloomSchema =
+        Schema.builder().addInt32Field("colWithBf").addInt32Field("colWithoutBf").build();
+    org.apache.iceberg.Schema icebergBloomSchema =
+        IcebergUtils.beamSchemaToIcebergSchema(bloomSchema);
+
+    TableIdentifier parquetTableId =
+        TableIdentifier.of(
+            "default",
+            "parquet_override_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table parquetTable = warehouse.createTable(parquetTableId, icebergBloomSchema);
+    parquetTable
+        .updateProperties()
+        .set("write.parquet.bloom-filter-enabled.column.colWithBf", "false")
+        .set("write.parquet.bloom-filter-enabled.column.colWithoutBf", "true")
+        .commit();
+
+    Map<String, String> parquetWriteProperties =
+        ImmutableMap.of(
+            "write.parquet.bloom-filter-enabled.column.colWithBf", "true",
+            "write.parquet.bloom-filter-enabled.column.colWithoutBf", "false");
+    WindowedValue<IcebergDestination> parquetDest =
+        WindowedValues.valueInGlobalWindow(
+            IcebergDestination.builder()
+                .setTableIdentifier(parquetTableId)
+                .setFileFormat(FileFormat.PARQUET)
+                .build());
+
+    RecordWriterManager parquetManager =
+        new RecordWriterManager(
+            catalogConfig, "parquet_override", Long.MAX_VALUE, 2, parquetWriteProperties);
+    for (int i = 0; i < 10; i++) {
+      assertTrue(
+          parquetManager.write(
+              parquetDest, Row.withSchema(bloomSchema).addValues(i, 100 + i).build()));
+    }
+    parquetManager.close();
+
+    String parquetPath =
+        checkStateNotNull(
+            parquetManager.getSerializableDataFiles().get(parquetDest).get(0).getPath());
+    try (ParquetFileReader reader =
+        ParquetFileReader.open(
+            HadoopInputFile.fromPath(new Path(parquetPath), new Configuration()))) {
+      List<BlockMetaData> blocks = reader.getFooter().getBlocks();
+      assertFalse("Parquet file should have at least one row group", blocks.isEmpty());
+      for (BlockMetaData block : blocks) {
+        assertEquals("Each row group should have 2 columns", 2, block.getColumns().size());
+        for (ColumnChunkMetaData col : block.getColumns()) {
+          String colName = col.getPath().toDotString();
+          if (colName.equals("colWithBf")) {
+            assertTrue(col.getBloomFilterOffset() > 0);
+          } else if (colName.equals("colWithoutBf")) {
+            assertFalse(col.getBloomFilterOffset() > 0);
+          }
+        }
+      }
+    }
+
+    TableIdentifier avroTableId =
+        TableIdentifier.of(
+            "default",
+            "avro_props_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table avroTable = warehouse.createTable(avroTableId, ICEBERG_SCHEMA);
+    avroTable.updateProperties().set(TableProperties.AVRO_COMPRESSION, "zstd").commit();
+
+    WindowedValue<IcebergDestination> avroDest =
+        WindowedValues.valueInGlobalWindow(
+            IcebergDestination.builder()
+                .setTableIdentifier(avroTableId)
+                .setFileFormat(FileFormat.AVRO)
+                .build());
+
+    RecordWriterManager avroManager =
+        new RecordWriterManager(
+            catalogConfig,
+            "avro_props",
+            Long.MAX_VALUE,
+            2,
+            ImmutableMap.of(TableProperties.AVRO_COMPRESSION, "not_a_real_codec"));
+    assertTrue(
+        avroManager.write(avroDest, Row.withSchema(BEAM_SCHEMA).addValues(1, "aaa", true).build()));
+    avroManager.close();
+
+    String avroPath =
+        checkStateNotNull(avroManager.getSerializableDataFiles().get(avroDest).get(0).getPath());
+    try (DataFileReader<Object> avroReader =
+        new DataFileReader<>(new File(URI.create(avroPath)), new GenericDatumReader<>())) {
+      assertEquals("zstandard", avroReader.getMetaString("avro.codec"));
+    }
+  }
+
+  @Test
+  public void testParquetSkipsVariantPropertiesAndWritesEagerly() throws IOException {
+    Schema bloomSchema =
+        Schema.builder().addInt32Field("colWithBf").addInt32Field("colWithoutBf").build();
+    org.apache.iceberg.Schema icebergBloomSchema =
+        IcebergUtils.beamSchemaToIcebergSchema(bloomSchema);
+    TableIdentifier badBufferTableId =
+        TableIdentifier.of(
+            "default",
+            "variant_buf_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table badBufferTable = warehouse.createTable(badBufferTableId, icebergBloomSchema);
+    badBufferTable
+        .updateProperties()
+        .set(TableProperties.PARQUET_VARIANT_BUFFER_SIZE, "not-an-int")
+        .commit();
+
+    Map<String, String> writeProps =
+        ImmutableMap.of(
+            TableProperties.PARQUET_VARIANT_BUFFER_SIZE,
+            "also-not-an-int",
+            "write.parquet.bloom-filter-enabled.column.colWithBf",
+            "true");
+    WindowedValue<IcebergDestination> bloomDest =
+        WindowedValues.valueInGlobalWindow(
+            IcebergDestination.builder()
+                .setTableIdentifier(badBufferTableId)
+                .setFileFormat(FileFormat.PARQUET)
+                .build());
+    RecordWriterManager manager =
+        new RecordWriterManager(catalogConfig, "variant_buf", Long.MAX_VALUE, 2, writeProps);
+    for (int i = 0; i < 5; i++) {
+      assertTrue(
+          manager.write(bloomDest, Row.withSchema(bloomSchema).addValues(i, 10 + i).build()));
+    }
+    manager.close();
+
+    String parquetPath =
+        checkStateNotNull(manager.getSerializableDataFiles().get(bloomDest).get(0).getPath());
+    try (ParquetFileReader reader =
+        ParquetFileReader.open(
+            HadoopInputFile.fromPath(new Path(parquetPath), new Configuration()))) {
+      ColumnChunkMetaData colWithBf =
+          reader.getFooter().getBlocks().get(0).getColumns().stream()
+              .filter(c -> c.getPath().toDotString().equals("colWithBf"))
+              .findFirst()
+              .orElseThrow(AssertionError::new);
+      assertTrue(colWithBf.getBloomFilterOffset() > 0);
+    }
+
+    org.apache.iceberg.Schema variantSchema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "doc", Types.VariantType.get()));
+    TableIdentifier variantTableId =
+        TableIdentifier.of(
+            "default",
+            "variant_nullable_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table variantTable =
+        catalogConfig
+            .catalog()
+            .buildTable(variantTableId, variantSchema)
+            .withProperty(TableProperties.FORMAT_VERSION, "3")
+            .withProperty(TableProperties.PARQUET_SHRED_VARIANTS, "true")
+            .withProperty(TableProperties.PARQUET_VARIANT_BUFFER_SIZE, "100")
+            .create();
+
+    PartitionKey pk = new PartitionKey(variantTable.spec(), variantTable.schema());
+    RecordWriter writer =
+        new RecordWriter(
+            variantTable,
+            FileFormat.PARQUET,
+            "variant_eager",
+            pk,
+            ImmutableMap.of(TableProperties.PARQUET_SHRED_VARIANTS, "true"));
+    GenericRecord record = GenericRecord.create(variantSchema);
+    record.setField("id", 7);
+    record.setField("doc", null);
+    writer.write(record);
+    assertTrue(
+        "Parquet writer must not buffer rows behind BufferedFileAppender",
+        writer.bytesWritten() > 0L);
+    writer.close();
+
+    DataFile dataFile = writer.getDataFile();
+    variantTable.newAppend().appendFile(dataFile).commit();
+    variantTable.refresh();
+    List<Record> readBack = ImmutableList.copyOf(IcebergGenerics.read(variantTable).build());
+    assertEquals(1, readBack.size());
+    assertEquals(7, readBack.get(0).getField("id"));
+    assertNull(readBack.get(0).getField("doc"));
+  }
+
+  @Test
+  public void testRejectsUnsupportedAndUnknownFileFormats() throws IOException {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default",
+            "bad_format_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table table = warehouse.createTable(tableId, ICEBERG_SCHEMA);
+    PartitionKey partitionKey = new PartitionKey(table.spec(), table.schema());
+
+    UnsupportedOperationException orcError =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> new RecordWriter(table, FileFormat.ORC, "bad_orc", partitionKey));
+    assertEquals("ORC file format not currently supported.", orcError.getMessage());
+
+    for (FileFormat unknown : Arrays.asList(FileFormat.PUFFIN, FileFormat.METADATA)) {
+      RuntimeException error =
+          assertThrows(
+              RuntimeException.class,
+              () -> new RecordWriter(table, unknown, "bad_" + unknown.name(), partitionKey));
+      assertEquals("Unknown File Format: " + unknown, error.getMessage());
+    }
+  }
+
+  @Test
+  public void testInvalidDeleteFormatDefaultDoesNotBreakAppend() throws IOException {
+    for (FileFormat format : Arrays.asList(FileFormat.PARQUET, FileFormat.AVRO)) {
+      TableIdentifier tableId =
+          TableIdentifier.of(
+              "default",
+              "bad_del_"
+                  + format.name().toLowerCase(Locale.ROOT)
+                  + "_"
+                  + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+      Table table =
+          catalogConfig
+              .catalog()
+              .buildTable(tableId, ICEBERG_SCHEMA)
+              .withProperty(TableProperties.DELETE_DEFAULT_FILE_FORMAT, "bogus_delete_format")
+              .create();
+      PartitionKey pk = new PartitionKey(table.spec(), table.schema());
+      RecordWriter writer = new RecordWriter(table, format, "append_file", pk);
+      writer.write(
+          IcebergUtils.beamRowToIcebergRecord(
+              ICEBERG_SCHEMA, Row.withSchema(BEAM_SCHEMA).addValues(1, "ok", true).build()));
+      writer.close();
+      assertEquals(1L, writer.getDataFile().recordCount());
+      assertEquals(format, writer.getDataFile().format());
+    }
+  }
+
+  @Test
+  public void testRecordWriterOpenFailurePreservesContextAndPublishesNothing() {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default",
+            "open_fail_" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
+    Table realTable = warehouse.createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
+
+    FileIO failingOpenIo =
+        new FileIO() {
+          @Override
+          public InputFile newInputFile(String path) {
+            return realTable.io().newInputFile(path);
+          }
+
+          @Override
+          public OutputFile newOutputFile(String path) {
+            OutputFile delegate = realTable.io().newOutputFile(path);
+            return new OutputFile() {
+              @Override
+              public PositionOutputStream create() {
+                throw new AssertionError("Expected createOrOverwrite()");
+              }
+
+              @Override
+              public PositionOutputStream createOrOverwrite() {
+                return new PositionOutputStream() {
+                  @Override
+                  public long getPos() {
+                    return 0;
+                  }
+
+                  @Override
+                  public void write(int b) throws IOException {
+                    throw new IOException("boom on open");
+                  }
+
+                  @Override
+                  public void write(byte[] b, int off, int len) throws IOException {
+                    throw new IOException("boom on open");
+                  }
+                };
+              }
+
+              @Override
+              public String location() {
+                return delegate.location();
+              }
+
+              @Override
+              public InputFile toInputFile() {
+                return delegate.toInputFile();
+              }
+            };
+          }
+
+          @Override
+          public void deleteFile(String path) {
+            realTable.io().deleteFile(path);
+          }
+        };
+
+    Table spyTable = Mockito.spy(realTable);
+    Mockito.doReturn(failingOpenIo).when(spyTable).io();
+    Catalog spyCatalog = Mockito.spy(catalogConfig.catalog());
+    Mockito.doReturn(spyTable).when(spyCatalog).loadTable(tableId);
+
+    WindowedValue<IcebergDestination> avroDest =
+        WindowedValues.valueInGlobalWindow(
+            IcebergDestination.builder()
+                .setTableIdentifier(tableId)
+                .setFileFormat(FileFormat.AVRO)
+                .build());
+
+    RecordWriterManager manager =
+        new RecordWriterManager(mockCatalogConfigFor(spyCatalog), "fail_open", 1000, 3);
+    Row row = Row.withSchema(BEAM_SCHEMA).addValues(1, "abcdef", true).build();
+
+    RuntimeException error =
+        assertThrows(RuntimeException.class, () -> manager.write(avroDest, row));
+    assertThat(
+        error.getMessage(),
+        containsString("Encountered an error when creating a RecordWriter for table"));
+    assertThat(error.getMessage(), containsString(tableId.toString()));
+    assertTrue(error.getCause() instanceof IOException);
+    assertEquals("boom on open", error.getCause().getMessage());
+    assertEquals(0, manager.openWriters);
+    assertThrows(IllegalStateException.class, manager::getSerializableDataFiles);
+
+    PartitionKey directPk = new PartitionKey(realTable.spec(), realTable.schema());
+    IOException directError =
+        assertThrows(
+            IOException.class,
+            () -> new RecordWriter(spyTable, FileFormat.AVRO, "fail_open_direct", directPk));
+    assertEquals("boom on open", directError.getMessage());
   }
 }
