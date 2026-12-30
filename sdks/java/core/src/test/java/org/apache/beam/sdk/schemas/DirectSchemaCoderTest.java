@@ -17,6 +17,7 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -59,7 +60,6 @@ import net.bytebuddy.description.annotation.AnnotationDescription;
 import net.bytebuddy.description.modifier.Visibility;
 import net.bytebuddy.dynamic.DynamicType;
 import net.bytebuddy.dynamic.loading.ByteArrayClassLoader;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
 import org.apache.beam.sdk.coders.DoubleCoder;
@@ -1301,7 +1301,9 @@ public class DirectSchemaCoderTest {
     }
     return builder
         .make()
-        .load(DirectSchemaCoderTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+        .load(
+            DirectSchemaCoderTest.class.getClassLoader(),
+            getClassLoadingStrategy(DirectSchemaCoderTest.class))
         .getLoaded();
   }
 
@@ -1322,7 +1324,9 @@ public class DirectSchemaCoderTest {
     }
     return builder
         .make()
-        .load(DirectSchemaCoderTest.class.getClassLoader(), ClassLoadingStrategy.Default.INJECTION)
+        .load(
+            DirectSchemaCoderTest.class.getClassLoader(),
+            getClassLoadingStrategy(DirectSchemaCoderTest.class))
         .getLoaded();
   }
 
@@ -5008,7 +5012,7 @@ public class DirectSchemaCoderTest {
             .make()
             .load(
                 DirectSchemaCoderTest.class.getClassLoader(),
-                ClassLoadingStrategy.Default.INJECTION)
+                getClassLoadingStrategy(DirectSchemaCoderTest.class))
             .getLoaded();
     TypeDescriptor reqTd = TypeDescriptor.of(reqPojoClass);
     Schema reordReqSchema =
