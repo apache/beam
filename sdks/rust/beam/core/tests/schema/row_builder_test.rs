@@ -29,10 +29,7 @@ fn build_single(
     value: Option<FieldValue>,
 ) -> Result<Row, SchemaError> {
     let schema = Arc::new(Schema::builder().field(name, field_type).build());
-    match value {
-        Some(v) => Row::builder(schema).with_value(v).build(),
-        None => Row::builder(schema).with_null().build(),
-    }
+    Row::builder(schema).with_optional_value(value).build()
 }
 
 #[test]
@@ -44,7 +41,7 @@ fn positional_builder_sets_values_and_nulls() {
             .nullable_field("c", FieldType::boolean())
             .build(),
     );
-    let row = Row::builder(schema)
+    let row = Row::builder(Arc::clone(&schema))
         .with_value(123i32)
         .with_value("hello".to_string())
         .with_null()
@@ -54,6 +51,16 @@ fn positional_builder_sets_values_and_nulls() {
     assert_eq!(row.get_i32("a"), Ok(Some(123)));
     assert_eq!(row.get_string("b"), Ok(Some("hello")));
     assert_eq!(row.get_bool("c"), Ok(None));
+
+    let opt_row = Row::builder(schema)
+        .with_optional_value(Some(7i32))
+        .with_optional_value(Some("opt"))
+        .with_optional_value(None::<bool>)
+        .build()
+        .expect("optional positional row builds");
+    assert_eq!(opt_row.get_i32("a"), Ok(Some(7)));
+    assert_eq!(opt_row.get_string("b"), Ok(Some("opt")));
+    assert_eq!(opt_row.get_bool("c"), Ok(None));
 }
 
 #[test]
@@ -468,6 +475,23 @@ fn row_builder_checks_logical_field_representation_and_nullability() {
     assert!(build_single("ts", nested_logical.clone(), Some(FieldValue::Int64(99))).is_ok());
     assert_eq!(
         build_single("ts", nested_logical, Some(FieldValue::Int32(99))),
-        Err(type_mismatch("ts", "INT64", "INT32"))
+        Err(type_mismatch("ts", "INT64?", "INT32"))
+    );
+
+    // Outer field nullability overrides representation nullability.
+    let strict_logical = FieldType::logical(
+        "beam:logical_type:strict:v1",
+        Vec::new(),
+        FieldType::int64().with_nullable(true),
+    );
+    assert_eq!(
+        build_single("strict", strict_logical.clone(), None),
+        Err(unexpected_null(
+            "LOGICAL<beam:logical_type:strict:v1> (field 'strict')"
+        ))
+    );
+    assert_eq!(
+        build_single("strict", strict_logical, Some(FieldValue::Int32(99))),
+        Err(type_mismatch("strict", "INT64", "INT32"))
     );
 }

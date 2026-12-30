@@ -159,6 +159,14 @@ impl Row {
                 actual: values.len(),
             });
         }
+        debug_assert!(
+            schema
+                .fields
+                .iter()
+                .zip(&values)
+                .all(|(field, value)| check_field(field, value.as_ref()).is_ok()),
+            "Row::from_checked_values called with values that do not match schema",
+        );
         Ok(Self { schema, values })
     }
 
@@ -456,6 +464,11 @@ impl PositionalRowBuilder {
         self.push(None)
     }
 
+    /// Appends `value`, or null when `value` is `None`, in schema order.
+    pub fn with_optional_value(self, value: Option<impl Into<FieldValue>>) -> Self {
+        self.push(value.map(Into::into))
+    }
+
     /// Finishes the row after checking that every schema field has a value.
     ///
     /// # Errors
@@ -571,12 +584,33 @@ fn check_value(
     field_type: &FieldType,
     value: &FieldValue,
 ) -> Result<(), SchemaError> {
-    let mismatch = || SchemaError::TypeMismatch {
-        field: field_name.to_string(),
-        expected: field_type.to_string(),
-        actual: value.type_name().to_string(),
+    check_type_info(
+        field_name,
+        &field_type.type_info,
+        field_type.nullable,
+        value,
+    )
+}
+
+fn check_type_info(
+    field_name: &str,
+    type_info: &TypeInfo,
+    nullable: bool,
+    value: &FieldValue,
+) -> Result<(), SchemaError> {
+    let mismatch = || {
+        let expected = if nullable {
+            format!("{type_info}?")
+        } else {
+            type_info.to_string()
+        };
+        SchemaError::TypeMismatch {
+            field: field_name.to_string(),
+            expected,
+            actual: value.type_name().to_string(),
+        }
     };
-    match &field_type.type_info {
+    match type_info {
         TypeInfo::Atomic(atomic) => {
             if atomic_matches(*atomic, value) {
                 Ok(())
@@ -603,7 +637,9 @@ fn check_value(
             }
             _ => Err(mismatch()),
         },
-        TypeInfo::Logical { representation, .. } => check_value(field_name, representation, value),
+        TypeInfo::Logical { representation, .. } => {
+            check_type_info(field_name, &representation.type_info, nullable, value)
+        }
     }
 }
 
