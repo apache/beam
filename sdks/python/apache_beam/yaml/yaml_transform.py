@@ -1161,7 +1161,9 @@ def preprocess_windowing(spec):
         'name': spec.get('name', None) or spec['type'],
         'transforms': [modified_spec] + windowing_transforms,
         'input': spec['input'],
-        'output': modified_spec['__uuid__'],
+        'output': {
+            '__implicit_outputs__': modified_spec['__uuid__']
+        },
         'config': {
             'error_handling': spec.get('config', {}).get('error_handling', {})
         },
