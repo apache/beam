@@ -25,7 +25,10 @@ on:
     - cron: '5 22 * * *'
   pull_request:
     branches: ['master']
-    paths: ['sdks/python/apache_beam/testing/**']
+    paths:
+      - 'sdks/python/apache_beam/testing/**'
+      - '.test-infra/performance/**'
+      - '.github/workflows/run_perf_alert_tool.yml'
 jobs:
   python_run_change_point_analysis:
     name: Run Change Point Analysis.
@@ -42,13 +45,20 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install Apache Beam and dependencies
-        id: install_beam
         working-directory: ./sdks/python
         # signal-processing-algorithms pins numpy<2.0.0, while pyarrow>=26 requires NumPy 2
         # at runtime without declaring a numpy version constraint in its package metadata.
         # TODO: Remove the "pyarrow<26" pin once a version of signal-processing-algorithms
         # supports NumPy 2.
         run: pip install -e .[gcp,test] signal-processing-algorithms pandas db-dtypes "pyarrow<26" PyYAML requests
+      - name: Run change point analysis tests.
+        id: unit_tests
+        working-directory: ./sdks/python/apache_beam/testing/analyzers
+        shell: bash
+        run: pytest perf_analysis_test.py influxdb_metrics_fetcher_test.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Run Change Point Analysis.
         working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
@@ -63,21 +73,13 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Run change point analysis tests.
-        working-directory: ./sdks/python/apache_beam/testing/analyzers
-        shell: bash
-        run: pytest perf_analysis_test.py influxdb_metrics_fetcher_test.py
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Analyze Go load tests
         if: >-
           ${{ !cancelled() &&
-          steps.install_beam.outcome == 'success' &&
+          steps.unit_tests.outcome == 'success' &&
           github.repository == 'apache/beam' &&
           github.ref == 'refs/heads/master' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        working-directory: ./sdks/python/apache_beam/testing/analyzers
         shell: bash
         env:
           INFLUXDB_HOST: http://10.128.0.96:8086
@@ -85,7 +87,7 @@ jobs:
           INFLUXDB_USER_PASSWORD: ${{ secrets.INFLUXDB_USER_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python perf_analysis.py \
+          python -m apache_beam.testing.analyzers.perf_analysis \
             --metrics_source=influxdb \
-            --config_file_path=./go_tests_config.yaml \
+            --config_file_path=.test-infra/performance/go_tests_config.yaml \
             --save_alert_metadata

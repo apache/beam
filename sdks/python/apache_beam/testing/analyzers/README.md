@@ -17,7 +17,7 @@
     under the License.
 -->
 
-# Performance alerts for Beam Python and Go tests
+# Performance alerts for Beam performance and load tests
 
 ## Alerts
 
@@ -89,16 +89,19 @@ If a new test needs to be registered for the performance alerting tool,
 
 By default, the Perf Alert Tool retrieves metrics from the `apache-beam-testing` BigQuery projects. The default BigQuery fetcher expects a standard [schema](https://github.com/apache/beam/blob/a7e12db9b5977c4a7b13554605c0300389a3d6da/sdks/python/apache_beam/testing/load_tests/load_test_metrics_utils.py#L70) for metrics publication. The tool inherently recognizes and operates with this schema when extracting metrics from BigQuery tables.
 
-To fetch the data from a BigQuery dataset that is not a default setting of the Apache Beam's setting, One can inherit the `MetricsFetcher` class and implement the abstract method `fetch_metric_data`. This method should return a tuple of desired metric values and timestamps of the metric values of when it was published.
+To read metrics from another source or a custom BigQuery schema, subclass
+`MetricsFetcher` and implement `fetch_metric_data(self, *, test_config)`.
+Return a `MetricContainer(values=values, timestamps=timestamps)` with each
+value paired with its timestamp at the same index.
 
-```
+```python
 from apache_beam.testing.analyzers import perf_analysis
-config_file_path = <path_to_config_file>
-my_metric_fetcher = MyMetricsFetcher() # inherited from MetricsFetcher
-perf_analysis.run(config_file_path, my_metrics_fetcher)
-```
 
-``Note``: The metrics and timestamps should be sorted based on the timestamps values in ascending order.
+my_metrics_fetcher = MyMetricsFetcher()
+perf_analysis.run(
+    config_file_path='path/to/config.yaml',
+    big_query_metrics_fetcher=my_metrics_fetcher)
+```
 
 ### Configuring GitHub Parameters
 
@@ -141,10 +144,12 @@ To run locally, install the analyzer dependencies as in
 `run_perf_alert_tool.yml` and set `INFLUXDB_HOST` to the InfluxDB 1.x base URL
 (for example, `http://127.0.0.1:8086` for a local port forward). Supply
 `INFLUXDB_USER` and `INFLUXDB_USER_PASSWORD` through the environment using an
-account with read access to `beam_test_metrics`. From this directory, run
+account with read access to `beam_test_metrics`. From the repository root, run
 
 ```sh
-python perf_analysis.py --metrics_source=influxdb --config_file_path=go_tests_config.yaml
+python -m apache_beam.testing.analyzers.perf_analysis \
+  --metrics_source=influxdb \
+  --config_file_path=.test-infra/performance/go_tests_config.yaml
 ```
 
 This dry run logs candidate changes without reading or writing BigQuery issue

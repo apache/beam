@@ -48,6 +48,26 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
     self.response = self.get.return_value
     self.response.status_code = 200
 
+  def test_invalid_host(self):
+    for host in ('10.128.0.96:8086',
+                 'http://',
+                 '///',
+                 'ftp://localhost',
+                 'http://bad host',
+                 'http://localhost:bad',
+                 'http://u:p@host',
+                 'http://host?db=test',
+                 'http://host#fragment'):
+      with self.subTest(host=host), self.assertRaises(ValueError):
+        InfluxDBMetricsFetcher(host, 'u', 'p')
+    self.get.assert_not_called()
+
+  def test_https_base_path(self):
+    fetcher = InfluxDBMetricsFetcher('https://host/influx/', 'u', 'p')
+    self.response.json.return_value = {'results': [{}]}
+    fetcher.fetch_metric_data(test_config=self.config)
+    self.assertEqual(self.get.call_args.args[0], 'https://host/influx/query')
+
   def test_fetch(self):
     self.response.json.return_value = {
         'results': [{
@@ -187,7 +207,8 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
   @mock.patch.object(perf_analysis, 'run')
   def test_cli_influxdb(self, run):
     args = [
-        '--config_file_path=go_tests_config.yaml', '--metrics_source=influxdb'
+        '--config_file_path=.test-infra/performance/go_tests_config.yaml',
+        '--metrics_source=influxdb'
     ]
     for publish in (False, True):
       with self.subTest(publish=publish):
@@ -205,8 +226,10 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
         self.assertEqual(self.get.call_args.kwargs['auth'], ('u', ' p '))
 
   def test_go_config(self):
-    config = perf_analysis_utils.read_test_config(
-        str(Path(__file__).with_name('go_tests_config.yaml')))
+    repo_root = Path(__file__).resolve().parents[5]
+    config_path = (
+        repo_root / '.test-infra' / 'performance' / 'go_tests_config.yaml')
+    config = perf_analysis_utils.read_test_config(str(config_path))
     expected = set()
     for runner, counts in [('dataflow', (4, 3, 7, 4, 2)),
                            ('flink', (3, 3, 6, 4, 2))]:
@@ -231,9 +254,10 @@ class InfluxDBMetricsFetcherTest(unittest.TestCase):
       perf_analysis, 'find_latest_change_point_index', return_value=5)
   def test_alert_modes(self, detect, history, alert, publish):
     fetcher = mock.Mock()
-    fetcher.fetch_metric_data.return_value = perf_analysis_utils.MetricContainer(
+    metric_data = perf_analysis_utils.MetricContainer(
         values=[1] * 5 + [5] * 5,
         timestamps=list(pd.date_range('2026-12-01', periods=10, tz='UTC')))
+    fetcher.fetch_metric_data.return_value = metric_data
     self.assertTrue(
         perf_analysis.run_change_point_analysis(
             self.config, fetcher, check_issue_history=False))

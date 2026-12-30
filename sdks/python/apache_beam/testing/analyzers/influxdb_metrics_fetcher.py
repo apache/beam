@@ -20,6 +20,7 @@
 import logging
 import math
 import re
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -36,7 +37,13 @@ class InfluxDBMetricsFetcher(MetricsFetcher):
     if not all(isinstance(s, str) and s.strip()
                for s in (host, user, password)):
       raise ValueError('InfluxDB host and credentials are required.')
-    self._url = host.strip().rstrip('/') + '/query'
+    host = host.strip()
+    parsed = urlparse(host)
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or
+        parsed.username is not None or parsed.query or parsed.fragment or
+        re.search(r'\s', host) or parsed.port == 0):
+      raise ValueError('Expected an HTTP or HTTPS base URL for InfluxDB.')
+    self._url = host.rstrip('/') + '/query'
     self._auth = (user.strip(), password)
 
   def fetch_metric_data(
