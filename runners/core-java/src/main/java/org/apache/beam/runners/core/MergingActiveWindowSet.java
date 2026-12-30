@@ -52,13 +52,13 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
    *   <li>An ACTIVE window has its (typically singleton) set of state address windows as its value.
    * </ul>
    */
-  private final Map<W, Set<W>> activeWindowToStateAddressWindows;
+  private @Nullable Map<W, Set<W>> activeWindowToStateAddressWindows;
 
   /**
    * Deep clone of {@link #activeWindowToStateAddressWindows} as of last commit. Used to avoid
    * writing to state if no changes have been made during the work unit.
    */
-  private final Map<W, Set<W>> originalActiveWindowToStateAddressWindows;
+  private @Nullable Map<W, Set<W>> originalActiveWindowToStateAddressWindows;
 
   /** Handle representing our state in the backend. */
   private final ValueState<Map<W, Set<W>>> valueState;
@@ -71,21 +71,32 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
             StateTags.value(
                 "tree", MapCoder.of(windowFn.windowCoder(), SetCoder.of(windowFn.windowCoder()))));
     valueState = state.state(StateNamespaces.global(), tag);
-    // Little use trying to prefetch this state since the ReduceFnRunner
-    // is stymied until it is available.
-    activeWindowToStateAddressWindows = emptyIfNull(valueState.read());
-    originalActiveWindowToStateAddressWindows = deepCopy(activeWindowToStateAddressWindows);
+    // Register the read now and load lazily on first access so callers such as
+    // ReduceFnRunner.onTimers can prefetch trigger state into the same fetch round.
+    valueState.readLater();
+  }
+
+  private Map<W, Set<W>> ensureLoaded() {
+    if (activeWindowToStateAddressWindows == null) {
+      activeWindowToStateAddressWindows = emptyIfNull(valueState.read());
+      originalActiveWindowToStateAddressWindows = deepCopy(activeWindowToStateAddressWindows);
+    }
+    return activeWindowToStateAddressWindows;
   }
 
   @Override
   public void cleanupTemporaryWindows() {
     // All NEW windows can be forgotten since they must have ended up being merged into
     // some other ACTIVE window.
-    activeWindowToStateAddressWindows.entrySet().removeIf(entry -> entry.getValue().isEmpty());
+    ensureLoaded().entrySet().removeIf(entry -> entry.getValue().isEmpty());
   }
 
   @Override
   public void persist() {
+    if (activeWindowToStateAddressWindows == null) {
+      // Never loaded or mutated during this work unit.
+      return;
+    }
     checkInvariants();
     if (activeWindowToStateAddressWindows.isEmpty()) {
       // Force all persistent state to disappear.
@@ -103,31 +114,32 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
 
   @Override
   public Set<W> getActiveAndNewWindows() {
-    return activeWindowToStateAddressWindows.keySet();
+    return ensureLoaded().keySet();
   }
 
   @Override
   public boolean isActive(W window) {
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(window);
+    Set<W> stateAddressWindows = ensureLoaded().get(window);
     return stateAddressWindows != null && !stateAddressWindows.isEmpty();
   }
 
   @Override
   public boolean isActiveOrNew(W window) {
-    return activeWindowToStateAddressWindows.containsKey(window);
+    return ensureLoaded().containsKey(window);
   }
 
   @Override
   public void ensureWindowExists(W window) {
-    if (!activeWindowToStateAddressWindows.containsKey(window)) {
+    Map<W, Set<W>> windows = ensureLoaded();
+    if (!windows.containsKey(window)) {
       // Add window as NEW.
-      activeWindowToStateAddressWindows.put(window, new LinkedHashSet<>());
+      windows.put(window, new LinkedHashSet<>());
     }
   }
 
   @Override
   public void ensureWindowIsActive(W window) {
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(window);
+    Set<W> stateAddressWindows = ensureLoaded().get(window);
     checkState(
         stateAddressWindows != null,
         "Cannot ensure window %s is active since it is neither ACTIVE nor NEW",
@@ -141,24 +153,26 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
   @Override
   @VisibleForTesting
   public void addActiveForTesting(W window) {
-    if (!activeWindowToStateAddressWindows.containsKey(window)) {
+    Map<W, Set<W>> windows = ensureLoaded();
+    if (!windows.containsKey(window)) {
       // Make window ACTIVE with itself as its state address window.
       Set<W> stateAddressWindows = new LinkedHashSet<>();
       stateAddressWindows.add(window);
-      activeWindowToStateAddressWindows.put(window, stateAddressWindows);
+      windows.put(window, stateAddressWindows);
     }
   }
 
   @VisibleForTesting
   public void addActiveForTesting(W window, Iterable<W> stateAddressWindows) {
-    if (!activeWindowToStateAddressWindows.containsKey(window)) {
-      activeWindowToStateAddressWindows.put(window, Sets.newLinkedHashSet(stateAddressWindows));
+    Map<W, Set<W>> windows = ensureLoaded();
+    if (!windows.containsKey(window)) {
+      windows.put(window, Sets.newLinkedHashSet(stateAddressWindows));
     }
   }
 
   @Override
   public void remove(W window) {
-    activeWindowToStateAddressWindows.remove(window);
+    ensureLoaded().remove(window);
   }
 
   private class MergeContextImpl extends WindowFn<Object, W>.MergeContext {
@@ -177,7 +191,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
 
     @Override
     public Collection<W> windows() {
-      return activeWindowToStateAddressWindows.keySet();
+      return ensureLoaded().keySet();
     }
 
     @Override
@@ -241,15 +255,16 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
     // Thus we must ensure the first state address window in the merged result here is
     // deterministic.
     // Thus we use a linked hash set.
+    Map<W, Set<W>> windows = ensureLoaded();
     Set<W> newStateAddressWindows = new LinkedHashSet<>();
-    Set<W> existingStateAddressWindows = activeWindowToStateAddressWindows.get(mergeResult);
+    Set<W> existingStateAddressWindows = windows.get(mergeResult);
     if (existingStateAddressWindows != null) {
       // Preserve all the existing state address windows for mergeResult.
       newStateAddressWindows.addAll(existingStateAddressWindows);
     }
 
     for (W other : toBeMerged) {
-      Set<W> otherStateAddressWindows = activeWindowToStateAddressWindows.get(other);
+      Set<W> otherStateAddressWindows = windows.get(other);
       checkState(otherStateAddressWindows != null, "Window %s is not ACTIVE or NEW", other);
 
       for (W otherStateAddressWindow : otherStateAddressWindows) {
@@ -257,7 +272,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
         // THEN otherTarget equiv mergeResult.
         newStateAddressWindows.add(otherStateAddressWindow);
       }
-      activeWindowToStateAddressWindows.remove(other);
+      windows.remove(other);
 
       // Now other equiv mergeResult.
     }
@@ -268,7 +283,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
       newStateAddressWindows.add(mergeResult);
     }
 
-    activeWindowToStateAddressWindows.put(mergeResult, newStateAddressWindows);
+    windows.put(mergeResult, newStateAddressWindows);
 
     merged(mergeResult);
   }
@@ -276,7 +291,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
   @Override
   public void merged(W window) {
     // Take just the first state address window.
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(window);
+    Set<W> stateAddressWindows = ensureLoaded().get(window);
     checkState(stateAddressWindows != null, "Window %s is not ACTIVE", window);
     W first = Iterables.getFirst(stateAddressWindows, null);
     stateAddressWindows.clear();
@@ -289,7 +304,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
    */
   @Override
   public Set<W> readStateAddresses(W window) {
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(window);
+    Set<W> stateAddressWindows = ensureLoaded().get(window);
     checkState(stateAddressWindows != null, "Window %s is not ACTIVE", window);
     return stateAddressWindows;
   }
@@ -300,7 +315,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
    */
   @Override
   public W writeStateAddress(W window) {
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(window);
+    Set<W> stateAddressWindows = ensureLoaded().get(window);
     checkState(stateAddressWindows != null, "Window %s is not ACTIVE", window);
     W result = Iterables.getFirst(stateAddressWindows, null);
     checkState(result != null, "Window %s is still NEW", window);
@@ -309,12 +324,13 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
 
   @Override
   public W mergedWriteStateAddress(Collection<W> toBeMerged, W mergeResult) {
-    Set<W> stateAddressWindows = activeWindowToStateAddressWindows.get(mergeResult);
+    Map<W, Set<W>> windows = ensureLoaded();
+    Set<W> stateAddressWindows = windows.get(mergeResult);
     if (stateAddressWindows != null && !stateAddressWindows.isEmpty()) {
       return Iterables.getFirst(stateAddressWindows, null);
     }
     for (W mergedWindow : toBeMerged) {
-      stateAddressWindows = activeWindowToStateAddressWindows.get(mergedWindow);
+      stateAddressWindows = windows.get(mergedWindow);
       if (stateAddressWindows != null && !stateAddressWindows.isEmpty()) {
         return Iterables.getFirst(stateAddressWindows, null);
       }
@@ -325,7 +341,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
   @VisibleForTesting
   public void checkInvariants() {
     Set<W> knownStateAddressWindows = new HashSet<>();
-    for (Map.Entry<W, Set<W>> entry : activeWindowToStateAddressWindows.entrySet()) {
+    for (Map.Entry<W, Set<W>> entry : ensureLoaded().entrySet()) {
       W active = entry.getKey();
       checkState(
           !entry.getValue().isEmpty(),
@@ -344,7 +360,7 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
   public String toString() {
     StringBuilder sb = new StringBuilder();
     sb.append("MergingActiveWindowSet {\n");
-    for (Map.Entry<W, Set<W>> entry : activeWindowToStateAddressWindows.entrySet()) {
+    for (Map.Entry<W, Set<W>> entry : ensureLoaded().entrySet()) {
       W active = entry.getKey();
       Set<W> stateAddressWindows = entry.getValue();
       if (stateAddressWindows.isEmpty()) {
@@ -375,12 +391,12 @@ public class MergingActiveWindowSet<W extends BoundedWindow> implements ActiveWi
     @SuppressWarnings("unchecked")
     MergingActiveWindowSet<W> other = (MergingActiveWindowSet<W>) o;
 
-    return activeWindowToStateAddressWindows.equals(other.activeWindowToStateAddressWindows);
+    return ensureLoaded().equals(other.ensureLoaded());
   }
 
   @Override
   public int hashCode() {
-    return Objects.hashCode(activeWindowToStateAddressWindows);
+    return Objects.hashCode(ensureLoaded());
   }
 
   /**
