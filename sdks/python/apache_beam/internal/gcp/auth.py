@@ -234,6 +234,7 @@ class _Credentials(object):
             if not cls._credentials_init and (
                 saw_init or cls._credentials_cache or
                 cls._last_cached_credentials is not cls._UNSET):
+              cls._reset_cache_state_locked()
               return credentials
             if (cls._credentials_init and
                 (not cls._credentials_cache or

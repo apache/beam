@@ -98,6 +98,8 @@ class SdkWorkerMainTest(unittest.TestCase):
     for payload in (
         '{"beam:option:impersonate_service_account:v1": "sa@proj"}',
         '{"options": {"impersonate_service_account": "sa@proj"}}',
+        '{"impersonate_service_account": "sa@proj"}',
+        '{"options": null}',
     ):
       loaded = sdk_worker_main._load_pipeline_options(payload)
       self.assertNotIn('impersonate_service_account', loaded)
