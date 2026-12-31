@@ -191,6 +191,23 @@ public class ClientBuilderFactoryTest {
   }
 
   @Test
+  public void testCredentialsFromKeyOptions() {
+    AwsOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--awsRegionName=us-west-1", "--awsAccessKeyId=key", "--awsSecretAccessKey=secret")
+            .as(AwsOptions.class);
+
+    defaultFactory().checkConfiguration(ClientConfiguration.builder().build(), options);
+    defaultFactory().create(builder, ClientConfiguration.builder().build(), options);
+
+    ArgumentCaptor<AwsCredentialsProvider> captor =
+        ArgumentCaptor.forClass(AwsCredentialsProvider.class);
+    verify(builder).credentialsProvider(captor.capture());
+    assertThat(captor.getValue().resolveCredentials().accessKeyId()).isEqualTo("key");
+    assertThat(captor.getValue().resolveCredentials().secretAccessKey()).isEqualTo("secret");
+  }
+
+  @Test
   public void testBuildClientFromOptions() {
     ClientConfiguration config = ClientConfiguration.builder().build();
 

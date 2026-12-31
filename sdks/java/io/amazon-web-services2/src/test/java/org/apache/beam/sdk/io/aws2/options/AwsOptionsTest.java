@@ -23,6 +23,8 @@ import static software.amazon.awssdk.core.SdkSystemSetting.AWS_REGION;
 
 import java.net.URI;
 import java.util.function.Supplier;
+import org.apache.beam.sdk.io.aws2.auth.FakeSecretRegistrar;
+import org.apache.beam.sdk.io.aws2.auth.SecretCredentialsProvider;
 import org.apache.beam.sdk.io.aws2.common.HttpClientConfiguration;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -30,6 +32,7 @@ import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.junit.Test;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.http.apache.ProxyConfiguration;
@@ -223,6 +226,126 @@ public class AwsOptionsTest {
     assertThatThrownBy(() -> AwsOptionsResolver.endpoint(options))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("Invalid --awsEndpointUrl");
+  }
+
+  @Test
+  public void testCredentialsFromRawKeys() {
+    AwsOptions options = create("--awsAccessKeyId=key", "--awsSecretAccessKey=secret");
+    AwsCredentialsProvider expected =
+        StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+    assertThat(AwsOptionsResolver.credentialsProvider(options))
+        .isEqualToComparingFieldByFieldRecursively(expected);
+    assertThat(AwsOptionsResolver.credentialsProvider(serializeDeserialize(options)))
+        .isEqualToComparingFieldByFieldRecursively(expected);
+
+    AwsOptions session =
+        create("--awsAccessKeyId=key", "--awsSecretAccessKey=secret", "--awsSessionToken=token");
+    assertThat(AwsOptionsResolver.credentialsProvider(session))
+        .isEqualToComparingFieldByFieldRecursively(
+            StaticCredentialsProvider.create(
+                AwsSessionCredentials.create("key", "secret", "token")));
+  }
+
+  @Test
+  public void testCredentialsFromSecretManager() {
+    String keySpec = FakeSecretRegistrar.spec("key");
+    String secretSpec = FakeSecretRegistrar.spec("secret");
+    AwsOptions options =
+        create(
+            "--awsCredentialsSecretManager=" + FakeSecretRegistrar.NAME,
+            "--awsAccessKeyId=" + keySpec,
+            "--awsSecretAccessKey=" + secretSpec);
+    SecretCredentialsProvider expected =
+        SecretCredentialsProvider.create(FakeSecretRegistrar.NAME, keySpec, secretSpec);
+    assertThat(AwsOptionsResolver.credentialsProvider(options)).isEqualTo(expected);
+
+    // Only the specs are serialized; the provider resolves them lazily on the deserialized copy.
+    AwsOptions copy = serializeDeserialize(options);
+    AwsCredentialsProvider resolved = AwsOptionsResolver.credentialsProvider(copy);
+    assertThat(resolved).isEqualTo(expected);
+    assertThat(resolved.resolveCredentials().accessKeyId()).isEqualTo("key");
+  }
+
+  @Test
+  public void testIncompleteCredentialOptions() {
+    assertThatThrownBy(() -> AwsOptionsResolver.credentialsProvider(create("--awsAccessKeyId=key")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("must be set together");
+    assertThatThrownBy(
+            () -> AwsOptionsResolver.credentialsProvider(create("--awsSecretAccessKey=secret")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("must be set together");
+    assertThatThrownBy(
+            () ->
+                AwsOptionsResolver.credentialsProvider(
+                    create("--awsCredentialsSecretManager=GoogleCloudSecretManager")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("require --awsAccessKeyId");
+  }
+
+  @Test
+  public void testAwsSecretsManagerCannotHoldCredentials() {
+    AwsOptions options =
+        create(
+            "--awsCredentialsSecretManager=AwsSecretsManager",
+            "--awsAccessKeyId=key",
+            "--awsSecretAccessKey=secret");
+    assertThatThrownBy(() -> AwsOptionsResolver.credentialsProvider(options))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("cannot be AWS Secrets Manager");
+  }
+
+  @Test
+  public void testCredentialKeysTakePrecedenceOverCredentialsProvider() {
+    AwsOptions options =
+        create(
+            "--awsCredentialsProvider={\"@type\":\"StaticCredentialsProvider\",\"accessKeyId\":\"other\",\"secretAccessKey\":\"other\"}",
+            "--awsAccessKeyId=key",
+            "--awsSecretAccessKey=secret");
+    assertThat(AwsOptionsResolver.credentialsProvider(options))
+        .isEqualToComparingFieldByFieldRecursively(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret")));
+
+    // Mutating credential key options works even after getAwsCredentialsProvider cached a default.
+    AwsOptions mutable = create();
+    assertThat(mutable.getAwsCredentialsProvider()).isEqualTo(DefaultCredentialsProvider.create());
+    mutable.setAwsAccessKeyId("key");
+    mutable.setAwsSecretAccessKey("secret");
+    assertThat(AwsOptionsResolver.credentialsProvider(mutable))
+        .isEqualToComparingFieldByFieldRecursively(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret")));
+  }
+
+  @Test
+  public void testPythonCrossLanguageOptions() {
+    // Options as sent by the Python SDK (e.g. in an expansion request), which uses the
+    // snake_case names of the --aws_* options.
+    String keySpec = FakeSecretRegistrar.spec("key");
+    String secretSpec = FakeSecretRegistrar.spec("secret");
+    String json =
+        "{"
+            + "\"beam:option:aws_region_name:v1\": \"us-west-1\","
+            + "\"beam:option:aws_endpoint_url:v1\": \"https://localhost:4566\","
+            + "\"beam:option:aws_credentials_secret_manager:v1\": \""
+            + FakeSecretRegistrar.NAME
+            + "\","
+            + "\"beam:option:aws_access_key_id:v1\": "
+            + jsonString(keySpec)
+            + ","
+            + "\"beam:option:aws_secret_access_key:v1\": "
+            + jsonString(secretSpec)
+            + "}";
+    AwsOptions options = PipelineOptionsTranslation.fromJson(json).as(AwsOptions.class);
+
+    assertThat(AwsOptionsResolver.region(options)).isEqualTo(Region.US_WEST_1);
+    assertThat(AwsOptionsResolver.endpoint(options))
+        .isEqualTo(URI.create("https://localhost:4566"));
+    assertThat(AwsOptionsResolver.credentialsProvider(options))
+        .isEqualTo(SecretCredentialsProvider.create(FakeSecretRegistrar.NAME, keySpec, secretSpec));
+  }
+
+  private static String jsonString(String value) {
+    return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
   }
 
   @Test
