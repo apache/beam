@@ -152,6 +152,7 @@
 
 ## Bugfixes
 
+* (Java) Auto-sharded windowed file writes use the final grouping pane in output filenames, preventing distinct firings in the same window from overwriting one another. Output filenames can also change for windows with a single firing, including when allowed lateness affects whether the pane is final or when a custom naming policy uses pane timing ([#26041](https://github.com/apache/beam/issues/26041)).
 * (Python) Fixed input mutation in BigQuery and Milvus vector search enrichment handlers ([#41989](https://github.com/apache/beam/issues/41989)).
 * (Python) Fixed `BigTableEnrichmentHandler` coercing `None` lookup keys to literal `b'None'`, reporting a blank field name in the missing `row_key` `KeyError`, and colliding `None` vs `'None'` in Redis cache keys (`get_cache_key` now formats keys with `%r`) ([#41346](https://github.com/apache/beam/issues/41346)).
 * (Java) `SpannerIO.readChangeStream()` now replays an aborted metadata transaction immediately. Previously it resent the aborted commit for up to a minute, which stalled the pipeline and could fail it with `DEADLINE_EXCEEDED` ([#40937](https://github.com/apache/beam/pull/40937)).
