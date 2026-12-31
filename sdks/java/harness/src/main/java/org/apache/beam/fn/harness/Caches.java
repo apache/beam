@@ -789,11 +789,10 @@ public final class Caches {
 
     public static final CompositeKeyPrefix ROOT = new CompositeKeyPrefix(null, new Object[0], 1);
 
-    // Cleared once weight is cached to avoid pinning ancestor CompositeKeyPrefix objects. A benign
-    // plain-write race clearing `parent = null` before another thread sees `weight != 0` is safe
-    // because `final Object[] namespace` contains the complete prefix [0..length-1], so getWeight()
-    // falls back to summing all elements directly with the exact same result.
-    private @Nullable CompositeKeyPrefix parent;
+    // Null only for ROOT. Read only by getWeight() and computeWeightIterative(), to compute this
+    // prefix's weight incrementally from its ancestors' weights; `namespace` already contains the
+    // complete prefix [0..length-1].
+    private final @Nullable CompositeKeyPrefix parent;
     private final Object[] namespace;
     private final int namespaceHashCode;
     // Left unassigned in the constructor (JVM zero-initialized to UNCOMPUTED_WEIGHT = 0L) so
@@ -847,7 +846,6 @@ public final class Caches {
         }
         long stored = Math.max(1L, sum);
         this.weight = stored;
-        this.parent = null;
         return stored;
       }
       long pw = p.weight;
@@ -858,7 +856,6 @@ public final class Caches {
         }
         long stored = Math.max(1L, sum);
         this.weight = stored;
-        this.parent = null;
         return stored;
       }
       return computeWeightIterative();
@@ -888,7 +885,6 @@ public final class Caches {
         // Clamp non-root prefix weights to >= 1 so they stay distinct from UNCOMPUTED_WEIGHT (0L).
         sum = Math.max(1L, sum);
         node.weight = sum;
-        node.parent = null;
         startIdx = nodeLen;
       }
       return sum;

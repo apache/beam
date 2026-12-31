@@ -55,6 +55,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedString;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PythonCallable;
@@ -63,6 +65,7 @@ import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UnknownLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableBytes;
 import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
 import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
@@ -120,7 +123,10 @@ public class SchemaTranslation {
           .put(Date.IDENTIFIER, Date.class)
           .put(Timestamp.IDENTIFIER, Timestamp.class)
           .put(DateTime.IDENTIFIER, DateTime.class)
+          .put(Geometry.IDENTIFIER, Geometry.class)
+          .put(Geography.IDENTIFIER, Geography.class)
           .put(NullType.IDENTIFIER, NullType.class)
+          .put(VariantLogicalType.IDENTIFIER, VariantLogicalType.class)
           .build();
 
   public static SchemaApi.Schema schemaToProto(Schema schema, boolean serializeLogicalType) {

@@ -92,6 +92,52 @@ import org.joda.time.Duration;
  * Please check the <a href="https://beam.apache.org/documentation/io/managed-io/">Managed IO
  * configuration page</a>
  *
+ * <h3>Secret Placeholders</h3>
+ *
+ * <p>Instead of writing secrets such as a REST catalog token, a JDBC catalog password or storage
+ * keys in plain text, values in {@code catalog_properties} and {@code config_properties} can
+ * reference secrets in a secret manager with a placeholder such as {@code
+ * ${type:GcpSecret;version_name:<secret version>}}, for example:
+ *
+ * <pre>{@code
+ * String tokenVersion = "projects/my-project/secrets/catalog-token/versions/latest";
+ * String s3KeyVersion = "projects/my-project/secrets/s3-key/versions/1";
+ * Map<String, Object> config = Map.of(
+ *         "table", "db.table1",
+ *         "catalog_name", "my_catalog",
+ *         "catalog_properties", Map.of(
+ *                 "type", "rest",
+ *                 "uri", "https://catalog.example.com",
+ *                 "token", "${type:GcpSecret;version_name:" + tokenVersion + "}"),
+ *         "config_properties", Map.of(
+ *                 "fs.s3a.secret.key", "${type:GcpSecret;version_name:" + s3KeyVersion + "}"));
+ *
+ * pipeline.apply(Managed.read(ICEBERG).withConfig(config));
+ * }</pre>
+ *
+ * <p>The same works for {@link IcebergCatalogConfig}, and for {@code ICEBERG_CDC}, {@code
+ * ICEBERG_ADD_FILES}, YAML and Python. A placeholder can also be part of a value, e.g. {@code
+ * "Bearer ${type:GcpSecret;...}"}. Only {@code ${...}} with a {@code type} parameter is a
+ * placeholder: other values, such as Hadoop's {@code ${env.HOME}}, are left unchanged. See {@link
+ * org.apache.beam.sdk.util.Secret#resolvePlaceholders(String)} for the syntax. The secret type must
+ * be available on the classpath, e.g. {@code GcpSecret} is in {@code
+ * beam-sdks-java-extensions-google-cloud-platform-core}.
+ *
+ * <p>When placeholders are resolved:
+ *
+ * <ul>
+ *   <li>The pipeline only keeps the placeholders, never the secret values. Placeholders are
+ *       resolved in memory only when a catalog, a table's {@code FileIO} or a Hadoop configuration
+ *       is created.
+ *   <li>That happens on workers, and also when the pipeline is constructed or expanded, e.g. to
+ *       read the table's schema. Both the environment that submits or expands the pipeline (such as
+ *       an expansion service) and the workers need access to the secrets.
+ *   <li>Each secret is fetched once per JVM and then cached. A rotated secret is picked up when
+ *       workers restart, so use a secret version that stays valid while the pipeline runs.
+ *   <li>A malformed placeholder or an unknown secret type fails with an {@link
+ *       IllegalArgumentException} when the catalog or configuration is created.
+ * </ul>
+ *
  * <h3>Beam Rows</h3>
  *
  * <p>Being a Managed transform, this IO exclusively writes and reads using Beam {@link Row}s.
@@ -148,6 +194,12 @@ import org.joda.time.Duration;
  *     <td> NullType </td> <td> UNKNOWN </td>
  *   </tr>
  *   <tr>
+ *     <td> Geometry </td> <td> GEOMETRY </td>
+ *   </tr>
+ *   <tr>
+ *     <td> Geography </td> <td> GEOGRAPHY </td>
+ *   </tr>
+ *   <tr>
  *     <td> ITERABLE </td> <td> LIST </td>
  *   </tr>
  *   <tr>
@@ -161,8 +213,8 @@ import org.joda.time.Duration;
  *   </tr>
  * </table>
  *
- * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp} and {@code NullType} are
- * Beam logical types.
+ * <p><b>Note:</b> {@code SqlTypes}, {@code DateTime}, {@code Timestamp}, {@code NullType}, {@code
+ * Geometry} and {@code Geography} are Beam logical types.
  *
  * <h3>Note on timestamps</h3>
  *
@@ -197,6 +249,24 @@ import org.joda.time.Duration;
  * <p>Optional list elements and map values read as nullable Beam types. With {@code
  * --updateCompatibilityVersion} below 2.80.0 they read as non-nullable types, and a null element or
  * value fails the read.
+ *
+ * <h3>Note on geometry and geography</h3>
+ *
+ * <p>A geometry or geography value is a {@code byte[]} holding ISO well-known binary (WKB). Beam
+ * doesn't check the validity of geo values.
+ *
+ * <p>The logical type takes a coordinate reference system (CRS) as an argument. {@code
+ * Geometry.of("EPSG:3857")} creates a {@code geometry(EPSG:3857)} column, and reading that column
+ * gives you the same type back. A geography also keeps the column's edge algorithm, so {@code
+ * Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY)} creates a {@code geography(OGC:CRS84,
+ * karney)} column. Geo columns need {@code format-version} 3+.
+ *
+ * <p>The append sink doesn't compare geo types. It writes each value's bytes into the column with
+ * the same name, whatever that column's CRS or edge algorithm. A plain {@code BYTES} field works
+ * too. The CDC sink does compare them, so it requires that the column CRS and edge algorithm match
+ * exactly. For example, it won't write a geometry in {@code OGC:CRS84} into an {@code EPSG:4326}
+ * column, or a {@code BYTES} field into a geo column. It also refuses a geo column as a primary key
+ * or an equality column.
  *
  * <h2>Writing to Tables</h2>
  *

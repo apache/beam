@@ -27,9 +27,13 @@ import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readSigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readUnsigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.valueHeader;
 
+import com.fasterxml.jackson.core.JsonGenerator;
+import java.io.IOException;
 import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -65,6 +69,14 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *   Variant os = v.getField("device").getField("os");
  *   String value = os.getString();
  * }
+ * }</pre>
+ *
+ * <h3>JSON</h3>
+ *
+ * <pre>{@code
+ * Variant v = Variant.parseJson("{\"event\": \"login\", \"device\": {\"os\": \"ios\"}}");
+ * v.get("$.device.os").getString(); // "ios"
+ * v.toJson();                       // {"device":{"os":"ios"},"event":"login"}
  * }</pre>
  *
  * <h3>Equality</h3>
@@ -157,13 +169,46 @@ public final class Variant implements Serializable {
       throw new MalformedVariantException("Variant value must not be empty");
     }
     Variant variant = new Variant(metadata, value, 0);
-    int size = variant.valueSize();
-    if (size > value.length) {
-      throw new MalformedVariantException(
-          String.format(
-              "Variant value is truncated: header requires %d bytes, got %d", size, value.length));
-    }
+    // Validates the header and ensures the encoded value fits within the buffer.
+    variant.valueSize();
     return variant;
+  }
+
+  /**
+   * Parses JSON text into a Variant.
+   *
+   * <ul>
+   *   <li>Integers use the smallest of INT8, INT16, INT32 and INT64 that fits.
+   *   <li>Other numbers written without an exponent are exact decimals when they need at most 38
+   *       digits; all remaining numbers (with an exponent, or too many digits) are DOUBLE.
+   *   <li>Strings stay strings; dates and timestamps are not detected.
+   *   <li>Duplicate object keys are an error.
+   * </ul>
+   *
+   * <p>The result is canonical: object fields are sorted by key and the metadata dictionary holds
+   * exactly the keys used, so the same JSON value always produces the same bytes.
+   *
+   * @throws IllegalArgumentException if {@code json} is not valid JSON, contains duplicate object
+   *     keys, unpaired UTF-16 surrogates, or a number that overflows {@code double} range.
+   */
+  public static Variant parseJson(String json) {
+    Objects.requireNonNull(json, "json");
+    return VariantBuilder.parseJson(json);
+  }
+
+  /**
+   * Like {@link #parseJson}, but returns {@code null} instead of throwing when {@code json} is
+   * {@code null} or not valid JSON.
+   */
+  public static @Nullable Variant tryParseJson(@Nullable String json) {
+    if (json == null) {
+      return null;
+    }
+    try {
+      return VariantBuilder.parseJson(json);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -226,37 +271,41 @@ public final class Variant implements Serializable {
     return getType() == VariantType.NULL;
   }
 
-  /** Total encoded size of this value in bytes. */
-  int valueSize() {
+  /** Total encoded size of this value in bytes, without copying the underlying slice. */
+  public int valueSize() {
+    return checkedSize(rawValueSize());
+  }
+
+  private long rawValueSize() {
     int header = header();
     int vh = valueHeader(header);
     switch (basicType(header)) {
       case BASIC_TYPE_SHORT_STRING:
-        return 1 + vh;
+        return 1L + vh;
       case BASIC_TYPE_OBJECT:
         {
           ContainerLayout layout = objectLayout();
-          return layout.dataStart - pos + layout.offset(layout.numElements);
+          return (long) (layout.dataStart - pos) + layout.offset(layout.numElements);
         }
       case BASIC_TYPE_ARRAY:
         {
           ContainerLayout layout = arrayLayout();
-          return layout.dataStart - pos + layout.offset(layout.numElements);
+          return (long) (layout.dataStart - pos) + layout.offset(layout.numElements);
         }
       default:
         switch (vh) {
           case VariantEncoding.PRIMITIVE_NULL:
           case VariantEncoding.PRIMITIVE_TRUE:
           case VariantEncoding.PRIMITIVE_FALSE:
-            return 1;
+            return 1L;
           case VariantEncoding.PRIMITIVE_INT8:
-            return 2;
+            return 2L;
           case VariantEncoding.PRIMITIVE_INT16:
-            return 3;
+            return 3L;
           case VariantEncoding.PRIMITIVE_INT32:
           case VariantEncoding.PRIMITIVE_DATE:
           case VariantEncoding.PRIMITIVE_FLOAT:
-            return 5;
+            return 5L;
           case VariantEncoding.PRIMITIVE_INT64:
           case VariantEncoding.PRIMITIVE_DOUBLE:
           case VariantEncoding.PRIMITIVE_TIMESTAMP:
@@ -264,22 +313,32 @@ public final class Variant implements Serializable {
           case VariantEncoding.PRIMITIVE_TIME:
           case VariantEncoding.PRIMITIVE_TIMESTAMP_NANOS:
           case VariantEncoding.PRIMITIVE_TIMESTAMP_NTZ_NANOS:
-            return 9;
+            return 9L;
           case VariantEncoding.PRIMITIVE_DECIMAL4:
-            return 6;
+            return 6L;
           case VariantEncoding.PRIMITIVE_DECIMAL8:
-            return 10;
+            return 10L;
           case VariantEncoding.PRIMITIVE_DECIMAL16:
-            return 18;
+            return 18L;
           case VariantEncoding.PRIMITIVE_UUID:
-            return 17;
+            return 17L;
           case VariantEncoding.PRIMITIVE_BINARY:
           case VariantEncoding.PRIMITIVE_STRING:
-            return 5 + readUnsigned(valueBuffer, pos + 1, 4);
+            return 5L + readUnsigned(valueBuffer, pos + 1, 4);
           default:
             throw new MalformedVariantException("Unknown Variant primitive type " + vh);
         }
     }
+  }
+
+  private int checkedSize(long size) {
+    if (size < 0 || size > valueBuffer.length - pos) {
+      throw new MalformedVariantException(
+          String.format(
+              "Variant value is truncated: header requires %d bytes, got %d",
+              size, valueBuffer.length - pos));
+    }
+    return (int) size;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -502,7 +561,14 @@ public final class Variant implements Serializable {
       this.idSize = idSize;
       this.offsetStart = offsetStart;
       this.offsetSize = offsetSize;
-      this.dataStart = offsetStart + (numElements + 1) * offsetSize;
+      long dataStartLong = (long) offsetStart + ((long) numElements + 1L) * offsetSize;
+      if (dataStartLong > valueBuffer.length) {
+        throw new MalformedVariantException(
+            String.format(
+                "Variant container header exceeds buffer length: need %d bytes, got %d",
+                dataStartLong, valueBuffer.length));
+      }
+      this.dataStart = (int) dataStartLong;
     }
 
     int offset(int i) {
@@ -526,8 +592,14 @@ public final class Variant implements Serializable {
     int numSize = isLarge ? 4 : 1;
     int numElements = readUnsigned(valueBuffer, pos + 1, numSize);
     int idStart = pos + 1 + numSize;
-    return new ContainerLayout(
-        numElements, idStart, idSize, idStart + numElements * idSize, offsetSize);
+    long offsetStartLong = (long) idStart + (long) numElements * idSize;
+    if (offsetStartLong > valueBuffer.length) {
+      throw new MalformedVariantException(
+          String.format(
+              "Variant object header exceeds buffer length: need %d bytes, got %d",
+              offsetStartLong, valueBuffer.length));
+    }
+    return new ContainerLayout(numElements, idStart, idSize, (int) offsetStartLong, offsetSize);
   }
 
   private ContainerLayout arrayLayout() {
@@ -650,6 +722,147 @@ public final class Variant implements Serializable {
     }
     checkBounds(metadata, stringStart + start, end - start);
     return new String(metadata, stringStart + start, end - start, StandardCharsets.UTF_8);
+  }
+
+  /**
+   * Returns the value at a JSON path.
+   *
+   * <p>The path starts with {@code $} (this value), followed by any number of {@code .name}, {@code
+   * ['name']}, {@code ["name"]} or {@code [index]} segments, for example {@code $.device.os} or
+   * {@code $.items[0]['sku.id']}. Inside quoted keys, {@code \\} and the matching quote ({@code \'}
+   * or {@code \"}) may be escaped; other escape sequences are rejected.
+   *
+   * @return the value, or {@code null} if the path does not exist: a missing key, an index out of
+   *     range, or a segment applied to a value of the wrong type. A JSON {@code null} at the path
+   *     is returned as a Variant null (see {@link #isVariantNull()}).
+   * @throws IllegalArgumentException if the path is malformed.
+   */
+  public @Nullable Variant get(String path) {
+    Objects.requireNonNull(path, "path");
+    Variant current = this;
+    for (Object segment : VariantPath.parse(path)) {
+      @Nullable Variant next = null;
+      if (segment instanceof String) {
+        if (basicType(current.header()) == BASIC_TYPE_OBJECT) {
+          next = current.getField((String) segment);
+        }
+      } else {
+        int index = (Integer) segment;
+        if (basicType(current.header()) == BASIC_TYPE_ARRAY && index < current.arraySize()) {
+          next = current.getElement(index);
+        }
+      }
+      if (next == null) {
+        return null;
+      }
+      current = next;
+    }
+    return current;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // JSON
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Returns this value as JSON text.
+   *
+   * <p>Object fields are written in key order. Types JSON does not have are written as strings:
+   * DATE, TIME, TIMESTAMP and UUID in ISO-8601 / canonical form (UTC-adjusted timestamps end in
+   * {@code Z}), BINARY as base64, and non-finite FLOAT / DOUBLE values as {@code "NaN"}, {@code
+   * "Infinity"} or {@code "-Infinity"}. Decimals keep their scale, for example {@code 7.50}.
+   */
+  public String toJson() {
+    StringWriter writer = new StringWriter();
+    try (JsonGenerator gen = VariantBuilder.JSON_FACTORY.createGenerator(writer)) {
+      writeJson(gen);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return writer.toString();
+  }
+
+  private void writeJson(JsonGenerator gen) throws IOException {
+    VariantType type = getType();
+    switch (type) {
+      case NULL:
+        gen.writeNull();
+        break;
+      case BOOLEAN:
+        gen.writeBoolean(getBoolean());
+        break;
+      case INT8:
+      case INT16:
+      case INT32:
+      case INT64:
+        gen.writeNumber(getLong());
+        break;
+      case FLOAT:
+        gen.writeNumber(getFloat());
+        break;
+      case DOUBLE:
+        gen.writeNumber(getDouble());
+        break;
+      case DECIMAL4:
+      case DECIMAL8:
+      case DECIMAL16:
+        gen.writeNumber(getDecimal().toPlainString());
+        break;
+      case STRING:
+        gen.writeString(getString());
+        break;
+      case BINARY:
+        gen.writeBinary(getBinary());
+        break;
+      case DATE:
+        gen.writeString(getDate().toString());
+        break;
+      case TIMESTAMP:
+      case TIMESTAMP_NANOS:
+        gen.writeString(getTimestamp().toString());
+        break;
+      case TIMESTAMP_NTZ:
+      case TIMESTAMP_NTZ_NANOS:
+        {
+          LocalDateTime dt = getTimestampNtz();
+          gen.writeString(
+              dt.getSecond() == 0 && dt.getNano() == 0 ? dt.toString() + ":00" : dt.toString());
+          break;
+        }
+      case TIME:
+        {
+          LocalTime t = getTime();
+          gen.writeString(
+              t.getSecond() == 0 && t.getNano() == 0 ? t.toString() + ":00" : t.toString());
+          break;
+        }
+      case UUID:
+        gen.writeString(getUuid().toString());
+        break;
+      case OBJECT:
+        {
+          ContainerLayout layout = objectLayout();
+          gen.writeStartObject();
+          for (int i = 0; i < layout.numElements; i++) {
+            gen.writeFieldName(metadataKey(layout.fieldId(i)));
+            layout.child(i).writeJson(gen);
+          }
+          gen.writeEndObject();
+          break;
+        }
+      case ARRAY:
+        {
+          ContainerLayout layout = arrayLayout();
+          gen.writeStartArray();
+          for (int i = 0; i < layout.numElements; i++) {
+            layout.child(i).writeJson(gen);
+          }
+          gen.writeEndArray();
+          break;
+        }
+      default:
+        throw new IllegalStateException("Unhandled Variant type " + type);
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

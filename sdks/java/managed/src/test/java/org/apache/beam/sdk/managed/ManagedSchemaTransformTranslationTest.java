@@ -30,12 +30,14 @@ import static org.apache.beam.sdk.util.construction.PTransformTranslation.MANAGE
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.net.URISyntaxException;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -59,7 +61,9 @@ import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBu
 import org.junit.Test;
 
 public class ManagedSchemaTransformTranslationTest {
-  static final ManagedSchemaTransformProvider PROVIDER = new ManagedSchemaTransformProvider(null);
+  static final ManagedSchemaTransformProvider PROVIDER =
+      new ManagedSchemaTransformProvider(
+          Collections.singletonList(TestSchemaTransformProvider.IDENTIFIER));
 
   @Test
   public void testReCreateTransformFromRowWithConfigUrl() throws URISyntaxException {
@@ -77,7 +81,7 @@ public class ManagedSchemaTransformTranslationTest {
     ManagedSchemaTransform originalTransform =
         (ManagedSchemaTransform) PROVIDER.from(originalConfig);
 
-    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator();
+    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator(PROVIDER);
     Row configRow = translator.toConfigRow(originalTransform);
 
     ManagedSchemaTransform transformFromRow =
@@ -103,7 +107,7 @@ public class ManagedSchemaTransformTranslationTest {
     ManagedSchemaTransform originalTransform =
         (ManagedSchemaTransform) PROVIDER.from(originalConfig);
 
-    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator();
+    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator(PROVIDER);
     Row configRow = translator.toConfigRow(originalTransform);
 
     ManagedSchemaTransform transformFromRow =
@@ -216,7 +220,7 @@ public class ManagedSchemaTransformTranslationTest {
     assertEquals(expectedRow, rowFromSpec);
 
     // Use the information in the proto to recreate the ManagedSchemaTransform
-    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator();
+    ManagedSchemaTransformTranslator translator = new ManagedSchemaTransformTranslator(PROVIDER);
     ManagedSchemaTransform transformFromSpec =
         translator.fromConfigRow(rowFromSpec, PipelineOptionsFactory.create());
 
@@ -225,5 +229,19 @@ public class ManagedSchemaTransformTranslationTest {
         transformFromSpec.getManagedConfig().getTransformIdentifier());
     assertEquals(yamlStringConfig, transformFromSpec.getManagedConfig().getConfig());
     assertNull(transformFromSpec.getManagedConfig().getConfigUrl());
+  }
+
+  @Test
+  public void testDefaultTranslatorRejectsUnsupportedIdentifier() {
+    Row nonManagedRow =
+        Row.withSchema(PROVIDER.configurationSchema())
+            .withFieldValue("transform_identifier", TestSchemaTransformProvider.IDENTIFIER)
+            .withFieldValue("config", "extra_string: abc\nextra_integer: 123")
+            .build();
+
+    ManagedSchemaTransformTranslator defaultTranslator = new ManagedSchemaTransformTranslator();
+    assertThrows(
+        NullPointerException.class,
+        () -> defaultTranslator.fromConfigRow(nonManagedRow, PipelineOptionsFactory.create()));
   }
 }

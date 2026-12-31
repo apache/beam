@@ -49,7 +49,7 @@ public class EnumerationType implements LogicalType<Value, Integer> {
   final List<String> values;
 
   @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
-  private transient @Nullable LookupCache lookupCache;
+  private transient volatile @Nullable LookupCache lookupCache;
 
   private static final class LookupCache {
     final @Nullable ImmutableMap<String, Value> nameToValue;

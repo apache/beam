@@ -21,7 +21,12 @@ plugins {
 
 applyJavaNature(
         automaticModuleName: 'org.apache.beam.sdk.io.iceberg.bqms',
-        shadowClosure: {},
+        shadowClosure: {
+            // Exclude third-party Maven descriptors (pom.xml / pom.properties) from the
+            // pre-shaded BQMS catalog jar so they do not leak into or overwrite downstream
+            // shadow JAR metadata (e.g., beam-sdks-java-io-expansion-service).
+            exclude "META-INF/maven/**"
+        },
         exportJavadoc: false,
         publish: false, // it's an intermediate jar for io-expansion-service
         validateShadowJar: false

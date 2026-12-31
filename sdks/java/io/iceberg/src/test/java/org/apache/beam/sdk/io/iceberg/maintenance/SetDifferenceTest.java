@@ -19,7 +19,6 @@ package org.apache.beam.sdk.io.iceberg.maintenance;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -214,8 +213,8 @@ public class SetDifferenceTest {
    */
   private static class PathOnlyPolicy extends CollectingPolicy {
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), URI.create(file.getPath()).getPath());
+    String key(FileInfo file) {
+      return URI.create(file.getPath()).getPath();
     }
 
     @Override
@@ -248,8 +247,8 @@ public class SetDifferenceTest {
   /** A broken policy that may choose a reachable file. */
   private static class ChooseFirstPolicy extends CollectingPolicy {
     @Override
-    KV<String, String> key(FileInfo file) {
-      return KV.of(file.getTableIdentifier(), file.getPath());
+    String key(FileInfo file) {
+      return file.getPath();
     }
 
     @Override
@@ -269,12 +268,60 @@ public class SetDifferenceTest {
     assertTrue(e.getCause().getMessage().contains("s3://bucket/data/live.parquet"));
   }
 
+  /** A broken policy that reports a conflict without declaring {@code reportsConflicts()}. */
+  private static class UndeclaredConflictPolicy extends CollectingPolicy {
+    @Override
+    String key(FileInfo file) {
+      return file.getPath();
+    }
+
+    @Override
+    List<FileInfo> choose(List<FileInfo> files) {
+      return ImmutableList.of();
+    }
+
+    @Override
+    public SetDifference.Decision extractOutput(List<FileInfo> files) {
+      return new SetDifference.Decision(
+          ImmutableList.of(), !files.isEmpty(), ImmutableList.of("(a, b)"));
+    }
+  }
+
   @Test
-  public void testExactLocationKeyIsTableAndLocation() {
+  public void testRejectsPolicyThatReportsUndeclaredConflicts() {
+    pipeline
+        .apply(Create.of(candidate("s3://bucket/data/x.parquet", TABLE_A)))
+        .apply(SetDifference.withPolicy(new UndeclaredConflictPolicy()));
+    PipelineExecutionException e =
+        assertThrows(PipelineExecutionException.class, () -> pipeline.run().waitUntilFinish());
+    assertTrue(e.getCause() instanceof IllegalStateException);
+    assertTrue(e.getCause().getMessage().contains("without declaring reportsConflicts()"));
+  }
+
+  @Test
+  public void testWithConflictsAcceptsUndeclaredConflicts() {
+    // withConflicts emits whatever conflicts a policy reports, declared or not.
+    SetDifference.Result result =
+        pipeline
+            .apply(Create.of(candidate("s3://bucket/data/x.parquet", TABLE_A)))
+            .apply(SetDifference.withConflicts(new UndeclaredConflictPolicy()));
+    PAssert.that(result.deletions()).empty();
+    PAssert.that(result.conflicts()).containsInAnyOrder(KV.of(TABLE_A, "(a, b)"));
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testRejectsNullPolicy() {
+    assertThrows(IllegalArgumentException.class, () -> SetDifference.withPolicy(null));
+    assertThrows(IllegalArgumentException.class, () -> SetDifference.withConflicts(null));
+  }
+
+  @Test
+  public void testExactLocationKeyIsTheLocation() {
+    // SetDifference adds the table to the key, so files of different tables never share a key.
     SetDifference.ExactLocationPolicy policy = new SetDifference.ExactLocationPolicy();
-    assertEquals(KV.of(TABLE_A, "p"), policy.key(candidate("p", TABLE_A)));
+    assertEquals("p", policy.key(candidate("p", TABLE_A)));
     assertEquals(policy.key(candidate("p", TABLE_A)), policy.key(reachable("p", TABLE_A)));
-    assertNotEquals(policy.key(candidate("p", TABLE_A)), policy.key(candidate("p", TABLE_B)));
   }
 
   private static SetDifference.Decision decide(FileInfo... files) {
@@ -394,5 +441,25 @@ public class SetDifferenceTest {
     SetDifference.Decision decoded = CoderUtils.clone(coder, decision);
     assertEquals(decision.toDelete(), decoded.toDelete());
     assertTrue(decoded.hadCandidates());
+    assertTrue(decoded.conflicts().isEmpty());
+  }
+
+  @Test
+  public void testExactLocationsReportNoConflicts() {
+    SetDifference.Result result =
+        pipeline
+            .apply(
+                Create.of(
+                    candidate("s3://bucket/data/kept.parquet", TABLE_A),
+                    reachable("s3://bucket/data/kept.parquet", TABLE_A),
+                    candidate("s3a://bucket/data/kept.parquet", TABLE_A)))
+            .apply(SetDifference.withConflicts(new SetDifference.ExactLocationPolicy()));
+    PAssert.that(result.deletions())
+        .containsInAnyOrder(candidate("s3a://bucket/data/kept.parquet", TABLE_A));
+    PAssert.that(result.conflicts()).empty();
+    PipelineResult pipelineResult = pipeline.run();
+    pipelineResult.waitUntilFinish();
+
+    assertEquals(0, counter(pipelineResult, SetDifference.CANDIDATES_CONFLICTING));
   }
 }

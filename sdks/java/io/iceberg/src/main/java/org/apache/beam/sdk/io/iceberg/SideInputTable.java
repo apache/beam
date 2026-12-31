@@ -129,11 +129,22 @@ public class SideInputTable implements Table {
 
   public SideInputTable(SerializableTableSpec spec, IcebergCatalogConfig catalogConfig) {
     this(
-        spec,
-        checkNotNull(catalogConfig, "catalogConfig must not be null").getCatalogProperties() != null
-            ? catalogConfig.getCatalogProperties()
-            : Collections.emptyMap(),
+        checkNotNull(spec, "spec must not be null"),
+        resolveCatalogPropertiesIfEncrypted(
+            spec, checkNotNull(catalogConfig, "catalogConfig must not be null")),
         catalogConfig.getHadoopConfiguration());
+  }
+
+  /**
+   * Catalog properties are only needed to create the KMS client of an encrypted table. Resolving
+   * them only then avoids fetching catalog-only secrets, e.g. a REST catalog token, on workers that
+   * don't need them.
+   */
+  private static Map<String, String> resolveCatalogPropertiesIfEncrypted(
+      SerializableTableSpec spec, IcebergCatalogConfig catalogConfig) {
+    return spec.getProperties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
+        ? catalogConfig.getResolvedCatalogProperties()
+        : Collections.emptyMap();
   }
 
   public SerializableTableSpec getTableSpec() {

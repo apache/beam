@@ -174,6 +174,8 @@ dataframe_dependency = [
 
 milvus_dependency = ['pymilvus>=2.5.10,<3.0.0']
 qdrant_dependency = ['qdrant-client>=1.15.0']
+# 1.2.8 added num_retries_429 to Vespa.feed_iterable.
+vespa_dependency = ['pyvespa>=1.2.8,<2']
 # NOTE: When updating these bounds, also update the bounds in
 # apache_beam/ml/inference/xgboost_tests_requirements.txt, which is used by the
 # XGBoost RunInference integration tests, and the py311-xgboost-* environments
@@ -452,8 +454,9 @@ if __name__ == '__main__':
           # numpy can have breaking changes in minor versions.
           # Use a strict upper bound.
           # Increment the lower bound when the minimum Python version is
-          # updated.
-          'numpy>=1.23.2,<2.6.0; python_version >= "3.12"',  # Update pyproject.toml as well.
+          # updated. Also update pyproject.toml and
+          # .github/actions/build-python-wheels/action.yml.
+          'numpy>=1.23.2,<2.6.0; python_version >= "3.12"',
           'numpy>=1.23.2,<2.5.0; python_version < "3.12"',
           'objsize>=0.6.1,<0.8.0',
           'packaging>=22.0',
@@ -564,8 +567,7 @@ if __name__ == '__main__':
               'google-cloud-core>=2.0.0,<3',
               # 2.44.0 changed DirectRow mutation storage; native WriteToBigTable
               # requires this version on both driver and workers.
-              # TODO: restore upper bound to "<3". Tests breaking in 2.48.0.
-              'google-cloud-bigtable>=2.44.0,<2.48.0',
+              'google-cloud-bigtable>=2.44.0,<3',
               'google-cloud-build>=3.35.0,<4',
               'google-cloud-spanner>=3.0.0,<4',
               # GCP Packages required by ML functionality
@@ -586,7 +588,6 @@ if __name__ == '__main__':
               # Dataflow, which allows installing python packages from private
               # Python repositories in GAR.
               'keyrings.google-artifactregistry-auth',
-              'orjson>=3.9.7,<4',
               'regex>=2020.6.8',
           ],
           # GCP packages used only by tests/ITs (not native Python IO).
@@ -634,13 +635,16 @@ if __name__ == '__main__':
               # which tensorflow-transform 1.21 requires.
               'tf2onnx>=1.17.0,<1.18',
           ] + ml_base_core,
-          'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency,
+          'p311_ml_test': ml_base + xgboost_dependency + qdrant_dependency +
+          vespa_dependency,
           'p312_ml_test': [
               'typesafe-sdk>=0.7.1,<0.8',
-          ] + ml_base + xgboost_dependency + qdrant_dependency,
+          ] + ml_base + xgboost_dependency + qdrant_dependency +
+          vespa_dependency,
           # maintainer: milvus tests only run with this extension. Make sure it
           # is covered by docker-in-docker test when changing py version
-          'p313_ml_test': ml_base_core + milvus_dependency + qdrant_dependency,
+          'p313_ml_test': ml_base_core + milvus_dependency + qdrant_dependency +
+          vespa_dependency,
           'aws': ['boto3>=1.9,<2'],
           'azure': [
               'azure-storage-blob>=12.3.2,<13',
@@ -728,6 +732,7 @@ if __name__ == '__main__':
           ],
           'milvus': milvus_dependency,
           'qdrant': qdrant_dependency,
+          'vespa': vespa_dependency,
           'vllm': ['openai>=2.25.0,<3.0.0', 'vllm==0.32.0']
       },
       zip_safe=False,

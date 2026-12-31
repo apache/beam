@@ -44,7 +44,9 @@ runs:
         CIBW_ARCHS_LINUX: ${{ inputs.archs-linux }}
         # TODO: https://github.com/apache/beam/issues/23048
         CIBW_SKIP: "*-musllinux_*"
-        CIBW_BEFORE_BUILD: 'pip install cython==0.29.36 numpy --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools'
+        # Keep numpy bound in sync with sdks/python/pyproject.toml and setup.py
+        # (NumPy 2.5+ requires Python >=3.12, and 2.6+ omits win32 wheels).
+        CIBW_BEFORE_BUILD: 'pip install cython==0.29.36 "numpy>=1.23.2,<2.6.0" --config-settings=setup-args="-Dallow-noblas=true" && pip install --upgrade setuptools'
       run: |
         set -euo pipefail
 
@@ -54,6 +56,8 @@ runs:
 
         # Note(https://github.com/pypa/cibuildwheel/issues/1692): cibuildwheel
         # occasionally times out; retry up to 3 times.
+        rm -f "${OUTPUT_DIR:?}"/*.whl
+        mkdir -p "${OUTPUT_DIR}"
         built=false
         for attempt in 1 2 3; do
           if python -m cibuildwheel --output-dir "${OUTPUT_DIR}" "${PACKAGE_DIR}"; then
@@ -75,6 +79,20 @@ runs:
         (
           cd "${OUTPUT_DIR}"
           shopt -s nullglob
+          patterns=()
+          IFS=$' \t\n' read -r -d '' -a patterns <<< "${CIBW_BUILD//$'\r'/}" || true
+          missing=()
+          for pattern in ${patterns[@]+"${patterns[@]}"}; do
+            py_tag="${pattern%%-*}"
+            matched=(*-"${py_tag}"-*.whl)
+            if (( ${#matched[@]} == 0 )); then
+              missing+=("${pattern}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "No wheel produced for CIBW_BUILD pattern(s): ${missing[*]}" >&2
+            exit 1
+          fi
           wheels=(*.whl)
           if (( ${#wheels[@]} == 0 )); then
             echo "No wheels produced in ${OUTPUT_DIR}" >&2

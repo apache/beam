@@ -2033,6 +2033,16 @@ public class Combine {
           DisplayData.item("fanoutFn", hotKeyFanout.getClass()).withLabel("Fanout Function"));
     }
 
+    /** Returns the {@link GlobalCombineFn} used by this Combine operation. */
+    public GlobalCombineFn<? super InputT, ?, OutputT> getFn() {
+      return fn;
+    }
+
+    /** Returns the hot key fanout function used by this Combine operation. */
+    public SerializableFunction<? super K, Integer> getHotKeyFanout() {
+      return hotKeyFanout;
+    }
+
     /** Returns the side inputs used by this Combine operation. */
     public List<PCollectionView<?>> getSideInputs() {
       return sideInputs;

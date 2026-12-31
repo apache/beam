@@ -22,6 +22,12 @@ const fs = require('fs');
 const path = require('path');
 
 const READY_FOR_HUMAN_LABEL = 'ready-for-human';
+const REVIEWED_BY_GEMINI_LABEL = 'reviewed-by-gemini';
+const NEXT_ACTION_AUTHOR_LABEL = 'Next Action: Author';
+const NEXT_ACTION_REVIEWERS_LABEL = 'Next Action: Reviewers';
+const WAITING_ON_AUTHOR_COMMENT =
+  'waiting on author (reviewer may not respond until Gemini medium/high comments are resolved)';
+const TURN_LIMITED_PATH = path.join('pr_context', 'gemini_turn_limited.txt');
 const BOT_LOGIN = 'github-actions[bot]';
 const BLOCKING_SEVERITY_RE = /\b(critical|high|medium)\b/i;
 const BLOCKING_BODY_PREFIX_RE = /^\s*\*\*[^*\n]*\b(critical|high|medium)\b[^*\n]*\*\*\s*:/i;
@@ -78,55 +84,169 @@ function isValidReviewPayload(obj) {
   );
 }
 
-async function syncReadyForHumanLabel({
+async function removeLabelIfPresent({ github, context, core, prNumber, name }) {
+  try {
+    await github.rest.issues.removeLabel({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      name,
+    });
+    core.info(`Removed label \`${name}\` on PR #${prNumber}.`);
+  } catch (err) {
+    if (err && err.status === 404) {
+      core.info(
+        `Label \`${name}\` not present on PR #${prNumber}; nothing to remove.`
+      );
+    } else {
+      throw err;
+    }
+  }
+}
+
+async function syncReviewLabels({
   github,
   context,
   core,
   prNumber,
-  shouldApply,
-  dryRun,
+  shouldApplyReadyForHuman,
 }) {
-  if (dryRun) {
-    core.info(
-      `[DRY RUN] Would ${shouldApply ? 'add' : 'remove'} label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
-    );
-    return;
-  }
-
-  if (shouldApply) {
+  if (shouldApplyReadyForHuman) {
+    const labels = [REVIEWED_BY_GEMINI_LABEL, READY_FOR_HUMAN_LABEL];
     await github.rest.issues.addLabels({
       owner: context.repo.owner,
       repo: context.repo.repo,
       issue_number: prNumber,
-      labels: [READY_FOR_HUMAN_LABEL],
+      labels,
     });
-    core.info(`Added label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`);
+    core.info(
+      `Added labels \`${REVIEWED_BY_GEMINI_LABEL}\` and \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
+    );
   } else {
-    try {
-      await github.rest.issues.removeLabel({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: prNumber,
-        name: READY_FOR_HUMAN_LABEL,
-      });
-      core.info(
-        `Removed label \`${READY_FOR_HUMAN_LABEL}\` on PR #${prNumber}.`
-      );
-    } catch (err) {
-      if (err && err.status === 404) {
-        core.info(
-          `Label \`${READY_FOR_HUMAN_LABEL}\` not present on PR #${prNumber}; nothing to remove.`
-        );
-      } else {
-        throw err;
-      }
-    }
+    await removeLabelIfPresent({
+      github,
+      context,
+      core,
+      prNumber,
+      name: READY_FOR_HUMAN_LABEL,
+    });
+    await github.rest.issues.addLabels({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      labels: [REVIEWED_BY_GEMINI_LABEL],
+    });
+    core.info(
+      `Added label \`${REVIEWED_BY_GEMINI_LABEL}\` on PR #${prNumber}.`
+    );
   }
+}
+
+async function setWaitingOnAuthor({ github, context, core, prNumber, dryRun }) {
+  if (dryRun) {
+    core.info(
+      `[DRY RUN] Would set label \`${NEXT_ACTION_AUTHOR_LABEL}\` (removing \`${NEXT_ACTION_REVIEWERS_LABEL}\`) and comment \`${WAITING_ON_AUTHOR_COMMENT}\` on PR #${prNumber}.`
+    );
+    return;
+  }
+
+  await removeLabelIfPresent({
+    github,
+    context,
+    core,
+    prNumber,
+    name: NEXT_ACTION_REVIEWERS_LABEL,
+  });
+  await github.rest.issues.addLabels({
+    owner: context.repo.owner,
+    repo: context.repo.repo,
+    issue_number: prNumber,
+    labels: [NEXT_ACTION_AUTHOR_LABEL],
+  });
+  core.info(`Added label \`${NEXT_ACTION_AUTHOR_LABEL}\` on PR #${prNumber}.`);
+
+  await github.rest.issues.createComment({
+    owner: context.repo.owner,
+    repo: context.repo.repo,
+    issue_number: prNumber,
+    body: WAITING_ON_AUTHOR_COMMENT,
+  });
+  core.info(`Posted waiting-on-author comment on PR #${prNumber}.`);
 }
 
 async function postReview({ github, context, core, env = process.env }) {
   const prNumber = Number(env.PR_NUMBER);
   const dryRun = env.DRY_RUN === 'true';
+  const turnLimitedNotice = fs.existsSync(TURN_LIMITED_PATH)
+    ? fs.readFileSync(TURN_LIMITED_PATH, 'utf8').trim()
+    : '';
+  if (turnLimitedNotice) {
+    const threadsPath = resolveThreadsPath(env);
+    const threadsData = threadsPath
+      ? JSON.parse(fs.readFileSync(threadsPath, 'utf8'))
+      : null;
+    const priorBlockingCount = countPriorUnresolvedBlockingThreads(threadsData);
+    const shouldApply = priorBlockingCount === 0;
+    const statusSentence = shouldApply
+      ? `The \`${READY_FOR_HUMAN_LABEL}\` label has been added so this PR can proceed to human review; you can also comment \`/gemini review\` to retry.`
+      : `Because ${priorBlockingCount} prior unresolved Critical/High/Medium review thread(s) remain, \`${READY_FOR_HUMAN_LABEL}\` was not applied. Please resolve those threads and comment \`/gemini review\` to retry.`;
+    const fullNotice = `${turnLimitedNotice}\n\n${statusSentence}`;
+
+    if (dryRun) {
+      core.info(
+        `[DRY RUN] Gemini review hit session turn limit on PR #${prNumber}; would post issue comment, ${shouldApply ? 'add' : 'remove'} \`${READY_FOR_HUMAN_LABEL}\`, and ${shouldApply ? 'not ' : ''}set \`${NEXT_ACTION_AUTHOR_LABEL}\` (priorBlocking=${priorBlockingCount}).\n${fullNotice}`
+      );
+      if (env.GITHUB_STEP_SUMMARY) {
+        fs.appendFileSync(
+          env.GITHUB_STEP_SUMMARY,
+          `# Gemini Code Review Dry Run — PR #${prNumber}\n\n- **Status:** Turn-limited (incomplete)\n- **Prior unresolved blocking threads:** ${priorBlockingCount}\n- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${shouldApply}\n- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!shouldApply}\n\n${fullNotice}\n`,
+          'utf8'
+        );
+      }
+      return;
+    }
+
+    if (shouldApply) {
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+      await github.rest.issues.addLabels({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        labels: [READY_FOR_HUMAN_LABEL],
+      });
+    } else {
+      await removeLabelIfPresent({
+        github,
+        context,
+        core,
+        prNumber,
+        name: READY_FOR_HUMAN_LABEL,
+      });
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: prNumber,
+        body: fullNotice,
+      });
+      await setWaitingOnAuthor({
+        github,
+        context,
+        core,
+        prNumber,
+        dryRun,
+      });
+    }
+    core.warning(
+      `Posted turn-limited incomplete-review issue comment on PR #${prNumber} (${shouldApply ? 'added' : 'removed'} \`${READY_FOR_HUMAN_LABEL}\`, priorBlocking=${priorBlockingCount}; not a PR review on headSha).`
+    );
+    return;
+  }
+
   const rawResponse = fs.existsSync('gemini_response.txt')
     ? fs.readFileSync('gemini_response.txt', 'utf8').trim()
     : '';
@@ -318,7 +438,9 @@ async function postReview({ github, context, core, env = process.env }) {
       `Validated inline comments: ${inlineComments.length}`,
       `Unplaced notes: ${unplacedNotes.length}`,
       `Blocking findings (new=${newBlockingCount}, prior=${priorBlockingCount}): ${totalBlockingCount}`,
+      `Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`: ${!parseFailed}`,
       `Would apply \`${READY_FOR_HUMAN_LABEL}\`: ${readyForHuman}`,
+      `Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author: ${!parseFailed && totalBlockingCount > 0}`,
       '--- REVIEW BODY ---',
       reviewBody,
       '--- INLINE COMMENTS ---',
@@ -346,7 +468,9 @@ async function postReview({ github, context, core, env = process.env }) {
         `- **Validated inline comments:** ${inlineComments.length}`,
         `- **Unplaced notes:** ${unplacedNotes.length}`,
         `- **Blocking findings (Critical/High/Medium):** ${totalBlockingCount} (new=${newBlockingCount}, prior=${priorBlockingCount})`,
+        `- **Would apply \`${REVIEWED_BY_GEMINI_LABEL}\`:** ${!parseFailed}`,
         `- **Would apply \`${READY_FOR_HUMAN_LABEL}\`:** ${readyForHuman}`,
+        `- **Would set \`${NEXT_ACTION_AUTHOR_LABEL}\` and comment waiting on author:** ${!parseFailed && totalBlockingCount > 0}`,
         '- **Posted to GitHub:** No (`dry_run=true`)',
         '',
         reviewBody,
@@ -405,23 +529,36 @@ async function postReview({ github, context, core, env = process.env }) {
   }
 
   if (!parseFailed) {
-    await syncReadyForHumanLabel({
+    await syncReviewLabels({
       github,
       context,
       core,
       prNumber,
-      shouldApply: readyForHuman,
-      dryRun,
+      shouldApplyReadyForHuman: readyForHuman,
     });
+    if (totalBlockingCount > 0) {
+      await setWaitingOnAuthor({
+        github,
+        context,
+        core,
+        prNumber,
+        dryRun,
+      });
+    }
   }
 }
 
 postReview.READY_FOR_HUMAN_LABEL = READY_FOR_HUMAN_LABEL;
+postReview.REVIEWED_BY_GEMINI_LABEL = REVIEWED_BY_GEMINI_LABEL;
+postReview.NEXT_ACTION_AUTHOR_LABEL = NEXT_ACTION_AUTHOR_LABEL;
+postReview.NEXT_ACTION_REVIEWERS_LABEL = NEXT_ACTION_REVIEWERS_LABEL;
+postReview.WAITING_ON_AUTHOR_COMMENT = WAITING_ON_AUTHOR_COMMENT;
 postReview.isBlockingSeverity = isBlockingSeverity;
 postReview.isPriorBlockingBotComment = isPriorBlockingBotComment;
 postReview.countPriorUnresolvedBlockingThreads =
   countPriorUnresolvedBlockingThreads;
 postReview.resolveThreadsPath = resolveThreadsPath;
 postReview.isValidReviewPayload = isValidReviewPayload;
+postReview.setWaitingOnAuthor = setWaitingOnAuthor;
 
 module.exports = postReview;

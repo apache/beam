@@ -37,6 +37,7 @@ Ctrl-C cancelling the pipeline, and a last line naming the runner that ran it.
 """
 
 import argparse
+import glob
 import logging
 import os
 import sys
@@ -446,8 +447,10 @@ def _matching_files(prefix, verbose, error_exit_code):
   dot = (
       '.' +
       os.sep if '://' not in prefix and not os.path.dirname(prefix) else '')
+  # The output path is literal: escape `*`, `?` and `[` in it ([*], [?], [[]),
+  # which FileSystems.match reads as the characters themselves.
   try:
-    match = FileSystems.match([dot + prefix + '*'])[0]
+    match = FileSystems.match([glob.escape(dot + prefix) + '*'])[0]
   except (BeamIOError, ValueError) as e:
     _maybe_print_traceback(verbose)
     cause = (
