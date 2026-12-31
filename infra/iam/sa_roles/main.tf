@@ -16,12 +16,14 @@
 # Resolves project-level IAM roles for service accounts from infra/iam/users.yml
 # when targeting apache-beam-testing so separate Terraform modules cannot drift
 # from the canonical IAM definition. Results on apache-beam-testing are
-# intersected with each caller's default_roles cap so a module never adopts
-# unrelated roles from a shared service account (e.g., beam-github-actions).
-# External projects skip parsing users.yml and use default_roles directly.
+# intersected with canonical_allowed_roles[key] (falling back to default_roles)
+# so a module never adopts unrelated roles from a shared service account (e.g.,
+# beam-github-actions). External projects skip parsing users.yml and use
+# default_roles directly.
 locals {
   use_canonical_users = var.project_id == var.canonical_project_id
-  users               = local.use_canonical_users ? yamldecode(file("${path.module}/../users.yml")) : []
+  users_path          = var.users_yaml_path != "" ? var.users_yaml_path : "${path.module}/../users.yml"
+  users               = local.use_canonical_users ? yamldecode(file(local.users_path)) : []
 
   sa_roles_grouped = {
     for user in(local.users == null ? [] : local.users) :
@@ -54,7 +56,7 @@ locals {
           can(regex("@", sa.account_id)) ? sa.account_id : "${sa.account_id}@${var.project_id}.iam.gserviceaccount.com",
           toset([])
         ),
-        sa.default_roles
+        lookup(var.canonical_allowed_roles, k, sa.default_roles)
       )
       : sa.default_roles
     )

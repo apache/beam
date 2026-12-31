@@ -101,6 +101,31 @@ module "sa_roles" {
       ]
     }
   }
+
+  # Permit both current users.yml roles and tightened replacements on
+  # apache-beam-testing during migration while external projects use only
+  # default_roles.
+  canonical_allowed_roles = {
+    update = [
+      "roles/appengine.appAdmin",
+      "roles/artifactregistry.admin",
+      "roles/artifactregistry.writer",
+      "roles/cloudfunctions.admin",
+      "roles/compute.admin",
+      "roles/compute.viewer",
+      "roles/container.admin",
+      "roles/datastore.indexAdmin",
+      "roles/datastore.user",
+      "roles/dns.admin",
+      "roles/dns.reader",
+      "roles/iam.roleAdmin",
+      "roles/iam.serviceAccountUser",
+      "roles/logging.logWriter",
+      "roles/redis.admin",
+      "roles/redis.viewer",
+      "roles/storage.admin",
+    ]
+  }
 }
 
 // Provision IAM roles to the IaC service account required to build and provision resources

@@ -34,6 +34,19 @@ module "sa_roles" {
       ]
     }
   }
+
+  # Permit both current users.yml roles and tightened replacements on
+  # apache-beam-testing during migration while external projects use only
+  # default_roles.
+  canonical_allowed_roles = {
+    cloud_function = [
+      "roles/cloudfunctions.admin",
+      "roles/datastore.user",
+      "roles/firebaseauth.viewer",
+      "roles/iam.serviceAccountUser",
+      "roles/storage.objectViewer",
+    ]
+  }
 }
 
 # IAM roles for Cloud Functions service account

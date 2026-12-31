@@ -17,8 +17,10 @@
  */
 
 // Bind minimally permissive IAM roles to the service account.
-// On apache-beam-testing, roles are sourced from infra/iam/users.yml; other
-// projects fall back to the least-privilege GKE defaults below.
+// On apache-beam-testing, roles are sourced from infra/iam/users.yml and
+// intersected with canonical_allowed_roles so shared SAs (e.g.,
+// beam-github-actions) never leak unrelated CI/admin roles into GKE state.
+// Other projects fall back to the least-privilege GKE default_roles below.
 // See https://cloud.google.com/kubernetes-engine/docs/how-to/hardening-your-cluster#use_least_privilege_sa
 module "sa_roles" {
   source     = "../../../../infra/iam/sa_roles"
@@ -32,6 +34,22 @@ module "sa_roles" {
         "roles/container.defaultNodeServiceAccount",
       ]
     }
+  }
+
+  # Permit both legacy GKE node/telemetry roles currently in users.yml and
+  # consolidated roles/container.defaultNodeServiceAccount during migration,
+  # while excluding unrelated CI/admin roles on shared SAs.
+  canonical_allowed_roles = {
+    gke_node = [
+      "roles/artifactregistry.reader",
+      "roles/autoscaling.metricsWriter",
+      "roles/container.defaultNodeServiceAccount",
+      "roles/container.nodeServiceAccount",
+      "roles/logging.logWriter",
+      "roles/monitoring.metricWriter",
+      "roles/monitoring.viewer",
+      "roles/stackdriver.resourceMetadata.writer",
+    ]
   }
 }
 

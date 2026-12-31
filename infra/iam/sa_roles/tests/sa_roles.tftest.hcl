@@ -13,7 +13,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-run "canonical_project_reads_and_caps_users_yml" {
+run "fixture_filtering_grouping_and_cap" {
+  command = plan
+
+  variables {
+    project_id      = "apache-beam-testing"
+    users_yaml_path = "./tests/fixtures/users.yml"
+    service_accounts = {
+      short_id = {
+        account_id    = "fixture-sa"
+        default_roles = ["roles/logging.logWriter", "roles/viewer"]
+      }
+      full_email_with_cap = {
+        account_id    = "fixture-sa@apache-beam-testing.iam.gserviceaccount.com"
+        default_roles = ["roles/logging.logWriter"]
+      }
+      human_ignored = {
+        account_id    = "fixture-human@google.com"
+        default_roles = ["roles/viewer"]
+      }
+      retired = {
+        account_id    = "retired-sa"
+        default_roles = ["roles/editor"]
+      }
+    }
+    canonical_allowed_roles = {
+      full_email_with_cap = [
+        "roles/owner",
+        "roles/logging.logWriter",
+        "roles/artifactregistry.reader",
+        "projects/apache-beam-testing/roles/custom_role",
+        "roles/storage.admin",
+      ]
+    }
+  }
+
+  assert {
+    condition     = output.roles["short_id"] == toset(["roles/logging.logWriter"])
+    error_message = "Default intersection cap must keep only roles present in both users.yml and default_roles."
+  }
+
+  assert {
+    condition = output.roles["full_email_with_cap"] == toset([
+      "roles/logging.logWriter",
+      "roles/artifactregistry.reader",
+      "projects/apache-beam-testing/roles/custom_role",
+    ])
+    error_message = "Must resolve full email, merge duplicate email entries, replace PROJECT-ID, exclude roles/owner and expiry_date bindings, and cap via canonical_allowed_roles."
+  }
+
+  assert {
+    condition     = length(output.roles["human_ignored"]) == 0
+    error_message = "Non-serviceAccount principals must not be resolved."
+  }
+
+  assert {
+    condition     = length(output.roles["retired"]) == 0
+    error_message = "Service accounts absent from users.yml must resolve to an empty set."
+  }
+}
+
+run "real_users_yml_and_external_fallback" {
   command = plan
 
   variables {
@@ -23,39 +83,12 @@ run "canonical_project_reads_and_caps_users_yml" {
         account_id    = "prod-playground-sa"
         default_roles = ["roles/datastore.viewer", "roles/viewer"]
       }
-      full_email_owner_excluded = {
-        account_id    = "prod-playground-sa@apache-beam-testing.iam.gserviceaccount.com"
-        default_roles = ["roles/owner", "roles/artifactregistry.reader"]
-      }
-      human_user_ignored = {
-        account_id    = "dannymccormick@google.com"
-        default_roles = ["roles/bigquery.dataOwner"]
-      }
-      retired = {
-        account_id    = "does-not-exist-in-users-yml"
-        default_roles = ["roles/editor"]
-      }
     }
   }
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer"])
-    error_message = "Canonical lookup must intersect users.yml with default_roles (dropping roles absent from users.yml and capping extra roles)."
-  }
-
-  assert {
-    condition     = output.roles["full_email_owner_excluded"] == toset(["roles/artifactregistry.reader"])
-    error_message = "Full-email account_id lookup must resolve and exclude roles/owner."
-  }
-
-  assert {
-    condition     = length(output.roles["human_user_ignored"]) == 0
-    error_message = "Non-serviceAccount principals from users.yml must not be resolved."
-  }
-
-  assert {
-    condition     = length(output.roles["retired"]) == 0
-    error_message = "Service accounts absent from infra/iam/users.yml must resolve to an empty set on apache-beam-testing."
+    error_message = "Default users_yaml_path must read infra/iam/users.yml and intersect with default_roles."
   }
 }
 
@@ -74,6 +107,6 @@ run "external_project_uses_default_roles" {
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer", "roles/artifactregistry.reader"])
-    error_message = "Non-canonical projects must fall back directly to default_roles."
+    error_message = "Non-canonical projects must skip users.yml and fall back directly to default_roles."
   }
 }

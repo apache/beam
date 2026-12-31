@@ -47,6 +47,26 @@ module "sa_roles" {
       ]
     }
   }
+
+  # Permit both current users.yml roles and tightened replacements on
+  # apache-beam-testing so applying before or after users.yml cleanup stays
+  # in sync without leaking legacy roles to external projects.
+  canonical_allowed_roles = {
+    playground = [
+      "roles/artifactregistry.reader",
+      "roles/container.defaultNodeServiceAccount",
+      "roles/container.nodeServiceAccount",
+      "roles/datastore.viewer",
+      "roles/logging.logWriter",
+      "roles/monitoring.metricWriter",
+      "roles/stackdriver.resourceMetadata.writer",
+    ]
+    playground_cf = [
+      "roles/cloudfunctions.invoker",
+      "roles/datastore.user",
+      "roles/storage.objectViewer",
+    ]
+  }
 }
 
 resource "google_project_iam_member" "terraform_service_account_roles" {
