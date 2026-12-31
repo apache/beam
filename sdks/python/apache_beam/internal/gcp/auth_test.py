@@ -51,6 +51,12 @@ class MockLoggingHandler(logging.Handler):
 
 @unittest.skipIf(gauth is None, 'Google Auth dependencies are not installed')
 class AuthTest(unittest.TestCase):
+  def setUp(self):
+    auth._Credentials._clear_cache()
+
+  def tearDown(self):
+    auth._Credentials._clear_cache()
+
   @mock.patch('google.auth.default')
   def test_auth_with_retrys(self, unused_mock_arg):
     pipeline_options = PipelineOptions()
@@ -130,6 +136,142 @@ class AuthTest(unittest.TestCase):
       auth._Credentials._credentials = None
 
     auth._LOGGER.removeHandler(loggerHandler)
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_credentials_cached_separately_by_impersonation(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds_1 = mock.MagicMock(name='imp_creds_1')
+    imp_creds_2 = mock.MagicMock(name='imp_creds_2')
+    mock_default.return_value = (base_creds, 'test-project')
+    mock_impersonated.side_effect = [imp_creds_1, imp_creds_2]
+
+    default_options = PipelineOptions()
+    imp_options_1 = PipelineOptions([
+        '--impersonate_service_account='
+        'impersonated@project.iam.gserviceaccount.com'
+    ])
+    imp_options_2 = PipelineOptions([
+        '--impersonate_service_account='
+        'delegate@project.iam.gserviceaccount.com,'
+        'target@project.iam.gserviceaccount.com'
+    ])
+
+    creds_default = auth.get_service_credentials(default_options)
+    self.assertIs(creds_default.get_google_auth_credentials(), base_creds)
+    self.assertEqual(mock_default.call_count, 1)
+    mock_impersonated.assert_not_called()
+
+    # Subsequent call with impersonation must not reuse unimpersonated ADC.
+    creds_imp_1 = auth.get_service_credentials(imp_options_1)
+    self.assertIs(creds_imp_1.get_google_auth_credentials(), imp_creds_1)
+    self.assertEqual(mock_default.call_count, 2)
+    mock_impersonated.assert_called_once_with(
+        source_credentials=base_creds,
+        target_principal='impersonated@project.iam.gserviceaccount.com',
+        delegates=[],
+        target_scopes=GoogleCloudOptions.OAUTH_SCOPES,
+    )
+
+    # Repeated lookups for either option set hit the cache.
+    self.assertIs(auth.get_service_credentials(default_options), creds_default)
+    self.assertIs(auth.get_service_credentials(imp_options_1), creds_imp_1)
+    self.assertEqual(mock_default.call_count, 2)
+    self.assertEqual(mock_impersonated.call_count, 1)
+
+    # Different delegation chain gets its own cache entry.
+    creds_imp_2 = auth.get_service_credentials(imp_options_2)
+    self.assertIs(creds_imp_2.get_google_auth_credentials(), imp_creds_2)
+    self.assertEqual(mock_impersonated.call_count, 2)
+    self.assertEqual(
+        mock_impersonated.call_args_list[1].kwargs['target_principal'],
+        'target@project.iam.gserviceaccount.com')
+    self.assertEqual(
+        mock_impersonated.call_args_list[1].kwargs['delegates'],
+        ['delegate@project.iam.gserviceaccount.com'])
+
+  @mock.patch('google.auth.default')
+  def test_credentials_cached_separately_by_oauth_scopes(self, mock_default):
+    creds_a = mock.MagicMock(name='creds_a')
+    creds_b = mock.MagicMock(name='creds_b')
+    mock_default.side_effect = [(creds_a, 'proj'), (creds_b, 'proj')]
+
+    opts_a = PipelineOptions()
+    opts_a.view_as(GoogleCloudOptions).gcp_oauth_scopes = ['scope-a']
+    opts_b = PipelineOptions()
+    opts_b.view_as(GoogleCloudOptions).gcp_oauth_scopes = ['scope-b']
+
+    res_a = auth.get_service_credentials(opts_a)
+    res_b = auth.get_service_credentials(opts_b)
+
+    self.assertIs(res_a.get_google_auth_credentials(), creds_a)
+    self.assertIs(res_b.get_google_auth_credentials(), creds_b)
+    self.assertIs(auth.get_service_credentials(opts_a), res_a)
+    self.assertIs(auth.get_service_credentials(opts_b), res_b)
+    self.assertEqual(mock_default.call_count, 2)
+
+  @mock.patch('google.auth.default')
+  def test_legacy_credentials_init_reset_clears_cache(self, mock_default):
+    creds_1 = mock.MagicMock(name='creds_1')
+    creds_2 = mock.MagicMock(name='creds_2')
+    mock_default.side_effect = [(creds_1, 'proj'), (creds_2, 'proj')]
+
+    opts = PipelineOptions()
+    first = auth.get_service_credentials(opts)
+    self.assertIs(first.get_google_auth_credentials(), creds_1)
+
+    auth._Credentials._credentials_init = False
+    auth._Credentials._credentials = None
+
+    second = auth.get_service_credentials(opts)
+    self.assertIs(second.get_google_auth_credentials(), creds_2)
+    self.assertEqual(mock_default.call_count, 2)
+
+  @mock.patch('google.auth.default')
+  def test_legacy_direct_credentials_injection(self, mock_default):
+    injected = mock.MagicMock(name='injected')
+    auth._Credentials._credentials = injected
+    auth._Credentials._credentials_init = True
+
+    self.assertIs(auth.get_service_credentials(PipelineOptions()), injected)
+    mock_default.assert_not_called()
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_credentials_cache_eviction(self, mock_default, mock_impersonated):
+    mock_default.return_value = (mock.MagicMock(name='base'), 'proj')
+    mock_impersonated.side_effect = [
+        mock.MagicMock(name=f'imp_{i}') for i in range(4)
+    ]
+
+    with mock.patch.object(auth._Credentials, '_MAX_CACHE_SIZE', 2):
+      opts_1 = PipelineOptions(['--impersonate_service_account=sa1@proj'])
+      opts_2 = PipelineOptions(['--impersonate_service_account=sa2@proj'])
+      opts_3 = PipelineOptions(['--impersonate_service_account=sa3@proj'])
+
+      first = auth.get_service_credentials(opts_1)
+      second = auth.get_service_credentials(opts_2)
+      # Touch opts_1 so opts_2 becomes LRU.
+      self.assertIs(auth.get_service_credentials(opts_1), first)
+      third = auth.get_service_credentials(opts_3)
+
+      self.assertEqual(len(auth._Credentials._credentials_cache), 2)
+      self.assertIs(auth.get_service_credentials(opts_1), first)
+      self.assertIs(auth.get_service_credentials(opts_3), third)
+      # opts_2 was evicted and must be re-fetched.
+      refetched_second = auth.get_service_credentials(opts_2)
+      self.assertIsNot(refetched_second, second)
+      self.assertEqual(mock_impersonated.call_count, 4)
+
+  @mock.patch(
+      'apache_beam.internal.gcp.auth._Credentials._get_credentials_with_retrys',
+      side_effect=AttributeError('invalid options'))
+  def test_invalid_pipeline_options_returns_none(self, mock_get_creds):
+    self.assertIsNone(auth.get_service_credentials(None))
+    # Subsequent call hits cache without triggering retries again.
+    self.assertIsNone(auth.get_service_credentials(None))
+    self.assertEqual(mock_get_creds.call_count, 1)
 
 
 if __name__ == '__main__':

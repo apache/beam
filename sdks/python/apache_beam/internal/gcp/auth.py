@@ -19,10 +19,13 @@
 
 # pytype: skip-file
 
+import collections
 import logging
 import socket
 import threading
+from typing import Any
 from typing import Optional
+from typing import OrderedDict
 
 from apache_beam.options.pipeline_options import GoogleCloudOptions
 from apache_beam.options.pipeline_options import PipelineOptions
@@ -119,14 +122,56 @@ if _GOOGLE_AUTH_AVAILABLE:
 class _Credentials(object):
   _credentials_lock = threading.Lock()
   _credentials_init = False
-  _credentials = None
+  _credentials: Optional['_ApitoolsCredentialsAdapter'] = None
+  _credentials_cache: OrderedDict[Any,
+                                  Optional['_ApitoolsCredentialsAdapter']] = (
+                                      collections.OrderedDict())
+  _MAX_CACHE_SIZE = 64
+  _INVALID_OPTIONS_KEY = object()
+
+  @classmethod
+  def _clear_cache(cls):
+    with cls._credentials_lock:
+      cls._credentials_cache.clear()
+      cls._credentials = None
+      cls._credentials_init = False
+
+  @classmethod
+  def _cache_key(cls, pipeline_options):
+    if pipeline_options is None or not hasattr(pipeline_options, 'view_as'):
+      return cls._INVALID_OPTIONS_KEY
+    try:
+      gcs_options = pipeline_options.view_as(GoogleCloudOptions)
+      impersonate_service_account = (
+          gcs_options.impersonate_service_account or None)
+      scopes = gcs_options.gcp_oauth_scopes
+      if scopes is None:
+        normalized_scopes = None
+      elif isinstance(scopes, str):
+        normalized_scopes = (scopes, )
+      else:
+        normalized_scopes = tuple(scopes)
+      key = (impersonate_service_account, normalized_scopes)
+      hash(key)
+      return key
+    except Exception:  # pylint: disable=broad-except
+      return cls._INVALID_OPTIONS_KEY
 
   @classmethod
   def get_service_credentials(cls, pipeline_options):
     # type: (PipelineOptions) -> Optional[_ApitoolsCredentialsAdapter]
+    cache_key = cls._cache_key(pipeline_options)
     with cls._credentials_lock:
-      if cls._credentials_init:
+      if not cls._credentials_init:
+        cls._credentials_cache.clear()
+      elif not cls._credentials_cache:
+        # Preserve backwards compatibility with callers/tests that inject
+        # `_credentials` and set `_credentials_init = True` directly.
         return cls._credentials
+
+      if cache_key in cls._credentials_cache:
+        cls._credentials_cache.move_to_end(cache_key)
+        return cls._credentials_cache[cache_key]
 
       # apitools use urllib with the global timeout. Set it to 60 seconds
       # to prevent network related stuckness issues.
@@ -136,10 +181,14 @@ class _Credentials(object):
       _LOGGER.debug(
           "socket default timeout is %s seconds.", socket.getdefaulttimeout())
 
-      cls._credentials = cls._get_service_credentials(pipeline_options)
+      credentials = cls._get_service_credentials(pipeline_options)
+      if len(cls._credentials_cache) >= cls._MAX_CACHE_SIZE:
+        cls._credentials_cache.popitem(last=False)
+      cls._credentials_cache[cache_key] = credentials
+      cls._credentials = credentials
       cls._credentials_init = True
 
-    return cls._credentials
+    return credentials
 
   @staticmethod
   def _get_service_credentials(pipeline_options):
