@@ -24,6 +24,7 @@ use beam_model::pipeline as proto;
 use prost::Message;
 
 use super::error::SchemaError;
+use super::proto::proto_opt_value_eq;
 
 /// Primitive (atomic) types of a Beam schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,7 +66,7 @@ impl fmt::Display for AtomicType {
 }
 
 /// Type information for a field in a Beam schema.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeInfo {
     /// A scalar atomic type.
     Atomic(AtomicType),
@@ -104,7 +105,7 @@ impl fmt::Display for TypeInfo {
 }
 
 /// A complete field type specification, including nullability.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldType {
     /// True when the field accepts null values.
     pub nullable: bool,
@@ -242,7 +243,7 @@ impl FieldType {
 }
 
 /// A named field in a Beam schema.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     /// Field name within its enclosing [`Schema`].
     pub name: String,
@@ -295,8 +296,8 @@ impl Field {
     }
 }
 
-/// Schema that defines the layout and types of a `Row`.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Schema that defines the layout and types of a [`Row`](super::Row).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Schema {
     /// Ordered fields that make up the schema.
     pub fields: Vec<Field>,
@@ -406,7 +407,7 @@ impl SchemaBuilder {
 
 /// A named value that annotates a [`Schema`] or a [`Field`]. Other SDKs and runners read
 /// options by name, so the conversion to the `Schema` proto keeps them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaOption {
     /// Option name used by runners and other SDKs.
     pub name: String,
@@ -426,13 +427,25 @@ impl SchemaOption {
 
 /// A value together with its schema type: the value of a [`SchemaOption`], or the argument
 /// of a logical type.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares the schema type and raw proto value structurally, treating all `NaN`
+/// floats as equal (`-0.0 == +0.0`) and treating an absent or empty proto value as null.
+#[derive(Debug, Clone)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,
     /// The value in the proto form, so that a value from another SDK round-trips unchanged.
     /// `None` is null.
     pub(super) value: Option<proto::FieldValue>,
 }
+
+impl PartialEq for TypedValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.field_type == other.field_type
+            && proto_opt_value_eq(self.value.as_ref(), other.value.as_ref())
+    }
+}
+
+impl Eq for TypedValue {}
 
 impl TypedValue {
     /// Returns the schema [`FieldType`] of this value.

@@ -24,7 +24,9 @@
 
 mod error;
 mod proto;
+mod row;
 mod types;
 
 pub use error::*;
+pub use row::*;
 pub use types::*;
