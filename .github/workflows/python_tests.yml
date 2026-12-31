@@ -24,11 +24,10 @@ on:
     - cron: '10 2 * * *'
   push:
     branches: ['master', 'release-*']
-    tags: 'v*'
+    tags: ['v*']
     paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
   pull_request:
     branches: ['master', 'release-*']
-    tags: 'v*'
     paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
   workflow_dispatch:
 

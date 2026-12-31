@@ -35,7 +35,6 @@ on:
     tags: ['v*']
   pull_request:
     branches: ['master', 'release-*', 'javascript']
-    tags: ['v*']
     paths: ['sdks/typescript/**']
 
 permissions:
