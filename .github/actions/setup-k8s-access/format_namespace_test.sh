@@ -138,8 +138,15 @@ assert_valid_dns_label "leading-zero attempt 08" "${ACTUAL_TEST_NS}"
 
 # 6. Longest existing workflow (58 chars) stays intact on attempts 1, 2, and 10
 LONG_EXISTING="beam_PerformanceTests_Compressed_TextIOIT_HDFS-12345678901"
+run_formatter "${LONG_EXISTING}" "1"
+assert_eq "58-char workflow attempt 1" "beam-performancetests-compressed-textioit-hdfs-12345678901" "${ACTUAL_TEST_NS}"
+assert_eq "58-char workflow attempt 1 prev" "" "${ACTUAL_PREV_NS}"
+assert_valid_dns_label "58-char workflow attempt 1" "${ACTUAL_TEST_NS}"
+assert_matches_cleaner "58-char workflow attempt 1" "${ACTUAL_TEST_NS}"
+
 run_formatter "${LONG_EXISTING}" "2"
 assert_eq "58-char workflow attempt 2" "beam-performancetests-compressed-textioit-hdfs-12345678901-2" "${ACTUAL_TEST_NS}"
+assert_eq "58-char workflow attempt 2 prev" "beam-performancetests-compressed-textioit-hdfs-12345678901" "${ACTUAL_PREV_NS}"
 assert_valid_dns_label "58-char workflow attempt 2" "${ACTUAL_TEST_NS}"
 assert_matches_cleaner "58-char workflow attempt 2" "${ACTUAL_TEST_NS}"
 
@@ -156,13 +163,21 @@ assert_eq "exact 61-char attempt 2" "${EXACT_61}-2" "${ACTUAL_TEST_NS}"
 assert_valid_dns_label "exact 61-char attempt 2" "${ACTUAL_TEST_NS}"
 assert_matches_cleaner "exact 61-char attempt 2" "${ACTUAL_TEST_NS}"
 
-# 8. Exact 63-char beam-* base on attempt 2 preserves 'beam-' prefix, cleaner regex, and run ID
+# 8. Exact 63-char beam-* base on attempts 2 and 3 preserves 'beam-' prefix, cleaner regex,
+#    run ID, and truncated prior-attempt namespaces in PREV_NAMESPACES
 EXACT_63="beam-performancetests-compressed-textioit-hdfs-1234567890123456"
 assert_eq "fixture EXACT_63 len" "63" "${#EXACT_63}"
 run_formatter "${EXACT_63}" "2"
 assert_valid_dns_label "exact 63-char attempt 2" "${ACTUAL_TEST_NS}"
 assert_matches_cleaner "exact 63-char attempt 2" "${ACTUAL_TEST_NS}"
 assert_eq "exact 63-char preserves prefix+suffix" "beam-rformancetests-compressed-textioit-hdfs-1234567890123456-2" "${ACTUAL_TEST_NS}"
+assert_eq "exact 63-char attempt 2 PREV_NAMESPACES" "${EXACT_63}" "${ACTUAL_PREV_NS}"
+
+run_formatter "${EXACT_63}" "3"
+assert_valid_dns_label "exact 63-char attempt 3" "${ACTUAL_TEST_NS}"
+assert_matches_cleaner "exact 63-char attempt 3" "${ACTUAL_TEST_NS}"
+assert_eq "exact 63-char attempt 3 TEST_NAMESPACE" "beam-rformancetests-compressed-textioit-hdfs-1234567890123456-3" "${ACTUAL_TEST_NS}"
+assert_eq "exact 63-char attempt 3 PREV_NAMESPACES" "${EXACT_63} beam-rformancetests-compressed-textioit-hdfs-1234567890123456-2" "${ACTUAL_PREV_NS}"
 
 # 9. Very long beam-* base (> 75 chars) where right-slicing drops 'performancetests'
 #    re-anchors with 'beam-ci-test-' so stale_k8s_workload_cleaner.sh still matches
