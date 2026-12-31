@@ -51,6 +51,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: write
       pull-requests: write
     steps:
       - name: Checkout labeler config and scripts from master
@@ -91,3 +92,15 @@ jobs:
           configuration-path: '.github/autolabeler.yml'
           sync-labels: true # Remove labels when matching files are reverted
           pr-number: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
+
+      - name: Sync PR template attestation and Beam-user impact labels
+        if: (steps.signal.outputs.pr_number || inputs.pr_number) != ''
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ steps.signal.outputs.pr_number || inputs.pr_number }}
+        with:
+          retries: 3
+          script: |
+            const path = require('path');
+            const syncTemplateLabels = require(path.resolve('.test-infra/actions/sync_pr_template_labels.js'));
+            await syncTemplateLabels({ github, context, core });

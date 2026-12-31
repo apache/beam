@@ -83,10 +83,11 @@ description: Guides the contribution workflow for Apache Beam, including creatin
 - Link to the issue in PR description
 - Pre-commit tests run automatically (or after maintainer approval for external forks)
 - If tests fail unrelated to your change, comment: `retest this please`
+- Never check `Beam User Impact` checkboxes in the PR template unless explicitly confirmed by the human author
 
 ### 6. Code Review
-- Reviewers are auto-assigned within a few hours
-- Use `R: @username` to request specific reviewer
+- Reviewers are auto-assigned by `pr-bot` once the attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass
+- Do **not** directly tag reviewers (`R: @username`) unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist
 - No response in 3 days? Email dev@beam.apache.org
 
 ## Code Review Best Practices

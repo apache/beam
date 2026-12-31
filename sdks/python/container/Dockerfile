@@ -16,22 +16,25 @@
 # limitations under the License.
 ###############################################################################
 
+# Downstream consumers parse the `# BEGIN: <NAME>` / `# END: <NAME>` marker
+# blocks below to generate similar Dockerfiles with staged or offline inputs
+# while keeping the rest of this Dockerfile in sync. The markers are
+# load-bearing; preserve their exact names, order, and boundaries when editing.
+
 ARG py_version
-FROM python:"${py_version}"-trixie as beam
+ARG BASE_IMAGE=python:${py_version}-trixie
+FROM ${BASE_IMAGE} AS beam
 LABEL Author "Apache Beam <dev@beam.apache.org>"
 ARG TARGETOS
 ARG TARGETARCH
 
 COPY target/base_image_requirements.txt /tmp/base_image_requirements.txt
 COPY target/license_scripts/upgrade_bundled_pip.py /tmp/upgrade_bundled_pip.py
-COPY target/apache-beam.tar.gz /opt/apache/beam/tars/
 COPY target/launcher/${TARGETOS}_${TARGETARCH}/boot target/LICENSE target/NOTICE target/LICENSE.python /opt/apache/beam/
 
 ENV CLOUDSDK_CORE_DISABLE_PROMPTS yes
 ENV PATH $PATH:/usr/local/gcloud/google-cloud-sdk/bin
 
-# Use one RUN command to reduce the number of layers.
-ARG py_version
 RUN  \
     # Install native bindings required for dependencies.
     apt-get update && \
@@ -46,58 +49,44 @@ RUN  \
        # Required for using Beam Python SDK on ARM machines.
        libgeos-dev \
        && \
+    rm -rf /var/lib/apt/lists/*
 
-    rm -rf /var/lib/apt/lists/* && \
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to install Python dependencies, NLTK corpora, and the Google Cloud SDK
+# from staged or offline inputs.
+# BEGIN: INSTALL_PYTHON_DEPS_AND_GCLOUD
+RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
+    --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    PIP_NO_CACHE_DIR=0 \
+    PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
+    bash /tmp/container_scripts/install_python_deps.sh && \
+    bash /tmp/container_scripts/install_gcloud_sdk.sh
+# END: INSTALL_PYTHON_DEPS_AND_GCLOUD
 
-    # Install required packages for Beam Python SDK and common dependencies used by users.
-    # use --no-deps to ensure the list includes all transitive dependencies.
-    # use --prefer-binary to avoid compiling wheels from source when prebuilt wheels exist.
-    pip install --prefer-binary --no-deps -r /tmp/base_image_requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu && \
-    rm -rf /tmp/base_image_requirements.txt && \
-    python -c "import nltk; nltk.download('stopwords')" && \
-    rm /root/nltk_data/corpora/stopwords.zip && \
+# Check that the protobuf upb(also called micro protobuf) is used.
+RUN python3 -c "from google.protobuf.internal import api_implementation; assert api_implementation._implementation_type == 'upb'; print ('Verified fast protobuf used.')"
 
-    # Check that the protobuf upb(also called micro protobuf) is used.
-    python -c "from google.protobuf.internal import api_implementation; assert api_implementation._implementation_type == 'upb'; print ('Verified fast protobuf used.')" && \
-
-    # Install Google Cloud SDK.
-    mkdir -p /usr/local/gcloud && \
-    cd /usr/local/gcloud && \
-    curl -s -O https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz && \
-    tar -xf google-cloud-sdk.tar.gz && \
-    /usr/local/gcloud/google-cloud-sdk/install.sh && \
-    rm -rf /usr/local/gcloud/google-cloud-sdk/.install/.backup && \
-    rm google-cloud-sdk.tar.gz && \
-
-    # Configure ccache prior to installing Beam SDK. This speeds up wheels compilation when installing the SDK from sources.
-    ln -s /usr/bin/ccache /usr/local/bin/gcc && \
+# Configure ccache prior to installing Beam SDK. This speeds up wheels compilation when installing the SDK from sources.
+RUN ln -s /usr/bin/ccache /usr/local/bin/gcc && \
     # These parameters are needed as pip compiles artifacts in random temporary directories.
-    ccache --set-config=sloppiness=file_macro && ccache --set-config=hash_dir=false && \
+    ccache --set-config=sloppiness=file_macro && ccache --set-config=hash_dir=false
 
-    # Install Apache Beam SDK. Use --no-deps and pip check to verify that all
-    # necessary dependencies are specified in base_image_requirements.txt.
-    pip install --no-deps -v /opt/apache/beam/tars/apache-beam.tar.gz[gcp] && \
-    pip check || (echo "Container does not include required Beam dependencies or has conflicting dependencies. If Beam dependencies have changed, you need to regenerate base_image_requirements.txt files. See: https://s.apache.org/beam-python-requirements-generate" && exit 1) && \
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to install Apache Beam from a staged distribution (e.g., a prebuilt
+# wheel) instead of the source tarball.
+# BEGIN: INSTALL_BEAM_SDK
+COPY target/apache-beam.tar.gz /opt/apache/beam/tars/
+RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
+    bash /tmp/container_scripts/install_beam_sdk.sh /opt/apache/beam/tars/apache-beam.tar.gz
+# END: INSTALL_BEAM_SDK
 
-    # Log complete list of what exact packages and versions are installed.
-    pip freeze --all && \
-
-    # Remove pip cache.
-    rm -rf /root/.cache/pip && \
-
-    # Update ensurepip to use most recent versions of setuptools and pip. This avoids some vulnerabilities which won't be fixed on older versions of python.
-    # upgrade_ensurepip is not maintained for Python 3.12+ (ensurepip no longer bundles setuptools).
-    if [ "${py_version}" = "3.11" ]; then \
-        pip install upgrade_ensurepip; \
-        python3 -m upgrade_ensurepip; \
-        find /usr/local/lib/python${py_version}/ensurepip/_bundled/setuptools-* -type f ! -name $(basename $(ls -v /usr/local/lib/python${py_version}/ensurepip/_bundled/setuptools-*-py3-none-any.whl | tail -n 1)) -delete; \
-        find /usr/local/lib/python${py_version}/ensurepip/_bundled/pip-* -type f ! -name $(basename $(ls -v /usr/local/lib/python${py_version}/ensurepip/_bundled/pip-*-py3-none-any.whl | tail -n 1)) -delete; \
-        pip uninstall upgrade_ensurepip -y; \
-    else \
-        python3 /tmp/upgrade_bundled_pip.py; \
-    fi; \
-    # Verify ensurepip can bootstrap pip. Required by boot.go worker venv creation.
-    python3 -m ensurepip;
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to upgrade bundled ensurepip wheels using pinned or staged packages.
+# BEGIN: UPGRADE_ENSUREPIP
+RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
+    --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    PIP_NO_CACHE_DIR=0 bash /tmp/container_scripts/upgrade_ensurepip.sh
+# END: UPGRADE_ENSUREPIP
 
 ENTRYPOINT ["/opt/apache/beam/boot"]
 
@@ -107,18 +96,21 @@ ENTRYPOINT ["/opt/apache/beam/boot"]
 # extra dependencies needed to pull licenses.
 ####
 
-FROM beam as third_party_licenses
+FROM beam AS third_party_licenses
 ARG pull_licenses
-COPY target/license_scripts /tmp/license_scripts/
-
 # Add golang licenses.
 COPY  target/go-licenses/* /opt/apache/beam/third_party_licenses/golang/
 
 COPY target/license_scripts /tmp/license_scripts/
-RUN if [ "$pull_licenses" = "true" ] ; then \
-      pip install 'pip-licenses<6' pyyaml tenacity && \
-      python /tmp/license_scripts/pull_licenses_py.py ; \
+# Load-bearing marker block: downstream Dockerfile generators replace this
+# section to generate third-party Python licenses from staged tooling wheels
+# instead of fetching from PyPI.
+# BEGIN: GENERATE_LICENSES
+RUN --mount=type=bind,source=target/container_scripts,target=/tmp/container_scripts \
+    if [ "$pull_licenses" = "true" ]; then \
+      bash /tmp/container_scripts/generate_licenses.sh; \
     fi
+# END: GENERATE_LICENSES
 
 FROM beam
 ARG pull_licenses

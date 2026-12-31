@@ -129,41 +129,28 @@ task setupDockerContainer(type: Exec) {
 }
 
 def performanceLooksOutDir = "$dockerSourceDir/site/static/images/performance/looks"
-def gcpCredsInContainer = "/tmp/gcp-key.json"
-
-task copyGcpCredsToContainer(type: Exec) {
-  dependsOn setupDockerContainer
-
-  def gcpCredsHost = providers.gradleProperty("gcpCredsFile").orNull
-
-  onlyIf { gcpCredsHost != null }
-
-  doFirst {
-    commandLine 'docker', 'cp',
-      gcpCredsHost,
-      "${->startDockerContainer.containerId()}:${gcpCredsInContainer}"
-  }
-}
 
 task downloadPerformanceLooks(type: Exec) {
-  dependsOn setupDockerContainer, copyGcpCredsToContainer
+  dependsOn setupDockerContainer
 
-  def gcpCredsHost = providers.gradleProperty("gcpCredsFile").orNull
+  def downloadProp = providers.gradleProperty("enableDownloadPerformanceLooks").orNull
+  def shouldDownload = downloadProp != null && (downloadProp.isEmpty() || downloadProp.trim().equalsIgnoreCase("true"))
 
-  onlyIf { gcpCredsHost != null }
+  onlyIf { shouldDownload }
 
   doFirst {
     // The website container is started as the host uid, which has no
     // /etc/passwd entry. gcloud storage calls pwd.getpwuid and crashes,
-    // so the build publishes without the plots. Root is required only to
-    // add that uid. gcloud then runs as the repo owner.
+    // so the build would fail without the plots. Root is required only to
+    // add that uid and prepare ownership; gcloud then runs as the repo owner.
     commandLine 'docker', 'exec', '-u', '0',
       "${-> setupDockerContainer.containerId()}", '/bin/bash', '-lc',
       """
-      set -u
+      set -euo pipefail
 
       SRC="gs://public_looker_explores_us_a3853f40"
       OUT_DIR="${performanceLooksOutDir}"
+      PARENT_DIR="\$(dirname "\$OUT_DIR")"
       HOST_UID="\$(stat -c '%u' /opt/website)"
       HOST_GID="\$(stat -c '%g' /opt/website)"
 
@@ -173,20 +160,30 @@ task downloadPerformanceLooks(type: Exec) {
 
       export HOME=/tmp
       export CLOUDSDK_CONFIG=/tmp/gcloud
-      export GOOGLE_APPLICATION_CREDENTIALS="${gcpCredsInContainer}"
+      export CLOUDSDK_AUTH_DISABLE_CREDENTIALS=true
 
-      mkdir -p "\$OUT_DIR"
-      # mkdir above runs as root. The leaf directory must be writable by the host uid.
-      chown -R "\$HOST_UID:\$HOST_GID" "\$(dirname "\$OUT_DIR")"
+      mkdir -p "\$PARENT_DIR" "\$CLOUDSDK_CONFIG"
+      TMP_DIR="\$(mktemp -d "\${PARENT_DIR}/.looks.XXXXXX")"
+      trap 'rm -rf "\$TMP_DIR"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      chmod 755 "\$TMP_DIR"
+      # mkdir/mktemp above run as root; ensure the target, staging, and gcloud config dirs are writable by the host uid.
+      chown "\$HOST_UID:\$HOST_GID" "\$PARENT_DIR" "\$TMP_DIR"
+      chown -R "\$HOST_UID:\$HOST_GID" "\$CLOUDSDK_CONFIG"
 
-      echo "[performance_looks] Syncing looks..."
+      echo "[performance_looks] Downloading looks anonymously..."
 
-      if gosu "\$HOST_UID:\$HOST_GID" gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS" --no-user-output-enabled \
-        && gosu "\$HOST_UID:\$HOST_GID" gcloud storage rsync -r "\$SRC" "\$OUT_DIR"; then
+      # Use `cp -r` instead of `rsync -r`: anonymous `roles/storage.objectViewer`
+      # grants object list/get but not `storage.buckets.get` (required by `rsync`).
+      # Copy into a fresh directory so repeated runs do not nest subdirectories.
+      if gosu "\$HOST_UID:\$HOST_GID" gcloud storage cp -r "\${SRC}/*" "\${TMP_DIR}/"; then
+        rm -rf "\$OUT_DIR"
+        mv "\$TMP_DIR" "\$OUT_DIR"
         echo "[performance_looks] Download completed successfully"
       else
-        echo "[performance_looks][WARNING] Failed to sync looks from GCS"
-        echo "[performance_looks][WARNING] Website build will continue without updated images"
+        echo "[performance_looks][ERROR] Failed to download looks from GCS" >&2
+        exit 1
       fi
     """
   }
@@ -210,9 +207,9 @@ class BuildTaskConfiguration {
 def createBuildTask = {
   BuildTaskConfiguration config = it as BuildTaskConfiguration
   task "build${config.name}Website" (type:Exec) {
-    dependsOn setupDockerContainer
-    dependsOn downloadPerformanceLooks
-    finalizedBy stopAndRemoveDockerContainer
+    dependsOn 'setupDockerContainer'
+    dependsOn 'downloadPerformanceLooks'
+    finalizedBy 'stopAndRemoveDockerContainer'
 
     def configs = "$dockerSourceDir/site/config.toml"
     def baseUrlFlag = config.baseUrl ? "--baseURL /${config.baseUrl}" : ""

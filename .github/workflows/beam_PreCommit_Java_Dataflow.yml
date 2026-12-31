@@ -39,7 +39,6 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  actions: write
   pull-requests: write
   checks: write
   contents: read

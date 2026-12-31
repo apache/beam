@@ -26,10 +26,18 @@ logging:
 # Working users file
 users_file: ../iam/users.yml
 
+# Service accounts whose bindings are managed in dedicated Terraform files
+# (e.g., ../iam/runner_service_accounts.tf) rather than users.yml.
+excluded_users:
+  - beam-release-runner@apache-beam-testing.iam.gserviceaccount.com
+  - beam-test-runner@apache-beam-testing.iam.gserviceaccount.com
+  - beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com
+  - beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com
+
 # Action to perform when running the script
 # Options:
 #   - check: Check compliance and report issues (default)
 #   - announce: Create/update GitHub issue and send email if compliance violations are found
 #   - print: Print announcement details for testing purposes
 #   - generate: Generate new compliance file based on current IAM policy
-action: announce
+action: check
