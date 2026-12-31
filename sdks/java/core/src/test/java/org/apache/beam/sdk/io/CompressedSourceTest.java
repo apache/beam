@@ -34,12 +34,14 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.io.Files;
 import com.google.common.primitives.Bytes;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -260,6 +262,23 @@ public class CompressedSourceTest {
   public void testReadZip() throws Exception {
     byte[] input = generateInput(5000);
     runReadTest(input, Compression.ZIP);
+  }
+
+  /** Closing a channel returned by {@link Compression#ZIP} closes the underlying channel. */
+  @Test
+  public void testZipReadDecompressedCloseClosesUnderlyingChannel() throws Exception {
+    ByteArrayOutputStream zipped = new ByteArrayOutputStream();
+    try (ZipOutputStream zos = new ZipOutputStream(zipped)) {
+      zos.putNextEntry(new ZipEntry("entry"));
+      zos.write(generateInput(100));
+      zos.closeEntry();
+    }
+    ReadableByteChannel source =
+        Channels.newChannel(new ByteArrayInputStream(zipped.toByteArray()));
+
+    Compression.ZIP.readDecompressed(source).close();
+
+    assertFalse(source.isOpen());
   }
 
   /** Test reading nonempty input with deflate. */

@@ -326,5 +326,10 @@ public enum Compression {
       }
       return result;
     }
+
+    @Override
+    public void close() throws IOException {
+      zipInputStream.close();
+    }
   }
 }
