@@ -17,60 +17,79 @@
 
 # Create cloud build service account
 resource "google_service_account" "tourofbeam_deploy_sa" {
-  account_id   = var.tourofbeam_deploy_sa
-  description  = "The service account to be used by cloud build to deploy Tour of Beam backend"
+  account_id  = var.tourofbeam_deploy_sa
+  description = "The service account to be used by cloud build to deploy Tour of Beam backend"
 }
 
 resource "google_service_account" "tourofbeam_ci_sa" {
-  account_id   = var.tourofbeam_ci_sa
-  description  = "The service account to be used by cloud build to run CI checks for Tour of Beam backend"
+  account_id  = var.tourofbeam_ci_sa
+  description = "The service account to be used by cloud build to run CI checks for Tour of Beam backend"
 }
 
 resource "google_service_account" "tourofbeam_cd_sa" {
-  account_id   = var.tourofbeam_cd_sa
-  description  = "The service account to be used by cloud build to run CD checks for Tour of Beam backend"
+  account_id  = var.tourofbeam_cd_sa
+  description = "The service account to be used by cloud build to run CD checks for Tour of Beam backend"
+}
+
+module "sa_roles" {
+  source     = "../../../../infra/iam/sa_roles"
+  project_id = var.project_id
+
+  service_accounts = {
+    deploy = {
+      account_id = var.tourofbeam_deploy_sa
+      default_roles = [
+        "roles/cloudfunctions.admin",
+        "roles/container.clusterViewer",
+        "roles/datastore.indexAdmin",
+        "roles/datastore.user",
+        "roles/firebase.admin",
+        "roles/iam.serviceAccountCreator",
+        "roles/iam.serviceAccountUser",
+        "roles/logging.logWriter",
+        "roles/serviceusage.serviceUsageAdmin",
+        "roles/storage.admin",
+      ]
+    }
+    ci = {
+      account_id = var.tourofbeam_ci_sa
+      default_roles = [
+        "roles/secretmanager.secretAccessor",
+        "roles/storage.insightsCollectorService",
+        "roles/storage.objectAdmin",
+      ]
+    }
+    cd = {
+      account_id = var.tourofbeam_cd_sa
+      default_roles = [
+        "roles/datastore.user",
+        "roles/secretmanager.secretAccessor",
+        "roles/storage.insightsCollectorService",
+        "roles/storage.objectAdmin",
+      ]
+    }
+  }
 }
 
 # Assign IAM roles to cloud build service account
 resource "google_project_iam_member" "tourofbeam_backend_deployer_roles" {
-  for_each = toset([
-    "roles/datastore.indexAdmin",
-    "roles/datastore.user",
-    "roles/iam.serviceAccountCreator",
-    "roles/iam.serviceAccountUser",
-    "roles/serviceusage.serviceUsageAdmin",
-    "roles/storage.admin",
-    "roles/firebase.admin",
-    "roles/container.clusterViewer",
-    "roles/logging.logWriter",
-    "roles/cloudfunctions.admin"
-  ])
-  role    = each.key
-  member  = "serviceAccount:${google_service_account.tourofbeam_deploy_sa.email}"
-  project = var.project_id
+  for_each = module.sa_roles.roles["deploy"]
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.tourofbeam_deploy_sa.email}"
+  project  = var.project_id
 }
 
 resource "google_project_iam_member" "tourofbeam_ci_sa_roles" {
-  for_each = toset([
-    "roles/secretmanager.secretAccessor",
-    "roles/storage.insightsCollectorService",
-    "roles/storage.objectAdmin"
-  ])
-  role    = each.key
-  member  = "serviceAccount:${google_service_account.tourofbeam_ci_sa.email}"
-  project = var.project_id
+  for_each = module.sa_roles.roles["ci"]
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.tourofbeam_ci_sa.email}"
+  project  = var.project_id
 }
 
 resource "google_project_iam_member" "tourofbeam_cd_sa_roles" {
-  for_each = toset([
-    "roles/datastore.user",
-    "roles/storage.objectAdmin",
-    "roles/secretmanager.secretAccessor",
-    "roles/storage.insightsCollectorService"
-
-  ])
-  role    = each.key
-  member  = "serviceAccount:${google_service_account.tourofbeam_cd_sa.email}"
-  project = var.project_id
+  for_each = module.sa_roles.roles["cd"]
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.tourofbeam_cd_sa.email}"
+  project  = var.project_id
 }
 
