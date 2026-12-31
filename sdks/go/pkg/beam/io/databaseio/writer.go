@@ -92,6 +92,12 @@ func newWriter(driver string, batchSize int, table string, columns []string) (*w
 	if len(columns) == 0 {
 		return nil, errors.New("columns were empty")
 	}
+	if err := validateIdentifier(table); err != nil {
+		return nil, err
+	}
+	if err := validateIdentifiers(columns); err != nil {
+		return nil, err
+	}
 	return &writer{
 		batchSize:              batchSize,
 		columnCount:            len(columns),
