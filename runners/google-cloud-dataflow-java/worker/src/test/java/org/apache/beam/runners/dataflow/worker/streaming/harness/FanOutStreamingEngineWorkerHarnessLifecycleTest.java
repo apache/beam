@@ -128,7 +128,7 @@ public class FanOutStreamingEngineWorkerHarnessLifecycleTest {
     harness =
         FanOutStreamingEngineWorkerHarness.forTesting(
             JOB_HEADER,
-            GetWorkBudget.builder().setItems(10).setBytes(100).build(),
+            () -> GetWorkBudget.builder().setItems(10).setBytes(100).build(),
             mockStreamFactory,
             noOpScheduler,
             mockStubFactory,

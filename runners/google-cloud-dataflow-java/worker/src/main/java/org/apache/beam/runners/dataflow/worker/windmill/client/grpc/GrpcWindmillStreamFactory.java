@@ -97,6 +97,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
   // newer ComputationHeartbeatRequests.
   private final boolean sendKeyedGetDataRequests;
   private final boolean requestBatchedGetWorkResponse;
+  private final boolean autoExtendDirectGetWorkBudgetOnReceive;
   private final Consumer<List<ComputationHeartbeatResponse>> processHeartbeatResponses;
   private final java.time.Duration directStreamingRpcPhysicalStreamHalfCloseAfter;
   private final Supplier<ScheduledExecutorService> executorServiceSupplier;
@@ -109,6 +110,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
       int windmillMessagesBetweenIsReadyChecks,
       boolean sendKeyedGetDataRequests,
       boolean requestBatchedGetWorkResponse,
+      boolean autoExtendDirectGetWorkBudgetOnReceive,
       Consumer<List<ComputationHeartbeatResponse>> processHeartbeatResponses,
       Supplier<Duration> maxBackOffSupplier,
       java.time.Duration directStreamingRpcPhysicalStreamHalfCloseAfter,
@@ -129,6 +131,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
     this.streamRegistry = ConcurrentHashMap.newKeySet();
     this.sendKeyedGetDataRequests = sendKeyedGetDataRequests;
     this.requestBatchedGetWorkResponse = requestBatchedGetWorkResponse;
+    this.autoExtendDirectGetWorkBudgetOnReceive = autoExtendDirectGetWorkBudgetOnReceive;
     this.processHeartbeatResponses = processHeartbeatResponses;
     this.streamIdGenerator = new AtomicLong();
     this.directStreamingRpcPhysicalStreamHalfCloseAfter =
@@ -147,6 +150,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
       int windmillMessagesBetweenIsReadyChecks,
       boolean sendKeyedGetDataRequests,
       boolean requestBatchedGetWorkResponse,
+      boolean autoExtendDirectGetWorkBudgetOnReceive,
       Consumer<List<ComputationHeartbeatResponse>> processHeartbeatResponses,
       Supplier<Duration> maxBackOffSupplier,
       int healthCheckIntervalMillis,
@@ -161,6 +165,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
             windmillMessagesBetweenIsReadyChecks,
             sendKeyedGetDataRequests,
             requestBatchedGetWorkResponse,
+            autoExtendDirectGetWorkBudgetOnReceive,
             processHeartbeatResponses,
             maxBackOffSupplier,
             directStreamingRpcPhysicalStreamHalfCloseAfter,
@@ -204,6 +209,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
         .setHealthCheckIntervalMillis(NO_HEALTH_CHECKS)
         .setSendKeyedGetDataRequests(true)
         .setRequestBatchedGetWorkResponse(false)
+        .setAutoExtendDirectGetWorkBudgetOnReceive(true)
         .setProcessHeartbeatResponses(ignored -> {})
         .setDirectStreamingRpcPhysicalStreamHalfCloseAfter(
             DEFAULT_DIRECT_STREAMING_RPC_PHYSICAL_STREAM_HALF_CLOSE_AFTER)
@@ -300,6 +306,7 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
         streamRegistry,
         logEveryNStreamFailures,
         requestBatchedGetWorkResponse,
+        autoExtendDirectGetWorkBudgetOnReceive,
         heartbeatSender,
         getDataClient,
         workCommitter,
@@ -396,6 +403,11 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
         DEFAULT_STREAM_RPC_DEADLINE_SECONDS * 2, windmillMessagesBetweenIsReadyChecks);
   }
 
+  @VisibleForTesting
+  public boolean autoExtendDirectGetWorkBudgetOnReceive() {
+    return autoExtendDirectGetWorkBudgetOnReceive;
+  }
+
   @Override
   public void appendSummaryHtml(PrintWriter writer) {
     writer.write("Active Streams:<br>");
@@ -433,6 +445,8 @@ public class GrpcWindmillStreamFactory implements StatusDataProvider {
     Builder setHealthCheckIntervalMillis(int healthCheckIntervalMillis);
 
     Builder setRequestBatchedGetWorkResponse(boolean enabled);
+
+    Builder setAutoExtendDirectGetWorkBudgetOnReceive(boolean enabled);
 
     Builder setDirectStreamingRpcPhysicalStreamHalfCloseAfter(java.time.Duration timeout);
 

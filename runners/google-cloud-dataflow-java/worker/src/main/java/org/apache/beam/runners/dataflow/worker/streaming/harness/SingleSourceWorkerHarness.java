@@ -147,6 +147,11 @@ public final class SingleSourceWorkerHarness implements StreamingWorkerHarness {
     }
   }
 
+  @Override
+  public void refreshBudget() {
+    // GetWork budgeting only applies to Direct Path streams.
+  }
+
   private void streamingEngineDispatchLoop(
       Function<WorkItemReceiver, WindmillStream.GetWorkStream> getWorkStreamFactory) {
     while (isRunning.get()) {

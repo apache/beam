@@ -88,6 +88,7 @@ final class GrpcDirectGetWorkStream
   private final AtomicReference<StreamingGetWorkRequest> lastRequest;
 
   private final boolean requestBatchedGetWorkResponse;
+  private final boolean autoExtendOnReceive;
 
   private GrpcDirectGetWorkStream(
       String backendWorkerToken,
@@ -101,6 +102,7 @@ final class GrpcDirectGetWorkStream
       Set<AbstractWindmillStream<?, ?>> streamRegistry,
       int logEveryNStreamFailures,
       boolean requestBatchedGetWorkResponse,
+      boolean autoExtendOnReceive,
       HeartbeatSender heartbeatSender,
       GetDataClient getDataClient,
       WorkCommitter workCommitter,
@@ -130,6 +132,7 @@ final class GrpcDirectGetWorkStream
                 .setBytes(requestHeader.getMaxBytes())
                 .build());
     this.requestBatchedGetWorkResponse = requestBatchedGetWorkResponse;
+    this.autoExtendOnReceive = autoExtendOnReceive;
   }
 
   static GrpcDirectGetWorkStream create(
@@ -144,6 +147,7 @@ final class GrpcDirectGetWorkStream
       Set<AbstractWindmillStream<?, ?>> streamRegistry,
       int logEveryNStreamFailures,
       boolean requestBatchedGetWorkResponse,
+      boolean autoExtendOnReceive,
       HeartbeatSender heartbeatSender,
       GetDataClient getDataClient,
       WorkCommitter workCommitter,
@@ -159,6 +163,7 @@ final class GrpcDirectGetWorkStream
         streamRegistry,
         logEveryNStreamFailures,
         requestBatchedGetWorkResponse,
+        autoExtendOnReceive,
         heartbeatSender,
         getDataClient,
         workCommitter,
@@ -239,10 +244,15 @@ final class GrpcDirectGetWorkStream
         totalBytesReceived += item.bufferedSize();
         consumeAssembledWorkItem(item);
       }
-      GetWorkBudget extension =
-          budgetTracker.recordReceivedAndComputeExtension(
-              assembledWorkItems.size(), totalBytesReceived, this);
-      maybeSendRequestExtension(this, extension);
+      if (autoExtendOnReceive) {
+        GetWorkBudget extension =
+            budgetTracker.recordReceivedAndComputeExtension(
+                assembledWorkItems.size(), totalBytesReceived, this);
+        maybeSendRequestExtension(this, extension);
+      } else {
+        // Budget refreshes are driven externally through setBudget().
+        budgetTracker.recordBudgetReceived(assembledWorkItems.size(), totalBytesReceived, this);
+      }
     }
 
     @Override
@@ -418,6 +428,16 @@ final class GrpcDirectGetWorkStream
       return computeAndRecordBudgetExtension();
     }
 
+    /** Records received work without computing an extension. */
+    @SuppressWarnings("ReferenceEquality")
+    private synchronized void recordBudgetReceived(
+        long receivedItems, long receivedBytes, DirectGetWorkPhysicalStreamHandler responseStream) {
+      if (responseStream != activeStream) {
+        return;
+      }
+      recordBudgetReceived(receivedItems, receivedBytes);
+    }
+
     private synchronized void recordBudgetReceived(long receivedItems, long receivedBytes) {
       itemsReceived += receivedItems;
       bytesReceived += receivedBytes;
@@ -442,15 +462,26 @@ final class GrpcDirectGetWorkStream
         return GetWorkBudget.noBudget();
       }
 
-      // Don't send negative budget extensions.
-      long requestBytes = Math.max(0, maxGetWorkBudget.bytes() - inFlightBytes);
-      long requestItems = Math.max(0, maxGetWorkBudget.items() - inFlightItems);
+      long requestItems = topUp(maxGetWorkBudget.items(), inFlightItems);
+      long requestBytes = topUp(maxGetWorkBudget.bytes(), inFlightBytes);
       GetWorkBudget extension =
           GetWorkBudget.builder().setItems(requestItems).setBytes(requestBytes).build();
       // Record synchronously before returning so queued sends cannot cause duplicate extensions.
+      // Plain (wrapping) addition keeps requested - received exact even past Long.MAX_VALUE.
       itemsRequested += extension.items();
       bytesRequested += extension.bytes();
       return extension;
+    }
+
+    /**
+     * Returns the extension that tops the server back up to {@code max}, or 0 if in-flight already
+     * covers it. Windmill's remaining budget is signed (an oversized item overdraws it), so the
+     * extension subtracts the signed in-flight value to repay any overdraft.
+     */
+    private static long topUp(long max, long signedInFlight) {
+      return max > Math.max(0, signedInFlight)
+          ? LongMath.saturatedSubtract(max, signedInFlight)
+          : 0;
     }
 
     private synchronized GetWorkBudget inFlightBudget() {
