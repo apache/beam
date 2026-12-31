@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.iceberg.cdc.sink;
 
 import static com.google.common.base.MoreObjects.firstNonNull;
+import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
@@ -29,12 +30,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.IdempotentCommits;
 import org.apache.beam.sdk.io.iceberg.SerializableDataFile;
 import org.apache.beam.sdk.io.iceberg.SerializableDeleteFile;
 import org.apache.beam.sdk.io.iceberg.SnapshotInfo;
@@ -241,15 +244,18 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     List<WindowedCommit> all = Lists.newArrayList(pending.read());
     all.sort(Comparator.comparingLong(WindowedCommit::getWindowEndMs));
 
-    long committedMaxSeq = firstNonNull(lastMaxSeq.read(), Long.MIN_VALUE);
     // One table load + ancestry scan per fire
     Table table = TableCache.getRefreshed(catalogConfig, dest);
 
-    long tableTokenMs = token.recoverFrom(table, dest).committedThroughMs;
-    checkRecoveredTokenNotBatchEnd(dest, tableTokenMs);
+    CommitToken.Recovered tableRecovered = token.recoverFrom(table, dest);
+    checkRecoveredTokenNotBatchEnd(dest, tableRecovered.committedThroughMs);
 
     long lastCommittedMs =
-        Math.max(firstNonNull(lastCommittedEndMs.read(), Long.MIN_VALUE), tableTokenMs);
+        Math.max(
+            firstNonNull(lastCommittedEndMs.read(), Long.MIN_VALUE),
+            tableRecovered.committedThroughMs);
+    long committedMaxSeq =
+        Math.max(firstNonNull(lastMaxSeq.read(), Long.MIN_VALUE), tableRecovered.maxCommittedSeq);
 
     // Ascending triage:
     // 1. already-committed ends skip loudly
@@ -283,9 +289,15 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     // the new run re-pin onto the current live spec.
     @Nullable Integer currentSpecId = runId.equals(pinnedRunId.read()) ? pinnedSpecId.read() : null;
     for (WindowedCommit wc : committable) {
-      CommitSummary summary;
+      if (wc.getWindowEndMs() <= lastCommittedMs) {
+        skipAlreadyCommitted(dest, wc, lastCommittedMs);
+        skipDuplicatesForWindow(dest, duplicates, wc.getWindowEndMs(), lastCommittedMs);
+        continue;
+      }
+
+      WindowCommitResult outcome;
       try {
-        summary = commitOneWindow(table, wc, currentSpecId);
+        outcome = commitOneWindow(table, wc, currentSpecId);
       } catch (RuntimeException e) {
         // Later windows must not commit past a failed one.
         // Count and rethrow before any state write, so the retry re-fires with the pending bag.
@@ -293,6 +305,17 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
         throw commitFailure(dest, wc, all, lastCommittedMs, e);
       }
 
+      if (outcome.concurrent != null) {
+        // Another worker committed this window (or a later one) after our initial refresh.
+        checkRecoveredTokenNotBatchEnd(dest, outcome.concurrent.committedThroughMs);
+        lastCommittedMs = Math.max(lastCommittedMs, outcome.concurrent.committedThroughMs);
+        committedMaxSeq = Math.max(committedMaxSeq, outcome.concurrent.maxCommittedSeq);
+        skipAlreadyCommitted(dest, wc, lastCommittedMs);
+        skipDuplicatesForWindow(dest, duplicates, wc.getWindowEndMs(), lastCommittedMs);
+        continue;
+      }
+
+      CommitSummary summary = checkStateNotNull(outcome.summary);
       currentSpecId =
           rePinAndWarnOnMismatch(dest, wc, summary, currentSpecId, pinnedSpecId, pinnedRunId);
 
@@ -326,9 +349,12 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
   }
 
   /**
-   * Commits one window's merged files as a single Iceberg snapshot and returns its volume summary.
+   * Commits one window's files as a single Iceberg snapshot. If another worker already advanced the
+   * table's token to or past this window's end, returns a skipped outcome carrying that newer
+   * token.
    */
-  private CommitSummary commitOneWindow(Table table, WindowedCommit wc, @Nullable Integer pin) {
+  private WindowCommitResult commitOneWindow(
+      Table table, WindowedCommit wc, @Nullable Integer pin) {
     WindowFiles files = reconstructFiles(table, wc);
     CommitSummary summary = CommitSummary.of(files.dataFiles, files.deleteFiles);
     // The spec id to stamp this commit with.
@@ -336,9 +362,22 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     // the commit.
     @Nullable Integer stampSpecId = pin != null ? pin : summary.firstSpecId;
     long commitStart = clock.getAsLong();
-    applyCommit(table, wc.getWindowEndMs(), files, stampSpecId);
+    CommitToken.@Nullable Recovered concurrent =
+        applyCommit(table, wc.getWindowEndMs(), files, stampSpecId);
+    if (concurrent != null) {
+      return WindowCommitResult.skipped(concurrent);
+    }
     metrics.commitDurationMs.update(clock.getAsLong() - commitStart);
-    return summary;
+    return WindowCommitResult.committed(summary);
+  }
+
+  private void skipDuplicatesForWindow(
+      String dest, List<WindowedCommit> duplicates, long windowEndMs, long committed) {
+    for (WindowedCommit dup : duplicates) {
+      if (dup.getWindowEndMs() == windowEndMs) {
+        skipAlreadyCommitted(dest, dup, committed);
+      }
+    }
   }
 
   /**
@@ -443,11 +482,13 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
   }
 
   /**
-   * Builds and commits one window's Iceberg operation: {@link AppendFiles} when the window has no
-   * delete files, else {@link RowDelta}. Windows commit in strict ascending order, so this window's
-   * equality deletes apply to all lower-sequence-number data.
+   * Commits one window's Iceberg operation ({@link AppendFiles} if there are no deletes, else
+   * {@link RowDelta}). Checks refreshed snapshot ancestry inside Iceberg's commit loop so a
+   * concurrent retry cannot commit the same window twice or put old deletes ahead of newer data.
+   *
+   * @return {@code null} if the commit landed, or the concurrent token that rejected it.
    */
-  private void applyCommit(
+  private CommitToken.@Nullable Recovered applyCommit(
       Table table, long windowEndMs, WindowFiles files, @Nullable Integer stampSpecId) {
     Runnable hook = CommitDeltas.preCommitHookForTest;
     if (hook != null) {
@@ -469,7 +510,19 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
     token.writeTo(op, windowEndMs, files.maxSequenceNumber, stampSpecId);
     // Parallelize manifest scanning on Iceberg's process-global worker pool.
     op.scanManifestsWith(ThreadPools.getWorkerPool());
-    op.commit();
+    AtomicReference<CommitToken.@Nullable Recovered> concurrent = new AtomicReference<>();
+    boolean committed =
+        IdempotentCommits.commitValidated(
+            op,
+            ancestors -> {
+              CommitToken.Recovered latest = token.latestToken(ancestors);
+              if (windowEndMs <= latest.committedThroughMs) {
+                concurrent.set(latest);
+                return false;
+              }
+              return true;
+            });
+    return committed ? null : checkStateNotNull(concurrent.get());
   }
 
   /** Records a successful commit's volume/latency/liveness metrics, from data already in hand. */
@@ -642,16 +695,27 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
         return; // a real commit is imminent; the token will refresh naturally
       }
 
+      long nowMs = clock.getAsLong();
       Table table = TableCache.getRefreshed(catalogConfig, dest);
-      if (!token.shouldHeartbeat(table, heartbeatMillis, clock.getAsLong())) {
+      if (!token.shouldHeartbeat(table, lastCommitted, heartbeatMillis, nowMs)) {
         return;
+      }
+      Runnable hook = CommitDeltas.preHeartbeatCommitHookForTest;
+      if (hook != null) {
+        hook.run();
       }
       AppendFiles append = table.newAppend(); // empty append: a token refresh, no new files
       snapshotProperties.forEach(append::set);
       @Nullable Integer pin = runId.equals(pinnedRunId.read()) ? pinnedSpecId.read() : null;
       long maxCommittedSeq = firstNonNull(lastMaxSeq.read(), Long.MIN_VALUE);
       token.writeHeartbeatTo(append, lastCommitted, maxCommittedSeq, pin);
-      append.commit();
+      boolean committed =
+          IdempotentCommits.commitValidated(
+              append,
+              ancestors -> token.shouldHeartbeat(ancestors, lastCommitted, heartbeatMillis, nowMs));
+      if (!committed) {
+        return;
+      }
 
       metrics.heartbeatCommits.inc();
       LOG.info(
@@ -726,6 +790,26 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
       sb.append(" (… ").append(paths.size() - SKIP_PATHS_LOGGED).append(" more)");
     }
     return sb.toString();
+  }
+
+  /** Result of attempting to commit one window: either committed or skipped concurrently. */
+  private static final class WindowCommitResult {
+    final @Nullable CommitSummary summary;
+    final CommitToken.@Nullable Recovered concurrent;
+
+    private WindowCommitResult(
+        @Nullable CommitSummary summary, CommitToken.@Nullable Recovered concurrent) {
+      this.summary = summary;
+      this.concurrent = concurrent;
+    }
+
+    static WindowCommitResult committed(CommitSummary summary) {
+      return new WindowCommitResult(summary, null);
+    }
+
+    static WindowCommitResult skipped(CommitToken.Recovered concurrent) {
+      return new WindowCommitResult(null, concurrent);
+    }
   }
 
   /** One window's reconstructed files plus the max source sequence they cover. */

@@ -55,6 +55,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
+import org.apache.beam.sdk.coders.IterableCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.iceberg.SchemaEvolutionConfig.UnverifiableFileHandling;
@@ -74,6 +76,7 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.Window;
+import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.PCollectionTuple;
@@ -87,7 +90,10 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Files;
+import org.apache.iceberg.GenericManifestFile;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestWriter;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionData;
@@ -105,6 +111,7 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
@@ -2621,5 +2628,117 @@ public class AddFilesTest {
     PipelineResult result = pipeline.run();
     result.waitUntilFinish();
     assertEquals(0, counted(result, AddFiles.UNCHECKED_FORMAT_COUNTER));
+  }
+
+  private ManifestFile writeManifestForCommit(Table table, String fileName, Record... records)
+      throws IOException {
+    String path = root + fileName;
+    DataWriter<Record> writer = createWriter(path, null);
+    for (Record record : records) {
+      writer.write(record);
+    }
+    writer.close();
+    DataFile dataFile = writer.toDataFile();
+
+    String manifestPath = table.location() + "/metadata/test-" + fileName + "-m0.avro";
+    ManifestFile manifest;
+    try (ManifestWriter<DataFile> manifestWriter =
+        ManifestFiles.write(
+            1,
+            table.spec(),
+            EncryptingFileIO.combine(table.io(), table.encryption())
+                .newEncryptingOutputFile(manifestPath),
+            null)) {
+      manifestWriter.add(dataFile);
+      manifestWriter.close();
+      manifest = manifestWriter.toManifestFile();
+      // Match CreateManifests: dummy -1L snapshot ID before commit.
+      ((GenericManifestFile) manifest).set(6, -1L);
+    }
+    return manifest;
+  }
+
+  private void runCommitManifests(byte[] encodedManifest, long expectedSnapshotCount) {
+    KvCoder<String, Iterable<byte[]>> batchCoder =
+        KvCoder.of(StringUtf8Coder.of(), IterableCoder.of(ByteArrayCoder.of()));
+    Pipeline p = Pipeline.create();
+    PCollection<Row> snapshots =
+        p.apply(
+                Create.of(
+                        KV.of(
+                            tableId.toString(),
+                            (Iterable<byte[]>) Collections.singletonList(encodedManifest)))
+                    .withCoder(batchCoder))
+            .apply(ParDo.of(new AddFiles.CommitManifestFilesDoFn(catalogConfig)))
+            .setRowSchema(SnapshotInfo.getSchema());
+    if (expectedSnapshotCount == 0) {
+      PAssert.that(snapshots).empty();
+    } else {
+      PAssert.thatSingleton(snapshots.apply(Count.globally())).isEqualTo(expectedSnapshotCount);
+    }
+    p.run().waitUntilFinish();
+  }
+
+  /**
+   * Retrying a table's very first batch (empty state) or retrying after another commit lands must
+   * skip the duplicate and emit no snapshot row.
+   */
+  @Test
+  public void testCommitManifestFilesFirstBatchAndInterveningCommitRetriesAreSkipped()
+      throws Exception {
+    Table table = catalog.createTable(tableId, icebergSchema, PartitionSpec.unpartitioned());
+    ManifestFile manifest1 =
+        writeManifestForCommit(table, "batch1.parquet", record(1, "Alice", 30));
+    ManifestFile manifest2 = writeManifestForCommit(table, "batch2.parquet", record(2, "Bob", 25));
+    byte[] encoded1 = ManifestFiles.encode(manifest1);
+
+    // 1. First run commits batch 1.
+    runCommitManifests(encoded1, 1);
+
+    // 2. Fresh run retries batch 1 with empty state (no prior state persisted).
+    runCommitManifests(encoded1, 0);
+
+    table.refresh();
+    assertEquals(1, Iterables.size(table.snapshots()));
+
+    // 3. Another commit lands so batch 1 is no longer the latest snapshot.
+    table.newFastAppend().appendManifest(manifest2).commit();
+    table.refresh();
+    assertEquals(2, Iterables.size(table.snapshots()));
+
+    // 4. Retrying batch 1 again must still skip across ancestry.
+    runCommitManifests(encoded1, 0);
+
+    table.refresh();
+    assertEquals(2, Iterables.size(table.snapshots()));
+    List<Record> rows = Lists.newArrayList(IcebergGenerics.read(table).build());
+    assertEquals(2, rows.size());
+  }
+
+  /**
+   * Two workers holding stale table metadata must not both commit the same manifests, and aborting
+   * the loser must leave the winning manifest intact.
+   */
+  @Test
+  public void testCommitManifestFilesConcurrentStaleMetadataDuplicateIsSkipped() throws Exception {
+    Table workerA = catalog.createTable(tableId, icebergSchema, PartitionSpec.unpartitioned());
+    Table workerB = catalog.loadTable(tableId); // stale handle before Worker A commits
+
+    ManifestFile manifest = writeManifestForCommit(workerA, "race.parquet", record(1, "Alice", 30));
+    List<ManifestFile> manifests = Collections.singletonList(manifest);
+    String commitId =
+        IdempotentCommits.commitIdForPaths(Collections.singletonList(manifest.path()));
+
+    assertTrue(AddFiles.CommitManifestFilesDoFn.commitManifests(workerA, manifests, commitId));
+    assertFalse(AddFiles.CommitManifestFilesDoFn.commitManifests(workerB, manifests, commitId));
+
+    Table verified = catalog.loadTable(tableId);
+    assertEquals(1, Iterables.size(verified.snapshots()));
+    assertEquals(
+        commitId,
+        verified.currentSnapshot().summary().get(AddFiles.CommitManifestFilesDoFn.COMMIT_ID_KEY));
+    List<Record> rows = Lists.newArrayList(IcebergGenerics.read(verified).build());
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).getField("id"));
   }
 }
