@@ -2752,20 +2752,20 @@ class _SubprocessDoFn(DoFn):
       wait = _SUBPROCESS_LOG_POLL_INTERVAL_SECS
       if deadline is not None:
         wait = max(0, min(wait, deadline - time.monotonic()))
-      try:
-        result = future.result(wait)
-      except TimeoutError:
-        if future.done() or (deadline is not None and
-                             time.monotonic() >= deadline):
+      done, _ = concurrent.futures.wait([future], timeout=wait)
+      if done:
+        try:
+          result = future.result()
+        except BaseException:
+          self._forward_logs()
           raise
-        continue
-      except BaseException:
+        # Records are written synchronously in the subprocess, so all logs
+        # emitted by this call are available by the time its result is.
         self._forward_logs()
-        raise
-      # Records are written synchronously in the subprocess, so all logs
-      # emitted by this call are available by the time its result is.
-      self._forward_logs()
-      return result
+        return result
+      if deadline is not None and time.monotonic() >= deadline:
+        self._forward_logs()
+        raise TimeoutError()
 
   def _forward_logs(self):
     log_queue = getattr(self, '_log_queue', None)
