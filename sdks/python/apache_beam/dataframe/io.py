@@ -788,7 +788,7 @@ def _partition_file_naming(root, shard_naming):
     filename = filename.lstrip('/')
     if filename.startswith(destination + '/'):
       filename = filename[len(destination) + 1:].lstrip('/')
-    elif filename.startswith(destination + '-') and '/' in destination:
+    elif filename.startswith(destination) and '/' in destination:
       # destination_prefix_naming embeds the destination in the shard filename.
       filename = filename[len(destination.rsplit('/', 1)[0]) + 1:]
     relative_path = destination + '/' + filename
