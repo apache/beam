@@ -356,7 +356,8 @@ def _apply_flex_http_options(
 
 def _is_vertex_single_content_model(model_name: str) -> bool:
   """Matches google.genai's t_is_vertex_embed_content_model rule."""
-  return (('gemini' in model_name and model_name != 'gemini-embedding-001') or
+  base_name = model_name.rsplit('/', 1)[-1]
+  return (('gemini' in base_name and base_name != 'gemini-embedding-001') or
           'maas' in model_name)
 
 
@@ -420,8 +421,13 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
     self.mime_type = mime_type
     self.auto_truncate = auto_truncate
     self.min_batch_size = min_batch_size
+    default_batch_size = (
+        1 if (
+            project is not None and location is not None and
+            _is_vertex_single_content_model(model_name)) else
+        _DEFAULT_BATCH_SIZE)
     self.max_batch_size = (
-        max(_DEFAULT_BATCH_SIZE, min_batch_size or 0)
+        max(default_batch_size, min_batch_size or 0)
         if max_batch_size is None else max_batch_size)
 
   def create_client(self) -> Any:
@@ -453,8 +459,10 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
     return genai.Client(**client_kwargs)
 
   def _build_embed_config(
-      self, types: ModuleType,
-      inference_args: Optional[dict[str, Any]]) -> Optional[Any]:
+      self,
+      types: ModuleType,
+      inference_args: Optional[dict[str, Any]],
+      is_developer_api: Optional[bool] = None) -> Optional[Any]:
     config_kwargs: dict[str, Any] = {}
     if self.task_type is not None:
       config_kwargs['task_type'] = self.task_type
@@ -484,10 +492,11 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
       config_kwargs.update(
           _canonicalize_keys(extra, _EMBED_CONFIG_CAMEL_TO_SNAKE))
 
+    if is_developer_api is None:
+      is_developer_api = (
+          self.api_key is not None or self.api_key_secret is not None)
     _validate_embed_option_values(
-        config_kwargs,
-        is_developer_api=(
-            self.api_key is not None or self.api_key_secret is not None))
+        config_kwargs, is_developer_api=is_developer_api)
 
     if isinstance(config_kwargs.get('http_options'), dict):
       canonical_http = _canonicalize_keys(
@@ -545,37 +554,43 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
             f'index {idx}.')
 
     _, _, types = _import_genai()
-    config = self._build_embed_config(types, inference_args)
-
     is_explicit_vertex = self.project is not None and self.location is not None
     client_vertexai = getattr(
         getattr(model, '_api_client', None), 'vertexai', None)
     is_vertex = (
         client_vertexai
         if isinstance(client_vertexai, bool) else is_explicit_vertex)
-    step = (
-        1 if is_vertex and _is_vertex_single_content_model(self.model_name) else
-        self.max_batch_size)
+    is_developer_api = ((not is_vertex)
+                        if isinstance(client_vertexai, bool) else None)
+    config = self._build_embed_config(
+        types, inference_args, is_developer_api=is_developer_api)
+
+    single_content = is_vertex and _is_vertex_single_content_model(
+        self.model_name)
     wrap_nested = (not is_vertex and 'gemini-embedding-2' in self.model_name)
 
     result = []
-    for i in range(0, len(batch), step):
+    i = 0
+    while i < len(batch):
+      step = 1 if single_content else self.max_batch_size
       sub_batch = list(batch[i:i + step])
       contents: Any = ([[s] for s in sub_batch] if wrap_nested else sub_batch)
       try:
         result.extend(
             self._call_embed_content(model, contents, config, len(sub_batch)))
       except ValueError as err:
-        # Vertex :embedContent-only models (reached via GOOGLE_GENAI_USE_VERTEXAI
+        # Vertex :embedContent-only models (via GOOGLE_GENAI_USE_VERTEXAI
         # env fallback) reject multi-element requests with a single-content
-        # ValueError; fall back cleanly to one request per item.
+        # ValueError; latch single-content mode and fall back cleanly.
         if (len(sub_batch) > 1 and
             'only supports one content at a time' in str(err)):
+          single_content = True
+          wrap_nested = False
           for text in sub_batch:
-            single: Any = [[text]] if wrap_nested else [text]
-            result.extend(self._call_embed_content(model, single, config, 1))
+            result.extend(self._call_embed_content(model, [text], config, 1))
         else:
           raise
+      i += len(sub_batch)
     return result
 
   def batch_elements_kwargs(self) -> dict[str, Any]:
@@ -592,7 +607,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
   def __init__(
       self,
       model_name: str,
-      columns: list[str],
+      columns: Sequence[str],
       api_key: Optional[str] = None,
       *,
       api_key_secret: Optional[Union[str, Secret]] = None,
@@ -650,8 +665,8 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         ``api_key_secret``).
       min_batch_size: Minimum number of input elements (dicts/rows) per batch.
       max_batch_size: Maximum number of input elements (dicts/rows) per batch
-        and maximum strings per API call (defaults to 20, or ``min_batch_size``
-        if larger).
+        and maximum strings per API call (defaults to 20, or 1 for explicit
+        Vertex AI single-content models, or ``min_batch_size`` if larger).
       env_vars: Environment variables set before creating the client on workers.
       rate_limiter: Optional Beam ``RateLimiter`` for distributed quota control.
       num_retries: Maximum retry attempts on retryable 408/429/5xx or HTTP
@@ -670,6 +685,8 @@ class GeminiTextEmbeddings(EmbeddingsManager):
           'columns must be a non-empty sequence of non-empty strings.')
     for col in columns:
       _validate_non_empty_str('columns entry', col)
+    if len(set(columns)) != len(columns):
+      raise ValueError('columns must not contain duplicate entries.')
     if 'type_adapter' in kwargs:
       raise TypeError(
           'type_adapter is not supported when columns is provided; use '

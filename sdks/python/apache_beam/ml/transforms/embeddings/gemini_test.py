@@ -49,10 +49,12 @@ from apache_beam.utils.secret import Secret
 # pylint: disable=ungrouped-imports
 try:
   import httpx
+except ImportError:
+  httpx = None  # type: ignore[assignment]
+try:
   from google.genai import errors as genai_errors
   from google.genai import types as genai_types
 except ImportError:
-  httpx = None  # type: ignore[assignment]
   genai_errors = None  # type: ignore[assignment]
   genai_types = None  # type: ignore[assignment]
 
@@ -426,6 +428,99 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
             'min_batch_size': 32, 'max_batch_size': 32
         })
 
+    # Explicit Vertex AI single-content models default to max_batch_size=1,
+    # while still honoring a larger min_batch_size or explicit max_batch_size.
+    handler_vertex_single = GeminiTextEmbeddings(
+        model_name='gemini-embedding-2-preview',
+        columns=['x'],
+        project='my-gcp-project',
+        location='us-central1').get_model_handler()
+    self.assertEqual(
+        handler_vertex_single.batch_elements_kwargs(), {'max_batch_size': 1})
+
+    handler_vertex_single_min = GeminiTextEmbeddings(
+        model_name='gemini-embedding-2-preview',
+        columns=['x'],
+        project='my-gcp-project',
+        location='us-central1',
+        min_batch_size=4).get_model_handler()
+    self.assertEqual(
+        handler_vertex_single_min.batch_elements_kwargs(), {
+            'min_batch_size': 4, 'max_batch_size': 4
+        })
+
+    handler_vertex_qualified_001 = GeminiTextEmbeddings(
+        model_name='publishers/google/models/gemini-embedding-001',
+        columns=['x'],
+        project='my-gcp-project',
+        location='us-central1').get_model_handler()
+    self.assertEqual(
+        handler_vertex_qualified_001.batch_elements_kwargs(),
+        {'max_batch_size': 20})
+
+  def test_duplicate_columns_rejected(self):
+    with self.assertRaisesRegex(ValueError, 'duplicate'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['text', 'text'],
+          api_key='k')
+
+  def test_is_vertex_single_content_model_qualified_names(self):
+    self.assertFalse(
+        gemini._is_vertex_single_content_model('gemini-embedding-001'))
+    self.assertFalse(
+        gemini._is_vertex_single_content_model('models/gemini-embedding-001'))
+    self.assertFalse(
+        gemini._is_vertex_single_content_model(
+            'publishers/google/models/gemini-embedding-001'))
+    self.assertFalse(
+        gemini._is_vertex_single_content_model(
+            'projects/my-gemini-proj/locations/us-central1/publishers/google/'
+            'models/text-embedding-005'))
+    self.assertTrue(
+        gemini._is_vertex_single_content_model(
+            'publishers/google/models/gemini-embedding-2-preview'))
+    self.assertTrue(
+        gemini._is_vertex_single_content_model(
+            'publishers/mistralai/models/embed-maas'))
+
+  def test_http_options_dict_conversion_non_flex_and_per_request(self):
+    handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-001',
+        api_key='k',
+        http_options={
+            'apiVersion': 'v1beta',
+            'timeout': 5000,
+        })
+    with _fake_genai_module() as (fake_genai, fake_types):
+      handler.create_client()
+      opts = fake_genai.Client.call_args.kwargs['http_options']
+      self.assertEqual(opts.api_version, 'v1beta')
+      self.assertEqual(opts.timeout, 5000)
+      self.assertEqual(
+          fake_types.HttpOptions.call_args.kwargs, {
+              'api_version': 'v1beta', 'timeout': 5000
+          })
+
+      cfg_snake = handler._build_embed_config(
+          fake_types, {'http_options': {
+              'apiVersion': 'v1', 'timeout': 2000
+          }})
+      self.assertEqual(cfg_snake.http_options.api_version, 'v1')
+      self.assertEqual(cfg_snake.http_options.timeout, 2000)
+      self.assertEqual(
+          fake_types.HttpOptions.call_args.kwargs, {
+              'api_version': 'v1', 'timeout': 2000
+          })
+
+      cfg_camel = handler._build_embed_config(
+          fake_types, {'httpOptions': {
+              'apiVersion': 'v1alpha'
+          }})
+      self.assertEqual(cfg_camel.http_options.api_version, 'v1alpha')
+      self.assertEqual(
+          fake_types.HttpOptions.call_args.kwargs, {'api_version': 'v1alpha'})
+
   def test_pickle_roundtrip_and_recursive_normalization(self):
     cfg = GeminiTextEmbeddings(
         model_name='gemini-embedding-001',
@@ -679,8 +774,8 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     self.assertEqual(seen_batches, [['a', 'bb'], ['ccc', 'dddd'], ['eeeee']])
     self.assertEqual(result, [[1.0], [2.0], [3.0], [4.0], [5.0]])
 
-    # Developer API gemini-embedding-2* wraps strings individually so google-genai
-    # does not merge them into a single multi-part Content.
+    # Developer API gemini-embedding-2* wraps strings individually so
+    # google-genai does not merge them into a single multi-part Content.
     dev_v2_handler = _GeminiTextEmbeddingHandler(
         model_name='gemini-embedding-2-preview', api_key='k', max_batch_size=3)
     dev_v2_client = mock.MagicMock()
@@ -713,9 +808,11 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     self.assertEqual(vertex_calls, [['ab'], ['cde']])
     self.assertEqual(vertex_res, [[2.0], [3.0]])
 
-    # Env fallback reaching a single-content Vertex model falls back cleanly.
+    # Env fallback reaching a single-content Vertex model latches single-content
+    # mode and sends un-nested [text] requests without retrying multi-item
+    # batches on subsequent sub-batches.
     env_v2_handler = _GeminiTextEmbeddingHandler(
-        model_name='gemini-embedding-2-preview', max_batch_size=4)
+        model_name='gemini-embedding-2-preview', max_batch_size=2)
     env_calls = []
 
     def fake_env_embed(*, model, contents, config=None):
@@ -724,14 +821,24 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
         raise ValueError(
             'The embedContent API for this model only supports one content at '
             'a time.')
-      return _make_embed_response([[float(len(contents[0][0]))]])
+      return _make_embed_response([[float(len(contents[0]))]])
 
     env_client = mock.MagicMock()
     env_client.models.embed_content.side_effect = fake_env_embed
     with _fake_genai_module():
-      env_res = env_v2_handler.request(['hi', 'four'], env_client)
-    self.assertEqual(env_res, [[2.0], [4.0]])
-    self.assertEqual(len(env_calls), 3)
+      env_res = env_v2_handler.request(['hi', 'four', 'six'], env_client)
+    self.assertEqual(env_res, [[2.0], [4.0], [3.0]])
+    self.assertEqual(env_calls, [[['hi'], ['four']], ['hi'], ['four'], ['six']])
+
+    # Env fallback with client._api_client.vertexai=False validates Vertex-only
+    # embed options before calling the API.
+    env_dev_handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-001', mime_type='text/plain')
+    env_dev_client = mock.MagicMock()
+    env_dev_client._api_client.vertexai = False
+    with _fake_genai_module():
+      with self.assertRaisesRegex(ValueError, 'mime_type'):
+        env_dev_handler.request(['hi'], env_dev_client)
 
     # Env fallback with live client reporting _api_client.vertexai=True uses
     # per-item step=1 proactively for MaaS / :embedContent models.
