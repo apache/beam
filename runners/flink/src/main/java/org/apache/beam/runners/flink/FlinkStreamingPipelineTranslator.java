@@ -341,9 +341,18 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
                 transform) {
       WriteFiles<UserT, DestinationT, OutputT> write = transform.getTransform();
       int parallelism = options.getParallelism();
+      Preconditions.checkArgument(
+          parallelism > 0,
+          "Parallelism of a job should be greater than 0. Currently set: %s",
+          parallelism);
       // Batch jobs default to maxParallelism = parallelism, see FlinkExecutionEnvironments.
       int maxParallelism =
           options.getMaxParallelism() > 0 ? options.getMaxParallelism() : parallelism;
+      Preconditions.checkArgument(
+          maxParallelism >= parallelism,
+          "Max parallelism (%s) must be greater than or equal to parallelism (%s)",
+          maxParallelism,
+          parallelism);
       return PTransformReplacement.of(
           PTransformReplacements.getSingletonMainInput(transform),
           write.withShardingFunction(

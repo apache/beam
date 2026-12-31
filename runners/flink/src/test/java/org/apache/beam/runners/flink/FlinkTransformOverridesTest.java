@@ -23,6 +23,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.Iterables;
 import java.io.File;
@@ -186,6 +187,24 @@ public class FlinkTransformOverridesTest {
 
     assertThat(
         overriddenWrite(options, w -> w.withNumShards(4)).getShardingFunction(), nullValue());
+  }
+
+  @Test
+  public void testBatchAutoBalanceValidatesParallelism() {
+    FlinkPipelineOptions invalidParallelism = batchOptions();
+    invalidParallelism.setRunner(FlinkRunner.class);
+    invalidParallelism.setParallelism(-1);
+    invalidParallelism.setMaxParallelism(4);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> overriddenWrite(invalidParallelism, w -> w.withNumShards(4)));
+
+    FlinkPipelineOptions maxLessThanParallelism = batchOptions();
+    maxLessThanParallelism.setParallelism(4);
+    maxLessThanParallelism.setMaxParallelism(2);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> overriddenWrite(maxLessThanParallelism, w -> w.withNumShards(4)));
   }
 
   @Test
