@@ -32,7 +32,9 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
+import org.apache.beam.sdk.coders.CoderRegistry;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.FileBasedSink;
@@ -56,6 +58,7 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.util.Preconditions;
@@ -301,6 +304,95 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
   }
 
   /**
+   * Spreads the shards of batch {@link WriteFiles} evenly among workers. Writes without an explicit
+   * number of shards are left alone, because they don't group elements into shards.
+   */
+  @VisibleForTesting
+  static class BatchShardedWriteFactory<UserT, DestinationT, OutputT>
+      implements PTransformOverrideFactory<
+          PCollection<UserT>,
+          WriteFilesResult<DestinationT>,
+          WriteFiles<UserT, DestinationT, OutputT>> {
+
+    static PTransformMatcher writeFilesNeedsOverrides() {
+      return application -> {
+        if (!(application.getTransform() instanceof WriteFiles)) {
+          return false;
+        }
+        WriteFiles<?, ?, ?> write = (WriteFiles<?, ?, ?>) application.getTransform();
+        return write.getShardingFunction() == null
+            && (write.getNumShardsProvider() != null || write.getComputeNumShards() != null);
+      };
+    }
+
+    private final FlinkPipelineOptions options;
+
+    BatchShardedWriteFactory(FlinkPipelineOptions options) {
+      this.options = options;
+    }
+
+    @Override
+    public PTransformReplacement<PCollection<UserT>, WriteFilesResult<DestinationT>>
+        getReplacementTransform(
+            AppliedPTransform<
+                    PCollection<UserT>,
+                    WriteFilesResult<DestinationT>,
+                    WriteFiles<UserT, DestinationT, OutputT>>
+                transform) {
+      WriteFiles<UserT, DestinationT, OutputT> write = transform.getTransform();
+      int parallelism = options.getParallelism();
+      Preconditions.checkArgument(
+          parallelism > 0,
+          "Parallelism of a job should be greater than 0. Currently set: %s",
+          parallelism);
+      // Batch jobs default to maxParallelism = parallelism, see FlinkExecutionEnvironments.
+      int maxParallelism =
+          options.getMaxParallelism() > 0 ? options.getMaxParallelism() : parallelism;
+      Preconditions.checkArgument(
+          maxParallelism >= parallelism,
+          "Max parallelism (%s) must be greater than or equal to parallelism (%s)",
+          maxParallelism,
+          parallelism);
+      return PTransformReplacement.of(
+          PTransformReplacements.getSingletonMainInput(transform),
+          write.withShardingFunction(
+              new BatchAutoBalancedShardKeyShardingFunction<>(
+                  parallelism,
+                  maxParallelism,
+                  getDestinationCoder(
+                      write.getSink().getDynamicDestinations(),
+                      transform.getPipeline().getCoderRegistry()))));
+    }
+
+    /** Falls back to the coder registry when the sink has no destination coder, as WriteFiles. */
+    private static <UserT, DestinationT, OutputT> Coder<DestinationT> getDestinationCoder(
+        FileBasedSink.DynamicDestinations<UserT, DestinationT, OutputT> destinations,
+        CoderRegistry registry) {
+      Coder<DestinationT> coder = destinations.getDestinationCoder();
+      if (coder != null) {
+        return coder;
+      }
+      try {
+        return registry.getCoder(
+            TypeDescriptors.extractFromTypeParameters(
+                destinations,
+                FileBasedSink.DynamicDestinations.class,
+                new TypeDescriptors.TypeVariableExtractor<
+                    FileBasedSink.DynamicDestinations<UserT, DestinationT, OutputT>,
+                    DestinationT>() {}));
+      } catch (CannotProvideCoderException e) {
+        throw new IllegalStateException("Failed to infer the destination coder", e);
+      }
+    }
+
+    @Override
+    public Map<PCollection<?>, ReplacementOutput> mapOutputs(
+        Map<TupleTag<?>, PCollection<?>> outputs, WriteFilesResult<DestinationT> newOutput) {
+      return ReplacementOutputs.tagged(outputs, newOutput);
+    }
+  }
+
+  /**
    * Flink assigns elements to parallel operators (workers) based their key group. Key group is
    * determined based on a Murmur hash of element's key. This will have skew distribution in case
    * when number of keys is not >> key groups, which is typical scenario when writing files, where
@@ -321,12 +413,12 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
     private final int maxParallelism;
     private final Coder<DestinationT> destinationCoder;
     private final ShardedKeyCoder<Integer> shardedKeyCoder = ShardedKeyCoder.of(VarIntCoder.of());
-    private transient Cache<Integer, Map<Integer, ShardedKey<Integer>>> cache;
+    private transient Cache<Long, Map<Integer, ShardedKey<Integer>>> cache;
 
     private int shardNumber = -1;
 
     @VisibleForTesting
-    Map<Integer, Map<Integer, ShardedKey<Integer>>> getCache() {
+    Map<Long, Map<Integer, ShardedKey<Integer>>> getCache() {
       return cache == null ? null : cache.asMap();
     }
 
@@ -374,11 +466,18 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
 
       // we need to ensure that keys are always stable no matter at which worker they
       // are created and what is an order of observed shard numbers
-      if (cache.getIfPresent(destinationKey) == null) {
-        cache.put(destinationKey, generateShardedKeys(destinationKey, shardCount));
+      long cacheKey = (((long) destinationKey) << 32) | (shardCount & 0xffffffffL);
+      Map<Integer, ShardedKey<Integer>> shardedKeys = cache.getIfPresent(cacheKey);
+      if (shardedKeys == null) {
+        shardedKeys = generateShardedKeys(destinationKey, shardCount);
+        cache.put(cacheKey, shardedKeys);
       }
 
-      return cache.getIfPresent(destinationKey).get(shardNumber);
+      return shardedKeys.get(shardNumber);
+    }
+
+    int getTargetPartition(int key, int shard, int shardCount, int parallelism) {
+      return shard % parallelism;
     }
 
     private Map<Integer, ShardedKey<Integer>> generateShardedKeys(int key, int shardCount) {
@@ -394,7 +493,7 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
                 "Failed to find sharded key in [ " + Integer.MAX_VALUE + " ] iterations");
           }
           ShardedKey<Integer> shk = ShardedKey.of(Objects.hash(key, salt), shard);
-          int targetPartition = shard % parallelism;
+          int targetPartition = getTargetPartition(key, shard, shardCount, parallelism);
 
           // create effective key in the same way Beam/Flink will do so we can see if it gets
           // allocated to the partition we want
@@ -412,6 +511,30 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
       }
 
       return shardedKeys;
+    }
+  }
+
+  /**
+   * Spreads workers with an extra shard over the whole parallelism range, rotated per destination
+   * so dynamic-destination writes also use all workers. Flink places neighbouring subtasks on the
+   * same TaskManager, so giving the extra shards to the first subtasks would overload some
+   * TaskManagers.
+   *
+   * <p>Only used in batch, because different shard keys would break restoring streaming state.
+   */
+  @VisibleForTesting
+  static class BatchAutoBalancedShardKeyShardingFunction<UserT, DestinationT>
+      extends FlinkAutoBalancedShardKeyShardingFunction<UserT, DestinationT> {
+
+    BatchAutoBalancedShardKeyShardingFunction(
+        int parallelism, int maxParallelism, Coder<DestinationT> destinationCoder) {
+      super(parallelism, maxParallelism, destinationCoder);
+    }
+
+    @Override
+    int getTargetPartition(int key, int shard, int shardCount, int parallelism) {
+      int offset = Math.floorMod(key, parallelism);
+      return (offset + (int) ((long) shard * parallelism / shardCount)) % parallelism;
     }
   }
 }

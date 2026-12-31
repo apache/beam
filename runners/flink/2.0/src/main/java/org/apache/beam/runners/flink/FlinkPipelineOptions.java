@@ -328,11 +328,11 @@ public interface FlinkPipelineOptions
 
   @Description(
       "Flag indicating whether auto-balance sharding for WriteFiles transform should be enabled. "
-          + "This might prove useful in streaming use-case, where pipeline needs to write quite many events "
-          + "into files, typically divided into N shards. Default behavior on Flink would be, that some workers "
-          + "will receive more shards to take care of than others. This cause workers to go out of balance in "
-          + "terms of processing backlog and memory usage. Enabling this feature will make shards to be spread "
-          + "evenly among available workers in improve throughput and memory usage stability.")
+          + "This is useful in streaming and batch DataStream pipelines (on Flink 1.x, batch jobs "
+          + "require --useDataStreamForBatch=true) that write into files divided into N shards. "
+          + "By default on Flink, some workers receive more shards than others, causing imbalance "
+          + "in processing time, backlog, and memory usage. Enabling this feature spreads shards "
+          + "evenly among available workers to improve throughput and memory usage stability.")
   @Default.Boolean(false)
   Boolean isAutoBalanceWriteFilesShardingEnabled();
 
