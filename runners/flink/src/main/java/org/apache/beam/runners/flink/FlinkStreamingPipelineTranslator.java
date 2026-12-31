@@ -404,12 +404,12 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
     private final int maxParallelism;
     private final Coder<DestinationT> destinationCoder;
     private final ShardedKeyCoder<Integer> shardedKeyCoder = ShardedKeyCoder.of(VarIntCoder.of());
-    private transient Cache<Integer, Map<Integer, ShardedKey<Integer>>> cache;
+    private transient Cache<Long, Map<Integer, ShardedKey<Integer>>> cache;
 
     private int shardNumber = -1;
 
     @VisibleForTesting
-    Map<Integer, Map<Integer, ShardedKey<Integer>>> getCache() {
+    Map<Long, Map<Integer, ShardedKey<Integer>>> getCache() {
       return cache == null ? null : cache.asMap();
     }
 
@@ -457,11 +457,14 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
 
       // we need to ensure that keys are always stable no matter at which worker they
       // are created and what is an order of observed shard numbers
-      if (cache.getIfPresent(destinationKey) == null) {
-        cache.put(destinationKey, generateShardedKeys(destinationKey, shardCount));
+      long cacheKey = (((long) destinationKey) << 32) | (shardCount & 0xffffffffL);
+      Map<Integer, ShardedKey<Integer>> shardedKeys = cache.getIfPresent(cacheKey);
+      if (shardedKeys == null) {
+        shardedKeys = generateShardedKeys(destinationKey, shardCount);
+        cache.put(cacheKey, shardedKeys);
       }
 
-      return cache.getIfPresent(destinationKey).get(shardNumber);
+      return shardedKeys.get(shardNumber);
     }
 
     int getTargetPartition(int shard, int shardCount, int parallelism) {

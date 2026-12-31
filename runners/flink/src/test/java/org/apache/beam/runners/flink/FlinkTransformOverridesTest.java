@@ -120,6 +120,36 @@ public class FlinkTransformOverridesTest {
   }
 
   @Test
+  public void testBatchAutoBalanceHandlesVaryingShardCountsForSameDestination() throws Exception {
+    int parallelism = 8;
+    FlinkPipelineOptions options = batchOptions();
+    options.setParallelism(parallelism);
+    int maxParallelism =
+        FlinkExecutionEnvironments.createStreamExecutionEnvironment(options).getMaxParallelism();
+    ShardingFunction<?, ?> shardingFunction =
+        overriddenWrite(options, w -> w.withNumShards(2)).getShardingFunction();
+
+    // Growing shardCount (2 -> 4) must not miss shards 2 and 3 in the cache.
+    assertThat(
+        shardsPerWorker(shardingFunction, parallelism, maxParallelism, 2),
+        is(new int[] {1, 0, 0, 0, 1, 0, 0, 0}));
+    assertThat(
+        shardsPerWorker(shardingFunction, parallelism, maxParallelism, 4),
+        is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
+
+    // Shrinking shardCount (4 -> 2) on a fresh function must still spread the 2 shards across
+    // partitions 0 and 4, not reuse the 4-shard partitions 0 and 2.
+    ShardingFunction<?, ?> shrinkingFunction =
+        overriddenWrite(options, w -> w.withNumShards(4)).getShardingFunction();
+    assertThat(
+        shardsPerWorker(shrinkingFunction, parallelism, maxParallelism, 4),
+        is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
+    assertThat(
+        shardsPerWorker(shrinkingFunction, parallelism, maxParallelism, 2),
+        is(new int[] {1, 0, 0, 0, 1, 0, 0, 0}));
+  }
+
+  @Test
   public void testBatchAutoBalanceIgnoresRunnerDeterminedSharding() {
     WriteFiles<?, ?, ?> write = overriddenWrite(batchOptions(), w -> w);
 
@@ -163,7 +193,12 @@ public class FlinkTransformOverridesTest {
         FlinkExecutionEnvironments.createStreamExecutionEnvironment(options).getMaxParallelism();
     ShardingFunction<?, ?> shardingFunction =
         overriddenWrite(options, w -> w.withNumShards(numShards)).getShardingFunction();
+    return shardsPerWorker(shardingFunction, parallelism, maxParallelism, numShards);
+  }
 
+  private static int[] shardsPerWorker(
+      ShardingFunction<?, ?> shardingFunction, int parallelism, int maxParallelism, int numShards)
+      throws Exception {
     int[] shardsPerWorker = new int[parallelism];
     for (int i = 0; i < numShards; i++) {
       ShardedKey<Integer> shard = shardingFunction.assignShardKey(null, null, numShards);
