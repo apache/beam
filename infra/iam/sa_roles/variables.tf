@@ -19,7 +19,7 @@ variable "project_id" {
 }
 
 variable "service_accounts" {
-  description = "Map of logical key to service account ID (or full email) and default_roles (used directly outside canonical_project_id, and as the default intersection cap on canonical_project_id unless overridden in canonical_allowed_roles)."
+  description = "Map of logical key to service account ID (short ID, full email, or projects/<project>/serviceAccounts/<email> resource name) and default_roles (used directly outside canonical_project_id, and as the default intersection cap on canonical_project_id unless overridden in canonical_allowed_roles)."
   type = map(object({
     account_id    = string
     default_roles = set(string)

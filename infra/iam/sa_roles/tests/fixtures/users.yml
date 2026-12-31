@@ -17,9 +17,12 @@
   email: fixture-sa@apache-beam-testing.iam.gserviceaccount.com
   member_type: serviceAccount
   permissions:
+  - null
   - role: roles/owner
   - role: roles/logging.logWriter
   - role: projects/PROJECT-ID/roles/custom_role
+  - role: roles/monitoring.metricWriter
+    expiry_date: ""
   - role: roles/storage.admin
     expiry_date: "2027-01-01"
   - role: roles/editor
@@ -28,6 +31,13 @@
   member_type: serviceAccount
   permissions:
   - role: roles/artifactregistry.reader
+- username: fixture-no-perms
+  email: fixture-no-perms@apache-beam-testing.iam.gserviceaccount.com
+  member_type: serviceAccount
+- username: fixture-null-perms
+  email: fixture-null-perms@apache-beam-testing.iam.gserviceaccount.com
+  member_type: serviceAccount
+  permissions: null
 - username: fixture-human
   email: fixture-human@google.com
   member_type: user

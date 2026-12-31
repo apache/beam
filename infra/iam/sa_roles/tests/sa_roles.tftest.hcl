@@ -28,6 +28,18 @@ run "fixture_filtering_grouping_and_cap" {
         account_id    = "fixture-sa@apache-beam-testing.iam.gserviceaccount.com"
         default_roles = ["roles/logging.logWriter"]
       }
+      resource_name = {
+        account_id    = "projects/apache-beam-testing/serviceAccounts/fixture-sa@apache-beam-testing.iam.gserviceaccount.com"
+        default_roles = ["roles/logging.logWriter", "roles/monitoring.metricWriter"]
+      }
+      no_perms = {
+        account_id    = "fixture-no-perms"
+        default_roles = ["roles/viewer"]
+      }
+      null_perms = {
+        account_id    = "fixture-null-perms"
+        default_roles = ["roles/viewer"]
+      }
       human_ignored = {
         account_id    = "fixture-human@google.com"
         default_roles = ["roles/viewer"]
@@ -43,8 +55,10 @@ run "fixture_filtering_grouping_and_cap" {
         "roles/logging.logWriter",
         "roles/artifactregistry.reader",
         "projects/apache-beam-testing/roles/custom_role",
+        "roles/monitoring.metricWriter",
         "roles/storage.admin",
       ]
+      resource_name = null
     }
   }
 
@@ -58,8 +72,22 @@ run "fixture_filtering_grouping_and_cap" {
       "roles/logging.logWriter",
       "roles/artifactregistry.reader",
       "projects/apache-beam-testing/roles/custom_role",
+      "roles/monitoring.metricWriter",
     ])
-    error_message = "Must resolve full email, merge duplicate email entries, replace PROJECT-ID, exclude roles/owner and expiry_date bindings, and cap via canonical_allowed_roles."
+    error_message = "Must resolve full email, merge duplicate email entries, replace PROJECT-ID, ignore null permission items, retain empty expiry_date roles, exclude roles/owner and non-empty expiry_date bindings, and cap via canonical_allowed_roles."
+  }
+
+  assert {
+    condition = output.roles["resource_name"] == toset([
+      "roles/logging.logWriter",
+      "roles/monitoring.metricWriter",
+    ])
+    error_message = "Must strip projects/<project>/serviceAccounts/ prefix and fall back to default_roles when canonical_allowed_roles[key] is null."
+  }
+
+  assert {
+    condition     = length(output.roles["no_perms"]) == 0 && length(output.roles["null_perms"]) == 0
+    error_message = "Entries with omitted or null permissions must resolve to an empty set without errors."
   }
 
   assert {
@@ -73,11 +101,13 @@ run "fixture_filtering_grouping_and_cap" {
   }
 }
 
-run "real_users_yml_and_external_fallback" {
+run "real_users_yml_smoke" {
   command = plan
 
   variables {
-    project_id = "apache-beam-testing"
+    project_id              = "apache-beam-testing"
+    users_yaml_path         = null
+    canonical_allowed_roles = null
     service_accounts = {
       playground = {
         account_id    = "prod-playground-sa"
@@ -88,7 +118,7 @@ run "real_users_yml_and_external_fallback" {
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer"])
-    error_message = "Default users_yaml_path must read infra/iam/users.yml and intersect with default_roles."
+    error_message = "Null users_yaml_path and canonical_allowed_roles must fall back to infra/iam/users.yml and default_roles."
   }
 }
 
@@ -96,17 +126,43 @@ run "external_project_uses_default_roles" {
   command = plan
 
   variables {
-    project_id = "custom-external-project"
+    project_id      = "custom-external-project"
+    users_yaml_path = "./tests/fixtures/does-not-exist.yml"
     service_accounts = {
       playground = {
         account_id    = "prod-playground-sa"
         default_roles = ["roles/datastore.viewer", "roles/artifactregistry.reader"]
       }
     }
+    canonical_allowed_roles = {
+      playground = ["roles/editor"]
+    }
   }
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer", "roles/artifactregistry.reader"])
-    error_message = "Non-canonical projects must skip users.yml and fall back directly to default_roles."
+    error_message = "Non-canonical projects must skip reading users.yml and ignore canonical_allowed_roles."
   }
+}
+
+run "invalid_canonical_allowed_roles_key_fails" {
+  command = plan
+
+  variables {
+    project_id      = "apache-beam-testing"
+    users_yaml_path = "./tests/fixtures/users.yml"
+    service_accounts = {
+      gke_node = {
+        account_id    = "fixture-sa"
+        default_roles = ["roles/logging.logWriter"]
+      }
+    }
+    canonical_allowed_roles = {
+      gke_nodes = ["roles/logging.logWriter"]
+    }
+  }
+
+  expect_failures = [
+    output.roles,
+  ]
 }

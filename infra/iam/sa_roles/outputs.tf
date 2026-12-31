@@ -16,4 +16,9 @@
 output "roles" {
   description = "Map of logical service account key to resolved set of project-level IAM roles."
   value       = local.resolved_roles
+
+  precondition {
+    condition     = alltrue([for k in try(keys(var.canonical_allowed_roles), []) : contains(keys(var.service_accounts), k)])
+    error_message = "Every key in canonical_allowed_roles must exist in service_accounts."
+  }
 }

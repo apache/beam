@@ -22,23 +22,25 @@
 # default_roles directly.
 locals {
   use_canonical_users = var.project_id == var.canonical_project_id
-  users_path          = var.users_yaml_path != "" ? var.users_yaml_path : "${path.module}/../users.yml"
-  users               = local.use_canonical_users ? yamldecode(file(local.users_path)) : []
+  users_path          = coalesce(var.users_yaml_path, "${path.module}/../users.yml")
+  users               = yamldecode(local.use_canonical_users ? file(local.users_path) : "[]")
 
   sa_roles_grouped = {
-    for user in(local.users == null ? [] : local.users) :
-    user.email => [
-      for perm in(try(user.permissions, null) != null ? try(user.permissions, []) : []) :
-      replace(perm.role, "PROJECT-ID", var.project_id)
+    for i in range(try(length(local.users), 0)) :
+    local.users[i].email => [
+      for j in range(try(length(local.users[i].permissions), 0)) :
+      replace(local.users[i].permissions[j].role, "PROJECT-ID", var.project_id)
       # Skip roles/owner (not managed by Terraform) and conditional expiry_date
       # bindings (caller modules create unconditional google_project_iam_member
       # bindings and must not convert temporary grants into permanent ones).
-      if try(perm.role, null) != null &&
-      try(perm.role, "") != "roles/owner" &&
-      (try(perm.expiry_date, null) == null || try(perm.expiry_date, "") == "")
+      if try(local.users[i].permissions[j].role, null) != null &&
+      try(local.users[i].permissions[j].role, "") != "" &&
+      try(local.users[i].permissions[j].role, "") != "roles/owner" &&
+      (try(local.users[i].permissions[j].expiry_date, null) == null || try(local.users[i].permissions[j].expiry_date, "") == "")
     ]...
-    if try(user.member_type, null) == "serviceAccount" &&
-    try(user.email, null) != null
+    if try(local.users[i].member_type, null) == "serviceAccount" &&
+    try(local.users[i].email, null) != null &&
+    try(local.users[i].email, "") != ""
   }
 
   sa_roles_by_email = {
@@ -53,10 +55,10 @@ locals {
       ? setintersection(
         lookup(
           local.sa_roles_by_email,
-          can(regex("@", sa.account_id)) ? sa.account_id : "${sa.account_id}@${var.project_id}.iam.gserviceaccount.com",
+          can(regex("@", sa.account_id)) ? replace(sa.account_id, "/^projects/[^/]+/serviceAccounts//", "") : "${sa.account_id}@${var.project_id}.iam.gserviceaccount.com",
           toset([])
         ),
-        lookup(var.canonical_allowed_roles, k, sa.default_roles)
+        try(var.canonical_allowed_roles[k], null) != null ? var.canonical_allowed_roles[k] : sa.default_roles
       )
       : sa.default_roles
     )
