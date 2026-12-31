@@ -208,11 +208,6 @@
   - role: organizations/433637338589/roles/GcsBucketOwner
   - role: roles/dataflow.admin
   - role: roles/dataflow.worker
-- username: johnjcasey
-  email: johnjcasey@google.com
-  member_type: user
-  permissions:
-  - role: roles/viewer
 - username: jrmccluskey
   email: jrmccluskey@google.com
   member_type: user
@@ -317,11 +312,6 @@
   member_type: user
   permissions:
   - role: roles/editor
-- username: rajkumargupta
-  email: rajkumargupta@google.com
-  member_type: user
-  permissions:
-  - role: roles/viewer
 - username: relax
   email: relax@google.com
   member_type: user
@@ -329,11 +319,6 @@
   - role: roles/owner
 - username: rezarokni
   email: rezarokni@google.com
-  member_type: user
-  permissions:
-  - role: roles/viewer
-- username: riteshghorse
-  email: riteshghorse@google.com
   member_type: user
   permissions:
   - role: roles/viewer

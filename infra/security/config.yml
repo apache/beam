@@ -26,18 +26,14 @@ bucket_name: "beam-sec-analytics-and-logging"
 # GCP Log sinks
 sinks:
   - name: iam-policy-changes
-    description: Monitors changes to IAM policies, excluding approved CI/CD service accounts.
+    description: Monitors changes to IAM policies.
     filter_methods:
       - "SetIamPolicy"
-    excluded_principals:
-      - beam-github-actions@apache-beam-testing.iam.gserviceaccount.com
-      - github-self-hosted-runners@apache-beam-testing.iam.gserviceaccount.com
+    excluded_principals: []
 
   - name: sa-key-management
     description: Monitors creation and deletion of service account keys.
     filter_methods:
       - "google.iam.admin.v1.IAM.CreateServiceAccountKey"
       - "google.iam.admin.v1.IAM.DeleteServiceAccountKey"
-    excluded_principals:
-      - beam-github-actions@apache-beam-testing.iam.gserviceaccount.com
-      - github-self-hosted-runners@apache-beam-testing.iam.gserviceaccount.com
+    excluded_principals: []
