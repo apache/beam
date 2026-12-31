@@ -106,7 +106,9 @@ class BigQueryTableSourceDef implements BigQuerySourceDef {
       try (DatasetService datasetService = bqServices.getDatasetService(bqOptions)) {
         TableReference tableRef = getTableReference(bqOptions);
         Table table = datasetService.getTable(tableRef);
-        return Preconditions.checkStateNotNull(table).getSchema();
+        return Preconditions.checkStateNotNull(
+                table, "Table not found: %s", BigQueryHelpers.toTableSpec(tableRef))
+            .getSchema();
       }
     } catch (Exception e) {
       throw new BigQuerySchemaRetrievalException("Exception while trying to retrieve schema", e);

@@ -78,7 +78,8 @@ class BigQueryTableSource<T> extends BigQuerySourceBase<T> {
         Table table = datasetService.getTable(tableRef);
 
         if (table == null) {
-          throw new IllegalStateException("Table not found: " + table);
+          throw new IllegalStateException(
+              "Table not found: " + BigQueryHelpers.toTableSpec(tableRef));
         }
 
         Long numBytes = table.getNumBytes();
