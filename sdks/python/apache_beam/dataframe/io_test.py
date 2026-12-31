@@ -31,6 +31,8 @@ import mock
 import pandas as pd
 import pandas.testing
 import pyarrow
+import pyarrow.dataset as ds
+import pyarrow.parquet
 import pytest
 from pandas.testing import assert_frame_equal
 from parameterized import parameterized
@@ -163,6 +165,169 @@ A     B
   def test_read_write_parquet(self):
     self._run_read_write_test(
         'parquet', {}, {}, dict(check_index=False), ['pyarrow'])
+
+  @pytest.mark.uses_pyarrow
+  def test_write_partitioned_parquet(self):
+    data = pd.DataFrame({'region': ['east', 'west', 'east'], 'id': [1, 2, 3]})
+    output = os.path.join(self.temp_dir(), 'dataset')
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(output, partition_cols='region', index=False)
+    for region in ('east', 'west'):
+      self.assertTrue(os.path.isdir(os.path.join(output, 'region=' + region)))
+    rows = pd.read_parquet(output)
+    self.assertCountEqual(zip(rows.region, rows.id), zip(data.region, data.id))
+
+  @pytest.mark.uses_pyarrow
+  def test_write_nested_parquet_partitions(self):
+    data = pd.DataFrame({
+        'region': ['a/b', 'a/b', None],
+        'year': [2025, 2026, 2025],
+        'id': [1, 2, 3]
+    })
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(
+          output,
+          partition_cols=('region', 'year'),
+          num_shards=1,
+          file_naming=fileio.single_file_naming('rows.parquet'),
+          index=False)
+    for region, year, row_id in [
+        ('a%2Fb', 2025, 1), ('a%2Fb', 2026, 2),
+        ('__HIVE_DEFAULT_PARTITION__', 2025, 3)
+    ]:
+      path = os.path.join(
+          output, 'region=' + region, 'year=' + str(year), 'rows.parquet')
+      shard = pd.read_parquet(path)
+      self.assertEqual(list(shard.columns), ['id'])
+      self.assertEqual(list(shard.id), [row_id])
+
+    dataset = ds.dataset(output, format='parquet', partitioning='hive')
+    self.assertCountEqual([(row['region'], row['year'], row['id'])
+                           for row in dataset.to_table().to_pylist()],
+                          zip(data.region, data.year, data.id))
+
+  @parameterized.expand([(1, ), (2, )])
+  @pytest.mark.uses_pyarrow
+  def test_parquet_shards_per_partition(self, batch_count):
+    data = pd.DataFrame({'region': ['a'] * 6 + ['b'] * 6, 'id': range(12)})
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      batches = p | beam.Create(
+          [data.assign(id=data.id + i * 12) for i in range(batch_count)])
+      df = convert.to_dataframe(batches, proxy=data[:0])
+      df.to_parquet(
+          output, partition_cols=['region'], num_shards=2, file_naming=None)
+    for region in ('a', 'b'):
+      paths = glob.glob(os.path.join(output, 'region=' + region, '*.parquet'))
+      self.assertCountEqual(
+          [os.path.basename(path) for path in paths],
+          ['part-00000-of-00002.parquet', 'part-00001-of-00002.parquet'])
+      self.assertTrue(all(len(pd.read_parquet(path)) for path in paths))
+      for path in paths:
+        self.assertEqual(pyarrow.parquet.read_schema(path).names, ['id'])
+    rows = pd.read_parquet(output)
+    self.assertCountEqual(
+        zip(rows.region, rows.id),
+        zip(list(data.region) * batch_count, range(12 * batch_count)))
+
+  @parameterized.expand([(None, ), (True, )])
+  @pytest.mark.uses_pyarrow
+  def test_parquet_partition_index(self, index):
+    data = pd.DataFrame({'region': ['x', 'x'], 'id': [3, 4], 'v': [5, 6]})
+    data = data.set_index(['region', 'id'])
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(
+          output,
+          partition_cols=['region'],
+          index=index,
+          num_shards=1,
+          file_naming=fileio.single_file_naming('sub/rows.parquet'))
+    shard = pd.read_parquet(os.path.join(output, 'region=x/sub/rows.parquet'))
+    pd.testing.assert_frame_equal(shard, data.droplevel('region'))
+
+  @parameterized.expand([(1, None), (1, True), (2, None), (2, True)])
+  @pytest.mark.uses_pyarrow
+  def test_all_parquet_index_levels_partitioned(self, levels, index):
+    data = pd.DataFrame({
+        'region': ['x', 'y', 'x'], 'year': [1, 2, 1], 'v': [7, 8, 9]
+    })
+    names = ['region', 'year'][:levels]
+    data = data.set_index(names)
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(
+          output,
+          partition_cols=pd.Index(names),
+          index=index,
+          file_naming=fileio.destination_prefix_naming('.parquet'))
+    shards = glob.glob(os.path.join(output, *(['*'] * levels), '*.parquet'))
+    self.assertEqual(len(shards), 2)
+    for shard in shards:
+      self.assertEqual(
+          pyarrow.parquet.read_schema(shard).names, list(data.columns))
+    rows = pd.read_parquet(output)
+    expected = data.reset_index()
+    self.assertCountEqual(
+        zip(*(rows[name] for name in expected.columns)),
+        zip(*(expected[name] for name in expected.columns)))
+
+  @pytest.mark.uses_pyarrow
+  def test_partition_column_shares_excluded_index_name(self):
+    data = pd.DataFrame({
+        'k': ['a', 'b'], 'v': [1, 2]
+    },
+                        index=pd.Index(['x', 'y'], name='k'))
+    output = self.temp_dir()
+    with beam.Pipeline() as p:
+      df = convert.to_dataframe(p | beam.Create([data]), proxy=data[:0])
+      df.to_parquet(output, partition_cols='k', index=False)
+    rows = pd.read_parquet(output)
+    self.assertCountEqual(zip(rows.k, rows.v), zip(data.k, data.v))
+
+  @pytest.mark.uses_pyarrow
+  def test_invalid_parquet_partitions(self):
+    data = pd.DataFrame({'v': [1]}, index=pd.Index(['x'], name='k'))
+    df = convert.to_dataframe(beam.Pipeline() | beam.Create([]), proxy=data[:0])
+    for columns, error in [
+        (['a', 'a'], ValueError), ([1], TypeError), (b'a', TypeError),
+        (42, TypeError), ({'a'}, TypeError), (iter(['a']), TypeError),
+        ([], ValueError), (['missing'], ValueError), (['k'], ValueError)
+    ]:
+      with self.subTest(columns=columns), self.assertRaisesRegex(
+          error, 'partition_cols'):
+        df.to_parquet(self.temp_dir(), partition_cols=columns, index=False)
+
+  @pytest.mark.uses_pyarrow
+  def test_ambiguous_parquet_partition_fields(self):
+    schemas = [
+        pd.DataFrame(columns=['k'], index=pd.Index([], name='k')),
+        pd.DataFrame(columns=['k', 'k']),
+        pd.DataFrame(
+            index=pd.MultiIndex.from_arrays([[], []], names=['k', 'k']))
+    ]
+    for proxy in schemas:
+      df = convert.to_dataframe(beam.Pipeline() | beam.Create([]), proxy=proxy)
+      for index in (None, True):
+        with self.subTest(proxy=proxy, index=index), self.assertRaisesRegex(
+            ValueError, 'partition_cols'):
+          df.to_parquet(self.temp_dir(), partition_cols='k', index=index)
+
+  def test_parquet_object_store_naming(self):
+    with mock.patch.object(io.io.filesystems.FileSystems,
+                           'get_filesystem') as get:
+      filesystem = get.return_value
+      filesystem.has_dirs.return_value = False
+      naming = io._partition_file_naming(
+          'gs://bucket/root', mock.Mock(return_value='/sub/rows.parquet'))
+      self.assertEqual(
+          naming(None, None, 0, 1, '', 'key=x'), 'key=x/sub/rows.parquet')
+      filesystem.mkdirs.assert_not_called()
 
   @parameterized.expand([
       ('csv', dict(index_col=0)),

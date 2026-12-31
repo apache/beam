@@ -43,9 +43,11 @@ instances (for example with
 import itertools
 import math
 import re
+from collections.abc import Sequence
 from io import BytesIO
 from io import StringIO
 from io import TextIOWrapper
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -213,8 +215,51 @@ def _binary_writer(format):
 for format in ('excel', 'feather', 'parquet', 'stata'):
   globals()['read_%s' % format] = frame_base.with_docs_from(pd)(
       _binary_reader(format))
-  globals()['to_%s' % format] = frame_base.with_docs_from(pd.DataFrame)(
-      _binary_writer(format))
+  if format != 'parquet':
+    globals()['to_%s' % format] = frame_base.with_docs_from(pd.DataFrame)(
+        _binary_writer(format))
+
+
+@frame_base.with_docs_from(pd.DataFrame)
+def to_parquet(df, path, *args, **kwargs):
+  columns = _normalize_partition_cols(kwargs.pop('partition_cols', None))
+  index_levels = []
+  if columns:
+    proxy = df._expr.proxy()
+    index = kwargs.get('index')
+    column_names = list(proxy.columns)
+    for name in columns:
+      column_count = column_names.count(name)
+      level_count = 0 if index is False else proxy.index.names.count(name)
+      if column_count + level_count == 0:
+        raise ValueError(
+            f'partition_cols contains an unavailable field: {name!r}')
+      if column_count + level_count > 1:
+        raise ValueError(
+            f'partition_cols contains an ambiguous field: {name!r}')
+      if level_count:
+        index_levels.append(name)
+    if (len(index_levels) == proxy.index.nlevels or
+        (index is None and isinstance(proxy.index, pd.RangeIndex) and
+         proxy.index.name is None)):
+      # Grouping can materialize batch-local offsets from a default RangeIndex.
+      kwargs['index'] = False
+    remaining_columns = len(column_names) - (len(columns) - len(index_levels))
+    remaining_index = (
+        0 if kwargs.get('index') is False else
+        proxy.index.nlevels - len(index_levels))
+    if remaining_columns + remaining_index == 0:
+      raise ValueError(
+          'partition_cols cannot contain all columns when no index is '
+          'written')
+  return _as_pc(df) | _WriteToPandas(
+      'to_parquet',
+      path,
+      args,
+      kwargs,
+      partitions=columns,
+      partition_index_levels=index_levels)
+
 
 for format in ('sas', 'spss'):
   if hasattr(pd, 'read_%s' % format):  # Depends on pandas version.
@@ -695,19 +740,95 @@ def _split_for_shards(df, num_shards):
       yield piece
 
 
+def _normalize_partition_cols(columns):
+  if columns is None:
+    return []
+  if isinstance(columns, str):
+    return [columns]
+  if (not isinstance(columns, (Sequence, pd.Index)) or
+      isinstance(columns, (bytes, bytearray)) or
+      not all(isinstance(name, str) for name in columns)):
+    raise TypeError('partition_cols must be a column name or sequence of names')
+  if len(columns) == 0:
+    raise ValueError('partition_cols must contain at least one field')
+  if len(columns) != len(set(columns)):
+    raise ValueError('partition_cols contains duplicate column names')
+  return list(columns)
+
+
+def _parquet_partitions(df, columns, index_levels, num_shards):
+  import pyarrow as pa
+
+  if index_levels:
+    df = df.reset_index(level=index_levels)
+  groupers = [df[name] for name in columns]
+  groups = df.groupby(groupers, sort=False, observed=True, dropna=False)
+  for keys, group in groups:
+    if len(columns) == 1 and not isinstance(keys, tuple):
+      keys = (keys, )
+    parts = []
+    for name, value in zip(columns, keys):
+      encoded = (
+          '__HIVE_DEFAULT_PARTITION__' if pd.isna(value) else quote(
+              pa.scalar(value).cast(pa.string()).as_py(), safe=''))
+      parts.append(quote(name, safe='') + '=' + encoded)
+    destination = '/'.join(parts)
+    group = group.drop(columns=columns)
+    if num_shards and num_shards > 1:
+      for piece in _split_for_shards(group, num_shards):
+        yield destination, piece
+    else:
+      yield destination, group
+
+
+def _partition_file_naming(root, shard_naming):
+  def naming(window, pane, shard, count, compression, destination):
+    filename = shard_naming(
+        window, pane, shard, count, compression, destination)
+    filename = filename.lstrip('/')
+    if filename.startswith(destination + '/'):
+      filename = filename[len(destination) + 1:].lstrip('/')
+    elif filename.startswith(destination) and '/' in destination:
+      # destination_prefix_naming embeds the destination in the shard filename.
+      filename = filename[len(destination.rsplit('/', 1)[0]) + 1:]
+    relative_path = destination + '/' + filename
+    filesystem = io.filesystems.FileSystems.get_filesystem(root)
+    if filesystem.has_dirs():
+      parent, _ = filesystem.split(filesystem.join(root, relative_path))
+      try:
+        filesystem.mkdirs(parent)
+      except IOError:
+        if not filesystem.exists(parent):
+          raise
+    return relative_path
+
+  return naming
+
+
 class _WriteToPandas(beam.PTransform):
   def __init__(
-      self, writer, path, args, kwargs, incremental=False, binary=True):
+      self,
+      writer,
+      path,
+      args,
+      kwargs,
+      incremental=False,
+      binary=True,
+      partitions=None,
+      partition_index_levels=()):
     self.writer = writer
     self.path = path
     self.args = args
     self.kwargs = kwargs
     self.incremental = incremental
     self.binary = binary
+    self.partitions = partitions
+    self.partition_index_levels = partition_index_levels
 
   def expand(self, pcoll):
     kwargs = dict(self.kwargs)
-    if 'file_naming' in kwargs:
+    partitions = self.partitions
+    if partitions or 'file_naming' in kwargs:
       dir, name = self.path, ''
     else:
       dir, name = io.filesystems.FileSystems.split(self.path)
@@ -719,17 +840,31 @@ class _WriteToPandas(beam.PTransform):
       write_to_files_kwargs['max_writers_per_bundle'] = 0
       # WriteToFiles assigns shards per element, and each element here is a
       # whole DataFrame batch, so split the batches to fill every shard.
-      if num_shards > 1:
+      if num_shards > 1 and not partitions:
         pcoll = pcoll | 'SplitForShards' >> beam.FlatMap(
             _split_for_shards, num_shards)
     elif max_writers_per_bundle is not None:
       write_to_files_kwargs['max_writers_per_bundle'] = max_writers_per_bundle
 
-    file_naming = kwargs.pop('file_naming', fileio.default_file_naming(name))
+    sink_type = _WriteToPandasFileSink
+    if partitions:
+      pcoll = pcoll | 'GroupParquetPartitions' >> beam.FlatMap(
+          _parquet_partitions,
+          partitions,
+          self.partition_index_levels,
+          num_shards)
+      write_to_files_kwargs['destination'] = lambda record: record[0]
+      sink_type = _PartitionedParquetFileSink
+      shard_naming = kwargs.pop('file_naming', None)
+      if shard_naming is None:
+        shard_naming = fileio.default_file_naming('part', '.parquet')
+      file_naming = _partition_file_naming(dir, shard_naming)
+    else:
+      file_naming = kwargs.pop('file_naming', fileio.default_file_naming(name))
     return pcoll | fileio.WriteToFiles(
         path=dir,
         file_naming=file_naming,
-        sink=lambda _: _WriteToPandasFileSink(
+        sink=lambda _: sink_type(
             self.writer, self.args, kwargs, self.incremental, self.binary),
         **write_to_files_kwargs)
 
@@ -820,6 +955,11 @@ class _WriteToPandasFileSink(fileio.FileSink):
     if self.buffer:
       self.write_to(pd.concat(self.buffer), self.file_handle)
       self.file_handle.flush()
+
+
+class _PartitionedParquetFileSink(_WriteToPandasFileSink):
+  def buffer_record(self, value):
+    super().buffer_record(value[1])
 
 
 class ReadViaPandas(beam.PTransform):
