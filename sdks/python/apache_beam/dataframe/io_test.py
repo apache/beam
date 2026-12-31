@@ -271,7 +271,11 @@ A     B
     for shard in shards:
       self.assertEqual(
           pyarrow.parquet.read_schema(shard).names, list(data.columns))
-    self.assertCountEqual(pd.read_parquet(output).v, data.v)
+    rows = pd.read_parquet(output)
+    expected = data.reset_index()
+    self.assertCountEqual(
+        zip(*(rows[name] for name in expected.columns)),
+        zip(*(expected[name] for name in expected.columns)))
 
   @pytest.mark.uses_pyarrow
   def test_partition_column_shares_excluded_index_name(self):
