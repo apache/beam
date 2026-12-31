@@ -467,7 +467,7 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
       return shardedKeys.get(shardNumber);
     }
 
-    int getTargetPartition(int shard, int shardCount, int parallelism) {
+    int getTargetPartition(int key, int shard, int shardCount, int parallelism) {
       return shard % parallelism;
     }
 
@@ -484,7 +484,7 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
                 "Failed to find sharded key in [ " + Integer.MAX_VALUE + " ] iterations");
           }
           ShardedKey<Integer> shk = ShardedKey.of(Objects.hash(key, salt), shard);
-          int targetPartition = getTargetPartition(shard, shardCount, parallelism);
+          int targetPartition = getTargetPartition(key, shard, shardCount, parallelism);
 
           // create effective key in the same way Beam/Flink will do so we can see if it gets
           // allocated to the partition we want
@@ -506,13 +506,15 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
   }
 
   /**
-   * Spreads workers with an extra shard over the whole parallelism range. Flink places neighbouring
-   * subtasks on the same TaskManager, so giving the extra shards to the first subtasks would
-   * overload some TaskManagers.
+   * Spreads workers with an extra shard over the whole parallelism range, rotated per destination
+   * so dynamic-destination writes also use all workers. Flink places neighbouring subtasks on the
+   * same TaskManager, so giving the extra shards to the first subtasks would overload some
+   * TaskManagers.
    *
    * <p>Only used in batch, because different shard keys would break restoring streaming state.
    */
-  private static class BatchAutoBalancedShardKeyShardingFunction<UserT, DestinationT>
+  @VisibleForTesting
+  static class BatchAutoBalancedShardKeyShardingFunction<UserT, DestinationT>
       extends FlinkAutoBalancedShardKeyShardingFunction<UserT, DestinationT> {
 
     BatchAutoBalancedShardKeyShardingFunction(
@@ -521,8 +523,9 @@ class FlinkStreamingPipelineTranslator extends FlinkPipelineTranslator {
     }
 
     @Override
-    int getTargetPartition(int shard, int shardCount, int parallelism) {
-      return (int) ((long) shard * parallelism / shardCount);
+    int getTargetPartition(int key, int shard, int shardCount, int parallelism) {
+      int offset = Math.floorMod(key, parallelism);
+      return (offset + (int) ((long) shard * parallelism / shardCount)) % parallelism;
     }
   }
 }

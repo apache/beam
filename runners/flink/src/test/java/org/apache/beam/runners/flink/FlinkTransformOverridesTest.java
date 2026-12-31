@@ -29,14 +29,18 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.apache.beam.runners.flink.FlinkStreamingPipelineTranslator.BatchAutoBalancedShardKeyShardingFunction;
 import org.apache.beam.runners.flink.FlinkStreamingPipelineTranslator.StreamingShardedWriteFactory;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.io.DynamicFileDestinations;
@@ -111,12 +115,30 @@ public class FlinkTransformOverridesTest {
 
   @Test
   public void testBatchAutoBalanceSpreadsExtraShardsAmongNeighbouringWorkers() throws Exception {
-    assertThat(shardsPerWorker(8, 12), is(new int[] {2, 1, 2, 1, 2, 1, 2, 1}));
+    assertThat(shardsPerWorker(8, 12), is(new int[] {1, 2, 1, 2, 1, 2, 1, 2}));
   }
 
   @Test
   public void testBatchAutoBalanceWithFewerShardsThanWorkers() throws Exception {
-    assertThat(shardsPerWorker(8, 4), is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
+    assertThat(shardsPerWorker(8, 4), is(new int[] {0, 1, 0, 1, 0, 1, 0, 1}));
+  }
+
+  @Test
+  public void testBatchAutoBalanceSpreadsMultipleDestinationsAcrossWorkers() throws Exception {
+    int parallelism = 8;
+    BatchAutoBalancedShardKeyShardingFunction<String, String> shardingFunction =
+        new BatchAutoBalancedShardKeyShardingFunction<>(
+            parallelism, parallelism, StringUtf8Coder.of());
+
+    Set<Integer> workers = new HashSet<>();
+    for (int i = 0; i < 64; i++) {
+      ShardedKey<Integer> shard = shardingFunction.assignShardKey("dest-" + i, "element", 1);
+      FlinkKey key = FlinkKey.of(shard, ShardedKeyCoder.of(VarIntCoder.of()));
+      workers.add(
+          KeyGroupRangeAssignment.assignKeyToParallelOperator(key, parallelism, parallelism));
+    }
+
+    assertThat(workers.size(), is(parallelism));
   }
 
   @Test
@@ -132,21 +154,21 @@ public class FlinkTransformOverridesTest {
     // Growing shardCount (2 -> 4) must not miss shards 2 and 3 in the cache.
     assertThat(
         shardsPerWorker(shardingFunction, parallelism, maxParallelism, 2),
-        is(new int[] {1, 0, 0, 0, 1, 0, 0, 0}));
+        is(new int[] {0, 1, 0, 0, 0, 1, 0, 0}));
     assertThat(
         shardsPerWorker(shardingFunction, parallelism, maxParallelism, 4),
-        is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
+        is(new int[] {0, 1, 0, 1, 0, 1, 0, 1}));
 
     // Shrinking shardCount (4 -> 2) on a fresh function must still spread the 2 shards across
-    // partitions 0 and 4, not reuse the 4-shard partitions 0 and 2.
+    // partitions 1 and 5, not reuse the 4-shard partitions 1 and 3.
     ShardingFunction<?, ?> shrinkingFunction =
         overriddenWrite(options, w -> w.withNumShards(4)).getShardingFunction();
     assertThat(
         shardsPerWorker(shrinkingFunction, parallelism, maxParallelism, 4),
-        is(new int[] {1, 0, 1, 0, 1, 0, 1, 0}));
+        is(new int[] {0, 1, 0, 1, 0, 1, 0, 1}));
     assertThat(
         shardsPerWorker(shrinkingFunction, parallelism, maxParallelism, 2),
-        is(new int[] {1, 0, 0, 0, 1, 0, 0, 0}));
+        is(new int[] {0, 1, 0, 0, 0, 1, 0, 0}));
   }
 
   @Test
