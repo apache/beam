@@ -786,10 +786,11 @@ def _partition_file_naming(root, shard_naming):
     filename = shard_naming(
         window, pane, shard, count, compression, destination)
     filename = filename.lstrip('/')
-    # destination_prefix_naming embeds the destination in the shard filename.
-    if (filename.startswith(destination + '-') and
-        '/' not in filename[len(destination):]):
-      filename = filename.rsplit('/', 1)[-1]
+    if filename.startswith(destination + '/'):
+      filename = filename[len(destination) + 1:].lstrip('/')
+    elif filename.startswith(destination + '-') and '/' in destination:
+      # destination_prefix_naming embeds the destination in the shard filename.
+      filename = filename[len(destination.rsplit('/', 1)[0]) + 1:]
     relative_path = destination + '/' + filename
     filesystem = io.filesystems.FileSystems.get_filesystem(root)
     if filesystem.has_dirs():
