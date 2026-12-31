@@ -2771,7 +2771,7 @@ class _SubprocessDoFn(DoFn):
     log_queue = getattr(self, '_log_queue', None)
     while log_queue is not None and not log_queue.empty():
       record = log_queue.get()
-      logger = logging.getLogger(record.name)
+      logger = logging.getLogger(None if record.name == 'root' else record.name)
       if logger.isEnabledFor(record.levelno):
         logger.handle(record)
 
