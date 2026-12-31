@@ -90,7 +90,10 @@ def _get_api_key(api_key: Optional[str],
 
 
 def _validate_non_empty_str(name: str, value: Any) -> None:
-  if not isinstance(value, str) or not value.strip():
+  if not isinstance(value, str):
+    raise ValueError(
+        f'{name} must be a non-empty string, got {type(value).__name__}.')
+  if not value.strip():
     raise ValueError(f'{name} must be a non-empty string, got {value!r}.')
 
 

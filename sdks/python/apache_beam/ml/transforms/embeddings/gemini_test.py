@@ -197,6 +197,14 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
           GeminiTextEmbeddings(
               model_name='gemini-embedding-001', columns=['x'], **bad_kwargs)
 
+    with self.assertRaises(ValueError) as ctx:
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key=b'super-secret-value')
+    self.assertIn('bytes', str(ctx.exception))
+    self.assertNotIn('super-secret-value', str(ctx.exception))
+
     with self.assertRaisesRegex(ValueError, 'use_vertex_flex_api can only'):
       GeminiTextEmbeddings(
           model_name='gemini-embedding-001',
