@@ -1273,7 +1273,7 @@ public final class TieredCacheBonusTuner {
   }
 
   @VisibleForTesting
-  double shadowBytes(int levelIndex) {
+  public double shadowBytes(int levelIndex) {
     return shadows[levelIndex].bytes;
   }
 
