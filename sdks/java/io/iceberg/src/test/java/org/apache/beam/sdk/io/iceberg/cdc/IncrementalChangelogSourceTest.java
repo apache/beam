@@ -732,6 +732,65 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  /**
+   * An equality delete on a column that is dropped later still applies, both as an added delete and
+   * as an existing one. Position deletes make the existing and added deletes read different extra
+   * columns, and a new column takes the dropped column's name.
+   */
+  @Test
+  public void equalityDeletesApplyAfterTheirColumnIsDropped() throws Exception {
+    TableIdentifier tableId = tableId();
+    Table table = warehouse.createTable(tableId, CDC_SCHEMA, null, tableProperties());
+    table.updateSchema().addColumn("x", Types.LongType.get()).commit();
+    DataFile file =
+        commitAppend(
+            table,
+            "data.parquet",
+            ImmutableList.of(
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 1L, "data", "a", "x", 10L)),
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 2L, "data", "b", "x", 20L)),
+                TestFixtures.createRecord(
+                    table.schema(), ImmutableMap.of("id", 3L, "data", "c", "x", 30L))));
+    commitPositionDelete(table, file, 0L);
+    org.apache.iceberg.Schema xSchema = table.schema().select("x");
+    EqualityDeleteWriter<Record> writer =
+        new GenericFileWriterFactory.Builder(table)
+            .equalityFieldIds(new int[] {3})
+            .equalityDeleteRowSchema(xSchema)
+            .build()
+            .newEqualityDeleteWriter(
+                EncryptedFiles.plainAsEncryptedOutput(
+                    table.io().newOutputFile(file.location() + ".eq-deletes.parquet")),
+                table.spec(),
+                null);
+    try (writer) {
+      writer.write(TestFixtures.createRecord(xSchema, ImmutableMap.of("x", 20L)));
+    }
+    table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+    long from = table.currentSnapshot().snapshotId();
+    commitPositionDelete(table, file, 2L);
+    table.updateSchema().deleteColumn("x").commit();
+    table.updateSchema().addColumn("x", Types.StringType.get()).commit();
+
+    // row 1 is deleted before the range. In it, row 2 is deleted by the equality delete, then
+    // row 3 by position
+    IcebergScanConfig scanConfig =
+        baseConfigBuilder(table, tableId)
+            .setFromSnapshotInclusive(from)
+            .setToSnapshot(table.currentSnapshot().snapshotId())
+            .build();
+
+    PAssert.that(
+            pipeline
+                .apply(new IncrementalChangelogSource(scanConfig))
+                .apply(ParDo.of(new FormatValueKindAndRow())))
+        .containsInAnyOrder("DELETE:2:b", "DELETE:3:c");
+
+    pipeline.run().waitUntilFinish();
+  }
+
   @Test
   public void watermarkColumnRestampsProjectedRows() throws Exception {
     TableIdentifier tableId = tableId();
@@ -1064,7 +1123,7 @@ public class IncrementalChangelogSourceTest {
             .build()
             .newPositionDeleteWriter(
                 EncryptedFiles.plainAsEncryptedOutput(
-                    table.io().newOutputFile(file.location() + ".deletes.parquet")),
+                    table.io().newOutputFile(file.location() + ".pos-" + position + ".parquet")),
                 table.spec(),
                 file.partition());
     try (writer) {

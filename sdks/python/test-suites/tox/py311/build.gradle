@@ -106,9 +106,9 @@ toxTask "testPy311pytorch-23", "py311-pytorch-23", "${posargs}"
 test.dependsOn "testPy311pytorch-23"
 postCommitPyDep.dependsOn "testPy311pytorch-23"
 
-toxTask "testPy311pytorch-214", "py311-pytorch-214", "${posargs}"
-test.dependsOn "testPy311pytorch-214"
-postCommitPyDep.dependsOn "testPy311pytorch-214"
+toxTask "testPy311pytorch-215", "py311-pytorch-215", "${posargs}"
+test.dependsOn "testPy311pytorch-215"
+postCommitPyDep.dependsOn "testPy311pytorch-215"
 
 // Keep in sync with [testenv:py311-tft-...] in tox.ini.
 toxTask "testPy311tft-121", "py311-tft-121", "${posargs}"
@@ -131,9 +131,9 @@ toxTask "testPy311tensorflow-216", "py311-tensorflow-216", "${posargs}"
 test.dependsOn "testPy311tensorflow-216"
 postCommitPyDep.dependsOn "testPy311tensorflow-216"
 
-toxTask "testPy311tensorflow-221", "py311-tensorflow-221", "${posargs}"
-test.dependsOn "testPy311tensorflow-221"
-postCommitPyDep.dependsOn "testPy311tensorflow-221"
+toxTask "testPy311tensorflow-222", "py311-tensorflow-222", "${posargs}"
+test.dependsOn "testPy311tensorflow-222"
+postCommitPyDep.dependsOn "testPy311tensorflow-222"
 
 // Create a test task for each minor version of transformers.
 // Keep in sync with [testenv:py311-transformers-...] in tox.ini.

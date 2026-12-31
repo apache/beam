@@ -17,8 +17,10 @@
  */
 package org.apache.beam.sdk.schemas;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.initialization.qual.NotOnlyInitialized;
 import org.checkerframework.checker.initialization.qual.UnknownInitialization;
@@ -37,8 +39,31 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * inner factory, so the schema comparison only need happen on the first lookup.
  */
 public class CachingFactory<CreatedT extends @NonNull Object> implements Factory<CreatedT> {
+  private static final class CachedEntry<T extends @NonNull Object> {
+    final @Nullable TypeDescriptor<?> key;
+    final @Nullable T value;
+
+    CachedEntry(@Nullable TypeDescriptor<?> key, @Nullable T value) {
+      this.key = key;
+      this.value = value;
+    }
+  }
+
+  // Sentinel written once if this CachingFactory observes more than one TypeDescriptor, disabling
+  // the monomorphic fast slot so polymorphic callers do zero allocations and zero volatile writes.
+  private static final CachedEntry<Object> POLYMORPHIC = new CachedEntry<>(null, null);
+
+  @SuppressWarnings("rawtypes")
+  private static final AtomicReferenceFieldUpdater<CachingFactory, @Nullable CachedEntry>
+      LAST_ENTRY_UPDATER =
+          AtomicReferenceFieldUpdater.newUpdater(
+              CachingFactory.class, CachedEntry.class, "lastEntry");
+
   private transient volatile @MonotonicNonNull ConcurrentHashMap<TypeDescriptor<?>, CreatedT>
       cache = null;
+
+  @SuppressFBWarnings("SE_TRANSIENT_FIELD_NOT_RESTORED")
+  private transient volatile @Nullable CachedEntry<CreatedT> lastEntry = null;
 
   private final @NotOnlyInitialized Factory<CreatedT> innerFactory;
 
@@ -60,15 +85,47 @@ public class CachingFactory<CreatedT extends @NonNull Object> implements Factory
   }
 
   @Override
+  @SuppressWarnings({"ReferenceEquality", "unchecked"})
   public CreatedT create(TypeDescriptor<?> typeDescriptor, Schema schema) {
+    CachedEntry<CreatedT> fast = lastEntry;
+    if (fast != null && fast != POLYMORPHIC) {
+      TypeDescriptor<?> k = fast.key;
+      CreatedT v = fast.value;
+      if (k != null && v != null && (k == typeDescriptor || k.equals(typeDescriptor))) {
+        return v;
+      }
+    }
     ConcurrentHashMap<TypeDescriptor<?>, CreatedT> cache = getCache();
     CreatedT cached = cache.get(typeDescriptor);
     if (cached != null) {
+      updateLastEntry(fast, typeDescriptor, cached);
       return cached;
     }
-    cached = innerFactory.create(typeDescriptor, schema);
-    cache.put(typeDescriptor, cached);
-    return cached;
+    CreatedT created = innerFactory.create(typeDescriptor, schema);
+    CreatedT existing = cache.putIfAbsent(typeDescriptor, created);
+    CreatedT result = existing != null ? existing : created;
+    updateLastEntry(fast, typeDescriptor, result);
+    return result;
+  }
+
+  private void updateLastEntry(
+      @Nullable CachedEntry<CreatedT> observed, TypeDescriptor<?> key, CreatedT value) {
+    if (observed == POLYMORPHIC) {
+      return;
+    }
+    if (observed == null) {
+      if (!LAST_ENTRY_UPDATER.compareAndSet(this, null, new CachedEntry<>(key, value))) {
+        CachedEntry<?> current = lastEntry;
+        if (current != POLYMORPHIC
+            && current != null
+            && current.key != null
+            && !current.key.equals(key)) {
+          LAST_ENTRY_UPDATER.compareAndSet(this, current, POLYMORPHIC);
+        }
+      }
+    } else {
+      LAST_ENTRY_UPDATER.compareAndSet(this, observed, POLYMORPHIC);
+    }
   }
 
   @Override

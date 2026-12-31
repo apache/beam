@@ -20,6 +20,7 @@ package org.apache.beam.sdk.schemas.utils;
 import static org.apache.beam.sdk.util.ByteBuddyUtils.getClassLoadingStrategy;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -56,6 +57,7 @@ import net.bytebuddy.implementation.bytecode.member.MethodReturn;
 import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
 import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.matcher.ElementMatchers;
+import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.FieldValueTypeInformation;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaUserTypeCreator;
@@ -63,6 +65,7 @@ import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.DefaultTypeConversionsFa
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.InjectPackageStrategy;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.TypeConversion;
 import org.apache.beam.sdk.schemas.utils.ByteBuddyUtils.TypeConversionsFactory;
+import org.apache.beam.sdk.schemas.utils.ReflectUtils.TypeDescriptorWithSchema;
 import org.apache.beam.sdk.util.Preconditions;
 import org.apache.beam.sdk.util.common.ReflectHelpers;
 import org.apache.beam.sdk.values.TypeDescriptor;
@@ -172,7 +175,7 @@ public class AutoValueUtils {
                     c,
                     schema,
                     fieldValueTypeSupplier,
-                    new DefaultTypeConversionsFactory()))
+                    DefaultTypeConversionsFactory.INSTANCE))
         .orElse(null);
   }
 
@@ -225,10 +228,54 @@ public class AutoValueUtils {
     return true;
   }
 
+  private static final int MAX_BUILDER_CREATORS_PER_CLASS = 32;
+
+  private static final class PerClassBuilderCache {
+    final Map<TypeDescriptorWithSchema<?>, Optional<SchemaUserTypeCreator>> creators =
+        Maps.newConcurrentMap();
+  }
+
+  // Anchor AutoValue builder creator caches to the user class via ClassValue so user ClassLoaders
+  // can be garbage collected cleanly. Only populated for the stateless built-in supplier.
+  private static final ClassValue<PerClassBuilderCache> CACHED_BUILDER_CREATORS =
+      new ClassValue<PerClassBuilderCache>() {
+        @Override
+        protected PerClassBuilderCache computeValue(Class<?> type) {
+          return new PerClassBuilderCache();
+        }
+      };
+
   /**
    * Try to find an accessible builder class for creating an AutoValue class. Otherwise return null.
    */
   public static @Nullable SchemaUserTypeCreator getBuilderCreator(
+      TypeDescriptor<?> typeDescriptor,
+      Schema schema,
+      FieldValueTypeSupplier fieldValueTypeSupplier) {
+    if (fieldValueTypeSupplier.getClass() != AutoValueSchema.AbstractGetterTypeSupplier.class) {
+      return buildBuilderCreator(typeDescriptor, schema, fieldValueTypeSupplier);
+    }
+    PerClassBuilderCache perClassCache = CACHED_BUILDER_CREATORS.get(typeDescriptor.getRawType());
+    TypeDescriptorWithSchema<?> key = TypeDescriptorWithSchema.create(typeDescriptor, schema);
+    Optional<SchemaUserTypeCreator> existing = perClassCache.creators.get(key);
+    if (existing != null) {
+      return existing.orElse(null);
+    }
+    synchronized (perClassCache) {
+      existing = perClassCache.creators.get(key);
+      if (existing != null) {
+        return existing.orElse(null);
+      }
+      SchemaUserTypeCreator created =
+          buildBuilderCreator(typeDescriptor, schema, fieldValueTypeSupplier);
+      if (perClassCache.creators.size() < MAX_BUILDER_CREATORS_PER_CLASS) {
+        perClassCache.creators.put(key, Optional.ofNullable(created));
+      }
+      return created;
+    }
+  }
+
+  private static @Nullable SchemaUserTypeCreator buildBuilderCreator(
       TypeDescriptor<?> typeDescriptor,
       Schema schema,
       FieldValueTypeSupplier fieldValueTypeSupplier) {
@@ -330,7 +377,7 @@ public class AutoValueUtils {
 
     @Override
     public ByteCodeAppender appender(final Target implementationTarget) {
-      TypeConversionsFactory typeConversionsFactory = new DefaultTypeConversionsFactory();
+      TypeConversionsFactory typeConversionsFactory = DefaultTypeConversionsFactory.INSTANCE;
       ForLoadedType loadedBuilder = new ForLoadedType(builderClass);
       return (methodVisitor, implementationContext, instrumentedMethod) -> {
         // this + method parameters.

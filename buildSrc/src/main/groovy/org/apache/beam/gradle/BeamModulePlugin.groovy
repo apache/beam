@@ -166,9 +166,12 @@ class BeamModulePlugin implements Plugin<Project> {
 
     /**
      * If unset, no shading is performed. The jar and test jar archives are used during publishing.
-     * Otherwise the shadowJar and shadowTestJar artifacts are used during publishing.
+     * Otherwise the shadowJar is used during publishing, along with shadowTestJar when
+     * validateShadowJar is enabled (selective library shading) or the thin testJar when
+     * validateShadowJar is disabled (application fat JARs).
      *
-     * The shadowJar / shadowTestJar tasks execute the specified closure to configure themselves.
+     * The shadowJar (and shadowTestJar when enabled) tasks execute the specified closure to
+     * configure themselves.
      */
     Closure shadowClosure
 
@@ -621,21 +624,23 @@ class BeamModulePlugin implements Plugin<Project> {
     def dbcp2_version = "2.9.0"
     def errorprone_version = "2.31.0"
     // [bomupgrader] determined by: com.google.api:gax, consistent with: google_cloud_platform_libraries_bom
-    def gax_version = "2.91.0"
+    def gax_version = "2.94.0"
     def google_ads_version = "33.0.0"
     // [bomupgrader] determined by: com.google.api-client:google-api-client, consistent with: google_cloud_platform_libraries_bom
-    def google_api_client_version = "2.9.2"
+    def google_api_client_version = "2.9.4"
     // Suffix of the generated com.google.apis:google-api-services-* artifact versions
     // (e.g. v1b3-rev20260503-2.0.0). This is NOT the google-api-client version.
     def google_api_services_version_suffix = "2.0.0"
     def google_cloud_bigdataoss_version = "3.1.16"
+    // Bigdataoss 4.x requires Java 17+ and is binary-compatible with Hadoop 3.4+.
+    def google_cloud_bigdataoss_java17_version = "4.0.4"
     def google_code_gson_version = "2.10.1"
     def google_oauth_clients_version = "1.34.1"
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
     def grpc_version = "1.85.1"
     // [bomupgrader] determined by: com.google.guava:guava, consistent with: google_cloud_platform_libraries_bom
-    def guava_version = "33.7.2-jre"
-    def hadoop_version = "3.4.2"
+    def guava_version = "33.8.0-jre"
+    def hadoop_version = "3.4.3"
     def hamcrest_version = "2.1"
     def influxdb_version = "2.19"
     def httpclient_version = "4.5.13"
@@ -651,7 +656,7 @@ class BeamModulePlugin implements Plugin<Project> {
     // [bomupgrader] determined by: io.grpc:grpc-netty, consistent with: google_cloud_platform_libraries_bom
     def netty_version = "4.2.17.Final"
     // [bomupgrader] determined by: io.opentelemetry:opentelemetry-sdk, consistent with: google_cloud_platform_libraries_bom
-    def opentelemetry_version = "1.67.0"
+    def opentelemetry_version = "1.68.0"
     def opentelemetry_contrib_version = "1.52.0"
     def postgres_version = "42.6.2"
     // [bomupgrader] determined by: com.google.protobuf:protobuf-java, consistent with: google_cloud_platform_libraries_bom
@@ -677,6 +682,9 @@ class BeamModulePlugin implements Plugin<Project> {
     // Export Spark versions, so they are defined in a single place only
     project.ext.spark3_version = spark3_version
     project.ext.spark4_version = spark4_version
+    // Export Hadoop and Java 17+ bigdataoss versions, so they are defined in a single place only
+    project.ext.hadoop_version = hadoop_version
+    project.ext.google_cloud_bigdataoss_java17_version = google_cloud_bigdataoss_java17_version
     // version for BigQueryMetastore catalog (used by sdks:java:io:iceberg:bqms)
     // TODO: remove this and download the jar normally when the catalog gets
     // open-sourced (https://github.com/apache/iceberg/pull/11039)
@@ -779,14 +787,14 @@ class BeamModulePlugin implements Plugin<Project> {
         google_cloud_core_grpc                      : "com.google.cloud:google-cloud-core-grpc", // google_cloud_platform_libraries_bom sets version
         google_cloud_core_http                      : "com.google.cloud:google-cloud-core-http", // google_cloud_platform_libraries_bom sets version
         google_cloud_dataflow_java_proto_library_all: "com.google.cloud.dataflow:google-cloud-dataflow-java-proto-library-all:0.5.160304",
-        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.11.0",   // [bomupgrader] sets version
+        google_cloud_datastore_v1_proto_client      : "com.google.cloud.datastore:datastore-v1-proto-client:3.14.0",   // [bomupgrader] sets version
         google_cloud_firestore                      : "com.google.cloud:google-cloud-firestore", // google_cloud_platform_libraries_bom sets version
         google_cloud_kms                            : "com.google.cloud:google-cloud-kms", // google_cloud_platform_libraries_bom sets version
         google_cloud_logging                        : "com.google.cloud:google-cloud-logging", // google_cloud_platform_libraries_bom sets version
         google_cloud_pubsub                         : "com.google.cloud:google-cloud-pubsub", // google_cloud_platform_libraries_bom sets version
         // [bomupgrader] the BOM version is set by scripts/tools/bomupgrader.py. If update manually, also update
         // libraries-bom version on sdks/java/container/license_scripts/dep_urls_java.yaml
-        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.94.0",
+        google_cloud_platform_libraries_bom         : "com.google.cloud:libraries-bom:26.97.0",
         google_cloud_secret_manager                 : "com.google.cloud:google-cloud-secretmanager", // google_cloud_platform_libraries_bom sets version
         google_cloud_spanner                        : "com.google.cloud:google-cloud-spanner", // google_cloud_platform_libraries_bom sets version
         google_cloud_storage                        : "com.google.cloud:google-cloud-storage", // google_cloud_platform_libraries_bom sets version
@@ -924,7 +932,7 @@ class BeamModulePlugin implements Plugin<Project> {
         slf4j_jul_to_slf4j                          : "org.slf4j:jul-to-slf4j:$slf4j_version",
         slf4j_log4j12                               : "org.slf4j:slf4j-log4j12:$slf4j_version",
         slf4j_jcl                                   : "org.slf4j:slf4j-jcl:$slf4j_version",
-        snappy_java                                 : "org.xerial.snappy:snappy-java:1.1.10.4",
+        snappy_java                                 : "org.xerial.snappy:snappy-java:1.1.10.9",
         solace                                      : "com.solacesystems:sol-jcsmp:$solace_version",
         spark_core                                  : "org.apache.spark:spark-core_2.11:$spark2_version",
         spark_streaming                             : "org.apache.spark:spark-streaming_2.11:$spark2_version",
@@ -1307,6 +1315,11 @@ class BeamModulePlugin implements Plugin<Project> {
         // Only skip checkerframework if explicitly requested
         skipCheckerFramework = project.hasProperty('enableCheckerFramework') &&
             !parseBooleanProperty(project, 'enableCheckerFramework')
+        if (isRelease(project)) {
+          // disable Checker Framework for release build (significant overhead
+          // when compiling full codes)
+          skipCheckerFramework = true
+        }
 
         // Always exclude checkerframework on tests. It's slow, and it often
         // raises erroneous error because we don't have checker annotations for
@@ -1533,6 +1546,10 @@ class BeamModulePlugin implements Plugin<Project> {
       // command-line. This is useful for pre-commit which runs spotless separately.
       def disableSpotlessCheck = project.hasProperty('disableSpotlessCheck') &&
           project.disableSpotlessCheck == 'true'
+      // skip spotlessCheck and reduce overhead in release build
+      if (isRelease(project)) {
+        disableSpotlessCheck = true
+      }
       project.spotless {
         enforceCheck !disableSpotlessCheck
         java {
@@ -1765,6 +1782,13 @@ class BeamModulePlugin implements Plugin<Project> {
         }
       }
 
+      // Only publish a shaded test JAR when validateShadowJar is enabled (selective library
+      // shading with relocations, e.g. :sdks:java:core). Application fat-JAR modules
+      // (validateShadowJar: false, e.g. expansion services, job servers, SQL JDBC) publish a thin
+      // testJar so -tests.jar only packages sourceSets.test.output instead of duplicating the fat
+      // runtime classpath and test dependencies.
+      boolean publishShadowTestJar = configuration.shadowClosure && configuration.validateShadowJar
+
       // Always configure the shadowJar archiveClassifier and merge service files.
       if (configuration.shadowClosure) {
         // Only set the classifer on the unshaded classes if we are shading.
@@ -1780,25 +1804,44 @@ class BeamModulePlugin implements Plugin<Project> {
           }
         } << configuration.shadowClosure)
 
-        // Always configure the shadowTestJar archiveClassifier and merge service files.
-        project.task('shadowTestJar', type: ShadowJar, {
-          group = "Shadow"
-          description = "Create a combined JAR of project and test dependencies"
-          archiveClassifier = "tests"
-          from project.sourceSets.test.output
-          configurations = [
-            project.configurations.testRuntimeMigration
-          ]
-          zip64 true
-          exclude "META-INF/INDEX.LIST"
-          exclude "META-INF/*.SF"
-          exclude "META-INF/*.DSA"
-          exclude "META-INF/*.RSA"
-        } << configuration.shadowClosure)
+        if (!publishShadowTestJar) {
+          project.tasks.register("testJar", Jar) {
+            group = "Jar"
+            description = "Create a JAR of test classes"
+            archiveClassifier = "tests"
+            from project.sourceSets.test.output
+            zip64 true
+            exclude "META-INF/INDEX.LIST"
+            exclude "META-INF/*.SF"
+            exclude "META-INF/*.DSA"
+            exclude "META-INF/*.RSA"
+          }
+        }
+
+        if (publishShadowTestJar || configuration.testShadowJar) {
+          // Always configure the shadowTestJar archiveClassifier and merge service files.
+          project.task('shadowTestJar', type: ShadowJar, {
+            group = "Shadow"
+            description = "Create a combined JAR of project and test dependencies"
+            // Avoid colliding with thin testJar's "tests" classifier when shadowTestJar is only
+            // used internally by testShadowJar on fat-JAR modules (validateShadowJar: false).
+            archiveClassifier = publishShadowTestJar ? "tests" : "shadow-tests"
+            from project.sourceSets.test.output
+            configurations = [
+              project.configurations.testRuntimeMigration
+            ]
+            zip64 true
+            exclude "META-INF/INDEX.LIST"
+            exclude "META-INF/*.SF"
+            exclude "META-INF/*.DSA"
+            exclude "META-INF/*.RSA"
+          } << configuration.shadowClosure)
+        }
 
         // Ensure that shaded jar and test-jar are part of their own configuration artifact sets
         project.artifacts.shadow project.shadowJar
-        project.artifacts.shadowTest project.shadowTestJar
+        project.artifacts.shadowTest(
+            (publishShadowTestJar || configuration.testShadowJar) ? project.shadowTestJar : project.testJar)
 
         if (configuration.testShadowJar) {
           // Use a configuration and dependency set which represents the execution classpath using shaded artifacts for tests.
@@ -2007,7 +2050,7 @@ class BeamModulePlugin implements Plugin<Project> {
         // Only build artifacts for archives if we are publishing
         if (configuration.shadowClosure) {
           project.artifacts.archives project.shadowJar
-          project.artifacts.archives project.shadowTestJar
+          project.artifacts.archives(publishShadowTestJar ? project.shadowTestJar : project.testJar)
         } else {
           project.artifacts.archives project.jar
           project.artifacts.archives project.testJar
@@ -2044,7 +2087,7 @@ class BeamModulePlugin implements Plugin<Project> {
               if (configuration.shadowClosure) {
                 artifact project.shadowJar
                 if (testExists) {
-                  artifact project.shadowTestJar
+                  artifact(publishShadowTestJar ? project.shadowTestJar : project.testJar)
                 }
               } else {
                 artifact project.jar

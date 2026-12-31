@@ -17,7 +17,7 @@
  */
 
 import { Label } from "./githubUtils";
-const { NO_MATCHING_LABEL } = require("./constants");
+const { NO_MATCHING_LABEL, MANUAL_REVIEW_COMMAND } = require("./constants");
 
 export interface AssignReviewerOptions {
   labels?: (string | Label)[];
@@ -82,7 +82,7 @@ export function assignReviewer(
 Note: If you would like to opt out of this review, comment \`assign to next reviewer\`.
 
 Available commands:
-- \`stop reviewer notifications\` - opt out of the automated review tooling
+- \`stop reviewer notifications\` - opt out of the automated review tooling (committers and trusted contributors only)
 - \`remind me after tests pass\` - tag the comment author after tests pass
 - \`waiting on author\` - shift the attention set back to the author (any comment or push by the author will return the attention set to the reviewers)
 
@@ -91,7 +91,7 @@ The PR bot will only process comments in the main thread (not review comments).`
 }
 
 export function failingChecksCantAssign(): string {
-  return "Checks are failing. Will not request review until checks are succeeding. If you'd like to override that behavior, comment `assign set of reviewers`";
+  return "Checks are failing. Will not request review until checks are succeeding. Committers and trusted contributors can override this behavior by commenting `assign set of reviewers`.";
 }
 
 export function someChecksFailing(reviewersToNotify: string[]): string {
@@ -99,7 +99,7 @@ export function someChecksFailing(reviewersToNotify: string[]): string {
 }
 
 export function stopNotifications(reason: string): string {
-  return `Stopping reviewer notifications for this pull request: ${reason}. If you'd like to restart, comment \`assign set of reviewers\``;
+  return `Stopping reviewer notifications for this pull request: ${reason}. Committers and trusted contributors can restart notifications by commenting \`assign set of reviewers\`.`;
 }
 
 export function remindReviewerAfterTestsPass(requester: string): string {
@@ -178,7 +178,7 @@ export function assignNewReviewer(
 
   commentString += `
 Available commands:
-- \`stop reviewer notifications\` - opt out of the automated review tooling
+- \`stop reviewer notifications\` - opt out of the automated review tooling (committers and trusted contributors only)
 - \`remind me after tests pass\` - tag the comment author after tests pass
 - \`waiting on author\` - shift the attention set back to the author (any comment or push by the author will return the attention set to the reviewers)`;
   return commentString;
@@ -191,4 +191,82 @@ export function slowReview(reviewers: string[]): string {
   }
 
   return commentString;
+}
+
+export function externalCommandNotAllowed(
+  command: string,
+  assignedReviewers: string[] = [],
+  stopReviewerNotifications: boolean = false
+): string {
+  const seen = new Set<string>();
+  const reviewers: string[] = [];
+  for (const reviewer of assignedReviewers || []) {
+    if (reviewer && !seen.has(reviewer.toLowerCase())) {
+      seen.add(reviewer.toLowerCase());
+      reviewers.push(reviewer);
+    }
+  }
+  const formatted = reviewers.map((r) => `\`${r}\``).join(", ");
+
+  if (stopReviewerNotifications) {
+    const assignedNote =
+      reviewers.length > 0
+        ? ` Reviewers currently assigned to this PR: ${formatted}.`
+        : "";
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `Automated reviewer notifications are currently stopped for this PR and can only be restarted by a Beam committer or trusted contributor.${assignedNote}`
+    );
+  }
+
+  if (command === MANUAL_REVIEW_COMMAND) {
+    if (reviewers.length > 0) {
+      return (
+        `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+        `Please do not manually request reviewers so \`pr-bot\` can keep managing reviewer assignment. ` +
+        `Reviewers are already assigned to this PR: ${formatted}.`
+      );
+    }
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `Please do not manually request reviewers so \`pr-bot\` can manage reviewer assignment once checks and prerequisites are ready.`
+    );
+  }
+
+  if (reviewers.length > 0) {
+    return (
+      `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+      `\`pr-bot\` is already managing reviewer assignment for this PR. ` +
+      `Reviewers are already assigned to this PR: ${formatted}.`
+    );
+  }
+  return (
+    `The \`${command}\` command is limited to Beam committers and trusted contributors. ` +
+    `Reviewers will be assigned automatically by \`pr-bot\` once checks and prerequisites are ready.`
+  );
+}
+
+export function missingAuthorAttestation(): string {
+  return (
+    `Holding human reviewer assignment until the author review attestation in the PR description is checked:\n\n` +
+    `\`- [x] I, the PR author, have personally reviewed every line of this PR.\`\n\n` +
+    `Please edit the PR description to confirm you have reviewed every line of the change — you can copy the checked line above into your PR description (or check the matching checkbox in the PR template; see [AI_POLICY.md](https://github.com/apache/beam/blob/master/AI_POLICY.md)). ` +
+    `Once checked, \`pr-bot\` will proceed with reviewer assignment once automated review (\`ready-for-human\`) and CI checks pass.`
+  );
+}
+
+export function awaitingAutomatedReview(
+  hasReviewedByGemini: boolean = true
+): string {
+  if (!hasReviewedByGemini) {
+    return (
+      `Holding human reviewer assignment because this PR does not yet have the \`ready-for-human\` label and automated review has not completed. ` +
+      `Please comment \`/gemini review\` to trigger automated review (or ask a Beam committer to apply \`ready-for-human\` directly). ` +
+      `If you need help, please reach out to [dev@beam.apache.org](https://beam.apache.org/community/contact-us/).`
+    );
+  }
+  return (
+    `Holding human reviewer assignment while automated review findings remain open (this PR does not yet have the \`ready-for-human\` label). ` +
+    `Please address the Critical/High/Medium findings posted by the automated review (and mark addressed review threads as resolved) and re-run \`/gemini review\` so \`ready-for-human\` can be applied.`
+  );
 }

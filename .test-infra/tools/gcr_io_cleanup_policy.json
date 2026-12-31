@@ -1,0 +1,57 @@
+[
+  {
+    "name": "delete-stale-ci-images",
+    "action": {
+      "type": "Delete"
+    },
+    "condition": {
+      "tagState": "ANY",
+      "packageNamePrefixes": [
+        "beam-sdk/",
+        "beam-sdk-pr/",
+        "beam_portability/",
+        "beamgrafana",
+        "beammetricssyncjenkins",
+        "beammetricssyncgithub"
+      ],
+      "olderThan": "42d"
+    }
+  },
+  {
+    "name": "keep-latest-ci-images",
+    "action": {
+      "type": "Keep"
+    },
+    "condition": {
+      "tagState": "TAGGED",
+      "tagPrefixes": [
+        "latest"
+      ],
+      "packageNamePrefixes": [
+        "beam-sdk/",
+        "beam-sdk-pr/",
+        "beam_portability/",
+        "beamgrafana",
+        "beammetricssyncjenkins",
+        "beammetricssyncgithub"
+      ]
+    }
+  },
+  {
+    "name": "keep-most-recent-ci-image",
+    "action": {
+      "type": "Keep"
+    },
+    "mostRecentVersions": {
+      "packageNamePrefixes": [
+        "beam-sdk/",
+        "beam-sdk-pr/",
+        "beam_portability/",
+        "beamgrafana",
+        "beammetricssyncjenkins",
+        "beammetricssyncgithub"
+      ],
+      "keepCount": 1
+    }
+  }
+]

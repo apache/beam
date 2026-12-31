@@ -106,7 +106,8 @@ abstract class RecordDeltaTaskWriter {
   private final FileWriterFactory<Record> writerFactory;
   private final OutputFileFactory fileFactory;
   private final FileIO io;
-  private final long targetFileSize;
+  private final long targetDataFileSize;
+  private final long targetDeleteFileSize;
   private final Schema deleteSchema;
 
   /** Column position in the table schema of each {@link #deleteSchema} field. */
@@ -133,7 +134,8 @@ abstract class RecordDeltaTaskWriter {
       FileWriterFactory<Record> writerFactory,
       OutputFileFactory fileFactory,
       FileIO io,
-      long targetFileSize,
+      long targetDataFileSize,
+      long targetDeleteFileSize,
       Schema schema,
       Schema deleteSchema,
       boolean upsert) {
@@ -141,7 +143,8 @@ abstract class RecordDeltaTaskWriter {
     this.writerFactory = writerFactory;
     this.fileFactory = fileFactory;
     this.io = io;
-    this.targetFileSize = targetFileSize;
+    this.targetDataFileSize = targetDataFileSize;
+    this.targetDeleteFileSize = targetDeleteFileSize;
     this.deleteSchema = deleteSchema;
     List<Types.NestedField> pkFields = deleteSchema.columns();
     this.pkPos = new int[pkFields.size()];
@@ -301,13 +304,14 @@ abstract class RecordDeltaTaskWriter {
 
   @SuppressWarnings("argument")
   private RollingDataWriter<Record> newDataWriter(@Nullable PartitionKey partition) {
-    return new RollingDataWriter<>(writerFactory, fileFactory, io, targetFileSize, spec, partition);
+    return new RollingDataWriter<>(
+        writerFactory, fileFactory, io, targetDataFileSize, spec, partition);
   }
 
   @SuppressWarnings("argument")
   private RollingEqualityDeleteWriter<Record> newDeleteWriter(@Nullable PartitionKey partition) {
     return new RollingEqualityDeleteWriter<>(
-        writerFactory, fileFactory, io, targetFileSize, spec, partition);
+        writerFactory, fileFactory, io, targetDeleteFileSize, spec, partition);
   }
 
   /** One partition's rolling data and equality-delete writers, each opened on first use. */
@@ -399,11 +403,21 @@ abstract class RecordDeltaTaskWriter {
         FileWriterFactory<Record> writerFactory,
         OutputFileFactory fileFactory,
         FileIO io,
-        long targetFileSize,
+        long targetDataFileSize,
+        long targetDeleteFileSize,
         Schema schema,
         Schema deleteSchema,
         boolean upsert) {
-      super(spec, writerFactory, fileFactory, io, targetFileSize, schema, deleteSchema, upsert);
+      super(
+          spec,
+          writerFactory,
+          fileFactory,
+          io,
+          targetDataFileSize,
+          targetDeleteFileSize,
+          schema,
+          deleteSchema,
+          upsert);
       this.writer = newPartitionWriter(null);
     }
 
@@ -427,11 +441,21 @@ abstract class RecordDeltaTaskWriter {
         FileWriterFactory<Record> writerFactory,
         OutputFileFactory fileFactory,
         FileIO io,
-        long targetFileSize,
+        long targetDataFileSize,
+        long targetDeleteFileSize,
         Schema schema,
         Schema deleteSchema,
         boolean upsert) {
-      super(spec, writerFactory, fileFactory, io, targetFileSize, schema, deleteSchema, upsert);
+      super(
+          spec,
+          writerFactory,
+          fileFactory,
+          io,
+          targetDataFileSize,
+          targetDeleteFileSize,
+          schema,
+          deleteSchema,
+          upsert);
       this.partitionKey = new PartitionKey(spec, schema);
       this.wrapper = new InternalRecordWrapper(schema.asStruct());
     }
@@ -458,7 +482,8 @@ abstract class RecordDeltaTaskWriter {
       PartitionSpec spec,
       Set<Integer> equalityFieldIds,
       boolean upsert,
-      long targetFileSizeBytes,
+      long targetDataFileSizeBytes,
+      long targetDeleteFileSizeBytes,
       OutputFileFactory fileFactory,
       FileFormat dataFormat,
       FileFormat deleteFormat) {
@@ -478,7 +503,8 @@ abstract class RecordDeltaTaskWriter {
           writerFactory,
           fileFactory,
           table.io(),
-          targetFileSizeBytes,
+          targetDataFileSizeBytes,
+          targetDeleteFileSizeBytes,
           table.schema(),
           deleteSchema,
           upsert);
@@ -488,11 +514,31 @@ abstract class RecordDeltaTaskWriter {
           writerFactory,
           fileFactory,
           table.io(),
-          targetFileSizeBytes,
+          targetDataFileSizeBytes,
+          targetDeleteFileSizeBytes,
           table.schema(),
           deleteSchema,
           upsert);
     }
+  }
+
+  /** The table's target data file size ({@code write.target-file-size-bytes}, 512 MiB fallback). */
+  static long targetDataFileSize(Table table) {
+    return PropertyUtil.propertyAsLong(
+        table.properties(),
+        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
+  }
+
+  /**
+   * The table's target delete file size ({@code write.delete.target-file-size-bytes}, 64 MiB
+   * fallback).
+   */
+  static long targetDeleteFileSize(Table table) {
+    return PropertyUtil.propertyAsLong(
+        table.properties(),
+        TableProperties.DELETE_TARGET_FILE_SIZE_BYTES,
+        TableProperties.DELETE_TARGET_FILE_SIZE_BYTES_DEFAULT);
   }
 
   /** The table's default data file format ({@code write.format.default}, Parquet fallback). */

@@ -232,7 +232,7 @@ The following must be manually done or confirmed:
 - [ ] The `master` branch has the SNAPSHOT/dev version incremented.
 - [ ] The release branch has the SNAPSHOT/dev version to be released.
 - [ ] The Dataflow container image should be modified to the version to be released.
-- [ ] Due to current limitation in the workflow, you must navigate to https://github.com/apache/beam/actions/workflows/beam_Release_NightlySnapshot.yml and click "Run workflow" and select the **tag** just created (v2.xx.0-RC00) to build a snapshot.
+- [ ] Navigate to https://github.com/apache/beam/actions/workflows/beam_Release_NightlySnapshot.yml, click "Run workflow" from the **master** branch, and set the `REF` input to the **tag** just created (`v2.xx.0-RC00`) to build a snapshot.
 - [ ] Manually update `CHANGES.md` on `master` by adding a new section for the
   next release
   ([example](https://github.com/apache/beam/commit/96ab1fb3fe07acf7f7dc9d8c829ae36890d1535c)).
@@ -519,6 +519,38 @@ The following should be confirmed:
 - [ ] The release branch is unchanged.
 - [ ] There is a commit not on the release branch with the version adjusted.
 - [ ] The RC tag points to that commit.
+
+### Trigger Python wheel builds for the RC Tag
+
+Python source distributions and wheels are built from `master` via
+[build_wheels.yml](https://github.com/apache/beam/actions/workflows/build_wheels.yml)
+so that release wheels always execute on the `master`-scoped release runner pool.
+Trigger the workflow immediately after pushing the RC tag (it takes ~30–45 minutes
+and `build_release_candidate.yml` will wait for it when staging Python artifacts):
+
+```bash
+gh workflow run build_wheels.yml \
+  --repo apache/beam \
+  --ref master \
+  -f RC_TAG="v${RELEASE_VERSION}-RC${RC_NUM}"
+```
+
+Alternatively, navigate to
+https://github.com/apache/beam/actions/workflows/build_wheels.yml, click
+"Run workflow" from the **master** branch, and set `RC_TAG` to
+`v${RELEASE_VERSION}-RC${RC_NUM}`.
+
+> **Note for emergency patch releases:** Because `build_wheels.yml` always runs
+> from `master`, RC tags cut from older release branches inherit `master`'s
+> `PY_VERSIONS_FULL` matrix and `.github/actions/build-python-wheels` action
+> definition by default. If the older branch supports a different set of Python
+> versions than `master`, pass `-f PY_VERSIONS="cp310-* cp311-* cp312-* cp313-*"`
+> (matching the branch's supported versions) when dispatching `build_wheels.yml`.
+> Also verify that `.github/actions/build-python-wheels` on `master` (e.g.
+> `cibuildwheel` / `CIBW_BEFORE_BUILD` pinning) remains compatible with the
+> older branch.
+
+- [ ] `build_wheels.yml` has been triggered from `master` with `RC_TAG=v${RELEASE_VERSION}-RC${RC_NUM}`.
 
 ### Create a draft, pre-release Github release for the RC Tag
 

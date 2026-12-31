@@ -24,7 +24,6 @@ on:
 
 # Setting explicit permissions for the action to avoid the default permissions
 permissions:
-  actions: write
   pull-requests: read
   checks: read
   contents: read
@@ -56,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           service_account: ${{ secrets.GCP_SA_EMAIL }}
           credentials_json: ${{ secrets.GCP_SA_KEY }}

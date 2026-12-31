@@ -23,7 +23,8 @@ set -e # Exit immediately if a command exits with a non-zero status.
 
 # --- Configuration ---
 # Keep versions, cache filenames, and POM dependency/shading rules in sync with
-# `sdks/python/apache_beam/cli/sql.py` (`beam sql`).
+# `sdks/python/apache_beam/cli/sql.py` (`beam sql`). The cache filenames are also used by
+# `examples/notebooks/get-started/iceberg-cdc-quickstart.ipynb`.
 DEFAULT_BEAM_VERSION="2.80.0"
 MAIN_CLASS="org.apache.beam.sdk.extensions.sql.jdbc.BeamSqlLine"
 # Directory to store cached classpaths and executable JAR files
@@ -140,6 +141,25 @@ function normalize_beam_version() {
       BEAM_VERSION="${BEAM_VERSION%-*}-SNAPSHOT"
       ;;
   esac
+}
+
+# Returns 0 if BEAM_VERSION (e.g. "2.80.0" or "2.80.0-SNAPSHOT") is >= $1.$2.$3.
+function beam_version_at_least() {
+  local min_major="$1" min_minor="$2" min_patch="$3"
+  local re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?'
+  if [[ ! "${BEAM_VERSION}" =~ $re ]]; then
+    return 1
+  fi
+  local major="${BASH_REMATCH[1]}"
+  local minor="${BASH_REMATCH[2]}"
+  local patch="${BASH_REMATCH[4]:-0}"
+  if (( 10#${major} != min_major )); then
+    (( 10#${major} > min_major ))
+  elif (( 10#${minor} != min_minor )); then
+    (( 10#${minor} > min_minor ))
+  else
+    (( 10#${patch} >= min_patch ))
+  fi
 }
 
 function usage() {
@@ -436,15 +456,17 @@ else
     <dependencies>
 EOL
 # Add IO and Runner dependencies
+  # IcebergIO moved from Hadoop 3.3.6 to 3.4.3 (and bigdataoss 4.x) in Beam 2.80.0.
+  PIN_BIGDATAOSS_FOR_ICEBERG=false
+  if beam_version_at_least 2 80 0; then
+    PIN_BIGDATAOSS_FOR_ICEBERG=true
+  fi
+  ADDED_BIGDATAOSS=false
   for io in "${IO_CONNECTORS[@]}"; do
     add_beam_dependency "beam-sdks-java-io-${io}"
     case "${io}" in
       delta)
         add_beam_dependency "beam-sdks-java-extensions-sql-delta"
-        add_dependency "com.google.cloud.bigdataoss" "gcs-connector" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "util-hadoop" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "gcsio" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
-        add_dependency "com.google.cloud.bigdataoss" "util" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
         ;;
       iceberg)
         add_beam_dependency "beam-sdks-java-extensions-sql-iceberg"
@@ -453,6 +475,13 @@ EOL
         add_dependency "org.apache.iceberg" "iceberg-gcp" "${ICEBERG_VERSION}"
         ;;
     esac
+    if [[ "${io}" == "delta" || ("${io}" == "iceberg" && "${PIN_BIGDATAOSS_FOR_ICEBERG}" == "true") ]] && [ "${ADDED_BIGDATAOSS}" = false ]; then
+      add_dependency "com.google.cloud.bigdataoss" "gcs-connector" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "util-hadoop" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "gcsio" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      add_dependency "com.google.cloud.bigdataoss" "util" "${BIGDATAOSS_GCS_CONNECTOR_VERSION}"
+      ADDED_BIGDATAOSS=true
+    fi
   done
   add_beam_dependency "beam-sdks-java-extensions-sql-jdbc"
   RUNNER_ARTIFACT=""

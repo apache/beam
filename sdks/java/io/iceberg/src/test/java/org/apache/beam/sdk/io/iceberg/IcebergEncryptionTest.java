@@ -169,6 +169,39 @@ public class IcebergEncryptionTest implements Serializable {
   }
 
   /**
+   * A {@link SideInputTable} built from a catalog config resolves the secret placeholders in the
+   * catalog properties before creating the KMS client: here the KMS implementation class name comes
+   * from a secret, so an unresolved placeholder would fail to load.
+   */
+  @Test
+  public void testSideInputTableResolvesSecretPlaceholdersForKms() {
+    IcebergCatalogConfig secretConfig =
+        catalogConfig.toBuilder()
+            .setCatalogProperties(
+                ImmutableMap.<String, String>builder()
+                    .put(CatalogProperties.CATALOG_IMPL, EncryptedTestCatalog.class.getName())
+                    .put(CatalogProperties.WAREHOUSE_LOCATION, warehouse)
+                    .put(
+                        CatalogProperties.ENCRYPTION_KMS_IMPL,
+                        "${type:TestSecret;secret:" + TestKms.class.getName() + "}")
+                    .build())
+            .build();
+    Table table =
+        secretConfig
+            .catalog()
+            .buildTable(tableId, TestFixtures.SCHEMA)
+            .withProperty(TableProperties.FORMAT_VERSION, "3")
+            .withProperty(TableProperties.ENCRYPTION_TABLE_KEY, TestKms.MASTER_KEY_ID)
+            .create();
+    SerializableTableSpec spec =
+        SerializableTableSpec.fromTable(tableId.toString(), table, secretConfig);
+
+    SideInputTable sideInputTable = new SideInputTable(spec, secretConfig);
+
+    assertThat(sideInputTable.encryption(), Matchers.instanceOf(StandardEncryptionManager.class));
+  }
+
+  /**
    * Spec: data files in an encrypted table are encrypted, and the manifest entry carries the
    * per-file {@code key_metadata} needed to decrypt them.
    */
@@ -356,6 +389,25 @@ public class IcebergEncryptionTest implements Serializable {
             true);
 
     assertEquals(ImmutableList.of(0L, 3L), idsOf(records));
+  }
+
+  @Test
+  public void testReadAppliesEncryptedEqualityDeletes() throws IOException {
+    Table table = createEncryptedTable(CDC_SCHEMA);
+    DataFile dataFile =
+        writeDataFileWithIceberg(
+            table, cdcRecord(0L, "keep-0"), cdcRecord(1L, "drop"), cdcRecord(2L, "keep-2"));
+    table.newAppend().appendFile(dataFile).commit();
+    table.newRowDelta().addDeletes(writeEqualityDelete(table, dataFile, "drop")).commit();
+
+    PCollection<Row> rows =
+        readPipeline.apply("Read encrypted table", IcebergIO.readRows(catalogConfig).from(tableId));
+
+    PAssert.that(rows)
+        .containsInAnyOrder(
+            TestFixtures.asRows(
+                ImmutableList.of(cdcRecord(0L, "keep-0"), cdcRecord(2L, "keep-2"))));
+    readPipeline.run().waitUntilFinish();
   }
 
   /** Creates a v3 table with a table encryption key, i.e. an encrypted table. */

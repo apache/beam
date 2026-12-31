@@ -179,6 +179,9 @@ final class TableSetup implements Serializable {
     Schema cdcDataSchema = cdcDataSchema(destString, dataSchema, tableSchema);
     Set<Integer> equalityFieldIds = equalityFieldIds(destString, tableSchema);
     requireNonNullableEqualityFields(destString, tableSchema, equalityFieldIds);
+    for (int fieldId : equalityFieldIds) {
+      requireNonGeoEqualityColumn(destString, checkStateNotNull(tableSchema.findField(fieldId)));
+    }
     Schema pkSchema = pkSchema(tableSchema, cdcDataSchema, equalityFieldIds);
 
     RowCoder pkCoder = RowCoder.of(pkSchema);
@@ -330,6 +333,7 @@ final class TableSetup implements Serializable {
                 + createSchema
                 + ".");
       }
+      requireNonGeoEqualityColumn(destString, field);
       // Iceberg refuses an OPTIONAL identifier field with a cryptic error; detect the nullable
       // Beam field here so the message names the input field the user controls.
       if (createSchema.getField(column).getType().getNullable()) {
@@ -441,8 +445,8 @@ final class TableSetup implements Serializable {
 
   /**
    * Column-by-column type and nullability check behind the name check, so the writer can convert
-   * every value: see {@link #takes}. A non-null input column on an optional table column is fine;
-   * the reverse is not.
+   * every value: see {@link #fitsTableType} and {@link #takes}. A non-null input column, list
+   * element, map value or struct field on an optional table one is fine; the reverse is not.
    */
   private static void requireMatchingColumnTypes(
       String destString, Schema canonical, Schema dataSchema, List<Types.NestedField> columns) {
@@ -450,8 +454,11 @@ final class TableSetup implements Serializable {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!tableType.withNullable(false).equals(inputType.withNullable(false))
-          && !takes(columns.get(i).type(), icebergType(inputType))) {
+      Type column = columns.get(i).type();
+      boolean fits = fitsTableType(inputType.withNullable(false), tableType.withNullable(false));
+      @Nullable Type input = fits ? null : icebergType(inputType);
+      if (!fits && !takes(column, input)) {
+        // A Beam type doesn't print its logical type's argument, such as a geometry's CRS.
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
                 + destString
@@ -461,7 +468,9 @@ final class TableSetup implements Serializable {
                 + inputType
                 + " in the input but "
                 + tableType
-                + " in the table. Align the input schema with the table.");
+                + " in the table"
+                + (input == null ? "" : " (Iceberg types " + input + " and " + column + ")")
+                + ". Align the input schema with the table.");
       }
       if (inputType.getNullable() && !tableType.getNullable()) {
         throw new TableConfigException(
@@ -473,6 +482,56 @@ final class TableSetup implements Serializable {
                 + "with the table.");
       }
     }
+  }
+
+  /**
+   * Whether input values of {@code inputType} can be written as {@code tableType}: the same Beam
+   * types at every nesting level, and nullable only where the table is. Compares Beam types, so it
+   * holds for decimal, fixed and uuid, which {@link #icebergType} can't recreate from the input.
+   */
+  private static boolean fitsTableType(Schema.FieldType inputType, Schema.FieldType tableType) {
+    if (inputType.getNullable() && !tableType.getNullable()) {
+      return false;
+    }
+    if (inputType.getTypeName() != tableType.getTypeName()) {
+      return false;
+    }
+    switch (tableType.getTypeName()) {
+      case ARRAY:
+      case ITERABLE:
+        return fitsTableType(
+            checkStateNotNull(inputType.getCollectionElementType()),
+            checkStateNotNull(tableType.getCollectionElementType()));
+      case MAP:
+        return fitsTableType(
+                checkStateNotNull(inputType.getMapKeyType()),
+                checkStateNotNull(tableType.getMapKeyType()))
+            && fitsTableType(
+                checkStateNotNull(inputType.getMapValueType()),
+                checkStateNotNull(tableType.getMapValueType()));
+      case ROW:
+        return fieldsFitTable(
+            checkStateNotNull(inputType.getRowSchema()),
+            checkStateNotNull(tableType.getRowSchema()));
+      default:
+        return inputType.withNullable(false).equals(tableType.withNullable(false));
+    }
+  }
+
+  /** Struct fields are matched by position and name, like the top-level columns. */
+  private static boolean fieldsFitTable(Schema inputSchema, Schema tableSchema) {
+    if (inputSchema.getFieldCount() != tableSchema.getFieldCount()) {
+      return false;
+    }
+    for (int i = 0; i < tableSchema.getFieldCount(); i++) {
+      Schema.Field inputField = inputSchema.getField(i);
+      Schema.Field tableField = tableSchema.getField(i);
+      if (!inputField.getName().equals(tableField.getName())
+          || !fitsTableType(inputField.getType(), tableField.getType())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -518,6 +577,8 @@ final class TableSetup implements Serializable {
           .columns()
           .get(0)
           .type();
+    } catch (IllegalArgumentException e) {
+      throw e; // a type Iceberg can't store, like a geometry CRS with ')'
     } catch (RuntimeException e) {
       return null; // a type Iceberg has no column for
     }
@@ -657,6 +718,21 @@ final class TableSetup implements Serializable {
                 + destString
                 + "' must be required (non-null); a nullable column cannot define row identity.");
       }
+    }
+  }
+
+  /** Iceberg can't apply equality deletes on geometry or geography columns. */
+  private static void requireNonGeoEqualityColumn(String destString, Types.NestedField field) {
+    Type.TypeID typeId = field.type().typeId();
+    if (typeId == Type.TypeID.GEOMETRY || typeId == Type.TypeID.GEOGRAPHY) {
+      throw new TableConfigException(
+          "Equality column '"
+              + field.name()
+              + "' of table '"
+              + destString
+              + "' is "
+              + field.type()
+              + ", but Iceberg can't apply equality deletes on geometry or geography columns.");
     }
   }
 

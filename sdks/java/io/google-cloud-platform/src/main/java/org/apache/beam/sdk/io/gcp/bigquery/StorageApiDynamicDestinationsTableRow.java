@@ -25,7 +25,6 @@ import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors.Descriptor;
-import com.google.protobuf.Message;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +36,7 @@ import org.apache.beam.sdk.util.Preconditions;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 
 public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonNull Object>
     extends StorageApiDynamicDestinations<T, DestinationT> {
@@ -137,23 +137,41 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessage(element, rowMutationInformation, collectedExceptions, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
       TableRowConverter converter = delegate.get();
-      StorageApiWritePayload payload =
-          converter.toMessage(element, rowMutationInformation, collectedExceptions);
       // Set the schema hash on the payload so the next transform knows whether it has an
       // out-of-date schema.
-      payload = payload.toBuilder().setSchemaHash(converter.getSchemaHash()).build();
-
-      return payload;
+      return converter.toMessageInternal(
+          element,
+          rowMutationInformation,
+          collectedExceptions,
+          timestamp,
+          converter.getSchemaHash());
     }
 
     @Override
     public void updateSchemaFromTable() throws IOException, InterruptedException {
+      TableRowConverter current = delegate.get();
       SCHEMA_CACHE.refreshSchema(
-          delegate.get().tableReference, datasetService, writeStreamService, bigQueryOptions);
+          current.tableReference, datasetService, writeStreamService, bigQueryOptions);
+      @Nullable TableSchema refreshed =
+          SCHEMA_CACHE.getSchema(current.tableReference, datasetService);
+      if (refreshed != null
+          && current.tableSchema != null
+          && refreshed.equals(current.tableSchema)) {
+        return;
+      }
       // Recycle the internal MessageConverter so that we pick up the new schema from the cache.
-      // TODO: only do this if the schema has changed.
-      this.delegate.set(getConverter.apply(null));
+      this.delegate.set(getConverter.apply(refreshed));
     }
 
     @Override
@@ -176,6 +194,8 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     final TableRowToStorageApiProto.SchemaInformation schemaInformation;
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final CompiledMessageSchema compiledSchema;
+    final @Nullable CompiledMessageSchema compiledCdcSchema;
 
     TableRowConverter(
         DestinationT destination,
@@ -229,13 +249,17 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       // This allows us to support field relaxation downstream.
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
-              Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, false);
+              protoTableSchema, !autoSchemaUpdates, false);
+      compiledSchema = CompiledMessageSchema.compile(tableSchema, schemaInformation, descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
-                Preconditions.checkStateNotNull(tableSchema), !autoSchemaUpdates, true);
+                protoTableSchema, !autoSchemaUpdates, true);
+        compiledCdcSchema =
+            CompiledMessageSchema.compile(tableSchema, schemaInformation, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        compiledCdcSchema = null;
       }
     }
 
@@ -272,41 +296,66 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
         @Nullable RowMutationInformation rowMutationInformation,
         TableRowToStorageApiProto.ErrorCollector collectedExceptions)
         throws Exception {
+      return toMessageInternal(element, rowMutationInformation, collectedExceptions, null, null);
+    }
+
+    @Override
+    public StorageApiWritePayload toMessage(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp)
+        throws Exception {
+      return toMessageInternal(
+          element, rowMutationInformation, collectedExceptions, timestamp, null);
+    }
+
+    StorageApiWritePayload toMessageInternal(
+        T element,
+        @Nullable RowMutationInformation rowMutationInformation,
+        TableRowToStorageApiProto.ErrorCollector collectedExceptions,
+        @Nullable Instant timestamp,
+        byte @Nullable [] schemaHash)
+        throws Exception {
       TableRow tableRow = formatFunction.apply(schemaInformation, element);
 
       String changeType = null;
       String changeSequenceNum = null;
-      Descriptor descriptorToUse = descriptor;
+      CompiledMessageSchema schemaToUse = compiledSchema;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
-        descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        schemaToUse = Preconditions.checkStateNotNull(compiledCdcSchema);
       }
-      // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into
-      // the unknownFields variable. This allows us to handle schema updates in the write stage.
+      // If autoSchemaUpdates==true, then we allow unknown values at this step and lazily collect
+      // them only when encountered. This allows us to handle schema updates in the write stage
+      // without allocating TableRows when all fields match the schema.
       boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
-      @Nullable TableRow unknownFields = autoSchemaUpdates ? new TableRow() : null;
+      TableRowToStorageApiProto.@Nullable LazyUnknownFields lazyUnknown =
+          autoSchemaUpdates ? new TableRowToStorageApiProto.LazyUnknownFields() : null;
       boolean allowMissingFields = autoSchemaUpdates;
-      @Nullable Message msg =
-          TableRowToStorageApiProto.messageFromTableRow(
-              schemaInformation,
-              descriptorToUse,
+      byte @Nullable [] payloadBytes =
+          TableRowProtoEncoder.encode(
+              schemaToUse,
               tableRow,
               ignoreUnknown,
               allowMissingFields,
-              unknownFields,
+              lazyUnknown,
               changeType,
               changeSequenceNum,
               collectedExceptions);
 
-      if (unknownFields != null && unknownFields.isEmpty()) {
+      @Nullable TableRow unknownFields = lazyUnknown != null ? lazyUnknown.row : null;
+      if (unknownFields != null && TableRowToStorageApiProto.isUnknownMapEmpty(unknownFields)) {
         unknownFields = null;
       }
 
       return StorageApiWritePayload.of(
-          msg == null ? new byte[0] : msg.toByteArray(),
+          payloadBytes == null ? new byte[0] : payloadBytes,
           unknownFields,
-          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null);
+          formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+          timestamp,
+          schemaHash);
     }
   }
   ;

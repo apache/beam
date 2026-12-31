@@ -31,6 +31,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -49,6 +50,8 @@ import org.apache.beam.sdk.io.iceberg.IcebergTableCreateConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -842,6 +845,98 @@ public class TableSetupTest {
         .build();
   }
 
+  /** A geo column takes only the same CRS and edge algorithm, also inside a list. */
+  @Test
+  public void geoColumnTakesOnlyTheSameCrsAndAlgorithm() {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "shape", Types.GeometryType.of("EPSG:4326")),
+            Types.NestedField.optional(
+                3, "places", Types.ListType.ofRequired(4, Types.GeographyType.crs84())));
+    TableIdentifier id = uniqueId("geo_crs");
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+
+    Schema same = geoInput(Geometry.of("EPSG:4326"), Geography.of());
+    tableSetup(cfg().build(), new TestDestinations(same, null, null)).get(id.toString(), same);
+
+    Schema crs84 = geoInput(Geometry.of(), Geography.of());
+    TableSetup.TableConfigException crs84Error =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(crs84, null, null))
+                    .get(id.toString(), crs84));
+    assertThat(crs84Error.getMessage(), containsString("'shape'"));
+    assertThat(crs84Error.getMessage(), containsString("geometry(OGC:CRS84)"));
+    assertThat(crs84Error.getMessage(), containsString("geometry(EPSG:4326)"));
+    Schema nested =
+        geoInput(
+            Geometry.of("EPSG:4326"), Geography.of("OGC:CRS84", Geography.EdgeAlgorithm.KARNEY));
+    TableSetup.TableConfigException nestedError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(nested, null, null))
+                    .get(id.toString(), nested));
+    assertThat(nestedError.getMessage(), containsString("'places'"));
+    assertThat(nestedError.getMessage(), containsString("geography(OGC:CRS84, karney)"));
+
+    Schema unsupported = geoInput(Geometry.of("WGS 84 (G1762)"), Geography.of());
+    TableSetup.TableConfigException crsError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(unsupported, null, null))
+                    .get(id.toString(), unsupported));
+    assertThat(crsError.getCause().getMessage(), containsString("'WGS 84 (G1762)'"));
+  }
+
+  private static Schema geoInput(Geometry shape, Geography places) {
+    return Schema.builder()
+        .addInt32Field("id")
+        .addLogicalTypeField("shape", shape)
+        .addArrayField("places", Schema.FieldType.logicalType(places))
+        .build();
+  }
+
+  /** Geo columns can't be equality columns, refused before auto-create and on existing tables. */
+  @Test
+  public void rejectsGeoEqualityColumns() {
+    Schema input =
+        Schema.builder().addInt32Field("id").addLogicalTypeField("shape", Geometry.of()).build();
+    TableIdentifier missing = uniqueId("geo_key_create");
+    CdcWriteConfig config = cfg().setEqualityColumns(ImmutableList.of("shape")).build();
+    TableSetup.TableConfigException createError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(
+                        config,
+                        new TestDestinations(
+                            input, null, null, ImmutableMap.of("format-version", "3")))
+                    .get(missing.toString(), input));
+    assertThat(createError.getMessage(), containsString("'shape'"));
+    assertFalse(catalog.tableExists(missing));
+
+    // Iceberg lets a geo column be an identifier field
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.required(2, "shape", Types.GeometryType.crs84()));
+    TableIdentifier existing = uniqueId("geo_key");
+    CdcSinkTestUtils.createTable(
+        catalog, existing, schema, ImmutableSet.of(2), 3, PartitionSpec.unpartitioned());
+    TableSetup.TableConfigException resolveError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                tableSetup(cfg().build(), new TestDestinations(input, null, null))
+                    .get(existing.toString(), input));
+    assertThat(resolveError.getMessage(), containsString("'shape'"));
+  }
+
   /** A nullable-declared input column against a required table column is rejected. */
   @Test
   public void rejectsNullableInputColumnForRequiredTableColumn() {
@@ -892,14 +987,14 @@ public class TableSetupTest {
    */
   @Test
   public void unconvertibleColumnTypeFailsResolution() {
-    org.apache.iceberg.Schema withUnknown =
+    org.apache.iceberg.Schema withVariant =
         new org.apache.iceberg.Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.optional(2, "nothing", Types.UnknownType.get()));
-    TableIdentifier id = uniqueId("unknown");
-    // unknown is a format-version 3 type.
+            Types.NestedField.optional(2, "doc", Types.VariantType.get()));
+    TableIdentifier id = uniqueId("variant");
+    // variant is a format-version 3 type.
     CdcSinkTestUtils.createTable(
-        catalog, id, withUnknown, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+        catalog, id, withVariant, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
     TableSetup setup = tableSetup(cfg().build());
 
     TableSetup.TableConfigException error =
@@ -1053,6 +1148,49 @@ public class TableSetupTest {
   // -------------------------------------------------------------------------------------------
 
   /** Resolves a fresh {@code day(ts)}-partitioned destination under {@code config}. */
+  /**
+   * Spark's default: optional list elements and map values. Non-null input ones fit them, also for
+   * decimal, fixed and uuid, whose Iceberg type the input can't recreate.
+   */
+  @Test
+  public void acceptsNonNullInputElementsForOptionalTableElements() {
+    assertResolvesWithTagsColumn(
+        "decimal_list",
+        Types.ListType.ofOptional(3, Types.DecimalType.of(9, 2)),
+        Schema.FieldType.array(Schema.FieldType.DECIMAL));
+    assertResolvesWithTagsColumn(
+        "fixed_list",
+        Types.ListType.ofOptional(3, Types.FixedType.ofLength(4)),
+        Schema.FieldType.array(Schema.FieldType.BYTES));
+    assertResolvesWithTagsColumn(
+        "uuid_list",
+        Types.ListType.ofOptional(3, Types.UUIDType.get()),
+        Schema.FieldType.array(Schema.FieldType.BYTES));
+    assertResolvesWithTagsColumn(
+        "decimal_map",
+        Types.MapType.ofOptional(3, 4, Types.StringType.get(), Types.DecimalType.of(9, 2)),
+        Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.DECIMAL));
+  }
+
+  /** Resolves a table of {@code id} and an optional {@code tags} column against the input type. */
+  private void assertResolvesWithTagsColumn(
+      String prefix, Type tableType, Schema.FieldType inputType) {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "tags", tableType));
+    TableIdentifier id = uniqueId(prefix);
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
+    Schema input = Schema.builder().addInt32Field("id").addNullableField("tags", inputType).build();
+    TableSetup setup = tableSetup(cfg().build(), new TestDestinations(input, null, null));
+    TableSetup.Dest dest = setup.get(id.toString(), input);
+
+    // the sink keeps the input's types, which the column takes
+    assertThat(
+        dest.cdcDataSchema().getField("tags").getType(), equalTo(inputType.withNullable(true)));
+  }
+
   private TableSetup.Dest partitionedDest(CdcWriteConfig config, String prefix) {
     org.apache.iceberg.Schema schema = timestampSchema();
     TableIdentifier id = uniqueId(prefix);

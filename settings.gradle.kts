@@ -60,14 +60,32 @@ develocity {
     }
 }
 
+// Match BeamModulePlugin.parseBooleanProperty semantics (-PisRelease sets empty string,
+// and Groovy String.toBoolean() trims whitespace and accepts "true", "y", and "1").
+val isRelease =
+    settings.providers
+        .gradleProperty("isRelease")
+        .map {
+            val trimmed = it.trim()
+            it.isEmpty() ||
+                trimmed.equals("true", ignoreCase = true) ||
+                trimmed.equals("y", ignoreCase = true) ||
+                trimmed == "1"
+        }
+        .getOrElse(false)
+val disableRemoteCache =
+    isRelease ||
+        System.getenv("BEAM_DISABLE_REMOTE_CACHE")?.trim().equals("true", ignoreCase = true)
+
 buildCache {
     local {
         isEnabled = true
     }
     remote(develocity.buildCache) {
-        isEnabled = true
+        isEnabled = !disableRemoteCache
         isPush =
-            isCi &&
+            !disableRemoteCache &&
+                isCi &&
                 (System.getenv("GITHUB_EVENT_NAME") == "schedule" ||
                     System.getenv("GITHUB_EVENT_NAME") == "push") &&
                 hasDevelocityAccessKey
@@ -257,6 +275,7 @@ include(":sdks:java:io:file-schema-transform")
 include(":sdks:java:io:google-ads")
 include(":sdks:java:io:google-cloud-platform")
 include(":sdks:java:io:google-cloud-platform:expansion-service")
+include(":sdks:java:io:google-cloud-platform:jmh")
 include(":sdks:java:io:hadoop-common")
 include(":sdks:java:io:hadoop-file-system")
 include(":sdks:java:io:hadoop-format")

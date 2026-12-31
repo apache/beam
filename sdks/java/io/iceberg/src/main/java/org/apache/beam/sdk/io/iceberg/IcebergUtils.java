@@ -49,8 +49,11 @@ import java.util.stream.Collectors;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -63,8 +66,10 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableIdentifierParser;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ByteBuffers;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.UUIDUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -95,6 +100,7 @@ public class IcebergUtils {
           .put(MicrosInstant.IDENTIFIER, Types.TimestampType.withZone())
           .put(NanosInstant.IDENTIFIER, Types.TimestampNanoType.withZone())
           .put(EnumerationType.IDENTIFIER, Types.StringType.get())
+          .put(NullType.IDENTIFIER, Types.UnknownType.get())
           .build();
 
   /** The Java type a Row holds for each logical type that an Iceberg column maps to. */
@@ -194,20 +200,51 @@ public class IcebergUtils {
         return Schema.FieldType.BYTES;
       case DECIMAL:
         return Schema.FieldType.DECIMAL;
+      case UNKNOWN:
+        // always nullable, also as a list element or map value
+        return Schema.FieldType.logicalType(new NullType()).withNullable(true);
+      case GEOMETRY:
+        return Schema.FieldType.logicalType(Geometry.of(((Types.GeometryType) type).crs()));
+      case GEOGRAPHY:
+        Types.GeographyType geography = (Types.GeographyType) type;
+        return Schema.FieldType.logicalType(
+            Geography.of(
+                geography.crs(), Geography.EdgeAlgorithm.valueOf(geography.algorithm().name())));
       case STRUCT:
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));
       case LIST:
+        Types.ListType listType = type.asListType();
+        Schema.FieldType elementType =
+            icebergTypeToBeamFieldType(listType.elementType(), updateCompatibilityVersion);
         return Schema.FieldType.array(
-            icebergTypeToBeamFieldType(
-                type.asListType().elementType(), updateCompatibilityVersion));
+            elementType.withNullable(
+                nullableIfOptional(listType.isElementOptional(), updateCompatibilityVersion)));
       case MAP:
+        Types.MapType mapType = type.asMapType();
+        Schema.FieldType valueType =
+            icebergTypeToBeamFieldType(mapType.valueType(), updateCompatibilityVersion);
         return Schema.FieldType.map(
-            icebergTypeToBeamFieldType(type.asMapType().keyType(), updateCompatibilityVersion),
-            icebergTypeToBeamFieldType(type.asMapType().valueType(), updateCompatibilityVersion));
+            icebergTypeToBeamFieldType(mapType.keyType(), updateCompatibilityVersion),
+            valueType.withNullable(
+                nullableIfOptional(mapType.isValueOptional(), updateCompatibilityVersion)));
       default:
         throw new RuntimeException("Unrecognized Iceberg Type: " + type.typeId());
     }
+  }
+
+  /**
+   * Whether an optional list element or map value maps to a nullable Beam type. Before 2.80.0 it
+   * did not, and a pipeline updated from an earlier version keeps that encoding.
+   */
+  private static boolean nullableIfOptional(
+      boolean optional, @Nullable String updateCompatibilityVersion) {
+    if (!optional) {
+      return false;
+    }
+    return updateCompatibilityVersion == null
+        || updateCompatibilityVersion.isEmpty()
+        || TransformUpgrader.compareVersions(updateCompatibilityVersion, "2.80.0") >= 0;
   }
 
   private static Schema.Field icebergFieldToBeamField(
@@ -305,6 +342,25 @@ public class IcebergUtils {
           } else {
             type = withZone ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
           }
+        } else if (beamType.isLogicalType(Geometry.IDENTIFIER)) {
+          String crs = checkArgumentNotNull(logicalType.getArgument());
+          // Iceberg can't read a ')' back from geometry(<crs>), and trims spaces
+          checkArgument(
+              !crs.contains(")") && crs.equals(crs.trim()),
+              "Iceberg doesn't support a geometry CRS with ')' or leading or trailing spaces: '%s'",
+              crs);
+          type = Types.GeometryType.of(crs);
+        } else if (beamType.isLogicalType(Geography.IDENTIFIER)) {
+          Geography geography = (Geography) logicalType;
+          String crs = geography.getCrs();
+          // Iceberg can't read a comma back from geography(<crs>, <algorithm>), and trims spaces
+          checkArgument(
+              !crs.contains(",") && crs.equals(crs.trim()),
+              "Iceberg doesn't support a geography CRS with a comma"
+                  + " or leading or trailing spaces: '%s'",
+              crs);
+          type =
+              Types.GeographyType.of(crs, EdgeAlgorithm.valueOf(geography.getAlgorithm().name()));
         } else {
           throw new RuntimeException("Unsupported Beam logical type " + logicalTypeIdentifier);
         }
@@ -481,6 +537,8 @@ public class IcebergUtils {
         Optional.ofNullable(value.getBytes(name)).ifPresent(v -> rec.setField(name, v));
         break;
       case BINARY:
+      case GEOMETRY:
+      case GEOGRAPHY:
         Optional.ofNullable(value.getBytes(name))
             .ifPresent(v -> rec.setField(name, ByteBuffer.wrap(v)));
         break;
@@ -516,7 +574,6 @@ public class IcebergUtils {
   private static @Nullable Object toIcebergValue(
       String name, Type type, @Nullable Object beamValue) {
     if (beamValue == null) {
-      checkState(!type.isStructType(), "Null struct elements are not supported.");
       return null;
     }
     switch (type.typeId()) {
@@ -526,26 +583,47 @@ public class IcebergUtils {
       case UUID:
         return beamValue instanceof UUID ? beamValue : UUIDUtil.convert((byte[]) beamValue);
       case BINARY:
+      case GEOMETRY:
+      case GEOGRAPHY:
         return ByteBuffer.wrap((byte[]) beamValue);
       case STRUCT:
         return beamRowToIcebergRecord(type.asStructType().asSchema(), (Row) beamValue);
       case LIST:
-        Type elementType = type.asListType().elementType();
+        Types.ListType listType = type.asListType();
+        Type elementType = listType.elementType();
+        Iterable<?> beamList = (Iterable<?>) beamValue;
         if (!needsConversion(elementType)) {
+          checkArgument(
+              listType.isElementOptional() || !Iterables.contains(beamList, null),
+              NULL_LIST_ELEMENT_WRITE_MESSAGE,
+              name);
           return beamValue;
         }
         List<@Nullable Object> icebergList = new ArrayList<>();
-        for (Object element : (Iterable<?>) beamValue) {
+        for (Object element : beamList) {
+          checkArgument(
+              element != null || listType.isElementOptional(),
+              NULL_LIST_ELEMENT_WRITE_MESSAGE,
+              name);
           icebergList.add(toIcebergValue(name, elementType, element));
         }
         return icebergList;
       case MAP:
         Types.MapType mapType = type.asMapType();
+        Map<?, ?> beamMap = (Map<?, ?>) beamValue;
         if (!needsConversion(mapType.keyType()) && !needsConversion(mapType.valueType())) {
+          checkArgument(
+              mapType.isValueOptional() || !Iterables.contains(beamMap.values(), null),
+              NULL_MAP_VALUE_WRITE_MESSAGE,
+              name);
           return beamValue;
         }
         Map<Object, @Nullable Object> icebergMap = new HashMap<>();
-        for (Map.Entry<?, ?> entry : ((Map<?, ?>) beamValue).entrySet()) {
+        for (Map.Entry<?, ?> entry : beamMap.entrySet()) {
+          checkArgument(
+              entry.getValue() != null || mapType.isValueOptional(),
+              NULL_MAP_VALUE_WRITE_MESSAGE,
+              name);
           icebergMap.put(
               checkStateNotNull(toIcebergValue(name, mapType.keyType(), entry.getKey())),
               toIcebergValue(name, mapType.valueType(), entry.getValue()));
@@ -556,6 +634,11 @@ public class IcebergUtils {
     }
   }
 
+  private static final String NULL_LIST_ELEMENT_WRITE_MESSAGE =
+      "Received a null list element in field '%s'; the table requires its list elements.";
+  private static final String NULL_MAP_VALUE_WRITE_MESSAGE =
+      "Received a null map value in field '%s'; the table requires its map values.";
+
   /** Whether {@link #toIcebergValue} converts values of this type. */
   private static boolean needsConversion(Type type) {
     Type.TypeID id = type.typeId();
@@ -563,7 +646,9 @@ public class IcebergUtils {
         || id == Type.TypeID.TIMESTAMP
         || id == Type.TypeID.TIMESTAMP_NANO
         || id == Type.TypeID.UUID
-        || id == Type.TypeID.BINARY;
+        || id == Type.TypeID.BINARY
+        || id == Type.TypeID.GEOMETRY
+        || id == Type.TypeID.GEOGRAPHY;
   }
 
   /** A Beam value for a nanos timestamp field, as Iceberg's internal nanos from the epoch. */
@@ -732,16 +817,18 @@ public class IcebergUtils {
     values.add(toBeamValue(field.getName(), field.getType(), icebergValue));
   }
 
+  // A read with an updateCompatibilityVersion below 2.80.0 maps optional elements and values to
+  // non-null Beam types, so it refuses their nulls.
+  private static final String NULL_ELEMENT_MESSAGE =
+      "Received null value for %s in field '%s'. Reading null list elements and map values needs "
+          + "updateCompatibilityVersion 2.80.0 or later (or unset), and a table that declares them "
+          + "optional.";
+
   /** Converts an Iceberg value to the form Beam expects, recursing through lists and maps. */
   private static @Nullable Object toBeamValue(
       String fieldName, Schema.FieldType type, @Nullable Object icebergValue) {
     if (icebergValue == null) {
-      checkState(
-          !type.getTypeName().isCompositeType(),
-          "Null struct elements are not supported in field '%s'.",
-          fieldName);
-      checkArgument(
-          type.getNullable(), "Received null value for %s in field '%s'.", type, fieldName);
+      checkArgument(type.getNullable(), NULL_ELEMENT_MESSAGE, type, fieldName);
       return null;
     }
     switch (type.getTypeName()) {
@@ -766,7 +853,7 @@ public class IcebergUtils {
         if (!needsConversion(elementType)) {
           checkArgument(
               elementType.getNullable() || !Iterables.contains((Iterable<?>) icebergValue, null),
-              "Received null value for %s in field '%s'.",
+              NULL_ELEMENT_MESSAGE,
               elementType,
               fieldName);
           return icebergValue;
@@ -788,7 +875,7 @@ public class IcebergUtils {
           checkArgument(
               valueType.getNullable()
                   || !Iterables.contains(((Map<?, ?>) icebergValue).values(), null),
-              "Received null value for %s in field '%s'.",
+              NULL_ELEMENT_MESSAGE,
               valueType,
               fieldName);
           return icebergValue;
@@ -838,6 +925,11 @@ public class IcebergUtils {
         @SuppressWarnings("unchecked")
         Schema.LogicalType<Object, Object> logicalType =
             (Schema.LogicalType<Object, Object>) checkStateNotNull(type.getLogicalType());
+        if (icebergValue instanceof ByteBuffer
+            && logicalType.getBaseType().getTypeName() == Schema.TypeName.BYTES) {
+          // Iceberg's binary value is the base value of a BYTES logical type, like a geometry
+          return logicalType.toInputType(ByteBuffers.toByteArray((ByteBuffer) icebergValue));
+        }
         @Nullable Class<?> valueClass = LOGICAL_TYPE_VALUE_CLASSES.get(logicalType.getIdentifier());
         return valueClass != null
             ? valueClass.cast(logicalValue)

@@ -522,6 +522,14 @@ class GcsUtilV2 {
     }
   }
 
+  private BlobResult getBlobResult(GcsPath path, BlobGetOption... options) {
+    try {
+      return BlobResult.create(getBlob(path, options));
+    } catch (IOException e) {
+      return BlobResult.create(e);
+    }
+  }
+
   public List<BlobResult> getBlobs(Iterable<GcsPath> gcsPaths, BlobGetOption... options)
       throws IOException {
 
@@ -529,6 +537,12 @@ class GcsUtilV2 {
 
     for (List<GcsPath> pathPartition :
         Lists.partition(Lists.newArrayList(gcsPaths), MAX_REQUESTS_PER_BATCH)) {
+      if (pathPartition.size() == 1) {
+        // Avoid unretried multipart StorageBatch.submit() for single-path lookups so the
+        // client's configured retry strategy handles transient transport errors.
+        results.add(getBlobResult(pathPartition.get(0), options));
+        continue;
+      }
 
       // Create a new empty batch every time
       StorageBatch batch = storage().batch();
@@ -537,7 +551,20 @@ class GcsUtilV2 {
       for (GcsPath path : pathPartition) {
         batchResultFutures.add(batch.get(path.getBucket(), path.getObject(), options));
       }
-      batch.submit();
+      try {
+        batch.submit();
+      } catch (StorageException e) {
+        if (e.isRetryable()) {
+          // StorageBatch.submit() does not retry transient transport failures (such as
+          // SocketTimeoutException); fall back to individual get() calls so the client's
+          // retry strategy can retry them.
+          for (GcsPath path : pathPartition) {
+            results.add(getBlobResult(path, options));
+          }
+          continue;
+        }
+        throw translateStorageException(pathPartition.get(0), e);
+      }
 
       for (int i = 0; i < batchResultFutures.size(); i++) {
         GcsPath path = pathPartition.get(i);

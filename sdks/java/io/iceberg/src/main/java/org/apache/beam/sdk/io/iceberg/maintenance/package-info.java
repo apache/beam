@@ -17,9 +17,12 @@
  */
 
 /**
- * Internal building blocks for Iceberg table maintenance operations, such as snapshot expiration
- * and orphan file cleanup.
+ * Iceberg table maintenance operations, such as snapshot expiration and orphan file cleanup, and
+ * their internal building blocks.
  *
- * <p>Classes in this package are not part of Beam's public API and may change without notice.
+ * <p>Only the maintenance operations and their result types (such as {@link
+ * org.apache.beam.sdk.io.iceberg.maintenance.ExpireSnapshotsResult}) are part of Beam's public API.
+ * Other classes in this package, including those annotated {@code @Internal}, may change without
+ * notice.
  */
 package org.apache.beam.sdk.io.iceberg.maintenance;

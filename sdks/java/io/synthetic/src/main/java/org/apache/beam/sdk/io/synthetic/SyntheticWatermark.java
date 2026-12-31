@@ -21,6 +21,7 @@ import java.io.Serializable;
 import java.util.Optional;
 import java.util.stream.LongStream;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.commons.math3.distribution.ConstantRealDistribution;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
 
@@ -69,6 +70,13 @@ class SyntheticWatermark implements Serializable {
    * spotted while searching.
    */
   private Instant findLowestEventTimeInAdvance(long offset, Instant processingTime) {
+    Object distribution = options.processingTimeDelayDistribution.getDistribution();
+    if (distribution instanceof ConstantRealDistribution) {
+      long delayMillis = (long) ((ConstantRealDistribution) distribution).getNumericalMean();
+      return delayMillis == 0L
+          ? processingTime
+          : processingTime.minus(Duration.millis(delayMillis));
+    }
     Optional<org.joda.time.Instant> minEventTime =
         LongStream.range(offset, offset + options.watermarkSearchInAdvanceCount)
             .mapToObj(element -> eventTime(element, processingTime))

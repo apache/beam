@@ -1362,7 +1362,7 @@ public class RecordWriterManagerTest {
   public void testGetOrCreateTableWithSideInputHit() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_side_input_hit");
     Table realTable = warehouse.createTable(tableId, ICEBERG_SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     Catalog mockCatalog = mock(Catalog.class);
@@ -1391,7 +1391,7 @@ public class RecordWriterManagerTest {
     TableIdentifier tableId = TableIdentifier.of("default", "test_side_input_miss");
     Table realTable = warehouse.createTable(tableId, ICEBERG_SCHEMA);
     TableIdentifier otherId = TableIdentifier.of("default", "test_other_table");
-    SerializableTableSpec otherSpec = SerializableTableSpec.fromTable(otherId, realTable);
+    SerializableTableSpec otherSpec = TestFixtures.tableSpec(otherId, realTable);
 
     IcebergDestination destination =
         IcebergDestination.builder()
@@ -1434,7 +1434,7 @@ public class RecordWriterManagerTest {
   public void testWriteWithSideInputTableProducesValidDataFiles() throws Exception {
     TableIdentifier tableId = TableIdentifier.of("default", "test_side_input_write");
     Table realTable = warehouse.createTable(tableId, ICEBERG_SCHEMA);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     IcebergDestination destination =

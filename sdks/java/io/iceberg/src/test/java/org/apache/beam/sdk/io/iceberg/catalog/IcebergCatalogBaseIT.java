@@ -61,10 +61,14 @@ import org.apache.beam.sdk.extensions.gcp.util.gcsfs.GcsPath;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.Method;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
+import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.io.iceberg.cdc.IcebergCdcMetadataColumns;
 import org.apache.beam.sdk.managed.Managed;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.Geography;
+import org.apache.beam.sdk.schemas.logicaltypes.Geometry;
+import org.apache.beam.sdk.schemas.logicaltypes.NullType;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.PAssert;
@@ -1042,6 +1046,57 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
         containsInAnyOrder(expectedRows.stream().map(RECORD_FUNC::apply).toArray()));
   }
 
+  /** An Iceberg v3 unknown column reads as nulls, and a write creates one in a new table. */
+  @Test
+  public void testWriteReadUnknownColumns() throws IOException {
+    // Hive can't create unknown columns.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema nullSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addNullableField("always_null", Schema.FieldType.logicalType(new NullType()))
+            .build();
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(i -> Row.withSchema(nullSchema).addValues(i, null).build())
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "always_null", Types.UnknownType.get())),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "unknown.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    PCollection<Row> read =
+        pipeline
+            .apply("read", Managed.read(ICEBERG).withConfig(managedIcebergConfig(tableId())))
+            .getSinglePCollection();
+    assertEquals(nullSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.UnknownType.get(), written.schema().findType("always_null"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
+  }
+
   /**
    * Iceberg v3 nanosecond timestamps keep all nine digits through a filtered read and a write that
    * creates the destination table. The values sit 1 ns apart, so the filter only works if it
@@ -1102,6 +1157,75 @@ public abstract class IcebergCatalogBaseIT implements Serializable {
         containsInAnyOrder(
             rows.stream()
                 .filter(row -> checkStateNotNull(row.getInt64("id")) > 4)
+                .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
+                .toArray()));
+  }
+
+  /**
+   * Iceberg v3 geometry and geography values keep their CRS through a read and a write that creates
+   * the destination table, also inside a list and a map.
+   */
+  @Test
+  public void testWriteReadGeoTypes() throws IOException {
+    // Hive can't create geometry or geography columns, and Google lists geometry as unsupported in
+    // BigQuery and Lakehouse.
+    assumeTrue(catalog instanceof HadoopCatalog);
+    Schema geoSchema =
+        Schema.builder()
+            .addInt64Field("id")
+            .addLogicalTypeField("shape", Geometry.of("EPSG:3857"))
+            .addLogicalTypeField("place", Geography.of())
+            .addArrayField("shapes", Schema.FieldType.logicalType(Geometry.of()))
+            .addMapField(
+                "places", Schema.FieldType.STRING, Schema.FieldType.logicalType(Geography.of()))
+            .build();
+    List<Row> rows =
+        LongStream.range(0, numRecords())
+            .mapToObj(
+                i -> {
+                  byte[] point = TestFixtures.wkbPoint((double) i, (double) -i);
+                  return Row.withSchema(geoSchema)
+                      .addValues(
+                          i,
+                          point,
+                          point,
+                          Collections.singletonList(point),
+                          ImmutableMap.of("a", point))
+                      .build();
+                })
+            .collect(Collectors.toList());
+    Table table =
+        catalog.createTable(
+            TableIdentifier.parse(tableId()),
+            beamSchemaToIcebergSchema(geoSchema),
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    commitCdcAppend(
+        table,
+        "geo.parquet",
+        rows.stream()
+            .map(row -> IcebergUtils.beamRowToIcebergRecord(table.schema(), row))
+            .collect(Collectors.toList()));
+
+    String writeTableId = tableId() + "_2";
+    Map<String, Object> writeConfig = new HashMap<>(managedIcebergConfig(writeTableId));
+    writeConfig.put("table_properties", ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    PCollection<Row> read =
+        pipeline
+            .apply("read", Managed.read(ICEBERG).withConfig(managedIcebergConfig(tableId())))
+            .getSinglePCollection();
+    assertEquals(geoSchema, read.getSchema());
+    read.apply("write", Managed.write(ICEBERG).withConfig(writeConfig));
+    pipeline.run().waitUntilFinish();
+
+    Table written = catalog.loadTable(TableIdentifier.parse(writeTableId));
+    assertEquals(Types.GeometryType.of("EPSG:3857"), written.schema().findType("shape"));
+    assertEquals(Types.GeographyType.crs84(), written.schema().findType("place"));
+    assertThat(
+        readRecords(written),
+        containsInAnyOrder(
+            rows.stream()
                 .map(row -> IcebergUtils.beamRowToIcebergRecord(written.schema(), row))
                 .toArray()));
   }

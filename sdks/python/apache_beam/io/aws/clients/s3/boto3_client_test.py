@@ -21,6 +21,7 @@ import json
 import unittest
 from unittest import mock
 
+from apache_beam import version as beam_version
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.utils.secret import RawSecret
 
@@ -49,6 +50,12 @@ class Boto3ClientOptionsTest(unittest.TestCase):
   def _client_kwargs(self):
     return self.mock_session.client.call_args.kwargs
 
+  def test_user_agent_contains_beam_version(self):
+    boto3_client.Client(PipelineOptions([]))
+    self.assertEqual(
+        self._client_kwargs()['config'].user_agent_extra,
+        'apache-beam/%s' % beam_version.__version__)
+
   def test_aws_options_passed_to_client(self):
     boto3_client.Client(
         PipelineOptions([
@@ -61,8 +68,10 @@ class Boto3ClientOptionsTest(unittest.TestCase):
             '--aws_verify=False',
             '--aws_disable_ssl',
         ]))
+    kwargs = dict(self._client_kwargs())
+    kwargs.pop('config')
     self.assertEqual(
-        self._client_kwargs(),
+        kwargs,
         {
             'service_name': 's3',
             'region_name': 'us-east-1',

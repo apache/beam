@@ -58,48 +58,44 @@ final class RowCoderGeneratorUtils {
    * RowCoderGenerator.RowFieldCodec} bytecode and the interpreted fallback path.
    */
   enum FieldKind {
-    BYTE(1, true, false),
-    INT16(2, true, true),
-    INT32(-1, true, false),
-    INT64(-1, true, false),
-    FLOAT(4, true, true),
-    DOUBLE(8, true, true),
-    BOOLEAN(1, true, false),
-    DATETIME(8, true, true),
-    STRING(-1, false, true),
-    BYTES(-1, true, false),
-    ROW(-1, false, false),
-    DECIMAL(-1, true, true),
-    OTHER(-1, false, false),
-    DATE(-1, true, false),
-    TIME(-1, true, false),
-    LOCAL_DATETIME(-1, true, false),
-    UUID(-1, true, false),
-    MICROS_INSTANT(-1, true, false),
-    NANOS_INSTANT(-1, true, false),
-    NANOS_DURATION(-1, true, false),
-    STRING_LIST(-1, false, true),
-    INT32_LIST(-1, false, true),
-    INT64_LIST(-1, false, true),
-    DOUBLE_LIST(-1, false, true),
-    ROW_LIST(-1, false, false),
-    STRING_LONG_MAP(-1, false, true),
-    STRING_STRING_MAP(-1, false, true),
-    STRING_INT_MAP(-1, false, true),
-    STRING_DOUBLE_MAP(-1, false, true);
+    BYTE(1, false),
+    INT16(2, true),
+    INT32(-1, false),
+    INT64(-1, false),
+    FLOAT(4, true),
+    DOUBLE(8, true),
+    BOOLEAN(1, false),
+    DATETIME(8, true),
+    STRING(-1, true),
+    BYTES(-1, false),
+    ROW(-1, false),
+    DECIMAL(-1, true),
+    OTHER(-1, false),
+    DATE(-1, false),
+    TIME(-1, false),
+    LOCAL_DATETIME(-1, false),
+    UUID(-1, false),
+    MICROS_INSTANT(-1, false),
+    NANOS_INSTANT(-1, false),
+    NANOS_DURATION(-1, false),
+    STRING_LIST(-1, true),
+    INT32_LIST(-1, true),
+    INT64_LIST(-1, true),
+    DOUBLE_LIST(-1, true),
+    ROW_LIST(-1, false),
+    STRING_LONG_MAP(-1, true),
+    STRING_STRING_MAP(-1, true),
+    STRING_INT_MAP(-1, true),
+    STRING_DOUBLE_MAP(-1, true);
 
     /** Encoded byte width if fixed across all non-null values, or {@code -1} if variable-length. */
     final int fixedByteSize;
 
-    /** Whether {@code isRegisterByteSizeObserverCheap} is unconditionally {@code true}. */
-    final boolean alwaysCheap;
-
     /** Whether decoding this kind reads through a per-thread scratch {@code byte[]}. */
     final boolean needsScratchForDecode;
 
-    FieldKind(int fixedByteSize, boolean alwaysCheap, boolean needsScratchForDecode) {
+    FieldKind(int fixedByteSize, boolean needsScratchForDecode) {
       this.fixedByteSize = fixedByteSize;
-      this.alwaysCheap = alwaysCheap;
       this.needsScratchForDecode = needsScratchForDecode;
     }
   }

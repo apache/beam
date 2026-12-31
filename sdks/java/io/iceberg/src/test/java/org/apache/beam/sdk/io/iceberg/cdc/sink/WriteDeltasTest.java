@@ -803,6 +803,43 @@ public class WriteDeltasTest {
     assertThat(files.get(0).partition().size(), equalTo(0));
   }
 
+  /**
+   * {@code write.delete.target-file-size-bytes} controls equality-delete rolling independently of
+   * {@code write.target-file-size-bytes}: with a 1-byte delete target and default 512 MiB data
+   * target, 2001 upserts produce 3 rolled delete files and 1 data file.
+   */
+  @Test
+  public void writeDeltasHonorsDeleteTargetFileSizeProperty() throws IOException {
+    TableIdentifier id = TableIdentifier.of("db", "delete_target_size_" + System.nanoTime());
+    Table table = v2Table(id);
+    table.updateProperties().set(TableProperties.DELETE_TARGET_FILE_SIZE_BYTES, "1").commit();
+
+    org.apache.beam.sdk.schemas.Schema dataSchema =
+        IcebergUtils.icebergSchemaToBeamSchema(ICEBERG_SCHEMA);
+    CdcWriteConfig upsertCfg = CdcWriteConfig.builder().setSinkId(SINK_ID).setUpsert(true).build();
+    TableSetup setup =
+        new TableSetup(
+            catalogConfig(), upsertCfg, DynamicDestinations.singleTable(id, dataSchema), "px");
+    WriteDeltas.WriteDeltasFn fn =
+        new WriteDeltas.WriteDeltasFn(setup, upsertCfg, "px", dataSchema);
+
+    List<KV<byte[], CdcRecord>> records = new ArrayList<>();
+    for (int i = 1; i <= 2001; i++) {
+      records.add(kv(row(dataSchema, i, "n" + i, "d" + i), i, ValueKind.INSERT));
+    }
+    sortedBySortKey(records);
+
+    List<ShardDeltaFiles> out = new ArrayList<>();
+    fn.process(
+        KV.of(DestinationShard.of(id.toString(), 0), records),
+        GlobalWindow.INSTANCE,
+        CdcSinkTestUtils.collectInto(out));
+
+    assertThat(out, hasSize(1));
+    assertThat(out.get(0).getDataFiles(), hasSize(1));
+    assertThat(out.get(0).getDeleteFiles(), hasSize(3));
+  }
+
   /** Commits {@code files} to {@code table} as one row delta and refreshes the table. */
   private static void commitDataFiles(Table table, List<DataFile> files) {
     RowDelta rowDelta = table.newRowDelta();

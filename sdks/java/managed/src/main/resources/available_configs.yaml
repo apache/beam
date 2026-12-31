@@ -18,6 +18,9 @@
 # Specifies available configs for each Managed transform.
 # Empty list means all fields are available and documented.
 # Either explicitly list all available fields or point out the ignored fields.
+# 'ignored' fields are undocumented but still passed in.
+# 'denied' fields are excluded from documentation and filtered out
+# at runtime by ManagedSchemaTransformProvider.
 
 # If a Managed transform is not listed here, all of its config fields will
 # be considered available.
@@ -42,34 +45,40 @@
     ignored:
         - "connection_init_sql"
         - "disable_auto_commit"
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
 "beam:schematransform:org.apache.beam:postgres_write:v1":
     ignored:
         - "connection_init_sql"
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
 "beam:schematransform:org.apache.beam:mysql_read:v1":
     ignored:
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
 "beam:schematransform:org.apache.beam:mysql_write:v1":
     ignored:
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
 "beam:schematransform:org.apache.beam:sql_server_read:v1":
     ignored:
         - "connection_init_sql"
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
 "beam:schematransform:org.apache.beam:sql_server_write:v1":
     ignored:
         - "connection_init_sql"
+        - "jdbc_type"
+    denied:
         - "driver_class_name"
         - "driver_jars"
-        - "jdbc_type"
