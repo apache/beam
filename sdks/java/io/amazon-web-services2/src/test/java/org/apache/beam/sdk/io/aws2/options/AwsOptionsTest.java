@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.aws2.options;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static software.amazon.awssdk.core.SdkSystemSetting.AWS_REGION;
 
 import java.net.URI;
@@ -25,6 +26,7 @@ import java.util.function.Supplier;
 import org.apache.beam.sdk.io.aws2.common.HttpClientConfiguration;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.junit.Test;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -142,6 +144,99 @@ public class AwsOptionsTest {
 
     assertThat(options.getHttpClientConfiguration()).isEqualTo(expected);
     assertThat(serializeDeserialize(options).getHttpClientConfiguration()).isEqualTo(expected);
+  }
+
+  @Test
+  public void testSetAwsRegionName() {
+    AwsOptions options = create("--awsRegionName=us-west-1");
+    assertThat(options.getAwsRegionName()).isEqualTo("us-west-1");
+    assertThat(AwsOptionsResolver.region(options)).isEqualTo(Region.US_WEST_1);
+    assertThat(AwsOptionsResolver.region(serializeDeserialize(options)))
+        .isEqualTo(Region.US_WEST_1);
+  }
+
+  @Test
+  public void testAwsRegionNamePrecedenceAndFallback() {
+    // --awsRegionName takes precedence over deprecated --awsRegion and ambient AWS_REGION.
+    AwsOptions both = create("--awsRegion=us-west-1", "--awsRegionName=us-east-1");
+    assertThat(AwsOptionsResolver.region(both)).isEqualTo(Region.US_EAST_1);
+
+    assertThat(
+            withRegionProperty(
+                Region.EU_WEST_2,
+                () -> AwsOptionsResolver.region(create("--awsRegionName=us-east-1"))))
+        .isEqualTo(Region.US_EAST_1);
+
+    // Blank --awsRegionName falls back to --awsRegion / AWS_REGION.
+    assertThat(AwsOptionsResolver.region(create("--awsRegion=us-west-1", "--awsRegionName= ")))
+        .isEqualTo(Region.US_WEST_1);
+    assertThat(withRegionProperty(Region.EU_WEST_2, () -> AwsOptionsResolver.region(create())))
+        .isEqualTo(Region.EU_WEST_2);
+
+    // Mutating --awsRegionName works even after the deprecated getter cached a default.
+    assertThat(
+            withRegionProperty(
+                Region.EU_WEST_2,
+                () -> {
+                  AwsOptions options = create();
+                  assertThat(AwsOptionsResolver.region(options)).isEqualTo(Region.EU_WEST_2);
+                  options.setAwsRegionName("us-east-1");
+                  return AwsOptionsResolver.region(options);
+                }))
+        .isEqualTo(Region.US_EAST_1);
+  }
+
+  @Test
+  public void testSetAwsEndpointUrl() {
+    AwsOptions options = create("--awsEndpointUrl=https://localhost:4566");
+    URI expected = URI.create("https://localhost:4566");
+    assertThat(options.getAwsEndpointUrl()).isEqualTo("https://localhost:4566");
+    assertThat(AwsOptionsResolver.endpoint(options)).isEqualTo(expected);
+    assertThat(AwsOptionsResolver.endpoint(serializeDeserialize(options))).isEqualTo(expected);
+  }
+
+  @Test
+  public void testAwsEndpointUrlPrecedenceAndFallback() {
+    // --awsEndpointUrl takes precedence over deprecated --endpoint.
+    AwsOptions both =
+        create("--endpoint=https://localhost:4566", "--awsEndpointUrl=https://localhost:8080");
+    assertThat(AwsOptionsResolver.endpoint(both)).isEqualTo(URI.create("https://localhost:8080"));
+
+    // Blank --awsEndpointUrl falls back to --endpoint.
+    AwsOptions blank = create("--endpoint=https://localhost:4566", "--awsEndpointUrl= ");
+    assertThat(AwsOptionsResolver.endpoint(blank)).isEqualTo(URI.create("https://localhost:4566"));
+
+    // Updating or clearing --awsEndpointUrl after a read reflects the new value.
+    AwsOptions mutable = create("--awsEndpointUrl=https://localhost:4566");
+    assertThat(AwsOptionsResolver.endpoint(mutable))
+        .isEqualTo(URI.create("https://localhost:4566"));
+    mutable.setAwsEndpointUrl("https://localhost:8080");
+    assertThat(AwsOptionsResolver.endpoint(mutable))
+        .isEqualTo(URI.create("https://localhost:8080"));
+    mutable.setAwsEndpointUrl("");
+    assertThat(AwsOptionsResolver.endpoint(mutable)).isNull();
+  }
+
+  @Test
+  public void testInvalidAwsEndpointUrl() {
+    AwsOptions options = create("--awsEndpointUrl=http://bad host");
+    assertThatThrownBy(() -> AwsOptionsResolver.endpoint(options))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid --awsEndpointUrl");
+  }
+
+  @Test
+  public void testOptionsFromPythonNames() {
+    // The Python SDK sends --aws_region_name and --aws_endpoint_url with these URNs.
+    AwsOptions options =
+        PipelineOptionsTranslation.fromJson(
+                "{\"beam:option:aws_region_name:v1\": \"us-west-2\","
+                    + " \"beam:option:aws_endpoint_url:v1\": \"https://localhost:4566\"}")
+            .as(AwsOptions.class);
+    assertThat(options.getAwsRegionName()).isEqualTo("us-west-2");
+    assertThat(AwsOptionsResolver.region(options)).isEqualTo(Region.US_WEST_2);
+    assertThat(AwsOptionsResolver.endpoint(options))
+        .isEqualTo(URI.create("https://localhost:4566"));
   }
 
   private <T> T withRegionProperty(Region region, Supplier<T> fun) {
