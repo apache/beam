@@ -20,18 +20,25 @@
 For internal use only, no backward compatibility guarantees.
 """
 
-# ruff: noqa: UP006
+import collections.abc
+import dataclasses
+from collections.abc import Callable
+from collections.abc import Sequence
 from functools import partial
-from typing import Dict
-from typing import List
+from typing import Any
 from typing import Optional
-from typing import Sequence
-from typing import Tuple
+from typing import Union
+from typing import get_args
+from typing import get_origin
 
 import pyarrow as pa
 
 from apache_beam.portability.api import schema_pb2
+from apache_beam.typehints import row_type
+from apache_beam.typehints import typehints
 from apache_beam.typehints.batch import BatchConverter
+from apache_beam.typehints.native_type_compatibility import convert_to_python_type
+from apache_beam.typehints.native_type_compatibility import match_is_named_tuple
 from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.typehints.schemas import typing_from_runner_api
 from apache_beam.typehints.schemas import typing_to_runner_api
@@ -137,7 +144,7 @@ def _beam_fieldtype_from_arrow_type(
 
 
 def _option_as_arrow_metadata(beam_option: schema_pb2.Option, *,
-                              prefix: bytes) -> Tuple[bytes, bytes]:
+                              prefix: bytes) -> tuple[bytes, bytes]:
   return (
       prefix + beam_option.name.encode('UTF-8'),
       beam_option.SerializeToString())
@@ -249,9 +256,10 @@ if PYARROW_VERSION < (6, 0):
 else:
 
   def _make_arrow_map(beam_map_type: schema_pb2.MapType):
+    # MapScalar.as_py() looks up both fields by name.
     return pa.map_(
-        _arrow_field_from_beam_fieldtype(beam_map_type.key_type),
-        _arrow_field_from_beam_fieldtype(beam_map_type.value_type))
+        _arrow_field_from_beam_fieldtype(beam_map_type.key_type, b'key'),
+        _arrow_field_from_beam_fieldtype(beam_map_type.value_type, b'value'))
 
   def _arrow_map_to_beam_map(arrow_map_type):
     return schema_pb2.MapType(
@@ -261,7 +269,7 @@ else:
 
 def _arrow_type_from_beam_fieldtype(
     beam_fieldtype: schema_pb2.FieldType,
-) -> Tuple[pa.DataType, Optional[Dict[bytes, bytes]]]:
+) -> tuple[pa.DataType, Optional[dict[bytes, bytes]]]:
   # Note this function is not concerned with beam_fieldtype.nullable, as
   # nullability is a property of the Field in Arrow.
   type_info = beam_fieldtype.WhichOneof("type_info")
@@ -295,6 +303,127 @@ def _arrow_type_from_beam_fieldtype(
   return output_arrow_type
 
 
+def _arrow_value_fn(typ, *, to_arrow=False) -> Optional[Callable[[Any], Any]]:
+  """Build a converter for nested rows, or None for values Arrow handles.
+
+  Structs come back from as_py() as dictionaries. In the other direction
+  Arrow accepts NamedTuples directly, but not dataclasses (including Beam
+  rows generated for field names starting with an underscore).
+  """
+  if isinstance(typ, RowTypeConstraint):
+    return _row_value_fn(typ.user_type, typ._fields, to_arrow)
+  if match_is_named_tuple(typ):
+    return _row_value_fn(
+        typ, [(name, typ.__annotations__[name]) for name in typ._fields],
+        to_arrow)
+  if dataclasses.is_dataclass(typ):
+    return _row_value_fn(
+        typ, [(field.name, field.type) for field in dataclasses.fields(typ)],
+        to_arrow)
+
+  # Use the same container hints as typing_to_runner_api, including Iterator.
+  if isinstance(typ, typehints.TypeConstraint):
+    typ = convert_to_python_type(typ)
+  origin, args = get_origin(typ), get_args(typ)
+  if origin is Union:
+    not_none = [arg for arg in args if arg is not type(None)]
+    return (
+        _arrow_value_fn(not_none[0], to_arrow=to_arrow)
+        if len(not_none) == 1 else None)
+  if isinstance(origin, type) and issubclass(
+      origin, collections.abc.Mapping):
+    if not to_arrow or len(args) != 2:
+      return None
+    convert_key = _arrow_value_fn(args[0], to_arrow=True)
+    convert_value = _arrow_value_fn(args[1], to_arrow=True)
+    if convert_key is None and convert_value is None:
+      return None
+
+    def convert_pair(pair):
+      if not isinstance(pair, tuple) or len(pair) != 2:
+        return pair
+      key, value = pair
+      return (convert_key(key) if convert_key else key,
+              convert_value(value) if convert_value else value)
+
+    def convert_map(value):
+      if value is None:
+        return None
+      # Arrow also accepts the ordered pairs returned by as_py(), which
+      # can contain duplicate keys.
+      if isinstance(value, collections.abc.Mapping):
+        value = value.items()
+      elif not isinstance(value, (list, tuple)):
+        return value
+      return [convert_pair(pair) for pair in value]
+
+    return convert_map
+  if (args and isinstance(origin, type) and
+      issubclass(origin, collections.abc.Iterable) and
+      not issubclass(origin, (str, bytes, tuple))):
+    convert_element = _arrow_value_fn(args[0], to_arrow=to_arrow)
+    if convert_element is not None:
+
+      def convert_sequence(value):
+        if value is None or (to_arrow and isinstance(
+            value, collections.abc.Mapping)):
+          return value
+        return [convert_element(element) for element in value]
+
+      return convert_sequence
+    if to_arrow and (origin is collections.abc.Sequence or
+                     not issubclass(origin, collections.abc.Sequence)):
+      # A worker may reconstruct an Iterable or Iterator as a Sequence.
+      # Keep sequences intact and materialize one-shot iterators for Arrow.
+      # Let Arrow reject mappings instead of silently keeping just the keys.
+      return lambda value: value if value is None or isinstance(
+          value, (list, tuple, collections.abc.Sequence,
+                  collections.abc.Mapping)) else list(value)
+  return None
+
+
+def _row_value_fn(user_type, fields, to_arrow):
+  converters = []
+  for name, typ in fields:
+    convert_field = _arrow_value_fn(typ, to_arrow=to_arrow)
+    if convert_field is not None:
+      converters.append((name, convert_field))
+
+  # A worker without registered user types can reconstruct a dataclass
+  # schema as a generated NamedTuple but still receive dataclass values.
+  if to_arrow and not converters and not dataclasses.is_dataclass(user_type):
+    if not row_type._user_type_is_generated(user_type):
+      return None
+
+    def convert_generated(value):
+      if dataclasses.is_dataclass(value):
+        return {name: getattr(value, name) for name, _ in fields}
+      return value
+
+    return convert_generated
+
+  def convert(value):
+    if value is None:
+      return None
+    if not to_arrow:
+      # A struct read with only some of its columns lacks the others.
+      values = {name: value.get(name) for name, _ in fields}
+    elif isinstance(value, dict):
+      values = value.copy()
+    elif isinstance(value, tuple):
+      # Preserve Arrow's positional handling, including plain tuples.
+      if len(value) != len(fields):
+        return value
+      values = {field[0]: item for field, item in zip(fields, value)}
+    else:
+      values = {name: getattr(value, name) for name, _ in fields}
+    for name, convert_field in converters:
+      values[name] = convert_field(values.get(name))
+    return values if to_arrow else user_type(**values)
+
+  return convert
+
+
 class PyarrowBatchConverter(BatchConverter):
   def __init__(self, element_type: RowTypeConstraint):
     super().__init__(pa.Table, element_type)
@@ -302,6 +431,15 @@ class PyarrowBatchConverter(BatchConverter):
     arrow_schema = arrow_schema_from_beam_schema(self._beam_schema)
 
     self._arrow_schema = arrow_schema
+    self._from_arrow = []
+    self._to_arrow = {}
+    for name, typ in self._element_type._fields:
+      from_arrow = _arrow_value_fn(typ)
+      if from_arrow is not None:
+        self._from_arrow.append((name, from_arrow))
+      to_arrow = _arrow_value_fn(typ, to_arrow=True)
+      if to_arrow is not None:
+        self._to_arrow[name] = to_arrow
 
   @staticmethod
   def from_typehints(element_type,
@@ -319,23 +457,28 @@ class PyarrowBatchConverter(BatchConverter):
     return PyarrowBatchConverter(element_type)
 
   def produce_batch(self, elements):
-    arrays = [
-        pa.array([getattr(el, name) for el in elements],
-                 type=self._arrow_schema.field(name).type)
-        for name, _ in self._element_type._fields
-    ]
+    arrays = []
+    for name, _ in self._element_type._fields:
+      convert = self._to_arrow.get(name)
+      if convert is None:
+        values = [getattr(el, name) for el in elements]
+      else:
+        values = [convert(getattr(el, name)) for el in elements]
+      arrays.append(pa.array(values, type=self._arrow_schema.field(name).type))
     return pa.Table.from_arrays(arrays, schema=self._arrow_schema)
 
   def explode_batch(self, batch: pa.Table):
     """Convert an instance of B to Generator[E]."""
     for row_values in zip(*batch.columns):
-      yield self._element_type.user_type(
-          **{
-              name: val.as_py()
-              for name, val in zip(self._arrow_schema.names, row_values)
-          })
+      values = {
+          name: val.as_py()
+          for name, val in zip(self._arrow_schema.names, row_values)
+      }
+      for name, convert in self._from_arrow:
+        values[name] = convert(values[name])
+      yield self._element_type.user_type(**values)
 
-  def combine_batches(self, batches: List[pa.Table]):
+  def combine_batches(self, batches: list[pa.Table]):
     return pa.concat_tables(batches)
 
   def get_length(self, batch: pa.Table):
@@ -356,12 +499,44 @@ class PyarrowBatchConverter(BatchConverter):
         self._beam_schema.SerializeToString(), )
 
 
+def _has_generated_row(typ):
+  if isinstance(typ, RowTypeConstraint):
+    # Generated row constraints have their own reducer. Look for raw
+    # generated classes nested inside field hints, e.g. list[Child].
+    return any(_has_generated_row(field) for _, field in typ._fields)
+  if isinstance(typ, typehints.TypeConstraint):
+    typ = convert_to_python_type(typ)
+  return row_type._user_type_is_generated(typ) or any(
+      _has_generated_row(arg) for arg in get_args(typ))
+
+
 class PyarrowArrayBatchConverter(BatchConverter):
-  def __init__(self, element_type: type):
+  def __init__(
+      self, element_type: type, arrow_type: Optional[pa.DataType] = None):
     super().__init__(pa.Array, element_type)
-    self._element_type = element_type
-    beam_fieldtype = typing_to_runner_api(element_type)
-    self._arrow_type = _arrow_type_from_beam_fieldtype(beam_fieldtype)
+    if arrow_type is None:
+      arrow_type = _arrow_type_from_beam_fieldtype(
+          typing_to_runner_api(element_type))
+    self._arrow_type = arrow_type
+    self._from_arrow = _arrow_value_fn(element_type)
+    self._to_arrow = _arrow_value_fn(element_type, to_arrow=True)
+
+  def __reduce__(self):
+    # Generated classes are not importable. Recreate them from the schema
+    # so the worker also registers the RowCoder for frozen dataclasses.
+    if _has_generated_row(self._element_type):
+      field_type = typing_to_runner_api(self._element_type)
+      return self._from_serialized_field_type, (
+          field_type.SerializeToString(), )
+    # The original hint can reference a nested frozen dataclass whose coder
+    # is only registered on the driver. Keep the resolved Arrow type.
+    return PyarrowArrayBatchConverter, (self._element_type, self._arrow_type)
+
+  @staticmethod
+  def _from_serialized_field_type(serialized):
+    field_type = proto_utils.parse_Bytes(serialized, schema_pb2.FieldType)
+    return PyarrowArrayBatchConverter(
+        typehints.normalize(typing_from_runner_api(field_type)))
 
   @staticmethod
   def from_typehints(element_type,
@@ -371,18 +546,24 @@ class PyarrowArrayBatchConverter(BatchConverter):
     return PyarrowArrayBatchConverter(element_type)
 
   def produce_batch(self, elements):
+    if self._to_arrow is not None:
+      elements = map(self._to_arrow, elements)
     return pa.array(list(elements), type=self._arrow_type)
 
   def explode_batch(self, batch: pa.Array):
     """Convert an instance of B to Generator[E]."""
-    for val in batch:
-      yield val.as_py()
+    if self._from_arrow is None:
+      for val in batch:
+        yield val.as_py()
+    else:
+      for val in batch:
+        yield self._from_arrow(val.as_py())
 
-  def combine_batches(self, batches: List[pa.Array]):
+  def combine_batches(self, batches: list[pa.Array]):
     return pa.concat_arrays(batches)
 
   def get_length(self, batch: pa.Array):
-    return batch.num_rows
+    return len(batch)
 
   def estimate_byte_size(self, batch: pa.Array):
     return batch.nbytes
