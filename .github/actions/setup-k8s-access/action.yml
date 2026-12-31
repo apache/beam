@@ -75,7 +75,7 @@ runs:
     run: |
       kubectl config set-context --current --namespace="${TEST_NAMESPACE}"
   - name: Post cleanup
-    uses: pytooling/actions/with-post-step@42e17fae05f224e5ac3d79d021a4e3577878efe5 # v4.2.2
+    uses: pytooling/actions/with-post-step@3ccec281280198fe828106a184c4bc08600c2e10 # v9.6.0
     env:
       REMOVE_FINALIZER: ${{ inputs.remove_finalizer }}
       TEST_NAMESPACE: ${{ steps.replace_namespace.outputs.TEST_NAMESPACE }}
