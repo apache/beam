@@ -264,6 +264,95 @@ class AuthTest(unittest.TestCase):
       self.assertIsNot(refetched_second, second)
       self.assertEqual(mock_impersonated.call_count, 4)
 
+  @mock.patch('google.auth.default')
+  def test_legacy_direct_credentials_injection_after_populated_cache(
+      self, mock_default):
+    cached = mock.MagicMock(name='cached')
+    mock_default.return_value = (cached, 'proj')
+
+    opts = PipelineOptions()
+    first = auth.get_service_credentials(opts)
+    self.assertIs(first.get_google_auth_credentials(), cached)
+
+    injected = mock.MagicMock(name='injected')
+    auth._Credentials._credentials = injected
+    auth._Credentials._credentials_init = True
+
+    self.assertIs(auth.get_service_credentials(opts), injected)
+    self.assertEqual(mock_default.call_count, 1)
+
+  @mock.patch('google.auth.default')
+  def test_falsy_impersonation_values_share_cache_entry(self, mock_default):
+    creds = mock.MagicMock(name='creds')
+    mock_default.return_value = (creds, 'proj')
+
+    opts_none = PipelineOptions()
+    opts_none.view_as(GoogleCloudOptions).impersonate_service_account = None
+    opts_empty = PipelineOptions()
+    opts_empty.view_as(GoogleCloudOptions).impersonate_service_account = ''
+    opts_false = PipelineOptions()
+    opts_false.view_as(GoogleCloudOptions).impersonate_service_account = False
+
+    first = auth.get_service_credentials(opts_none)
+    self.assertIs(auth.get_service_credentials(opts_empty), first)
+    self.assertIs(auth.get_service_credentials(opts_false), first)
+    self.assertEqual(mock_default.call_count, 1)
+
+  @mock.patch('google.auth.default')
+  def test_scopes_normalization_none_empty_and_bare_str(self, mock_default):
+    creds_none = mock.MagicMock(name='creds_none')
+    creds_empty = mock.MagicMock(name='creds_empty')
+    creds_str = mock.MagicMock(name='creds_str')
+    creds_list = mock.MagicMock(name='creds_list')
+    mock_default.side_effect = [
+        (creds_none, 'proj'),
+        (creds_empty, 'proj'),
+        (creds_str, 'proj'),
+        (creds_list, 'proj'),
+    ]
+
+    opts_none = PipelineOptions()
+    opts_none.view_as(GoogleCloudOptions).gcp_oauth_scopes = None
+    opts_empty = PipelineOptions()
+    opts_empty.view_as(GoogleCloudOptions).gcp_oauth_scopes = []
+    opts_str = PipelineOptions()
+    opts_str.view_as(GoogleCloudOptions).gcp_oauth_scopes = 'scope-a'
+    opts_list = PipelineOptions()
+    opts_list.view_as(GoogleCloudOptions).gcp_oauth_scopes = ['scope-a']
+
+    res_none = auth.get_service_credentials(opts_none)
+    res_empty = auth.get_service_credentials(opts_empty)
+    res_str = auth.get_service_credentials(opts_str)
+    res_list = auth.get_service_credentials(opts_list)
+
+    self.assertIs(res_none.get_google_auth_credentials(), creds_none)
+    self.assertIs(res_empty.get_google_auth_credentials(), creds_empty)
+    self.assertIs(res_str.get_google_auth_credentials(), creds_str)
+    self.assertIs(res_list.get_google_auth_credentials(), creds_list)
+    self.assertIs(auth.get_service_credentials(opts_none), res_none)
+    self.assertIs(auth.get_service_credentials(opts_empty), res_empty)
+    self.assertIs(auth.get_service_credentials(opts_str), res_str)
+    self.assertIs(auth.get_service_credentials(opts_list), res_list)
+    self.assertEqual(mock_default.call_count, 4)
+
+  @mock.patch('google.auth.default')
+  def test_iterator_scopes_not_exhausted_and_uncached(self, mock_default):
+    observed_scopes = []
+
+    def fake_default(scopes=None):
+      observed_scopes.append(list(scopes))
+      return (mock.MagicMock(name='creds'), 'proj')
+
+    mock_default.side_effect = fake_default
+
+    opts = PipelineOptions()
+    opts.view_as(GoogleCloudOptions).gcp_oauth_scopes = iter(['scope-1'])
+
+    result = auth.get_service_credentials(opts)
+    self.assertIsNotNone(result)
+    self.assertEqual(observed_scopes, [['scope-1']])
+    self.assertEqual(len(auth._Credentials._credentials_cache), 0)
+
   @mock.patch(
       'apache_beam.internal.gcp.auth._Credentials._get_credentials_with_retrys',
       side_effect=AttributeError('invalid options'))
@@ -272,6 +361,12 @@ class AuthTest(unittest.TestCase):
     # Subsequent call hits cache without triggering retries again.
     self.assertIsNone(auth.get_service_credentials(None))
     self.assertEqual(mock_get_creds.call_count, 1)
+
+    # Unhashable options use _UNCACHEABLE_KEY and do not alias None.
+    unhashable_opts = PipelineOptions()
+    unhashable_opts.view_as(GoogleCloudOptions).gcp_oauth_scopes = [['nested']]
+    self.assertIsNone(auth.get_service_credentials(unhashable_opts))
+    self.assertEqual(mock_get_creds.call_count, 2)
 
 
 if __name__ == '__main__':

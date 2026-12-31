@@ -20,12 +20,12 @@
 # pytype: skip-file
 
 import collections
+import collections.abc
 import logging
 import socket
 import threading
 from typing import Any
 from typing import Optional
-from typing import OrderedDict
 
 from apache_beam.options.pipeline_options import GoogleCloudOptions
 from apache_beam.options.pipeline_options import PipelineOptions
@@ -122,18 +122,21 @@ if _GOOGLE_AUTH_AVAILABLE:
 class _Credentials(object):
   _credentials_lock = threading.Lock()
   _credentials_init = False
+  _UNSET = object()
   _credentials: Optional['_ApitoolsCredentialsAdapter'] = None
-  _credentials_cache: OrderedDict[Any,
-                                  Optional['_ApitoolsCredentialsAdapter']] = (
-                                      collections.OrderedDict())
+  _last_cached_credentials: Any = _UNSET
+  _credentials_cache: collections.OrderedDict[
+      Any, Optional['_ApitoolsCredentialsAdapter']] = collections.OrderedDict()
   _MAX_CACHE_SIZE = 64
   _INVALID_OPTIONS_KEY = object()
+  _UNCACHEABLE_KEY = object()
 
   @classmethod
   def _clear_cache(cls):
     with cls._credentials_lock:
       cls._credentials_cache.clear()
       cls._credentials = None
+      cls._last_cached_credentials = cls._UNSET
       cls._credentials_init = False
 
   @classmethod
@@ -147,15 +150,18 @@ class _Credentials(object):
       scopes = gcs_options.gcp_oauth_scopes
       if scopes is None:
         normalized_scopes = None
-      elif isinstance(scopes, str):
-        normalized_scopes = (scopes, )
+      elif isinstance(scopes, (str, bytes)):
+        normalized_scopes = scopes
+      elif isinstance(scopes, collections.abc.Iterator):
+        # Do not exhaust single-pass iterators before google.auth reads them.
+        return cls._UNCACHEABLE_KEY
       else:
         normalized_scopes = tuple(scopes)
       key = (impersonate_service_account, normalized_scopes)
       hash(key)
       return key
     except Exception:  # pylint: disable=broad-except
-      return cls._INVALID_OPTIONS_KEY
+      return cls._UNCACHEABLE_KEY
 
   @classmethod
   def get_service_credentials(cls, pipeline_options):
@@ -164,12 +170,15 @@ class _Credentials(object):
     with cls._credentials_lock:
       if not cls._credentials_init:
         cls._credentials_cache.clear()
-      elif not cls._credentials_cache:
+        cls._last_cached_credentials = cls._UNSET
+      elif (not cls._credentials_cache or
+            cls._credentials is not cls._last_cached_credentials):
         # Preserve backwards compatibility with callers/tests that inject
         # `_credentials` and set `_credentials_init = True` directly.
         return cls._credentials
 
-      if cache_key in cls._credentials_cache:
+      if (cache_key is not cls._UNCACHEABLE_KEY and
+          cache_key in cls._credentials_cache):
         cls._credentials_cache.move_to_end(cache_key)
         return cls._credentials_cache[cache_key]
 
@@ -182,11 +191,13 @@ class _Credentials(object):
           "socket default timeout is %s seconds.", socket.getdefaulttimeout())
 
       credentials = cls._get_service_credentials(pipeline_options)
-      if len(cls._credentials_cache) >= cls._MAX_CACHE_SIZE:
-        cls._credentials_cache.popitem(last=False)
-      cls._credentials_cache[cache_key] = credentials
-      cls._credentials = credentials
-      cls._credentials_init = True
+      if cache_key is not cls._UNCACHEABLE_KEY:
+        if len(cls._credentials_cache) >= cls._MAX_CACHE_SIZE:
+          cls._credentials_cache.popitem(last=False)
+        cls._credentials_cache[cache_key] = credentials
+        cls._credentials = credentials
+        cls._last_cached_credentials = credentials
+        cls._credentials_init = True
 
     return credentials
 
