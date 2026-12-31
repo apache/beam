@@ -20,13 +20,18 @@ package org.apache.beam.runners.flink;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.Iterables;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -40,6 +45,8 @@ import org.apache.beam.runners.flink.FlinkStreamingPipelineTranslator.BatchAutoB
 import org.apache.beam.runners.flink.FlinkStreamingPipelineTranslator.StreamingShardedWriteFactory;
 import org.apache.beam.runners.flink.adapter.FlinkKey;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.ShardedKeyCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
@@ -58,11 +65,14 @@ import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.SerializableFunctions;
+import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.resourcehints.ResourceHints;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.PValues;
 import org.apache.beam.sdk.values.ShardedKey;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
@@ -190,6 +200,97 @@ public class FlinkTransformOverridesTest {
   }
 
   @Test
+  public void testBatchAutoBalancePreservesCustomShardingFunction() {
+    ShardingFunction<String, CustomDestination> custom =
+        (dest, elem, shardCount) -> ShardedKey.of(0, 0);
+    WriteFiles<String, CustomDestination, String> write =
+        WriteFiles.to(new DynamicCustomTestSink(tmpFolder.getRoot().getPath()))
+            .withNumShards(4)
+            .withShardingFunction(custom);
+
+    WriteFiles<?, ?, ?> overridden = overriddenWriteFiles(batchOptions(), write);
+
+    assertThat(overridden.getShardingFunction(), sameInstance(custom));
+  }
+
+  @Test
+  public void testBatchAutoBalanceSupportsComputeNumShards() {
+    int parallelism = 8;
+    FlinkPipelineOptions options = batchOptions();
+    options.setParallelism(parallelism);
+    ConstantSharding computeNumShards = new ConstantSharding(4);
+    WriteFiles<String, CustomDestination, String> write =
+        WriteFiles.to(new DynamicCustomTestSink(tmpFolder.getRoot().getPath()))
+            .withSharding(computeNumShards);
+
+    WriteFiles<?, ?, ?> overridden = overriddenWriteFiles(options, write);
+
+    assertThat(
+        overridden.getShardingFunction(),
+        instanceOf(BatchAutoBalancedShardKeyShardingFunction.class));
+    assertThat(overridden.getComputeNumShards(), sameInstance(computeNumShards));
+  }
+
+  @Test
+  public void testBatchAutoBalanceHonorsExplicitMaxParallelism() throws Exception {
+    int parallelism = 8;
+    int maxParallelism = 128;
+    FlinkPipelineOptions options = batchOptions();
+    options.setParallelism(parallelism);
+    options.setMaxParallelism(maxParallelism);
+    ShardingFunction<?, ?> shardingFunction =
+        overriddenWrite(options, w -> w.withNumShards(24)).getShardingFunction();
+
+    assertThat(
+        shardsPerWorker(shardingFunction, parallelism, maxParallelism, 24),
+        is(new int[] {3, 3, 3, 3, 3, 3, 3, 3}));
+  }
+
+  @Test
+  public void testBatchAutoBalanceUsesExplicitDestinationCoder() throws Exception {
+    int parallelism = 8;
+    FlinkPipelineOptions options = batchOptions();
+    options.setParallelism(parallelism);
+    WriteFiles<String, CustomDestination, String> write =
+        WriteFiles.to(new DynamicCustomTestSink(tmpFolder.getRoot().getPath())).withNumShards(1);
+
+    ShardingFunction<String, CustomDestination> shardingFunction =
+        (ShardingFunction<String, CustomDestination>)
+            overriddenWriteFiles(options, write).getShardingFunction();
+
+    Set<Integer> workers = new HashSet<>();
+    for (int i = 0; i < 64; i++) {
+      ShardedKey<Integer> shard =
+          shardingFunction.assignShardKey(new CustomDestination("dest-" + i), "element", 1);
+      FlinkKey key = FlinkKey.of(shard, ShardedKeyCoder.of(VarIntCoder.of()));
+      workers.add(
+          KeyGroupRangeAssignment.assignKeyToParallelOperator(key, parallelism, parallelism));
+    }
+    assertThat(workers.size(), is(parallelism));
+  }
+
+  @Test
+  public void testBatchAutoBalanceRespectsUseDataStreamForBatch() {
+    FlinkPipelineOptions options = batchOptions();
+    options.setUseDataStreamForBatch(false);
+    boolean hasDataSetBatchMode =
+        FlinkTransformOverrides.class
+                .getClassLoader()
+                .getResource("org/apache/beam/runners/flink/FlinkBatchPipelineTranslator.class")
+            != null;
+
+    WriteFiles<?, ?, ?> overridden = overriddenWrite(options, w -> w.withNumShards(4));
+
+    if (hasDataSetBatchMode) {
+      assertThat(overridden.getShardingFunction(), nullValue());
+    } else {
+      assertThat(
+          overridden.getShardingFunction(),
+          instanceOf(BatchAutoBalancedShardKeyShardingFunction.class));
+    }
+  }
+
+  @Test
   public void testBatchAutoBalanceValidatesParallelism() {
     FlinkPipelineOptions invalidParallelism = batchOptions();
     invalidParallelism.setRunner(FlinkRunner.class);
@@ -266,8 +367,18 @@ public class FlinkTransformOverridesTest {
     Pipeline p = Pipeline.create(options);
     TextIO.Write write = TextIO.write().to(new File(tmpFolder.getRoot(), "out").getPath());
     p.apply(Create.of("element")).apply(configure.apply(write));
-    p.replaceAll(FlinkTransformOverrides.getDefaultOverrides(options));
+    return findOverriddenWrite(p, options);
+  }
 
+  private WriteFiles<?, ?, ?> overriddenWriteFiles(
+      FlinkPipelineOptions options, WriteFiles<String, ?, ?> write) {
+    Pipeline p = Pipeline.create(options);
+    p.apply(Create.of("element")).apply(write);
+    return findOverriddenWrite(p, options);
+  }
+
+  private static WriteFiles<?, ?, ?> findOverriddenWrite(Pipeline p, FlinkPipelineOptions options) {
+    p.replaceAll(FlinkTransformOverrides.getDefaultOverrides(options));
     List<WriteFiles<?, ?, ?>> writes = new ArrayList<>();
     p.traverseTopologically(
         new Pipeline.PipelineVisitor.Defaults() {
@@ -280,6 +391,88 @@ public class FlinkTransformOverridesTest {
           }
         });
     return Iterables.getOnlyElement(writes);
+  }
+
+  private static final class ConstantSharding
+      extends PTransform<PCollection<String>, PCollectionView<Integer>> {
+    private final int numShards;
+
+    ConstantSharding(int numShards) {
+      this.numShards = numShards;
+    }
+
+    @Override
+    public PCollectionView<Integer> expand(PCollection<String> input) {
+      return input.getPipeline().apply(Create.of(numShards)).apply(View.asSingleton());
+    }
+  }
+
+  /** Destination type with no default coder in {@code CoderRegistry}. */
+  private static final class CustomDestination {
+    final String name;
+
+    CustomDestination(String name) {
+      this.name = name;
+    }
+  }
+
+  private static final class CustomDestinationCoder extends AtomicCoder<CustomDestination> {
+    @Override
+    public void encode(CustomDestination value, OutputStream outStream) throws IOException {
+      StringUtf8Coder.of().encode(value.name, outStream);
+    }
+
+    @Override
+    public CustomDestination decode(InputStream inStream) throws IOException {
+      return new CustomDestination(StringUtf8Coder.of().decode(inStream));
+    }
+  }
+
+  private static class DynamicCustomTestSink
+      extends FileBasedSink<String, CustomDestination, String> {
+    DynamicCustomTestSink(String tmpFolder) {
+      super(
+          ValueProvider.StaticValueProvider.of(FileSystems.matchNewResource(tmpFolder, true)),
+          new DynamicDestinations<String, CustomDestination, String>() {
+            @Override
+            public String formatRecord(String record) {
+              return record;
+            }
+
+            @Override
+            public CustomDestination getDestination(String element) {
+              return new CustomDestination(element);
+            }
+
+            @Override
+            public CustomDestination getDefaultDestination() {
+              return new CustomDestination("default");
+            }
+
+            @Override
+            public Coder<CustomDestination> getDestinationCoder() {
+              return new CustomDestinationCoder();
+            }
+
+            @Override
+            public FilenamePolicy getFilenamePolicy(CustomDestination destination) {
+              return TestSink.FILENAME_POLICY;
+            }
+          });
+    }
+
+    @Override
+    public void validate(PipelineOptions options) {}
+
+    @Override
+    public WriteOperation<CustomDestination, String> createWriteOperation() {
+      return new WriteOperation<CustomDestination, String>(this) {
+        @Override
+        public Writer<CustomDestination, String> createWriter() {
+          throw new UnsupportedOperationException("should not be called");
+        }
+      };
+    }
   }
 
   private static class TestSink extends FileBasedSink<Object, Void, Object> {
