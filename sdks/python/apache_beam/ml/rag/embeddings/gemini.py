@@ -28,9 +28,13 @@ from apache_beam.ml.transforms.base import EmbeddingsManager
 from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.base import _TextEmbeddingHandler
 from apache_beam.ml.transforms.embeddings.gemini import _GeminiTextEmbeddingHandler
+from apache_beam.ml.transforms.embeddings.gemini import _normalize_inference_args
+from apache_beam.ml.transforms.embeddings.gemini import _normalize_model_config
 from apache_beam.ml.transforms.embeddings.gemini import _parse_api_key_secret
 from apache_beam.ml.transforms.embeddings.gemini import _validate_client_and_embedding_config
 from apache_beam.utils.secret import Secret
+
+__all__ = ["GeminiTextEmbeddings"]
 
 
 class GeminiTextEmbeddings(EmbeddingsManager):
@@ -39,7 +43,8 @@ class GeminiTextEmbeddings(EmbeddingsManager):
 
   Supports both the Gemini Developer API (``api_key``, ``api_key_secret``, or
   ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY``) and Vertex AI (``project`` and
-  ``location``).
+  ``location``, or ``GOOGLE_GENAI_USE_VERTEXAI`` with ``GOOGLE_CLOUD_PROJECT``
+  and ``GOOGLE_CLOUD_LOCATION``).
   """
   def __init__(
       self,
@@ -71,32 +76,40 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         ``'gemini-embedding-001'``).
       api_key: Gemini Developer API key. Prefer ``api_key_secret`` in
         production so keys are not serialized into pipeline artifacts.
-      api_key_secret: Secret or GCP Secret Manager resource string holding
-        the Gemini API key. Cannot be combined with ``api_key``, ``project``,
-        or ``location``.
+      api_key_secret: Secret string or ``Secret`` holding the Gemini API key.
+        Cannot be combined with ``api_key``, ``project``, or ``location``.
       project: GCP project ID for Vertex AI requests (requires ``location``).
       location: GCP region for Vertex AI requests (requires ``project``).
-      use_vertex_flex_api: Whether to use the Vertex Flex API HTTP configuration.
-      http_options: Optional ``HttpOptions`` or dict passed to ``genai.Client``.
+      use_vertex_flex_api: If True (requires explicit ``project`` and
+        ``location``), use the Vertex Flex API HTTP configuration.
+      http_options: Optional ``HttpOptions`` or dict passed to
+        ``genai.Client`` (normalized to a plain dict for lazy artifacts).
       task_type: Optional Gemini task hint (e.g. ``'RETRIEVAL_DOCUMENT'``,
         ``'RETRIEVAL_QUERY'``).
       output_dimensionality: Optional output vector dimension size.
       title: Optional document title (valid for ``RETRIEVAL_DOCUMENT``).
-      mime_type: Optional MIME type hint for the input text.
-      auto_truncate: Whether to enable automatic truncation of long inputs.
+      mime_type: Optional MIME type hint for the input text (Vertex AI only;
+        cannot be set with explicit ``api_key`` or ``api_key_secret``).
+      auto_truncate: Whether to enable automatic truncation of long inputs
+        (Vertex AI only; cannot be set with explicit ``api_key`` or
+        ``api_key_secret``).
       min_batch_size: Minimum number of items per batch.
       max_batch_size: Maximum number of items per batch (defaults to 20, or
         ``min_batch_size`` if larger).
       env_vars: Environment variables applied before creating the client.
       rate_limiter: Optional Beam ``RateLimiter`` instance.
-      num_retries: Maximum retry attempts on transient 429/5xx errors.
+      num_retries: Maximum retry attempts on transient 408/429/5xx or HTTP
+        transport errors.
       throttle_delay_secs: Delay in seconds when client-side throttling is
         triggered.
       type_adapter: Optional adapter converting items to strings and back;
-        defaults to :func:`~apache_beam.ml.rag.embeddings.base.create_text_adapter`.
+        defaults to
+        :func:`~apache_beam.ml.rag.embeddings.base.create_text_adapter`.
       **kwargs: Additional keyword arguments forwarded to
         :class:`~apache_beam.ml.transforms.base.EmbeddingsManager` (e.g.
-        ``inference_args``).
+        ``inference_args`` for ``EmbedContentConfig`` fields or nested
+        ``config``; ``load_model_args`` and ``large_model`` are accepted by
+        the base class but unused by this remote handler).
     """
     if 'columns' in kwargs:
       raise TypeError(
@@ -104,6 +117,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
           'custom type_adapter for non-default object layouts, or use '
           'apache_beam.ml.transforms.embeddings.gemini.GeminiTextEmbeddings '
           'for dict/Row column embeddings.')
+    normalized_kwargs = _normalize_inference_args(kwargs)
     _validate_client_and_embedding_config(
         model_name=model_name,
         api_key=api_key,
@@ -113,15 +127,18 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         output_dimensionality=output_dimensionality,
         use_vertex_flex_api=use_vertex_flex_api,
         http_options=http_options,
+        mime_type=mime_type,
+        auto_truncate=auto_truncate,
         min_batch_size=min_batch_size,
-        max_batch_size=max_batch_size)
+        max_batch_size=max_batch_size,
+        inference_args=normalized_kwargs.get('inference_args'))
     self.model_name = model_name
     self.api_key = api_key
     self.api_key_secret = _parse_api_key_secret(api_key, api_key_secret)
     self.project = project
     self.location = location
     self.use_vertex_flex_api = use_vertex_flex_api
-    self.http_options = http_options
+    self.http_options = _normalize_model_config(http_options, 'http_options')
     self.task_type = task_type
     self.output_dimensionality = output_dimensionality
     self.title = title
@@ -136,7 +153,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
             create_text_adapter() if type_adapter is None else type_adapter),
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
-        **kwargs)
+        **normalized_kwargs)
 
   def get_model_handler(self) -> RemoteModelHandler:
     return _GeminiTextEmbeddingHandler(

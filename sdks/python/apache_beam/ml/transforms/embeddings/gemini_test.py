@@ -21,6 +21,7 @@ that construct real google.genai error or HttpOptions types.
 """
 
 import contextlib
+import enum
 import importlib.util
 import os
 import pickle
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import types
 import unittest
+from typing import Any
 from unittest import mock
 
 import apache_beam as beam
@@ -46,13 +48,19 @@ from apache_beam.utils.secret import Secret
 
 # pylint: disable=ungrouped-imports
 try:
+  import httpx
   from google.genai import errors as genai_errors
   from google.genai import types as genai_types
 except ImportError:
-  genai_errors = None
-  genai_types = None
+  httpx = None  # type: ignore[assignment]
+  genai_errors = None  # type: ignore[assignment]
+  genai_types = None  # type: ignore[assignment]
 
 _SECRET_NAME = 'projects/my-project/secrets/gemini-key'
+
+
+class _FakeEnum(enum.Enum):
+  COLLECTION = 'COLLECTION'
 
 
 class _FakeSecret(Secret):
@@ -81,23 +89,29 @@ def _block_google_genai():
   had_attr = existing_google is not None and hasattr(existing_google, 'genai')
   orig_attr = getattr(existing_google, 'genai', None) if had_attr else None
   try:
-    if had_attr:
+    if existing_google is not None and had_attr:
       delattr(existing_google, 'genai')
     with test_utils.block_imports('google.genai') as attempted_imports:
       yield attempted_imports
   finally:
     if existing_google is not None and had_attr:
-      existing_google.genai = orig_attr
+      setattr(existing_google, 'genai', orig_attr)
 
 
 @contextlib.contextmanager
 def _fake_genai_module():
   """Replaces google.genai with a fake module hierarchy for unit tests."""
-  fake_genai = types.ModuleType('google.genai')
+  fake_genai: Any = types.ModuleType('google.genai')
   fake_genai.Client = mock.MagicMock(name='Client')
-  fake_errors = types.ModuleType('google.genai.errors')
-  fake_errors.APIError = type('APIError', (Exception, ), {})
-  fake_types = types.ModuleType('google.genai.types')
+
+  class _FakeAPIError(Exception):
+    def __init__(self, code=None, response_json=None):
+      super().__init__(str(response_json))
+      self.code = code
+
+  fake_errors: Any = types.ModuleType('google.genai.errors')
+  fake_errors.APIError = _FakeAPIError
+  fake_types: Any = types.ModuleType('google.genai.types')
   fake_types.HttpOptions = mock.MagicMock(
       name='HttpOptions', side_effect=lambda **kw: types.SimpleNamespace(**kw))
   fake_types.EmbedContentConfig = mock.MagicMock(
@@ -107,13 +121,14 @@ def _fake_genai_module():
   fake_genai.types = fake_types
 
   existing_google = sys.modules.get('google')
-  fake_google = types.ModuleType('google') if existing_google is None else None
   with _block_google_genai():
-    if fake_google is not None:
-      sys.modules['google'] = fake_google
+    if existing_google is None:
+      fake_google: Any = types.ModuleType('google')
+      fake_google.__path__ = []
       fake_google.genai = fake_genai
+      sys.modules['google'] = fake_google
     else:
-      existing_google.genai = fake_genai
+      setattr(existing_google, 'genai', fake_genai)
     sys.modules['google.genai'] = fake_genai
     sys.modules['google.genai.errors'] = fake_errors
     sys.modules['google.genai.types'] = fake_types
@@ -122,9 +137,9 @@ def _fake_genai_module():
     finally:
       for name in ('google.genai.types', 'google.genai.errors', 'google.genai'):
         sys.modules.pop(name, None)
-      if fake_google is not None:
+      if existing_google is None:
         sys.modules.pop('google', None)
-      elif existing_google is not None and hasattr(existing_google, 'genai'):
+      elif hasattr(existing_google, 'genai'):
         delattr(existing_google, 'genai')
 
 
@@ -185,23 +200,33 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
           columns=['x'],
           location='us-central1')
 
-    for bad_kwargs in (
-        {'api_key': ''},
-        {'api_key': '   '},
-        {'api_key': 'k', 'project': '', 'location': ''},
-        {'project': 'proj', 'location': ''},
-        {'project': '   ', 'location': '   ', 'use_vertex_flex_api': True},
-    ):
+    bad_str_cases: tuple[dict[str, Any], ...] = (
+        {
+            'api_key': ''
+        },
+        {
+            'api_key': '   '
+        },
+        {
+            'api_key': 'k', 'project': '', 'location': ''
+        },
+        {
+            'project': 'proj', 'location': ''
+        },
+        {
+            'project': '   ', 'location': '   ', 'use_vertex_flex_api': True
+        },
+    )
+    for bad_kwargs in bad_str_cases:
       with self.subTest(bad_kwargs=bad_kwargs):
         with self.assertRaisesRegex(ValueError, 'non-empty string'):
           GeminiTextEmbeddings(
               model_name='gemini-embedding-001', columns=['x'], **bad_kwargs)
 
     with self.assertRaises(ValueError) as ctx:
+      raw_bytes: Any = b'super-secret-value'
       GeminiTextEmbeddings(
-          model_name='gemini-embedding-001',
-          columns=['x'],
-          api_key=b'super-secret-value')
+          model_name='gemini-embedding-001', columns=['x'], api_key=raw_bytes)
     self.assertIn('bytes', str(ctx.exception))
     self.assertNotIn('super-secret-value', str(ctx.exception))
 
@@ -212,6 +237,119 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
           api_key='k',
           use_vertex_flex_api=True)
 
+    with self.assertRaisesRegex(ValueError, 'use_vertex_flex_api must be'):
+      bad_flag: Any = 'false'
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          project='proj',
+          location='us-central1',
+          use_vertex_flex_api=bad_flag)
+
+    vertex_only_cases: tuple[dict[str, Any], ...] = (
+        {
+            'mime_type': 'text/plain'
+        },
+        {
+            'auto_truncate': True
+        },
+        {
+            'inference_args': {
+                'mime_type': 'text/plain'
+            }
+        },
+        {
+            'inference_args': {
+                'mimeType': 'text/plain'
+            }
+        },
+        {
+            'inference_args': {
+                'config': {
+                    'auto_truncate': True
+                }
+            }
+        },
+        {
+            'inference_args': {
+                'config': {
+                    'autoTruncate': True
+                }
+            }
+        },
+    )
+    for vertex_only_kw in vertex_only_cases:
+      with self.subTest(vertex_only_kw=vertex_only_kw):
+        with self.assertRaisesRegex(ValueError, 'only supported with Vertex'):
+          GeminiTextEmbeddings(
+              model_name='gemini-embedding-001',
+              columns=['x'],
+              api_key='k',
+              **vertex_only_kw)
+
+    with self.assertRaisesRegex(ValueError, 'only supported with Vertex'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key_secret=_FakeSecret('sec'),
+          auto_truncate=True)
+
+    # Env-var fallback stays allowed in case GOOGLE_GENAI_USE_VERTEXAI=true.
+    env_fallback_cfg = GeminiTextEmbeddings(
+        model_name='gemini-embedding-001', columns=['x'], auto_truncate=True)
+    self.assertTrue(env_fallback_cfg.auto_truncate)
+
+    with self.assertRaisesRegex(TypeError, 'http_options must be'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key='k',
+          http_options='invalid')
+
+    with self.assertRaisesRegex(TypeError, 'http_options\\["headers"\\]'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key='k',
+          http_options={'headers': 'bad'})
+
+    for bad_nested_http in (
+        {'config': {'http_options': 'invalid'}},
+        {'config': {'httpOptions': {'headers': 'bad'}}},
+    ):
+      with self.subTest(bad_nested_http=bad_nested_http):
+        with self.assertRaises(TypeError):
+          GeminiTextEmbeddings(
+              model_name='gemini-embedding-001',
+              columns=['x'],
+              project='proj',
+              location='us-central1',
+              inference_args=bad_nested_http)
+
+    with self.assertRaisesRegex(TypeError, 'inference_args must be'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key='k',
+          inference_args='bad')
+
+    bad_columns: Any
+    for bad_columns in ([], 'text', ['']):
+      with self.subTest(bad_columns=bad_columns):
+        with self.assertRaises(ValueError):
+          GeminiTextEmbeddings(
+              model_name='gemini-embedding-001',
+              columns=bad_columns,
+              api_key='k')
+
+    with self.assertRaisesRegex(TypeError, 'type_adapter is not supported'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key='k',
+          type_adapter=object())
+
+    bad_dim: Any
     for bad_dim in (0, -1, True, 2.9, '128'):
       with self.subTest(output_dimensionality=bad_dim):
         with self.assertRaisesRegex(ValueError, 'output_dimensionality'):
@@ -221,12 +359,28 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
               api_key='k',
               output_dimensionality=bad_dim)
 
-    for bad_batch_kwargs in (
-        {'max_batch_size': 0},
-        {'max_batch_size': True},
-        {'min_batch_size': '10', 'max_batch_size': 5},
-        {'min_batch_size': 10, 'max_batch_size': 5},
-    ):
+    with self.assertRaisesRegex(ValueError, 'output_dimensionality'):
+      GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['x'],
+          api_key='k',
+          inference_args={'outputDimensionality': -1})
+
+    bad_batch_cases: tuple[dict[str, Any], ...] = (
+        {
+            'max_batch_size': 0
+        },
+        {
+            'max_batch_size': True
+        },
+        {
+            'min_batch_size': '10', 'max_batch_size': 5
+        },
+        {
+            'min_batch_size': 10, 'max_batch_size': 5
+        },
+    )
+    for bad_batch_kwargs in bad_batch_cases:
       with self.subTest(bad_batch_kwargs=bad_batch_kwargs):
         with self.assertRaises(ValueError):
           GeminiTextEmbeddings(
@@ -272,24 +426,55 @@ class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
             'min_batch_size': 32, 'max_batch_size': 32
         })
 
-  def test_pickle_roundtrip_handler(self):
-    handler = _GeminiTextEmbeddingHandler(
+  def test_pickle_roundtrip_and_recursive_normalization(self):
+    cfg = GeminiTextEmbeddings(
         model_name='gemini-embedding-001',
-        api_key='k',
+        columns=['x'],
+        project='my-gcp-project',
+        location='us-central1',
         task_type='RETRIEVAL_DOCUMENT',
         output_dimensionality=256,
         title='Doc Title',
         mime_type='text/plain',
         auto_truncate=True,
+        http_options={
+            'timeout': 3000,
+            'retry_options': _FakeModelConfig({'attempts': 3}),
+            'base_url_resource_scope': _FakeEnum.COLLECTION,
+        },
+        inference_args={
+            'http_options': _FakeModelConfig({'timeout': 4500}),
+            'config': _FakeModelConfig({'title': 'FromConfig'}),
+        },
         min_batch_size=2,
         max_batch_size=10,
         env_vars={'MY_VAR': 'abc'})
+    self.assertEqual(
+        cfg.http_options,
+        {
+            'timeout': 3000,
+            'retry_options': {
+                'attempts': 3
+            },
+            'base_url_resource_scope': 'COLLECTION',
+        })
+    self.assertEqual(
+        cfg.inference_args, {
+            'http_options': {
+                'timeout': 4500
+            },
+            'config': {
+                'title': 'FromConfig'
+            },
+        })
+    handler = cfg.get_model_handler()
     restored = pickle.loads(pickle.dumps(handler))
     self.assertEqual(restored.model_name, 'gemini-embedding-001')
     self.assertEqual(restored.task_type, 'RETRIEVAL_DOCUMENT')
     self.assertEqual(restored.output_dimensionality, 256)
     self.assertEqual(restored.title, 'Doc Title')
     self.assertEqual(restored.auto_truncate, True)
+    self.assertEqual(restored.http_options, cfg.http_options)
     self.assertEqual(restored._env_vars, {'MY_VAR': 'abc'})
 
 
@@ -299,7 +484,8 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
         model_name='gemini-embedding-001', api_key='secret-key')
     with _fake_genai_module() as (fake_genai, _):
       handler.create_client()
-    fake_genai.Client.assert_called_once_with(api_key='secret-key')
+    fake_genai.Client.assert_called_once_with(
+        vertexai=False, api_key='secret-key')
 
   def test_create_client_api_key_secret_strips_newline(self):
     secret = mock.MagicMock(spec=Secret)
@@ -310,7 +496,8 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     with _fake_genai_module() as (fake_genai, _):
       handler.create_client()
     secret.get_str.assert_called_once()
-    fake_genai.Client.assert_called_once_with(api_key='secret-from-manager')
+    fake_genai.Client.assert_called_once_with(
+        vertexai=False, api_key='secret-from-manager')
 
   def test_create_client_empty_secret_raises(self):
     handler = _GeminiTextEmbeddingHandler(
@@ -335,7 +522,8 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     self.assertEqual(
         kwargs['http_options'].headers['X-Vertex-AI-LLM-Request-Type'], 'flex')
 
-  def test_create_client_vertex_flex_merges_dict_http_options(self):
+  def test_create_client_vertex_flex_merges_and_canonicalizes_http_options(
+      self):
     handler = _GeminiTextEmbeddingHandler(
         model_name='text-embedding-005',
         project='my-gcp-project',
@@ -346,28 +534,53 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
             'timeout': None,
             'headers': {
                 'x-vertex-ai-llm-request-type': 'standard',
+                'X-Vertex-AI-LLM-Request-Type': '',
                 'X-Custom': '1',
             },
         })
     with _fake_genai_module() as (fake_genai, _):
       handler.create_client()
     opts = fake_genai.Client.call_args.kwargs['http_options']
-    self.assertEqual(opts['api_version'], 'v1')
-    self.assertEqual(opts['timeout'], gemini._FLEX_HTTP_TIMEOUT_MS)
+    self.assertEqual(opts.api_version, 'v1')
+    self.assertEqual(opts.timeout, gemini._FLEX_HTTP_TIMEOUT_MS)
     self.assertEqual(
-        opts['headers'], {
+        opts.headers, {
             'x-vertex-ai-llm-request-type': 'standard',
             'X-Custom': '1',
         })
 
-  def test_create_client_vertex_flex_invalid_http_options_type(self):
-    with self.assertRaisesRegex(TypeError, 'http_options must be'):
-      _GeminiTextEmbeddingHandler(
-          model_name='text-embedding-005',
-          project='my-gcp-project',
-          location='us-central1',
-          use_vertex_flex_api=True,
-          http_options='invalid')
+    camel_handler = _GeminiTextEmbeddingHandler(
+        model_name='text-embedding-005',
+        project='my-gcp-project',
+        location='us-central1',
+        use_vertex_flex_api=True,
+        http_options={
+            'api_version': None,
+            'apiVersion': 'v1beta1',
+            'headers': {
+                'X-Vertex-AI-LLM-Request-Type': None
+            },
+        })
+    with _fake_genai_module() as (fake_genai, _):
+      camel_handler.create_client()
+    camel_opts = fake_genai.Client.call_args.kwargs['http_options']
+    self.assertEqual(camel_opts.api_version, 'v1beta1')
+    self.assertFalse(hasattr(camel_opts, 'apiVersion'))
+    self.assertEqual(camel_opts.headers['X-Vertex-AI-LLM-Request-Type'], 'flex')
+
+    blank_version_handler = _GeminiTextEmbeddingHandler(
+        model_name='text-embedding-005',
+        project='my-gcp-project',
+        location='us-central1',
+        use_vertex_flex_api=True,
+        http_options={
+            'api_version': '', 'apiVersion': None
+        })
+    with _fake_genai_module() as (fake_genai, _):
+      blank_version_handler.create_client()
+    blank_opts = fake_genai.Client.call_args.kwargs['http_options']
+    self.assertEqual(blank_opts.api_version, 'v1')
+    self.assertFalse(hasattr(blank_opts, 'apiVersion'))
 
   def test_create_client_env_fallback(self):
     handler = _GeminiTextEmbeddingHandler(model_name='gemini-embedding-001')
@@ -375,13 +588,15 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
       handler.create_client()
     fake_genai.Client.assert_called_once_with()
 
-  def test_request_passes_embed_config_and_inference_args(self):
+  def test_request_passes_embed_config_and_camelcase_overrides(self):
     handler = _GeminiTextEmbeddingHandler(
         model_name='gemini-embedding-001',
-        api_key='k',
+        project='my-gcp-project',
+        location='us-central1',
         task_type='RETRIEVAL_DOCUMENT',
         output_dimensionality=256,
         title='Initial Title',
+        mime_type='text/plain',
         auto_truncate=True)
     fake_client = mock.MagicMock()
     fake_client.models.embed_content.return_value = _make_embed_response(
@@ -390,7 +605,10 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     with _fake_genai_module():
       result = handler.request(['hello', 'world'],
                                fake_client,
-                               inference_args={'title': 'Override Title'})
+                               inference_args={
+                                   'title': 'Override Title',
+                                   'outputDimensionality': 128,
+                               })
     self.assertEqual(result, [[0.1, 0.2], [0.3, 0.4]])
 
     call_kwargs = fake_client.models.embed_content.call_args.kwargs
@@ -398,9 +616,19 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     self.assertEqual(call_kwargs['contents'], ['hello', 'world'])
     config = call_kwargs['config']
     self.assertEqual(config.task_type, 'RETRIEVAL_DOCUMENT')
-    self.assertEqual(config.output_dimensionality, 256)
+    self.assertEqual(config.output_dimensionality, 128)
+    self.assertFalse(hasattr(config, 'outputDimensionality'))
     self.assertEqual(config.title, 'Override Title')
+    self.assertEqual(config.mime_type, 'text/plain')
     self.assertTrue(config.auto_truncate)
+
+    dev_handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-001', api_key='k')
+    with _fake_genai_module():
+      with self.assertRaisesRegex(ValueError, 'only supported with Vertex'):
+        dev_handler.request(['hello'],
+                            fake_client,
+                            inference_args={'autoTruncate': True})
 
   def test_request_config_dict_model_dump_and_invalid_type(self):
     handler = _GeminiTextEmbeddingHandler(
@@ -434,6 +662,93 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
       with self.assertRaisesRegex(TypeError, 'inference_args\\["config"\\]'):
         handler.request(['a'], fake_client, inference_args={'config': 'bad'})
 
+  def test_request_sub_batches_and_model_routing(self):
+    # Standard gemini-embedding-001 sub-batches by max_batch_size.
+    handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-001', api_key='k', max_batch_size=2)
+    fake_client = mock.MagicMock()
+    seen_batches: list[Any] = []
+
+    def fake_embed_content(*, model, contents, config=None):
+      seen_batches.append(list(contents))
+      return _make_embed_response([[float(len(t))] for t in contents])
+
+    fake_client.models.embed_content.side_effect = fake_embed_content
+    with _fake_genai_module():
+      result = handler.request(['a', 'bb', 'ccc', 'dddd', 'eeeee'], fake_client)
+    self.assertEqual(seen_batches, [['a', 'bb'], ['ccc', 'dddd'], ['eeeee']])
+    self.assertEqual(result, [[1.0], [2.0], [3.0], [4.0], [5.0]])
+
+    # Developer API gemini-embedding-2* wraps strings individually so google-genai
+    # does not merge them into a single multi-part Content.
+    dev_v2_handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-2-preview', api_key='k', max_batch_size=3)
+    dev_v2_client = mock.MagicMock()
+    dev_v2_client.models.embed_content.side_effect = (
+        lambda *, model, contents, config=None: _make_embed_response(
+            [[float(len(c[0]))] for c in contents]))
+    with _fake_genai_module():
+      dev_v2_res = dev_v2_handler.request(['a', 'bb', 'ccc'], dev_v2_client)
+    self.assertEqual(
+        dev_v2_client.models.embed_content.call_args.kwargs['contents'],
+        [['a'], ['bb'], ['ccc']])
+    self.assertEqual(dev_v2_res, [[1.0], [2.0], [3.0]])
+
+    # Vertex AI :embedContent models send 1 item per call.
+    vertex_v2_handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-2-preview',
+        project='my-gcp-project',
+        location='us-central1',
+        max_batch_size=10)
+    vertex_calls = []
+
+    def fake_vertex_embed(*, model, contents, config=None):
+      vertex_calls.append(list(contents))
+      return _make_embed_response([[float(len(t))] for t in contents])
+
+    vertex_client = mock.MagicMock()
+    vertex_client.models.embed_content.side_effect = fake_vertex_embed
+    with _fake_genai_module():
+      vertex_res = vertex_v2_handler.request(['ab', 'cde'], vertex_client)
+    self.assertEqual(vertex_calls, [['ab'], ['cde']])
+    self.assertEqual(vertex_res, [[2.0], [3.0]])
+
+    # Env fallback reaching a single-content Vertex model falls back cleanly.
+    env_v2_handler = _GeminiTextEmbeddingHandler(
+        model_name='gemini-embedding-2-preview', max_batch_size=4)
+    env_calls = []
+
+    def fake_env_embed(*, model, contents, config=None):
+      env_calls.append(contents)
+      if len(contents) > 1:
+        raise ValueError(
+            'The embedContent API for this model only supports one content at '
+            'a time.')
+      return _make_embed_response([[float(len(contents[0][0]))]])
+
+    env_client = mock.MagicMock()
+    env_client.models.embed_content.side_effect = fake_env_embed
+    with _fake_genai_module():
+      env_res = env_v2_handler.request(['hi', 'four'], env_client)
+    self.assertEqual(env_res, [[2.0], [4.0]])
+    self.assertEqual(len(env_calls), 3)
+
+    # Env fallback with live client reporting _api_client.vertexai=True uses
+    # per-item step=1 proactively for MaaS / :embedContent models.
+    maas_handler = _GeminiTextEmbeddingHandler(
+        model_name='text-multilingual-embedding-maas', max_batch_size=10)
+    maas_calls = []
+    maas_client = mock.MagicMock()
+    maas_client._api_client.vertexai = True
+    maas_client.models.embed_content.side_effect = (
+        lambda *, model, contents, config=None: (
+            maas_calls.append(list(contents)),
+            _make_embed_response([[float(len(t))] for t in contents]), )[1])
+    with _fake_genai_module():
+      maas_res = maas_handler.request(['ab', 'cde'], maas_client)
+    self.assertEqual(maas_calls, [['ab'], ['cde']])
+    self.assertEqual(maas_res, [[2.0], [3.0]])
+
   def test_request_validation_errors(self):
     handler = _GeminiTextEmbeddingHandler(
         model_name='gemini-embedding-001', api_key='k')
@@ -441,7 +756,15 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
 
     self.assertEqual(handler.request([], fake_client), [])
 
+    bad_batch: Any = ['ok', '']
+    with self.assertRaisesRegex(ValueError, 'Expected non-empty string'):
+      handler.request(bad_batch, fake_client)
+
     with _fake_genai_module():
+      fake_client.models.embed_content.return_value = None
+      with self.assertRaisesRegex(ValueError, 'None response'):
+        handler.request(['a'], fake_client)
+
       fake_client.models.embed_content.return_value = _make_embed_response(
           [[1.0]])
       with self.assertRaisesRegex(ValueError, 'Expected 2 embeddings'):
@@ -462,9 +785,24 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
                         fake_client,
                         inference_args={'output_dimensionality': -1})
 
-  def test_retry_filter_returns_false_without_google_genai(self):
+  def test_retry_filter_behavior(self):
     with _block_google_genai():
       self.assertFalse(_retry_on_appropriate_gemini_error(RuntimeError('boom')))
+
+    with _fake_genai_module() as (fake_genai, _):
+      APIError = fake_genai.errors.APIError
+      self.assertTrue(_retry_on_appropriate_gemini_error(APIError(408, {})))
+      self.assertTrue(_retry_on_appropriate_gemini_error(APIError(429, {})))
+      self.assertTrue(_retry_on_appropriate_gemini_error(APIError(503, {})))
+      self.assertFalse(_retry_on_appropriate_gemini_error(APIError(400, {})))
+      self.assertFalse(_retry_on_appropriate_gemini_error(APIError(None, {})))
+      self.assertFalse(
+          _retry_on_appropriate_gemini_error(
+              APIError('RESOURCE_EXHAUSTED', {})))
+      self.assertFalse(_retry_on_appropriate_gemini_error(ValueError('other')))
+      if httpx is not None:
+        self.assertTrue(
+            _retry_on_appropriate_gemini_error(httpx.ReadTimeout('timed out')))
 
 
 @unittest.skipIf(
@@ -472,6 +810,7 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
     'google-genai is not installed')
 class GeminiRealSDKIntegrationTest(unittest.TestCase):
   def test_create_client_vertex_flex_merges_http_options_object(self):
+    assert genai_types is not None
     custom_opts = genai_types.HttpOptions(
         headers={'X-Custom': '1'}, timeout=12345)
     handler = _GeminiTextEmbeddingHandler(
@@ -483,12 +822,80 @@ class GeminiRealSDKIntegrationTest(unittest.TestCase):
     with mock.patch('google.genai.Client') as mock_client_cls:
       handler.create_client()
     opts = mock_client_cls.call_args.kwargs['http_options']
+    self.assertIsInstance(opts, genai_types.HttpOptions)
     self.assertEqual(opts.api_version, 'v1')
     self.assertEqual(opts.timeout, 12345)
     self.assertEqual(opts.headers['X-Custom'], '1')
     self.assertEqual(opts.headers['X-Vertex-AI-LLM-Request-Type'], 'flex')
 
+  def test_create_client_vertex_flex_camel_case_alias_validates(self):
+    assert genai_types is not None
+    handler = _GeminiTextEmbeddingHandler(
+        model_name='text-embedding-005',
+        project='my-gcp-project',
+        location='us-central1',
+        use_vertex_flex_api=True,
+        http_options={
+            'api_version': None,
+            'apiVersion': 'v1beta1',
+            'headers': {
+                'X-Vertex-AI-LLM-Request-Type': None
+            },
+        })
+    with mock.patch('google.genai.Client') as mock_client_cls:
+      handler.create_client()
+    opts = mock_client_cls.call_args.kwargs['http_options']
+    self.assertIsInstance(opts, genai_types.HttpOptions)
+    self.assertEqual(opts.api_version, 'v1beta1')
+    self.assertEqual(opts.headers['X-Vertex-AI-LLM-Request-Type'], 'flex')
+
+  def test_artifacts_with_real_sdk_types_load_without_google_genai(self):
+    assert genai_types is not None
+    artifact_dir = tempfile.mkdtemp(prefix='gemini_sdk_artifacts_')
+    try:
+      embedder = GeminiTextEmbeddings(
+          model_name='gemini-embedding-001',
+          columns=['text'],
+          project='my-gcp-project',
+          location='us-central1',
+          use_vertex_flex_api=True,
+          http_options=genai_types.HttpOptions(
+              base_url='https://example.com',
+              base_url_resource_scope=genai_types.ResourceScope.COLLECTION,
+              retry_options=genai_types.HttpRetryOptions(attempts=3),
+              api_version='v1beta1',
+              headers={'X-Custom': '1'},
+              timeout=9000),
+          inference_args={
+              'http_options': genai_types.HttpOptions(timeout=4000),
+              'config': genai_types.EmbedContentConfig(
+                  task_type='RETRIEVAL_QUERY', output_dimensionality=128),
+          })
+      _ = (
+          beam.Pipeline()
+          | beam.Create([{
+              'text': 'hello'
+          }])
+          | MLTransform(
+              write_artifact_location=artifact_dir).with_transform(embedder))
+
+      with _block_google_genai() as attempted_imports:
+        read_transform = MLTransform(read_artifact_location=artifact_dir)
+        read_pipeline = beam.Pipeline()
+        _ = read_pipeline | beam.Create([{'text': 'world'}]) | read_transform
+        restored_pipeline = _serialize_and_deserialize(read_pipeline)
+        self.assertIsNotNone(restored_pipeline)
+      self.assertEqual(attempted_imports, [])
+    finally:
+      shutil.rmtree(artifact_dir)
+
   def test_retry_filter(self):
+    assert genai_errors is not None
+    self.assertTrue(
+        _retry_on_appropriate_gemini_error(
+            genai_errors.APIError(408, {'error': {
+                'message': 'timeout'
+            }})))
     self.assertTrue(
         _retry_on_appropriate_gemini_error(
             genai_errors.APIError(429, {'error': {
@@ -581,20 +988,94 @@ class GeminiMLTransformPipelineTest(unittest.TestCase):
         self.assertTrue(observed_env)
         self.assertTrue(all(v == 'configured' for v in observed_env))
 
+  def test_mltransform_multicolumn_sub_batches_by_max_batch_size(self):
+    seen_call_sizes = []
+
+    def fake_embed_content(*, model, contents, config=None):
+      seen_call_sizes.append(len(contents))
+      return _make_embed_response([[float(len(text))] for text in contents])
+
+    fake_client = mock.MagicMock()
+    fake_client.models.embed_content.side_effect = fake_embed_content
+
+    embedder = GeminiTextEmbeddings(
+        model_name='gemini-embedding-001',
+        columns=['title', 'body'],
+        api_key='test-key',
+        min_batch_size=2,
+        max_batch_size=2)
+
+    with _fake_genai_module() as (fake_genai, _):
+      fake_genai.Client.return_value = fake_client
+      with TestPipeline() as p:
+        actual = (
+            p
+            | beam.Create([
+                {
+                    'title': 'ab', 'body': 'cdef'
+                },
+                {
+                    'title': 'ghi', 'body': 'jklmn'
+                },
+            ])
+            | MLTransform(write_artifact_location=self.artifact_location).
+            with_transform(embedder))
+        assert_that(
+            actual,
+            equal_to([
+                {
+                    'title': [2.0], 'body': [4.0]
+                },
+                {
+                    'title': [3.0], 'body': [5.0]
+                },
+            ]))
+    self.assertEqual(seen_call_sizes, [2, 2])
+
+  def test_mltransform_with_exception_handling(self):
+    fake_client = mock.MagicMock()
+    fake_client.models.embed_content.side_effect = (
+        lambda *, model, contents, config=None: _make_embed_response(
+            [[float(len(text))] for text in contents]))
+
+    embedder = GeminiTextEmbeddings(
+        model_name='gemini-embedding-001',
+        columns=['text'],
+        api_key='test-key',
+        min_batch_size=1,
+        max_batch_size=1)
+
+    with _fake_genai_module() as (fake_genai, _):
+      fake_genai.Client.return_value = fake_client
+      with TestPipeline() as p:
+        good, bad = (
+            p
+            | beam.Create([{'text': 'ok'}, {'text': ''}])
+            | MLTransform(write_artifact_location=self.artifact_location).
+            with_transform(embedder).with_exception_handling())
+        assert_that(good, equal_to([{'text': [2.0]}]), label='AssertGood')
+        assert_that(
+            bad | beam.Map(lambda row: (row.element, row.transform_name)),
+            equal_to([([{
+                'text': ''
+            }], 'GeminiTextEmbeddings')]),
+            label='AssertBad')
+
   def test_importing_module_does_not_import_google_genai(self):
     spec = importlib.util.find_spec(gemini.__name__)
+    assert spec is not None and spec.loader is not None
     with _block_google_genai() as attempted_imports:
       spec.loader.exec_module(importlib.util.module_from_spec(spec))
     self.assertEqual(attempted_imports, [])
 
   def test_job_submission_does_not_use_google_genai_or_api_key_secret(self):
-    embedder = GeminiTextEmbeddings(
-        model_name='gemini-embedding-001',
-        columns=['text'],
-        api_key_secret=_SECRET_NAME,
-        output_dimensionality=256)
     with mock.patch.object(GcpSecret, 'get_secret_bytes') as get_secret_bytes:
       with _block_google_genai() as attempted_imports:
+        embedder = GeminiTextEmbeddings(
+            model_name='gemini-embedding-001',
+            columns=['text'],
+            api_key_secret=_SECRET_NAME,
+            output_dimensionality=256)
         pipeline = beam.Pipeline()
         _ = (
             pipeline
