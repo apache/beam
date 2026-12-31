@@ -222,10 +222,21 @@ public class AwsOptionsTest {
 
   @Test
   public void testInvalidAwsEndpointUrl() {
-    AwsOptions options = create("--awsEndpointUrl=http://bad host");
-    assertThatThrownBy(() -> AwsOptionsResolver.endpoint(options))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("Invalid --awsEndpointUrl");
+    for (String badUrl :
+        new String[] {
+          "http://bad host", "localhost:4566", "s3.example.com", "//localhost:4566", "https:///path"
+        }) {
+      AwsOptions options = create("--awsEndpointUrl=" + badUrl);
+      assertThatThrownBy(() -> AwsOptionsResolver.endpoint(options))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("Invalid --awsEndpointUrl");
+    }
+
+    // Valid endpoints including underscore hostnames (e.g. Docker services) and IPv6 literals.
+    assertThat(AwsOptionsResolver.endpoint(create("--awsEndpointUrl=http://my_localstack:4566")))
+        .isEqualTo(URI.create("http://my_localstack:4566"));
+    assertThat(AwsOptionsResolver.endpoint(create("--awsEndpointUrl=http://[::1]:4566")))
+        .isEqualTo(URI.create("http://[::1]:4566"));
   }
 
   @Test

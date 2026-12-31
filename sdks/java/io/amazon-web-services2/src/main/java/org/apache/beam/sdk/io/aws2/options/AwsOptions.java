@@ -55,8 +55,9 @@ public interface AwsOptions extends PipelineOptions {
   /**
    * Region used to configure AWS service clients.
    *
-   * @deprecated Use {@link #getAwsRegionName()} ({@code --awsRegionName}) instead. If both are set,
-   *     {@code --awsRegionName} takes precedence.
+   * @deprecated Use {@code --awsRegionName} ({@link #setAwsRegionName(String)}) to configure the
+   *     region, and {@link AwsOptionsResolver#region(AwsOptions)} to read the effective region. If
+   *     both are set, {@code --awsRegionName} takes precedence.
    */
   @Deprecated
   @Description("Deprecated, use --awsRegionName instead. Region used by AWS service clients")
@@ -73,7 +74,8 @@ public interface AwsOptions extends PipelineOptions {
    * Name of the region used to configure AWS service clients, e.g. {@code us-east-1}.
    *
    * <p>Takes precedence over the deprecated {@link #getAwsRegion()} ({@code --awsRegion}). If
-   * neither is set, the AWS default region provider chain is used.
+   * neither is set, the AWS default region provider chain is used. Use {@link
+   * AwsOptionsResolver#region(AwsOptions)} to read the effective region.
    */
   @Description(
       "The name of the region used by AWS service clients, e.g. us-east-1. Takes precedence over "
@@ -81,7 +83,7 @@ public interface AwsOptions extends PipelineOptions {
           + "is used.")
   @Nullable String getAwsRegionName();
 
-  void setAwsRegionName(String regionName);
+  void setAwsRegionName(@Nullable String regionName);
 
   /** Attempt to load default region. */
   class AwsRegionFactory implements DefaultValueFactory<@Nullable Region> {
@@ -99,8 +101,9 @@ public interface AwsOptions extends PipelineOptions {
   /**
    * Endpoint used to configure AWS service clients.
    *
-   * @deprecated Use {@link #getAwsEndpointUrl()} ({@code --awsEndpointUrl}) instead. If both are
-   *     set, {@code --awsEndpointUrl} takes precedence.
+   * @deprecated Use {@code --awsEndpointUrl} ({@link #setAwsEndpointUrl(String)}) to configure the
+   *     endpoint, and {@link AwsOptionsResolver#endpoint(AwsOptions)} to read the effective
+   *     endpoint. If both are set, {@code --awsEndpointUrl} takes precedence.
    */
   @Deprecated
   @Description("Deprecated, use --awsEndpointUrl instead. Endpoint used by AWS service clients")
@@ -115,14 +118,15 @@ public interface AwsOptions extends PipelineOptions {
   /**
    * The complete URL used by AWS service clients, e.g. {@code https://localhost:4566}.
    *
-   * <p>Takes precedence over the deprecated {@link #getEndpoint()} ({@code --endpoint}).
+   * <p>Takes precedence over the deprecated {@link #getEndpoint()} ({@code --endpoint}). Use {@link
+   * AwsOptionsResolver#endpoint(AwsOptions)} to read the effective endpoint.
    */
   @Description(
       "The complete URL used by AWS service clients, e.g. https://localhost:4566. Takes precedence "
           + "over the deprecated --endpoint.")
   @Nullable String getAwsEndpointUrl();
 
-  void setAwsEndpointUrl(String endpointUrl);
+  void setAwsEndpointUrl(@Nullable String endpointUrl);
 
   /**
    * The AWS access key ID used to configure AWS service clients.
@@ -139,7 +143,7 @@ public interface AwsOptions extends PipelineOptions {
           + "--awsCredentialsProvider.")
   @Nullable String getAwsAccessKeyId();
 
-  void setAwsAccessKeyId(String value);
+  void setAwsAccessKeyId(@Nullable String value);
 
   /**
    * The AWS secret access key used to configure AWS service clients.
@@ -152,7 +156,7 @@ public interface AwsOptions extends PipelineOptions {
           + "--awsCredentialsProvider.")
   @Nullable String getAwsSecretAccessKey();
 
-  void setAwsSecretAccessKey(String value);
+  void setAwsSecretAccessKey(@Nullable String value);
 
   /**
    * The optional AWS session token used to configure AWS service clients.
@@ -165,7 +169,7 @@ public interface AwsOptions extends PipelineOptions {
           + "--awsCredentialsProvider.")
   @Nullable String getAwsSessionToken();
 
-  void setAwsSessionToken(String value);
+  void setAwsSessionToken(@Nullable String value);
 
   /**
    * The secret manager used to parse {@link #getAwsAccessKeyId()}, {@link #getAwsSecretAccessKey()}
@@ -190,7 +194,7 @@ public interface AwsOptions extends PipelineOptions {
           + "options are used as raw credentials.")
   @Nullable String getAwsCredentialsSecretManager();
 
-  void setAwsCredentialsSecretManager(String value);
+  void setAwsCredentialsSecretManager(@Nullable String value);
 
   /**
    * {@link AwsCredentialsProvider} used to configure AWS service clients.

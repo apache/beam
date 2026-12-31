@@ -57,11 +57,18 @@ public final class AwsOptionsResolver {
     if (endpointUrl == null) {
       return options.getEndpoint();
     }
+    URI uri;
     try {
-      return URI.create(endpointUrl);
+      uri = URI.create(endpointUrl);
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException("Invalid --awsEndpointUrl: " + endpointUrl, e);
     }
+    if (uri.getScheme() == null || uri.getRawAuthority() == null) {
+      throw new IllegalArgumentException(
+          "Invalid --awsEndpointUrl (must include scheme and host, e.g. https://localhost:4566): "
+              + endpointUrl);
+    }
+    return uri;
   }
 
   /**

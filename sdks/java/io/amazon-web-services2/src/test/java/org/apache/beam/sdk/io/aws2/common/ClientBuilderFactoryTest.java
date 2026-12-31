@@ -191,6 +191,17 @@ public class ClientBuilderFactoryTest {
   }
 
   @Test
+  public void testCheckConfigurationUsesAwsRegionName() {
+    AwsCredentialsProvider mockProvider = mock(AwsCredentialsProvider.class);
+    when(mockProvider.resolveCredentials()).thenReturn(mock(AwsCredentials.class));
+    when(awsOptions.getAwsRegion()).thenReturn(null);
+    when(awsOptions.getAwsRegionName()).thenReturn("us-west-1");
+    when(awsOptions.getAwsCredentialsProvider()).thenReturn(mockProvider);
+
+    defaultFactory().checkConfiguration(ClientConfiguration.builder().build(), awsOptions);
+  }
+
+  @Test
   public void testCredentialsFromKeyOptions() {
     AwsOptions options =
         PipelineOptionsFactory.fromArgs(
