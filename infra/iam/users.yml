@@ -338,6 +338,11 @@
   member_type: user
   permissions:
   - role: roles/editor
+- username: samuelw
+  email: samuelw@google.com
+  member_type: user
+  permissions:
+  - role: roles/viewer
 - username: secrets-manager-40
   email: secrets-manager-40@apache-beam-testing.iam.gserviceaccount.com
   member_type: serviceAccount
@@ -350,6 +355,11 @@
   - role: roles/owner
 - username: siyuez
   email: siyuez@google.com
+  member_type: user
+  permissions:
+  - role: roles/viewer
+- username: skp
+  email: skp@google.com
   member_type: user
   permissions:
   - role: roles/viewer
