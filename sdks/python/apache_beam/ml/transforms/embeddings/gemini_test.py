@@ -140,6 +140,12 @@ def _serialize_and_deserialize(pipeline):
 
 class GeminiTextEmbeddingsConfigTest(unittest.TestCase):
   def test_validation_errors(self):
+    for bad_model_name in ('', '   '):
+      with self.subTest(model_name=bad_model_name):
+        with self.assertRaisesRegex(ValueError, 'model_name'):
+          GeminiTextEmbeddings(
+              model_name=bad_model_name, columns=['x'], api_key='k')
+
     with self.assertRaisesRegex(ValueError, 'project and location cannot'):
       GeminiTextEmbeddings(
           model_name='gemini-embedding-001',
@@ -435,6 +441,11 @@ class GeminiClientCreationAndRequestTest(unittest.TestCase):
 
       fake_client.models.embed_content.return_value = _make_embed_response(
           [None])
+      with self.assertRaisesRegex(ValueError, 'values=None'):
+        handler.request(['a'], fake_client)
+
+      fake_client.models.embed_content.return_value = types.SimpleNamespace(
+          embeddings=[None])
       with self.assertRaisesRegex(ValueError, 'values=None'):
         handler.request(['a'], fake_client)
 

@@ -103,6 +103,7 @@ def _validate_positive_int(name: str, value: Any) -> int:
 
 
 def _validate_client_and_embedding_config(
+    model_name: str,
     api_key: Optional[str],
     api_key_secret: Optional[Union[str, Secret]],
     project: Optional[str],
@@ -112,6 +113,7 @@ def _validate_client_and_embedding_config(
     http_options: Optional[Any] = None,
     min_batch_size: Optional[int] = None,
     max_batch_size: Optional[int] = None) -> None:
+  _validate_non_empty_str('model_name', model_name)
   if api_key is not None and api_key_secret is not None:
     raise ValueError('Only one of api_key and api_key_secret can be set.')
   if api_key is not None:
@@ -208,6 +210,7 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
       throttle_delay_secs: int = 5,
   ):
     _validate_client_and_embedding_config(
+        model_name=model_name,
         api_key=api_key,
         api_key_secret=api_key_secret,
         project=project,
@@ -403,6 +406,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         triggered.
     """
     _validate_client_and_embedding_config(
+        model_name=model_name,
         api_key=api_key,
         api_key_secret=api_key_secret,
         project=project,

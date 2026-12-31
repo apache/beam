@@ -63,8 +63,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
       rate_limiter: Optional[Any] = None,
       num_retries: int = 5,
       throttle_delay_secs: int = 5,
-      type_adapter: Optional[EmbeddingTypeAdapter[EmbeddableItem,
-                                                  EmbeddableItem]] = None,
+      type_adapter: Optional[EmbeddingTypeAdapter[Any, Any]] = None,
       **kwargs):
     """Initializes Gemini text embeddings for RAG pipelines.
 
@@ -100,8 +99,11 @@ class GeminiTextEmbeddings(EmbeddingsManager):
     if 'columns' in kwargs:
       raise TypeError(
           'columns is not supported by RAG GeminiTextEmbeddings; pass a '
-          'custom type_adapter instead.')
+          'custom type_adapter for non-default object layouts, or use '
+          'apache_beam.ml.transforms.embeddings.gemini.GeminiTextEmbeddings '
+          'for dict/Row column embeddings.')
     _validate_client_and_embedding_config(
+        model_name=model_name,
         api_key=api_key,
         api_key_secret=api_key_secret,
         project=project,
@@ -111,6 +113,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         http_options=http_options,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size)
+    self._uses_default_adapter = type_adapter is None
     self.model_name = model_name
     self.api_key = api_key
     self.api_key_secret = _parse_api_key_secret(api_key, api_key_secret)
@@ -155,10 +158,10 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         throttle_delay_secs=self.throttle_delay_secs,
     )
 
-  def get_ptransform_for_processing(
-      self, **kwargs
-  ) -> beam.PTransform[beam.PCollection[EmbeddableItem],
-                       beam.PCollection[EmbeddableItem]]:
-    return RunInference(
+  def get_ptransform_for_processing(self, **kwargs) -> beam.PTransform:
+    transform = RunInference(
         model_handler=_TextEmbeddingHandler(self),
-        inference_args=self.inference_args).with_output_types(EmbeddableItem)
+        inference_args=self.inference_args)
+    if self._uses_default_adapter:
+      return transform.with_output_types(EmbeddableItem)
+    return transform

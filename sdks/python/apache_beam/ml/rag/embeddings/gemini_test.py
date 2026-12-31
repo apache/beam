@@ -33,6 +33,7 @@ from apache_beam.ml.rag.types import Chunk
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
+from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.base import MLTransform
 from apache_beam.testing import test_utils
 from apache_beam.testing.test_pipeline import TestPipeline
@@ -72,17 +73,20 @@ def _fake_genai_module():
       sys.modules['google.genai'] = fake_genai
       sys.modules['google.genai.errors'] = fake_errors
       sys.modules['google.genai.types'] = fake_types
-      yield fake_genai, fake_types
+      try:
+        yield fake_genai, fake_types
+      finally:
+        for name in ('google.genai.types',
+                     'google.genai.errors',
+                     'google.genai'):
+          sys.modules.pop(name, None)
+        if fake_google is not None:
+          sys.modules.pop('google', None)
+        elif existing_google is not None and hasattr(existing_google, 'genai'):
+          delattr(existing_google, 'genai')
   finally:
-    for name in ('google.genai.types', 'google.genai.errors', 'google.genai'):
-      sys.modules.pop(name, None)
-    if fake_google is not None:
-      sys.modules.pop('google', None)
-    elif existing_google is not None:
-      if had_attr:
-        existing_google.genai = orig_attr
-      elif hasattr(existing_google, 'genai'):
-        delattr(existing_google, 'genai')
+    if existing_google is not None and had_attr:
+      existing_google.genai = orig_attr
 
 
 def _make_embed_response(vectors):
@@ -118,6 +122,16 @@ class RAGGeminiTextEmbeddingsTest(unittest.TestCase):
     ptransform = embedder.get_ptransform_for_processing()
     self.assertEqual(
         ptransform.get_type_hints().output_types, ((EmbeddableItem, ), {}))
+
+    custom = GeminiTextEmbeddings(
+        api_key='k',
+        type_adapter=EmbeddingTypeAdapter(
+            input_fn=lambda batch: [x['text'] for x in batch],
+            output_fn=lambda batch, embs:
+            [dict(x, embedding=e) for x, e in zip(batch, embs)]))
+    custom_pt = custom.get_ptransform_for_processing()
+    self.assertNotEqual(
+        custom_pt.get_type_hints().output_types, ((EmbeddableItem, ), {}))
 
   def test_rag_pipeline_write_and_read_artifact(self):
     items = [
