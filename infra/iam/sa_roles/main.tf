@@ -15,34 +15,46 @@
 
 # Resolves project-level IAM roles for service accounts from infra/iam/users.yml
 # when targeting apache-beam-testing so separate Terraform modules cannot drift
-# from the canonical IAM definition. External projects fall back to each
-# module's least-privilege default_roles.
+# from the canonical IAM definition. Results on apache-beam-testing are
+# intersected with each caller's default_roles cap so a module never adopts
+# unrelated roles from a shared service account (e.g., beam-github-actions).
+# External projects skip parsing users.yml and use default_roles directly.
 locals {
-  users = yamldecode(file("${path.module}/../users.yml"))
+  use_canonical_users = var.project_id == var.canonical_project_id
+  users               = local.use_canonical_users ? yamldecode(file("${path.module}/../users.yml")) : []
 
-  sa_roles_by_email = {
+  sa_roles_grouped = {
     for user in(local.users == null ? [] : local.users) :
-    user.email => toset([
-      for perm in(user.permissions == null ? [] : user.permissions) :
+    user.email => [
+      for perm in(try(user.permissions, null) != null ? try(user.permissions, []) : []) :
       replace(perm.role, "PROJECT-ID", var.project_id)
-      if perm != null &&
-      lookup(perm, "role", null) != null &&
-      perm.role != "roles/owner" &&
-      (lookup(perm, "expiry_date", null) == null || lookup(perm, "expiry_date", "") == "")
-    ])
-    if user != null && lookup(user, "member_type", null) == "serviceAccount"
+      # Skip roles/owner (not managed by Terraform) and conditional expiry_date
+      # bindings (caller modules create unconditional google_project_iam_member
+      # bindings and must not convert temporary grants into permanent ones).
+      if try(perm.role, null) != null &&
+      try(perm.role, "") != "roles/owner" &&
+      (try(perm.expiry_date, null) == null || try(perm.expiry_date, "") == "")
+    ]...
+    if try(user.member_type, null) == "serviceAccount" &&
+    try(user.email, null) != null
   }
 
-  use_canonical_users = var.project_id == var.canonical_project_id
+  sa_roles_by_email = {
+    for email, role_lists in local.sa_roles_grouped :
+    email => toset(flatten(role_lists))
+  }
 
   resolved_roles = {
     for k, sa in var.service_accounts :
     k => (
       local.use_canonical_users
-      ? lookup(
-        local.sa_roles_by_email,
-        can(regex("@", sa.account_id)) ? sa.account_id : "${sa.account_id}@${var.project_id}.iam.gserviceaccount.com",
-        toset([])
+      ? setintersection(
+        lookup(
+          local.sa_roles_by_email,
+          can(regex("@", sa.account_id)) ? sa.account_id : "${sa.account_id}@${var.project_id}.iam.gserviceaccount.com",
+          toset([])
+        ),
+        sa.default_roles
       )
       : sa.default_roles
     )

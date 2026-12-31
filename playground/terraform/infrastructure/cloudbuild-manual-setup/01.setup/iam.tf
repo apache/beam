@@ -88,6 +88,7 @@ module "sa_roles" {
     ci = {
       account_id = local.pg_ci_sa_id
       default_roles = [
+        "roles/secretmanager.secretAccessor",
         "roles/storage.insightsCollectorService",
       ]
     }
@@ -95,6 +96,7 @@ module "sa_roles" {
       account_id = local.pg_cd_sa_id
       default_roles = [
         "roles/datastore.user",
+        "roles/secretmanager.secretAccessor",
         "roles/storage.insightsCollectorService",
       ]
     }

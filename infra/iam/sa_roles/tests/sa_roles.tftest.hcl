@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-run "canonical_project_reads_users_yml" {
+run "canonical_project_reads_and_caps_users_yml" {
   command = plan
 
   variables {
@@ -21,7 +21,15 @@ run "canonical_project_reads_users_yml" {
     service_accounts = {
       playground = {
         account_id    = "prod-playground-sa"
-        default_roles = ["roles/viewer"]
+        default_roles = ["roles/datastore.viewer", "roles/viewer"]
+      }
+      full_email_owner_excluded = {
+        account_id    = "prod-playground-sa@apache-beam-testing.iam.gserviceaccount.com"
+        default_roles = ["roles/owner", "roles/artifactregistry.reader"]
+      }
+      human_user_ignored = {
+        account_id    = "dannymccormick@google.com"
+        default_roles = ["roles/bigquery.dataOwner"]
       }
       retired = {
         account_id    = "does-not-exist-in-users-yml"
@@ -31,13 +39,23 @@ run "canonical_project_reads_users_yml" {
   }
 
   assert {
-    condition     = contains(output.roles["playground"], "roles/datastore.viewer")
-    error_message = "Canonical project lookup should return roles from infra/iam/users.yml."
+    condition     = output.roles["playground"] == toset(["roles/datastore.viewer"])
+    error_message = "Canonical lookup must intersect users.yml with default_roles (dropping roles absent from users.yml and capping extra roles)."
+  }
+
+  assert {
+    condition     = output.roles["full_email_owner_excluded"] == toset(["roles/artifactregistry.reader"])
+    error_message = "Full-email account_id lookup must resolve and exclude roles/owner."
+  }
+
+  assert {
+    condition     = length(output.roles["human_user_ignored"]) == 0
+    error_message = "Non-serviceAccount principals from users.yml must not be resolved."
   }
 
   assert {
     condition     = length(output.roles["retired"]) == 0
-    error_message = "Service accounts absent from infra/iam/users.yml should resolve to an empty role set in apache-beam-testing."
+    error_message = "Service accounts absent from infra/iam/users.yml must resolve to an empty set on apache-beam-testing."
   }
 }
 
@@ -56,6 +74,6 @@ run "external_project_uses_default_roles" {
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer", "roles/artifactregistry.reader"])
-    error_message = "Non-canonical projects should fall back to default_roles."
+    error_message = "Non-canonical projects must fall back directly to default_roles."
   }
 }
