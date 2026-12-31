@@ -152,6 +152,29 @@ public class BoundedQueueExecutorTest {
         executeWorkFn);
   }
 
+  /** Creates work that the executor accounts as {@code workBytes} bytes. */
+  private static ExecutableWork createWorkWithBytes(long workBytes, Consumer<Work> executeWorkFn) {
+    return ExecutableWork.create(
+        Work.create(
+            WorkItem.newBuilder()
+                .setKey(ByteString.EMPTY)
+                .setShardingKey(1)
+                .setWorkToken(33)
+                .setCacheToken(1)
+                .build(),
+            workBytes,
+            Watermarks.builder().setInputDataWatermark(Instant.now()).build(),
+            createProcessingContext("computationId"),
+            false,
+            Instant::now,
+            ImmutableList.of()),
+        (work, handle) -> executeWorkFn.accept(work));
+  }
+
+  private static ExecutableWork workWithBytes(long workBytes) {
+    return createWorkWithBytes(workBytes, ignored -> {});
+  }
+
   private ExecutableWork createSleepProcessWork(CountDownLatch start, CountDownLatch stop) {
     return createWork(
         ignored -> {
@@ -173,6 +196,8 @@ public class BoundedQueueExecutorTest {
             TimeUnit.SECONDS,
             DEFAULT_MAX_THREADS + 100,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder()
                 .setNameFormat("DataflowWorkUnits-%d")
                 .setDaemon(true)
@@ -479,7 +504,8 @@ public class BoundedQueueExecutorTest {
         "Worker Threads: 0/2<br>/n"
             + "Active Threads: 0<br>/n"
             + "Work Queue Size: 0/102<br>/n"
-            + "Work Queue Bytes: 0/10000000<br>/n";
+            + "Work Queue Bytes: 0/10000000<br>/n"
+            + "Rejected Reservations: 0<br>/n";
     assertEquals(expectedSummaryHtml, executor.summaryHtml());
   }
 
@@ -559,6 +585,8 @@ public class BoundedQueueExecutorTest {
             TimeUnit.SECONDS,
             100,
             MAXIMUM_BYTES_OUTSTANDING,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
             new ThreadFactoryBuilder().setNameFormat("testDisabled-%d").setDaemon(true).build(),
             useFairMonitor,
             /* multiKeyBundleEnabled= */ false);
@@ -804,6 +832,8 @@ public class BoundedQueueExecutorTest {
         TimeUnit.SECONDS,
         maximumElementsOutstanding,
         MAXIMUM_BYTES_OUTSTANDING,
+        /* hardItemLimitFactor= */ 1,
+        /* hardByteLimitFactor= */ 1,
         new ThreadFactoryBuilder().setNameFormat("testMultiKeyBundle-%d").setDaemon(true).build(),
         useFairMonitor,
         /* multiKeyBundleEnabled= */ true);
@@ -849,5 +879,312 @@ public class BoundedQueueExecutorTest {
     } catch (InterruptedException e) {
       throw new RuntimeException(e);
     }
+  }
+
+  @Test
+  public void testTryReserve_admitsAboveTargetUpToHardLimits_elements() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 2,
+            /* targetBytesOutstanding= */ 1000,
+            /* hardItemLimitFactor= */ 2,
+            /* hardByteLimitFactor= */ 1,
+            new ThreadFactoryBuilder()
+                .setNameFormat("testTryReserveHardElements-%d")
+                .setDaemon(true)
+                .build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    CountDownLatch blockerStart = new CountDownLatch(1);
+    CountDownLatch blockerStop = new CountDownLatch(1);
+    ExecutableWork blockerWork =
+        createWorkWithBytes(
+            10,
+            w -> {
+              blockerStart.countDown();
+              try {
+                blockerStop.await();
+              } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+              }
+            });
+
+    assertTrue(testExecutor.tryReserve(blockerWork));
+    assertTrue(blockerWork.isReserved());
+    testExecutor.executeReserved(blockerWork);
+    assertTrue(blockerStart.await(5, TimeUnit.SECONDS));
+
+    // Reserve elements 2, 3, 4 (above target 2, up to hard limit 4).
+    ExecutableWork work2 = workWithBytes(10);
+    ExecutableWork work3 = workWithBytes(10);
+    ExecutableWork work4 = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(work2));
+    assertTrue(testExecutor.tryReserve(work3));
+    assertTrue(testExecutor.tryReserve(work4));
+    assertTrue(work2.isReserved());
+    assertEquals(4, testExecutor.elementsOutstanding());
+    assertEquals(40, testExecutor.bytesOutstanding());
+
+    // Element 5 rejected at hard limit 4.
+    ExecutableWork rejectedWork = workWithBytes(10);
+    assertFalse(testExecutor.tryReserve(rejectedWork));
+    assertFalse(rejectedWork.isReserved());
+    assertEquals(1, testExecutor.rejectedReservations());
+    assertTrue(testExecutor.summaryHtml().contains("Rejected Reservations: 1<br>"));
+
+    // Cancelling reservations frees capacity immediately, without double-counting on
+    // executeReserved.
+    testExecutor.cancelReserve(work2);
+    testExecutor.cancelReserve(work3);
+    testExecutor.cancelReserve(work4);
+    assertFalse(work2.isReserved());
+    assertEquals(1, testExecutor.elementsOutstanding());
+    assertEquals(10, testExecutor.bytesOutstanding());
+
+    blockerStop.countDown();
+    while (testExecutor.elementsOutstanding() != 0 || testExecutor.bytesOutstanding() != 0) {
+      Thread.sleep(10);
+    }
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testTryReserve_admitsAboveTargetUpToHardLimits_bytes() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 10,
+            /* targetBytesOutstanding= */ 100,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 2,
+            new ThreadFactoryBuilder()
+                .setNameFormat("testTryReserveHardBytes-%d")
+                .setDaemon(true)
+                .build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    // First item must be admitted when empty even if workBytes (250) > hardMaxBytes (200).
+    ExecutableWork oversizedWork = workWithBytes(250);
+    assertTrue(testExecutor.tryReserve(oversizedWork));
+    testExecutor.cancelReserve(oversizedWork);
+    assertEquals(0, testExecutor.elementsOutstanding());
+    assertEquals(0, testExecutor.bytesOutstanding());
+
+    CountDownLatch blockerStart = new CountDownLatch(1);
+    CountDownLatch blockerStop = new CountDownLatch(1);
+    ExecutableWork blockerWork =
+        createWorkWithBytes(
+            60,
+            w -> {
+              blockerStart.countDown();
+              try {
+                blockerStop.await();
+              } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+              }
+            });
+
+    assertTrue(testExecutor.tryReserve(blockerWork));
+    testExecutor.executeReserved(blockerWork);
+    assertTrue(blockerStart.await(5, TimeUnit.SECONDS));
+
+    // 50 bytes pushes total to 110 bytes (above target 100, <= hard limit 200).
+    ExecutableWork work50 = workWithBytes(50);
+    assertTrue(testExecutor.tryReserve(work50));
+    // Additional 100 bytes pushes total to 210 bytes (> hard limit 200).
+    assertFalse(testExecutor.tryReserve(workWithBytes(100)));
+    assertEquals(1, testExecutor.rejectedReservations());
+    // 90 bytes pushes total to 200 bytes (exact hard limit 200).
+    ExecutableWork work90 = workWithBytes(90);
+    assertTrue(testExecutor.tryReserve(work90));
+
+    testExecutor.cancelReserve(work50);
+    testExecutor.cancelReserve(work90);
+    blockerStop.countDown();
+    while (testExecutor.elementsOutstanding() != 0 || testExecutor.bytesOutstanding() != 0) {
+      Thread.sleep(10);
+    }
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testCancelReserve_rejectsUnderCount() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 10,
+            /* targetBytesOutstanding= */ 100,
+            /* hardItemLimitFactor= */ 1,
+            /* hardByteLimitFactor= */ 1,
+            new ThreadFactoryBuilder()
+                .setNameFormat("testCancelReserveUnderCount-%d")
+                .setDaemon(true)
+                .build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    // Nothing is outstanding, so there is no reservation to cancel.
+    Assert.assertThrows(
+        IllegalStateException.class, () -> testExecutor.cancelReserve(workWithBytes(10)));
+
+    // Cancelling more bytes than are outstanding is rejected and leaves the counters unchanged.
+    ExecutableWork reservedWork = workWithBytes(10);
+    assertTrue(testExecutor.tryReserve(reservedWork));
+    Assert.assertThrows(
+        IllegalStateException.class, () -> testExecutor.cancelReserve(workWithBytes(20)));
+    assertEquals(1, testExecutor.elementsOutstanding());
+    assertEquals(10, testExecutor.bytesOutstanding());
+
+    testExecutor.cancelReserve(reservedWork);
+    assertEquals(0, testExecutor.elementsOutstanding());
+    assertEquals(0, testExecutor.bytesOutstanding());
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testConstructor_validatesLimits() {
+    // Hard limit factors must be >= 1.
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BoundedQueueExecutor(
+                1,
+                60,
+                TimeUnit.SECONDS,
+                /* targetElementsOutstanding= */ 10,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 0,
+                /* hardByteLimitFactor= */ 1,
+                new ThreadFactoryBuilder().build(),
+                useFairMonitor,
+                /* multiKeyBundleEnabled= */ false));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BoundedQueueExecutor(
+                1,
+                60,
+                TimeUnit.SECONDS,
+                /* targetElementsOutstanding= */ 10,
+                /* targetBytesOutstanding= */ 100,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 0,
+                new ThreadFactoryBuilder().build(),
+                useFairMonitor,
+                /* multiKeyBundleEnabled= */ false));
+    // Non-positive target elements or bytes.
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BoundedQueueExecutor(
+                1,
+                60,
+                TimeUnit.SECONDS,
+                /* targetElementsOutstanding= */ -5,
+                /* targetBytesOutstanding= */ 100L,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 2,
+                new ThreadFactoryBuilder().build(),
+                useFairMonitor,
+                /* multiKeyBundleEnabled= */ false));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BoundedQueueExecutor(
+                1,
+                60,
+                TimeUnit.SECONDS,
+                /* targetElementsOutstanding= */ 0,
+                /* targetBytesOutstanding= */ 100L,
+                /* hardItemLimitFactor= */ 1,
+                /* hardByteLimitFactor= */ 2,
+                new ThreadFactoryBuilder().build(),
+                useFairMonitor,
+                /* multiKeyBundleEnabled= */ false));
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BoundedQueueExecutor(
+                1,
+                60,
+                TimeUnit.SECONDS,
+                /* targetElementsOutstanding= */ 10,
+                /* targetBytesOutstanding= */ -100L,
+                /* hardItemLimitFactor= */ 2,
+                /* hardByteLimitFactor= */ 1,
+                new ThreadFactoryBuilder().build(),
+                useFairMonitor,
+                /* multiKeyBundleEnabled= */ false));
+  }
+
+  @Test
+  public void testSetMaximumPoolSize_scalesHardMaxByFactor() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            10,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 20,
+            /* targetBytesOutstanding= */ 100_000L,
+            /* hardItemLimitFactor= */ 2,
+            /* hardByteLimitFactor= */ 2,
+            new ThreadFactoryBuilder().setDaemon(true).build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    testExecutor.setMaximumPoolSize(2, 4);
+    assertEquals(4, testExecutor.targetElementsOutstanding());
+    assertEquals(8, testExecutor.hardMaxElementsOutstanding());
+
+    // Overflow saturates at Integer.MAX_VALUE.
+    testExecutor.setMaximumPoolSize(10, Integer.MAX_VALUE);
+    assertEquals(Integer.MAX_VALUE, testExecutor.targetElementsOutstanding());
+    assertEquals(Integer.MAX_VALUE, testExecutor.hardMaxElementsOutstanding());
+
+    testExecutor.setMaximumPoolSize(10, 20);
+    assertEquals(20, testExecutor.targetElementsOutstanding());
+    assertEquals(40, testExecutor.hardMaxElementsOutstanding());
+
+    // Non-positive pool size or target is rejected.
+    Assert.assertThrows(
+        IllegalArgumentException.class, () -> testExecutor.setMaximumPoolSize(0, 10));
+    Assert.assertThrows(
+        IllegalArgumentException.class, () -> testExecutor.setMaximumPoolSize(2, 0));
+    Assert.assertThrows(
+        IllegalArgumentException.class, () -> testExecutor.setMaximumPoolSize(2, -4));
+    testExecutor.shutdown();
+  }
+
+  @Test
+  public void testHardLimitFactors_fractional() throws Exception {
+    BoundedQueueExecutor testExecutor =
+        new BoundedQueueExecutor(
+            1,
+            60,
+            TimeUnit.SECONDS,
+            /* targetElementsOutstanding= */ 4,
+            /* targetBytesOutstanding= */ 100,
+            /* hardItemLimitFactor= */ 1.5,
+            /* hardByteLimitFactor= */ 1.5,
+            new ThreadFactoryBuilder().setDaemon(true).build(),
+            useFairMonitor,
+            /* multiKeyBundleEnabled= */ false);
+
+    assertEquals(6, testExecutor.hardMaxElementsOutstanding());
+    assertEquals(150, testExecutor.hardMaxBytesOutstanding());
+
+    // Fractional hard limits round down.
+    testExecutor.setMaximumPoolSize(1, 3);
+    assertEquals(4, testExecutor.hardMaxElementsOutstanding());
+    testExecutor.shutdown();
   }
 }
