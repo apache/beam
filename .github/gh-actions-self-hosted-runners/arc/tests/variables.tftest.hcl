@@ -79,6 +79,7 @@ run "accepts_isolated_runner_namespaces_with_network_policy" {
   command = plan
 
   variables {
+    deploy_webhook        = "true"
     enable_network_policy = true
     main_runner = {
       name         = "main-runner"
@@ -94,9 +95,34 @@ run "accepts_isolated_runner_namespaces_with_network_policy" {
       },
     ]
   }
+
+  assert {
+    condition     = !google_container_cluster.actions-runner-gke.addons_config[0].network_policy_config[0].disabled && google_container_cluster.actions-runner-gke.network_policy[0].enabled && google_container_cluster.actions-runner-gke.network_policy[0].provider == "CALICO"
+    error_message = "Expected Calico NetworkPolicy addon and enforcement to be enabled on the cluster."
+  }
+
+  assert {
+    condition     = toset(keys(kubernetes_namespace_v1.runner_namespaces)) == toset(["arc-test-runners", "arc-release-runners"])
+    error_message = "Expected dedicated runner namespaces arc-test-runners and arc-release-runners."
+  }
+
+  assert {
+    condition     = length(kubernetes_network_policy_v1.arc_controller_isolation) == 1 && length(kubernetes_network_policy_v1.arc_webhook_ingress) == 1 && toset(keys(kubernetes_network_policy_v1.runner_namespace_isolation)) == toset(["arc-test-runners", "arc-release-runners"])
+    error_message = "Expected controller, webhook, and per-runner-namespace NetworkPolicies to be planned."
+  }
+
+  assert {
+    condition     = kubectl_manifest.arc_deployment.override_namespace == "arc-test-runners" && kubectl_manifest.arc_autoscaler.override_namespace == "arc-test-runners" && kubectl_manifest.arc_deployment_additional["release-runner"].override_namespace == "arc-release-runners" && kubectl_manifest.arc_autoscaler_additional["release-runner"].override_namespace == "arc-release-runners"
+    error_message = "Expected runner deployments and autoscalers to target their configured namespaces."
+  }
+
+  assert {
+    condition     = strcontains(kubectl_manifest.arc_deployment.yaml_body, "automountServiceAccountToken: false") && strcontains(kubectl_manifest.arc_deployment_additional["release-runner"].yaml_body, "automountServiceAccountToken: false")
+    error_message = "Expected automountServiceAccountToken: false in rendered RunnerDeployment manifests."
+  }
 }
 
-run "rejects_reserved_runner_namespaces" {
+run "rejects_reserved_and_invalid_runner_namespaces" {
   command = plan
 
   variables {
@@ -108,7 +134,7 @@ run "rejects_reserved_runner_namespaces" {
     additional_runner_pools = [
       {
         name         = "release-runner"
-        namespace    = "default"
+        namespace    = "Bad_Label-"
         runner_image = "registry.example.com:5000/repo/beam-arc-runner@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
       },
     ]
@@ -141,6 +167,8 @@ run "rejects_arc_namespace_when_network_policy_enabled" {
 
   expect_failures = [
     kubectl_manifest.arc_deployment,
+    kubectl_manifest.arc_autoscaler,
     kubectl_manifest.arc_deployment_additional["release-runner"],
+    kubectl_manifest.arc_autoscaler_additional["release-runner"],
   ]
 }

@@ -161,12 +161,11 @@ variable "main_runner" {
     }
 
     validation {
-      condition = (
-        var.main_runner.namespace != null &&
+      condition = var.main_runner.namespace != null ? (
         length(var.main_runner.namespace) <= 63 &&
         can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.main_runner.namespace)) &&
         !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], var.main_runner.namespace)
-      )
+      ) : false
       error_message = "main_runner.namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."
     }
 }
@@ -257,10 +256,11 @@ variable "additional_runner_pools" {
       condition = alltrue([
         for pool in var.additional_runner_pools :
         pool == null ? false : (
-          pool.namespace != null &&
-          length(pool.namespace) <= 63 &&
-          can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", pool.namespace)) &&
-          !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], pool.namespace)
+          pool.namespace != null ? (
+            length(pool.namespace) <= 63 &&
+            can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", pool.namespace)) &&
+            !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], pool.namespace)
+          ) : false
         )
       ])
       error_message = "additional_runner_pools[*].namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."

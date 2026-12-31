@@ -64,6 +64,14 @@ resource "kubectl_manifest" "arc_deployment" {
 resource "kubectl_manifest" "arc_autoscaler" {
   yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = var.main_runner.name, min_runners = var.main_runner.min_replicas, max_runners = var.main_runner.max_replicas, webhook_scaling = var.main_runner.webhook_scaling, scale_up_adjustment = var.main_runner.scale_up_adjustment })
   override_namespace = var.main_runner.namespace
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_network_policy || var.main_runner.namespace != "arc"
+      error_message = "main_runner.namespace must be a dedicated runner namespace (not \"arc\") when enable_network_policy is true so runner autoscalers match their isolated runner namespace."
+    }
+  }
+
   depends_on = [
     helm_release.arc,
     kubernetes_namespace_v1.runner_namespaces,
@@ -111,6 +119,14 @@ resource "kubectl_manifest" "arc_autoscaler_additional" {
   }
   yaml_body          = templatefile("config/arc_autoscaler.tpl", { name = each.value.name, min_runners = each.value.min_replicas, max_runners = each.value.max_replicas, webhook_scaling = each.value.webhook_scaling, scale_up_adjustment = each.value.scale_up_adjustment })
   override_namespace = each.value.namespace
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_network_policy || each.value.namespace != "arc"
+      error_message = "additional_runner_pools[*].namespace must be a dedicated runner namespace (not \"arc\") when enable_network_policy is true so runner autoscalers match their isolated runner namespace."
+    }
+  }
+
   depends_on = [
     helm_release.arc,
     kubernetes_namespace_v1.runner_namespaces,
