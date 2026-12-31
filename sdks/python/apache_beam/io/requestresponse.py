@@ -17,6 +17,8 @@
 
 """``PTransform`` for reading from and writing to Web APIs."""
 import abc
+import collections
+import collections.abc
 import concurrent.futures
 import contextlib
 import enum
@@ -41,6 +43,7 @@ from apache_beam.io.components.adaptive_throttler import AdaptiveThrottler
 from apache_beam.metrics import Metrics
 from apache_beam.transforms.util import BatchElements
 from apache_beam.utils import retry
+from apache_beam.utils import windowed_value
 
 try:
   import redis
@@ -322,18 +325,184 @@ class _Call(beam.PTransform[beam.PCollection[RequestT],
       should_backoff: Optional[ShouldBackOff] = None,
       repeater: Repeater = None,
       throttler: PreCallThrottler = None,
+      batched: bool = False,
   ):
     self._caller = caller
     self._timeout = timeout
     self._should_backoff = should_backoff
     self._repeater = repeater
     self._throttler = throttler
+    self._batched = batched
 
   def expand(
       self,
       requests: beam.PCollection[RequestT]) -> beam.PCollection[ResponseT]:
-    return requests | beam.ParDo(
-        _CallDoFn(self._caller, self._timeout, self._repeater, self._throttler))
+    dofn = (
+        _BatchedCallDoFn(
+            self._caller, self._timeout, self._repeater, self._throttler)
+        if self._batched else _CallDoFn(
+            self._caller, self._timeout, self._repeater, self._throttler))
+    return requests | beam.ParDo(dofn)
+
+
+class _WindowedElement:
+  """Internal wrapper preserving per-element windowing metadata across batching.
+
+  Holds a payload (request before the call, response after) plus the original
+  timestamp/windows/pane_info so FlattenBatch can restore WindowedValues.
+  """
+  def __init__(
+      self,
+      value: Any,
+      timestamp: Any,
+      windows: tuple[Any, ...],
+      pane_info: Any = windowed_value.PANE_INFO_UNKNOWN):
+    self.value = value
+    self.timestamp = timestamp
+    self.windows = windows
+    self.pane_info = pane_info
+
+
+class _AttachWindowMetadataDoFn(beam.DoFn):
+  """Captures per-element timestamp, window, and pane_info before batching."""
+  def process(
+      self,
+      element,
+      timestamp=beam.DoFn.TimestampParam,
+      window=beam.DoFn.WindowParam,
+      pane_info=beam.DoFn.PaneInfoParam):
+    yield _WindowedElement(element, timestamp, (window, ), pane_info)
+
+
+def _adapt_batching_kwargs(
+    batching_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+  adapted = dict(batching_kwargs)
+  for fn_key in ('element_size_fn', 'length_fn', 'key_fn'):
+    if fn_key in adapted and callable(adapted[fn_key]):
+      orig_fn = adapted[fn_key]
+      adapted[fn_key] = (
+          lambda el, _fn=orig_fn: _fn(
+              el.value if isinstance(el, _WindowedElement) else el))
+  return adapted
+
+
+def _safe_equals(a: Any, b: Any) -> bool:
+  try:
+    return bool(a == b)
+  except Exception:
+    return False
+
+
+def _reattach_window_metadata(
+    windowed_elements: list[_WindowedElement],
+    raw_responses: Any,
+    batch_timestamp: Any = None,
+    batch_windows: Optional[tuple[Any, ...]] = None,
+    batch_pane_info: Any = None) -> list[_WindowedElement]:
+  """Pair caller responses with pre-batch windowing metadata.
+
+  Matching order for iterable responses:
+  1. If a response item is a ``(request, response)`` 2-tuple, prefer an O(1)
+     identity match on ``id(request)`` against unconsumed batched requests
+     (exact fast path for enrichment handlers that return the original request
+     object).
+  2. If unconsumed identity matches are exhausted for ``id(request)``, consult
+     the first element seen for ``id(request)`` so 1-to-N fan-out callers
+     emitting multiple ``(request, response)`` tuples for the same request
+     retain its timestamp instead of stealing a distinct equal request's
+     timestamp.
+  3. Otherwise, fall back to safe equality (``==``) over unconsumed batched
+     requests in FIFO order so reconstructed values such as new ``beam.Row``
+     instances still match.
+  4. Any other response (plain non-tuple items, added/merged outputs, or
+     unmatched tuples) receives the batch's original metadata (matching
+     ``BatchElements`` on master) rather than guessing positionally.
+
+  A non-iterable / scalar response (including ``bytes``, ``str``, and
+  ``beam.Row``) keeps the batch's original metadata unless the batch had size 1.
+
+  Note on streaming stateful batching: when ``BatchElements`` is configured
+  with stateful options (such as ``max_batch_duration_secs`` or ``key_fn``),
+  the ``REAL_TIME`` buffering timer (only set when
+  ``max_batch_duration_secs > 0``) holds the output watermark at the first
+  buffered element's timestamp; when ``max_batch_duration_secs == 0``, only the
+  ``WATERMARK`` window timer is set at window end. If out-of-order elements
+  with earlier timestamps arrive after the watermark has advanced — or if
+  elements are flushed on the window-end timer — restoring earlier event-time
+  timestamps may cause downstream transforms with ``allowed_lateness=0`` to
+  treat them as late data.
+  """
+  w0 = windowed_elements[0]
+  fallback_windows = batch_windows if batch_windows is not None else w0.windows
+  fallback_ts = (
+      batch_timestamp
+      if batch_timestamp is not None else fallback_windows[0].max_timestamp())
+  fallback_pane = (
+      batch_pane_info if batch_pane_info is not None else w0.pane_info)
+
+  if raw_responses is None:
+    raise TypeError(
+        'Batched Caller returned None; expected a non-None response.')
+
+  if not isinstance(raw_responses, collections.abc.Iterable) or isinstance(
+      raw_responses, (bytes, str, beam.Row)):
+    if len(windowed_elements) == 1:
+      return [
+          _WindowedElement(
+              raw_responses, w0.timestamp, w0.windows, w0.pane_info)
+      ]
+    return [
+        _WindowedElement(
+            raw_responses, fallback_ts, fallback_windows, fallback_pane)
+    ]
+
+  resp_list = list(raw_responses)
+  by_id: dict[int, collections.deque[_WindowedElement]] = (
+      collections.defaultdict(collections.deque))
+  first_by_id: dict[int, _WindowedElement] = {}
+  remaining: dict[int, _WindowedElement] = {}
+  for w in windowed_elements:
+    val_id = id(w.value)
+    by_id[val_id].append(w)
+    first_by_id.setdefault(val_id, w)
+    remaining[id(w)] = w
+
+  wrapped: list[_WindowedElement] = []
+  for resp_item in resp_list:
+    matched_w: Optional[_WindowedElement] = None
+    if type(resp_item) is tuple and len(resp_item) == 2:
+      req_candidate = resp_item[0]
+      cand_id = id(req_candidate)
+      if cand_id in by_id and by_id[cand_id]:
+        matched_w = by_id[cand_id].popleft()
+        remaining.pop(id(matched_w), None)
+      elif cand_id in first_by_id:
+        matched_w = first_by_id[cand_id]
+      else:
+        for rem_key, rem_w in remaining.items():
+          if _safe_equals(rem_w.value, req_candidate):
+            matched_w = remaining.pop(rem_key)
+            rem_val_id = id(matched_w.value)
+            if rem_val_id in by_id and matched_w in by_id[rem_val_id]:
+              by_id[rem_val_id].remove(matched_w)
+            break
+        if matched_w is None:
+          for w in windowed_elements:
+            if _safe_equals(w.value, req_candidate):
+              matched_w = w
+              break
+    if matched_w is not None:
+      wrapped.append(
+          _WindowedElement(
+              resp_item,
+              matched_w.timestamp,
+              matched_w.windows,
+              matched_w.pane_info))
+    else:
+      wrapped.append(
+          _WindowedElement(
+              resp_item, fallback_ts, fallback_windows, fallback_pane))
+  return wrapped
 
 
 class _CallDoFn(beam.DoFn):
@@ -354,7 +523,7 @@ class _CallDoFn(beam.DoFn):
     self._repeater = repeater
     self._throttler = throttler
 
-  def process(self, request: RequestT, *args, **kwargs):
+  def _invoke_caller(self, caller_request: Any):
     self._metrics_collector.requests.inc(1)
 
     is_throttled_request = False
@@ -373,17 +542,55 @@ class _CallDoFn(beam.DoFn):
     try:
       req_time = time.time()
       response = self._repeater.repeat(
-          self._caller, request, self._timeout, self._metrics_collector)
+          self._caller, caller_request, self._timeout, self._metrics_collector)
       self._metrics_collector.responses.inc(1)
       if self._throttler is not None:
         self._throttler.throttler.successful_request(req_time * MSEC_TO_SEC)
-      yield response
+      return response
     except Exception as e:
       raise e
+
+  def process(self, request: RequestT, *args, **kwargs):
+    yield self._invoke_caller(request)
 
   def teardown(self):
     self._metrics_collector.teardown_counter.inc(1)
     self._caller.__exit__(*sys.exc_info())
+
+
+class _BatchedCallDoFn(_CallDoFn):
+  """Window-aware `_CallDoFn` used when batching is enabled.
+
+  Kept separate from `_CallDoFn` so unbatched callers and caches remain on
+  `SimpleInvoker` and do not re-invoke RPCs once per overlapping window.
+  """
+  def process(  # type: ignore[override]
+      self,
+      request: RequestT,
+      timestamp=beam.DoFn.TimestampParam,
+      window=beam.DoFn.WindowParam,
+      pane_info=beam.DoFn.PaneInfoParam):
+    is_windowed_batch = (
+        isinstance(request, list) and len(request) > 0 and
+        isinstance(request[0], _WindowedElement))
+    caller_request: Any = ([w.value
+                            for w in request] if is_windowed_batch else request)
+    response = self._invoke_caller(caller_request)
+    if is_windowed_batch:
+      windowed_batch: list[_WindowedElement] = request  # type: ignore[assignment]
+      wrapped_response = _reattach_window_metadata(
+          windowed_batch,
+          response,
+          batch_timestamp=timestamp,
+          batch_windows=(window, ),
+          batch_pane_info=pane_info)
+      min_ts = (
+          min(w.timestamp
+              for w in wrapped_response) if wrapped_response else timestamp)
+      yield windowed_value.WindowedValue(
+          wrapped_response, min_ts, (window, ), pane_info)
+    else:
+      yield response
 
 
 class Cache(abc.ABC):
@@ -738,10 +945,17 @@ class RedisCache(Cache):
 
 
 class FlattenBatch(beam.DoFn):
-  """Flatten a batched PCollection."""
+  """Flatten a batched PCollection, restoring per-element windowing metadata."""
   def process(self, elements, *args, **kwargs):
     for element in elements:
-      yield element
+      if isinstance(element, _WindowedElement):
+        yield windowed_value.WindowedValue(
+            element.value,
+            element.timestamp,
+            element.windows,
+            element.pane_info)
+      else:
+        yield element
 
 
 class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
@@ -813,7 +1027,10 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
 
     # Batch elements if batching is enabled.
     if self._batching_kwargs:
-      inputs = inputs | BatchElements(**self._batching_kwargs)
+      inputs = (
+          inputs
+          | "AttachWindowMetadata" >> beam.ParDo(_AttachWindowMetadataDoFn())
+          | BatchElements(**_adapt_batching_kwargs(self._batching_kwargs)))
 
     if isinstance(self._throttler, DefaultThrottler):
       # DefaultThrottler applies throttling in the DoFn of
@@ -825,7 +1042,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
               timeout=self._timeout,
               should_backoff=self._should_backoff,
               repeater=self._repeater,
-              throttler=self._throttler))
+              throttler=self._throttler,
+              batched=bool(self._batching_kwargs)))
     else:
       # No throttling mechanism. The requests are made to the external source
       # as they come.
@@ -835,7 +1053,8 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
               caller=self._caller,
               timeout=self._timeout,
               should_backoff=self._should_backoff,
-              repeater=self._repeater))
+              repeater=self._repeater,
+              batched=bool(self._batching_kwargs)))
 
     # if batching is enabled then handle accordingly.
     if self._batching_kwargs:
