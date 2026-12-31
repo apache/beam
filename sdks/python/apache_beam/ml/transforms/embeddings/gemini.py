@@ -102,6 +102,11 @@ def _validate_positive_int(name: str, value: Any) -> int:
   return value
 
 
+def _has_model_dump(value: Any) -> bool:
+  return not isinstance(value, type) and callable(
+      getattr(value, 'model_dump', None))
+
+
 def _validate_client_and_embedding_config(
     model_name: str,
     api_key: Optional[str],
@@ -135,12 +140,11 @@ def _validate_client_and_embedding_config(
     raise ValueError(
         'use_vertex_flex_api can only be enabled when project and location '
         'are provided.')
-  if (use_vertex_flex_api and http_options is not None and
-      not isinstance(http_options, dict) and
-      not hasattr(http_options, 'model_dump')):
+  if (http_options is not None and not isinstance(http_options, dict) and
+      not _has_model_dump(http_options)):
     raise TypeError(
-        'http_options must be a dict or HttpOptions when '
-        f'use_vertex_flex_api=True, got {type(http_options).__name__}.')
+        'http_options must be a dict or HttpOptions, '
+        f'got {type(http_options).__name__}.')
   if output_dimensionality is not None:
     _validate_positive_int('output_dimensionality', output_dimensionality)
   if min_batch_size is not None:
@@ -165,12 +169,12 @@ def _apply_flex_http_options(
   is_dict = isinstance(http_options, dict)
   if is_dict:
     opts = dict(http_options)
-  elif hasattr(http_options, 'model_dump'):
+  elif _has_model_dump(http_options):
     opts = http_options.model_dump(exclude_none=True)
   else:
     raise TypeError(
-        'http_options must be a dict or HttpOptions when '
-        f'use_vertex_flex_api=True, got {type(http_options).__name__}.')
+        'http_options must be a dict or HttpOptions, '
+        f'got {type(http_options).__name__}.')
   headers = dict(opts.get('headers') or {})
   if not any(k.lower() == 'x-vertex-ai-llm-request-type' for k in headers):
     headers['X-Vertex-AI-LLM-Request-Type'] = 'flex'
@@ -286,7 +290,7 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
       extra_config = extra.pop('config', None)
       if isinstance(extra_config, dict):
         config_kwargs.update(extra_config)
-      elif extra_config is not None and hasattr(extra_config, 'model_dump'):
+      elif extra_config is not None and _has_model_dump(extra_config):
         config_kwargs.update(extra_config.model_dump(exclude_none=True))
       elif extra_config is not None:
         raise TypeError(
@@ -404,6 +408,9 @@ class GeminiTextEmbeddings(EmbeddingsManager):
       num_retries: Maximum retry attempts on retryable 429/5xx errors.
       throttle_delay_secs: Delay in seconds when client-side throttling is
         triggered.
+      **kwargs: Additional keyword arguments forwarded to
+        :class:`~apache_beam.ml.transforms.base.EmbeddingsManager` (e.g.
+        ``inference_args``).
     """
     _validate_client_and_embedding_config(
         model_name=model_name,

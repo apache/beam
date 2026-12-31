@@ -24,7 +24,6 @@ import apache_beam as beam
 from apache_beam.ml.inference.base import RemoteModelHandler
 from apache_beam.ml.inference.base import RunInference
 from apache_beam.ml.rag.embeddings.base import create_text_adapter
-from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.transforms.base import EmbeddingsManager
 from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.base import _TextEmbeddingHandler
@@ -95,6 +94,9 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         triggered.
       type_adapter: Optional adapter converting items to strings and back;
         defaults to :func:`~apache_beam.ml.rag.embeddings.base.create_text_adapter`.
+      **kwargs: Additional keyword arguments forwarded to
+        :class:`~apache_beam.ml.transforms.base.EmbeddingsManager` (e.g.
+        ``inference_args``).
     """
     if 'columns' in kwargs:
       raise TypeError(
@@ -113,7 +115,6 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         http_options=http_options,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size)
-    self._uses_default_adapter = type_adapter is None
     self.model_name = model_name
     self.api_key = api_key
     self.api_key_secret = _parse_api_key_secret(api_key, api_key_secret)
@@ -131,7 +132,8 @@ class GeminiTextEmbeddings(EmbeddingsManager):
     self.num_retries = num_retries
     self.throttle_delay_secs = throttle_delay_secs
     super().__init__(
-        type_adapter=type_adapter or create_text_adapter(),
+        type_adapter=(
+            create_text_adapter() if type_adapter is None else type_adapter),
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
         **kwargs)
@@ -159,9 +161,10 @@ class GeminiTextEmbeddings(EmbeddingsManager):
     )
 
   def get_ptransform_for_processing(self, **kwargs) -> beam.PTransform:
-    transform = RunInference(
+    # Do not pin a single-output .with_output_types(EmbeddableItem) hint here:
+    # RunInference.with_exception_handling() returns (results, RunInferenceDLQ)
+    # without clearing _type_hints, which triggers a TypeCheckError in
+    # MLTransform.with_exception_handling().
+    return RunInference(
         model_handler=_TextEmbeddingHandler(self),
         inference_args=self.inference_args)
-    if self._uses_default_adapter:
-      return transform.with_output_types(EmbeddableItem)
-    return transform

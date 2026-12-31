@@ -559,6 +559,8 @@ class GeminiMLTransformPipelineTest(unittest.TestCase):
         self.assertTrue(observed_env)
         self.assertTrue(all(v == 'configured' for v in observed_env))
 
+        observed_env.clear()
+        os.environ.pop('GEMINI_TEST_ENV_VAR', None)
         with TestPipeline() as p2:
           reloaded = (
               p2
@@ -568,6 +570,8 @@ class GeminiMLTransformPipelineTest(unittest.TestCase):
               | 'ReadTransform' >>
               MLTransform(read_artifact_location=self.artifact_location))
           assert_that(reloaded, equal_to([{'text': [3.0, 6.0]}]))
+        self.assertTrue(observed_env)
+        self.assertTrue(all(v == 'configured' for v in observed_env))
 
   def test_importing_module_does_not_import_google_genai(self):
     spec = importlib.util.find_spec(gemini.__name__)

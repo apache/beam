@@ -33,7 +33,6 @@ from apache_beam.ml.rag.types import Chunk
 from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
-from apache_beam.ml.transforms.base import EmbeddingTypeAdapter
 from apache_beam.ml.transforms.base import MLTransform
 from apache_beam.testing import test_utils
 from apache_beam.testing.test_pipeline import TestPipeline
@@ -117,21 +116,40 @@ class RAGGeminiTextEmbeddingsTest(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, 'columns is not supported'):
       GeminiTextEmbeddings(api_key='k', columns=['text'])
 
-  def test_output_type_hint_is_embeddable_item(self):
-    embedder = GeminiTextEmbeddings(api_key='k')
-    ptransform = embedder.get_ptransform_for_processing()
-    self.assertEqual(
-        ptransform.get_type_hints().output_types, ((EmbeddableItem, ), {}))
+  def test_rag_pipeline_with_exception_handling(self):
+    items = [
+        EmbeddableItem.from_text('alpha', id='c1', index=0),
+        EmbeddableItem.from_text('beta gamma', id='c2', index=1),
+    ]
+    expected = [
+        EmbeddableItem(
+            id='c1',
+            index=0,
+            content=Content(text='alpha'),
+            embedding=Embedding(dense_embedding=[5.0, 0.5])),
+        EmbeddableItem(
+            id='c2',
+            index=1,
+            content=Content(text='beta gamma'),
+            embedding=Embedding(dense_embedding=[10.0, 0.5])),
+    ]
+    fake_client = mock.MagicMock()
+    fake_client.models.embed_content.side_effect = (
+        lambda *, model, contents, config=None: _make_embed_response(
+            [[float(len(t)), 0.5] for t in contents]))
+    embedder = GeminiTextEmbeddings(
+        api_key='k', min_batch_size=1, max_batch_size=4)
 
-    custom = GeminiTextEmbeddings(
-        api_key='k',
-        type_adapter=EmbeddingTypeAdapter(
-            input_fn=lambda batch: [x['text'] for x in batch],
-            output_fn=lambda batch, embs:
-            [dict(x, embedding=e) for x, e in zip(batch, embs)]))
-    custom_pt = custom.get_ptransform_for_processing()
-    self.assertNotEqual(
-        custom_pt.get_type_hints().output_types, ((EmbeddableItem, ), {}))
+    with _fake_genai_module() as (fake_genai, _):
+      fake_genai.Client.return_value = fake_client
+      with TestPipeline() as p:
+        good, bad = (
+            p
+            | beam.Create(items)
+            | MLTransform(write_artifact_location=self.artifact_location).
+            with_transform(embedder).with_exception_handling())
+        assert_that(good, equal_to(expected), label='AssertGood')
+        assert_that(bad, equal_to([]), label='AssertBad')
 
   def test_rag_pipeline_write_and_read_artifact(self):
     items = [
