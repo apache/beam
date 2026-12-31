@@ -37,8 +37,8 @@ use beam_core::coders::{
 };
 
 use super::common::{
-    EmptyElem, EmptyElemCoder, chunked_prefix, counting_reader, fn_reader, format_message,
-    scripted, state_backed_iterable, state_stream_message, varints, with_reader,
+    EmptyElem, EmptyElemCoder, TruncatingCoder, chunked_prefix, counting_reader, fn_reader,
+    format_message, scripted, state_backed_iterable, state_stream_message, varints, with_reader,
 };
 
 /// Builds the inline chunked encoding: `-1`, then `(chunk header, elements)` pairs, then a
@@ -47,7 +47,7 @@ fn chunked_iterable(chunks: &[&[i64]]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend((-1i32).to_be_bytes());
     for chunk in chunks {
-        VarIntCoder::encode_varint(chunk.len() as i64, &mut buf).unwrap();
+        VarIntCoder::encode_varint(i64::try_from(chunk.len()).unwrap(), &mut buf).unwrap();
         for value in *chunk {
             VarIntCoder::encode_varint(*value, &mut buf).unwrap();
         }
@@ -518,22 +518,6 @@ fn empty_encoded_encode_enforces_limit() {
 
 #[test]
 fn output_truncating_encoder_is_rejected() {
-    struct TruncatingCoder;
-    impl Coder<()> for TruncatingCoder {
-        fn urn(&self) -> &'static str {
-            "test:truncating:v1"
-        }
-
-        fn encode(&self, _: &(), output: &mut Vec<u8>, _: Context) -> Result<(), CoderError> {
-            output.pop();
-            Ok(())
-        }
-
-        fn decode(&self, _: &mut &[u8], _: Context) -> Result<(), CoderError> {
-            unreachable!()
-        }
-    }
-
     let coder = IterableCoder::new(TruncatingCoder);
     assert!(
         format_message(Coder::<Vec<()>>::encode(

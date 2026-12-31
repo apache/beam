@@ -32,6 +32,7 @@ import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.internal.TaskInternal
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.services.BuildServiceRegistration
@@ -106,7 +107,7 @@ class RustSdkBuildTest {
       Project project, Map<String, String> gradleProps = [:], boolean includeSdkVersion = true) {
     Map<String, String> allProps = new LinkedHashMap<>()
     if (includeSdkVersion) {
-      allProps['sdk_version'] = '2.80.0.dev'
+      allProps['sdk_version'] = '1.2.3.dev'
     }
     allProps.putAll(gradleProps)
     return [
@@ -146,10 +147,10 @@ class RustSdkBuildTest {
   void isCargoSubcommandAvailableChecksCargoVersionExitCode() {
     File rustDir = tempDir.newFolder('rust-subcmd')
     FakeExecOps installed = new FakeExecOps(0)
-    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(installed, 'nextest', rustDir, ['BEAM_VERSION': '2.80.0']))
+    assertTrue(RustSdkBuild.isCargoSubcommandAvailable(installed, 'nextest', rustDir, ['EXISTING_ENV': 'keep']))
     assertEquals(['cargo', 'nextest', '--version'], installed.capturedCmd)
     assertEquals(rustDir, installed.capturedWorkingDir)
-    assertEquals(['BEAM_VERSION': '2.80.0'], installed.capturedEnv)
+    assertEquals(['EXISTING_ENV': 'keep'], installed.capturedEnv)
     assertTrue(installed.capturedIgnoreExitValue)
 
     FakeExecOps missing = new FakeExecOps(101)
@@ -218,13 +219,13 @@ class RustSdkBuildTest {
   void testEnvironmentMergesVersionsOverridesAndJavaHome() {
     File repo = tempDir.newFolder('env-repo')
     Project project = ProjectBuilder.builder().withProjectDir(repo).build()
-    project.version = '2.80.0-SNAPSHOT'
+    project.version = '1.2.3-SNAPSHOT'
     BeamVersions versions = new BeamVersions(project, gradleProperties(project))
 
     Map<String, String> fromFallback = RustSdkBuild.testEnvironment(versions, [:], '/opt/jdk-21', false)
-    assertEquals('2.80.0.dev', fromFallback['BEAM_SDK_VERSION'])
-    assertEquals('2.80.0', fromFallback['BEAM_RELEASE_VERSION'])
-    assertEquals('2.80.0-SNAPSHOT', fromFallback['BEAM_VERSION'])
+    assertEquals('1.2.3.dev', fromFallback['BEAM_SDK_VERSION'])
+    assertEquals('1.2.3', fromFallback['BEAM_RELEASE_VERSION'])
+    assertEquals('1.2.3-SNAPSHOT', fromFallback['BEAM_VERSION'])
     assertEquals('/opt/jdk-21', fromFallback['JAVA_HOME'])
 
     Map<String, String> fromParent = RustSdkBuild.testEnvironment(
@@ -365,8 +366,12 @@ class RustSdkBuildTest {
     assertTrue(project.tasks.named('clippy').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyFix').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('clippyLintReport').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('rustdocCheck').get() instanceof RustSdkBuild.CargoExecTask)
+    assertTrue(project.tasks.named('checkFeatures').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('testWorkspace').get() instanceof RustSdkBuild.CargoExecTask)
     assertTrue(project.tasks.named('testDoctests').get() instanceof RustSdkBuild.CargoExecTask)
+    assertEquals(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures'], BeamRustPlugin.CHECK_TASKS)
+    BeamRustPlugin.CHECK_TASKS.each { String name -> assertTrue(project.tasks.names.contains(name)) }
 
     assertEquals(['cargo', 'fmt'], ((Exec) project.tasks.named('fmt').get()).commandLine)
     assertEquals(['cargo', 'fmt', '--check'], ((Exec) project.tasks.named('fmtCheck').get()).commandLine)
@@ -386,9 +391,48 @@ class RustSdkBuildTest {
     Set<String> clippyAfter = clippyTask.mustRunAfter.getDependencies(clippyTask).collect { Task t -> t.name } as Set
     assertTrue(clippyAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'cleanWorkspace', 'cleanSdk']))
 
+    Task rustdocTask = project.tasks.named('rustdocCheck').get()
+    Set<String> rustdocAfter =
+        rustdocTask.mustRunAfter.getDependencies(rustdocTask).collect { Task t -> t.name } as Set
+    assertTrue(rustdocAfter.containsAll(['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'cleanWorkspace', 'cleanSdk']))
+
+    TaskInternal checkFeaturesTask = (TaskInternal) project.tasks.named('checkFeatures').get()
+    Set<String> checkFeaturesAfter =
+        checkFeaturesTask.mustRunAfter.getDependencies(checkFeaturesTask).collect { Task t -> t.name } as Set
+    assertTrue(checkFeaturesAfter.containsAll(
+        ['fmt', 'fmtCheck', 'clippyFix', 'clippy', 'rustdocCheck', 'cleanWorkspace', 'cleanSdk']))
+    assertFalse(checkFeaturesTask.onlyIf.isSatisfiedBy(checkFeaturesTask))
+    // No feature crates in ws: doLast runs no cargo commands without needing a real rustDir.
+    checkFeaturesTask.actions.each { it.execute(checkFeaturesTask) }
+
+    CargoWorkspace featWs = new CargoWorkspace(
+        ['crate-feat': new File(repo, 'sdks/rust/crate-feat')],
+        ['crate-feat'],
+        ['crate-feat'])
+    RustSdkBuild activeFeatBuild = createWorkspaceBuild(
+        tempDir.newFolder('active-feat-repo'), [:], featWs, [])
+    TaskInternal activeCheckFeatures =
+        (TaskInternal) activeFeatBuild.project.tasks.named('checkFeatures').get()
+    assertTrue(activeCheckFeatures.onlyIf.isSatisfiedBy(activeCheckFeatures))
+
+    RustSdkBuild excludedFeatBuild = createWorkspaceBuild(
+        tempDir.newFolder('excluded-feat-repo'), [:], featWs, ['crate-feat'])
+    TaskInternal excludedCheckFeatures =
+        (TaskInternal) excludedFeatBuild.project.tasks.named('checkFeatures').get()
+    assertFalse(excludedCheckFeatures.onlyIf.isSatisfiedBy(excludedCheckFeatures))
+    // Benchmark crates are excluded from checkFeatures, so doLast runs no cargo commands.
+    excludedCheckFeatures.actions.each { it.execute(excludedCheckFeatures) }
+
     Task buildTask = project.tasks.named('buildWorkspace').get()
     Set<String> buildAfter = buildTask.mustRunAfter.getDependencies(buildTask).collect { Task t -> t.name } as Set
-    assertTrue(buildAfter.containsAll(['clippy', 'clippyFix', 'clippyLintReport', 'fmt']))
+    assertTrue(buildAfter.containsAll(
+        ['clippy', 'clippyFix', 'clippyLintReport', 'rustdocCheck', 'checkFeatures', 'fmt']))
+
+    ['testWorkspace', 'testDoctests'].each { String name ->
+      Task testTask = project.tasks.named(name).get()
+      Set<String> testAfter = testTask.mustRunAfter.getDependencies(testTask).collect { Task t -> t.name } as Set
+      assertTrue(testAfter.containsAll(['fmtCheck', 'clippy', 'rustdocCheck', 'checkFeatures', 'buildWorkspace']))
+    }
 
     Task cleanSdkTask = project.tasks.named('cleanSdk').get()
     Set<String> cleanSdkAfter =

@@ -23,7 +23,7 @@ use std::fmt;
 use std::io::ErrorKind;
 
 use crate::coders::URN_LENGTH_PREFIX;
-use crate::coders::standard::{VarIntCoder, read_varint_len, take_bytes};
+use crate::coders::standard::{VarIntCoder, checked_wire_len_i64, read_varint_len, take_bytes};
 use crate::coders::traits::{
     Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap, FieldMapState,
 };
@@ -74,9 +74,18 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C>
             output.truncate(start);
             return Err(err);
         }
-        let payload_len = output.len() - start - 1;
+        let Some(payload_len) = output.len().checked_sub(start + 1) else {
+            return Err(truncated_output_error());
+        };
+        let wire_len = match checked_wire_len_i64(payload_len) {
+            Ok(len) => len,
+            Err(err) => {
+                output.truncate(start);
+                return Err(err);
+            }
+        };
         let mut len_bytes = [0u8; 10];
-        let len_size = VarIntCoder::encode_varint_bytes(payload_len as i64, &mut len_bytes);
+        let len_size = VarIntCoder::encode_varint_bytes(wire_len, &mut len_bytes);
         if len_size == 1 {
             output[start] = len_bytes[0];
         } else {
@@ -189,6 +198,10 @@ fn map_inner_eof(err: CoderError) -> CoderError {
         }
         other => other,
     }
+}
+
+fn truncated_output_error() -> CoderError {
+    CoderError::Format("length-prefixed inner encoder truncated output buffer".to_string())
 }
 
 impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {

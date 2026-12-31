@@ -27,7 +27,7 @@ Run builds and tests through Gradle, like the rest of the Beam repository. The G
 ```bash
 # Core Lifecycle Tasks
 ./gradlew :sdks:rust:build             # Compile all crates in workspace
-./gradlew :sdks:rust:check             # Run formatting checks and clippy linter
+./gradlew :sdks:rust:check             # Run formatting, clippy, rustdoc, and no-default-features checks
 ./gradlew :sdks:rust:test              # Run all tests (or -Ppkg=apache-beam-model)
 ./gradlew :sdks:rust:fmt               # Apply code formatting (cargo fmt)
 ./gradlew :sdks:rust:clean             # Remove the cargo target directory

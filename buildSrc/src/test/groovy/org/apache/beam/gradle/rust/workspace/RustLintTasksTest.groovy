@@ -23,6 +23,8 @@ import static org.junit.Assert.assertThrows
 import static org.junit.Assert.assertTrue
 
 import groovy.transform.CompileStatic
+import java.util.function.Supplier
+import org.apache.beam.gradle.rust.CargoWorkspace
 import org.gradle.api.GradleException
 import org.gradle.api.logging.Logger
 import org.gradle.api.logging.Logging
@@ -178,6 +180,14 @@ class RustLintTasksTest {
           'clippy::panic',
           '-A',
           'clippy::missing_panics_doc',
+          '-A',
+          'clippy::allow_attributes',
+          '-A',
+          'clippy::cast_sign_loss',
+          '-A',
+          'clippy::cast_possible_truncation',
+          '-A',
+          'clippy::cast_possible_wrap',
         ],
         checkCmds[1])
 
@@ -203,7 +213,66 @@ class RustLintTasksTest {
           'clippy::panic',
           '-A',
           'clippy::missing_panics_doc',
+          '-A',
+          'clippy::allow_attributes',
+          '-A',
+          'clippy::cast_sign_loss',
+          '-A',
+          'clippy::cast_possible_truncation',
+          '-A',
+          'clippy::cast_possible_wrap',
         ],
         fixCmds[1])
+  }
+
+  @Test
+  void rustdocEnvironmentAppendsDenyWarningsAndPreservesExistingFlags() {
+    Map<String, String> base = [EXISTING_ENV: 'keep']
+    assertEquals(
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '-D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [:], false))
+    assertEquals(
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '-D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: '   '], false))
+    assertEquals(
+        [EXISTING_ENV: 'keep', RUSTDOCFLAGS: '--cfg docsrs -D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [RUSTDOCFLAGS: ' --cfg docsrs '], false))
+    // Preserve exact Windows key casing so ExecSpec.environment overwrites the inherited entry.
+    assertEquals(
+        [EXISTING_ENV: 'keep', rustdocflags: '--cfg win -D warnings'],
+        RustLintTasks.rustdocEnvironment(base, [rustdocflags: '--cfg win'], true))
+    // Honor Cargo's CARGO_ENCODED_RUSTDOCFLAGS precedence over RUSTDOCFLAGS.
+    assertEquals(
+        [EXISTING_ENV: 'keep', CARGO_ENCODED_RUSTDOCFLAGS: "-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: '', RUSTDOCFLAGS: '--ignored'], false))
+    assertEquals(
+        [EXISTING_ENV: 'keep', CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs\u001f-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [CARGO_ENCODED_RUSTDOCFLAGS: "--cfg\u001fdocsrs"], false))
+    assertEquals(
+        [EXISTING_ENV: 'keep', cargo_encoded_rustdocflags: "--cfg\u001fwin\u001f-D\u001fwarnings"],
+        RustLintTasks.rustdocEnvironment(base, [cargo_encoded_rustdocflags: "--cfg\u001fwin"], true))
+    assertEquals(['cargo', 'doc', '--workspace', '--no-deps'], RustLintTasks.rustdocCommand(['--workspace']))
+  }
+
+  @Test
+  void checkFeaturesCommandsAndGuardRespectFeatureLibrariesAndBenchmarks() {
+    assertEquals([], RustLintTasks.checkFeaturesCommands([]))
+    assertEquals(
+        [
+          ['cargo', 'clippy', '--lib', '-p', 'crate-a', '--no-default-features', '--', '-D', 'warnings'],
+          ['cargo', 'clippy', '--lib', '-p', 'crate-b', '--no-default-features', '--', '-D', 'warnings'],
+        ],
+        RustLintTasks.checkFeaturesCommands(['crate-a', 'crate-b']))
+
+    CargoWorkspace noFeatures = CargoWorkspace.fromMetadataJson(
+        '{"packages":[{"id":"a","name":"crate-a","manifest_path":"/ws/a/Cargo.toml",' +
+        '"features":{},"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["a"]}')
+    CargoWorkspace withFeatures = CargoWorkspace.fromMetadataJson(
+        '{"packages":[{"id":"f","name":"crate-feat","manifest_path":"/ws/f/Cargo.toml",' +
+        '"features":{"extra":[]},"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["f"]}')
+
+    assertFalse(RustLintTasks.shouldRunCheckFeatures({ noFeatures } as Supplier<CargoWorkspace>, []))
+    assertTrue(RustLintTasks.shouldRunCheckFeatures({ withFeatures } as Supplier<CargoWorkspace>, []))
+    assertFalse(RustLintTasks.shouldRunCheckFeatures({ withFeatures } as Supplier<CargoWorkspace>, ['crate-feat']))
   }
 }

@@ -33,6 +33,8 @@ use beam_core::coders::{
     VarIntCoder,
 };
 
+use super::common::TruncatingCoder;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RegisteredCoder {
     urn: String,
@@ -614,6 +616,13 @@ fn length_prefix_frames_a_context_free_value() {
         Err(CoderError::Format(_))
     ));
     assert_eq!(buf, vec![0xBB]);
+
+    let mut trunc_buf = vec![0xBB];
+    assert!(matches!(
+        LengthPrefixCoder::new(TruncatingCoder).encode(&(), &mut trunc_buf, Context::Nested),
+        Err(CoderError::Format(ref msg)) if msg.contains("truncated")
+    ));
+    assert_eq!(trunc_buf, vec![0xBB]);
 }
 
 /// The frame bounds the inner decode. Unread bytes stay inside the frame, and a short frame

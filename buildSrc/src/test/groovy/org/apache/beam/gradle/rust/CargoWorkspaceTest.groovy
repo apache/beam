@@ -223,10 +223,10 @@ class CargoWorkspaceTest {
         '"targets":[{"kind":["lib"],"doctest":true}]}],"workspace_members":["a"]}'
     FakeExecOps okExec = new FakeExecOps(0, json)
 
-    CargoWorkspace ws = CargoWorkspace.load(okExec, rustDir, ['BEAM_VERSION': '2.80.0'])
+    CargoWorkspace ws = CargoWorkspace.load(okExec, rustDir, ['EXISTING_ENV': 'keep'])
     assertEquals(['cargo', 'metadata', '--no-deps', '--format-version', '1'], okExec.capturedCmd)
     assertEquals(rustDir, okExec.capturedWorkingDir)
-    assertEquals(['BEAM_VERSION': '2.80.0'], okExec.capturedEnv)
+    assertEquals(['EXISTING_ENV': 'keep'], okExec.capturedEnv)
     assertTrue(okExec.capturedIgnoreExitValue)
     assertEquals(['crate-a'], ws.packages)
     assertTrue(ws.hasDoctests('crate-a'))
@@ -237,5 +237,106 @@ class CargoWorkspaceTest {
     }
     assertTrue(ex.message.contains('exit code 101'))
     assertTrue(ex.message.contains('failed to parse manifest'))
+  }
+
+  @Test
+  void fromMetadataJsonTracksFeatureGatedLibraryTargets() {
+    String json = '''
+      {
+        "packages": [
+          {
+            "id": "a",
+            "name": "crate-feat-lib",
+            "manifest_path": "/ws/feat-lib/Cargo.toml",
+            "features": { "default": ["extra"], "extra": [] },
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "b",
+            "name": "crate-feat-nodoc",
+            "manifest_path": "/ws/feat-nodoc/Cargo.toml",
+            "features": { "serde": ["dep:serde"] },
+            "targets": [
+              { "kind": ["lib"], "doctest": false }
+            ]
+          },
+          {
+            "id": "c",
+            "name": "crate-feat-cdylib",
+            "manifest_path": "/ws/feat-cdylib/Cargo.toml",
+            "features": { "ffi": [] },
+            "targets": [
+              { "kind": ["cdylib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "d",
+            "name": "crate-feat-macro",
+            "manifest_path": "/ws/feat-macro/Cargo.toml",
+            "features": { "derive": [] },
+            "targets": [
+              { "kind": ["proc-macro"], "doctest": true }
+            ]
+          },
+          {
+            "id": "e",
+            "name": "crate-empty-features",
+            "manifest_path": "/ws/empty-features/Cargo.toml",
+            "features": {},
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "f",
+            "name": "crate-missing-features",
+            "manifest_path": "/ws/missing-features/Cargo.toml",
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "g",
+            "name": "crate-feat-bin",
+            "manifest_path": "/ws/feat-bin/Cargo.toml",
+            "features": { "cli": [] },
+            "targets": [
+              { "kind": ["bin"], "doctest": false }
+            ]
+          },
+          {
+            "id": "h",
+            "name": "crate-feat-example",
+            "manifest_path": "/ws/feat-example/Cargo.toml",
+            "features": { "demo": [] },
+            "targets": [
+              { "kind": ["example"], "crate_types": ["rlib"], "doctest": true }
+            ]
+          },
+          {
+            "id": "ext",
+            "name": "external-feat-lib",
+            "manifest_path": "/cargo/registry/external-feat-lib/Cargo.toml",
+            "features": { "default": [] },
+            "targets": [
+              { "kind": ["lib"], "doctest": true }
+            ]
+          }
+        ],
+        "workspace_members": ["a", "b", "c", "d", "e", "f", "g", "h"]
+      }
+    '''
+
+    CargoWorkspace ws = CargoWorkspace.fromMetadataJson(json)
+    assertFalse(ws.hasDoctests('crate-feat-nodoc'))
+    assertFalse(ws.hasDoctests('crate-feat-cdylib'))
+    assertEquals(
+        ['crate-feat-cdylib', 'crate-feat-lib', 'crate-feat-macro', 'crate-feat-nodoc'],
+        ws.featureLibraryPackages([]))
+    assertEquals(
+        ['crate-feat-cdylib', 'crate-feat-macro', 'crate-feat-nodoc'],
+        ws.featureLibraryPackages(['crate-feat-lib']))
   }
 }
