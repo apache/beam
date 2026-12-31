@@ -86,15 +86,21 @@ class GeminiTextEmbeddings(EmbeddingsManager):
       title: Optional document title (valid for ``RETRIEVAL_DOCUMENT``).
       mime_type: Optional MIME type hint for the input text.
       auto_truncate: Whether to enable automatic truncation of long inputs.
-      min_batch_size: Minimum texts per API batch.
-      max_batch_size: Maximum texts per API batch (defaults to 20).
+      min_batch_size: Minimum number of items per batch.
+      max_batch_size: Maximum number of items per batch (defaults to 20, or
+        ``min_batch_size`` if larger).
       env_vars: Environment variables applied before creating the client.
       rate_limiter: Optional Beam ``RateLimiter`` instance.
       num_retries: Maximum retry attempts on transient 429/5xx errors.
-      throttle_delay_secs: Delay in seconds between retries.
+      throttle_delay_secs: Delay in seconds when client-side throttling is
+        triggered.
       type_adapter: Optional adapter converting items to strings and back;
         defaults to :func:`~apache_beam.ml.rag.embeddings.base.create_text_adapter`.
     """
+    if 'columns' in kwargs:
+      raise TypeError(
+          'columns is not supported by RAG GeminiTextEmbeddings; pass a '
+          'custom type_adapter instead.')
     _validate_client_and_embedding_config(
         api_key=api_key,
         api_key_secret=api_key_secret,
@@ -102,6 +108,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         location=location,
         output_dimensionality=output_dimensionality,
         use_vertex_flex_api=use_vertex_flex_api,
+        http_options=http_options,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size)
     self.model_name = model_name
@@ -148,7 +155,10 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         throttle_delay_secs=self.throttle_delay_secs,
     )
 
-  def get_ptransform_for_processing(self, **kwargs) -> beam.PTransform:
+  def get_ptransform_for_processing(
+      self, **kwargs
+  ) -> beam.PTransform[beam.PCollection[EmbeddableItem],
+                       beam.PCollection[EmbeddableItem]]:
     return RunInference(
         model_handler=_TextEmbeddingHandler(self),
-        inference_args=self.inference_args)
+        inference_args=self.inference_args).with_output_types(EmbeddableItem)

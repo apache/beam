@@ -54,7 +54,11 @@ def _import_genai() -> tuple[ModuleType, ModuleType, ModuleType]:
 
 def _retry_on_appropriate_gemini_error(exception: Exception) -> bool:
   """Retry filter returning True for Gemini HTTP 429 or 5xx APIError."""
-  _, errors, _ = _import_genai()
+  try:
+    _, errors, _ = _import_genai()
+  except ImportError:
+    # Gemini API errors can only be raised if google-genai is installed.
+    return False
   if not isinstance(exception, errors.APIError):
     return False
   return exception.code is not None and (
@@ -67,7 +71,7 @@ def _parse_api_key_secret(
   """Validates and parses api_key_secret without eagerly fetching it."""
   if api_key_secret is None:
     return None
-  if api_key:
+  if api_key is not None:
     raise ValueError('Only one of api_key and api_key_secret can be set.')
   return utils._parse_secret(api_key_secret, 'api_key_secret')
 
@@ -85,13 +89,17 @@ def _get_api_key(api_key: Optional[str],
   return resolved
 
 
+def _validate_non_empty_str(name: str, value: Any) -> None:
+  if not isinstance(value, str) or not value.strip():
+    raise ValueError(f'{name} must be a non-empty string, got {value!r}.')
+
+
 def _validate_positive_int(name: str, value: Any) -> int:
-  if isinstance(value, bool):
+  if isinstance(value, bool) or not isinstance(value, int):
     raise ValueError(f'{name} must be a positive integer, got {value!r}.')
-  parsed = int(value)
-  if parsed <= 0:
-    raise ValueError(f'{name} must be a positive integer, got {parsed}.')
-  return parsed
+  if value <= 0:
+    raise ValueError(f'{name} must be a positive integer, got {value}.')
+  return value
 
 
 def _validate_client_and_embedding_config(
@@ -101,9 +109,19 @@ def _validate_client_and_embedding_config(
     location: Optional[str],
     output_dimensionality: Optional[int],
     use_vertex_flex_api: bool = False,
+    http_options: Optional[Any] = None,
     min_batch_size: Optional[int] = None,
     max_batch_size: Optional[int] = None) -> None:
-  if (api_key or api_key_secret) and (project or location):
+  if api_key is not None and api_key_secret is not None:
+    raise ValueError('Only one of api_key and api_key_secret can be set.')
+  if api_key is not None:
+    _validate_non_empty_str('api_key', api_key)
+  if project is not None:
+    _validate_non_empty_str('project', project)
+  if location is not None:
+    _validate_non_empty_str('location', location)
+  if ((api_key is not None or api_key_secret is not None) and
+      (project is not None or location is not None)):
     raise ValueError(
         'project and location cannot be set together with api_key or '
         'api_key_secret.')
@@ -111,10 +129,16 @@ def _validate_client_and_embedding_config(
     raise ValueError(
         'project and location must both be provided when routing Gemini '
         'requests through Vertex AI.')
-  if use_vertex_flex_api and not (project and location):
+  if use_vertex_flex_api and (project is None or location is None):
     raise ValueError(
         'use_vertex_flex_api can only be enabled when project and location '
         'are provided.')
+  if (use_vertex_flex_api and http_options is not None and
+      not isinstance(http_options, dict) and
+      not hasattr(http_options, 'model_dump')):
+    raise TypeError(
+        'http_options must be a dict or HttpOptions when '
+        f'use_vertex_flex_api=True, got {type(http_options).__name__}.')
   if output_dimensionality is not None:
     _validate_positive_int('output_dimensionality', output_dimensionality)
   if min_batch_size is not None:
@@ -146,10 +170,13 @@ def _apply_flex_http_options(
         'http_options must be a dict or HttpOptions when '
         f'use_vertex_flex_api=True, got {type(http_options).__name__}.')
   headers = dict(opts.get('headers') or {})
-  headers.setdefault('X-Vertex-AI-LLM-Request-Type', 'flex')
+  if not any(k.lower() == 'x-vertex-ai-llm-request-type' for k in headers):
+    headers['X-Vertex-AI-LLM-Request-Type'] = 'flex'
   opts['headers'] = headers
-  opts.setdefault('api_version', 'v1')
-  opts.setdefault('timeout', _FLEX_HTTP_TIMEOUT_MS)
+  if opts.get('api_version') is None:
+    opts['api_version'] = 'v1'
+  if opts.get('timeout') is None:
+    opts['timeout'] = _FLEX_HTTP_TIMEOUT_MS
   return opts if is_dict else types.HttpOptions(**opts)
 
 
@@ -187,6 +214,7 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
         location=location,
         output_dimensionality=output_dimensionality,
         use_vertex_flex_api=use_vertex_flex_api,
+        http_options=http_options,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size)
     super().__init__(
@@ -210,7 +238,8 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
     self.auto_truncate = auto_truncate
     self.min_batch_size = min_batch_size
     self.max_batch_size = (
-        _DEFAULT_BATCH_SIZE if max_batch_size is None else max_batch_size)
+        max(_DEFAULT_BATCH_SIZE, min_batch_size or 0)
+        if max_batch_size is None else max_batch_size)
 
   def create_client(self):
     """Creates and returns a google.genai.Client for Gemini or Vertex AI."""
@@ -256,6 +285,10 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
         config_kwargs.update(extra_config)
       elif extra_config is not None and hasattr(extra_config, 'model_dump'):
         config_kwargs.update(extra_config.model_dump(exclude_none=True))
+      elif extra_config is not None:
+        raise TypeError(
+            'inference_args["config"] must be a dict or EmbedContentConfig, '
+            f'got {type(extra_config).__name__}.')
       config_kwargs.update(extra)
 
     if 'output_dimensionality' in config_kwargs and config_kwargs[
@@ -291,7 +324,7 @@ class _GeminiTextEmbeddingHandler(RemoteModelHandler):
           f'got {len(embeddings)}.')
     result = []
     for emb in embeddings:
-      if emb.values is None:
+      if emb is None or emb.values is None:
         raise ValueError('Gemini API returned an embedding with values=None.')
       result.append(list(emb.values))
     return result
@@ -360,12 +393,14 @@ class GeminiTextEmbeddings(EmbeddingsManager):
       title: Optional document title (valid when ``task_type='RETRIEVAL_DOCUMENT'``).
       mime_type: Optional MIME type for input text.
       auto_truncate: Optional flag controlling automatic token truncation.
-      min_batch_size: Minimum number of texts per batch.
-      max_batch_size: Maximum number of texts per batch (defaults to 20).
+      min_batch_size: Minimum number of input elements (dicts/rows) per batch.
+      max_batch_size: Maximum number of input elements (dicts/rows) per batch
+        (defaults to 20, or ``min_batch_size`` if larger).
       env_vars: Environment variables set before creating the client on workers.
       rate_limiter: Optional Beam ``RateLimiter`` for distributed quota control.
       num_retries: Maximum retry attempts on retryable 429/5xx errors.
-      throttle_delay_secs: Delay in seconds between retries.
+      throttle_delay_secs: Delay in seconds when client-side throttling is
+        triggered.
     """
     _validate_client_and_embedding_config(
         api_key=api_key,
@@ -374,6 +409,7 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         location=location,
         output_dimensionality=output_dimensionality,
         use_vertex_flex_api=use_vertex_flex_api,
+        http_options=http_options,
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size)
     self.model_name = model_name

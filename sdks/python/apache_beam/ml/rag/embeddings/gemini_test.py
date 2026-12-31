@@ -14,15 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for apache_beam.ml.rag.embeddings.gemini."""
+"""Unit tests for apache_beam.ml.rag.embeddings.gemini.
 
+These tests don't require google-genai to be installed.
+"""
+
+import contextlib
 import shutil
+import sys
 import tempfile
 import types
 import unittest
 from unittest import mock
-
-import pytest
 
 import apache_beam as beam
 from apache_beam.ml.rag.embeddings.gemini import GeminiTextEmbeddings
@@ -31,11 +34,55 @@ from apache_beam.ml.rag.types import Content
 from apache_beam.ml.rag.types import EmbeddableItem
 from apache_beam.ml.rag.types import Embedding
 from apache_beam.ml.transforms.base import MLTransform
+from apache_beam.testing import test_utils
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 
-pytest.importorskip('google.genai', reason='google-genai not installed')
+
+@contextlib.contextmanager
+def _fake_genai_module():
+  """Replaces google.genai with a fake module hierarchy for unit tests."""
+  fake_genai = types.ModuleType('google.genai')
+  fake_genai.Client = mock.MagicMock(name='Client')
+  fake_errors = types.ModuleType('google.genai.errors')
+  fake_errors.APIError = type('APIError', (Exception, ), {})
+  fake_types = types.ModuleType('google.genai.types')
+  fake_types.HttpOptions = mock.MagicMock(
+      name='HttpOptions', side_effect=lambda **kw: types.SimpleNamespace(**kw))
+  fake_types.EmbedContentConfig = mock.MagicMock(
+      name='EmbedContentConfig',
+      side_effect=lambda **kw: types.SimpleNamespace(**kw))
+  fake_genai.errors = fake_errors
+  fake_genai.types = fake_types
+
+  existing_google = sys.modules.get('google')
+  fake_google = types.ModuleType('google') if existing_google is None else None
+  had_attr = existing_google is not None and hasattr(existing_google, 'genai')
+  orig_attr = getattr(existing_google, 'genai', None) if had_attr else None
+  try:
+    if had_attr:
+      delattr(existing_google, 'genai')
+    with test_utils.block_imports('google.genai'):
+      if fake_google is not None:
+        sys.modules['google'] = fake_google
+        fake_google.genai = fake_genai
+      else:
+        existing_google.genai = fake_genai
+      sys.modules['google.genai'] = fake_genai
+      sys.modules['google.genai.errors'] = fake_errors
+      sys.modules['google.genai.types'] = fake_types
+      yield fake_genai, fake_types
+  finally:
+    for name in ('google.genai.types', 'google.genai.errors', 'google.genai'):
+      sys.modules.pop(name, None)
+    if fake_google is not None:
+      sys.modules.pop('google', None)
+    elif existing_google is not None:
+      if had_attr:
+        existing_google.genai = orig_attr
+      elif hasattr(existing_google, 'genai'):
+        delattr(existing_google, 'genai')
 
 
 def _make_embed_response(vectors):
@@ -60,29 +107,41 @@ class RAGGeminiTextEmbeddingsTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, 'output_dimensionality must be'):
       GeminiTextEmbeddings(api_key='k', output_dimensionality=-4)
 
+    with self.assertRaisesRegex(ValueError, 'non-empty string'):
+      GeminiTextEmbeddings(api_key='   ')
+
+    with self.assertRaisesRegex(TypeError, 'columns is not supported'):
+      GeminiTextEmbeddings(api_key='k', columns=['text'])
+
+  def test_output_type_hint_is_embeddable_item(self):
+    embedder = GeminiTextEmbeddings(api_key='k')
+    ptransform = embedder.get_ptransform_for_processing()
+    self.assertEqual(
+        ptransform.get_type_hints().output_types, ((EmbeddableItem, ), {}))
+
   def test_rag_pipeline_write_and_read_artifact(self):
     items = [
         Chunk(
             id='c1',
             index=0,
-            content=Content(text='hello gemini'),
+            content=Content(text='hello'),
             metadata={'source': 'a.txt'}),
-        EmbeddableItem.from_text('second chunk', id='c2', index=1),
+        EmbeddableItem.from_text('second chunk text', id='c2', index=1),
     ]
 
     expected = [
         Chunk(
             id='c1',
             index=0,
-            content=Content(text='hello gemini'),
+            content=Content(text='hello'),
             metadata={'source': 'a.txt'},
-            embedding=Embedding(dense_embedding=[12.0, 0.5])),
+            embedding=Embedding(dense_embedding=[5.0, 0.5])),
         EmbeddableItem(
             id='c2',
             index=1,
-            content=Content(text='second chunk'),
+            content=Content(text='second chunk text'),
             metadata={},
-            embedding=Embedding(dense_embedding=[12.0, 0.5])),
+            embedding=Embedding(dense_embedding=[17.0, 0.5])),
     ]
 
     def fake_embed_content(*, model, contents, config=None):
@@ -103,7 +162,8 @@ class RAGGeminiTextEmbeddingsTest(unittest.TestCase):
         min_batch_size=1,
         max_batch_size=4)
 
-    with mock.patch('google.genai.Client', return_value=fake_client):
+    with _fake_genai_module() as (fake_genai, _):
+      fake_genai.Client.return_value = fake_client
       with TestPipeline() as p:
         out = (
             p
@@ -111,6 +171,15 @@ class RAGGeminiTextEmbeddingsTest(unittest.TestCase):
             | MLTransform(write_artifact_location=self.artifact_location).
             with_transform(embedder))
         assert_that(out, equal_to(expected))
+
+      client_kwargs = fake_genai.Client.call_args.kwargs
+      self.assertTrue(client_kwargs['vertexai'])
+      self.assertEqual(client_kwargs['project'], 'my-project')
+      self.assertEqual(client_kwargs['location'], 'us-central1')
+      self.assertEqual(client_kwargs['http_options'].api_version, 'v1')
+      self.assertEqual(
+          client_kwargs['http_options'].headers['X-Vertex-AI-LLM-Request-Type'],
+          'flex')
 
       with TestPipeline() as p2:
         reloaded = (
