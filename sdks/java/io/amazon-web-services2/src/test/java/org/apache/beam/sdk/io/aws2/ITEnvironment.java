@@ -52,7 +52,7 @@ import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
  * ./gradlew :sdks:java:io:amazon-web-services2:integrationTest \
  *   --info \
  *   --tests "org.apache.beam.sdk.io.aws2.s3.testing.S3FileSystemIT" \
- *   -DintegrationTestPipelineOptions='["--awsRegion=eu-central-1","--useLocalstack=false"]'
+ *   -DintegrationTestPipelineOptions='["--awsRegionName=eu-central-1","--useLocalstack=false"]'
  * }</pre>
  *
  * @param <OptionsT> The options type to use for the integration test.

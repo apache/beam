@@ -49,7 +49,8 @@ public final class AwsOptionsResolver {
    * Returns the effective endpoint: {@code --awsEndpointUrl} if set, otherwise the deprecated
    * {@code --endpoint}.
    *
-   * @throws IllegalArgumentException if {@code --awsEndpointUrl} is not a valid URI.
+   * @throws IllegalArgumentException if {@code --awsEndpointUrl} is not a valid URI with a scheme
+   *     and host.
    */
   @SuppressWarnings("deprecation") // getEndpoint is deprecated in favor of getAwsEndpointUrl
   public static @Nullable URI endpoint(AwsOptions options) {
