@@ -233,8 +233,7 @@ type timerKey struct {
 //
 // The channel may only close if the want == got and want > 0.
 // want is set once when the Source requests it.
-// got is incremented only if we receive an IsLast signal for a given
-// instruction/transform pair.
+// got counts IsLast signals for the data stream and each timer family stream.
 type elementsChan struct {
 	closed uint32 // Closed if != 0
 	instID instructionID
@@ -257,7 +256,7 @@ func (ec *elementsChan) Closed() bool {
 	return atomic.LoadUint32(&ec.closed) != 0
 }
 
-// PTransformDone signals that a PTransform has no more data coming to it.
+// PTransformDone signals the end of one data or timer family stream.
 // If permitted, PTransformDone closes the channel.
 func (ec *elementsChan) PTransformDone() {
 	ec.mu.Lock()

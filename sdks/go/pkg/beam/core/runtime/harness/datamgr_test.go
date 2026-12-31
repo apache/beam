@@ -23,15 +23,27 @@ import (
 	"io"
 	"log"
 	"net"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph/coder"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/graph/window"
+	beamruntime "github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/exec"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/graphx"
+	v1pb "github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/graphx/v1"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/timers"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/typex"
+	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/util/protox"
 	fnpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/fnexecution_v1"
+	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
 	"google.golang.org/grpc"
 )
 
@@ -133,6 +145,154 @@ func (f *fakeChanClient) Close() {
 func (f *fakeChanClient) CloseWith(err error) {
 	f.err = err
 	close(f.ch)
+}
+
+type twoTimersFn struct {
+	Flush        timers.ProcessingTime
+	End          timers.EventTime
+	WantEndTimer bool
+	gotEndTimer  bool
+}
+
+func (*twoTimersFn) ProcessElement(timers.Provider, int64, int64) {}
+
+func (fn *twoTimersFn) OnTimer(_ timers.Provider, key int64, timer timers.Context) error {
+	if timer.Family != fn.End.Family || key != 42 || fn.gotEndTimer {
+		return fmt.Errorf("unexpected timer for key %d, family %q", key, timer.Family)
+	}
+	fn.gotEndTimer = true
+	return nil
+}
+
+func (fn *twoTimersFn) FinishBundle() error {
+	if fn.gotEndTimer != fn.WantEndTimer {
+		return fmt.Errorf("end timer fired = %v, want %v", fn.gotEndTimer, fn.WantEndTimer)
+	}
+	return nil
+}
+
+func init() {
+	beamruntime.RegisterType(reflect.TypeOf(twoTimersFn{}))
+}
+
+func timerBundleDescriptor(t *testing.T, wantEndTimer bool) *fnpb.ProcessBundleDescriptor {
+	t.Helper()
+	fn, err := graph.NewDoFn(&twoTimersFn{
+		Flush:        timers.InProcessingTime("flush"),
+		End:          timers.InEventTime("end"),
+		WantEndTimer: wantEndTimer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge, err := graphx.EncodeMultiEdge(&graph.MultiEdge{Op: graph.ParDo, DoFn: fn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := validDescriptor(t)
+	desc.TimerApiServiceDescriptor = &pipepb.ApiServiceDescriptor{Url: "hostname:port"}
+	desc.Coders["kv"] = &pipepb.Coder{
+		Spec: &pipepb.FunctionSpec{Urn: "beam:coder:kv:v1"}, ComponentCoderIds: []string{"c2", "c2"},
+	}
+	desc.Coders["c1"].ComponentCoderIds[0] = "kv"
+	desc.Coders["timer"] = &pipepb.Coder{
+		Spec: &pipepb.FunctionSpec{Urn: "beam:coder:timer:v1"}, ComponentCoderIds: []string{"c2", "c3"},
+	}
+	payload := protox.MustEncodeBase64(&v1pb.TransformPayload{Urn: graphx.URNDoFn, Edge: edge})
+	desc.Transforms["sink"].Spec = &pipepb.FunctionSpec{
+		Urn: graphx.URNParDo,
+		Payload: protox.MustEncode(&pipepb.ParDoPayload{
+			DoFn: &pipepb.FunctionSpec{Urn: graphx.URNDoFn, Payload: []byte(payload)},
+			TimerFamilySpecs: map[string]*pipepb.TimerFamilySpec{
+				"flush": {TimerFamilyCoderId: "timer", TimeDomain: pipepb.TimeDomain_PROCESSING_TIME},
+				"end":   {TimerFamilyCoderId: "timer", TimeDomain: pipepb.TimeDomain_EVENT_TIME},
+			},
+		}),
+	}
+	return desc
+}
+
+func TestBundleTimerFamilies(t *testing.T) {
+	lastTimer := func(transform, family string) *fnpb.Elements_Timers {
+		return &fnpb.Elements_Timers{InstructionId: "inst", TransformId: transform, TimerFamilyId: family, IsLast: true}
+	}
+	for _, test := range []struct {
+		name            string
+		beforeRead      bool
+		secondTransform bool
+		withEndTimer    bool
+	}{
+		{name: "all streams end before read", beforeRead: true},
+		{name: "last family ends after read"},
+		{name: "only the last family fires", withEndTimer: true},
+		{name: "same families on two transforms", secondTransform: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			desc := timerBundleDescriptor(t, test.withEndTimer)
+			msg := &fnpb.Elements{
+				Data:   []*fnpb.Elements_Data{{InstructionId: "inst", TransformId: "source", IsLast: true}},
+				Timers: []*fnpb.Elements_Timers{lastTimer("sink", "flush")},
+			}
+			if test.secondTransform {
+				desc.Transforms["other"] = desc.Transforms["sink"]
+				msg.Timers = append(msg.Timers, lastTimer("other", "flush"), lastTimer("other", "end"))
+			}
+			last := lastTimer("sink", "end")
+			if test.withEndTimer {
+				timer := exec.TimerRecv{
+					Key:     &exec.FullValue{Elm: int64(42)},
+					Windows: window.SingleGlobalWindow,
+					Pane:    typex.NoFiringPane(),
+				}
+				var buf bytes.Buffer
+				enc := exec.MakeElementEncoder(coder.NewT(coder.NewVarInt(), coder.NewGlobalWindow()))
+				if err := enc.Encode(&exec.FullValue{Elm: timer}, &buf); err != nil {
+					t.Fatal(err)
+				}
+				last.Timers = buf.Bytes()
+			}
+			plan, err := exec.UnmarshalPlan(desc, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				client := &fakeChanClient{ch: make(chan *fnpb.Elements)}
+				defer client.Close()
+				ch := makeDataChannel(ctx, "id", client, cancel)
+				mgr := &DataChannelManager{ports: map[string]*DataChannel{desc.GetTimerApiServiceDescriptor().GetUrl(): ch}}
+				data := NewScopedDataManager(mgr, "inst")
+				if test.beforeRead {
+					msg.Timers = append(msg.Timers, last)
+					client.Send(msg)
+					synctest.Wait()
+				}
+				done := make(chan error, 1)
+				go func() { done <- plan.Execute(ctx, "inst", exec.DataContext{Data: data}) }()
+				synctest.Wait()
+				if !test.beforeRead {
+					client.Send(msg)
+					synctest.Wait()
+					select {
+					case err := <-done:
+						t.Fatalf("bundle ended before the last timer family, err = %v", err)
+					default:
+					}
+					client.Send(&fnpb.Elements{Timers: []*fnpb.Elements_Timers{last}})
+					synctest.Wait()
+				}
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("bundle blocked after data and all timer families ended")
+				}
+			})
+		})
+	}
 }
 
 func TestElementChan(t *testing.T) {

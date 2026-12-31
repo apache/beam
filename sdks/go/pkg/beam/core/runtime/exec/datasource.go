@@ -31,7 +31,6 @@ import (
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/util/ioutilx"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/internal/errors"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/log"
-	"golang.org/x/exp/maps"
 )
 
 // DataSource is a Root execution unit.
@@ -116,8 +115,13 @@ func (n *DataSource) StartBundle(ctx context.Context, id string, data DataContex
 // The data and timer callback functions must return an io.EOF if the reader terminates to signal that an additional
 // buffer is desired.
 func (n *DataSource) process(ctx context.Context, data func(bcr *byteCountReader, ptransformID string) error, timer func(bcr *byteCountReader, ptransformID, timerFamilyID string) error) error {
-	// The SID contains this instruction's expected data processing transform (this one).
-	elms, err := n.source.OpenElementChan(ctx, n.SID, maps.Keys(n.OnTimerTransforms))
+	var timerTransforms []string
+	for id, node := range n.OnTimerTransforms {
+		for range len(node.TimerTracker.familyToSpec) {
+			timerTransforms = append(timerTransforms, id)
+		}
+	}
+	elms, err := n.source.OpenElementChan(ctx, n.SID, timerTransforms)
 	if err != nil {
 		return err
 	}
