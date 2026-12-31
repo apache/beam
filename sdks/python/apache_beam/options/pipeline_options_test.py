@@ -27,11 +27,12 @@ import pickle
 import sys
 import unittest
 
-import cloudpickle
 import hamcrest as hc
 import mock
 from parameterized import parameterized
 
+from apache_beam.internal import pickler
+from apache_beam.internal.cloudpickle import cloudpickle
 from apache_beam.options.pipeline_options import AwsOptions
 from apache_beam.options.pipeline_options import BigQueryOptions
 from apache_beam.options.pipeline_options import CrossLanguageOptions
@@ -1134,17 +1135,24 @@ class PipelineOptionsTest(unittest.TestCase):
 
   def test_impersonate_service_account_stripped_on_pickle(self):
     account = 'impersonated@myproject.iam.gserviceaccount.com'
-    options = PipelineOptions([f'--impersonate_service_account={account}'])
+    cli_options = PipelineOptions([f'--impersonate_service_account={account}'])
+    gcp_view = cli_options.view_as(GoogleCloudOptions)
+    kwarg_options = PipelineOptions(impersonate_service_account=account)
 
-    for dumps, loads in ((pickle.dumps, pickle.loads),
-                         (cloudpickle.dumps, cloudpickle.loads)):
-      unpickled = loads(dumps(options))
-      self.assertIsNone(
-          unpickled.view_as(GoogleCloudOptions).impersonate_service_account)
-    # Original options remain intact after serialization.
-    self.assertEqual(
-        options.view_as(GoogleCloudOptions).impersonate_service_account,
-        account)
+    serializers = (
+        (pickle.dumps, pickle.loads),
+        (cloudpickle.dumps, cloudpickle.loads),
+        (pickler.dumps, pickler.loads),
+    )
+    for options in (cli_options, gcp_view, kwarg_options):
+      for dumps, loads in serializers:
+        unpickled = loads(dumps(options))
+        self.assertIsNone(
+            unpickled.view_as(GoogleCloudOptions).impersonate_service_account)
+      # Original options remain intact after serialization.
+      self.assertEqual(
+          options.view_as(GoogleCloudOptions).impersonate_service_account,
+          account)
 
   def test_validation_good_stg_good_temp(self):
     runner = MockRunners.DataflowRunner()

@@ -125,6 +125,7 @@ class _Credentials(object):
   _UNSET = object()
   _credentials: Optional['_ApitoolsCredentialsAdapter'] = None
   _last_cached_credentials: Any = _UNSET
+  _cache_generation = 0
   _credentials_cache: collections.OrderedDict[
       Any, Optional['_ApitoolsCredentialsAdapter']] = collections.OrderedDict()
   _MAX_CACHE_SIZE = 64
@@ -138,6 +139,7 @@ class _Credentials(object):
       cls._credentials = None
       cls._last_cached_credentials = cls._UNSET
       cls._credentials_init = False
+      cls._cache_generation += 1
 
   @classmethod
   def _cache_key(cls, pipeline_options):
@@ -171,10 +173,13 @@ class _Credentials(object):
       if not cls._credentials_init:
         cls._credentials_cache.clear()
         cls._last_cached_credentials = cls._UNSET
+        cls._cache_generation += 1
       elif (not cls._credentials_cache or
             cls._credentials is not cls._last_cached_credentials):
         # Preserve backwards compatibility with callers/tests that inject
         # `_credentials` and set `_credentials_init = True` directly.
+        # Note: forcing `None` after an earlier cached `None` miss requires
+        # calling `_clear_cache()` first.
         return cls._credentials
 
       if (cache_key is not cls._UNCACHEABLE_KEY and
@@ -190,8 +195,28 @@ class _Credentials(object):
       _LOGGER.debug(
           "socket default timeout is %s seconds.", socket.getdefaulttimeout())
 
-      credentials = cls._get_service_credentials(pipeline_options)
-      if cache_key is not cls._UNCACHEABLE_KEY:
+      generation = cls._cache_generation
+      saw_init = cls._credentials_init
+
+    credentials = cls._get_service_credentials(pipeline_options)
+
+    if cache_key is not cls._UNCACHEABLE_KEY:
+      with cls._credentials_lock:
+        # Do not repopulate if the cache was reset or legacy credentials were
+        # directly injected while the fetch was in flight.
+        if cls._cache_generation != generation:
+          return credentials
+        if saw_init and not cls._credentials_init:
+          return credentials
+        if (cls._credentials_init and
+            (not cls._credentials_cache or
+             cls._credentials is not cls._last_cached_credentials)):
+          return cls._credentials
+
+        if cache_key in cls._credentials_cache:
+          cls._credentials_cache.move_to_end(cache_key)
+          return cls._credentials_cache[cache_key]
+
         if len(cls._credentials_cache) >= cls._MAX_CACHE_SIZE:
           cls._credentials_cache.popitem(last=False)
         cls._credentials_cache[cache_key] = credentials

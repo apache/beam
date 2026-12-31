@@ -95,6 +95,16 @@ class SdkWorkerMainTest(unittest.TestCase):
         get_all_options(),
         has_entry('eam:option:m_option:v', 'mock_val'))
 
+    for payload in (
+        '{"beam:option:impersonate_service_account:v1": "sa@proj"}',
+        '{"options": {"impersonate_service_account": "sa@proj"}}',
+    ):
+      loaded = sdk_worker_main._load_pipeline_options(payload)
+      self.assertNotIn('impersonate_service_account', loaded)
+      parsed = sdk_worker_main._parse_pipeline_options(payload)
+      self.assertIsNone(
+          parsed.get_all_options().get('impersonate_service_account'))
+
   def test_runtime_values(self):
     test_runtime_provider = RuntimeValueProvider('test_param', int, None)
     sdk_worker_main.create_harness({

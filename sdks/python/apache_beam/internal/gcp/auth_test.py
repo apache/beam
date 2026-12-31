@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 import logging
+import threading
 import unittest
 
 import mock
@@ -367,6 +368,50 @@ class AuthTest(unittest.TestCase):
     unhashable_opts.view_as(GoogleCloudOptions).gcp_oauth_scopes = [['nested']]
     self.assertIsNone(auth.get_service_credentials(unhashable_opts))
     self.assertEqual(mock_get_creds.call_count, 2)
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_fetch_releases_lock_and_respects_concurrent_clear(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds = mock.MagicMock(name='imp_creds')
+    mock_default.return_value = (base_creds, 'proj')
+
+    default_opts = PipelineOptions()
+    imp_opts = PipelineOptions(['--impersonate_service_account=sa@proj'])
+    cached_default = auth.get_service_credentials(default_opts)
+
+    entered_fetch = threading.Event()
+    release_fetch = threading.Event()
+
+    def slow_impersonate(**unused_kwargs):
+      entered_fetch.set()
+      release_fetch.wait(timeout=5)
+      return imp_creds
+
+    mock_impersonated.side_effect = slow_impersonate
+
+    result_holder = []
+
+    def worker():
+      result_holder.append(auth.get_service_credentials(imp_opts))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    self.assertTrue(entered_fetch.wait(timeout=5))
+
+    # Concurrent cache hit for unrelated key must not block on in-flight fetch.
+    self.assertIs(auth.get_service_credentials(default_opts), cached_default)
+
+    # Clearing the cache while fetch is in flight prevents stale repopulation.
+    auth._Credentials._clear_cache()
+    release_fetch.set()
+    thread.join(timeout=5)
+
+    self.assertEqual(len(result_holder), 1)
+    self.assertIs(result_holder[0].get_google_auth_credentials(), imp_creds)
+    self.assertEqual(len(auth._Credentials._credentials_cache), 0)
+    self.assertFalse(auth._Credentials._credentials_init)
 
 
 if __name__ == '__main__':

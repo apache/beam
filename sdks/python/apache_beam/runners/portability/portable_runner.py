@@ -163,6 +163,8 @@ class JobServiceHandle(object):
     all_options = self.options.get_all_options(
         add_extra_args_fn=add_runner_options,
         retain_unknown_options=self._retain_unknown_options)
+    # Don't pass impersonate_service_account through to remote workers.
+    all_options.pop('impersonate_service_account', None)
 
     return self.encode_pipeline_options(all_options)
 
