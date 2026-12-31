@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.regex.PatternSyntaxException;
 
 public class FileSystemUtils {
 
@@ -49,6 +50,9 @@ public class FileSystemUtils {
         case '?':
           dst.append("[^/]");
           break;
+        case '[':
+          i = appendCharacterClass(dst, src, i - 1, globExp);
+          break;
         case '.':
         case '+':
         case '{':
@@ -62,7 +66,7 @@ public class FileSystemUtils {
           dst.append('\\').append(c);
           break;
         case '\\':
-          i = doubleSlashes(dst, src, i);
+          dst.append("\\\\");
           break;
         default:
           dst.append(c);
@@ -72,17 +76,126 @@ public class FileSystemUtils {
     return dst.toString();
   }
 
-  private static int doubleSlashes(StringBuilder dst, char[] src, int i) {
-    // Emit the next character without special interpretation
-    dst.append('\\');
-    if ((i + 1) < src.length) {
-      dst.append('\\');
-      dst.append(src[i]);
-      i++;
-    } else {
-      // A backslash at the very end is treated like an escaped backslash
-      dst.append('\\');
+  private static int appendCharacterClass(
+      StringBuilder dst, char[] src, int openingBracket, String globExp) {
+    int classStart = openingBracket + 1;
+    boolean negated = classStart < src.length && src[classStart] == '!';
+    if (negated) {
+      classStart++;
     }
-    return i;
+
+    boolean leadingCloseBracket = classStart < src.length && src[classStart] == ']';
+    int closingBracket = findClosingBracket(src, leadingCloseBracket ? classStart + 1 : classStart);
+    if (closingBracket < 0) {
+      throw new PatternSyntaxException(
+          "Invalid character class", globExp, originalIndex(globExp, openingBracket));
+    }
+
+    dst.append("[[^/]&&[");
+    if (negated) {
+      dst.append('^');
+    }
+    char rangeStart = '\0';
+    boolean inRange = false;
+    boolean rangeCompleted = false;
+    for (int i = classStart; i < closingBracket; i++) {
+      char classCharacter = src[i];
+
+      if (inRange) {
+        if (classCharacter < rangeStart) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        rangeStart = '\0';
+        inRange = false;
+        rangeCompleted = true;
+        if (classCharacter == '\\'
+            || classCharacter == '['
+            || classCharacter == ']'
+            || classCharacter == '&'
+            || (classCharacter == '^' && i == classStart)) {
+          dst.append('\\');
+        }
+        dst.append(classCharacter);
+        continue;
+      }
+
+      boolean rangeHyphen =
+          classCharacter == '-' && i > classStart && i < closingBracket - 1 && rangeStart != '\0';
+      if (rangeHyphen) {
+        if (rangeCompleted) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        inRange = true;
+        dst.append('-');
+        continue;
+      }
+
+      if (classCharacter == '-' && i > classStart && i < closingBracket - 1) {
+        if (rangeCompleted) {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+        if (i > classStart && src[i - 1] == '-') {
+          throw new PatternSyntaxException(
+              "Invalid character range", globExp, originalIndex(globExp, i));
+        }
+      }
+
+      rangeCompleted = false;
+      rangeStart =
+          classCharacter == '-' || (classCharacter == '^' && i == classStart)
+              ? '\0'
+              : classCharacter;
+
+      if (classCharacter == '\\'
+          || classCharacter == '['
+          || classCharacter == ']'
+          || classCharacter == '&'
+          || (classCharacter == '^' && i == classStart)
+          || (classCharacter == '-' && !rangeHyphen)) {
+        dst.append('\\');
+      }
+      dst.append(classCharacter);
+    }
+    dst.append("]]");
+    return closingBracket + 1;
+  }
+
+  private static int findClosingBracket(char[] src, int start) {
+    for (int i = start; i < src.length; i++) {
+      if (src[i] == '/') {
+        return -1;
+      }
+      if (src[i] == ']') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static int originalIndex(String globExp, int normalizedIndex) {
+    int originalPosition = 0;
+    int normalizedPosition = 0;
+    while (originalPosition < globExp.length()) {
+      if (globExp.startsWith("**/*", originalPosition)) {
+        if (normalizedPosition == normalizedIndex) {
+          return originalPosition;
+        }
+        if (normalizedPosition + 1 == normalizedIndex) {
+          return originalPosition + 1;
+        }
+        originalPosition += 4;
+        normalizedPosition += 2;
+      } else {
+        if (normalizedPosition == normalizedIndex) {
+          return originalPosition;
+        }
+        originalPosition++;
+        normalizedPosition++;
+      }
+    }
+    return originalPosition;
   }
 }
