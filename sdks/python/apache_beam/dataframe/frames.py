@@ -4729,12 +4729,11 @@ def _liftable_agg(meth, postagg_meth=None):
   else:
     post_agg_name, _ = frame_base.name_and_func(postagg_meth)
 
-  @frame_base.with_docs_from(DataFrameGroupBy, name=agg_name)
-  def wrapper(self, *args, **kwargs):
+  def wrapper(self, **kwargs):
     assert isinstance(self, DeferredGroupBy)
 
     if 'min_count' in kwargs:
-      return _unliftable_agg(meth)(self, *args, **kwargs)
+      return _unliftable_agg(meth)(self, **kwargs)
 
     to_group = self._ungrouped.proxy().index
     # With observed=True a partition emits only the categories it holds, so the
@@ -4782,7 +4781,10 @@ def _liftable_agg(meth, postagg_meth=None):
         preserves_partition_by=partitionings.Arbitrary())
     return frame_base.DeferredFrame.wrap(post_agg)
 
-  return wrapper
+  # args_to_kwargs uses this name to find the arguments of the pandas method.
+  wrapper.__name__ = agg_name
+  return frame_base.with_docs_from(DataFrameGroupBy)(
+      frame_base.args_to_kwargs(DataFrameGroupBy)(wrapper))
 
 
 def _unliftable_agg(meth):
@@ -4810,7 +4812,27 @@ def _unliftable_agg(meth):
               **groupby_kwargs))
 
     grouped_proxy = grouped(self._ungrouped.proxy())
-    proxy = getattr(grouped_proxy, agg_name)(**kwargs)
+    if (agg_name in ('corr', 'cov') and grouped_proxy.ndim == 1 and
+        (args or 'other' in kwargs)):
+      # pandas aligns other with the original index, but self._ungrouped only
+      # has the grouping keys in its index.
+      raise NotImplementedError(
+          f"SeriesGroupBy.{agg_name}(other) is not implemented yet. If both "
+          "Series are columns of the same DataFrame, use "
+          f"df.groupby(...)[[column, other_column]].{agg_name}() instead.")
+
+    if agg_name == 'agg':
+      proxy = _function_agg_proxy(
+          project(self._ungrouped.proxy()),
+          groupby_kwargs,
+          is_categorical_grouping,
+          args,
+          kwargs)
+      proxy.index = grouped_proxy.size().index[:0]
+    else:
+      # Let pandas match args to parameters. corr and cov have different
+      # parameters on a Series and on a DataFrame.
+      proxy = getattr(grouped_proxy, agg_name)(*args, **kwargs)
     if agg_name == 'skew':
       # pandas keeps the integer/bool dtype of an empty input, but the skew of
       # integer/bool data is computed as float64.
@@ -4828,7 +4850,7 @@ def _unliftable_agg(meth):
 
     post_agg = expressions.ComputedExpression(
         agg_name,
-        lambda df: getattr(grouped(df), agg_name)(**kwargs),
+        lambda df: getattr(grouped(df), agg_name)(*args, **kwargs),
         [self._ungrouped],
         proxy=proxy,
         requires_partition_by=(partitionings.Singleton(reason=(
@@ -4869,8 +4891,113 @@ def _proxy_sample(proxy):
     return None
   try:
     return pd.Series([0], name=proxy.name).astype(proxy.dtype)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, NotImplementedError):
+    # pyarrow raises a NotImplementedError, for example for dates and lists.
     return None
+
+def _sample_values(dtype):
+  """Returns an array with one value of the given dtype, or None if there is no
+  obvious value."""
+  if dtype == object:
+    return None
+  if isinstance(dtype, pd.CategoricalDtype):
+    if len(dtype.categories) == 0:
+      return None
+    return pd.Categorical.from_codes([0], dtype=dtype)
+  if isinstance(dtype, pd.IntervalDtype):
+    breaks = pd.Series([0, 1]).astype(dtype.subtype)
+    return pd.arrays.IntervalArray.from_breaks(breaks, closed=dtype.closed)
+  sample = _proxy_sample(pd.Series(dtype=dtype))
+  if sample is not None:
+    return sample.array
+  if isinstance(dtype, pd.ArrowDtype):
+    # Values for dates and decimals, binary data, lists and structs.
+    for value in (0, b'', [], {}):
+      try:
+        return pd.array([value], dtype=dtype)
+      except (TypeError, ValueError, NotImplementedError):
+        pass
+  return None
+
+def _one_row_sample(proxy):
+  """Returns a one row DataFrame or Series with the dtypes and names of the given
+  proxy. The index is a placeholder, except that categorical levels keep their
+  categories."""
+  def sample_values(dtype):
+    values = _sample_values(dtype)
+    if values is not None:
+      return values
+    # Other extension dtypes, such as period, support a missing value.
+    return [''] if dtype == object else pd.array([None], dtype=dtype)
+
+  levels = [proxy.index.get_level_values(i) for i in range(proxy.index.nlevels)]
+  index = pd.MultiIndex.from_arrays([
+      sample_values(level.dtype)
+      if isinstance(level.dtype, pd.CategoricalDtype) else [0]
+      for level in levels
+  ])
+  if proxy.ndim == 1:
+    return pd.Series(sample_values(proxy.dtype), index=index, name=proxy.name)
+  sample = pd.DataFrame(
+      {i: sample_values(dtype)
+       for i, dtype in enumerate(proxy.dtypes)},
+      index=index)
+  sample.columns = proxy.columns
+  return sample
+
+def _function_agg_proxy(
+    ungrouped, groupby_kwargs, is_categorical_grouping, args, kwargs):
+  """Returns the proxy of GroupBy.agg(*args, **kwargs) for a function. pandas
+  doesn't call the function on an empty input, so this gets the dtypes from one
+  row. The index of the result is a placeholder.
+
+  Args:
+      ungrouped: The proxy of the data, with only the group keys in its index.
+      groupby_kwargs: The keyword arguments of the groupby call.
+      is_categorical_grouping: Whether the result can have categories that have no
+        rows.
+      args: The function and its positional arguments.
+      kwargs: The keyword arguments of the function."""
+  def agg(data, **overrides):
+    grouped = data.groupby(
+        level=list(range(data.index.nlevels)), **{
+            **groupby_kwargs, **overrides
+        })
+    return grouped.agg(*args, **kwargs).iloc[:0]
+
+  if callable(kwargs.get('key')):
+    # The key of max and min doesn't change the dtype of the result, and it may
+    # not support the sample value.
+    kwargs = {**kwargs, 'key': lambda _: 0}
+
+  sample = _one_row_sample(ungrouped)
+  try:
+    proxy = agg(sample, observed=True)
+  except Exception:
+    dtypes = [ungrouped.dtype] if ungrouped.ndim == 1 else ungrouped.dtypes
+    columns = [
+        i for i, dtype in enumerate(dtypes) if _sample_values(dtype) is not None
+    ]
+    if len(columns) == len(dtypes):
+      # The arguments are invalid.
+      raise
+    if columns:
+      # Raises an error if the arguments are also invalid for these columns.
+      agg(sample.iloc[:, columns], observed=True)
+    # The function may still support the real values of the other columns.
+    return agg(ungrouped, observed=True)
+
+  if not is_categorical_grouping:
+    return proxy
+  try:
+    # With observed=False, all categories but one have no rows here. That can
+    # change the dtype. For example, the max of integers is then NaN, which only a
+    # float column can hold. GroupBy.max has the same dtype.
+    return agg(sample)
+  except Exception:
+    # The function doesn't support a category without rows. That only matters if
+    # the data has one.
+    return proxy
 
 def _agg_with_no_function(gb, *args, **kwargs):
   """
@@ -4879,7 +5006,7 @@ def _agg_with_no_function(gb, *args, **kwargs):
 
   Args:
       gb: The groupby instance (DeferredGroupBy).
-      *args: Additional positional arguments passed to the aggregation funcs.
+      *args: Ignored, like in pandas.
       **kwargs: A dictionary where each key is the column name to aggregate,
                 the value is a tuple containing the input column name and
                 the aggregation function to apply.
@@ -4899,7 +5026,7 @@ def _agg_with_no_function(gb, *args, **kwargs):
   result_columns, result_frames = [], []
   for col_name, (input_col, agg_fn) in kwargs.items():
     frame = _handle_agg_function(
-      gb[input_col], agg_fn, f"agg_{col_name}", *args
+      gb[input_col], agg_fn, f"agg_{col_name}"
     )
     result_frames.append(frame)
     result_columns.append(col_name)
@@ -4932,8 +5059,25 @@ def _handle_agg_function(gb, agg_func, agg_name, *args, **kwargs):
   Raises:
       NotImplementedError: If the aggregation function type is unsupported.
   """
-  if _is_associative(agg_func):
-    return _liftable_agg(agg_func)(gb, *args, **kwargs)
+  # Before NumPy 1.25 the names of np.max and np.min are amax and amin.
+  method = 'max' if agg_func is np.max else (
+      'min' if agg_func is np.min else agg_func)
+
+  is_method = (
+      _is_associative(method) or _is_liftable_with_sum(method) or
+      _is_unliftable(method))
+  never_replaced = callable(agg_func) and agg_func in (
+      all, any, np.cov, np.quantile, np.size)
+  if callable(agg_func) and is_method and (args or kwargs or never_replaced):
+    # Like pandas, replace a NumPy or builtin function with the GroupBy method of
+    # the same name only if there are no arguments. The two can have different
+    # parameters. For example, np.std starts with axis and GroupBy.std with ddof.
+    # pandas never replaces the functions in never_replaced. For example, any
+    # doesn't skip null values, but GroupBy.any does.
+    return _unliftable_agg('agg')(gb, agg_func, *args, **kwargs)
+
+  if _is_associative(method):
+    return _liftable_agg(method)(gb, *args, **kwargs)
   elif _is_liftable_with_sum(agg_func):
     return _liftable_agg(agg_func, postagg_meth='sum')(gb, *args, **kwargs)
   elif _is_unliftable(agg_func):

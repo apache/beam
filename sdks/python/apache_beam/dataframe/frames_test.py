@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import re
 import sys
 import unittest
@@ -1934,6 +1935,9 @@ class DeferredFrameTest(_AbstractFrameTest):
 # https://github.com/pandas-dev/pandas/issues/40139
 ALL_GROUPING_AGGREGATIONS = sorted(
     set(frames.ALL_AGGREGATIONS) - set(('kurt', 'kurtosis')))
+# corr, cov on a grouped Series require an other argument
+ALL_SERIES_GROUPING_AGGREGATIONS = sorted(
+    set(ALL_GROUPING_AGGREGATIONS) - set(('corr', 'cov')))
 AGGREGATIONS_WHERE_NUMERIC_ONLY_DEFAULTS_TO_TRUE_IN_PANDAS_1 = set(
     frames.ALL_AGGREGATIONS) - set((
         'nunique',
@@ -2034,14 +2038,9 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda df: df.groupby(['second', 'A']).sum(), df)
 
-  @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
+  @parameterized.expand(ALL_SERIES_GROUPING_AGGREGATIONS)
   def test_groupby_project_series(self, agg_type):
     df = GROUPBY_DF
-
-    if agg_type in ('corr', 'cov'):
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20895: "
-          "SeriesGroupBy.{corr, cov} do not raise the expected error.")
 
     kwargs = numeric_only_kwargs_for_pandas_2(agg_type)
     self._run_test(
@@ -2220,6 +2219,328 @@ class GroupByTest(_AbstractFrameTest):
 
     self._run_test(lambda df: df.groupby('group').sum(min_count=2), df)
 
+  # All of these give a different result if the arguments are ignored. For max,
+  # min, prod and sum the second argument is min_count, and only one of the
+  # groups has 45 values.
+  @parameterized.expand([
+      ('describe', [.9]),
+      ('max', False, 45),
+      ('min', False, 45),
+      ('nunique', False),
+      ('prod', False, 45),
+      ('quantile', .9),
+      ('sem', 0),
+      ('std', 0),
+      ('sum', False, 45),
+      ('var', 0),
+  ])
+  def test_groupby_positional_args(self, agg_type, *args):
+    self._run_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(*args),
+        GROUPBY_DF)
+    self._run_test(
+        lambda df: getattr(df.groupby('group')[['foo', 'bar']], agg_type)
+        (*args),
+        GROUPBY_DF)
+    self._run_test(
+        lambda df: df.groupby('group').foo.agg(agg_type, *args), GROUPBY_DF)
+    self._run_test(
+        lambda df: getattr(df.foo.groupby(df.group), agg_type)(*args),
+        GROUPBY_DF)
+
+  def test_groupby_agg_numpy_positional_args(self):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2],
+        'bar': [1, 2, 3, 5],
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    # The first argument of these is axis. It must not be used as skipna.
+    self._run_test(lambda df: df.groupby('group').foo.agg(np.any, 0), df)
+    self._run_test(lambda df: df.groupby('group').foo.agg(np.size, 0), df)
+
+    self._run_test(lambda df: df.groupby('group').bar.agg(np.quantile, .9), df)
+
+  # pandas passes the arguments to the function, not to the GroupBy method of the
+  # same name, which can have different parameters.
+  @parameterized.expand([
+      ('max_axis', np.max, [0]),
+      ('median_axis_out', np.median, [0, None]),
+      ('quantile_axis', np.quantile, [.9, 0]),
+      ('std_axis', np.std, [0]),
+      ('std_axis_none', np.std, [None]),
+      ('std_ddof', np.std, [0, None, None, 1]),
+      ('std_ddof_keyword', np.std, [], {
+          'ddof': 0
+      }),
+      ('sum_axis_keyword', np.sum, [], {
+          'axis': 0
+      }),
+      ('var_axis_none', np.var, [None]),
+  ])
+  def test_groupby_agg_function_args(self, _, func, args, kwargs=None):
+    kwargs = kwargs or {}
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2, 4],
+        'bar': [1, 2, 3, 5, 9],
+        'group': ['a', 'a', 'b', 'b', 'b'],
+        'other_group': ['x', 'x', 'y', 'y', 'y'],
+    })
+    self._run_test(
+        lambda df: df.groupby('group').bar.agg(func, *args, **kwargs), df)
+    self._run_test(
+        lambda df: df.groupby(['group', 'other_group']).bar.agg(
+            func, *args, **kwargs),
+        df)
+    self._run_test(
+        lambda df: df.bar.groupby(df.group).agg(func, *args, **kwargs), df)
+
+    df['group'] = pd.Categorical(df['group'], categories=['a', 'b', 'c'])
+    self._run_test(
+        lambda df: df.groupby('group', observed=True).bar.agg(
+            func, *args, **kwargs),
+        df)
+
+  @parameterized.expand([
+      ('builtin_sum', sum, 10),
+      ('numpy_std', np.std, 0),
+      ('quantile', 'quantile', .9),
+  ])
+  def test_groupby_named_agg_ignores_positional_args(self, _, func, arg):
+    df = pd.DataFrame({'bar': [1, 2, 3, 5], 'group': ['a', 'a', 'b', 'b']})
+    self._run_test(
+        lambda df: df.groupby('group').agg(None, arg, x=('bar', func)), df)
+
+  # pandas replaces np.max and np.min with the GroupBy method, but not the others.
+  @parameterized.expand([
+      ('builtin_all', all),
+      ('builtin_any', any),
+      ('max', np.max),
+      ('min', np.min),
+      ('size', np.size),
+  ])
+  def test_groupby_agg_function_no_args(self, _, func):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2],
+        'bar': [1, 2, 3, 5],
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    self._run_test(lambda df: df.groupby('group').foo.agg(func), df)
+    self._run_test(lambda df: df.groupby('group').agg(func), df)
+    self._run_test(lambda df: df.groupby('group').agg(x=('foo', func)), df)
+
+    df['group'] = pd.Categorical(df['group'], categories=['a', 'b', 'c'])
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).foo.agg(func),
+        df,
+        nonparallel=True)
+
+  def test_groupby_agg_function_key(self):
+    # These keys don't support every value, for example 0 or an empty string.
+    df = pd.DataFrame({
+        'int': [1, 2, 3, 5],
+        'object': ['a-2', 'b-1', 'c-3', 'd-4'],
+        'string': pd.array(['a-2', 'b-1', 'c-3', 'd-4'], dtype='string'),
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    self._run_test(
+        lambda df: df.groupby('group').int.agg(max, key=lambda x: 1 / x), df)
+    for column in ('object', 'string'):
+      self._run_test(
+          lambda df: df.groupby('group')[column].agg(
+              min, key=lambda s: s.split('-')[1]),
+          df)
+
+  def test_groupby_agg_builtin_sum_start(self):
+    # The second argument of sum is start, not axis. pandas supports this only
+    # for a single key.
+    df = pd.DataFrame({'bar': [1, 2, 3, 5], 'group': ['a', 'a', 'b', 'b']})
+    self._run_test(lambda df: df.groupby('group').bar.agg(sum, 10), df)
+
+  def test_groupby_agg_function_args_dataframe(self):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2, 4],
+        'bar': [1, 2, 3, 5, 9],
+        'str': ['v', 'w', 'x', 'y', 'z'],
+        'group': ['a', 'a', 'b', 'b', 'b'],
+    })
+    self._run_test(
+        lambda df: df.groupby('group')[['foo', 'bar']].agg(np.std, 0), df)
+    # pandas calls the function with all columns of a group, which can change the
+    # dtype of the result.
+    self._run_test(
+        lambda df: df.groupby('group')[['foo', 'bar']].agg(np.max, 0), df)
+    self._run_test(lambda df: df.groupby('group').agg(np.any, 0), df)
+    self._run_test(lambda df: df.groupby('group').agg(np.size, 0), df)
+    # The argument is axis. It must not be used as numeric_only, which would drop
+    # the column of strings.
+    self._run_error_test(
+        lambda df: df.groupby('group').agg(np.median, -1),
+        df,
+        construction_time=False)
+
+  @parameterized.expand([
+      ('builtin_max_key', max, [], {
+          'key': abs
+      }),
+      ('quantile_axis', np.quantile, [.9, 0]),
+      ('std_axis', np.std, [0]),
+  ])
+  def test_groupby_agg_function_args_categorical(
+      self, _, func, args, kwargs=None):
+    # max and np.quantile don't support an empty group, but all categories have
+    # rows here.
+    kwargs = kwargs or {}
+    df = pd.DataFrame({
+        'bar': [1, 2, 3, 5],
+        'group': pd.Categorical(['a', 'a', 'b', 'c']),
+    })
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(
+            func, *args, **kwargs),
+        df,
+        nonparallel=True)
+
+  def test_groupby_agg_function_args_categorical_unobserved(self):
+    df = pd.DataFrame({
+        'bar': [1, 2, 3, 5],
+        'group': pd.Categorical(['a', 'a', 'b', 'b'],
+                                categories=['a', 'b', 'c']),
+    })
+    # The result for c is NaN, so the proxy must be a float.
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(np.max, 0),
+        df,
+        nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(np.std, 0),
+        df,
+        nonparallel=True)
+
+    df['key'] = [1, 2, 1, 1]
+    self._run_test(
+        lambda df: df.groupby(['group', 'key'], observed=False).bar.agg(
+            np.max, 0),
+        df,
+        nonparallel=True)
+
+    # If all categories have rows the result has integers. The proxy is still a
+    # float, like the proxy of max().
+    df['group'] = df['group'].cat.remove_unused_categories()
+    self._run_test(
+        lambda df: df.groupby('group', observed=False).bar.agg(np.max, 0),
+        df,
+        nonparallel=True,
+        lenient_dtype_check=True)
+
+  @parameterized.expand([
+      ('datetime', pd.date_range('2020-01-01', periods=3)),
+      ('datetime_tz', pd.date_range('2020-01-01', periods=3, tz='UTC')),
+      ('interval', pd.interval_range(0, 3)),
+      (
+          'interval_tz',
+          pd.interval_range(pd.Timestamp('2020-01-01', tz='UTC'), periods=3)),
+      ('period', pd.period_range('2020-01-01', periods=3, freq='D')),
+  ])
+  def test_groupby_agg_function_args_dtypes(self, _, values):
+    df = pd.DataFrame({
+        'bar': [1, 2, 3],
+        'group': ['a', 'a', 'b'],
+        'values': values,
+    })
+    self._run_test(lambda df: df.groupby('values').bar.agg(np.std, 0), df)
+    self._run_test(lambda df: df.groupby('group')['values'].agg(np.max, 0), df)
+    self._run_test(lambda df: df.groupby('group')['values'].agg(np.size, 0), df)
+
+  def test_groupby_agg_function_args_arrow(self):
+    pa = pytest.importorskip('pyarrow')
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3)]
+    df = pd.DataFrame({
+        'date': pd.array(dates, dtype=pd.ArrowDtype(pa.date32())),
+        'group': ['a', 'a', 'b'],
+    })
+    self._run_test(lambda df: df.groupby('group').date.agg(np.max, 0), df)
+
+    # pandas can't store the bool in a column of dates.
+    df['bar'] = [1, 2, 3]
+    for func in (all, any):
+      self._run_error_test(lambda df: df.groupby('group').date.agg(func), df)
+      self._run_error_test(lambda df: df.groupby('group').agg(func), df)
+
+  @parameterized.expand([
+      ('any_axis', np.any, [1]),
+      ('builtin_all', all, [0]),
+      ('cov_no_args', np.cov, []),
+      ('quantile_no_args', np.quantile, []),
+      ('size_axis', np.size, [1]),
+      ('sum_min_count', np.sum, [], {
+          'min_count': 2
+      }),
+  ])
+  def test_groupby_agg_function_invalid_args(self, _, func, args, kwargs=None):
+    kwargs = kwargs or {}
+    self._run_error_test(
+        lambda df: df.groupby('group').foo.agg(func, *args, **kwargs),
+        GROUPBY_DF)
+
+  @parameterized.expand([
+      ('builtin_all', all, [0]),
+      ('quantile_no_args', np.quantile, []),
+      ('sum_min_count', np.sum, [], {
+          'min_count': 2
+      }),
+  ])
+  def test_groupby_agg_function_invalid_args_dtypes(
+      self, _, func, args, kwargs=None):
+    # The error is raised at construction even if there is also a column of
+    # strings, which has no obvious sample value.
+    kwargs = kwargs or {}
+    self._run_error_test(
+        lambda df: df.groupby('group').agg(func, *args, **kwargs), GROUPBY_DF)
+
+    df = pd.DataFrame({
+        'interval': pd.interval_range(0, 3),
+        'group': ['a', 'a', 'b'],
+    })
+    self._run_error_test(
+        lambda df: df.groupby('group').interval.agg(func, *args, **kwargs), df)
+
+  @parameterized.expand(['all', 'any'])
+  def test_groupby_positional_skipna(self, agg_type):
+    df = pd.DataFrame({
+        'foo': [np.nan, 0, 1, 2],
+        'group': ['a', 'a', 'b', 'b'],
+    })
+    self._run_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(False), df)
+    self._run_test(lambda df: df.groupby('group').foo.agg(agg_type, False), df)
+
+  def test_groupby_invalid_positional_args(self):
+    # The messages are different in pandas.
+    grouped = _get_deferred_args(GROUPBY_DF)[0].groupby('group').foo
+    with self.assertRaisesRegex(TypeError, 'count'):
+      grouped.count(True)
+    with self.assertRaisesRegex(TypeError, 'size'):
+      grouped.size(1)
+    with self.assertRaisesRegex(TypeError, 'numeric_only'):
+      grouped.sum(False, numeric_only=True)
+    with self.assertRaisesRegex(TypeError, 'count'):
+      grouped.agg('count', True)
+    with self.assertRaisesRegex(TypeError, 'size'):
+      grouped.agg('size', 1)
+
+  def test_groupby_positional_numeric_only(self):
+    # GROUPBY_DF also has a column of strings.
+    self._run_test(
+        lambda df: df.groupby('group').sum(True), GROUPBY_DF, check_proxy=False)
+    self._run_test(
+        lambda df: df.groupby('group').corr('pearson', 45, True),
+        GROUPBY_DF,
+        check_proxy=False)
+    self._run_test(
+        lambda df: df.groupby('group').cov(45, 0, True),
+        GROUPBY_DF,
+        check_proxy=False)
+
   def test_groupby_describe_multiple_keys(self):
     df = pd.DataFrame({
         'foo': [1, 2, 3, 4, 5, 6, 7, 9],
@@ -2262,18 +2583,43 @@ class GroupByTest(_AbstractFrameTest):
     self._run_test(
         lambda df: agg(df, df.foo % 3), GROUPBY_DF, check_proxy=False)
 
-  @parameterized.expand(ALL_GROUPING_AGGREGATIONS)
+  @parameterized.expand(ALL_SERIES_GROUPING_AGGREGATIONS)
   def test_series_groupby_series(self, agg_type):
-    if agg_type in ('corr', 'cov'):
-      self.skipTest(
-          "https://github.com/apache/beam/issues/20895: "
-          "SeriesGroupBy.{corr, cov} do not raise the expected error.")
     self._run_test(
         lambda df: df[df.foo < 40].bar.groupby(df.group).agg(agg_type),
         GROUPBY_DF)
     self._run_test(
         lambda df: df[df.foo < 40].bar.groupby(df.foo % 3).agg(agg_type),
         GROUPBY_DF)
+
+  @parameterized.expand(['corr', 'cov'])
+  def test_series_groupby_corr_cov(self, agg_type):
+    # Without other, Beam raises the same error as pandas.
+    self._run_error_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(), GROUPBY_DF)
+    self._run_error_test(
+        lambda df: getattr(df.foo.groupby(df.group), agg_type)(), GROUPBY_DF)
+    self._run_error_test(
+        lambda df: df.groupby('group').foo.agg(agg_type), GROUPBY_DF)
+    self._run_error_test(
+        lambda df: getattr(df.groupby('group').foo, agg_type)(min_periods=1),
+        GROUPBY_DF)
+
+    # With other, Beam says that it isn't supported, also when other isn't
+    # deferred.
+    df = _get_deferred_args(GROUPBY_DF)[0]
+    grouped = df.groupby('group').foo
+    for other in (df.bar, GROUPBY_DF.bar):
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(df.foo.groupby(df.group), agg_type)(other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(grouped, agg_type)(other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        getattr(grouped, agg_type)(other=other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        grouped.agg(agg_type, other)
+      with self.assertRaisesRegex(NotImplementedError, agg_type):
+        grouped.agg(agg_type, other=other)
 
   def test_groupby_series_apply(self):
     df = GROUPBY_DF
