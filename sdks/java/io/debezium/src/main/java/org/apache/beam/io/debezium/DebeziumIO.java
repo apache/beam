@@ -151,6 +151,8 @@ public class DebeziumIO {
 
     abstract @Nullable Boolean getSchemaChangeEvents();
 
+    abstract @Nullable Boolean getHeartbeatEvents();
+
     abstract @Nullable Coder<T> getCoder();
 
     abstract Builder<T> toBuilder();
@@ -176,6 +178,8 @@ public class DebeziumIO {
       abstract Builder<T> setFullMetadata(Boolean fullMetadata);
 
       abstract Builder<T> setSchemaChangeEvents(Boolean schemaChangeEvents);
+
+      abstract Builder<T> setHeartbeatEvents(Boolean heartbeatEvents);
 
       abstract Read<T> build();
     }
@@ -352,27 +356,59 @@ public class DebeziumIO {
     }
 
     /**
-     * Returns the format function to use, taking {@link #withFullMetadata(boolean)} and {@link
-     * #withSchemaChangeEvents(boolean)} into account.
+     * Maps heartbeat events to their own payload ({@code ts_ms}) when reading as JSON. Otherwise,
+     * the pipeline fails on the first one, since heartbeat events have no {@code source}.
+     *
+     * <p>This only changes how heartbeat events are mapped to JSON; it doesn't make the connector
+     * emit them. Debezium only emits them when the connector has {@code heartbeat.interval.ms}
+     * greater than 0.
+     *
+     * <p>The connector restarts, and the interval with it, each time a poll returns no records or
+     * the {@link #withPollingTimeout(Long)} is reached, so a longer interval never elapses. For an
+     * idle database, set it to a few milliseconds, such as {@code 10}. For a busy one, the polling
+     * timeout can be raised instead.
+     *
+     * <p>Only applies to {@link DebeziumIO#readAsJson()} / {@link
+     * SourceRecordJson.SourceRecordJsonMapper}; combining it with a custom {@link
+     * #withFormatFunction(SourceRecordMapper)} fails with an {@link IllegalArgumentException} when
+     * the transform is expanded. Default false.
+     *
+     * @param heartbeatEvents Whether to map heartbeat events to their own payload.
+     * @return PTransform {@link #read}
+     */
+    public Read<T> withHeartbeatEvents(boolean heartbeatEvents) {
+      return toBuilder().setHeartbeatEvents(heartbeatEvents).build();
+    }
+
+    /**
+     * Returns the format function to use, taking {@link #withFullMetadata(boolean)}, {@link
+     * #withSchemaChangeEvents(boolean)} and {@link #withHeartbeatEvents(boolean)} into account.
      *
      * <p>For a {@link SourceRecordJson.SourceRecordJsonMapper}, a flag that isn't set on this
      * {@code Read} keeps the mapper's own value, so {@code withFormatFunction(new
      * SourceRecordJsonMapper(true)).withSchemaChangeEvents(true)} keeps the full metadata. A flag
      * set on this {@code Read} takes precedence over the mapper's value.
      *
-     * @throws IllegalArgumentException if full metadata or schema change events are requested but
-     *     the format function is not a {@link SourceRecordJson.SourceRecordJsonMapper}.
+     * @throws IllegalArgumentException if full metadata, schema change events or heartbeat events
+     *     are requested but the format function is not a {@link
+     *     SourceRecordJson.SourceRecordJsonMapper}.
      */
     SourceRecordMapper<T> resolveFormatFunction() {
       SourceRecordMapper<T> formatFunction = getFormatFunction();
       @Nullable Boolean fullMetadataFlag = getFullMetadata();
       @Nullable Boolean schemaChangeEventsFlag = getSchemaChangeEvents();
+      @Nullable Boolean heartbeatEventsFlag = getHeartbeatEvents();
       if (!(formatFunction instanceof SourceRecordJson.SourceRecordJsonMapper)) {
         boolean fullMetadata = Boolean.TRUE.equals(fullMetadataFlag);
         boolean schemaChangeEvent = Boolean.TRUE.equals(schemaChangeEventsFlag);
-        if (fullMetadata || schemaChangeEvent) {
+        boolean heartbeatEvent = Boolean.TRUE.equals(heartbeatEventsFlag);
+        if (fullMetadata || schemaChangeEvent || heartbeatEvent) {
           throw new IllegalArgumentException(
-              (fullMetadata ? "withFullMetadata(true)" : "withSchemaChangeEvents(true)")
+              (fullMetadata
+                      ? "withFullMetadata(true)"
+                      : schemaChangeEvent
+                          ? "withSchemaChangeEvents(true)"
+                          : "withHeartbeatEvents(true)")
                   + " only applies to readAsJson() / SourceRecordJsonMapper");
         }
         return formatFunction;
@@ -385,14 +421,18 @@ public class DebeziumIO {
           schemaChangeEventsFlag != null
               ? schemaChangeEventsFlag
               : currentMapper.isSchemaChangeEvents();
+      boolean heartbeatEvents =
+          heartbeatEventsFlag != null ? heartbeatEventsFlag : currentMapper.isHeartbeatEvents();
       if (fullMetadata == currentMapper.isFullMetadata()
-          && schemaChangeEvents == currentMapper.isSchemaChangeEvents()) {
+          && schemaChangeEvents == currentMapper.isSchemaChangeEvents()
+          && heartbeatEvents == currentMapper.isHeartbeatEvents()) {
         return formatFunction;
       }
       @SuppressWarnings("unchecked")
       SourceRecordMapper<T> jsonMapper =
           (SourceRecordMapper<T>)
-              new SourceRecordJson.SourceRecordJsonMapper(fullMetadata, schemaChangeEvents);
+              new SourceRecordJson.SourceRecordJsonMapper(
+                  fullMetadata, schemaChangeEvents, heartbeatEvents);
       return jsonMapper;
     }
 

@@ -83,6 +83,7 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
       private @Nullable String offsetStoragePath;
       private @Nullable Boolean fullMetadata;
       private @Nullable Boolean schemaChangeEvents;
+      private @Nullable Boolean heartbeatEvents;
 
       public void setConnectionProperties(@Nullable List<String> connectionProperties) {
         this.connectionProperties = connectionProperties;
@@ -110,6 +111,10 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
 
       public void setSchemaChangeEvents(@Nullable Boolean schemaChangeEvents) {
         this.schemaChangeEvents = schemaChangeEvents;
+      }
+
+      public void setHeartbeatEvents(@Nullable Boolean heartbeatEvents) {
+        this.heartbeatEvents = heartbeatEvents;
       }
     }
 
@@ -177,6 +182,10 @@ public class DebeziumTransformRegistrar implements ExternalTransformRegistrar {
 
       if (Boolean.TRUE.equals(configuration.schemaChangeEvents)) {
         readTransform = readTransform.withSchemaChangeEvents(true);
+      }
+
+      if (Boolean.TRUE.equals(configuration.heartbeatEvents)) {
+        readTransform = readTransform.withHeartbeatEvents(true);
       }
 
       return readTransform;

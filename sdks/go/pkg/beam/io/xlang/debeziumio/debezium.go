@@ -87,6 +87,7 @@ type readFromDebeziumSchema struct {
 	OffsetStoragePath    *string
 	FullMetadata         *bool
 	SchemaChangeEvents   *bool
+	HeartbeatEvents      *bool
 }
 
 type debeziumConfig struct {
@@ -233,6 +234,24 @@ func SchemaChangeEvents() readOption {
 	return func(cfg *debeziumConfig) {
 		b := true
 		cfg.readSchema.SchemaChangeEvents = &b
+	}
+}
+
+// HeartbeatEvents maps the heartbeat records that the connector emits when
+// heartbeat.interval.ms is greater than 0 to ts_ms. Otherwise, the pipeline
+// fails on the first one. The connector restarts, and the interval with it,
+// each time a poll returns no records or after about a second of polling, so
+// set the interval to a few milliseconds, such as 10.
+//
+// Example:
+//
+//	debeziumio.Read(s, username, password, host, port, debeziumio.PostgreSQL,
+//	                reflectx.String, debeziumio.HeartbeatEvents(),
+//	                debeziumio.ConnectionProperties([]string{"heartbeat.interval.ms=10"}))
+func HeartbeatEvents() readOption {
+	return func(cfg *debeziumConfig) {
+		b := true
+		cfg.readSchema.HeartbeatEvents = &b
 	}
 }
 

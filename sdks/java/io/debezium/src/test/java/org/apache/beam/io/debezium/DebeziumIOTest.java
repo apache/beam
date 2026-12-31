@@ -413,6 +413,96 @@ public class DebeziumIOTest implements Serializable {
   }
 
   @Test
+  public void testReadAsJsonWithHeartbeatEvents() throws Exception {
+    SourceRecord record = SourceRecordJsonTest.buildHeartbeatRecord();
+    SourceRecordMapper<String> fn =
+        DebeziumIO.readAsJson().withHeartbeatEvents(true).resolveFormatFunction();
+    assertEquals(
+        new SourceRecordJson(record, false, false, true).toJson(), fn.mapSourceRecord(record));
+  }
+
+  @Test
+  public void testReadAsJsonWithoutHeartbeatEvents() {
+    DebeziumIO.Read<String> read = DebeziumIO.readAsJson().withHeartbeatEvents(false);
+    assertSame(read.getFormatFunction(), read.resolveFormatFunction());
+  }
+
+  @Test
+  public void testHeartbeatEventsWithCustomFormatFunctionThrows() {
+    DebeziumIO.Read<String> read =
+        DebeziumIO.<String>read()
+            .withFormatFunction(sourceRecord -> sourceRecord.toString())
+            .withHeartbeatEvents(true);
+    IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, read::resolveFormatFunction);
+    assertEquals(
+        "withHeartbeatEvents(true) only applies to readAsJson() / SourceRecordJsonMapper",
+        e.getMessage());
+  }
+
+  @Test
+  public void testHeartbeatEventsKeepsFlagsOfFormatFunction() throws Exception {
+    SourceRecord record = SourceRecordJsonTest.buildSchemaChangeRecord();
+    SourceRecordMapper<String> fn =
+        DebeziumIO.<String>read()
+            .withFormatFunction(new SourceRecordJson.SourceRecordJsonMapper(true, true))
+            .withHeartbeatEvents(true)
+            .resolveFormatFunction();
+    assertEquals(new SourceRecordJson(record, true, true).toJson(), fn.mapSourceRecord(record));
+  }
+
+  @Test
+  public void testSchemaChangeEventsKeepsHeartbeatEventsOfFormatFunction() throws Exception {
+    SourceRecord record = SourceRecordJsonTest.buildHeartbeatRecord();
+    SourceRecordMapper<String> fn =
+        DebeziumIO.<String>read()
+            .withFormatFunction(new SourceRecordJson.SourceRecordJsonMapper(false, false, true))
+            .withSchemaChangeEvents(true)
+            .resolveFormatFunction();
+    assertEquals(
+        new SourceRecordJson(record, false, true, true).toJson(), fn.mapSourceRecord(record));
+  }
+
+  @Test
+  public void testReadHeartbeatEventsFlagOverridesFormatFunction() {
+    SourceRecord record = SourceRecordJsonTest.buildHeartbeatRecord();
+    SourceRecordMapper<String> fn =
+        DebeziumIO.<String>read()
+            .withFormatFunction(new SourceRecordJson.SourceRecordJsonMapper(true, true, true))
+            .withHeartbeatEvents(false)
+            .resolveFormatFunction();
+    assertThrows(IllegalArgumentException.class, () -> fn.mapSourceRecord(record));
+  }
+
+  @Test
+  public void testReadHeartbeatEventsFlagMatchingFormatFunctionIsUnchanged() {
+    DebeziumIO.Read<String> read =
+        DebeziumIO.<String>read()
+            .withFormatFunction(new SourceRecordJson.SourceRecordJsonMapper(true, true, true))
+            .withHeartbeatEvents(true);
+    assertSame(read.getFormatFunction(), read.resolveFormatFunction());
+  }
+
+  @Test
+  public void testBuildExternalWithHeartbeatEvents() throws Exception {
+    DebeziumTransformRegistrar.ReadBuilder.Configuration config =
+        new DebeziumTransformRegistrar.ReadBuilder.Configuration();
+    config.setUsername("user");
+    config.setPassword("pass");
+    config.setHost("localhost");
+    config.setPort("3306");
+    config.setConnectorClass("MySQL");
+    config.setHeartbeatEvents(true);
+    DebeziumIO.Read<String> read =
+        (DebeziumIO.Read<String>)
+            new DebeziumTransformRegistrar.ReadBuilder().buildExternal(config);
+    SourceRecord record = SourceRecordJsonTest.buildHeartbeatRecord();
+    assertEquals(
+        new SourceRecordJson(record, false, false, true).toJson(),
+        read.resolveFormatFunction().mapSourceRecord(record));
+  }
+
+  @Test
   public void testBuildExternalThrowsOnMalformedStartOffsetEntry() {
     DebeziumTransformRegistrar.ReadBuilder.Configuration config =
         new DebeziumTransformRegistrar.ReadBuilder.Configuration();

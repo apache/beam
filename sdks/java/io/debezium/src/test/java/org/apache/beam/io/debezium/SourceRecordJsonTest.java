@@ -413,6 +413,46 @@ public class SourceRecordJsonTest implements Serializable {
     }
   }
 
+  @Test
+  public void testHeartbeatEvent() throws Exception {
+    SourceRecord record = buildHeartbeatRecord();
+
+    String expectedJson = "{\"ts_ms\":1798721825563}";
+
+    assertEquals(expectedJson, new SourceRecordJson(record, false, false, true).toJson());
+    assertEquals(expectedJson, new SourceRecordJson(record, true, true, true).toJson());
+    assertEquals(
+        expectedJson,
+        new SourceRecordJson.SourceRecordJsonMapper(false, false, true).mapSourceRecord(record));
+  }
+
+  @Test
+  public void testHeartbeatEventDisabledThrows() {
+    SourceRecord record = buildHeartbeatRecord();
+
+    assertThrows(IllegalArgumentException.class, () -> new SourceRecordJson(record));
+    assertThrows(
+        IllegalArgumentException.class, () -> new SourceRecordJson(record, true, true, false));
+  }
+
+  @Test
+  public void testDataChangeEventUnchangedWithHeartbeatEvents() {
+    SourceRecord record = buildEnvelopeRecord(postgresSource(), "u");
+
+    assertEquals(
+        new SourceRecordJson(record).toJson(),
+        new SourceRecordJson(record, false, false, true).toJson());
+  }
+
+  @Test
+  public void testSchemaChangeEventUnchangedWithHeartbeatEvents() {
+    SourceRecord record = buildSchemaChangeRecord();
+
+    assertEquals(
+        new SourceRecordJson(record, false, true).toJson(),
+        new SourceRecordJson(record, false, true, true).toJson());
+  }
+
   private static JsonObject parse(String json) {
     return JsonParser.parseString(json).getAsJsonObject();
   }
@@ -514,6 +554,15 @@ public class SourceRecordJsonTest implements Serializable {
             .put("schemaName", schemaName)
             .put("ddl", ddl)
             .put("tableChanges", tableChanges);
+    return new SourceRecord(null, null, null, keySchema, key, valueSchema, value);
+  }
+
+  /** A heartbeat event, with Debezium's own key and value schemas. */
+  static SourceRecord buildHeartbeatRecord() {
+    Schema keySchema = SchemaFactory.get().heartbeatKeySchema(SchemaNameAdjuster.NO_OP);
+    Schema valueSchema = SchemaFactory.get().heartbeatValueSchema(SchemaNameAdjuster.NO_OP);
+    Struct key = new Struct(keySchema).put("serverName", "dbserver1");
+    Struct value = new Struct(valueSchema).put("ts_ms", 1798721825563L);
     return new SourceRecord(null, null, null, keySchema, key, valueSchema, value);
   }
 
