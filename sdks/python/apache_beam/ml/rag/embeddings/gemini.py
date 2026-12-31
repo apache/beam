@@ -94,8 +94,9 @@ class GeminiTextEmbeddings(EmbeddingsManager):
         (Vertex AI only; cannot be set with explicit ``api_key`` or
         ``api_key_secret``).
       min_batch_size: Minimum number of items per batch.
-      max_batch_size: Maximum number of items per batch (defaults to 20, or
-        ``min_batch_size`` if larger).
+      max_batch_size: Maximum number of items per batch (defaults to 20, or 1
+        for explicit Vertex AI single-content models, or ``min_batch_size`` if
+        larger).
       env_vars: Environment variables applied before creating the client.
       rate_limiter: Optional Beam ``RateLimiter`` instance.
       num_retries: Maximum retry attempts on transient 408/429/5xx or HTTP
