@@ -58,6 +58,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
+import weakref
 from collections import defaultdict
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -240,6 +241,11 @@ class Pipeline(HasDisplayData):
         self._options.view_as(DebugOptions).experiments = experiments
 
     self.local_tempdir = tempfile.mkdtemp(prefix='beam-pipeline-temp')
+    # Pipelines that are built but never run (e.g. only converted with
+    # to_runner_api()) would otherwise leak this directory, which can hold
+    # large staged artifacts such as expansion service jars.
+    self._local_tempdir_cleanup = weakref.finalize(
+        self, shutil.rmtree, self.local_tempdir, ignore_errors=True)
 
     # Default runner to be used.
     self.runner = runner
@@ -631,7 +637,7 @@ class Pipeline(HasDisplayData):
       return self.runner.run_pipeline(self, self._options)
     finally:
       if not is_in_ipython():
-        shutil.rmtree(self.local_tempdir, ignore_errors=True)
+        self._local_tempdir_cleanup()
       # else interactive beam handles the cleanup.
 
   def __enter__(self) -> 'Pipeline':
