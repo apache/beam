@@ -21,6 +21,8 @@ import static org.apache.beam.sdk.testing.FileChecksumMatcher.fileContentsHaveCh
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 
+import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.common.util.concurrent.MoreExecutors;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Collections;
@@ -50,7 +52,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.util.FilePatternMatchingShardedFile;
@@ -60,8 +61,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.ListeningExecutorService;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.util.concurrent.MoreExecutors;
 import org.joda.time.Instant;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -213,9 +212,6 @@ public class FlinkRequiresStableInputTest {
         .apply(
             "Single-PairWithRandomKey",
             MapElements.via(new RequiresStableInputIT.PairWithRandomKeyFn()))
-        // need Reshuffle due to https://github.com/apache/beam/issues/24655
-        // can be removed once fixed
-        .apply(Reshuffle.of())
         .apply(
             "Single-MakeSideEffectAndThenFail",
             ParDo.of(
@@ -225,9 +221,6 @@ public class FlinkRequiresStableInputTest {
         .apply(
             "Multi-PairWithRandomKey",
             MapElements.via(new RequiresStableInputIT.PairWithRandomKeyFn()))
-        // need Reshuffle due to https://github.com/apache/beam/issues/24655
-        // can be removed once fixed
-        .apply(Reshuffle.of())
         .apply(
             "Multi-MakeSideEffectAndThenFail",
             ParDo.of(

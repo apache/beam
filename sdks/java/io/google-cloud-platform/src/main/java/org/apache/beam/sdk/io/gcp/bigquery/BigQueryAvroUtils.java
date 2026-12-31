@@ -17,16 +17,18 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Verify.verify;
 import static java.time.temporal.ChronoField.HOUR_OF_DAY;
 import static java.time.temporal.ChronoField.MINUTE_OF_HOUR;
 import static java.time.temporal.ChronoField.NANO_OF_SECOND;
 import static java.time.temporal.ChronoField.SECOND_OF_MINUTE;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Verify.verify;
 
 import com.google.api.services.bigquery.model.TableFieldSchema;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.io.BaseEncoding;
 import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -45,9 +47,8 @@ import org.apache.avro.Schema;
 import org.apache.avro.Schema.Field;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.BaseEncoding;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A set of utilities for working with Avro files. */
@@ -457,9 +458,24 @@ class BigQueryAvroUtils {
         // SQL types STRING
         return v.toString();
       case FIXED:
+        if (logicalType instanceof LogicalTypes.Decimal) {
+          // SQL type NUMERIC, BIGNUMERIC
+          // ideally BigDecimal but TableRowJsonCoder encodes as String
+          Conversions.DecimalConversion decimalConversion = new Conversions.DecimalConversion();
+          if (v instanceof GenericFixed) {
+            return decimalConversion.fromFixed((GenericFixed) v, schema, logicalType).toString();
+          }
+          return decimalConversion.fromBytes((ByteBuffer) v, schema, logicalType).toString();
+        }
         // SQL type BYTES
         // ideally byte[] but TableRowJsonCoder encodes as String
-        return BaseEncoding.base64().encode(((ByteBuffer) v).array());
+        if (v instanceof GenericFixed) {
+          return BaseEncoding.base64().encode(((GenericFixed) v).bytes());
+        }
+        ByteBuffer buffer = ((ByteBuffer) v).duplicate();
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        return BaseEncoding.base64().encode(bytes);
       case RECORD:
         // SQL types RECORD
         return convertGenericRecordToTableRow((GenericRecord) v);
@@ -679,6 +695,7 @@ class BigQueryAvroUtils {
           return fieldSchema.setType("STRING");
         }
       case BYTES:
+      case FIXED:
         if (logicalType instanceof LogicalTypes.Decimal) {
           LogicalTypes.Decimal decimal = (LogicalTypes.Decimal) logicalType;
           int precision = decimal.getPrecision();
@@ -706,8 +723,6 @@ class BigQueryAvroUtils {
         }
       case ENUM:
         return fieldSchema.setType("STRING");
-      case FIXED:
-        return fieldSchema.setType("BYTES");
       case RECORD:
         List<TableFieldSchema> recordFields =
             type.getFields().stream()

@@ -21,13 +21,18 @@ import json
 import logging
 import math
 import os
+import pathlib
 import pytz
 import pytest
 import re
 import shutil
 import tempfile
 import unittest
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
+from typing import NamedTuple
+from typing import Optional
 
 import fastavro
 import hamcrest as hc
@@ -62,6 +67,20 @@ from apache_beam.transforms.util import LogElements
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.typehints import schemas
 from datetime import datetime
+
+
+class _Point(NamedTuple):
+  x: int
+  y: int
+
+
+class _ComplexRow(NamedTuple):
+  counts: Mapping[str, int]
+  tags: Optional[Sequence[str]]
+  origin: Optional[_Point]
+  start: _Point
+  end: _Point
+
 
 # Import snappy optionally; some tests will be skipped when import fails.
 try:
@@ -177,6 +196,21 @@ class AvroBase(object):
             | beam.Map(stable_repr))
         assert_that(readback, equal_to([stable_repr(r) for r in rows]))
 
+  def test_schema_read_write_with_pathlike(self):
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = pathlib.Path(tmp_dirname) / 'tmp_filename'
+      rows = [beam.Row(a=1, b=['x', 'y']), beam.Row(a=2, b=['t', 'u'])]
+      stable_repr = lambda row: json.dumps(row._asdict())
+      with TestPipeline() as p:
+        _ = p | Create(rows) | avroio.WriteToAvro(path)
+      with TestPipeline() as p:
+        readback = (
+            p
+            | avroio.ReadFromAvro(
+                path.with_name(path.name + '*'), as_rows=True)
+            | beam.Map(stable_repr))
+        assert_that(readback, equal_to([stable_repr(r) for r in rows]))
+
   @pytest.mark.xlang_sql_expansion_service
   @unittest.skipIf(
       TestPipeline().get_pipeline_options().view_as(StandardOptions).runner
@@ -268,6 +302,32 @@ class AvroBase(object):
     expected_fields = json.loads(self.SCHEMA_STRING)["fields"]
     hc.assert_that(
         converted_avro_schema["fields"], hc.equal_to(expected_fields))
+
+  def test_schema_write_map_nullable_and_repeated_row_fields(self):
+    rows = [
+        _ComplexRow({'a': 1}, ['x'], _Point(0, 0), _Point(1, 2), _Point(3, 4)),
+        _ComplexRow({}, None, None, _Point(5, 6), _Point(7, 8)),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_dirname:
+      path = os.path.join(tmp_dirname, 'tmp_filename')
+      with TestPipeline() as p:
+        _ = (
+            p
+            | Create(rows).with_output_types(_ComplexRow)
+            | avroio.WriteToAvro(path, num_shards=1))
+      records = []
+      for file_name in glob.glob(path + '*'):
+        with open(file_name, 'rb') as f:
+          records.extend(fastavro.reader(f))
+    point = lambda p: {'x': p.x, 'y': p.y}
+    expected = [{
+        'counts': r.counts,
+        'tags': r.tags,
+        'origin': point(r.origin) if r.origin else None,
+        'start': point(r.start),
+        'end': point(r.end),
+    } for r in rows]
+    self.assertCountEqual(expected, records)
 
   def test_read_without_splitting(self):
     file_name = self._write_data()
@@ -395,6 +455,32 @@ class AvroBase(object):
     # When reading records of last block, range_tracker.split_points() should
     # return (num_blocks - 1, 1)
     self.assertEqual(split_points_report[-10:], [(num_blocks - 1, 1)] * 10)
+
+  def test_sdf_read_progress_matches_range_tracker(self):
+    # Regression test for https://github.com/apache/beam/issues/42267.
+    # Several blocks, so that the read claims several split points.
+    file_name = self._write_data(count=12000, sync_interval=16000)
+    source = _FastAvroSource(file_name)
+    provider = iobase._SDFBoundedSourceRestrictionProvider()
+    [restriction] = provider.split(source, provider.initial_restriction(source))
+    tracker = provider.create_tracker(restriction)
+
+    fractions = set()
+    records = restriction.source().read(restriction.range_tracker())
+    for count, _ in enumerate(records, start=1):
+      # The SDK harness sets the work completed so far (output bytes; the
+      # record count stands in here) on the tracker's progress, and reports
+      # the resulting completed and remaining work to the runner. The fraction
+      # done that they imply should match the range tracker's.
+      expected_fraction = restriction.range_tracker().fraction_consumed()
+      self.assertGreater(expected_fraction, 0)
+      progress = tracker.current_progress().with_completed(count)
+      self.assertEqual(progress.completed_work, count)
+      self.assertAlmostEqual(
+          progress.completed_work / progress.total_work, expected_fraction)
+      fractions.add(expected_fraction)
+    # The read went through more than one block.
+    self.assertGreater(len(fractions), 1)
 
   def test_read_without_splitting_compressed_deflate(self):
     file_name = self._write_data(codec='deflate')

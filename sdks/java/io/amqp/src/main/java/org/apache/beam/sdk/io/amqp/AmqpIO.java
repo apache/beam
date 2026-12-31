@@ -17,18 +17,30 @@
  */
 package org.apache.beam.sdk.io.amqp;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Joiner;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.io.UnboundedSource;
+import org.apache.beam.sdk.options.ExecutorOptions;
 import org.apache.beam.sdk.options.PipelineOptions;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -36,7 +48,6 @@ import org.apache.beam.sdk.transforms.display.DisplayData;
 import org.apache.beam.sdk.values.PBegin;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PDone;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Joiner;
 import org.apache.qpid.proton.message.Message;
 import org.apache.qpid.proton.messenger.Messenger;
 import org.apache.qpid.proton.messenger.Tracker;
@@ -172,30 +183,136 @@ public class AmqpIO {
     }
   }
 
-  private static class AmqpCheckpointMark implements UnboundedSource.CheckpointMark, Serializable {
+  @VisibleForTesting
+  static class AmqpCheckpointMark implements UnboundedSource.CheckpointMark, Serializable {
 
-    private transient Messenger messenger;
+    // Pinned to the value computed before checkpoint id fields were added, so checkpoints written
+    // by older versions (including #41507's readerId/sequence) can still be decoded.
+    private static final long serialVersionUID = 6903044759462496471L;
+
+    /**
+     * Live checkpoints of this JVM that still hold unacknowledged trackers, by id. The messenger
+     * and trackers of a checkpoint are transient, so a runner that serializes and restores the mark
+     * would otherwise lose them and never acknowledge. A restored mark uses this registry to find
+     * the live checkpoint with the same id and finalize only that one. To bound memory, at most
+     * 10,000 checkpoints are kept and those not finalized within an hour are dropped; the broker
+     * redelivers their messages.
+     */
+    private static final Cache<String, AmqpCheckpointMark> LIVE_CHECKPOINTS =
+        CacheBuilder.newBuilder().maximumSize(10_000).expireAfterWrite(1, TimeUnit.HOURS).build();
+
+    // May be null when restored from a checkpoint written by a version without this field.
+    private final @Nullable String id = UUID.randomUUID().toString();
+    private transient @Nullable Messenger messenger;
     private transient List<Tracker> trackers = new ArrayList<>();
+    private transient @Nullable AtomicInteger activeCheckpoints;
+    private transient @Nullable Runnable onCheckpointFinalized;
 
-    public AmqpCheckpointMark() {}
+    public AmqpCheckpointMark() {
+      this(null, new ArrayList<>(), null, null);
+    }
 
+    private AmqpCheckpointMark(
+        @Nullable Messenger messenger,
+        List<Tracker> trackers,
+        @Nullable AtomicInteger activeCheckpoints,
+        @Nullable Runnable onCheckpointFinalized) {
+      this.messenger = messenger;
+      this.trackers = trackers;
+      this.activeCheckpoints = activeCheckpoints;
+      this.onCheckpointFinalized = onCheckpointFinalized;
+    }
+
+    /**
+     * Acknowledge all outstanding trackers of this checkpoint, at most once. A restored copy looks
+     * up and finalizes the matching live checkpoint if it is still registered in this JVM.
+     */
     @Override
-    public void finalizeCheckpoint() {
-      for (Tracker tracker : trackers) {
-        // flag as not cumulative
-        messenger.accept(tracker, 0);
+    @SuppressWarnings("ReferenceEquality") // live must be a different instance, not an equal one
+    public synchronized void finalizeCheckpoint() {
+      if (id != null) {
+        // Atomic, so only one copy of this checkpoint ever finalizes the live one.
+        AmqpCheckpointMark live = LIVE_CHECKPOINTS.asMap().remove(id);
+        if (live != null && live != this) {
+          // This is a restored copy whose state lives in another instance.
+          live.finalizeCheckpoint();
+          return;
+        }
+      }
+      if (messenger != null) {
+        for (Tracker tracker : trackers) {
+          // flag as not cumulative
+          messenger.accept(tracker, 0);
+        }
       }
       trackers.clear();
+      messenger = null;
+      if (activeCheckpoints != null) {
+        int remaining = activeCheckpoints.decrementAndGet();
+        activeCheckpoints = null;
+        Runnable callback = onCheckpointFinalized;
+        onCheckpointFinalized = null;
+        if (remaining == 0 && callback != null) {
+          callback.run();
+        }
+      }
+    }
+
+    private void registerLive() {
+      LIVE_CHECKPOINTS.put(Objects.requireNonNull(id), this);
+    }
+
+    @VisibleForTesting
+    static long liveCheckpointCount() {
+      return LIVE_CHECKPOINTS.size();
     }
 
     // set an empty list to messages when deserialize
     private void readObject(java.io.ObjectInputStream stream)
         throws IOException, ClassNotFoundException {
+      stream.defaultReadObject();
       trackers = new ArrayList<>();
+    }
+
+    static class Preparer {
+      private final List<Tracker> trackers = new ArrayList<>();
+      private boolean discarded = false;
+
+      synchronized void add(Tracker tracker) {
+        if (discarded) {
+          throw new IllegalStateException("Attempting to add tracker to discarded checkpoint");
+        }
+        trackers.add(tracker);
+      }
+
+      synchronized void discard() {
+        trackers.clear();
+        discarded = true;
+      }
+
+      synchronized AmqpCheckpointMark newCheckpoint(
+          @Nullable Messenger messenger,
+          @Nullable AtomicInteger activeCheckpoints,
+          @Nullable Runnable onCheckpointFinalized) {
+        if (discarded || trackers.isEmpty()) {
+          trackers.clear();
+          return new AmqpCheckpointMark();
+        }
+        List<Tracker> snapshot = new ArrayList<>(trackers);
+        trackers.clear();
+        AmqpCheckpointMark mark =
+            new AmqpCheckpointMark(messenger, snapshot, activeCheckpoints, onCheckpointFinalized);
+        mark.registerLive();
+        if (activeCheckpoints != null) {
+          activeCheckpoints.incrementAndGet();
+        }
+        return mark;
+      }
     }
   }
 
-  private static class UnboundedAmqpSource extends UnboundedSource<Message, AmqpCheckpointMark> {
+  @VisibleForTesting
+  static class UnboundedAmqpSource extends UnboundedSource<Message, AmqpCheckpointMark> {
 
     private final Read spec;
 
@@ -216,8 +333,8 @@ public class AmqpIO {
 
     @Override
     public UnboundedReader<Message> createReader(
-        PipelineOptions pipelineOptions, AmqpCheckpointMark checkpointMark) {
-      return new UnboundedAmqpReader(this, checkpointMark);
+        PipelineOptions pipelineOptions, @Nullable AmqpCheckpointMark checkpointMark) {
+      return new UnboundedAmqpReader(this, pipelineOptions);
     }
 
     @Override
@@ -231,24 +348,28 @@ public class AmqpIO {
     }
   }
 
-  private static class UnboundedAmqpReader extends UnboundedSource.UnboundedReader<Message> {
+  @VisibleForTesting
+  static class UnboundedAmqpReader extends UnboundedSource.UnboundedReader<Message> {
+
+    private static final Duration DEFAULT_CLOSE_TIMEOUT = Duration.standardSeconds(60);
 
     private final UnboundedAmqpSource source;
+    private final PipelineOptions options;
 
-    private Messenger messenger;
-    private Message current;
-    private Instant currentTimestamp;
+    private @Nullable Messenger messenger;
+    private @Nullable Message current;
+    private @Nullable Instant currentTimestamp;
     private Instant watermark = new Instant(Long.MIN_VALUE);
-    private AmqpCheckpointMark checkpointMark;
+    private final AmqpCheckpointMark.Preparer checkpointPreparer =
+        new AmqpCheckpointMark.Preparer();
+    private final AtomicInteger activeCheckpoints = new AtomicInteger(0);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object closeLock = new Object();
 
-    public UnboundedAmqpReader(UnboundedAmqpSource source, AmqpCheckpointMark checkpointMark) {
+    public UnboundedAmqpReader(UnboundedAmqpSource source, @Nullable PipelineOptions options) {
       this.source = source;
+      this.options = options == null ? PipelineOptionsFactory.create() : options;
       this.current = null;
-      if (checkpointMark != null) {
-        this.checkpointMark = checkpointMark;
-      } else {
-        this.checkpointMark = new AmqpCheckpointMark();
-      }
     }
 
     @Override
@@ -258,7 +379,7 @@ public class AmqpIO {
 
     @Override
     public Instant getCurrentTimestamp() {
-      if (current == null) {
+      if (current == null || currentTimestamp == null) {
         throw new NoSuchElementException();
       }
       return currentTimestamp;
@@ -274,7 +395,8 @@ public class AmqpIO {
 
     @Override
     public UnboundedSource.CheckpointMark getCheckpointMark() {
-      return checkpointMark;
+      return checkpointPreparer.newCheckpoint(
+          messenger, activeCheckpoints, this::maybeStopMessenger);
     }
 
     @Override
@@ -285,25 +407,30 @@ public class AmqpIO {
     @Override
     public boolean start() throws IOException {
       Read spec = source.spec;
-      messenger = Messenger.Factory.create();
-      messenger.start();
+      Messenger created = Messenger.Factory.create();
+      created.start();
       for (String address : spec.addresses()) {
-        messenger.subscribe(address);
+        created.subscribe(address);
       }
-      checkpointMark.messenger = messenger;
+      messenger = created;
       return advance();
     }
 
     @Override
     public boolean advance() {
-      messenger.recv();
-      if (messenger.incoming() <= 0) {
+      Messenger currentMessenger = messenger;
+      if (currentMessenger == null) {
         current = null;
         return false;
       }
-      Message message = messenger.get();
-      Tracker tracker = messenger.incomingTracker();
-      checkpointMark.trackers.add(tracker);
+      currentMessenger.recv();
+      if (currentMessenger.incoming() <= 0) {
+        current = null;
+        return false;
+      }
+      Message message = currentMessenger.get();
+      Tracker tracker = currentMessenger.incomingTracker();
+      checkpointPreparer.add(tracker);
       currentTimestamp = new Instant(message.getCreationTime());
       watermark = currentTimestamp;
       current = message;
@@ -311,9 +438,32 @@ public class AmqpIO {
     }
 
     @Override
+    @SuppressWarnings("FutureReturnValueIgnored")
     public void close() {
-      if (messenger != null) {
-        messenger.stop();
+      closed.set(true);
+      checkpointPreparer.discard();
+      if (activeCheckpoints.get() == 0) {
+        stopMessenger();
+      } else {
+        ScheduledExecutorService executorService =
+            options.as(ExecutorOptions.class).getScheduledExecutorService();
+        executorService.schedule(
+            this::stopMessenger, DEFAULT_CLOSE_TIMEOUT.getMillis(), TimeUnit.MILLISECONDS);
+      }
+    }
+
+    private void maybeStopMessenger() {
+      if (closed.get() && activeCheckpoints.get() == 0) {
+        stopMessenger();
+      }
+    }
+
+    private void stopMessenger() {
+      synchronized (closeLock) {
+        if (messenger != null) {
+          messenger.stop();
+          messenger = null;
+        }
       }
     }
   }

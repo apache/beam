@@ -22,11 +22,10 @@ name: Tour of Beam Go unittests
 on:
   push:
     branches: ['master', 'release-*']
-    tags: 'v*'
+    tags: ['v*']
     paths: ['learning/tour-of-beam/backend/**']
   pull_request:
     branches: ['master', 'release-*']
-    tags: 'v*'
     paths: ['learning/tour-of-beam/backend/**']
   workflow_dispatch:
 
@@ -34,6 +33,9 @@ on:
 concurrency:
   group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   checks:

@@ -21,10 +21,17 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.Iterables;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.context.Context;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.runners.core.KeyedWorkItem;
 import org.apache.beam.runners.core.StateNamespace;
@@ -44,7 +51,9 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo.PaneInfoCoder;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo.Timing;
+import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
@@ -52,6 +61,7 @@ import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.hamcrest.Matchers;
 import org.joda.time.Instant;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -89,6 +99,11 @@ public class WindmillKeyedWorkItemTest {
   public void setUp() {
     MockitoAnnotations.initMocks(this);
     windmillTagEncoding = WindmillTagEncodingV1.instance();
+  }
+
+  @After
+  public void tearDown() {
+    WindowedValues.WindowedValueCoder.setMetadataNotSupported();
   }
 
   @Test
@@ -216,7 +231,7 @@ public class WindmillKeyedWorkItemTest {
       PaneInfo pane)
       throws IOException {
     ByteString encodedMetadata =
-        WindmillSink.encodeMetadata(
+        WindmillMetadataCodec.encodeMetadata(
             WINDOWS_CODER,
             Collections.singletonList(window),
             pane,
@@ -237,7 +252,7 @@ public class WindmillKeyedWorkItemTest {
       BeamFnApi.Elements.ElementMetadata metadata)
       throws IOException {
     ByteString encodedMetadata =
-        WindmillSink.encodeMetadata(
+        WindmillMetadataCodec.encodeMetadata(
             WINDOWS_CODER, Collections.singletonList(window), pane, metadata);
     chunk
         .addMessagesBuilder()
@@ -416,7 +431,127 @@ public class WindmillKeyedWorkItemTest {
     Iterator<WindowedValue<String>> iterator = keyedWorkItem.elementsIterable().iterator();
     Assert.assertEquals(ValueKind.UPDATE_AFTER, iterator.next().getValueKind());
     Assert.assertEquals(ValueKind.DELETE, iterator.next().getValueKind());
+  }
+
+  @Test
+  public void testElementMetadataOmissionTraceRopeAndRollback() throws Exception {
+    WindowedValues.WindowedValueCoder.setMetadataSupported();
+    Context traceCtx =
+        Context.root()
+            .with(
+                Span.wrap(
+                    SpanContext.create(
+                        "ff000000000000000000000000000061",
+                        "ff00000000000061",
+                        TraceFlags.getSampled(),
+                        TraceState.builder().put("k", "v").build())));
+    BeamFnApi.Elements.ElementMetadata.Builder tracedProto =
+        BeamFnApi.Elements.ElementMetadata.newBuilder()
+            .setDrain(BeamFnApi.Elements.DrainMode.Enum.DRAINING);
+    WindmillOpenTelemetryContextPropagator.set(traceCtx, tracedProto);
+
+    List<BoundedWindow> manyWindows = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      manyWindows.add(new IntervalWindow(new Instant(i * 10L), new Instant((i + 1) * 10L)));
+    }
+    ByteString ropeTracedMeta =
+        WindmillMetadataCodec.encodeMetadata(
+            WINDOWS_CODER, manyWindows, PaneInfo.NO_FIRING, tracedProto.build());
+    int split = ropeTracedMeta.size() - 5;
+    ByteString explicitRope =
+        ropeTracedMeta.substring(0, split).concat(ropeTracedMeta.substring(split));
+
+    // Legacy 0x80 default metadata bytes.
+    ByteStringOutputStream legacyOut = new ByteStringOutputStream();
+    PaneInfoCoder.INSTANCE.encode(PaneInfo.NO_FIRING, true, legacyOut);
+    WINDOWS_CODER.encode(Collections.singletonList(WINDOW_1), legacyOut, Coder.Context.NESTED);
+    legacyOut.write(
+        BeamFnApi.Elements.ElementMetadata.newBuilder()
+            .setDrain(BeamFnApi.Elements.DrainMode.Enum.NOT_DRAINING)
+            .setValueKind(BeamFnApi.Elements.ValueKind.Enum.INSERT)
+            .build()
+            .toByteArray());
+    ByteString legacy0x80Meta = legacyOut.toByteStringAndReset();
+
+    Windmill.WorkItem.Builder workItem =
+        Windmill.WorkItem.newBuilder().setKey(SERIALIZED_KEY).setWorkToken(17);
+    Windmill.InputMessageBundle.Builder chunk = workItem.addMessageBundlesBuilder();
+    chunk.setSourceComputationId("computation");
+    // 1) Default metadata (omitted on wire)
+    addElementWithMetadata(
+        chunk,
+        5,
+        "default",
+        WINDOW_1,
+        PaneInfo.NO_FIRING,
+        BeamFnApi.Elements.ElementMetadata.getDefaultInstance());
+    // 2) RopeByteString with traced + drain metadata
+    chunk
+        .addMessagesBuilder()
+        .setTimestamp(6000)
+        .setData(ByteString.copyFromUtf8("rope-traced"))
+        .setMetadata(explicitRope);
+    // 3) Legacy 0x80 default metadata
+    chunk
+        .addMessagesBuilder()
+        .setTimestamp(7000)
+        .setData(ByteString.copyFromUtf8("legacy-0x80"))
+        .setMetadata(legacy0x80Meta);
+
+    Windmill.WorkItem builtWorkItem = workItem.build();
+    KeyedWorkItem<String, String> keyedWorkItem =
+        new WindmillKeyedWorkItem<>(
+            KEY,
+            builtWorkItem,
+            WINDOW_CODER,
+            WINDOWS_CODER,
+            VALUE_CODER,
+            windmillTagEncoding,
+            true);
+
+    Iterator<WindowedValue<String>> it = keyedWorkItem.elementsIterable().iterator();
+    WindowedValue<String> defaultElem = it.next();
+    Assert.assertEquals("default", defaultElem.getValue());
+    Assert.assertFalse(defaultElem.getPaneInfo().isElementMetadata());
+    Assert.assertEquals(CausedByDrain.NORMAL, defaultElem.causedByDrain());
+    Assert.assertEquals(ValueKind.INSERT, defaultElem.getValueKind());
+    Assert.assertNull(defaultElem.getOpenTelemetryContext());
+
+    WindowedValue<String> ropeElem = it.next();
+    Assert.assertEquals("rope-traced", ropeElem.getValue());
+    Assert.assertEquals(manyWindows, new ArrayList<>(ropeElem.getWindows()));
+    Assert.assertEquals(CausedByDrain.CAUSED_BY_DRAIN, ropeElem.causedByDrain());
+    Assert.assertNotNull(ropeElem.getOpenTelemetryContext());
+    Assert.assertEquals(
+        "ff000000000000000000000000000061",
+        Span.fromContext(ropeElem.getOpenTelemetryContext()).getSpanContext().getTraceId());
+
+    WindowedValue<String> legacyElem = it.next();
+    Assert.assertEquals("legacy-0x80", legacyElem.getValue());
+    Assert.assertEquals(CausedByDrain.NORMAL, legacyElem.causedByDrain());
+    Assert.assertEquals(ValueKind.INSERT, legacyElem.getValueKind());
+    Assert.assertNull(legacyElem.getOpenTelemetryContext());
+    Assert.assertFalse(it.hasNext());
+
+    // Rollback check: decode 0x80 RopeByteString when metadata support is disabled.
     WindowedValues.WindowedValueCoder.setMetadataNotSupported();
+    KeyedWorkItem<String, String> rollbackItem =
+        new WindmillKeyedWorkItem<>(
+            KEY,
+            builtWorkItem,
+            WINDOW_CODER,
+            WINDOWS_CODER,
+            VALUE_CODER,
+            windmillTagEncoding,
+            true);
+    Iterator<WindowedValue<String>> rbIt = rollbackItem.elementsIterable().iterator();
+    rbIt.next();
+    WindowedValue<String> rbRope = rbIt.next();
+    Assert.assertEquals("rope-traced", rbRope.getValue());
+    Assert.assertEquals(manyWindows, new ArrayList<>(rbRope.getWindows()));
+    Assert.assertFalse(rbRope.getPaneInfo().isElementMetadata());
+    Assert.assertEquals(CausedByDrain.NORMAL, rbRope.causedByDrain());
+    Assert.assertNull(rbRope.getOpenTelemetryContext());
   }
 
   private static TimeDomain timerTypeToTimeDomain(Windmill.Timer.Type type) {

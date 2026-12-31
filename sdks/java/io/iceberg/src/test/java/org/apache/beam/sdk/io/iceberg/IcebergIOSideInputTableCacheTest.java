@@ -24,6 +24,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -43,11 +45,10 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.util.TestSecretRegistrar;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DistributionMode;
@@ -171,6 +172,56 @@ public class IcebergIOSideInputTableCacheTest implements Serializable {
     List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
     assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
     assertNotNull(table.currentSnapshot());
+  }
+
+  @Test
+  public void testBatchSingleTableWithSideInputCacheAndSecretPlaceholders() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of(
+            "default_side_input",
+            "secret_table_" + Long.toString(UUID.randomUUID().hashCode(), 16));
+
+    warehouse.createTable(tableId, TestFixtures.SCHEMA);
+
+    // The warehouse is only found if the placeholder is resolved by the table metadata driver
+    // and the committer; writers use the resolved table location from the side-input spec.
+    String hadoopSecret = "side-input-hadoop-secret-" + UUID.randomUUID();
+    IcebergCatalogConfig secretCatalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("secret_catalog")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    "${type:TestSecret;secret:" + warehouse.location + "}"))
+            .setConfigProperties(
+                ImmutableMap.of(
+                    "beam.test.secret", "${type:CountingTestSecret;secret:" + hadoopSecret + "}"))
+            .build();
+
+    PCollection<Row> input =
+        testPipeline
+            .apply("CreateRecords", Create.of(TestFixtures.asRows(TestFixtures.FILE1SNAPSHOT1)))
+            .setRowSchema(IcebergUtils.icebergSchemaToBeamSchema(TestFixtures.SCHEMA));
+
+    IcebergIO.WriteRows write =
+        IcebergIO.writeRows(secretCatalogConfig)
+            .to(tableId)
+            .withSideInputTableCache()
+            .withTableCachePollingBuckets(1);
+
+    input.apply("WriteToTable", applyDistribution(write));
+    PipelineResult result = testPipeline.run();
+    result.waitUntilFinish();
+
+    assertEquals(1L, getTablesPolledCount(result));
+    // The Hadoop configuration placeholder was resolved, and fetched once in this JVM.
+    assertEquals(1, TestSecretRegistrar.fetches(hadoopSecret));
+
+    Table table = warehouse.loadTable(tableId);
+    List<Record> writtenRecords = ImmutableList.copyOf(IcebergGenerics.read(table).build());
+    assertThat(writtenRecords, Matchers.containsInAnyOrder(TestFixtures.FILE1SNAPSHOT1.toArray()));
   }
 
   @Test

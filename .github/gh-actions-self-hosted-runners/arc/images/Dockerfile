@@ -24,9 +24,9 @@ RUN docker buildx install && docker buildx version
 
 
 USER root
-# Native build toolchain for Python C extensions.
+# Native build toolchain for Python C extensions and CLI tools used by workflows.
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential time rsync openssh-client wget && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential time rsync openssh-client wget ripgrep && \
     rm -rf /var/lib/apt/lists/*
 #Install Node
 RUN curl -OL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz && \
@@ -79,6 +79,16 @@ RUN curl -OL https://archive.apache.org/dist/maven/maven-3/3.9.4/binaries/apache
     mv apache-maven-3.9.4 /usr/local/maven
 ENV PATH="${PATH}:/usr/local/maven/bin"
 ENV MAVEN_HOME="/usr/local/maven"
+
+# Pre-job policy guard script and ARC job-started.d drop-in wrapper used by
+# release-runner-2404 when BEAM_ENABLE_RELEASE_JOB_GUARD=true is enabled.
+# ARC's /usr/bin/startup.sh unconditionally exports
+# ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/arc/hooks/job-started.sh, which runs all
+# executable scripts under /etc/arc/hooks/job-started.d/.
+COPY release-job-guard.sh /opt/beam/release-job-guard.sh
+COPY release-job-guard-hook.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard
+RUN chown root:root /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard && \
+    chmod 0755 /opt/beam/release-job-guard.sh /etc/arc/hooks/job-started.d/00-beam-release-job-guard
 
 # Needed to transfer path addtitions to runner environment
 RUN echo PATH=$PATH >> /runnertmp/.env

@@ -17,9 +17,14 @@
  */
 package org.apache.beam.sdk.schemas.utils;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Multimap;
+import com.google.common.collect.Multimaps;
+import com.google.common.primitives.Primitives;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -32,15 +37,11 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.annotations.SchemaCreate;
 import org.apache.beam.sdk.values.TypeDescriptor;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Maps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Multimap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Multimaps;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.primitives.Primitives;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A set of reflection helper methods. */
@@ -76,7 +77,39 @@ public class ReflectUtils {
   }
 
   private static final Map<Class<?>, List<Method>> DECLARED_METHODS = Maps.newConcurrentMap();
-  private static final Map<Class<?>, Method> ANNOTATED_CONSTRUCTORS = Maps.newConcurrentMap();
+  private static final ClassValue<Optional<Method>> ANNOTATED_CREATE_METHODS =
+      new ClassValue<Optional<Method>>() {
+        @Override
+        protected Optional<Method> computeValue(Class<?> c) {
+          Method method =
+              Arrays.stream(c.getDeclaredMethods())
+                  .filter(m -> !Modifier.isPrivate(m.getModifiers()))
+                  .filter(m -> !Modifier.isProtected(m.getModifiers()))
+                  .filter(m -> Modifier.isStatic(m.getModifiers()))
+                  .filter(m -> m.getAnnotation(SchemaCreate.class) != null)
+                  .findFirst()
+                  .orElse(null);
+          if (method != null && !c.isAssignableFrom(method.getReturnType())) {
+            throw new InvalidParameterException(
+                "A method marked with SchemaCreate in class "
+                    + c
+                    + " does not return a type assignable to "
+                    + c);
+          }
+          return Optional.ofNullable(method);
+        }
+      };
+  private static final ClassValue<Optional<Constructor<?>>> ANNOTATED_CONSTRUCTORS =
+      new ClassValue<Optional<Constructor<?>>>() {
+        @Override
+        protected Optional<Constructor<?>> computeValue(Class<?> c) {
+          return Arrays.stream(c.getDeclaredConstructors())
+              .filter(m -> !Modifier.isPrivate(m.getModifiers()))
+              .filter(m -> !Modifier.isProtected(m.getModifiers()))
+              .filter(m -> m.getAnnotation(SchemaCreate.class) != null)
+              .findFirst();
+        }
+      };
   private static final Map<Class<?>, List<Field>> DECLARED_FIELDS = Maps.newConcurrentMap();
 
   /**
@@ -112,35 +145,11 @@ public class ReflectUtils {
   }
 
   public static @Nullable Constructor getAnnotatedConstructor(Class<?> clazz) {
-    return Arrays.stream(clazz.getDeclaredConstructors())
-        .filter(m -> !Modifier.isPrivate(m.getModifiers()))
-        .filter(m -> !Modifier.isProtected(m.getModifiers()))
-        .filter(m -> m.getAnnotation(SchemaCreate.class) != null)
-        .findFirst()
-        .orElse(null);
+    return ANNOTATED_CONSTRUCTORS.get(clazz).orElse(null);
   }
 
   public static @Nullable Method getAnnotatedCreateMethod(Class<?> clazz) {
-    return ANNOTATED_CONSTRUCTORS.computeIfAbsent(
-        clazz,
-        c -> {
-          Method method =
-              Arrays.stream(clazz.getDeclaredMethods())
-                  .filter(m -> !Modifier.isPrivate(m.getModifiers()))
-                  .filter(m -> !Modifier.isProtected(m.getModifiers()))
-                  .filter(m -> Modifier.isStatic(m.getModifiers()))
-                  .filter(m -> m.getAnnotation(SchemaCreate.class) != null)
-                  .findFirst()
-                  .orElse(null);
-          if (method != null && !clazz.isAssignableFrom(method.getReturnType())) {
-            throw new InvalidParameterException(
-                "A method marked with SchemaCreate in class "
-                    + clazz
-                    + " does not return a type assignable to "
-                    + clazz);
-          }
-          return method;
-        });
+    return ANNOTATED_CREATE_METHODS.get(clazz).orElse(null);
   }
 
   // Get all public, non-static, non-transient fields.

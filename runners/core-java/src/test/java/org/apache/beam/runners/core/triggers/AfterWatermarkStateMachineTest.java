@@ -183,6 +183,134 @@ public class AfterWatermarkStateMachineTest {
   }
 
   /**
+   * Tests that a composite early trigger starts over after each early firing, so that it is not
+   * ready again until one of its subtriggers is ready again.
+   */
+  @Test
+  public void testEarlyFiringsRepeatAfterFirst() throws Exception {
+    tester =
+        TriggerStateMachineTester.forTrigger(
+            AfterWatermarkStateMachine.pastEndOfWindow()
+                .withEarlyFirings(
+                    AfterFirstStateMachine.of(
+                        AfterProcessingTimeStateMachine.pastFirstElementInPane()
+                            .plusDelayOf(Duration.standardMinutes(15)),
+                        AfterPaneStateMachine.elementCountAtLeast(2))),
+            FixedWindows.of(Duration.millis(100)));
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+
+    tester.injectElements(1, 2);
+    assertTrue(tester.shouldFire(window));
+    tester.fireIfShouldFire(window);
+    assertFalse(tester.isMarkedFinished(window));
+
+    // The element count starts over for the next pane
+    tester.injectElements(3);
+    assertFalse(tester.shouldFire(window));
+    tester.injectElements(4);
+    assertTrue(tester.shouldFire(window));
+  }
+
+  /**
+   * Tests that a composite early trigger starts over after each early firing when the window keeps
+   * growing by merging, as a session does.
+   */
+  @Test
+  public void testEarlyFiringsRepeatAfterFirstWithSessions() throws Exception {
+    tester =
+        TriggerStateMachineTester.forTrigger(
+            AfterWatermarkStateMachine.pastEndOfWindow()
+                .withEarlyFirings(
+                    AfterFirstStateMachine.of(
+                        AfterProcessingTimeStateMachine.pastFirstElementInPane()
+                            .plusDelayOf(Duration.standardMinutes(15)),
+                        AfterPaneStateMachine.elementCountAtLeast(2))),
+            Sessions.withGapDuration(Duration.millis(10)));
+
+    tester.injectElements(1);
+    tester.injectElements(5);
+    tester.mergeWindows();
+    IntervalWindow firstMergedWindow = new IntervalWindow(new Instant(1), new Instant(15));
+    assertTrue(tester.shouldFire(firstMergedWindow));
+    tester.fireIfShouldFire(firstMergedWindow);
+
+    // The element count starts over for the next pane
+    tester.injectElements(9);
+    tester.mergeWindows();
+    IntervalWindow secondMergedWindow = new IntervalWindow(new Instant(1), new Instant(19));
+    assertFalse(tester.shouldFire(secondMergedWindow));
+
+    tester.injectElements(13);
+    tester.mergeWindows();
+    IntervalWindow thirdMergedWindow = new IntervalWindow(new Instant(1), new Instant(23));
+    assertTrue(tester.shouldFire(thirdMergedWindow));
+  }
+
+  /**
+   * Tests that an early trigger which needs all of its subtriggers starts over after each early
+   * firing.
+   */
+  @Test
+  public void testEarlyFiringsRepeatAfterAll() throws Exception {
+    tester =
+        TriggerStateMachineTester.forTrigger(
+            AfterWatermarkStateMachine.pastEndOfWindow()
+                .withEarlyFirings(
+                    AfterAllStateMachine.of(
+                        AfterPaneStateMachine.elementCountAtLeast(2),
+                        AfterPaneStateMachine.elementCountAtLeast(3))),
+            FixedWindows.of(Duration.millis(100)));
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+
+    tester.injectElements(1, 2, 3);
+    assertTrue(tester.shouldFire(window));
+    tester.fireIfShouldFire(window);
+    assertFalse(tester.isMarkedFinished(window));
+
+    // Both element counts start over for the next pane
+    tester.injectElements(4, 5);
+    assertFalse(tester.shouldFire(window));
+    tester.injectElements(6);
+    assertTrue(tester.shouldFire(window));
+  }
+
+  /**
+   * Tests that a composite late trigger starts over after each late firing, so that it is not ready
+   * again until one of its subtriggers is ready again.
+   */
+  @Test
+  public void testLateFiringsRepeatAfterFirst() throws Exception {
+    tester =
+        TriggerStateMachineTester.forTrigger(
+            AfterWatermarkStateMachine.pastEndOfWindow()
+                .withLateFirings(
+                    AfterFirstStateMachine.of(
+                        AfterProcessingTimeStateMachine.pastFirstElementInPane()
+                            .plusDelayOf(Duration.standardMinutes(15)),
+                        AfterPaneStateMachine.elementCountAtLeast(2))),
+            FixedWindows.of(Duration.millis(100)));
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+
+    // Fire due to watermark, which moves on to the late trigger
+    tester.injectElements(1);
+    tester.advanceInputWatermark(new Instant(100));
+    assertTrue(tester.shouldFire(window));
+    tester.fireIfShouldFire(window);
+    assertFalse(tester.isMarkedFinished(window));
+
+    tester.injectElements(2, 3);
+    assertTrue(tester.shouldFire(window));
+    tester.fireIfShouldFire(window);
+    assertFalse(tester.isMarkedFinished(window));
+
+    // The element count starts over for the next late pane
+    tester.injectElements(4);
+    assertFalse(tester.shouldFire(window));
+    tester.injectElements(5);
+    assertTrue(tester.shouldFire(window));
+  }
+
+  /**
    * Tests that if the EOW is finished in both as well as the merged window, then it is finished in
    * the merged result.
    *

@@ -32,12 +32,14 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -54,6 +56,7 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.CallOptions;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Channel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientCall;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientInterceptor;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ForwardingClientCall;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannel;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.MethodDescriptor;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
@@ -1136,6 +1139,117 @@ public class GrpcGetDataStreamTest {
     // The request should complete with an exception, it may or may not get there.
     assertThrows(CompletionException.class, sendFuture::join);
     assertTrue(sendFuture.isCompletedExceptionally());
+  }
+
+  @Test
+  public void testRequestKeyedData_sendFailureCleansPendingSoBatchWaitersRetry() throws Exception {
+    AtomicBoolean failFirstMultiRequestBatchSend = new AtomicBoolean(true);
+    GrpcGetDataStream getDataStream =
+        (GrpcGetDataStream)
+            GrpcWindmillStreamFactory.of(TEST_JOB_HEADER)
+                .setSendKeyedGetDataRequests(false)
+                .build()
+                .createGetDataStream(
+                    CloudWindmillServiceV1Alpha1Grpc.newStub(inProcessChannel)
+                        .withInterceptors(
+                            new ClientInterceptor() {
+                              @Override
+                              public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                                  MethodDescriptor<ReqT, RespT> methodDescriptor,
+                                  CallOptions callOptions,
+                                  Channel channel) {
+                                return new ForwardingClientCall.SimpleForwardingClientCall<
+                                    ReqT, RespT>(channel.newCall(methodDescriptor, callOptions)) {
+                                  @Override
+                                  public void sendMessage(ReqT message) {
+                                    if (message instanceof Windmill.StreamingGetDataRequest
+                                        && ((Windmill.StreamingGetDataRequest) message)
+                                                .getRequestIdCount()
+                                            > 1
+                                        && failFirstMultiRequestBatchSend.compareAndSet(
+                                            true, false)) {
+                                      throw new RuntimeException("injected send error");
+                                    }
+                                    super.sendMessage(message);
+                                  }
+                                };
+                              }
+                            }));
+    getDataStream.start();
+    FakeWindmillGrpcService.GetDataStreamInfo streamInfo = waitForConnectionAndConsumeHeader();
+
+    int numThreads = 8;
+    ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+    CyclicBarrier barrier = new CyclicBarrier(numThreads);
+    try {
+      List<CompletableFuture<Windmill.KeyedGetDataResponse>> futures = new ArrayList<>();
+      for (int i = 1; i <= numThreads; i++) {
+        long requestKey = i;
+        futures.add(
+            CompletableFuture.supplyAsync(
+                () -> {
+                  try {
+                    // Synchronize threads to encourage batching within the 1ms batch window.
+                    barrier.await();
+                    return getDataStream.requestKeyedData(
+                        "computationId", createTestRequest(requestKey));
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+                },
+                executor));
+      }
+
+      // Respond to every request that arrives until all threads complete.
+      AtomicInteger succeeded = new AtomicInteger();
+      AtomicInteger failed = new AtomicInteger();
+      CompletableFuture<?> allDone =
+          CompletableFuture.allOf(
+              futures.stream()
+                  .map(
+                      f ->
+                          f.handle(
+                              (resp, err) -> {
+                                if (err == null) {
+                                  succeeded.incrementAndGet();
+                                } else {
+                                  failed.incrementAndGet();
+                                }
+                                return null;
+                              }))
+                  .toArray(CompletableFuture[]::new));
+
+      while (!allDone.isDone()) {
+        Windmill.StreamingGetDataRequest req = streamInfo.requests.poll(50, TimeUnit.MILLISECONDS);
+        if (req == null) {
+          continue;
+        }
+        Windmill.StreamingGetDataResponse.Builder responseBuilder =
+            Windmill.StreamingGetDataResponse.newBuilder();
+        int idx = 0;
+        for (Windmill.ComputationGetDataRequest compReq : req.getStateRequestList()) {
+          for (Windmill.KeyedGetDataRequest keyedReq : compReq.getRequestsList()) {
+            long id = req.getRequestId(idx++);
+            responseBuilder.addRequestId(id);
+            responseBuilder.addSerializedResponse(
+                createTestResponse(keyedReq.getShardingKey()).toByteString());
+          }
+        }
+        streamInfo.responseObserver.onNext(responseBuilder.build());
+      }
+      allDone.get();
+      if (!failFirstMultiRequestBatchSend.get()) {
+        // Only the single sender whose trySend threw fails; all batch waiters retry cleanly.
+        assertEquals(1, failed.get());
+        assertEquals(numThreads - 1, succeeded.get());
+      } else {
+        assertEquals(0, failed.get());
+        assertEquals(numThreads, succeeded.get());
+      }
+    } finally {
+      getDataStream.shutdown();
+      executor.shutdownNow();
+    }
   }
 
   private FakeWindmillGrpcService.GetDataStreamInfo waitForConnectionAndConsumeHeader() {

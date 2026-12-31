@@ -67,6 +67,15 @@ def _delete_literal(paths):
   FileSystems.delete([literal(path) for path in paths])
 
 
+def _format_window_bound(timestamp):
+  """Formats a window bound as %Y-%m-%dT%H-%M-%S for window_utc.
+
+  Uses to_utc_isoformat() to support years outside datetime's range (e.g. end
+  of the global window), dropping any fractional seconds.
+  """
+  return timestamp.to_utc_isoformat().split('.')[0].replace(':', '-')
+
+
 class FileBasedSink(iobase.Sink):
   """A sink to a GCS or local files.
 
@@ -76,8 +85,14 @@ class FileBasedSink(iobase.Sink):
   If needed, also overwrite :meth:`.open()` and/or :meth:`.close()` to customize
   the file handling or write headers and footers.
 
-  The output of this write is a :class:`~apache_beam.pvalue.PCollection` of
-  all written shards.
+  The output of a write to this sink, and so of the transforms built on it,
+  such as :class:`~apache_beam.io.textio.WriteToText`, is a
+  :class:`~apache_beam.pvalue.PCollection` of ``str`` holding the final path of
+  each file written, one per shard, emitted once that file is in place. For
+  windowed writes, such as streaming writes with **triggering_frequency**, the
+  paths of each window's files are emitted after that window is finalized. If a
+  runner retries the finalization step after some files were already renamed,
+  those files are not emitted again, so the output may not list every file.
   """
 
   # Max number of threads to be used for renaming.
@@ -101,21 +116,35 @@ class FileBasedSink(iobase.Sink):
       triggering_frequency=None):
     """
      Raises:
-      TypeError: if file path parameters are not a :class:`str` or
+      TypeError: if file path parameters are not a :class:`str`, an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only), or a
         :class:`~apache_beam.options.value_provider.ValueProvider`, or if
-        **compression_type** is not member of
+        **num_shards** is a boolean or not an :class:`int` (``None`` is
+        treated as 0), or if **compression_type** is not a member of
         :class:`~apache_beam.io.filesystem.CompressionTypes`.
-      ValueError: if **shard_name_template** is not of expected
-        format.
+      ValueError: if **num_shards** is negative or **shard_name_template**
+        is not of the expected format.
     """
+    if isinstance(file_path_prefix, os.PathLike):
+      file_path_prefix = os.fspath(file_path_prefix)
+    if isinstance(file_name_suffix, os.PathLike):
+      file_name_suffix = os.fspath(file_name_suffix)
     if not isinstance(file_path_prefix, (str, ValueProvider)):
       raise TypeError(
-          'file_path_prefix must be a string or ValueProvider;'
-          'got %r instead' % file_path_prefix)
+          'file_path_prefix must be a string, os.PathLike[str] or '
+          'ValueProvider; got %r instead' % file_path_prefix)
     if not isinstance(file_name_suffix, (str, ValueProvider)):
       raise TypeError(
-          'file_name_suffix must be a string or ValueProvider;'
-          'got %r instead' % file_name_suffix)
+          'file_name_suffix must be a string, os.PathLike[str] or '
+          'ValueProvider; got %r instead' % file_name_suffix)
+    if num_shards is None:
+      num_shards = 0
+    if isinstance(num_shards, bool) or not isinstance(num_shards, int):
+      raise TypeError(f'num_shards must be an int; got {num_shards!r} instead')
+    if num_shards < 0:
+      raise ValueError(
+          'num_shards must be non-negative; got %r instead' % num_shards)
 
     if not CompressionTypes.is_valid_compression_type(compression_type):
       raise TypeError(
@@ -253,8 +282,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     return ''.join([
         self.file_path_prefix.get(),
         self.shard_name_format % dict(
@@ -272,8 +301,8 @@ class FileBasedSink(iobase.Sink):
       window_utc = None
     else:
       window_utc = (
-          '[' + w.start.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ', ' +
-          w.end.to_utc_datetime().strftime("%Y-%m-%dT%H-%M-%S") + ')')
+          '[' + _format_window_bound(w.start) + ', ' +
+          _format_window_bound(w.end) + ')')
     prefix = self.file_path_prefix.get()
     suffix = self.file_name_suffix.get()
     if escape:

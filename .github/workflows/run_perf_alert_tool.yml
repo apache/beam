@@ -25,7 +25,6 @@ on:
     - cron: '5 22 * * *'
   pull_request:
     branches: ['master']
-    tags: 'v*'
     paths: ['sdks/python/apache_beam/testing/**']
 jobs:
   python_run_change_point_analysis:

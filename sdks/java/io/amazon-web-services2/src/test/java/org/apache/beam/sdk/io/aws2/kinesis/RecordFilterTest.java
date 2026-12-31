@@ -19,9 +19,9 @@ package org.apache.beam.sdk.io.aws2.kinesis;
 
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.Lists;
 import java.util.Collections;
 import java.util.List;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 import org.junit.runner.RunWith;

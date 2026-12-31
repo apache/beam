@@ -17,13 +17,17 @@
  */
 package org.apache.beam.sdk.io.iceberg;
 
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.Serializable;
+import java.lang.ref.Cleaner;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -34,7 +38,7 @@ import org.apache.beam.sdk.schemas.SchemaRegistry;
 import org.apache.beam.sdk.schemas.annotations.DefaultSchema;
 import org.apache.beam.sdk.schemas.annotations.SchemaFieldNumber;
 import org.apache.beam.sdk.schemas.annotations.SchemaIgnore;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.apache.beam.sdk.values.KV;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.EncryptedKeyParser;
@@ -51,6 +55,10 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptedKey;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileIOParser;
+import org.apache.iceberg.io.StorageCredential;
+import org.apache.iceberg.io.SupportsStorageCredentials;
+import org.apache.iceberg.rest.credentials.CredentialParser;
+import org.apache.iceberg.rest.credentials.ImmutableCredential;
 import org.apache.iceberg.util.JsonUtil;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -59,8 +67,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * A serializable, lightweight representation of an Iceberg {@link Table}'s declarative metadata.
  *
  * <p>Captures the table's schemas, partition specs, sort orders, location, properties, identifier,
- * encrypted keys, and serialized {@link FileIO} configuration. Suitable for broadcasting across
- * worker nodes via Beam's side-input mechanism.
+ * encrypted keys, and serialized {@link FileIO} configuration and storage credentials. Suitable for
+ * broadcasting across worker nodes via Beam's side-input mechanism.
  */
 @DefaultSchema(AutoValueSchema.class)
 @AutoValue
@@ -105,6 +113,13 @@ public abstract class SerializableTableSpec implements Serializable {
   @SchemaFieldNumber("12")
   public abstract long getLastUpdatedMillis();
 
+  /**
+   * The storage credentials the table's {@link FileIO} holds, such as those a REST catalog vends,
+   * as {@link CredentialParser} JSON.
+   */
+  @SchemaFieldNumber("13")
+  public abstract @Nullable List<String> getStorageCredentialJsons();
+
   private transient volatile @MonotonicNonNull Map<Integer, Schema> cachedSchemas;
   private transient volatile @MonotonicNonNull Map<Integer, PartitionSpec> cachedPartitionSpecs;
   private transient volatile @MonotonicNonNull Map<Integer, SortOrder> cachedSortOrders;
@@ -113,6 +128,13 @@ public abstract class SerializableTableSpec implements Serializable {
   private transient volatile @MonotonicNonNull List<EncryptedKey> cachedEncryptedKeys;
 
   private static volatile @MonotonicNonNull SchemaCoder<SerializableTableSpec> cachedCoder;
+
+  /** The {@link FileIO}s that specs share, keyed by FileIO JSON and storage credentials. */
+  private static final Map<KV<String, @Nullable List<String>>, SharedFileIO> SHARED_FILE_IOS =
+      new HashMap<>();
+
+  /** Releases a spec's shared {@link FileIO} once the spec is unreachable. */
+  private static final Cleaner CLEANER = Cleaner.create();
 
   @SchemaIgnore
   public Map<Integer, Schema> getSchemas() {
@@ -245,6 +267,10 @@ public abstract class SerializableTableSpec implements Serializable {
   /**
    * Returns a cached {@link FileIO} instance for this table, configured with the provided Hadoop
    * {@link Configuration} if supported.
+   *
+   * <p>Specs with the same {@link #getFileIoJson()} and storage credentials share one instance,
+   * because each side input update decodes new copies of every spec. The shared instance is closed
+   * once no spec that uses it is reachable.
    */
   @SchemaIgnore
   public FileIO getFileIO(@Nullable Configuration conf) {
@@ -253,11 +279,19 @@ public abstract class SerializableTableSpec implements Serializable {
       synchronized (this) {
         local = cachedFileIO;
         if (local == null) {
-          cachedFileIO =
-              local =
-                  conf != null
-                      ? FileIOParser.fromJson(getFileIoJson(), conf)
-                      : FileIOParser.fromJson(getFileIoJson());
+          KV<String, @Nullable List<String>> key =
+              KV.of(getFileIoJson(), getStorageCredentialJsons());
+          SharedFileIO shared = acquireExistingSharedFileIO(key);
+          if (shared == null) {
+            // The FileIO JSON may have secret placeholders (see fromTable). Resolve them only for
+            // a new FileIO, and before taking the SHARED_FILE_IOS lock, since fetching a secret can
+            // call a secret manager.
+            String resolvedFileIoJson = CatalogSecrets.resolveFileIoJson(getFileIoJson());
+            shared = acquireSharedFileIO(key, resolvedFileIoJson, conf);
+          }
+          SharedFileIO acquired = shared;
+          CLEANER.register(this, () -> release(key, acquired));
+          cachedFileIO = local = shared.fileIO;
         }
       }
     }
@@ -265,6 +299,78 @@ public abstract class SerializableTableSpec implements Serializable {
       CatalogUtil.configureHadoopConf(local, conf);
     }
     return local;
+  }
+
+  /** Returns the shared {@link FileIO} for this key, acquired for this spec, if there is one. */
+  private static @Nullable SharedFileIO acquireExistingSharedFileIO(
+      KV<String, @Nullable List<String>> key) {
+    synchronized (SHARED_FILE_IOS) {
+      SharedFileIO shared = SHARED_FILE_IOS.get(key);
+      if (shared != null) {
+        shared.specs++;
+      }
+      return shared;
+    }
+  }
+
+  /**
+   * Returns the shared {@link FileIO} for this key, acquired for this spec, creating it from {@code
+   * resolvedFileIoJson} if another spec didn't create it in the meantime.
+   */
+  private SharedFileIO acquireSharedFileIO(
+      KV<String, @Nullable List<String>> key,
+      String resolvedFileIoJson,
+      @Nullable Configuration conf) {
+    synchronized (SHARED_FILE_IOS) {
+      SharedFileIO shared = SHARED_FILE_IOS.get(key);
+      if (shared == null) {
+        shared = new SharedFileIO(newFileIO(resolvedFileIoJson, conf));
+        SHARED_FILE_IOS.put(key, shared);
+      }
+      shared.specs++;
+      return shared;
+    }
+  }
+
+  private FileIO newFileIO(String fileIoJson, @Nullable Configuration conf) {
+    FileIO fileIO =
+        conf != null ? FileIOParser.fromJson(fileIoJson, conf) : FileIOParser.fromJson(fileIoJson);
+    List<String> credentialJsons = getStorageCredentialJsons();
+    if (credentialJsons != null && fileIO instanceof SupportsStorageCredentials) {
+      ((SupportsStorageCredentials) fileIO)
+          .setCredentials(
+              credentialJsons.stream()
+                  .map(CredentialParser::fromJson)
+                  .map(c -> StorageCredential.create(c.prefix(), c.config()))
+                  .collect(Collectors.toList()));
+    }
+    return fileIO;
+  }
+
+  /**
+   * Closes a shared {@link FileIO} after the last spec that uses it becomes unreachable. For vended
+   * credentials that expire, closing also cancels the refresh that GCSFileIO and S3FileIO schedule.
+   * Otherwise that refresh keeps the FileIO alive and, given a refresh endpoint, keeps calling the
+   * catalog for a FileIO nothing uses.
+   */
+  private static void release(KV<String, @Nullable List<String>> key, SharedFileIO shared) {
+    synchronized (SHARED_FILE_IOS) {
+      if (--shared.specs > 0) {
+        return;
+      }
+      SHARED_FILE_IOS.remove(key);
+    }
+    shared.fileIO.close();
+  }
+
+  /** A {@link FileIO} and the number of reachable specs that use it. */
+  private static class SharedFileIO {
+    private final FileIO fileIO;
+    private int specs;
+
+    private SharedFileIO(FileIO fileIO) {
+      this.fileIO = fileIO;
+    }
   }
 
   @SchemaIgnore
@@ -319,37 +425,45 @@ public abstract class SerializableTableSpec implements Serializable {
 
     public abstract Builder setLastUpdatedMillis(long lastUpdatedMillis);
 
+    public abstract Builder setStorageCredentialJsons(
+        @Nullable List<String> storageCredentialJsons);
+
+    /** Sets the {@link FileIO} JSON and any storage credentials the {@link FileIO} holds. */
     @SchemaIgnore
     public Builder setFileIO(FileIO fileIO) {
-      return setFileIoJson(FileIOParser.toJson(fileIO));
+      List<StorageCredential> credentials =
+          fileIO instanceof SupportsStorageCredentials
+              ? ((SupportsStorageCredentials) fileIO).credentials()
+              : Collections.emptyList();
+      List<String> parsedCredentials =
+          credentials.stream()
+              .map(
+                  c ->
+                      CredentialParser.toJson(
+                          ImmutableCredential.builder()
+                              .prefix(c.prefix())
+                              .config(c.config())
+                              .build()))
+              .collect(Collectors.toList());
+      return setFileIoJson(FileIOParser.toJson(fileIO))
+          .setStorageCredentialJsons(parsedCredentials.isEmpty() ? null : parsedCredentials);
     }
 
     public abstract SerializableTableSpec build();
   }
 
   /**
-   * Constructs a {@link SerializableTableSpec} from a {@link Table}, using {@link Table#name()} as
-   * the table identifier string.
-   *
-   * <p>Note: When possible, prefer {@link #fromTable(TableIdentifier, Table)} to avoid catalog name
-   * prefix ambiguities in {@link Table#name()}.
-   */
-  public static SerializableTableSpec fromTable(Table table) {
-    return fromTable(table.name(), table);
-  }
-
-  /**
-   * Constructs a {@link SerializableTableSpec} from a {@link TableIdentifier} and a {@link Table}.
-   */
-  public static SerializableTableSpec fromTable(TableIdentifier tableIdentifier, Table table) {
-    return fromTable(IcebergUtils.tableIdentifierToString(tableIdentifier), table);
-  }
-
-  /**
    * Constructs a {@link SerializableTableSpec} from an explicit table identifier string and a
-   * {@link Table}.
+   * {@link Table} loaded from {@code catalogConfig}.
+   *
+   * <p>The table's {@link FileIO} has the catalog properties with their secret placeholders
+   * resolved. The secret placeholders are put back into the {@link FileIO} JSON, so the spec can be
+   * serialized (e.g. in a side input) without secret values. They are resolved again when the
+   * {@link FileIO} is created from the spec. This is why {@code catalogConfig} is required.
    */
-  public static SerializableTableSpec fromTable(String tableIdentifierString, Table table) {
+  public static SerializableTableSpec fromTable(
+      String tableIdentifierString, Table table, IcebergCatalogConfig catalogConfig) {
+    checkArgumentNotNull(catalogConfig, "catalogConfig must not be null");
     if (!(table instanceof HasTableOperations)) {
       throw new IllegalArgumentException(
           String.format(
@@ -382,21 +496,27 @@ public abstract class SerializableTableSpec implements Serializable {
       sortOrdersJson.put(entry.getKey(), SortOrderParser.toJson(entry.getValue()));
     }
 
-    return builder()
-        .setTableIdentifierString(tableIdentifierString)
-        .setName(table.name())
-        .setLocation(table.location())
-        .setSchemaId(table.schema().schemaId())
-        .setSchemasJson(schemasJson.build())
-        .setSpecId(table.spec().specId())
-        .setPartitionSpecsJson(specsJson.build())
-        .setOrderId(table.sortOrder().orderId())
-        .setSortOrdersJson(sortOrdersJson.build())
-        .setProperties(table.properties())
-        .setFileIoJson(FileIOParser.toJson(table.io()))
-        .setEncryptedKeyJsons(encryptedKeyJsons)
-        .setLastUpdatedMillis(lastUpdatedMillis)
-        .build();
+    SerializableTableSpec spec =
+        builder()
+            .setTableIdentifierString(tableIdentifierString)
+            .setName(table.name())
+            .setLocation(table.location())
+            .setSchemaId(table.schema().schemaId())
+            .setSchemasJson(schemasJson.build())
+            .setSpecId(table.spec().specId())
+            .setPartitionSpecsJson(specsJson.build())
+            .setOrderId(table.sortOrder().orderId())
+            .setSortOrdersJson(sortOrdersJson.build())
+            .setProperties(table.properties())
+            .setFileIO(table.io())
+            .setEncryptedKeyJsons(encryptedKeyJsons)
+            .setLastUpdatedMillis(lastUpdatedMillis)
+            .build();
+    String fileIoJson = spec.getFileIoJson();
+    String restoredFileIoJson = catalogConfig.restoreSecretPlaceholdersInFileIoJson(fileIoJson);
+    return restoredFileIoJson.equals(fileIoJson)
+        ? spec
+        : spec.toBuilder().setFileIoJson(restoredFileIoJson).build();
   }
 
   /** Returns the cached {@link SchemaCoder} for {@link SerializableTableSpec}. */

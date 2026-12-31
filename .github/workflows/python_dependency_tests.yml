@@ -6,7 +6,6 @@ on:
     - cron: '10 2 * * *'
   pull_request:
     branches: ['master', 'release-*']
-    tags: 'v*'
     # paths where Beam Python's dependencies are configured.
     paths: ['sdks/python/setup.py', 'sdks/python/pyproject.toml', 'sdks/python/container/base_image_requirements_manual.txt', 'release/trigger_all_tests.json']
 

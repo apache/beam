@@ -35,6 +35,7 @@ from apache_beam.io.gcp import bigquery_tools
 from apache_beam.io.gcp.bigquery_change_history import ReadBigQueryChangeHistory
 from apache_beam.io.gcp.bigquery_change_history import build_changes_query
 from apache_beam.io.gcp.bigquery_change_history import compute_ranges
+from apache_beam.io.gcp.internal.clients import bigquery
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.utils.timestamp import Duration
@@ -123,6 +124,12 @@ class BuildChangesQueryTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       build_changes_query(
           'proj.ds.tbl', start, end, 'APPENDS', columns=['a` FROM x --'])
+
+  def test_table_with_backtick_rejected(self):
+    start = _ts(2025, 1, 1)
+    end = _ts(2025, 1, 2)
+    with self.assertRaises(ValueError):
+      build_changes_query('proj.ds.tbl` x', start, end, 'APPENDS')
 
   def test_columns_none_selects_all(self):
     start = _ts(2025, 1, 1)
@@ -323,6 +330,178 @@ class QuotaProjectTest(unittest.TestCase):
     for name, m in zip(classes, mocks):
       self.assertEqual(
           m.call_args.kwargs['quota_project_id'], self._QUOTA, name)
+
+
+@unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
+class KmsKeyTest(unittest.TestCase):
+  """Tests that kms_key reaches the temp dataset and query destination."""
+  _KMS_KEY = 'projects/p/locations/us/keyRings/r/cryptoKeys/k'
+
+  def _run_execute_query_fn(self, **kwargs):
+    """Runs setup() and process() and returns (dataset kwargs, query)."""
+    fn = bqch._ExecuteQueryFn(
+        table='proj:dataset.table',
+        project='p',
+        change_function='APPENDS',
+        temp_dataset='tmp',
+        location='US',
+        **kwargs)
+    with mock.patch.object(bigquery_tools, 'BigQueryWrapper') as mock_wrapper:
+      fn.setup()
+      list(fn.process(bqch._QueryRange(Timestamp(0), Timestamp(60))))
+    wrapper = mock_wrapper.return_value
+    request = wrapper._start_job.call_args.args[0]
+    return (
+        wrapper.get_or_create_dataset.call_args.kwargs,
+        request.job.configuration.query)
+
+  def test_kms_key_encrypts_temp_dataset_and_query_destination(self):
+    dataset_kwargs, query = self._run_execute_query_fn(kms_key=self._KMS_KEY)
+    self.assertEqual(dataset_kwargs['kms_key'], self._KMS_KEY)
+    self.assertEqual(
+        query.destinationEncryptionConfiguration.kmsKeyName, self._KMS_KEY)
+
+  def test_no_kms_key_leaves_encryption_unset(self):
+    """Regression guard: without kms_key, default encryption is kept."""
+    dataset_kwargs, query = self._run_execute_query_fn()
+    self.assertIsNone(dataset_kwargs.get('kms_key'))
+    self.assertIsNone(query.destinationEncryptionConfiguration)
+
+  def test_expand_passes_kms_key_to_query_fn(self):
+    p = TestPipeline(options=PipelineOptions(['--no_pipeline_type_check']))
+    init = bqch._ExecuteQueryFn.__init__
+    with mock.patch.object(bqch._ExecuteQueryFn,
+                           '__init__',
+                           autospec=True,
+                           side_effect=init) as mock_init:
+      _ = p | ReadBigQueryChangeHistory(
+          table='p:d.t',
+          project='p',
+          start_time=0,
+          temp_dataset='tmp',
+          kms_key=self._KMS_KEY)
+    self.assertEqual(mock_init.call_args.kwargs['kms_key'], self._KMS_KEY)
+
+  _SOURCE_KEY = 'projects/p/locations/us/keyRings/r/cryptoKeys/source'
+
+  def _run_transform_query_fn(self, source_key, **kwargs):
+    """Runs the transform's query DoFn against a source table with source_key.
+
+    Returns (temp dataset key, query destination key, mocked wrapper).
+    """
+    p = TestPipeline(options=PipelineOptions(['--no_pipeline_type_check']))
+    init = bqch._ExecuteQueryFn.__init__
+    with mock.patch.object(bqch._ExecuteQueryFn,
+                           '__init__',
+                           autospec=True,
+                           side_effect=init) as mock_init:
+      _ = p | ReadBigQueryChangeHistory(
+          table='proj:dataset.table', project='p', start_time=0, **kwargs)
+    fn = mock_init.call_args.args[0]
+    source = bigquery.Table(location='US')
+    if source_key:
+      source.encryptionConfiguration = bigquery.EncryptionConfiguration(
+          kmsKeyName=source_key)
+    with mock.patch.object(bigquery_tools, 'BigQueryWrapper') as mock_wrapper:
+      wrapper = mock_wrapper.return_value
+      wrapper.get_table.return_value = source
+      wrapper.get_table_location.return_value = source.location
+      fn.setup()
+      list(fn.process(bqch._QueryRange(Timestamp(0), Timestamp(60))))
+    query = wrapper._start_job.call_args.args[0].job.configuration.query
+    destination = query.destinationEncryptionConfiguration
+    return (
+        wrapper.get_or_create_dataset.call_args.kwargs.get('kms_key'),
+        destination.kmsKeyName if destination else None,
+        wrapper)
+
+  def test_auto_temp_dataset_inherits_source_kms_key(self):
+    dataset_key, query_key, wrapper = self._run_transform_query_fn(
+        self._SOURCE_KEY)
+    self.assertEqual(dataset_key, self._SOURCE_KEY)
+    self.assertEqual(query_key, self._SOURCE_KEY)
+    # One source table lookup serves both location and key.
+    wrapper.get_table.assert_called_once()
+
+  def test_source_kms_key_not_inherited(self):
+    """Regression guard: explicit key, user temp_dataset, non-CMEK source."""
+    cases = [
+        (
+            'explicit_key_wins',
+            self._SOURCE_KEY, {
+                'kms_key': self._KMS_KEY, 'location': 'US'
+            },
+            self._KMS_KEY),
+        ('user_temp_dataset', self._SOURCE_KEY, {
+            'temp_dataset': 'tmp'
+        }, None),
+        ('non_cmek_source', None, {}, None),
+    ]
+    for name, source_key, kwargs, expected in cases:
+      with self.subTest(name):
+        dataset_key, query_key, wrapper = self._run_transform_query_fn(
+            source_key, **kwargs)
+        self.assertEqual(dataset_key, expected)
+        self.assertEqual(query_key, expected)
+        if name == 'explicit_key_wins':
+          # Location and key are both known, so no source table lookup.
+          wrapper.get_table.assert_not_called()
+
+
+@unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
+class CleanupSignalTest(unittest.TestCase):
+  """Tests cleanup signals from the Read SDF and their deduplication."""
+  _TABLE_KEY = 'proj:dataset.table'
+
+  def test_read_emits_one_signal_per_stream(self):
+    for emit_raw_batches in (False, True):
+      with self.subTest(emit_raw_batches=emit_raw_batches):
+        fn = bqch._ReadStorageStreamsSDF(emit_raw_batches=emit_raw_batches)
+        fn._storage_client = mock.Mock()
+        fn._read_stream = mock.Mock(
+            side_effect=lambda _: iter([{
+                'change_timestamp': Timestamp(1)
+            }]))
+        fn._read_stream_raw = mock.Mock(
+            side_effect=lambda _: iter([(b'schema', b'batch')]))
+        element = bqch._QueryResult(
+            temp_table_ref=bigquery.TableReference(
+                projectId='proj', datasetId='dataset', tableId='table'),
+            range_start=Timestamp(0),
+            range_end=Timestamp(10))
+        # This split owns streams 1 and 2 out of 4.
+        tracker = bqch._StreamRestrictionTracker(
+            bqch._StreamRestriction(('s0', 's1', 's2', 's3'), 1, 3))
+        estimator = mock.Mock()
+        estimator.current_watermark.return_value = Timestamp(0)
+
+        outputs = list(fn.process(element, tracker, estimator))
+
+        signals = [
+            o.value for o in outputs if isinstance(o, beam.pvalue.TaggedOutput)
+        ]
+        self.assertEqual(
+            signals, [(self._TABLE_KEY, (1, 4)), (self._TABLE_KEY, (2, 4))])
+
+  def test_cleanup_deletes_once_after_all_distinct_streams(self):
+    cases = [
+        # Repeated signals for one stream must not count as other streams.
+        ('duplicate_index', [(1, 3)] * 3, 0),
+        # A late duplicate after deletion must not delete the table again.
+        ('all_indices_then_late_duplicate', [(0, 2), (1, 2), (0, 2)], 1),
+    ]
+    for name, signals, expected_deletes in cases:
+      with self.subTest(name):
+        with mock.patch.object(bigquery_tools,
+                               'BigQueryWrapper') as mock_wrapper:
+          with TestPipeline() as p:
+            _ = (
+                p
+                | beam.Create([(self._TABLE_KEY, s) for s in signals])
+                | beam.ParDo(bqch._CleanupTempTablesFn()))
+        self.assertEqual(
+            mock_wrapper.return_value._delete_table.call_count,
+            expected_deletes)
 
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')

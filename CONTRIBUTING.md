@@ -33,6 +33,7 @@ getting started. In particular, consider the following:
 - Have you shared your intent by creating an issue and commenting that you plan to take it on?
 - If the change is large, have you discussed it on the dev@ mailing list?
 - Is the change being proposed clearly explained and motivated?
+- If you used AI coding tools, have you reviewed our [AI-Assisted Contributions Policy](AI_POLICY.md) and personally reviewed every line of your diff?
 
 These steps and instructions on getting started are outlined below as well.
 
@@ -218,6 +219,9 @@ Execute:
 3. Use descriptive commit messages that make it easy to identify changes and provide a clear history.
 
 4. When your change is ready to be reviewed and merged, create a pull request.
+   - Contributors without write access may have at most **3 open non-draft pull requests** at a time (draft PRs do not count toward this cap; trusted repeat contributors may be added to the allowlist in `.asf.yaml`).
+   - All human authors must personally review every line of their PR and check the author review attestation checkbox in the PR template.
+   - See [AI_POLICY.md](AI_POLICY.md) for full expectations on AI-assisted code, concise human-edited PR descriptions, and human-written replies to review comments.
 
 5. Link to the issue you are addressing in your pull request.
 
@@ -239,16 +243,11 @@ manually and fix workflow issues, see the
 
 #### Get Reviewed
 
-Your pull requests should automatically have reviewers assigned within a few hours of opening it.
-If that doesn't happen for some reason, you can also request a review yourself.
+Your pull request will automatically have reviewers assigned by `pr-bot` once the required PR template attestation checkbox is checked, automated review findings are addressed (`ready-for-human`), and CI checks pass.
 
 1. Pull requests can only be merged by a
    [Beam committer](https://home.apache.org/phonebook.html?pmc=beam).
-   To find a committer for your area, either:
-  - look for similar code merges, or
-  - ask on [dev@beam.apache.org](https://beam.apache.org/community/contact-us/)
-
-   Use `R: @username` in the pull request to notify a reviewer.
+   Do not comment `R: @username` to manually request reviewers unless you are a committer or listed in `.github/REVIEWERS.yml`'s `trustedContributors` allowlist—`pr-bot` ignores manual reviewer commands from other accounts so reviewer load stays balanced.
 
 2. If you don't get any response in 3 business days, email the [dev@beam.apache.org mailing list](https://beam.apache.org/community/contact-us/) to ask for someone to look at your pull request.
 
@@ -295,6 +294,8 @@ If you didn't find the information you were looking for in this guide, please
 ## Find Efforts to Contribute to
 A great way to contribute is to join an existing effort. If you want to get involved but don’t have a project in mind, check our [list of open starter tasks](https://s.apache.org/beam-starter-tasks).
 For the most intensive efforts, check out the [roadmap](https://beam.apache.org/roadmap/).
+
+> **Prospective Google Summer of Code (GSoC) applicants:** Prior open or merged PRs to `apache/beam` will **not** be considered as a factor in GSoC selection. Instead, please showcase your Apache Beam usage (e.g., a custom component, pipeline, or benchmark) in your own public repository and link it in your proposal. See the [Beam GSoC guidelines](https://beam.apache.org/contribute/gsoc/) for details.
 
 ## Contributing to the Developer Documentation
 

@@ -409,6 +409,58 @@ class TestPartitionFiles(unittest.TestCase):
 
 class TestBigQueryFileLoads(_TestCaseWithTempDirCleanUp):
   @parameterized.expand([
+      ('load', None, None, {'load'}),
+      ('copy', 80, None, {'load', 'copy'}),
+      (
+          'schema_update',
+          80, ['ALLOW_FIELD_ADDITION'], {'load', 'copy', 'schema_update'}),
+  ])
+  @mock.patch.object(BigQueryWrapper, '_bigquery_client')
+  def test_bigquery_job_labels(
+      self,
+      unused_name,
+      max_partition_size,
+      schema_update_options,
+      expected_job_types,
+      mock_client):
+    jobs = {}
+
+    def insert_job(request, upload=None):
+      job = request.job
+      job.status = bigquery_api.JobStatus(state='DONE')
+      jobs[job.jobReference.jobId] = job
+      return job
+
+    client = mock_client.return_value
+    client.jobs.Insert.side_effect = insert_job
+    client.jobs.Get.side_effect = lambda request: jobs[request.jobId]
+    client.tables.Get.return_value.schema = bigquery_api.TableSchema()
+
+    with TestPipeline('FnApiRunner') as p:
+      _ = p | beam.Create(_ELEMENTS) | bigquery.WriteToBigQuery(
+          table='project:dataset.table',
+          schema=_ELEMENTS_SCHEMA,
+          method=bigquery.WriteToBigQuery.Method.FILE_LOADS,
+          custom_gcs_temp_location=self._new_tempdir(),
+          validate=False,
+          max_file_size=45,
+          max_partition_size=max_partition_size,
+          schema_update_options=schema_update_options,
+          bigquery_job_labels={'environment': 'test'})
+
+    job_types = set()
+    for job in jobs.values():
+      config = job.configuration
+      if config.copy:
+        job_types.add('copy')
+      else:
+        job_types.add('load' if config.load.sourceUris else 'schema_update')
+      labels = {p.key: p.value for p in config.labels.additionalProperties}
+      self.assertEqual('test', labels['environment'])
+      self.assertIn('step_name', labels)
+    self.assertEqual(expected_job_types, job_types)
+
+  @parameterized.expand([
       ('append', BigQueryDisposition.WRITE_APPEND),
       ('truncate', BigQueryDisposition.WRITE_TRUNCATE),
   ])

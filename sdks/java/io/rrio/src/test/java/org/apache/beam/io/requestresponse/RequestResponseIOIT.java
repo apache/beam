@@ -21,6 +21,7 @@ import static org.apache.beam.io.requestresponse.EchoITOptions.GRPC_ENDPOINT_ADD
 import static org.apache.beam.sdk.io.common.IOITHelper.readIOTestPipelineOptions;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.google.common.base.Strings;
 import com.google.protobuf.ByteString;
 import java.net.URI;
 import java.util.ArrayList;
@@ -32,7 +33,6 @@ import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.testinfra.mockapis.echo.v1.Echo.EchoRequest;
 import org.apache.beam.testinfra.mockapis.echo.v1.Echo.EchoResponse;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.junit.BeforeClass;

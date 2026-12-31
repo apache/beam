@@ -31,7 +31,6 @@ concurrency:
 
 # Setting explicit permissions for the action
 permissions:
-  actions: write
   pull-requests: write
   checks: write
   contents: read
@@ -57,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         job_name: [beam_PostCommit_Java_Examples_Dataflow_V2_Java]
-        java_version: ['17', '21', '25']
+        java_version: ['11', '17', '25']
     if: |
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'pull_request' ||
@@ -73,7 +72,7 @@ jobs:
         with:
           java-version: |
             ${{ matrix.java_version }}
-            11
+            21
       - name: run PostCommit Java Examples Dataflow V2 Java${{ matrix.java_version }} script
         uses: ./.github/actions/gradle-command-self-hosted-action
         with:

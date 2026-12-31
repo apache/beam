@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.flink.translation.wrappers.streaming.stableinput;
 
+import com.google.common.base.MoreObjects;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,7 +31,6 @@ import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.WindowedValue;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.MoreObjects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -100,6 +100,12 @@ class BufferedElements {
       this.timeDomain = timeDomain;
       this.outputTimestamp = outputTimestamp;
       this.timerFamilyId = timerFamilyId;
+    }
+
+    /** Returns this timer with the given key. */
+    <NewKeyT> Timer<NewKeyT> withKey(NewKeyT key) {
+      return new Timer<>(
+          timerId, timerFamilyId, key, window, timestamp, outputTimestamp, timeDomain);
     }
 
     @Override

@@ -351,6 +351,7 @@ tasks.register("javaioPreCommit") {
   dependsOn(":sdks:java:io:csv:build")
   dependsOn(":sdks:java:io:cdap:build")
   dependsOn(":sdks:java:io:clickhouse:build")
+  dependsOn(":sdks:java:io:couchbase:build")
   dependsOn(":sdks:java:io:datadog:build")
   dependsOn(":sdks:java:io:debezium:expansion-service:build")
   dependsOn(":sdks:java:io:debezium:build")
@@ -414,6 +415,7 @@ tasks.register("javaPostCommit") {
   dependsOn(":sdks:java:extensions:google-cloud-platform-core:postCommit")
   dependsOn(":sdks:java:extensions:zetasketch:postCommit")
   dependsOn(":sdks:java:extensions:ml:postCommit")
+  dependsOn(":sdks:java:io:expansion-service:integrationTest")
 }
 
 tasks.register("javaPostCommitSickbay") {
@@ -810,6 +812,8 @@ tasks.register("python313PostCommit") {
   dependsOn(":sdks:python:test-suites:direct:py313:postCommitIT")
   dependsOn(":sdks:python:test-suites:direct:py313:hdfsIntegrationTest")
   dependsOn(":sdks:python:test-suites:portable:py313:postCommitPy313")
+  dependsOn(":sdks:python:test-suites:direct:py313:inferencePostCommitIT")
+  dependsOn(":sdks:python:test-suites:dataflow:py313:inferencePostCommitIT")
 }
 
 tasks.register("python314PostCommit") {
@@ -942,8 +946,11 @@ tasks.register("checkSetup") {
 
 // if not disabled make spotlessApply dependency of compileJava and compileTestJava
 val disableSpotlessCheck: String by project
+val isRelease = project.findProperty("isRelease")?.let {
+  it == "" || it.toString().toBoolean()
+} ?: false
 val isSpotlessDisabled = (project.hasProperty("disableSpotlessCheck") &&
-        disableSpotlessCheck == "true") || project.hasProperty("disableSpotlessApply")
+        disableSpotlessCheck == "true") || project.hasProperty("disableSpotlessApply") || isRelease
 if (!isSpotlessDisabled) {
   subprojects {
     afterEvaluate {

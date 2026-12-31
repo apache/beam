@@ -17,12 +17,13 @@
  */
 package org.apache.beam.runners.dataflow.worker.windmill.client.grpc;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.truth.Truth.assertThat;
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkNotNull;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -63,7 +64,6 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessServerBuil
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.testing.GrpcCleanupRule;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.util.MutableHandlerRegistry;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -529,7 +529,7 @@ public class GrpcDirectGetWorkStreamTest {
       CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
       TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
       GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
-      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(3).setBytes(1000).build();
+      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(4).setBytes(1000).build();
       Set<Windmill.WorkItem> scheduledWorkItems = Collections.synchronizedSet(new HashSet<>());
       serviceRegistry.addService(testStub);
       stream =
@@ -550,14 +550,14 @@ public class GrpcDirectGetWorkStreamTest {
       Windmill.WorkItem workItem2 = createWorkItem("somewhat_long_key2", 2L);
       Windmill.WorkItem workItem3 = createWorkItem("somewhat_long_key3", 3L);
 
-      // Inject 3 items in a single response while async sends are deferred. Item 2 brings
-      // in-flight items down to 1 (<= 2/2) and records a +2 extension; Item 3 must observe that
-      // updated budget and NOT queue a duplicate extension.
+      // Inject 3 of 4 items in a single response while async sends are deferred. Per-chunk
+      // accounting brings in-flight items to 1 (< 50% of 4) and records a single +3 extension
+      // refilling back up to initialBudget.
       executor.deferring = true;
       testStub.injectResponse(createResponse(workItem1, workItem2, workItem3));
 
-      // Raise max budget before queued sends execute; delta must reflect the +2 extension already
-      // recorded by Item 2.
+      // Raise max budget before queued sends execute; delta must reflect the +3 extension already
+      // recorded for the chunk (so only finalBudget - initialBudget is requested).
       GetWorkBudget finalBudget = GetWorkBudget.builder().setItems(10).setBytes(2000).build();
       stream.setBudget(finalBudget);
       executor.deferring = false;
@@ -570,11 +570,74 @@ public class GrpcDirectGetWorkStreamTest {
       assertThat(requests).hasSize(expectedRequests);
       assertHeader(requests.get(0), initialBudget);
       long itemSize = workItem1.getSerializedSize();
+      // First extension refills back up to initialBudget from the 3 received items.
       assertThat(requests.get(1).getRequestExtension())
-          .isEqualTo(extension(GetWorkBudget.builder().setItems(2).setBytes(2 * itemSize).build()));
+          .isEqualTo(extension(GetWorkBudget.builder().setItems(3).setBytes(3 * itemSize).build()));
+      // Second extension is the delta between finalBudget and initialBudget.
       assertThat(requests.get(2).getRequestExtension())
-          .isEqualTo(
-              extension(GetWorkBudget.builder().setItems(8).setBytes(1000 + itemSize).build()));
+          .isEqualTo(extension(finalBudget.subtract(initialBudget)));
+    } finally {
+      shutdownStreamAndExecutor(executor);
+    }
+  }
+
+  @Test
+  public void testConsumedWorkItems_batchedChunkRefillsOnceBelowHalfThreshold()
+      throws InterruptedException {
+    DeferrableScheduledExecutorService executor = new DeferrableScheduledExecutorService();
+    try {
+      int expectedRequests = 3;
+      CountDownLatch waitForRequests = new CountDownLatch(expectedRequests);
+      TestGetWorkRequestObserver requestObserver = new TestGetWorkRequestObserver(waitForRequests);
+      GetWorkStreamTestStub testStub = new GetWorkStreamTestStub(requestObserver);
+      GetWorkBudget initialBudget = GetWorkBudget.builder().setItems(4).setBytes(1000).build();
+      Set<Windmill.WorkItem> scheduledWorkItems = Collections.synchronizedSet(new HashSet<>());
+      serviceRegistry.addService(testStub);
+      stream =
+          createDirectGetWorkStream(
+              initialBudget,
+              (work,
+                  serializedWorkItemSize,
+                  watermarks,
+                  processingContext,
+                  drainMode,
+                  appliedFinalizeIds,
+                  getWorkStreamLatencies) -> scheduledWorkItems.add(work),
+              executor,
+              Duration.ZERO);
+      stream.start();
+
+      Windmill.WorkItem workItem1 = createWorkItem("key1", 1L);
+      Windmill.WorkItem workItem2 = createWorkItem("key2", 2L);
+      Windmill.WorkItem workItem3 = createWorkItem("key3", 3L);
+      Windmill.WorkItem workItem4 = createWorkItem("key4", 4L);
+      Windmill.WorkItem workItem5 = createWorkItem("key5", 5L);
+      Windmill.WorkItem workItem6 = createWorkItem("key6", 6L);
+      Windmill.WorkItem workItem7 = createWorkItem("key7", 7L);
+
+      // 2 of 4 items leaves exactly 50% (inFlight == request == 2); must NOT send an extension yet.
+      testStub.injectResponse(createResponse(workItem1, workItem2));
+      assertThat(requestObserver.sent()).hasSize(1);
+
+      // 1 more item brings inFlight to 1 (< 50% of 4); must send a +3 extension.
+      testStub.injectResponse(createResponse(workItem3));
+
+      // A full 4-item batched chunk must send a single +4 extension (not split mid-chunk).
+      testStub.injectResponse(createResponse(workItem4, workItem5, workItem6, workItem7));
+
+      assertTrue(waitForRequests.await(5, TimeUnit.SECONDS));
+      assertThat(scheduledWorkItems)
+          .containsExactly(
+              workItem1, workItem2, workItem3, workItem4, workItem5, workItem6, workItem7);
+
+      List<Windmill.StreamingGetWorkRequest> requests = requestObserver.sent();
+      assertThat(requests).hasSize(expectedRequests);
+      assertHeader(requests.get(0), initialBudget);
+      long itemSize = workItem1.getSerializedSize();
+      assertThat(requests.get(1).getRequestExtension())
+          .isEqualTo(extension(GetWorkBudget.builder().setItems(3).setBytes(3 * itemSize).build()));
+      assertThat(requests.get(2).getRequestExtension())
+          .isEqualTo(extension(GetWorkBudget.builder().setItems(4).setBytes(4 * itemSize).build()));
     } finally {
       shutdownStreamAndExecutor(executor);
     }

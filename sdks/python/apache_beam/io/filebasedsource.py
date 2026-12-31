@@ -28,6 +28,7 @@ For an example implementation of :class:`FileBasedSource` see
 
 # pytype: skip-file
 
+import os
 from typing import Callable
 from typing import Iterable
 from typing import Union
@@ -71,7 +72,9 @@ class FileBasedSource(iobase.BoundedSource):
     """Initializes :class:`FileBasedSource`.
 
     Args:
-      file_pattern (str): the file glob to read a string or a
+      file_pattern: the file glob to read, as a string, an
+        :class:`os.PathLike` object such as :class:`pathlib.Path` (local
+        paths only), or a
         :class:`~apache_beam.options.value_provider.ValueProvider`
         (placeholder to inject a runtime value).
       min_bundle_size (int): minimum size of bundles that should be generated
@@ -96,7 +99,7 @@ class FileBasedSource(iobase.BoundedSource):
 
     Raises:
       TypeError: when **compression_type** is not valid or if
-        **file_pattern** is not a :class:`str` or a
+        **file_pattern** is not a :class:`str`, an :class:`os.PathLike`, or a
         :class:`~apache_beam.options.value_provider.ValueProvider`.
       ValueError: when compression and splittable files are
         specified.
@@ -104,10 +107,12 @@ class FileBasedSource(iobase.BoundedSource):
         result.
     """
 
+    if isinstance(file_pattern, os.PathLike):
+      file_pattern = os.fspath(file_pattern)
     if not isinstance(file_pattern, (str, ValueProvider)):
       raise TypeError(
-          '%s: file_pattern must be of type string'
-          ' or ValueProvider; got %r instead' %
+          '%s: file_pattern must be of type string,'
+          ' os.PathLike[str] or ValueProvider; got %r instead' %
           (self.__class__.__name__, file_pattern))
 
     if isinstance(file_pattern, str):

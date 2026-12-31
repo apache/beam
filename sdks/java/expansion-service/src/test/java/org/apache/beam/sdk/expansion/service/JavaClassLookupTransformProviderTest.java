@@ -31,6 +31,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Resources;
 import java.io.IOException;
 import java.io.Serializable;
 import java.net.URL;
@@ -64,9 +68,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.InvalidProtocolBufferException;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Resources;
 import org.hamcrest.Matchers;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -209,6 +210,11 @@ public class JavaClassLookupTransformProviderTest {
     public DummyTransformWithConstructorAndBuilderMethods withIntField1(int intField1) {
       this.intField1 = intField1;
       return this;
+    }
+
+    @Override
+    public String toString() {
+      return "DummyTransform{" + strField1 + ", " + strField2 + "}";
     }
   }
 
@@ -1136,6 +1142,9 @@ public class JavaClassLookupTransformProviderTest {
                 testClassLookupExpansionRequestConstruction(
                     payloadBuilder.build(), ImmutableMap.of()));
     assertTrue(thrown.getMessage().contains("Could not find a matching method"));
+    String stackTrace = Throwables.getStackTraceAsString(thrown);
+    assertFalse(stackTrace, stackTrace.contains("test_str_1"));
+    assertFalse(stackTrace, stackTrace.contains("test_str_2"));
   }
 
   private SchemaApi.Schema getProtoSchemaFromRow(Row row) {

@@ -17,7 +17,7 @@
  */
 package org.apache.beam.sdk.util.construction.graph;
 
-import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.emptyIterable;
@@ -25,6 +25,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.Collections;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -42,7 +43,6 @@ import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.graph.PipelineNode.PCollectionNode;
 import org.apache.beam.sdk.util.construction.graph.PipelineNode.PTransformNode;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
 import org.hamcrest.Description;
 import org.hamcrest.TypeSafeMatcher;
 import org.junit.Before;
@@ -304,6 +304,77 @@ public class GreedyStageFuserTest {
             PipelineNode.pCollection(
                 "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())));
     assertThat(subgraph, hasSubtransforms("parDo"));
+  }
+
+  @Test
+  public void materializesWithStableInputConsumerWhenBreakingBeforeStableInput() {
+    // (impulse.out) -> parDo -> (parDo.out)
+    // (parDo.out) -> stable -> stable.out
+    // stable requires stable input, which prevents it from fusing with an upstream ParDo
+    PTransform parDoTransform =
+        PTransform.newBuilder()
+            .putInputs("input", "impulse.out")
+            .putOutputs("output", "parDo.out")
+            .setSpec(
+                FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                    .setPayload(
+                        ParDoPayload.newBuilder()
+                            .setDoFn(FunctionSpec.newBuilder())
+                            .build()
+                            .toByteString()))
+            .setEnvironmentId("common")
+            .build();
+    PTransform stableTransform =
+        PTransform.newBuilder()
+            .putInputs("input", "parDo.out")
+            .putOutputs("output", "stable.out")
+            .setSpec(
+                FunctionSpec.newBuilder()
+                    .setUrn(PTransformTranslation.PAR_DO_TRANSFORM_URN)
+                    .setPayload(
+                        ParDoPayload.newBuilder()
+                            .setDoFn(FunctionSpec.newBuilder())
+                            .setRequiresStableInput(true)
+                            .build()
+                            .toByteString()))
+            .setEnvironmentId("common")
+            .build();
+
+    Components components =
+        partialComponents.toBuilder()
+            .putTransforms("parDo", parDoTransform)
+            .putPcollections(
+                "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())
+            .putTransforms("stable", stableTransform)
+            .putPcollections(
+                "stable.out", PCollection.newBuilder().setUniqueName("stable.out").build())
+            .putEnvironments("common", Environments.createDockerEnvironment("common"))
+            .build();
+    Set<PTransformNode> initialNodes =
+        ImmutableSet.of(PipelineNode.pTransform("parDo", parDoTransform));
+
+    ExecutableStage withBreak =
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components, true), impulseOutputNode, initialNodes);
+    assertThat(
+        withBreak.getOutputPCollections(),
+        contains(
+            PipelineNode.pCollection(
+                "parDo.out", PCollection.newBuilder().setUniqueName("parDo.out").build())));
+    assertThat(withBreak, hasSubtransforms("parDo"));
+
+    ExecutableStage withoutBreak =
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components, false), impulseOutputNode, initialNodes);
+    assertThat(withoutBreak.getOutputPCollections(), emptyIterable());
+    assertThat(withoutBreak, hasSubtransforms("parDo", "stable"));
+
+    ExecutableStage defaultFusion =
+        GreedyStageFuser.forGrpcPortRead(
+            QueryablePipeline.forPrimitivesIn(components), impulseOutputNode, initialNodes);
+    assertThat(defaultFusion.getOutputPCollections(), emptyIterable());
+    assertThat(defaultFusion, hasSubtransforms("parDo", "stable"));
   }
 
   @Test

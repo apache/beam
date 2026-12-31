@@ -385,19 +385,29 @@ class PrismJobServer(job_server.SubprocessJobServer):
     return PrismJobServer._construct_download_url(
         version, root_tag, platform.system(), platform.machine())
 
+  @classmethod
+  def _installed_prism_path(cls) -> str:
+    bin_name = 'prism.exe' if platform.system() == 'Windows' else 'prism'
+    return os.path.normpath(os.path.join(cls.BIN_CACHE, bin_name))
+
   @staticmethod
-  def _install_from_source(version):
+  def _is_concurrent_write_error(output: str, target_path: str) -> bool:
+    return (
+        os.path.isfile(target_path) and
+        os.path.normcase(target_path) in os.path.normcase(output))
+
+  @classmethod
+  def _install_from_source(cls, version):
     """Builds and installs Prism from a Go source package.
     It first tries the local module, then falls back to @latest.
     """
     # This is a development version! Assume Go is installed.
     # Set the install directory to the cache location.
-    envdict = {**os.environ, "GOBIN": PrismJobServer.BIN_CACHE}
+    target_path = cls._installed_prism_path()
+    envdict = {**os.environ, "GOBIN": cls.BIN_CACHE}
     PRISMPKG = "github.com/apache/beam/sdks/v2/go/cmd/prism"
 
-    _LOGGER.info(
-        'Installing prism from local source into "%s".',
-        PrismJobServer.BIN_CACHE)
+    _LOGGER.info('Installing prism from local source into "%s".', cls.BIN_CACHE)
     process = subprocess.run(["go", "install", PRISMPKG],
                              stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT,
@@ -405,10 +415,15 @@ class PrismJobServer(job_server.SubprocessJobServer):
                              check=False)
     if process.returncode == 0:
       # Successfully installed
-      return '%s/prism' % (PrismJobServer.BIN_CACHE)
+      return target_path
 
     # We failed to build for some reason.
     output = process.stdout.decode("utf-8")
+    if cls._is_concurrent_write_error(output, target_path):
+      _LOGGER.warning(
+          'Skipping overwrite of existing %s due to concurrent write.',
+          target_path)
+      return target_path
     if ("not in a module" not in output) and ("no required module provides"
                                               not in output):
       # This branch handles two classes of failures:
@@ -432,9 +447,7 @@ class PrismJobServer(job_server.SubprocessJobServer):
 
     # Fallback to using the @latest version of prism, which works everywhere.
     _LOGGER.info(
-        'Installing prism from "%s@latest" into "%s".',
-        PRISMPKG,
-        PrismJobServer.BIN_CACHE)
+        'Installing prism from "%s@latest" into "%s".', PRISMPKG, cls.BIN_CACHE)
     process = subprocess.run(["go", "install", PRISMPKG + "@latest"],
                              stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT,
@@ -442,9 +455,14 @@ class PrismJobServer(job_server.SubprocessJobServer):
                              check=False)
 
     if process.returncode == 0:
-      return '%s/prism' % (PrismJobServer.BIN_CACHE)
+      return target_path
 
     output = process.stdout.decode("utf-8")
+    if cls._is_concurrent_write_error(output, target_path):
+      _LOGGER.warning(
+          'Skipping overwrite of existing %s due to concurrent write.',
+          target_path)
+      return target_path
     raise ValueError(
         'We were unable to execute the subprocess "%s" to automatically '
         'build prism.\nAlternatively provide an alternate binary with the '
@@ -473,7 +491,7 @@ class PrismJobServer(job_server.SubprocessJobServer):
   def _get_executable_path(self) -> str:
     """Orchestrates the process of getting a ready-to-use Prism binary."""
     source = self._resolve_source_path()
-    if source == "%s/prism" % (self.BIN_CACHE):
+    if source == self._installed_prism_path():
       # source is from go installation, so it is already a local binary
       return self._prepare_executable(source, self.BIN_CACHE, True)
 

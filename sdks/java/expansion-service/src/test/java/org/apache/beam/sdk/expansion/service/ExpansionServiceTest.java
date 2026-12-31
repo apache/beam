@@ -29,10 +29,17 @@ import static org.hamcrest.Matchers.hasProperty;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.google.auto.service.AutoService;
 import com.google.auto.value.AutoValue;
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
+import com.google.common.io.Resources;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -69,10 +76,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.Struct;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.Value;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Resources;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matchers;
 import org.junit.Assert;
@@ -290,6 +293,39 @@ public class ExpansionServiceTest {
     assertThat(expandedTransform.getInputsCount(), Matchers.is(0));
     assertThat(expandedTransform.getOutputsCount(), Matchers.is(1));
     assertThat(expandedTransform.getSubtransformsCount(), greaterThan(0));
+  }
+
+  @Test
+  public void testExpansionErrorOmitsConfigurationValues() {
+    ExternalTransforms.ExternalConfigurationPayload payload =
+        encodeRowIntoExternalConfigurationPayload(
+            Row.withSchema(Schema.of(Field.of("password", FieldType.STRING)))
+                .withFieldValue("password", "s3cret")
+                .build());
+
+    Pipeline p = Pipeline.create();
+    RunnerApi.Pipeline pipelineProto = PipelineTranslation.toProto(p);
+    ExpansionApi.ExpansionRequest request =
+        ExpansionApi.ExpansionRequest.newBuilder()
+            .setComponents(pipelineProto.getComponents())
+            .setTransform(
+                RunnerApi.PTransform.newBuilder()
+                    .setUniqueName(TEST_NAME)
+                    .setSpec(
+                        RunnerApi.FunctionSpec.newBuilder()
+                            .setUrn(GenerateSequence.External.URN)
+                            .setPayload(payload.toByteString())))
+            .setNamespace(TEST_NAMESPACE)
+            .build();
+
+    RuntimeException thrown =
+        assertThrows(RuntimeException.class, () -> expansionService.expand(request));
+    String stackTrace = Throwables.getStackTraceAsString(thrown);
+    assertTrue(
+        stackTrace,
+        stackTrace.contains(
+            GenerateSequence.External.URN + " with configuration fields [password]"));
+    assertFalse(stackTrace, stackTrace.contains("s3cret"));
   }
 
   @Test

@@ -41,16 +41,18 @@ def dockerJavaImageName = project(':runners:google-cloud-dataflow-java').ext.doc
 // If -PuseExecutableStage is set, the use_executable_stage_bundle_execution wil be enabled.
 def fnapiExperiments = project.hasProperty('useExecutableStage') ? 'beam_fn_api_use_deprecated_read,use_executable_stage_bundle_execution' : "beam_fn_api,beam_fn_api_use_deprecated_read"
 
-// For testing impersonation, we use three ingredients:
-//  - a principal to impersonate
-//  - a dataflow service account that only that principal is allowed to launch jobs as
-//  - a temp root that only the above two accounts have access to
+// For testing impersonation, we use three ingredients (provisioned in
+// infra/iam/impersonation_test.tf):
+//  - a least-privilege principal to impersonate (tagged `impersonatable`)
+//  - a Dataflow worker service account that only that principal can act as
+//  - an isolated temp root accessible only to the above two accounts
 //
-// Jenkins and Dataflow workers both run as GCE default service account. So we remove that account from all the above.
-def impersonateServiceAccount = project.findProperty('gcpImpersonateServiceAccount') ?: 'allows-impersonation@apache-beam-testing.iam.gserviceaccount.com'
+// The CI test runner service account has no direct access to the worker
+// account or temp bucket and must impersonate the test principal.
+def impersonateServiceAccount = project.findProperty('gcpImpersonateServiceAccount') ?: 'beam-impersonation-test@apache-beam-testing.iam.gserviceaccount.com'
 def dataflowWorkerImpersonationServiceAccount = project.findProperty('dataflowWorkerImpersonationServiceAccount') ?:
-        "impersonation-dataflow-worker@apache-beam-testing.iam.gserviceaccount.com"
-def impersonationTempRoot = project.findProperty('gcpImpersonationTempRoot') ?: 'gs://impersonation-test-bucket/tmproot'
+        "beam-impersonation-worker@apache-beam-testing.iam.gserviceaccount.com"
+def impersonationTempRoot = project.findProperty('gcpImpersonationTempRoot') ?: 'gs://apache-beam-testing-impersonation-test/tmproot'
 
 
 /*
@@ -73,7 +75,7 @@ def commonConfig = { Map args ->
     def runWordCount = args?.runWordCount ?: 'only'
 
     def actualDataflowWorkerJar = args.dataflowWorkerJar
-    def actualWorkerHarnessContainerImage = args.workerHarnessContainerImage ?: ''
+    def actualWorkerHarnessContainerImage = args.workerHarnessContainerImage
     def actualGcsTempRoot = args.gcsTempRoot ?: gcsTempRoot
     def additionalOptions = args.additionalOptions ?: []
 
@@ -98,8 +100,18 @@ def commonConfig = { Map args ->
                "--region=${gcpRegion}",
                "--tempRoot=${actualGcsTempRoot}",
                "--runner=TestDataflowRunner",
-               "--dataflowWorkerJar=${actualDataflowWorkerJar}",
-               "--workerHarnessContainerImage=${actualWorkerHarnessContainerImage}"]
+               "--dataflowWorkerJar=${actualDataflowWorkerJar}"]
+       def effectiveJavaVersion = project.findProperty('testJavaVersion')
+               ? JavaVersion.toVersion(project.findProperty('testJavaVersion') as String)
+               : JavaVersion.current()
+       if (actualWorkerHarnessContainerImage) {
+           preCommitBeamTestPipelineOptions += ["--workerHarnessContainerImage=${actualWorkerHarnessContainerImage}"]
+       } else if (effectiveJavaVersion == JavaVersion.VERSION_11) {
+           // Set workerHarnessContainerImage to empty to make Dataflow pick up the non-versioned
+           // container image (currently on Java 11), which handles a staged worker jar.
+           // For other Java versions, omit it so the client picks up the current beam-master container.
+           preCommitBeamTestPipelineOptions += ["--workerHarnessContainerImage="]
+       }
        preCommitBeamTestPipelineOptions += additionalOptions
        systemProperty "beamTestPipelineOptions", JsonOutput.toJson(preCommitBeamTestPipelineOptions)
      }
@@ -140,55 +152,18 @@ tasks.register('verifyFnApiWorker', Test) {
 tasks.register('postCommitLegacyWorker', Test) {
     dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
     def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
+    // When testJavaVersion is unset or matches the Gradle JVM version, WordCountIT/WindowedWordCountIT
+    // are already exercised in PreCommit on the default Java version, so exclude them here.
+    def testJavaVersion = project.findProperty('testJavaVersion') as String
+    def sameJavaVersion = !testJavaVersion || JavaVersion.toVersion(testJavaVersion) == JavaVersion.current()
+    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: sameJavaVersion ? 'exclude' : 'include')
 }
 
 tasks.register('javaPostCommit') {
     dependsOn postCommitLegacyWorker
-}
-
-tasks.register('postCommitLegacyWorkerJava8', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "8"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'only')
-}
-
-tasks.register('java8PostCommit') {
-    dependsOn postCommitLegacyWorkerJava8
-}
-
-tasks.register('postCommitLegacyWorkerJava17', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "17"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'only')
-}
-
-tasks.register('java17PostCommit') {
-    dependsOn postCommitLegacyWorkerJava17
-}
-
-tasks.register('postCommitLegacyWorkerJava21', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "21"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
-}
-
-tasks.register('java21PostCommit') {
-    dependsOn postCommitLegacyWorkerJava21
-}
-
-tasks.register('postCommitLegacyWorkerJava25', Test) {
-    dependsOn ":runners:google-cloud-dataflow-java:worker:shadowJar"
-    def dataflowWorkerJar = project.findProperty('dataflowWorkerJar') ?: project(":runners:google-cloud-dataflow-java:worker").shadowJar.archivePath
-    systemProperty "java.specification.version", "25"
-    with commonConfig(dataflowWorkerJar: dataflowWorkerJar, runWordCount: 'exclude')
-}
-
-tasks.register('java25PostCommit') {
-    dependsOn postCommitLegacyWorkerJava25
+    if (project.hasProperty("testJavaVersion")) {
+        dependsOn ":sdks:java:testing:test-utils:verifyJavaVersion${project.property("testJavaVersion")}"
+    }
 }
 
 tasks.register('preCommit') {

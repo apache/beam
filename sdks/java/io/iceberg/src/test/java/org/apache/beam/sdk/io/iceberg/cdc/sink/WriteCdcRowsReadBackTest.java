@@ -35,6 +35,9 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -60,10 +63,12 @@ import org.apache.beam.sdk.io.iceberg.DynamicDestinations;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
 import org.apache.beam.sdk.io.iceberg.IcebergIO;
 import org.apache.beam.sdk.io.iceberg.IcebergUtils;
+import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
 import org.apache.beam.sdk.transforms.Create;
@@ -76,9 +81,6 @@ import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.ValueKind;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableSet;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -389,6 +391,91 @@ public class WriteCdcRowsReadBackTest {
     assertThat(readRows(t), containsInAnyOrder("2:b:y", "3:c:z"));
   }
 
+  /**
+   * Keys that differ only below a microsecond stay apart: on a v3 table with a {@code
+   * timestamptz_ns} key, a later window's delete removes one row and leaves its neighbors.
+   */
+  @Test
+  public void crossCommitDeleteOfANanosKeyLeavesItsNeighbors() {
+    org.apache.iceberg.Schema icebergSchema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "ts", Types.TimestampNanoType.withZone()),
+            Types.NestedField.optional(2, "name", Types.StringType.get()));
+    TableIdentifier id =
+        createTable(
+            "nanos",
+            icebergSchema,
+            ImmutableSet.of(1),
+            3,
+            PartitionSpec.builderFor(icebergSchema).day("ts").build());
+    Table t = catalog.loadTable(id);
+    Schema inputSchema = inputSchemaFor(t);
+    Instant ts = Instant.parse("2024-03-15T10:30:00.123456789Z");
+
+    TestStream<KV<ValueKind, Row>> stream =
+        testStream(inputSchema)
+            .advanceWatermarkTo(BASE)
+            .addElements(
+                at(INSERT, row(inputSchema, ts, "a", 1L), 1),
+                at(INSERT, row(inputSchema, ts.plusNanos(1), "b", 1L), 2),
+                at(INSERT, row(inputSchema, ts.plusNanos(2), "c", 1L), 3))
+            .advanceWatermarkTo(BASE.plus(Duration.standardSeconds(70))) // window 0 commits
+            .addElements(at(DELETE, row(inputSchema, ts.plusNanos(1), "b", 2L), 61))
+            .advanceWatermarkTo(BASE.plus(Duration.standardSeconds(130))) // window 1 commits
+            .advanceWatermarkToInfinity();
+
+    streamingInput(inputSchema, stream)
+        .apply(
+            IcebergIO.writeCdcRows(catalogConfig())
+                .to(id)
+                .withSequenceNumberColumn("seq")
+                .withTriggeringFrequency(WINDOW));
+    p.run().waitUntilFinish();
+
+    assertThat(snapshotCount(t), equalTo(2));
+    assertThat(readColumns(t, "name"), containsInAnyOrder("a", "c"));
+  }
+
+  /** A millis key writes into a nanos column unchanged, and a later delete of it matches. */
+  @Test
+  public void crossCommitDeleteOfAMillisKeyInANanosColumn() {
+    org.apache.iceberg.Schema icebergSchema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "ts", Types.TimestampNanoType.withZone()),
+            Types.NestedField.optional(2, "name", Types.StringType.get()));
+    TableIdentifier id =
+        createTable("millis", icebergSchema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+    Table t = catalog.loadTable(id);
+    Schema inputSchema =
+        Schema.builder()
+            .addLogicalTypeField("ts", Timestamp.MILLIS)
+            .addNullableField("name", Schema.FieldType.STRING)
+            .addInt64Field("seq")
+            .build();
+    Instant ts = Instant.parse("2024-03-15T10:30:00.123Z");
+
+    TestStream<KV<ValueKind, Row>> stream =
+        testStream(inputSchema)
+            .advanceWatermarkTo(BASE)
+            .addElements(
+                at(INSERT, row(inputSchema, ts, "a", 1L), 1),
+                at(INSERT, row(inputSchema, ts.plusMillis(1), "b", 1L), 2))
+            .advanceWatermarkTo(BASE.plus(Duration.standardSeconds(70))) // window 0 commits
+            .addElements(at(DELETE, row(inputSchema, ts.plusMillis(1), "b", 2L), 61))
+            .advanceWatermarkTo(BASE.plus(Duration.standardSeconds(130))) // window 1 commits
+            .advanceWatermarkToInfinity();
+
+    streamingInput(inputSchema, stream)
+        .apply(
+            IcebergIO.writeCdcRows(catalogConfig())
+                .to(id)
+                .withSequenceNumberColumn("seq")
+                .withTriggeringFrequency(WINDOW));
+    p.run().waitUntilFinish();
+
+    assertThat(readColumns(t, "ts", "name"), contains(micros(ts) + ":a"));
+  }
+
   // -----------------------------------------------------------------------------------------------
   // 4. Upsert across commit windows
   // -----------------------------------------------------------------------------------------------
@@ -633,6 +720,41 @@ public class WriteCdcRowsReadBackTest {
             "1:" + micros(afterEpoch) + ":after",
             "2:" + micros(updated) + ":before-updated",
             "3:" + micros(longBeforeEpoch) + ":long-before"));
+  }
+
+  /** Geo values, also inside a list, survive the whole sink, an update included. */
+  @Test
+  public void geoValuesRoundTrip() {
+    org.apache.iceberg.Schema icebergSchema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "shape", Types.GeometryType.of("EPSG:3857")),
+            Types.NestedField.optional(
+                3, "places", Types.ListType.ofRequired(4, Types.GeographyType.crs84())));
+    TableIdentifier id =
+        createTable("geo", icebergSchema, ImmutableSet.of(1), 3, PartitionSpec.unpartitioned());
+    Table t = catalog.loadTable(id);
+    Schema inputSchema = inputSchemaFor(t);
+    byte[] point = TestFixtures.wkbPoint(1, 2);
+    byte[] other = TestFixtures.wkbPoint(3, 4);
+
+    boundedInput(
+            inputSchema,
+            KV.of(INSERT, row(inputSchema, 1, point, ImmutableList.of(point), 1L)),
+            KV.of(UPDATE_BEFORE, row(inputSchema, 1, point, ImmutableList.of(point), 2L)),
+            KV.of(UPDATE_AFTER, row(inputSchema, 1, other, Arrays.asList(point, other), 2L)),
+            KV.of(INSERT, row(inputSchema, 2, point, null, 1L)))
+        .apply(IcebergIO.writeCdcRows(catalogConfig()).to(id).withSequenceNumberColumn("seq"));
+    p.run().waitUntilFinish();
+
+    t.refresh();
+    Schema dataSchema = IcebergUtils.icebergSchemaToBeamSchema(t.schema());
+    assertThat(
+        ImmutableList.copyOf(IcebergGenerics.read(t).build()),
+        containsInAnyOrder(
+            IcebergUtils.beamRowToIcebergRecord(
+                t.schema(), row(dataSchema, 1, other, Arrays.asList(point, other))),
+            IcebergUtils.beamRowToIcebergRecord(t.schema(), row(dataSchema, 2, point, null))));
   }
 
   // -----------------------------------------------------------------------------------------------

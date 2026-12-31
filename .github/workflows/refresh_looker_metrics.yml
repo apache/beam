@@ -19,13 +19,25 @@ name: Refresh Looker Performance Metrics
 
 on:
   workflow_dispatch:
+    inputs:
+      LOOKERSDK_CLIENT_ID:
+        description: Your Looker Client ID.
+        required: false
+      LOOKERSDK_CLIENT_SECRET:
+        description: Your Looker Client Secret.
+        required: false
+  schedule:
+    - cron: "0 6 * * 0"
 
 env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  LOOKERSDK_BASE_URL: ${{ secrets.LOOKERSDK_BASE_URL }}
-  LOOKERSDK_CLIENT_ID: ${{ secrets.LOOKERSDK_CLIENT_ID }}
-  LOOKERSDK_CLIENT_SECRET: ${{ secrets.LOOKERSDK_CLIENT_SECRET }}
+  LOOKERSDK_BASE_URL: 'https://28cd0c7f-7a84-428c-bfa7-6e8316f6931b.looker.app'
+  LOOKERSDK_CLIENT_ID: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.LOOKERSDK_CLIENT_ID || secrets.LOOKERSDK_CLIENT_ID }}
+  LOOKERSDK_CLIENT_SECRET: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.LOOKERSDK_CLIENT_SECRET || secrets.LOOKERSDK_CLIENT_SECRET }}
   GCS_BUCKET: 'public_looker_explores_us_a3853f40'
+
+permissions:
+  contents: read
 
 jobs:
   refresh_looker_metrics:
@@ -39,7 +51,7 @@ jobs:
           python-version: 3.11
       - run: pip install requests google-cloud-storage looker-sdk
       - name: Authenticate on GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           service_account: ${{ secrets.GCP_SA_EMAIL }}
           credentials_json: ${{ secrets.GCP_SA_KEY }}

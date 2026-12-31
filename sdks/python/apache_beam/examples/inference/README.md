@@ -782,7 +782,7 @@ The pipeline reads sentences, performs basic preprocessing to convert the last w
 
 To use this transform, you need a dataset and model for language modeling.
 
-1. Choose a checkpoint to load from Hugging Face Hub, eg:[MaskedLanguageModel](https://huggingface.co/stevhliu/my_awesome_eli5_mlm_model).
+1. Choose a checkpoint to load from Hugging Face Hub, eg:[MaskedLanguageModel](https://huggingface.co/FacebookAI/roberta-base).
 2. (Optional) Create a file named `SENTENCES.txt` that contains sentences to feed into the model. The content of the file should be similar to the following example:
 ```
 The capital of France is Paris .
@@ -807,13 +807,13 @@ For example, if you've followed the naming conventions recommended above:
 python -m apache_beam.examples.inference.huggingface_language_modeling \
   --input SENTENCES.txt \
   --output predictions.csv \
-  --model_name "stevhliu/my_awesome_eli5_mlm_model"
+  --model_name "FacebookAI/roberta-base"
 ```
 Or, using the default example sentences:
 ```sh
 python -m apache_beam.examples.inference.huggingface_language_modeling \
   --output predictions.csv \
-  --model_name "stevhliu/my_awesome_eli5_mlm_model"
+  --model_name "FacebookAI/roberta-base"
 ```
 
 This writes the output to the `predictions.csv` with contents like:
@@ -936,11 +936,11 @@ python -m apache_beam.examples.inference.vllm_text_completion \
   --temp_location <temp gcs location> \
   --worker_harness_container_image "gcr.io/apache-beam-testing/beam-ml/vllm:latest" \
   --machine_type "n1-standard-4" \
-  --dataflow_service_options "worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:5xx" \
+  --dataflow_service_options "worker_accelerator=type:nvidia-tesla-t4;count:1;install-nvidia-driver:latest" \
   --staging_location <temp gcs location>
 ```
 
-Make sure to enable the 5xx driver since vLLM only works with 5xx drivers, not 4xx.
+Make sure to specify `install-nvidia-driver:latest` since vLLM requires a newer NVIDIA driver than Dataflow's default.
 
 On GPUs with about 16GiB of memory (for example NVIDIA T4), vLLM’s defaults can fail
 during engine startup with CUDA out of memory. The example therefore passes conservative

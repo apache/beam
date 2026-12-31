@@ -21,7 +21,9 @@
 
 import io
 import os
+import re
 import shutil
+from pathlib import Path
 from typing import BinaryIO  # pylint: disable=unused-import
 
 from apache_beam.io.filesystem import BeamIOError
@@ -94,6 +96,23 @@ class LocalFileSystem(FileSystem):
       url_or_path: A string in the form of /some/path.
     """
     return os.path.dirname(url_or_path)
+
+  def match_files(self, file_metas, pattern):
+    """Filter :class:`FileMetadata` objects by *pattern*.
+
+    On Windows, ``/`` and ``\\`` both separate path components. Listed paths
+    are joined with ``\\``, so both the pattern and the paths are compared
+    with ``\\`` only, and a pattern such as ``data/*.txt`` matches
+    ``data\\a.txt``.
+    """
+    altsep = os.path.altsep
+    if not altsep:
+      return super().match_files(file_metas, pattern)
+    match = re.compile(
+        self.translate_pattern(pattern.replace(altsep, os.sep))).match
+    return (
+        file_metadata for file_metadata in file_metas
+        if match(file_metadata.path.replace(altsep, os.sep)))
 
   def _list(self, dir_or_prefix):
     """List files in a location.
@@ -195,6 +214,9 @@ class LocalFileSystem(FileSystem):
       source_file_names: list of source file objects that needs to be copied
       destination_file_names: list of destination of the new object
 
+    Copies cannot overwrite an ancestor of the resolved source or place
+    the output inside the source directory.
+
     Raises:
       ``BeamIOError``: if any of the copy operations fail
     """
@@ -207,18 +229,34 @@ class LocalFileSystem(FileSystem):
       """Recursively copy the file tree from the source to the destination
       """
       try:
-        if os.path.exists(destination):
-          if os.path.samefile(source, destination):
+        destination = os.fsdecode(destination)
+        real_source = Path(os.path.realpath(os.fsdecode(source)))
+        real_destination = Path(os.path.realpath(destination))
+        source_is_directory = real_source.is_dir()
+        destination_is_directory = os.path.isdir(destination)
+        destination_exists = os.path.exists(destination)
+        if destination_exists:
+          if os.path.samefile(real_source, real_destination):
             raise shutil.SameFileError(
                 '%r and %r are the same file' % (source, destination))
-          if os.path.isdir(destination):
+          if real_source.is_relative_to(real_destination):
+            raise IOError(
+                'Destination %r contains source %r' % (destination, source))
+        # An unlinked destination symlink becomes an output entry in its parent.
+        if source_is_directory and (
+            real_destination.is_relative_to(real_source) or
+            Path(os.path.realpath(
+                os.path.dirname(destination))).is_relative_to(real_source)):
+          raise IOError('Cannot copy %r into itself %r' % (source, destination))
+        if destination_exists:
+          if destination_is_directory:
             shutil.rmtree(destination)
           else:
             os.remove(destination)
-        if os.path.isdir(source):
-          shutil.copytree(source, destination)
+        if source_is_directory:
+          shutil.copytree(real_source, destination)
         else:
-          shutil.copy2(source, destination)
+          shutil.copy2(real_source, destination)
       except OSError as err:
         raise IOError(err)
 
