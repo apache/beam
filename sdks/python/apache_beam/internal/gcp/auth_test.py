@@ -413,6 +413,52 @@ class AuthTest(unittest.TestCase):
     self.assertEqual(len(auth._Credentials._credentials_cache), 0)
     self.assertFalse(auth._Credentials._credentials_init)
 
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_concurrent_cold_start_fetches_both_cached(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds_a = mock.MagicMock(name='imp_creds_a')
+    imp_creds_b = mock.MagicMock(name='imp_creds_b')
+    mock_default.return_value = (base_creds, 'proj')
+
+    opts_a = PipelineOptions(['--impersonate_service_account=sa-a@proj'])
+    opts_b = PipelineOptions(['--impersonate_service_account=sa-b@proj'])
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    def slow_impersonate(**kwargs):
+      if kwargs['target_principal'] == 'sa-a@proj':
+        entered_a.set()
+        release_a.wait(timeout=5)
+        return imp_creds_a
+      return imp_creds_b
+
+    mock_impersonated.side_effect = slow_impersonate
+
+    results = {}
+
+    def fetch_a():
+      results['a'] = auth.get_service_credentials(opts_a)
+
+    thread_a = threading.Thread(target=fetch_a)
+    thread_a.start()
+    self.assertTrue(entered_a.wait(timeout=5))
+
+    # Concurrent cold-start fetch on another key must not invalidate thread A.
+    results['b'] = auth.get_service_credentials(opts_b)
+    release_a.set()
+    thread_a.join(timeout=5)
+
+    self.assertIs(results['a'].get_google_auth_credentials(), imp_creds_a)
+    self.assertIs(results['b'].get_google_auth_credentials(), imp_creds_b)
+    self.assertTrue(auth._Credentials._credentials_init)
+    # Both keys must be cached so subsequent lookups do not re-fetch.
+    self.assertIs(auth.get_service_credentials(opts_a), results['a'])
+    self.assertIs(auth.get_service_credentials(opts_b), results['b'])
+    self.assertEqual(mock_impersonated.call_count, 2)
+
 
 if __name__ == '__main__':
   unittest.main()

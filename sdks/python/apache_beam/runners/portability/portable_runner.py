@@ -163,8 +163,6 @@ class JobServiceHandle(object):
     all_options = self.options.get_all_options(
         add_extra_args_fn=add_runner_options,
         retain_unknown_options=self._retain_unknown_options)
-    # Don't pass impersonate_service_account through to remote workers.
-    all_options.pop('impersonate_service_account', None)
 
     return self.encode_pipeline_options(all_options)
 
@@ -181,9 +179,11 @@ class JobServiceHandle(object):
       return v
 
     # TODO: Define URNs for options.
+    # Don't pass impersonate_service_account through to remote/external workers.
     p_options = {
         'beam:option:' + k + ':v1': convert_pipeline_option_value(v)
-        for k, v in all_options.items() if v is not None
+        for k, v in all_options.items()
+        if v is not None and k != 'impersonate_service_account'
     }
     return job_utils.dict_to_struct(p_options)
 

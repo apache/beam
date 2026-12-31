@@ -133,6 +133,7 @@ class LocalJobServerTest(unittest.TestCase):
   def test_impersonate_service_account_stripped_from_job_options(self):
     job_service = local_job_service.LocalJobServicer()
     port = job_service.start_grpc_server()
+    self.addCleanup(job_service.stop)
     account = 'impersonated@myproject.iam.gserviceaccount.com'
     options = pipeline_options.PipelineOptions([
         '--job_endpoint',
@@ -146,6 +147,13 @@ class LocalJobServerTest(unittest.TestCase):
     options_proto = job_service_handle.get_pipeline_options()
     self.assertNotIn(
         'beam:option:impersonate_service_account:v1', options_proto)
+    encoded_direct = job_service_handle.encode_pipeline_options({
+        'impersonate_service_account': account,
+        'project': 'my-proj',
+    })
+    self.assertNotIn(
+        'beam:option:impersonate_service_account:v1', encoded_direct)
+    self.assertEqual(encoded_direct['beam:option:project:v1'], 'my-proj')
     self.assertEqual(
         options.view_as(
             pipeline_options.GoogleCloudOptions).impersonate_service_account,

@@ -171,9 +171,11 @@ class _Credentials(object):
     cache_key = cls._cache_key(pipeline_options)
     with cls._credentials_lock:
       if not cls._credentials_init:
-        cls._credentials_cache.clear()
-        cls._last_cached_credentials = cls._UNSET
-        cls._cache_generation += 1
+        if (cls._credentials_cache or
+            cls._last_cached_credentials is not cls._UNSET):
+          cls._credentials_cache.clear()
+          cls._last_cached_credentials = cls._UNSET
+          cls._cache_generation += 1
       elif (not cls._credentials_cache or
             cls._credentials is not cls._last_cached_credentials):
         # Preserve backwards compatibility with callers/tests that inject
@@ -206,7 +208,9 @@ class _Credentials(object):
         # directly injected while the fetch was in flight.
         if cls._cache_generation != generation:
           return credentials
-        if saw_init and not cls._credentials_init:
+        if not cls._credentials_init and (saw_init or cls._credentials_cache or
+                                          cls._last_cached_credentials
+                                          is not cls._UNSET):
           return credentials
         if (cls._credentials_init and
             (not cls._credentials_cache or
