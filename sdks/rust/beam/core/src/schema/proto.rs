@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use beam_model::pipeline as proto;
+use proto::atomic_type_value::Value as ProtoAtomic;
 
 use super::error::SchemaError;
 use super::types::{AtomicType, Field, FieldType, Schema, SchemaOption, TypeInfo, TypedValue};
@@ -325,4 +326,30 @@ impl TryFrom<proto::Option> for SchemaOption {
 
 fn options_from_proto(options: Vec<proto::Option>) -> Result<Vec<SchemaOption>, SchemaError> {
     options.into_iter().map(SchemaOption::try_from).collect()
+}
+
+pub(super) fn proto_atomic_eq(
+    left: &proto::AtomicTypeValue,
+    right: &proto::AtomicTypeValue,
+) -> bool {
+    let proto::AtomicTypeValue { value: left } = left;
+    let proto::AtomicTypeValue { value: right } = right;
+    match left {
+        None => right.is_none(),
+        Some(ProtoAtomic::Float(a)) => {
+            matches!(right, Some(ProtoAtomic::Float(b)) if a == b || (a.is_nan() && b.is_nan()))
+        }
+        Some(ProtoAtomic::Double(a)) => {
+            matches!(right, Some(ProtoAtomic::Double(b)) if a == b || (a.is_nan() && b.is_nan()))
+        }
+        Some(
+            ProtoAtomic::Byte(_)
+            | ProtoAtomic::Int16(_)
+            | ProtoAtomic::Int32(_)
+            | ProtoAtomic::Int64(_)
+            | ProtoAtomic::String(_)
+            | ProtoAtomic::Boolean(_)
+            | ProtoAtomic::Bytes(_),
+        ) => left == right,
+    }
 }

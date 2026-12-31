@@ -17,6 +17,12 @@
  * under the License.
  */
 
-//! Schema model and proto conversion tests.
+//! Schema, row, and typed value tests.
 
+mod common;
+mod row_builder_test;
+mod row_test;
 mod schema_test;
+mod typed_value_eq_test;
+mod typed_value_proto_test;
+mod typed_value_test;

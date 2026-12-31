@@ -65,7 +65,7 @@ impl fmt::Display for AtomicType {
 }
 
 /// Type information for a field in a Beam schema.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeInfo {
     /// A scalar atomic type.
     Atomic(AtomicType),
@@ -104,7 +104,7 @@ impl fmt::Display for TypeInfo {
 }
 
 /// A complete field type specification, including nullability.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldType {
     /// True when the field accepts null values.
     pub nullable: bool,
@@ -242,7 +242,7 @@ impl FieldType {
 }
 
 /// A named field in a Beam schema.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     /// Field name within its enclosing [`Schema`].
     pub name: String,
@@ -295,8 +295,8 @@ impl Field {
     }
 }
 
-/// Schema that defines the layout and types of a `Row`.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Schema that defines the layout and types of a [`Row`](super::Row).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Schema {
     /// Ordered fields that make up the schema.
     pub fields: Vec<Field>,
@@ -406,7 +406,7 @@ impl SchemaBuilder {
 
 /// A named value that annotates a [`Schema`] or a [`Field`]. Other SDKs and runners read
 /// options by name, so the conversion to the `Schema` proto keeps them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaOption {
     /// Option name used by runners and other SDKs.
     pub name: String,
@@ -426,7 +426,10 @@ impl SchemaOption {
 
 /// A value together with its schema type: the value of a [`SchemaOption`], or the argument
 /// of a logical type.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares the schema type and proto value structurally. It treats all `NaN` floats as
+/// equal, `-0.0 == +0.0`, and absent, empty, or nullable logical wrappers around null as null.
+#[derive(Debug, Clone)]
 pub struct TypedValue {
     pub(super) field_type: FieldType,
     /// The value in the proto form, so that a value from another SDK round-trips unchanged.

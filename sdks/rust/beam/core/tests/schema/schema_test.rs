@@ -17,7 +17,14 @@
  * under the License.
  */
 
+use std::sync::Arc;
+
 use beam_core::schema::{AtomicType, Field, FieldType, Schema, TypeInfo};
+use beam_model::pipeline as proto;
+use proto::atomic_type_value::Value as ProtoAtomic;
+use proto::field_value::FieldValue as ProtoValue;
+
+use super::common::{assert_eq_sym, assert_ne_sym};
 
 #[test]
 fn test_schema_builder_and_accessors() {
@@ -96,8 +103,6 @@ fn schema_round_trips_through_proto_bytes() {
 
 #[test]
 fn encoding_positions_require_every_field_and_positions_set_flag() {
-    use beam_model::pipeline as proto;
-
     assert!(!Schema::new(Vec::new()).encoding_positions_set);
 
     let partial = Schema::new(vec![
@@ -122,8 +127,6 @@ fn encoding_positions_require_every_field_and_positions_set_flag() {
 
 #[test]
 fn schema_options_and_logical_type_argument_round_trip_from_proto() {
-    use beam_model::pipeline as proto;
-
     let proto_string_type = || proto::FieldType {
         nullable: false,
         type_info: Some(proto::field_type::TypeInfo::AtomicType(
@@ -204,4 +207,204 @@ fn schema_options_and_logical_type_argument_round_trip_from_proto() {
     assert_eq!(proto::Schema::from(&schema), original);
     let round_tripped = Schema::from_proto_bytes(&schema.to_proto_bytes()).expect("round trip");
     assert_eq!(round_tripped, schema);
+}
+
+#[test]
+fn typed_value_equality_treats_nan_floats_as_equal_recursively() {
+    let schema_with_opt = |field_type: &FieldType, value: Option<proto::FieldValue>| {
+        let raw = proto::Schema {
+            options: vec![proto::Option {
+                name: "opt".to_string(),
+                r#type: Some(proto::FieldType::from(field_type)),
+                value,
+            }],
+            ..Default::default()
+        };
+        Schema::try_from(raw).expect("option schema converts")
+    };
+    let fv = |field_value: ProtoValue| proto::FieldValue {
+        field_value: Some(field_value),
+    };
+    let atom = |v: ProtoAtomic| {
+        fv(ProtoValue::AtomicValue(proto::AtomicTypeValue {
+            value: Some(v),
+        }))
+    };
+    let f64_nan = || atom(ProtoAtomic::Double(f64::NAN));
+    let f64_alt_nan = || atom(ProtoAtomic::Double(f64::from_bits(0x7ff8_0000_0000_0001)));
+    let f64_one = || atom(ProtoAtomic::Double(1.0));
+
+    // Distinct NaN signs/payloads and signed zeros compare equal; non-float atomics compare by value.
+    let atomic_equal_cases = [
+        (
+            FieldType::float(),
+            atom(ProtoAtomic::Float(f32::NAN)),
+            atom(ProtoAtomic::Float(-f32::NAN)),
+            atom(ProtoAtomic::Float(1.0)),
+        ),
+        (
+            FieldType::float(),
+            atom(ProtoAtomic::Float(-0.0)),
+            atom(ProtoAtomic::Float(0.0)),
+            atom(ProtoAtomic::Float(1.0)),
+        ),
+        (
+            FieldType::double(),
+            f64_nan(),
+            atom(ProtoAtomic::Double(-f64::NAN)),
+            f64_one(),
+        ),
+        (FieldType::double(), f64_nan(), f64_alt_nan(), f64_one()),
+        (
+            FieldType::double(),
+            atom(ProtoAtomic::Double(-0.0)),
+            atom(ProtoAtomic::Double(0.0)),
+            f64_one(),
+        ),
+        (
+            FieldType::int64(),
+            atom(ProtoAtomic::Int64(7)),
+            atom(ProtoAtomic::Int64(7)),
+            atom(ProtoAtomic::Int64(8)),
+        ),
+    ];
+    for (ft, left_val, right_val, diff_val) in atomic_equal_cases {
+        assert_eq_sym(
+            &schema_with_opt(&ft, Some(left_val.clone())),
+            &schema_with_opt(&ft, Some(right_val)),
+        );
+        assert_ne_sym(
+            &schema_with_opt(&ft, Some(left_val)),
+            &schema_with_opt(&ft, Some(diff_val)),
+        );
+    }
+
+    // Recursive containers match distinct NaN payloads and reject value, key, and length mismatches.
+    let array = |elems| {
+        fv(ProtoValue::ArrayValue(proto::ArrayTypeValue {
+            element: elems,
+        }))
+    };
+    let iterable = |elems| {
+        fv(ProtoValue::IterableValue(proto::IterableTypeValue {
+            element: elems,
+        }))
+    };
+    let row = |vals| fv(ProtoValue::RowValue(proto::Row { values: vals }));
+    let map = |pairs: Vec<(proto::FieldValue, proto::FieldValue)>| {
+        fv(ProtoValue::MapValue(proto::MapTypeValue {
+            entries: pairs
+                .into_iter()
+                .map(|(k, v)| proto::MapTypeEntry {
+                    key: Some(k),
+                    value: Some(v),
+                })
+                .collect(),
+        }))
+    };
+    let logical = |inner: Option<proto::FieldValue>| {
+        fv(ProtoValue::LogicalTypeValue(Box::new(
+            proto::LogicalTypeValue {
+                value: inner.map(Box::new),
+            },
+        )))
+    };
+
+    let inner_row = Arc::new(Schema::builder().field("x", FieldType::double()).build());
+    let container_cases: Vec<(
+        FieldType,
+        proto::FieldValue,
+        proto::FieldValue,
+        Vec<proto::FieldValue>,
+    )> = vec![
+        (
+            FieldType::array(FieldType::double()),
+            array(vec![f64_nan()]),
+            array(vec![f64_alt_nan()]),
+            vec![array(vec![f64_one()]), array(vec![f64_nan(), f64_one()])],
+        ),
+        (
+            FieldType::new(TypeInfo::Iterable(Box::new(FieldType::double())), false),
+            iterable(vec![f64_nan()]),
+            iterable(vec![f64_alt_nan()]),
+            vec![
+                iterable(vec![f64_one()]),
+                iterable(vec![f64_nan(), f64_one()]),
+            ],
+        ),
+        (
+            FieldType::row(inner_row),
+            row(vec![f64_nan()]),
+            row(vec![f64_alt_nan()]),
+            vec![row(vec![f64_one()]), row(vec![f64_nan(), f64_one()])],
+        ),
+        (
+            FieldType::map(FieldType::double(), FieldType::double()),
+            map(vec![(f64_nan(), f64_nan())]),
+            map(vec![(f64_alt_nan(), f64_alt_nan())]),
+            vec![
+                map(vec![(f64_nan(), f64_one())]),
+                map(vec![(f64_one(), f64_nan())]),
+                map(vec![(f64_nan(), f64_nan()), (f64_one(), f64_one())]),
+            ],
+        ),
+        (
+            FieldType::logical("beam:logical_type:nan:v1", Vec::new(), FieldType::double()),
+            logical(Some(f64_nan())),
+            logical(Some(f64_alt_nan())),
+            vec![logical(Some(f64_one()))],
+        ),
+    ];
+    for (ft, left_val, right_val, diff_vals) in container_cases {
+        let left = schema_with_opt(&ft, Some(left_val));
+        assert_eq_sym(&left, &schema_with_opt(&ft, Some(right_val)));
+        for diff_val in diff_vals {
+            assert_ne_sym(&left, &schema_with_opt(&ft, Some(diff_val)));
+        }
+    }
+
+    // Null normalization, null vs non-null, field_type mismatch, and mismatched proto variants.
+    let opt_double = FieldType::double().with_nullable(true);
+    let empty = proto::FieldValue::default();
+    assert_eq_sym(
+        &schema_with_opt(&opt_double, None),
+        &schema_with_opt(&opt_double, Some(empty.clone())),
+    );
+    assert_ne_sym(
+        &schema_with_opt(&opt_double, None),
+        &schema_with_opt(&opt_double, Some(f64_one())),
+    );
+    assert_ne_sym(
+        &schema_with_opt(&opt_double, None),
+        &schema_with_opt(&FieldType::string().with_nullable(true), None),
+    );
+    assert_ne_sym(
+        &schema_with_opt(&opt_double, Some(array(vec![f64_one()]))),
+        &schema_with_opt(&opt_double, Some(iterable(vec![f64_one()]))),
+    );
+    assert_ne_sym(
+        &schema_with_opt(&opt_double, Some(atom(ProtoAtomic::Float(1.0)))),
+        &schema_with_opt(&opt_double, Some(f64_one())),
+    );
+    let empty_atom = fv(ProtoValue::AtomicValue(proto::AtomicTypeValue {
+        value: None,
+    }));
+    assert_eq_sym(
+        &schema_with_opt(&opt_double, Some(empty_atom.clone())),
+        &schema_with_opt(&opt_double, Some(empty_atom.clone())),
+    );
+    assert_ne_sym(
+        &schema_with_opt(&opt_double, Some(empty_atom)),
+        &schema_with_opt(&opt_double, Some(f64_one())),
+    );
+    let opt_logical = FieldType::logical(
+        "beam:logical_type:opt:v1",
+        Vec::new(),
+        FieldType::double().with_nullable(true),
+    )
+    .with_nullable(true);
+    assert_eq_sym(
+        &schema_with_opt(&opt_logical, Some(logical(None))),
+        &schema_with_opt(&opt_logical, Some(logical(Some(empty)))),
+    );
 }
