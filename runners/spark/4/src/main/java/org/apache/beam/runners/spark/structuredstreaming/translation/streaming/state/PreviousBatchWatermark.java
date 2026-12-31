@@ -20,6 +20,7 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming.
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
@@ -68,7 +69,7 @@ public final class PreviousBatchWatermark implements Serializable {
     Path path = new Path(new Path(checkpointLocation, "offsets"), Long.toString(batchId - 1));
     try {
       return WATERMARKS.get(runId + "|" + path, () -> read(path));
-    } catch (ExecutionException e) {
+    } catch (ExecutionException | UncheckedExecutionException e) {
       throw new IllegalStateException("Failed to read the batch watermark from " + path, e);
     }
   }

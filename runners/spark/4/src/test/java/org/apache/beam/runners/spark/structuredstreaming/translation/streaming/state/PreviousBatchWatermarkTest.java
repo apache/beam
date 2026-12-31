@@ -19,6 +19,7 @@ package org.apache.beam.runners.spark.structuredstreaming.translation.streaming.
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -70,6 +71,15 @@ public class PreviousBatchWatermarkTest {
     assertThrows(IllegalStateException.class, () -> watermark.before(runId, 1));
     writeOffsets(0, 5000);
     assertEquals(5000, watermark.before(runId, 1));
+  }
+
+  @Test
+  public void testMalformedLogErrorNamesThePath() throws Exception {
+    File offsets = checkpoint.newFolder("offsets");
+    Files.write(new File(offsets, "0").toPath(), "v1".getBytes(StandardCharsets.UTF_8));
+    IllegalStateException e =
+        assertThrows(IllegalStateException.class, () -> watermark.before(UUID.randomUUID(), 1));
+    assertTrue(e.getMessage(), e.getMessage().contains("offsets/0"));
   }
 
   @Test

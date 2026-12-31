@@ -19,6 +19,8 @@ package org.apache.beam.runners.spark.structuredstreaming.translation;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.common.annotations.VisibleForTesting;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
@@ -173,11 +175,15 @@ public class StreamingEvaluationContext extends EvaluationContext {
               : Dataset$.MODULE$.ofRows(
                   (org.apache.spark.sql.classic.SparkSession) dataset.sparkSession(),
                   copyStatefulProcessors(dataset.queryExecution().logical()));
-      String checkpointLocation =
-          new Path(checkpointBaseDir, Integer.toString(leafIndex)).toString();
+      Configuration hadoopConf =
+          ((org.apache.spark.sql.classic.SparkSession) queryDataset.sparkSession())
+              .sessionState()
+              .newHadoopConf();
+      String checkpointLocation = checkpointLocation(checkpointBaseDir, leafIndex, hadoopConf);
       bindPreviousBatchWatermark(
           queryDataset.queryExecution().logical(),
-          new PreviousBatchWatermark(checkpointLocation, hadoopConf(queryDataset.sparkSession())));
+          new PreviousBatchWatermark(
+              checkpointLocation, broadcast(queryDataset.sparkSession(), hadoopConf)));
       // TODO(https://github.com/apache/beam/issues/41297): SPARK-60862, a stateful operator above a
       // reused exchange gets no watermark. Remove once the runner uses Spark 4.4.0 or later.
       queryDataset.sparkSession().conf().set("spark.sql.exchange.reuse", "false");
@@ -188,10 +194,21 @@ public class StreamingEvaluationContext extends EvaluationContext {
           .option("checkpointLocation", checkpointLocation)
           .trigger(Trigger.ProcessingTime(options.getMaxBatchDurationMillis()))
           .start();
-    } catch (TimeoutException e) {
+    } catch (IOException | TimeoutException e) {
       throw new RuntimeException(
           "Failed to start streaming query for leaf dataset index " + leafIndex, e);
     }
+  }
+
+  /**
+   * The absolute checkpoint location of a leaf. A relative {@code baseDir} is resolved here on the
+   * driver, as Spark does, because executors may have another working directory.
+   */
+  @VisibleForTesting
+  static String checkpointLocation(String baseDir, int leafIndex, Configuration hadoopConf)
+      throws IOException {
+    Path path = new Path(baseDir, Integer.toString(leafIndex));
+    return path.getFileSystem(hadoopConf).makeQualified(path).toString();
   }
 
   /**
@@ -217,9 +234,8 @@ public class StreamingEvaluationContext extends EvaluationContext {
             }));
   }
 
-  private static Broadcast<SerializableConfiguration> hadoopConf(SparkSession session) {
-    Configuration conf =
-        ((org.apache.spark.sql.classic.SparkSession) session).sessionState().newHadoopConf();
+  private static Broadcast<SerializableConfiguration> broadcast(
+      SparkSession session, Configuration conf) {
     return session
         .sparkContext()
         .broadcast(
