@@ -51,47 +51,11 @@ runs:
     shell: bash
     id: replace_namespace
     env:
+      ACTION_PATH: ${{ github.action_path }}
       K8S_NAMESPACE: ${{ inputs.k8s_namespace }}
       RUN_ATTEMPT: ${{ github.run_attempt }}
     run: |
-      format_attempt_namespace() {
-        local base="$1"
-        local attempt="$2"
-        if [ "${attempt}" -le 1 ]; then
-          printf '%s' "${base}"
-          return
-        fi
-        local suffix="-${attempt}"
-        if [ $(( ${#base} + ${#suffix} )) -le 63 ]; then
-          printf '%s%s' "${base}" "${suffix}"
-          return
-        fi
-        # Preserve the trailing run ID while staying within Kubernetes' 63-char DNS label limit.
-        local max_base=$((63 - ${#suffix}))
-        local trimmed="${base: -${max_base}}"
-        trimmed="${trimmed#"${trimmed%%[!-]*}"}"
-        if [ -z "${trimmed}" ]; then
-          printf 'run%s' "${suffix}"
-        else
-          printf '%s%s' "${trimmed}" "${suffix}"
-        fi
-      }
-
-      BASE_NAMESPACE=$(printf '%s' "${K8S_NAMESPACE}" | tr -d '\r\n' | tr '_' '-' | tr '[:upper:]' '[:lower:]')
-      ATTEMPT="${RUN_ATTEMPT:-1}"
-      if ! [[ "${ATTEMPT}" =~ ^[0-9]+$ ]] || [ "${ATTEMPT}" -lt 1 ]; then
-        ATTEMPT=1
-      fi
-      TEST_NAMESPACE=$(format_attempt_namespace "${BASE_NAMESPACE}" "${ATTEMPT}")
-      PREV_NAMESPACES=""
-      if [ "${ATTEMPT}" -gt 1 ]; then
-        for prev in $(seq 1 $((ATTEMPT - 1))); do
-          prev_ns=$(format_attempt_namespace "${BASE_NAMESPACE}" "${prev}")
-          PREV_NAMESPACES="${PREV_NAMESPACES:+${PREV_NAMESPACES} }${prev_ns}"
-        done
-      fi
-      echo "TEST_NAMESPACE=${TEST_NAMESPACE}" >> "$GITHUB_OUTPUT"
-      echo "PREV_NAMESPACES=${PREV_NAMESPACES}" >> "$GITHUB_OUTPUT"
+      bash "${ACTION_PATH}/format_namespace.sh" "${K8S_NAMESPACE}" "${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
   - name: Get the kubeconfig using gcloud
     shell: bash
     env:
