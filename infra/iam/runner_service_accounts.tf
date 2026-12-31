@@ -325,3 +325,18 @@ resource "google_service_account_iam_member" "test_runner_act_as_compute_default
   role               = "roles/iam.serviceAccountUser"
   member             = google_service_account.beam_test_runner.member
 }
+
+# ------------------------------------------------------------------------------
+# System pool node service account (beam-github-actions-k8-nodes)
+# ------------------------------------------------------------------------------
+
+# Pull-only access scoped to the ARC runner image repository (replacing the
+# project-wide roles/artifactregistry.reader and roles/storage.objectViewer
+# bindings previously granted in users.yml).
+resource "google_artifact_registry_repository_iam_member" "system_pool_ar_reader" {
+  project    = var.project_id
+  location   = "us-central1"
+  repository = "beam-github-actions"
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:beam-github-actions-k8-nodes@${var.project_id}.iam.gserviceaccount.com"
+}
