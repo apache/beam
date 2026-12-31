@@ -1124,7 +1124,7 @@ fn tuple_resolve_field_map_reconciles_all_components() {
         Err(SchemaError::FieldNotFound("missing".to_string()))
     });
 
-    let schema = Schema::new(Vec::new());
+    let schema = Schema::default();
 
     // Primitive-only tuple has no field map.
     assert_eq!(
@@ -1478,7 +1478,7 @@ fn composites_forward_decode_context_to_components() {
         }
     }
 
-    let schema = Arc::new(Schema::new(Vec::new()));
+    let schema = Arc::new(Schema::default());
     let field_map = FieldMap::Same;
     let state_reader: Arc<dyn StateStreamReader> = Arc::new(StubStateReader);
     let cx = DecodeContext::new()

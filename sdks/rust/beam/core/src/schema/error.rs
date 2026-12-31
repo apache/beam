@@ -26,6 +26,10 @@ pub enum SchemaError {
     #[error("Field '{0}' not found in schema")]
     FieldNotFound(String),
 
+    /// Schema declares two fields with the same name.
+    #[error("Duplicate field '{0}' in schema")]
+    DuplicateField(String),
+
     /// Positional field index exceeds the schema field count.
     #[error("Field index {0} out of bounds for schema with {1} fields")]
     IndexOutOfBounds(usize, usize),
