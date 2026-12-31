@@ -459,6 +459,383 @@ class AuthTest(unittest.TestCase):
     self.assertIs(auth.get_service_credentials(opts_b), results['b'])
     self.assertEqual(mock_impersonated.call_count, 2)
 
+  @mock.patch('google.auth.default')
+  def test_concurrent_same_key_fetches_deduplicated_single_flight(
+      self, mock_default):
+    base_creds = mock.MagicMock(name='base_creds')
+    entered_fetch = threading.Event()
+    release_fetch = threading.Event()
+
+    def slow_default(scopes=None):
+      entered_fetch.set()
+      release_fetch.wait(timeout=5)
+      return (base_creds, 'proj')
+
+    mock_default.side_effect = slow_default
+
+    opts = PipelineOptions()
+    results = [None] * 4
+
+    def worker(idx):
+      results[idx] = auth.get_service_credentials(opts)
+
+    leader = threading.Thread(
+        target=worker, args=(0, ))
+    leader.start()
+    self.assertTrue(entered_fetch.wait(timeout=5))
+
+    in_flight_event = next(iter(auth._Credentials._in_flight.values()))
+    orig_wait = in_flight_event.wait
+    waiters_entered = threading.Barrier(4)
+
+    def tracked_wait(*args, **kwargs):
+      waiters_entered.wait(timeout=5)
+      return orig_wait(*args, **kwargs)
+
+    in_flight_event.wait = tracked_wait
+
+    waiters = [
+        threading.Thread(target=worker, args=(i, )) for i in range(1, 4)
+    ]
+    for thread in waiters:
+      thread.start()
+
+    waiters_entered.wait(timeout=5)
+    release_fetch.set()
+    leader.join(timeout=5)
+    for thread in waiters:
+      thread.join(timeout=5)
+
+    self.assertEqual(mock_default.call_count, 1)
+    for res in results:
+      self.assertIsNotNone(res)
+      self.assertIs(res, results[0])
+    self.assertEqual(len(auth._Credentials._in_flight), 0)
+
+  @mock.patch(
+      'apache_beam.internal.gcp.auth._Credentials._get_credentials_with_retrys')
+  def test_concurrent_same_key_none_result_deduplicated_single_flight(
+      self, mock_get_creds):
+    entered_fetch = threading.Event()
+    release_fetch = threading.Event()
+
+    def failing_default(unused_opts):
+      entered_fetch.set()
+      release_fetch.wait(timeout=5)
+      raise RuntimeError('no ADC')
+
+    mock_get_creds.side_effect = failing_default
+
+    opts = PipelineOptions()
+    results = ['sentinel', 'sentinel']
+
+    def worker(idx):
+      results[idx] = auth.get_service_credentials(opts)
+
+    t0 = threading.Thread(
+        target=worker, args=(0, ))
+    t0.start()
+    self.assertTrue(entered_fetch.wait(timeout=5))
+
+    in_flight_event = next(iter(auth._Credentials._in_flight.values()))
+    orig_wait = in_flight_event.wait
+    waiter_entered = threading.Event()
+
+    def tracked_wait(*args, **kwargs):
+      waiter_entered.set()
+      return orig_wait(*args, **kwargs)
+
+    in_flight_event.wait = tracked_wait
+
+    t1 = threading.Thread(
+        target=worker, args=(1, ))
+    t1.start()
+    self.assertTrue(waiter_entered.wait(timeout=5))
+
+    release_fetch.set()
+    t0.join(timeout=5)
+    t1.join(timeout=5)
+
+    self.assertEqual(results, [None, None])
+    self.assertEqual(mock_get_creds.call_count, 1)
+    self.assertEqual(len(auth._Credentials._in_flight), 0)
+
+  @mock.patch(
+      'apache_beam.internal.gcp.auth._Credentials._get_service_credentials')
+  def test_concurrent_same_key_fetch_exception_wakes_waiter(self, mock_fetch):
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    recovered_creds = mock.MagicMock(name='recovered_creds')
+    calls = []
+
+    def flaky_fetch(unused_opts):
+      calls.append(1)
+      if len(calls) == 1:
+        entered_first.set()
+        release_first.wait(timeout=5)
+        raise RuntimeError('unexpected fetch failure')
+      return recovered_creds
+
+    mock_fetch.side_effect = flaky_fetch
+
+    opts = PipelineOptions()
+    errors = []
+    waiter_results = []
+
+    def leader():
+      try:
+        auth.get_service_credentials(opts)
+      except RuntimeError as exc:
+        errors.append(exc)
+
+    def waiter():
+      waiter_results.append(auth.get_service_credentials(opts))
+
+    t0 = threading.Thread(target=leader)
+    t0.start()
+    self.assertTrue(entered_first.wait(timeout=5))
+
+    in_flight_event = next(iter(auth._Credentials._in_flight.values()))
+    orig_wait = in_flight_event.wait
+    waiter_entered = threading.Event()
+
+    def tracked_wait(*args, **kwargs):
+      waiter_entered.set()
+      return orig_wait(*args, **kwargs)
+
+    in_flight_event.wait = tracked_wait
+
+    t1 = threading.Thread(target=waiter)
+    t1.start()
+    self.assertTrue(waiter_entered.wait(timeout=5))
+
+    release_first.set()
+    t0.join(timeout=5)
+    t1.join(timeout=5)
+
+    self.assertEqual(len(errors), 1)
+    self.assertEqual(waiter_results, [recovered_creds])
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(auth._Credentials._in_flight), 0)
+
+  @mock.patch('google.auth.default')
+  def test_concurrent_same_key_waiter_wakes_on_clear_cache(self, mock_default):
+    stale_creds = mock.MagicMock(name='stale_creds')
+    fresh_creds = mock.MagicMock(name='fresh_creds')
+    entered_stale = threading.Event()
+    release_stale = threading.Event()
+    calls = []
+
+    def fake_default(scopes=None):
+      calls.append(1)
+      if len(calls) == 1:
+        entered_stale.set()
+        release_stale.wait(timeout=5)
+        return (stale_creds, 'proj')
+      return (fresh_creds, 'proj')
+
+    mock_default.side_effect = fake_default
+
+    opts = PipelineOptions()
+    leader_results = []
+    waiter_results = []
+
+    t0 = threading.Thread(
+        target=lambda: leader_results.append(
+            auth.get_service_credentials(opts)))
+    t0.start()
+    self.assertTrue(entered_stale.wait(timeout=5))
+
+    in_flight_event = next(iter(auth._Credentials._in_flight.values()))
+    orig_wait = in_flight_event.wait
+    waiter_entered = threading.Event()
+
+    def tracked_wait(*args, **kwargs):
+      waiter_entered.set()
+      return orig_wait(*args, **kwargs)
+
+    in_flight_event.wait = tracked_wait
+
+    t1 = threading.Thread(
+        target=lambda: waiter_results.append(
+            auth.get_service_credentials(opts)))
+    t1.start()
+    self.assertTrue(waiter_entered.wait(timeout=5))
+
+    # Clearing the cache wakes the waiter immediately so it fetches fresh
+    # credentials under the new generation without waiting for the stale leader.
+    auth._Credentials._clear_cache()
+    t1.join(timeout=5)
+    self.assertFalse(t1.is_alive())
+    self.assertEqual(len(waiter_results), 1)
+    self.assertIs(waiter_results[0].get_google_auth_credentials(), fresh_creds)
+
+    release_stale.set()
+    t0.join(timeout=5)
+    self.assertIs(leader_results[0].get_google_auth_credentials(), stale_creds)
+    self.assertIs(auth.get_service_credentials(opts), waiter_results[0])
+    self.assertEqual(len(auth._Credentials._in_flight), 0)
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_concurrent_legacy_reset_during_warm_fetch(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds = mock.MagicMock(name='imp_creds')
+    mock_default.return_value = (base_creds, 'proj')
+
+    default_opts = PipelineOptions()
+    imp_opts = PipelineOptions(['--impersonate_service_account=sa@proj'])
+    auth.get_service_credentials(default_opts)
+
+    entered_fetch = threading.Event()
+    release_fetch = threading.Event()
+
+    def slow_impersonate(**unused_kwargs):
+      entered_fetch.set()
+      release_fetch.wait(timeout=5)
+      return imp_creds
+
+    mock_impersonated.side_effect = slow_impersonate
+
+    result_holder = []
+    thread = threading.Thread(
+        target=lambda: result_holder.append(
+            auth.get_service_credentials(imp_opts)))
+    thread.start()
+    self.assertTrue(entered_fetch.wait(timeout=5))
+
+    # Legacy reset while fetch is in flight (warm start: saw_init=True).
+    auth._Credentials._credentials_init = False
+    auth._Credentials._credentials = None
+
+    release_fetch.set()
+    thread.join(timeout=5)
+
+    self.assertEqual(len(result_holder), 1)
+    self.assertIs(result_holder[0].get_google_auth_credentials(), imp_creds)
+    self.assertFalse(auth._Credentials._credentials_init)
+    self.assertNotIn(
+        auth._Credentials._cache_key(imp_opts),
+        auth._Credentials._credentials_cache)
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_concurrent_legacy_reset_during_cold_fetch_after_sibling_populate(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds_a = mock.MagicMock(name='imp_creds_a')
+    imp_creds_b = mock.MagicMock(name='imp_creds_b')
+    mock_default.return_value = (base_creds, 'proj')
+
+    opts_a = PipelineOptions(['--impersonate_service_account=sa-a@proj'])
+    opts_b = PipelineOptions(['--impersonate_service_account=sa-b@proj'])
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    def slow_impersonate(**kwargs):
+      if kwargs['target_principal'] == 'sa-a@proj':
+        entered_a.set()
+        release_a.wait(timeout=5)
+        return imp_creds_a
+      return imp_creds_b
+
+    mock_impersonated.side_effect = slow_impersonate
+
+    result_holder = []
+    thread_a = threading.Thread(
+        target=lambda: result_holder.append(
+            auth.get_service_credentials(opts_a)))
+    thread_a.start()
+    self.assertTrue(entered_a.wait(timeout=5))
+
+    # Sibling populates the cache, then a legacy reset clears _credentials_init.
+    auth.get_service_credentials(opts_b)
+    auth._Credentials._credentials_init = False
+    auth._Credentials._credentials = None
+
+    release_a.set()
+    thread_a.join(timeout=5)
+
+    self.assertEqual(len(result_holder), 1)
+    self.assertIs(result_holder[0].get_google_auth_credentials(), imp_creds_a)
+    self.assertFalse(auth._Credentials._credentials_init)
+    self.assertNotIn(
+        auth._Credentials._cache_key(opts_a),
+        auth._Credentials._credentials_cache)
+
+  @mock.patch('google.auth.impersonated_credentials.Credentials')
+  @mock.patch('google.auth.default')
+  def test_concurrent_legacy_injection_during_fetch(
+      self, mock_default, mock_impersonated):
+    base_creds = mock.MagicMock(name='base_creds')
+    imp_creds = mock.MagicMock(name='imp_creds')
+    injected_cold = mock.MagicMock(name='injected_cold')
+    injected_warm = mock.MagicMock(name='injected_warm')
+    mock_default.return_value = (base_creds, 'proj')
+
+    # 1. Cold-cache legacy injection while fetch is in flight.
+    entered_cold = threading.Event()
+    release_cold = threading.Event()
+
+    def slow_default(scopes=None):
+      entered_cold.set()
+      release_cold.wait(timeout=5)
+      return (base_creds, 'proj')
+
+    mock_default.side_effect = slow_default
+    opts = PipelineOptions()
+    cold_results = []
+    t_cold = threading.Thread(
+        target=lambda: cold_results.append(auth.get_service_credentials(opts)))
+    t_cold.start()
+    self.assertTrue(entered_cold.wait(timeout=5))
+
+    auth._Credentials._credentials = injected_cold
+    auth._Credentials._credentials_init = True
+    release_cold.set()
+    t_cold.join(timeout=5)
+
+    self.assertEqual(cold_results, [injected_cold])
+    self.assertIs(auth._Credentials._credentials, injected_cold)
+    self.assertEqual(len(auth._Credentials._credentials_cache), 0)
+
+    # 2. Warm-cache legacy injection while another key's fetch is in flight.
+    auth._Credentials._clear_cache()
+    mock_default.side_effect = None
+    mock_default.return_value = (base_creds, 'proj')
+    auth.get_service_credentials(opts)
+
+    entered_warm = threading.Event()
+    release_warm = threading.Event()
+
+    def slow_impersonate(**unused_kwargs):
+      entered_warm.set()
+      release_warm.wait(timeout=5)
+      return imp_creds
+
+    mock_impersonated.side_effect = slow_impersonate
+    imp_opts = PipelineOptions(['--impersonate_service_account=sa@proj'])
+    warm_results = []
+    t_warm = threading.Thread(
+        target=lambda: warm_results.append(
+            auth.get_service_credentials(imp_opts)))
+    t_warm.start()
+    self.assertTrue(entered_warm.wait(timeout=5))
+
+    auth._Credentials._credentials = injected_warm
+    auth._Credentials._credentials_init = True
+    release_warm.set()
+    t_warm.join(timeout=5)
+
+    self.assertEqual(warm_results, [injected_warm])
+    self.assertIs(auth._Credentials._credentials, injected_warm)
+    self.assertNotIn(
+        auth._Credentials._cache_key(imp_opts),
+        auth._Credentials._credentials_cache)
+    self.assertIs(auth.get_service_credentials(imp_opts), injected_warm)
+
 
 if __name__ == '__main__':
   unittest.main()
