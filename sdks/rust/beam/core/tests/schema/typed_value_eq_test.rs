@@ -205,6 +205,18 @@ fn typed_value_equality_rejects_logical_null_when_non_nullable_or_non_logical() 
     let str_null = TypedValue::new(nullable_str.clone(), None).expect("str null");
     let stray = decode_proto(&nullable_str, proto_logical_value(None));
     assert_ne_sym(&str_null, &stray);
+
+    // Map keys reject all nulls, so nullable logical keys do not normalize None to Logical(None).
+    let nullable_key_map = FieldType::map(nullable_custom_logical(), FieldType::int64());
+    let none_key = decode_proto(
+        &nullable_key_map,
+        proto_map_value(vec![(None, Some(proto_i64(1)))]),
+    );
+    let wrapped_key = decode_proto(
+        &nullable_key_map,
+        proto_map_value(vec![(Some(proto_logical_value(None)), Some(proto_i64(1)))]),
+    );
+    assert_ne_sym(&none_key, &wrapped_key);
 }
 
 #[test]

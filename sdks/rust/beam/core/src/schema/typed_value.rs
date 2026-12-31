@@ -83,12 +83,20 @@ fn proto_opt_field_value_eq(
     {
         return true;
     }
+    proto_raw_opt_field_value_eq(field_type.map(|ft| &ft.type_info), left, right)
+}
+
+fn proto_raw_opt_field_value_eq(
+    type_info: Option<&TypeInfo>,
+    left: Option<&proto::FieldValue>,
+    right: Option<&proto::FieldValue>,
+) -> bool {
     match (
         left.and_then(|v| v.field_value.as_ref()),
         right.and_then(|v| v.field_value.as_ref()),
     ) {
         (None, None) => true,
-        (Some(l), Some(r)) => proto_kind_eq(field_type.map(|ft| &ft.type_info), l, r),
+        (Some(l), Some(r)) => proto_kind_eq(type_info, l, r),
         (Some(_), None) | (None, Some(_)) => false,
     }
 }
@@ -124,12 +132,12 @@ fn proto_kind_eq(type_info: Option<&TypeInfo>, left: &Proto, right: &Proto) -> b
         }
         (Proto::MapValue(l), Proto::MapValue(r)) => {
             let (key_type, value_type) = match type_info {
-                Some(TypeInfo::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                Some(TypeInfo::Map(k, v)) => (Some(&k.type_info), Some(v.as_ref())),
                 _ => (None, None),
             };
             l.entries.len() == r.entries.len()
                 && l.entries.iter().zip(&r.entries).all(|(le, re)| {
-                    proto_opt_field_value_eq(key_type, le.key.as_ref(), re.key.as_ref())
+                    proto_raw_opt_field_value_eq(key_type, le.key.as_ref(), re.key.as_ref())
                         && proto_opt_field_value_eq(
                             value_type,
                             le.value.as_ref(),
