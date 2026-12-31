@@ -71,6 +71,9 @@ def _to_vector(value: Any) -> Optional[list[float]]:
   """
   if isinstance(value, np.ndarray) and value.ndim == 1:
     value = value.tolist()
+  # A nested Row is decoded as a NamedTuple, which is not a vector.
+  if hasattr(value, '_fields'):
+    return None
   # float() would also accept strings and booleans.
   if not isinstance(value, (list, tuple)) or not all(
       isinstance(x, numbers.Real) and not isinstance(x, bool) for x in value):

@@ -303,6 +303,12 @@ class BigQueryVectorSearchTest(unittest.TestCase):
           yaml_enrichment._row_to_item(
               Row(query_embedding=embedding), 'query_embedding', [])
 
+  def test_nested_row_is_not_an_embedding(self):
+    # The runner decodes the nested Row as a NamedTuple.
+    self.rows = [Row(query_embedding=Row(lat=37.5, lon=-122.5))]
+    with self.assertRaisesRegex(Exception, "'query_embedding' must hold"):
+      self._run(lambda sql: [], [])
+
   def test_valid_embedding_types(self):
     for embedding in [
         [0.5, 1],
