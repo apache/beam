@@ -103,30 +103,49 @@ class DataflowRunnerTest(unittest.TestCase, ExtraAssertionsMixin):
         '--sdk_location=container'
     ]
 
-  @mock.patch('time.sleep', return_value=None)
-  def test_wait_until_finish_unrecognized(self, patched_time_sleep):
-    values_enum = dataflow_api.JobState
+  def _create_result(self, job):
+    runner = DataflowRunner()
+    runner.dataflow_client = mock.Mock()
+    runner.dataflow_client.get_job.return_value = job
     options = PipelineOptions(self.default_properties)
+    return DataflowPipelineResult(job, runner, options), runner.dataflow_client
 
-    class MockDataflowRunner(object):
-      def __init__(self, states):
-        self.dataflow_client = mock.MagicMock()
-        self.job = mock.MagicMock()
-        self.job.id = "test-job-id"
-        self.job.current_state = values_enum.JOB_STATE_UNKNOWN
-        self._states = states
-        self._next_state_index = 0
+  @mock.patch('time.sleep', new=lambda _: None)
+  def test_wait_until_finish_get_job_error(self):
+    job = dataflow_api.Job(
+        id='test-job-id', current_state=dataflow_api.JobState.JOB_STATE_RUNNING)
+    result, client = self._create_result(job)
+    error = TimeoutError('Could not get job')
+    done = dataflow_api.Job(
+        id=job.id, current_state=dataflow_api.JobState.JOB_STATE_DONE)
+    client.get_job.side_effect = [error, done]
 
-        def get_job_side_effect(*args, **kwargs):
-          self.job.current_state = self._states[self._next_state_index]
-          if self._next_state_index < (len(self._states) - 1):
-            self._next_state_index += 1
-          return mock.DEFAULT
+    with self.assertRaises(TimeoutError) as raised:
+      result.wait_until_finish(duration=5000)
+    self.assertIs(raised.exception, error)
+    client.get_job.assert_called_once_with(job.id)
 
-        self.dataflow_client.get_job = mock.MagicMock(
-            return_value=self.job, side_effect=get_job_side_effect)
-        self.dataflow_client.list_messages = mock.MagicMock(
-            return_value=([], None))
+    # A subsequent wait can still observe the job completing.
+    self.assertEqual(result.wait_until_finish(), PipelineState.DONE)
+
+  @mock.patch('time.sleep', new=lambda _: None)
+  def test_wait_until_finish_list_messages_error(self):
+    job = dataflow_api.Job(
+        id='test-job-id', current_state=dataflow_api.JobState.JOB_STATE_RUNNING)
+    result, client = self._create_result(job)
+    error = TimeoutError('Could not list job messages')
+    client.list_messages.side_effect = error
+
+    with self.assertRaises(TimeoutError) as raised:
+      result.wait_until_finish()
+    self.assertIs(raised.exception, error)
+
+  @mock.patch('time.sleep', new=lambda _: None)
+  def test_wait_until_finish_unrecognized(self):
+    job = mock.Mock(id='test-job-id')
+    job.current_state.name = 'JOB_STATE_NEW'
+    result, client = self._create_result(job)
+    client.list_messages.return_value = ([], None)
 
     with self.assertRaisesRegex(
         AssertionError,
@@ -134,10 +153,8 @@ class DataflowRunnerTest(unittest.TestCase, ExtraAssertionsMixin):
         r'Console URL: '
         r'https://console.cloud.google.com/dataflow/jobs/'
         r'us-central1/test-job-id\?project=test-project'):
-      failed_runner = MockDataflowRunner("some_unrecognized_state")
-      failed_result = DataflowPipelineResult(
-          failed_runner.job, failed_runner, options)
-      failed_result.wait_until_finish()
+      result.wait_until_finish()
+    self.assertEqual(result.state, PipelineState.UNRECOGNIZED)
 
   @mock.patch('time.sleep', return_value=None)
   def test_wait_until_finish(self, patched_time_sleep):
