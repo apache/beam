@@ -26,7 +26,12 @@ import org.apache.beam.runners.flink.translation.wrappers.DataInputViewWrapper;
 import org.apache.beam.runners.flink.translation.wrappers.DataOutputViewWrapper;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.util.CoderUtils;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues.WindowedValueCoder;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
 import org.apache.flink.core.memory.DataInputView;
@@ -106,10 +111,40 @@ public class CoderTypeSerializer<T> extends TypeSerializer<T> {
       return t;
     }
     try {
+      T copied = copyKeyOnlyIfDiskBacked(t);
+      if (copied != null) {
+        return copied;
+      }
       return CoderUtils.clone(coder, t);
     } catch (CoderException e) {
       throw new RuntimeException("Could not clone.", e);
     }
+  }
+
+  /**
+   * Copies only the key of a {@link WindowedValue} whose {@link KV} holds a {@link
+   * DiskBackedIterable}, so the spilled values are not copied into memory. Returns {@code null} if
+   * {@code t} is not such a record or its key coder cannot be extracted.
+   */
+  private @Nullable T copyKeyOnlyIfDiskBacked(T t) throws CoderException {
+    if (!(t instanceof WindowedValue) || !(coder instanceof WindowedValueCoder)) {
+      return null;
+    }
+    WindowedValue<?> record = (WindowedValue<?>) t;
+    Object value = record.getValue();
+    if (!(value instanceof KV) || !(((KV<?, ?>) value).getValue() instanceof DiskBackedIterable)) {
+      return null;
+    }
+    Coder<?> valueCoder = ((WindowedValueCoder<?>) coder).getValueCoder();
+    while (valueCoder instanceof NullableCoder) {
+      valueCoder = ((NullableCoder<?>) valueCoder).getValueCoder();
+    }
+    if (!(valueCoder instanceof KvCoder)) {
+      return null;
+    }
+    Coder keyCoder = ((KvCoder<?, ?>) valueCoder).getKeyCoder();
+    KV<?, ?> kv = (KV<?, ?>) value;
+    return (T) record.withValue(KV.of(CoderUtils.clone(keyCoder, kv.getKey()), kv.getValue()));
   }
 
   @Override

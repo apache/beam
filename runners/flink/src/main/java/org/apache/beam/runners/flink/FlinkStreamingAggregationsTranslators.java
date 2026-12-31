@@ -401,38 +401,25 @@ public class FlinkStreamingAggregationsTranslators {
         WindowedValues.getFullCoder(
             accumKvCoder, input.getWindowingStrategy().getWindowFn().windowCoder());
 
+    if (useSortedBatchCombine(
+        context.getPipelineOptions(), input.getWindowingStrategy(), sideInputs)) {
+      // Emits the concatenated values itself, without a chained operator to copy them to.
+      return getBatchCombinePerKeyOperator(
+          context,
+          input,
+          sideInputTagMapping,
+          sideInputs,
+          windowedAccumCoder,
+          new ConcatenateAsIterable<>(),
+          sortedBatchCombineOperator(
+              context, input, new SortedBatchCombineOperator.BufferingCombiner<>(accumulatorCoder)),
+          outputTypeInfo);
+    }
+
     Coder<WindowedValue<KV<K, Iterable<Iterable<InputT>>>>> outputCoder =
         WindowedValues.getFullCoder(
             KvCoder.of(inputKvCoder.getKeyCoder(), IterableCoder.of(accumulatorCoder)),
             input.getWindowingStrategy().getWindowFn().windowCoder());
-
-    TypeInformation<WindowedValue<KV<K, Iterable<Iterable<InputT>>>>> accumulatedTypeInfo =
-        new CoderTypeInformation<>(
-            WindowedValues.getFullCoder(
-                KvCoder.of(
-                    inputKvCoder.getKeyCoder(),
-                    IterableCoder.of(IterableCoder.of(inputKvCoder.getValueCoder()))),
-                input.getWindowingStrategy().getWindowFn().windowCoder()),
-            serializablePipelineOptions);
-
-    // final aggregation
-    OneInputStreamOperator<
-            WindowedValue<KV<K, Iterable<InputT>>>,
-            WindowedValue<KV<K, Iterable<Iterable<InputT>>>>>
-        finalDoFnOperator =
-            getFinalAggregationOperator(
-                context,
-                input,
-                sideInputs,
-                new SortedBatchCombineOperator.BufferingCombiner<>(),
-                () ->
-                    getWindowedAccumulateDoFnOperator(
-                        context,
-                        transform,
-                        accumKvCoder,
-                        outputCoder,
-                        sideInputTagMapping,
-                        sideInputs));
 
     return getBatchCombinePerKeyOperator(
             context,
@@ -441,8 +428,9 @@ public class FlinkStreamingAggregationsTranslators {
             sideInputs,
             windowedAccumCoder,
             new ConcatenateAsIterable<>(),
-            finalDoFnOperator,
-            accumulatedTypeInfo)
+            getWindowedAccumulateDoFnOperator(
+                context, transform, accumKvCoder, outputCoder, sideInputTagMapping, sideInputs),
+            new CoderTypeInformation<>(outputCoder, serializablePipelineOptions))
         .flatMap(new FlattenIterable<>(), outputTypeInfo)
         .name("concatenate");
   }
@@ -472,9 +460,9 @@ public class FlinkStreamingAggregationsTranslators {
   }
 
   /**
-   * The operator for the final step of a batch GroupByKey or Combine: a {@link
-   * SortedBatchCombineOperator} using {@code sortedCombiner} when {@link #useSortedBatchCombine}
-   * allows it, otherwise the {@link WindowDoFnOperator} from {@code windowDoFnOperator}.
+   * The operator for the final step of a batch Combine: a {@link SortedBatchCombineOperator} using
+   * {@code sortedCombiner} when {@link #useSortedBatchCombine} allows it, otherwise the {@link
+   * WindowDoFnOperator} from {@code windowDoFnOperator}.
    */
   private static <K, AccumT, OutputT>
       OneInputStreamOperator<WindowedValue<KV<K, AccumT>>, WindowedValue<KV<K, OutputT>>>
@@ -484,16 +472,24 @@ public class FlinkStreamingAggregationsTranslators {
               List<PCollectionView<?>> sideInputs,
               SortedBatchCombineOperator.KeyCombiner<AccumT, OutputT> sortedCombiner,
               Supplier<WindowDoFnOperator<K, AccumT, OutputT>> windowDoFnOperator) {
-    WindowingStrategy<?, ?> windowingStrategy = input.getWindowingStrategy();
-    if (useSortedBatchCombine(context.getPipelineOptions(), windowingStrategy, sideInputs)) {
-      return new SortedBatchCombineOperator<>(
-          FlinkStreamingTransformTranslators.getCurrentTransformName(context),
-          sortedCombiner,
-          windowingStrategy.getTimestampCombiner(),
-          new SerializablePipelineOptions(context.getPipelineOptions()));
+    if (useSortedBatchCombine(
+        context.getPipelineOptions(), input.getWindowingStrategy(), sideInputs)) {
+      return sortedBatchCombineOperator(context, input, sortedCombiner);
     } else {
       return windowDoFnOperator.get();
     }
+  }
+
+  private static <K, AccumT, OutputT>
+      SortedBatchCombineOperator<K, AccumT, OutputT> sortedBatchCombineOperator(
+          FlinkStreamingTranslationContext context,
+          PCollection<?> input,
+          SortedBatchCombineOperator.KeyCombiner<AccumT, OutputT> combiner) {
+    return new SortedBatchCombineOperator<>(
+        FlinkStreamingTransformTranslators.getCurrentTransformName(context),
+        combiner,
+        input.getWindowingStrategy().getTimestampCombiner(),
+        new SerializablePipelineOptions(context.getPipelineOptions()));
   }
 
   /**

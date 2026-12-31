@@ -31,6 +31,7 @@ import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.flink.core.memory.ByteArrayInputStreamWithPos;
+import org.apache.flink.core.memory.DataOutputView;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
@@ -89,6 +90,12 @@ public final class LazyKvWindowedValue<K, V> implements WindowedValue<KV<K, V>> 
     return encodedRecord;
   }
 
+  /** Length of the encoded record in bytes if not yet decoded, or -1 otherwise. */
+  public int encodedSize() {
+    byte[] bytes = encodedRecord;
+    return bytes != null ? bytes.length : -1;
+  }
+
   private WindowedValue<Void> header() {
     WindowedValue<Void> h = header;
     if (h == null) {
@@ -108,11 +115,7 @@ public final class LazyKvWindowedValue<K, V> implements WindowedValue<KV<K, V>> 
     return h;
   }
 
-  /** The key, encoded as by {@link FlinkKeyUtils#encodeKey}. */
-  public byte[] getEncodedKey() {
-    if (encodedRecord == null) {
-      return FlinkKeyUtils.encodeKey(value.getKey(), kvCoder.getKeyCoder()).array();
-    }
+  private void ensureKeyEnd() {
     header();
     byte[] bytes = encodedRecord;
     if (keyEnd < 0) {
@@ -126,7 +129,33 @@ public final class LazyKvWindowedValue<K, V> implements WindowedValue<KV<K, V>> 
       }
       keyEnd = bytes.length - in.available();
     }
-    return Arrays.copyOfRange(bytes, valueOffset, keyEnd);
+  }
+
+  /** The key, encoded as by {@link FlinkKeyUtils#encodeKey}. */
+  public byte[] getEncodedKey() {
+    if (encodedRecord == null) {
+      return FlinkKeyUtils.encodeKey(value.getKey(), kvCoder.getKeyCoder()).array();
+    }
+    ensureKeyEnd();
+    return Arrays.copyOfRange(encodedRecord, valueOffset, keyEnd);
+  }
+
+  /**
+   * Writes the length-prefixed encoded value bytes directly to {@code out} without decoding the
+   * value, if this record has not been decoded yet.
+   *
+   * @return {@code true} if the raw encoded value was written, {@code false} if already decoded.
+   */
+  public boolean writeEncodedValueTo(DataOutputView out) throws IOException {
+    byte[] bytes = encodedRecord;
+    if (bytes == null) {
+      return false;
+    }
+    ensureKeyEnd();
+    int valLen = bytes.length - keyEnd;
+    out.writeInt(valLen);
+    out.write(bytes, keyEnd, valLen);
+    return true;
   }
 
   @Override
