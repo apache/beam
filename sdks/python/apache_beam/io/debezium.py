@@ -112,7 +112,8 @@ ReadFromDebeziumSchema = NamedTuple(
      ('connection_properties', list[str]),
      ('start_offset', Optional[list[str]]),
      ('offset_storage_path', Optional[str]), ('full_metadata', Optional[bool]),
-     ('schema_change_events', Optional[bool])])
+     ('schema_change_events', Optional[bool]),
+     ('heartbeat_events', Optional[bool])])
 
 
 class ReadFromDebezium(PTransform):
@@ -138,7 +139,8 @@ class ReadFromDebezium(PTransform):
       offset_storage_path=None,
       full_metadata=None,
       expansion_service=None,
-      schema_change_events=None):
+      schema_change_events=None,
+      heartbeat_events=None):
     """
         Initializes a read operation from Debezium.
 
@@ -211,6 +213,17 @@ class ReadFromDebezium(PTransform):
                                      ``after``. Debezium emits these records
                                      unless ``include.schema.changes=false``.
                                      Defaults to False.
+        :param heartbeat_events: when True, maps the heartbeat records that
+                                 the connector emits when
+                                 ``heartbeat.interval.ms`` is greater than 0
+                                 to ``ts_ms``. Otherwise, the pipeline fails
+                                 on the first one. The connector restarts,
+                                 and the interval with it, each time a poll
+                                 returns no records or after about a second
+                                 of polling, so set the interval to a few
+                                 milliseconds, such as
+                                 ``heartbeat.interval.ms=10``. Defaults to
+                                 False.
     """
 
     self.params = ReadFromDebeziumSchema(
@@ -224,7 +237,8 @@ class ReadFromDebezium(PTransform):
         start_offset=start_offset,
         offset_storage_path=offset_storage_path,
         full_metadata=full_metadata,
-        schema_change_events=schema_change_events)
+        schema_change_events=schema_change_events,
+        heartbeat_events=heartbeat_events)
     self.expansion_service = expansion_service or default_io_expansion_service()
 
   def expand(self, pbegin):

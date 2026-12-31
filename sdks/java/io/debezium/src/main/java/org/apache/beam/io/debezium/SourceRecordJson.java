@@ -118,6 +118,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * events and the literal {@code "N/A"} for live changes, and {@code tableChanges} describes the
  * change.
  *
+ * <h3>Heartbeat events</h3>
+ *
+ * <p>When the connector has {@code heartbeat.interval.ms} greater than 0 (Debezium defaults it to
+ * 0), Debezium also emits heartbeat events. These have no {@code source}, {@code before} or {@code
+ * after}, so by default mapping one fails with an {@link IllegalArgumentException}. When
+ * constructed with {@code heartbeatEvents = true} (see {@link
+ * SourceRecordJsonMapper#SourceRecordJsonMapper(boolean, boolean, boolean)} and {@link
+ * DebeziumIO.Read#withHeartbeatEvents(boolean)}), they are mapped to their own payload instead
+ * ({@link #loadHeartbeatEvent}): {@code ts_ms}, the time the connector emitted the heartbeat.
+ *
  * <h3>Usage Example</h3>
  *
  * <p>Map each SourceRecord to JSON
@@ -152,6 +162,7 @@ public class SourceRecordJson {
   private final @Nullable Event event;
   private final @Nullable TransactionEvent transactionEvent;
   private final @Nullable SchemaChangeEvent schemaChangeEvent;
+  private final @Nullable HeartbeatEvent heartbeatEvent;
   private final Map<String, Object> metadataExtras;
 
   /**
@@ -186,6 +197,25 @@ public class SourceRecordJson {
    */
   public SourceRecordJson(
       @Nullable SourceRecord sourceRecord, boolean fullMetadata, boolean schemaChangeEvents) {
+    this(sourceRecord, fullMetadata, schemaChangeEvents, false);
+  }
+
+  /**
+   * Initializer.
+   *
+   * @param sourceRecord retrieved SourceRecord using a supported SourceConnector
+   * @param fullMetadata whether to add {@code op} and the remaining Debezium {@code source} fields
+   *     to {@code metadata}
+   * @param schemaChangeEvents whether to add the schema change payload ({@code databaseName},
+   *     {@code schemaName}, {@code ddl}, {@code ts_ms} and {@code tableChanges}) to schema change
+   *     events
+   * @param heartbeatEvents whether to map heartbeat events to their own payload ({@code ts_ms})
+   */
+  public SourceRecordJson(
+      @Nullable SourceRecord sourceRecord,
+      boolean fullMetadata,
+      boolean schemaChangeEvents,
+      boolean heartbeatEvents) {
     if (sourceRecord == null) {
       throw new IllegalArgumentException();
     }
@@ -196,11 +226,19 @@ public class SourceRecordJson {
       this.event = new Event(null, null, null, null);
       this.transactionEvent = null;
       this.schemaChangeEvent = null;
+      this.heartbeatEvent = null;
       this.metadataExtras = Collections.emptyMap();
     } else if (isTransactionMetadataEvent(sourceRecord.keySchema())) {
       this.event = null;
       this.transactionEvent = this.loadTransactionEvent();
       this.schemaChangeEvent = null;
+      this.heartbeatEvent = null;
+      this.metadataExtras = Collections.emptyMap();
+    } else if (heartbeatEvents && isHeartbeatEvent(sourceRecord.valueSchema())) {
+      this.event = null;
+      this.transactionEvent = null;
+      this.schemaChangeEvent = null;
+      this.heartbeatEvent = this.loadHeartbeatEvent();
       this.metadataExtras = Collections.emptyMap();
     } else {
       Event.Metadata metadata = this.loadMetadata();
@@ -214,6 +252,7 @@ public class SourceRecordJson {
           schemaChangeEvents && isSchemaChangeEvent(sourceRecord.keySchema())
               ? this.loadSchemaChangeEvent()
               : null;
+      this.heartbeatEvent = null;
       this.metadataExtras =
           fullMetadata && metadata != null ? this.loadMetadataExtras() : Collections.emptyMap();
     }
@@ -437,6 +476,16 @@ public class SourceRecordJson {
   }
 
   /**
+   * Extracts the payload of a heartbeat event. Connectors only emit these when they have {@code
+   * heartbeat.interval.ms} greater than 0.
+   *
+   * @return HeartbeatEvent
+   */
+  private HeartbeatEvent loadHeartbeatEvent() {
+    return new HeartbeatEvent(getInt64OrNull(this.value, "ts_ms"));
+  }
+
+  /**
    * Transforms the extracted data to a JSON string.
    *
    * @return JSON String
@@ -444,6 +493,9 @@ public class SourceRecordJson {
   public String toJson() {
     if (this.transactionEvent != null) {
       return this.transactionEvent.toJson();
+    }
+    if (this.heartbeatEvent != null) {
+      return this.heartbeatEvent.toJson();
     }
     JsonObject tree = this.event.toJsonTree(this.metadataExtras);
     if (this.schemaChangeEvent != null) {
@@ -459,6 +511,7 @@ public class SourceRecordJson {
   public static class SourceRecordJsonMapper implements SourceRecordMapper<String> {
     private final boolean fullMetadata;
     private final boolean schemaChangeEvents;
+    private final boolean heartbeatEvents;
 
     /** Creates a mapper that emits the default metadata. */
     public SourceRecordJsonMapper() {
@@ -483,8 +536,22 @@ public class SourceRecordJson {
      * @param schemaChangeEvents whether to add the schema change payload to schema change events
      */
     public SourceRecordJsonMapper(boolean fullMetadata, boolean schemaChangeEvents) {
+      this(fullMetadata, schemaChangeEvents, false);
+    }
+
+    /**
+     * Creates a mapper.
+     *
+     * @param fullMetadata whether to add {@code op} and the remaining Debezium {@code source}
+     *     fields to {@code metadata}
+     * @param schemaChangeEvents whether to add the schema change payload to schema change events
+     * @param heartbeatEvents whether to map heartbeat events to their own payload
+     */
+    public SourceRecordJsonMapper(
+        boolean fullMetadata, boolean schemaChangeEvents, boolean heartbeatEvents) {
       this.fullMetadata = fullMetadata;
       this.schemaChangeEvents = schemaChangeEvents;
+      this.heartbeatEvents = heartbeatEvents;
     }
 
     /** Whether this mapper adds the full Debezium metadata. */
@@ -497,9 +564,15 @@ public class SourceRecordJson {
       return schemaChangeEvents;
     }
 
+    /** Whether this mapper maps heartbeat events to their own payload. */
+    boolean isHeartbeatEvents() {
+      return heartbeatEvents;
+    }
+
     @Override
     public String mapSourceRecord(SourceRecord sourceRecord) throws Exception {
-      return new SourceRecordJson(sourceRecord, fullMetadata, schemaChangeEvents).toJson();
+      return new SourceRecordJson(sourceRecord, fullMetadata, schemaChangeEvents, heartbeatEvents)
+          .toJson();
     }
   }
 
@@ -819,6 +892,31 @@ public class SourceRecordJson {
     }
   }
 
+  /** Depicts a heartbeat SourceRecord as a HeartbeatEvent to be mapped as JSON. */
+  @SuppressWarnings("unused") // Unused params are validated as JSON
+  static class HeartbeatEvent implements Serializable {
+    @SerializedName("ts_ms")
+    private final @Nullable Long tsMs;
+
+    /**
+     * HeartbeatEvent Initializer.
+     *
+     * @param tsMs Time the connector emitted the heartbeat, in milliseconds
+     */
+    public HeartbeatEvent(@Nullable Long tsMs) {
+      this.tsMs = tsMs;
+    }
+
+    /**
+     * Transforms the HeartbeatEvent to a JSON string.
+     *
+     * @return JSON String
+     */
+    public String toJson() {
+      return GSON.toJson(this);
+    }
+  }
+
   /**
    * Whether the record is a transaction BEGIN/END event, emitted when {@code
    * provide.transaction.metadata} is enabled. These are identified by their key schema name.
@@ -834,6 +932,15 @@ public class SourceRecordJson {
    */
   private static boolean isSchemaChangeEvent(@Nullable Schema keySchema) {
     return SchemaFactory.get().isSchemaChangeSchema(keySchema);
+  }
+
+  /**
+   * Whether the record is a heartbeat event, emitted when {@code heartbeat.interval.ms} is greater
+   * than 0. These are identified by their value schema name, {@code
+   * io.debezium.connector.common.Heartbeat}, for every connector.
+   */
+  private static boolean isHeartbeatEvent(@Nullable Schema valueSchema) {
+    return SchemaFactory.get().isHeartBeatSchema(valueSchema);
   }
 
   /** Returns the string field's value, or null if the struct's schema has no such field. */

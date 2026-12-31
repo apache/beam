@@ -38,3 +38,14 @@ func TestSchemaChangeEvents(t *testing.T) {
 		t.Errorf("SchemaChangeEvents() set SchemaChangeEvents = %v, want true", got)
 	}
 }
+
+func TestHeartbeatEvents(t *testing.T) {
+	dc := debeziumConfig{readSchema: &readFromDebeziumSchema{}}
+	if dc.readSchema.HeartbeatEvents != nil {
+		t.Fatalf("HeartbeatEvents = %v by default, want nil", *dc.readSchema.HeartbeatEvents)
+	}
+	HeartbeatEvents()(&dc)
+	if got := dc.readSchema.HeartbeatEvents; got == nil || !*got {
+		t.Errorf("HeartbeatEvents() set HeartbeatEvents = %v, want true", got)
+	}
+}

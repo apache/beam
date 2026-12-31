@@ -21,7 +21,9 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.matchesPattern;
 
 import com.google.common.collect.Lists;
 import io.debezium.connector.postgresql.PostgresConnector;
@@ -273,6 +275,53 @@ public class DebeziumIOPostgresSqlConnectorIT {
                       containsString(
                           "\"event_count\":3,\"data_collections\":"
                               + "[{\"data_collection\":\"inventory.customers\",\"event_count\":3}]")));
+              return null;
+            });
+
+    p.run().waitUntilFinish();
+    POSTGRES_SQL_CONTAINER.stop();
+  }
+
+  /**
+   * Debezium - PostgresSql connector Test with {@link
+   * DebeziumIO.Read#withHeartbeatEvents(boolean)}.
+   *
+   * <p>Tests that the heartbeat events emitted with {@code heartbeat.interval.ms}, which have no
+   * {@code source} block, are mapped to their {@code ts_ms}. The database is idle and {@code
+   * no_data} skips the snapshot, so every record is a heartbeat.
+   */
+  @Test
+  public void testDebeziumIOPostgresSqlHeartbeatEvents() {
+    POSTGRES_SQL_CONTAINER.start();
+
+    String host = POSTGRES_SQL_CONTAINER.getHost();
+    String port = POSTGRES_SQL_CONTAINER.getMappedPort(5432).toString();
+
+    PipelineOptions options = PipelineOptionsFactory.create();
+    Pipeline p = Pipeline.create(options);
+    PCollection<String> results =
+        p.apply(
+            DebeziumIO.readAsJson()
+                .withConnectorConfiguration(
+                    DebeziumIO.ConnectorConfiguration.create()
+                        .withUsername("debezium")
+                        .withPassword("dbz")
+                        .withConnectorClass(PostgresConnector.class)
+                        .withHostName(host)
+                        .withPort(port)
+                        .withConnectionProperty("database.dbname", "inventory")
+                        .withConnectionProperty("table.include.list", "inventory.customers")
+                        .withConnectionProperty("snapshot.mode", "no_data")
+                        .withConnectionProperty("heartbeat.interval.ms", "10"))
+                .withHeartbeatEvents(true)
+                .withMaxNumberOfRecords(5)
+                .withMaxTimeToRun(120_000L));
+
+    PAssert.that(results)
+        .satisfies(
+            (Iterable<String> res) -> {
+              assertThat(Lists.newArrayList(res).size(), equalTo(5));
+              assertThat(res, everyItem(matchesPattern("\\{\"ts_ms\":\\d+\\}")));
               return null;
             });
 
