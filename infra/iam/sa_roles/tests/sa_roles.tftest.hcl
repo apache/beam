@@ -106,6 +106,7 @@ run "real_users_yml_smoke" {
 
   variables {
     project_id              = "apache-beam-testing"
+    canonical_project_id    = null
     users_yaml_path         = null
     canonical_allowed_roles = null
     service_accounts = {
@@ -118,7 +119,7 @@ run "real_users_yml_smoke" {
 
   assert {
     condition     = output.roles["playground"] == toset(["roles/datastore.viewer"])
-    error_message = "Null users_yaml_path and canonical_allowed_roles must fall back to infra/iam/users.yml and default_roles."
+    error_message = "Null canonical_project_id, users_yaml_path, and canonical_allowed_roles must fall back to apache-beam-testing, infra/iam/users.yml, and default_roles."
   }
 }
 

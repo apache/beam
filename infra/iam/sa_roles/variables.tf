@@ -16,6 +16,7 @@
 variable "project_id" {
   description = "Target GCP project ID."
   type        = string
+  nullable    = false
 }
 
 variable "service_accounts" {
@@ -24,22 +25,26 @@ variable "service_accounts" {
     account_id    = string
     default_roles = set(string)
   }))
+  nullable = false
 }
 
 variable "canonical_allowed_roles" {
   description = "Optional per-key role allowlist cap intersected with infra/iam/users.yml on canonical_project_id (defaults to each entry's default_roles). Use this to permit both current and replacement roles during transitions without exposing legacy roles to external projects."
   type        = map(set(string))
   default     = {}
+  nullable    = false
 }
 
 variable "canonical_project_id" {
   description = "GCP project ID whose service account roles are sourced from infra/iam/users.yml (intersected with canonical_allowed_roles or default_roles)."
   type        = string
   default     = "apache-beam-testing"
+  nullable    = false
 }
 
 variable "users_yaml_path" {
   description = "Optional path override for users.yml (defaults to infra/iam/users.yml; intended for unit tests)."
   type        = string
   default     = ""
+  nullable    = false
 }

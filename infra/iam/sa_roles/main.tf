@@ -20,6 +20,10 @@
 # so a module never adopts unrelated roles from a shared service account (e.g.,
 # beam-github-actions). External projects skip parsing users.yml and use
 # default_roles directly.
+terraform {
+  required_version = ">= 1.2.0"
+}
+
 locals {
   use_canonical_users = var.project_id == var.canonical_project_id
   users_path          = coalesce(var.users_yaml_path, "${path.module}/../users.yml")
