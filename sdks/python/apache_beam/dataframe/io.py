@@ -244,6 +244,14 @@ def to_parquet(df, path, *args, **kwargs):
          proxy.index.name is None)):
       # Grouping can materialize batch-local offsets from a default RangeIndex.
       kwargs['index'] = False
+    remaining_columns = len(column_names) - (len(columns) - len(index_levels))
+    remaining_index = (
+        0 if kwargs.get('index') is False else
+        proxy.index.nlevels - len(index_levels))
+    if remaining_columns + remaining_index == 0:
+      raise ValueError(
+          'partition_cols cannot contain all columns when no index is '
+          'written')
   return _as_pc(df) | _WriteToPandas(
       'to_parquet',
       path,
