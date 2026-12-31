@@ -38,6 +38,14 @@ from apache_beam.typehints.schemas_test import get_test_beam_schemas_protos
 
 @pytest.mark.uses_pyarrow
 class ArrowTypeCompatibilityTest(unittest.TestCase):
+  def test_explode_table_with_reordered_columns(self):
+    row = row_type.RowTypeConstraint.from_fields([('a', str), ('b', str)])
+    converter = BatchConverter.from_typehints(
+        element_type=row, batch_type=pa.Table)
+    table = pa.table({'b': ['second'], 'a': ['first']})
+    result, = converter.explode_batch(table)
+    self.assertEqual((result.a, result.b), ('first', 'second'))
+
   @parameterized.expand([(beam_schema, )
                          for beam_schema in get_test_beam_schemas_protos()])
   def test_beam_schema_survives_roundtrip(self, beam_schema):

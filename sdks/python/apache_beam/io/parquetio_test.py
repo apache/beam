@@ -437,6 +437,28 @@ class TestParquet(unittest.TestCase):
           | Map(lambda row: (row.prompt, row.label)))
       assert_that(pairs, equal_to([('p0', 'l0'), ('p1', 'l1')]))
 
+  def test_read_rows_reordered_projection_with_leading_underscore(self):
+    path = os.path.join(self.temp_dir, 'data.parquet')
+    pq.write_table(pa.table({'_id': ['id0'], 'label': ['l0']}), path)
+    with TestPipeline() as p:
+      pairs = (
+          p
+          | ReadFromParquet(path, columns=['label', '_id'], as_rows=True)
+          | Map(lambda row: (row._id, row.label)))
+      assert_that(pairs, equal_to([('id0', 'l0')]))
+
+  def test_reordered_projection_to_parquet_sink(self):
+    path = os.path.join(self.temp_dir, 'input.parquet')
+    output = os.path.join(self.temp_dir, 'output.parquet')
+    table = pa.table({'prompt': ['p0', 'p1'], 'label': ['l0', 'l1']})
+    pq.write_table(table, path)
+    with TestPipeline() as p:
+      _ = (
+          p
+          | ReadFromParquet(path, columns=['label', 'prompt'], as_rows=True)
+          | WriteToParquet(output, num_shards=1, shard_name_template=''))
+    self.assertCountEqual(pq.read_table(output).to_pylist(), table.to_pylist())
+
   def test_read_rows_across_files_with_different_column_order(self):
     pq.write_table(
         pa.table({
