@@ -172,6 +172,7 @@
 * (Python) Local filesystem copies reject ancestor/descendant paths before deleting an existing destination, preserving source and neighboring data ([#41747](https://github.com/apache/beam/issues/41747)).
 * (Python) DataFrame API: grouping by a categorical column with `observed=False` no longer returns duplicate groups with null values. Like grouping by a categorical index level, it now requires Singleton partitioning, so it raises `NonParallelOperation` unless non-parallel operations are allowed ([#41321](https://github.com/apache/beam/issues/41321)).
 * (Python) Model Handlers for Remote Inference such as `OpenAIModelHandler`, `AnthropicModelHandler`, `GeminiModelHandler` and `VertexAIModelHandlerJSON`, now accept `env_vars` ([#41712](https://github.com/apache/beam/issues/41712)).
+* (Python) Fixed `Reify.Window`, `Reify.WindowInValue` and `Reify.TimestampInValue` failing to encode their output when the input has an element type, for example the output of `beam.Create`. With untyped input, `Reify.Window` and `Reify.WindowInValue` now get different coders, which can break streaming update compatibility. To update safely specify the pipeline option `--update_compatibility_version=2.79.0` ([#41306](https://github.com/apache/beam/issues/41306)).
 * Fixed X (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 
 ## Security Fixes
