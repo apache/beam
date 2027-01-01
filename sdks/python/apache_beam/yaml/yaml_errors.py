@@ -69,10 +69,10 @@ def maybe_with_exception_handling(inner_expand):
 
 def maybe_with_exception_handling_transform_fn(transform_fn):
   @functools.wraps(transform_fn)
-  def expand(pcoll, error_handling=None, **kwargs):
+  def expand(pcoll, *args, error_handling=None, **kwargs):
     wrapped_pcoll = beam.core._MaybePValueWithErrors(
         pcoll, exception_handling_args(error_handling))
-    return transform_fn(wrapped_pcoll, **kwargs).as_result(
+    return transform_fn(wrapped_pcoll, *args, **kwargs).as_result(
         map_errors_to_standard_format(pcoll.element_type))
 
   original_signature = inspect.signature(transform_fn)
