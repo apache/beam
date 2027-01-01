@@ -26,6 +26,8 @@ import typing
 import unittest
 from typing import Tuple
 
+import numpy as np
+
 import apache_beam as beam
 from apache_beam import pvalue
 from apache_beam import typehints
@@ -543,6 +545,17 @@ class MainInputTest(unittest.TestCase):
           | beam.Map(lambda row: row[1:])
           | beam.CombinePerKey(sum))
       assert_that(result, equal_to([('a', 3), ('b', 3)]))
+
+  def test_inferred_type_of_integer_division(self):
+    for integer in (np.int64, typing.Optional[int]):
+      with TestPipeline() as p:
+        result = (
+            p
+            | beam.Create([(1, 4)]).with_output_types(Tuple[integer, integer])
+            | 'Divide' >> beam.Map(lambda t: beam.Row(ratio=t[0] / t[1]))
+            | beam.Reshuffle()
+            | 'Ratio' >> beam.Map(lambda row: row.ratio))
+        assert_that(result, equal_to([0.25]))
 
   def test_typed_flatmap(self):
     def fn(element: int) -> typehints.Iterable[int]:

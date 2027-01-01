@@ -36,6 +36,8 @@ import sys
 import types
 from functools import reduce
 
+import numpy as np
+
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.trivial_inference import BoundMethod
@@ -62,8 +64,13 @@ if sys.version_info >= (3, 11):
       ix for (ix, (argname, _)) in enumerate(opcode._nb_ops)
       if 'TRUE_DIVIDE' in argname
   ])
+  _power_binop_args = frozenset([
+      ix for (ix, (argname, _)) in enumerate(opcode._nb_ops)
+      if 'POWER' in argname
+  ])
 else:
   _div_binop_args = frozenset()
+  _power_binop_args = frozenset()
 
 if sys.version_info >= (3, 14):
   _NB_SUBSCR_OPCODE = [op[0] for op in opcode._nb_ops].index('NB_SUBSCR')
@@ -173,17 +180,28 @@ def get_iter(state, unused_arg):
 _NUMERIC_PROMOTION_LADDER = [bool, int, float, complex]
 
 
+def _quotient_type(operand):
+  """Returns the type of a / b if both have the given type."""
+  operand_type = typehints.normalize(operand)
+  if typehints.is_nullable(operand_type):
+    # None can't be divided.
+    operand_type = typehints.get_concrete_type_from_nullable(operand_type)
+  if operand_type in (bool, int):
+    return float
+  if operand_type in (np.int8, np.int16, np.int32, np.int64):
+    return np.float64
+  return operand
+
+
 def symmetric_binary_op(state, arg, is_true_div=None):
   # TODO(robertwb): This may not be entirely correct...
   # BINARY_SUBSCR was rolled into BINARY_OP in 3.14.
   if arg == _NB_SUBSCR_OPCODE:
     return binary_subscr(state, arg)
   b, a = Const.unwrap(state.stack.pop()), Const.unwrap(state.stack.pop())
+  is_true_div = is_true_div or arg in _div_binop_args
   if a == b:
-    if a is int and b is int and (arg in _div_binop_args or is_true_div):
-      state.stack.append(float)
-    else:
-      state.stack.append(a)
+    state.stack.append(_quotient_type(a) if is_true_div else a)
   elif type(a) == type(b) and isinstance(a, typehints.SequenceTypeConstraint):
     state.stack.append(type(a)(union(element_type(a), element_type(b))))
   # Technically these next two will be errors for anything but multiplication,
@@ -195,10 +213,14 @@ def symmetric_binary_op(state, arg, is_true_div=None):
                      isinstance(a, typehints.SequenceTypeConstraint)):
     state.stack.append(a)
   elif a in _NUMERIC_PROMOTION_LADDER and b in _NUMERIC_PROMOTION_LADDER:
-    state.stack.append(
-        _NUMERIC_PROMOTION_LADDER[max(
-            _NUMERIC_PROMOTION_LADDER.index(a),
-            _NUMERIC_PROMOTION_LADDER.index(b))])
+    promoted = _NUMERIC_PROMOTION_LADDER[max(
+        _NUMERIC_PROMOTION_LADDER.index(a), _NUMERIC_PROMOTION_LADDER.index(b))]
+    state.stack.append(_quotient_type(promoted) if is_true_div else promoted)
+  elif a == _quotient_type(b) or (b == _quotient_type(a) and
+                                  arg not in _power_binop_args):
+    # A float and an integer give a float, as in a / b * c, except for an
+    # integer raised to a float, which can be complex.
+    state.stack.append(_quotient_type(a))
   else:
     state.stack.append(Any)
 

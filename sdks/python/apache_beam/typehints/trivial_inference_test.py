@@ -21,7 +21,10 @@
 
 import dataclasses
 import types
+import typing
 import unittest
+
+import numpy as np
 
 import apache_beam as beam
 from apache_beam.options.pipeline_options import PipelineOptions
@@ -265,6 +268,28 @@ class TrivialInferenceTest(unittest.TestCase):
     # We only support Python 3 now.
     self.assertReturnType(float, lambda a, b: a / b, [int, int])
     self.assertReturnType(int, lambda a, b: a // b, [int, int])
+    self.assertReturnType(float, lambda a, b: a / b, [bool, bool])
+    self.assertReturnType(float, lambda a, b: a / b, [bool, int])
+    for np_int in (np.int8, np.int16, np.int32, np.int64):
+      self.assertReturnType(np.float64, lambda a, b: a / b, [np_int, np_int])
+    optional_int = typing.Optional[int]
+    self.assertReturnType(float, lambda a, b: a / b, [optional_int] * 2)
+    self.assertReturnType(optional_int, lambda a, b: a // b, [optional_int] * 2)
+    int_or_float = typehints.Union[int, float]
+    self.assertReturnType(int_or_float, lambda a, b: a / b, [int_or_float] * 2)
+
+  def testFloatWithInteger(self):
+    optional_int = typing.Optional[int]
+    for integer, quotient in [(optional_int, float), (np.int64, np.float64)]:
+      self.assertReturnType(quotient, lambda a, b, c: a / b * c, [integer] * 3)
+      self.assertReturnType(quotient, lambda a, b, c: c - a / b, [integer] * 3)
+      self.assertReturnType(quotient, lambda a, b, c: (a / b)**c, [integer] * 3)
+    # An integer raised to a float can be complex.
+    self.assertReturnType(
+        typehints.Any, lambda a, b: a**b, [optional_int, float])
+    # timedelta64 is a subclass of np.integer.
+    self.assertReturnType(
+        typehints.Any, lambda a, b: a * b, [np.float64, np.timedelta64])
 
   def testCall(self):
     f = lambda x, *args: x
