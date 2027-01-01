@@ -42,6 +42,7 @@ import org.apache.beam.model.pipeline.v1.Endpoints;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.LengthPrefixCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.fn.data.BeamFnDataGrpcMultiplexer;
 import org.apache.beam.sdk.fn.data.BeamFnDataInboundObserver;
 import org.apache.beam.sdk.fn.data.BeamFnDataOutboundAggregator;
 import org.apache.beam.sdk.fn.data.DataEndpoint;
@@ -51,6 +52,7 @@ import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
 import org.apache.beam.sdk.fn.test.TestStreams;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
+import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -61,6 +63,7 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessChannelBui
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.inprocess.InProcessServerBuilder;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -68,6 +71,10 @@ import org.junit.runners.JUnit4;
 /** Tests for {@link BeamFnDataGrpcClient}. */
 @RunWith(JUnit4.class)
 public class BeamFnDataGrpcClientTest {
+  @Rule
+  public final ExpectedLogs expectedMultiplexerLogs =
+      ExpectedLogs.none(BeamFnDataGrpcMultiplexer.class);
+
   private static final Coder<WindowedValue<String>> CODER =
       LengthPrefixCoder.of(
           WindowedValues.getFullCoder(StringUtf8Coder.of(), GlobalWindow.Coder.INSTANCE));
@@ -415,6 +422,57 @@ public class BeamFnDataGrpcClientTest {
 
       assertThat(inboundServerValues, contains(ELEMENTS_A_1, ELEMENTS_A_2));
     } finally {
+      server.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testCloseSuppressesCancelledErrorLog() throws Exception {
+    CountDownLatch waitForClientToConnect = new CountDownLatch(1);
+    CountDownLatch waitForServerCancel = new CountDownLatch(1);
+    CallStreamObserver<BeamFnApi.Elements> inboundServerObserver =
+        TestStreams.<BeamFnApi.Elements>withOnNext(ignored -> {})
+            .withOnError(ignored -> waitForServerCancel.countDown())
+            .build();
+
+    Endpoints.ApiServiceDescriptor apiServiceDescriptor =
+        Endpoints.ApiServiceDescriptor.newBuilder()
+            .setUrl(this.getClass().getName() + "-" + UUID.randomUUID())
+            .build();
+    Server server =
+        InProcessServerBuilder.forName(apiServiceDescriptor.getUrl())
+            .directExecutor()
+            .addService(
+                new BeamFnDataGrpc.BeamFnDataImplBase() {
+                  @Override
+                  public StreamObserver<BeamFnApi.Elements> data(
+                      StreamObserver<BeamFnApi.Elements> outboundObserver) {
+                    waitForClientToConnect.countDown();
+                    return inboundServerObserver;
+                  }
+                })
+            .build();
+    server.start();
+    ManagedChannel channel =
+        InProcessChannelBuilder.forName(apiServiceDescriptor.getUrl()).directExecutor().build();
+    try {
+      BeamFnDataGrpcClient clientFactory =
+          new BeamFnDataGrpcClient(
+              (Endpoints.ApiServiceDescriptor descriptor) -> channel,
+              OutboundObserverFactory.trivial());
+      clientFactory.getOutboundObserver(apiServiceDescriptor, "");
+      assertTrue(waitForClientToConnect.await(5, TimeUnit.SECONDS));
+
+      clientFactory.close();
+      assertTrue(waitForServerCancel.await(5, TimeUnit.SECONDS));
+      assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS));
+
+      expectedMultiplexerLogs.verifyNotLogged(
+          "Failed to handle for url: \"" + apiServiceDescriptor.getUrl() + "\"");
+      expectedMultiplexerLogs.verifyDebug(
+          "Closed stream for url: \"" + apiServiceDescriptor.getUrl() + "\"");
+    } finally {
+      channel.shutdownNow();
       server.shutdownNow();
     }
   }

@@ -36,7 +36,10 @@ import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
 import org.apache.beam.sdk.fn.test.TestExecutors;
 import org.apache.beam.sdk.fn.test.TestExecutors.TestExecutorService;
 import org.apache.beam.sdk.fn.test.TestStreams;
+import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Status;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.StatusRuntimeException;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.junit.Rule;
@@ -80,6 +83,8 @@ public class BeamFnDataGrpcMultiplexerTest {
 
   @Rule
   public final TestExecutorService executor = TestExecutors.from(Executors::newCachedThreadPool);
+
+  @Rule public final ExpectedLogs expectedLogs = ExpectedLogs.none(BeamFnDataGrpcMultiplexer.class);
 
   @Test
   public void testOutboundObserver() {
@@ -362,5 +367,63 @@ public class BeamFnDataGrpcMultiplexerTest {
     assertThat(
         Iterables.getOnlyElement(errorWasReturned).getMessage(),
         containsString("Multiplexer hanging up"));
+  }
+
+  @Test
+  public void testCloseSuppressesCancelledInboundErrorLog() throws Exception {
+    Collection<BeamFnApi.Elements> outboundValues = new ArrayList<>();
+    final BeamFnDataGrpcMultiplexer multiplexer =
+        new BeamFnDataGrpcMultiplexer(
+            DESCRIPTOR,
+            OutboundObserverFactory.clientDirect(),
+            inboundObserver ->
+                TestStreams.withOnNext(outboundValues::add)
+                    .withOnError(
+                        t ->
+                            inboundObserver.onError(
+                                Status.CANCELLED
+                                    .withDescription("Cancelled by client")
+                                    .withCause(t)
+                                    .asRuntimeException()))
+                    .build());
+
+    multiplexer.close();
+
+    expectedLogs.verifyNotLogged("Failed to handle for");
+    expectedLogs.verifyDebug("Closed stream for");
+  }
+
+  @Test
+  public void testInboundCancelledBeforeCloseLogsError() {
+    Collection<BeamFnApi.Elements> outboundValues = new ArrayList<>();
+    final BeamFnDataGrpcMultiplexer multiplexer =
+        new BeamFnDataGrpcMultiplexer(
+            DESCRIPTOR,
+            OutboundObserverFactory.clientDirect(),
+            inboundObserver -> TestStreams.withOnNext(outboundValues::add).build());
+    StatusRuntimeException cancelled =
+        Status.CANCELLED.withDescription("Remote cancelled").asRuntimeException();
+
+    multiplexer.getInboundObserver().onError(cancelled);
+
+    expectedLogs.verifyError("Failed to handle for", cancelled);
+  }
+
+  @Test
+  public void testInboundNonCancelledAfterCloseLogsError() throws Exception {
+    Collection<BeamFnApi.Elements> outboundValues = new ArrayList<>();
+    final BeamFnDataGrpcMultiplexer multiplexer =
+        new BeamFnDataGrpcMultiplexer(
+            DESCRIPTOR,
+            OutboundObserverFactory.clientDirect(),
+            inboundObserver ->
+                TestStreams.withOnNext(outboundValues::add).withOnError(ignored -> {}).build());
+    multiplexer.close();
+    StatusRuntimeException internal =
+        Status.INTERNAL.withDescription("Server error").asRuntimeException();
+
+    multiplexer.getInboundObserver().onError(internal);
+
+    expectedLogs.verifyError("Failed to handle for", internal);
   }
 }
