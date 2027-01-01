@@ -19,8 +19,11 @@
 """
 # pytype: skip-file
 
+import datetime
 import logging
+import types
 import unittest
+from unittest import mock
 
 # Protect against environments where azure library is not available.
 # pylint: disable=wrong-import-order, wrong-import-position
@@ -84,6 +87,39 @@ class TestAZFSPathParser(unittest.TestCase):
   def test_bad_azfs_path_blob_optional(self):
     for path in self.BAD_AZFS_PATHS:
       self.assertRaises(ValueError, blobstorageio.parse_azfs_path, path, True)
+
+
+@unittest.skipUnless(
+    blobstorageio is not None and blobstorageio.AZURE_DEPS_INSTALLED,
+    'Azure dependencies are not installed')
+class TestBlobStorageMetadata(unittest.TestCase):
+  BLOB_PATH = 'azfs://storageaccount/container/dir/blob'
+
+  def setUp(self):
+    self.client = mock.Mock()
+    self.blob_client = self.client.get_blob_client.return_value
+    self.storage = blobstorageio.BlobStorageIO(client=self.client)
+
+  def test_checksum_returns_blob_etag(self):
+    self.blob_client.get_blob_properties.return_value = types.SimpleNamespace(
+        etag='"test-etag"')
+
+    self.assertEqual(self.storage.checksum(self.BLOB_PATH), '"test-etag"')
+    self.client.get_blob_client.assert_called_once_with('container', 'dir/blob')
+
+  def test_status_returns_blob_metadata(self):
+    last_modified = datetime.datetime(
+        2026, 1, 1, 0, 0, 0, 123456, tzinfo=datetime.timezone.utc)
+    self.blob_client.get_blob_properties.return_value = types.SimpleNamespace(
+        etag='"test-etag"', last_modified=last_modified, size=42)
+
+    self.assertEqual(
+        self.storage._status(self.BLOB_PATH),
+        {
+            'checksum': '"test-etag"',
+            'last_updated': last_modified.timestamp(),
+            'size': 42,
+        })
 
 
 if __name__ == '__main__':
