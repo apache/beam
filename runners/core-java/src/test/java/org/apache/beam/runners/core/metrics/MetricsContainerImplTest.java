@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.beam.model.pipeline.v1.MetricsApi.MonitoringInfo;
 import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.util.HistogramData;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -630,5 +631,30 @@ public class MetricsContainerImplTest {
     executor.shutdown();
 
     assertEquals(numThreads * numUpdatesPerThread, boundedTrieCell.getCumulative().size());
+  }
+
+  @Test
+  public void testGetMonitoringDataEmptyAndAllMetricTypes() {
+    ShortIdMap shortIds = new ShortIdMap();
+    MetricsContainerImpl container = new MetricsContainerImpl("step1");
+
+    // Empty container short-circuits to an empty map.
+    assertTrue(container.getMonitoringData(shortIds).isEmpty());
+
+    container.getCounter(MetricName.named("ns", "counter")).inc(5L);
+    container.getDistribution(MetricName.named("ns", "dist")).update(10L);
+    container.getGauge(MetricName.named("ns", "gauge")).set(7L);
+    container.getStringSet(MetricName.named("ns", "stringSet")).add("a");
+    container.getBoundedTrie(MetricName.named("ns", "boundedTrie")).add("x");
+    container
+        .getHistogram(MetricName.named("ns", "histogram"), HistogramData.LinearBuckets.of(0, 2, 5))
+        .update(3);
+
+    Map<String, ByteString> data = container.getMonitoringData(shortIds);
+    assertEquals(6, data.size());
+
+    // After committing updates, subsequent call without new updates returns empty.
+    container.commitUpdates();
+    assertTrue(container.getMonitoringData(shortIds).isEmpty());
   }
 }

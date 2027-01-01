@@ -23,13 +23,17 @@ import static org.apache.beam.sdk.metrics.MetricResultsMatchers.metricsResult;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasItem;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.apache.beam.model.pipeline.v1.MetricsApi.MonitoringInfo;
 import org.apache.beam.sdk.metrics.BoundedTrie;
 import org.apache.beam.sdk.metrics.BoundedTrieResult;
@@ -46,6 +50,8 @@ import org.apache.beam.sdk.metrics.MetricsEnvironment;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.metrics.StringSet;
 import org.apache.beam.sdk.metrics.StringSetResult;
+import org.apache.beam.sdk.util.SerializableUtils;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.hamcrest.collection.IsIterableWithSize;
 import org.joda.time.Instant;
 import org.junit.Assert;
@@ -540,6 +546,80 @@ public class MetricsContainerStepMapTest {
     assertGauge(GAUGE_NAME, allres, STEP2, GaugeResult.empty(), false);
     assertStringSet(STRING_SET_NAME, allres, STEP2, StringSetResult.empty(), false);
     assertBoundedTrie(BOUNDED_TRIE_NAME, allres, STEP2, BoundedTrieResult.empty(), false);
+  }
+
+  @Test
+  public void testGetMonitoringDataAndSnapshotInvalidation() {
+    ShortIdMap shortIds = new ShortIdMap();
+    MetricsContainerStepMap stepMap = new MetricsContainerStepMap();
+    MetricName unboundMetric =
+        MonitoringInfoMetricName.named(
+            MonitoringInfoConstants.Urns.ELEMENT_COUNT,
+            ImmutableMap.of(MonitoringInfoConstants.Labels.PCOLLECTION, "pcoll"));
+
+    // Empty map returns empty data.
+    assertTrue(stepMap.getMonitoringData(shortIds).isEmpty());
+
+    // Unbound-only metrics with no step containers.
+    stepMap.getUnboundContainer().getCounter(unboundMetric).inc(3L);
+    Map<String, ByteString> unboundOnly = stepMap.getMonitoringData(shortIds);
+    assertEquals(1, unboundOnly.size());
+    assertEquals(
+        3L, MonitoringInfoEncodings.decodeInt64Counter(unboundOnly.values().iterator().next()));
+    stepMap.getUnboundContainer().commitUpdates();
+
+    // Clean step container + dirty unbound container still returns unbound data.
+    MetricsContainerImpl step1 = stepMap.getContainer(STEP1);
+    stepMap.getUnboundContainer().getCounter(unboundMetric).inc(2L);
+    Map<String, ByteString> unboundWithCleanStep = stepMap.getMonitoringData(shortIds);
+    assertEquals(1, unboundWithCleanStep.size());
+    assertEquals(
+        5L,
+        MonitoringInfoEncodings.decodeInt64Counter(
+            unboundWithCleanStep.values().iterator().next()));
+    stepMap.getUnboundContainer().commitUpdates();
+
+    // Step-only metrics.
+    step1.getCounter(MetricName.named(NAMESPACE, COUNTER_NAME)).inc(7L);
+    Map<String, ByteString> stepOnly = stepMap.getMonitoringData(shortIds);
+    assertEquals(1, stepOnly.size());
+    assertEquals(
+        7L, MonitoringInfoEncodings.decodeInt64Counter(stepOnly.values().iterator().next()));
+    step1.commitUpdates();
+
+    // Combined step + unbound metrics.
+    step1.getCounter(MetricName.named(NAMESPACE, COUNTER_NAME)).inc(1L);
+    stepMap.getUnboundContainer().getCounter(unboundMetric).inc(1L);
+    Map<String, ByteString> combined = stepMap.getMonitoringData(shortIds);
+    assertEquals(2, combined.size());
+
+    // Adding a new step container after reset() must invalidate the cached snapshot.
+    stepMap.reset();
+    MetricsContainerImpl step2 = stepMap.getContainer(STEP2);
+    step2.getCounter(MetricName.named(NAMESPACE, COUNTER_NAME)).inc(11L);
+    Map<String, ByteString> afterResetNewStep = stepMap.getMonitoringData(shortIds);
+    assertEquals(1, afterResetNewStep.size());
+    assertEquals(
+        11L,
+        MonitoringInfoEncodings.decodeInt64Counter(afterResetNewStep.values().iterator().next()));
+
+    // Deserializing clears the transient snapshot cache; lazy repopulation must cover all steps.
+    MetricsContainerStepMap toSerialize = new MetricsContainerStepMap();
+    toSerialize.getContainer(STEP1).getCounter(MetricName.named(NAMESPACE, COUNTER_NAME)).inc(4L);
+    MetricsContainerStepMap cloned = SerializableUtils.clone(toSerialize);
+    Map<String, ByteString> clonedData = cloned.getMonitoringData(shortIds);
+    assertEquals(1, clonedData.size());
+    assertEquals(
+        4L, MonitoringInfoEncodings.decodeInt64Counter(clonedData.values().iterator().next()));
+
+    cloned.reset();
+    assertEquals(
+        0L,
+        cloned
+            .getContainer(STEP1)
+            .getCounter(MetricName.named(NAMESPACE, COUNTER_NAME))
+            .getCumulative()
+            .longValue());
   }
 
   private <T> void assertIterableSize(Iterable<T> iterable, int size) {
