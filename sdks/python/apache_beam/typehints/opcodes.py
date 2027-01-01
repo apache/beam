@@ -38,6 +38,7 @@ from functools import reduce
 
 import numpy as np
 
+from apache_beam.options.pipeline_options_context import get_pipeline_options
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.trivial_inference import BoundMethod
@@ -178,19 +179,32 @@ def get_iter(state, unused_arg):
 
 
 _NUMERIC_PROMOTION_LADDER = [bool, int, float, complex]
+_INTEGER_TYPES = (
+    bool,
+    int,
+    np.bool_,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64)
 
 
-def _quotient_type(operand):
-  """Returns the type of a / b if both have the given type."""
-  operand_type = typehints.normalize(operand)
-  if typehints.is_nullable(operand_type):
-    # None can't be divided.
-    operand_type = typehints.get_concrete_type_from_nullable(operand_type)
-  if operand_type in (bool, int):
-    return float
-  if operand_type in (np.int8, np.int16, np.int32, np.int64):
-    return np.float64
-  return operand
+def _is_integer(operand):
+  """Whether operand is bool or an integer type, which may be Optional."""
+  if operand is int:
+    return True
+  options = get_pipeline_options()
+  if options and options.is_compat_version_prior_to('2.80.0'):
+    # Infer the same types, and so the same coders, as before.
+    return False
+  operand = typehints.normalize(operand)
+  if typehints.is_nullable(operand):
+    operand = typehints.get_concrete_type_from_nullable(operand)
+  return operand in _INTEGER_TYPES
 
 
 def symmetric_binary_op(state, arg, is_true_div=None):
@@ -200,8 +214,11 @@ def symmetric_binary_op(state, arg, is_true_div=None):
     return binary_subscr(state, arg)
   b, a = Const.unwrap(state.stack.pop()), Const.unwrap(state.stack.pop())
   is_true_div = is_true_div or arg in _div_binop_args
-  if a == b:
-    state.stack.append(_quotient_type(a) if is_true_div else a)
+  if is_true_div and _is_integer(a) and _is_integer(b):
+    # A np.float64, the result for NumPy integers, is a float too.
+    state.stack.append(float)
+  elif a == b:
+    state.stack.append(a)
   elif type(a) == type(b) and isinstance(a, typehints.SequenceTypeConstraint):
     state.stack.append(type(a)(union(element_type(a), element_type(b))))
   # Technically these next two will be errors for anything but multiplication,
@@ -213,14 +230,15 @@ def symmetric_binary_op(state, arg, is_true_div=None):
                      isinstance(a, typehints.SequenceTypeConstraint)):
     state.stack.append(a)
   elif a in _NUMERIC_PROMOTION_LADDER and b in _NUMERIC_PROMOTION_LADDER:
-    promoted = _NUMERIC_PROMOTION_LADDER[max(
-        _NUMERIC_PROMOTION_LADDER.index(a), _NUMERIC_PROMOTION_LADDER.index(b))]
-    state.stack.append(_quotient_type(promoted) if is_true_div else promoted)
-  elif a == _quotient_type(b) or (b == _quotient_type(a) and
-                                  arg not in _power_binop_args):
-    # A float and an integer give a float, as in a / b * c, except for an
-    # integer raised to a float, which can be complex.
-    state.stack.append(_quotient_type(a))
+    state.stack.append(
+        _NUMERIC_PROMOTION_LADDER[max(
+            _NUMERIC_PROMOTION_LADDER.index(a),
+            _NUMERIC_PROMOTION_LADDER.index(b))])
+  elif (a is float and _is_integer(b)) or (b is float and _is_integer(a) and
+                                           arg not in _power_binop_args):
+    # For example a / b * c. An integer raised to a float is left out because it
+    # can be complex, although int ** float still gives float above.
+    state.stack.append(float)
   else:
     state.stack.append(Any)
 

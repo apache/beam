@@ -547,15 +547,16 @@ class MainInputTest(unittest.TestCase):
       assert_that(result, equal_to([('a', 3), ('b', 3)]))
 
   def test_inferred_type_of_integer_division(self):
-    for integer in (np.int64, typing.Optional[int]):
+    for integer, values in [(np.int64, (np.int64(1), np.int64(4))),
+                            (typing.Optional[int], (1, 4))]:
       with TestPipeline() as p:
         result = (
             p
-            | beam.Create([(1, 4)]).with_output_types(Tuple[integer, integer])
-            | 'Divide' >> beam.Map(lambda t: beam.Row(ratio=t[0] / t[1]))
-            | beam.Reshuffle()
-            | 'Ratio' >> beam.Map(lambda row: row.ratio))
-        assert_that(result, equal_to([0.25]))
+            | beam.Create([values]).with_output_types(Tuple[integer, integer])
+            | beam.Map(lambda t: (t[0] / t[1], beam.Row(r=t[0] / t[1])))
+            | beam.GroupByKey()
+            | beam.MapTuple(lambda k, v: (k, [row.r for row in v])))
+        assert_that(result, equal_to([(0.25, [0.25])]))
 
   def test_typed_flatmap(self):
     def fn(element: int) -> typehints.Iterable[int]:
