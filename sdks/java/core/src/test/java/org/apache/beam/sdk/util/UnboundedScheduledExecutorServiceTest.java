@@ -26,6 +26,7 @@ import static org.hamcrest.collection.IsEmptyCollection.empty;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -42,6 +43,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.util.UnboundedScheduledExecutorService.ScheduledFutureTask;
 import org.hamcrest.collection.IsIterableContainingInOrder;
 import org.hamcrest.core.IsIterableContaining;
@@ -627,5 +629,44 @@ public class UnboundedScheduledExecutorServiceTest {
     // some extra threads will be created.
     assertTrue(largestPool <= 120);
     executorService.shutdown();
+  }
+
+  @Test
+  public void testWorkerThreadsInheritCreatorContextClassLoader() throws Exception {
+    ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
+    ClassLoader creatorClassLoader = new ClassLoader(originalClassLoader) {};
+    ClassLoader submitterClassLoader = new ClassLoader(originalClassLoader) {};
+    UnboundedScheduledExecutorService executorService;
+    Thread.currentThread().setContextClassLoader(creatorClassLoader);
+    try {
+      executorService = new UnboundedScheduledExecutorService();
+    } finally {
+      Thread.currentThread().setContextClassLoader(originalClassLoader);
+    }
+
+    try {
+      AtomicReference<ClassLoader> observedClassLoader = new AtomicReference<>();
+      AtomicReference<Throwable> submitFailure = new AtomicReference<>();
+      Thread submitter =
+          new Thread(
+              () -> {
+                try {
+                  observedClassLoader.set(
+                      executorService
+                          .submit(() -> Thread.currentThread().getContextClassLoader())
+                          .get(30, SECONDS));
+                } catch (Throwable t) {
+                  submitFailure.set(t);
+                }
+              });
+      submitter.setContextClassLoader(submitterClassLoader);
+      submitter.start();
+      submitter.join(30_000);
+      assertFalse(submitter.isAlive());
+      assertNull(submitFailure.get());
+      assertSame(creatorClassLoader, observedClassLoader.get());
+    } finally {
+      executorService.shutdownNow();
+    }
   }
 }
