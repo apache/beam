@@ -30,18 +30,23 @@ import static org.junit.Assume.assumeFalse;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.io.ByteStreams;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -64,6 +69,8 @@ import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.KV;
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.deflate.DeflateCompressorInputStream;
+import org.apache.commons.compress.compressors.snappy.SnappyCompressorInputStream;
+import org.apache.commons.compress.compressors.snappy.SnappyCompressorOutputStream;
 import org.apache.commons.lang3.SystemUtils;
 import org.junit.Rule;
 import org.junit.Test;
@@ -481,6 +488,44 @@ public class FileBasedSinkTest {
                 StandardCharsets.UTF_8)),
         "abc",
         "123");
+  }
+
+  /** {@link Compression#SNAPPY} correctly writes Snappy data. */
+  @Test
+  public void testCompressionSNAPPY() throws FileNotFoundException, IOException {
+    final File file = writeValuesWithCompression(Compression.SNAPPY, "abc", "123");
+    // Read Snappy data back in using Apache commons API.
+    assertReadValues(
+        new BufferedReader(
+            new InputStreamReader(
+                new SnappyCompressorInputStream(new FileInputStream(file)),
+                StandardCharsets.UTF_8)),
+        "abc",
+        "123");
+  }
+
+  /**
+   * Reading a Snappy file does not affect the length written by a later {@link Compression#SNAPPY}
+   * write.
+   */
+  @Test
+  public void testCompressionSNAPPYWriteAfterRead() throws IOException {
+    byte[] unrelated = new byte[1000];
+    ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+    try (SnappyCompressorOutputStream os =
+        new SnappyCompressorOutputStream(compressed, unrelated.length)) {
+      os.write(unrelated);
+    }
+    try (ReadableByteChannel channel =
+        Compression.SNAPPY.readDecompressed(
+            Channels.newChannel(new ByteArrayInputStream(compressed.toByteArray())))) {
+      ByteStreams.exhaust(Channels.newInputStream(channel));
+    }
+
+    final File file = writeValuesWithCompression(Compression.SNAPPY, "abc", "123");
+    try (InputStream is = new SnappyCompressorInputStream(new FileInputStream(file))) {
+      assertEquals("abc\n123\n", new String(ByteStreams.toByteArray(is), StandardCharsets.UTF_8));
+    }
   }
 
   /** {@link Compression#UNCOMPRESSED} correctly writes uncompressed data. */
