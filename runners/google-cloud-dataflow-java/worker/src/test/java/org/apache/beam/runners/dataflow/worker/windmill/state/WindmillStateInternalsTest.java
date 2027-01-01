@@ -4393,6 +4393,24 @@ public class WindmillStateInternalsTest {
     Mockito.verifyNoInteractions(mockReader);
   }
 
+  @Test
+  public void testOrderedListEmptyReadRangeDoesNotFetchWindmill() {
+    final String tag = "orderedListEmptyRange";
+    StateTag<OrderedListState<Integer>> addr = StateTags.orderedList(tag, VarIntCoder.of());
+    OrderedListState<Integer> value = underTest.state(NAMESPACE, addr);
+
+    // Equal timestamps and clamped TIMESTAMP_MAX_VALUE..null produce empty [x..x) sort-key ranges
+    // and must return empty without invoking orderedListFuture.
+    Instant t = Instant.ofEpochMilli(5000);
+    assertThat(value.readRange(t, t), Matchers.emptyIterable());
+    assertThat(value.readRangeLater(t, t).readRange(t, t), Matchers.emptyIterable());
+    assertThat(value.readRange(BoundedWindow.TIMESTAMP_MAX_VALUE, null), Matchers.emptyIterable());
+    Mockito.verify(mockReader, Mockito.never())
+        .orderedListFuture(any(Range.class), any(), any(), any());
+    Mockito.verify(mockReader, Mockito.never())
+        .orderedListFuture(any(List.class), any(), any(), any());
+  }
+
   private void disableCompactOnWrite() {
     WindmillStateInternals.COMPACT_NOW.set(() -> false);
   }

@@ -57,24 +57,11 @@ public class ToIterableFunction<ContinuationT, ResultT>
       return valuesAndContPosition.getValues();
     } else {
       // Return an iterable which knows how to come back for more.
-      StateTag.Builder<ContinuationT> continuationTBuilder =
-          StateTag.of(
-              stateTag.getKind(),
-              stateTag.getTag(),
-              stateTag.getStateFamily(),
-              valuesAndContPosition.getContinuationPosition())
-              .toBuilder();
-      if (stateTag.getSortedListRange() != null) {
-        continuationTBuilder.setSortedListRange(stateTag.getSortedListRange());
-      }
-      if (stateTag.getMultimapKey() != null) {
-        continuationTBuilder.setMultimapKey(stateTag.getMultimapKey());
-      }
-      if (stateTag.getOmitValues() != null) {
-        continuationTBuilder.setOmitValues(stateTag.getOmitValues());
-      }
       return new PagingIterable<>(
-          reader, valuesAndContPosition.getValues(), continuationTBuilder.build(), coder);
+          reader,
+          valuesAndContPosition.getValues(),
+          stateTag.withRequestPosition(valuesAndContPosition.getContinuationPosition()),
+          coder);
     }
   }
 }

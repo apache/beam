@@ -18,6 +18,7 @@
 package org.apache.beam.runners.dataflow.worker.windmill.state;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
 import javax.annotation.Nullable;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
@@ -60,9 +61,12 @@ public abstract class StateTag<RequestPositionT> {
   @Nullable
   public abstract RequestPositionT getRequestPosition();
 
-  /** For {@link Kind#ORDERED_LIST} kinds: the range to fetch or delete. */
+  /**
+   * For {@link Kind#ORDERED_LIST} kinds: canonical sorted, non-empty, disjoint half-open {@code
+   * [start, limit)} Windmill microsecond ranges to fetch.
+   */
   @Nullable
-  abstract Range<Long> getSortedListRange();
+  abstract ImmutableList<Range<Long>> getSortedListRanges();
 
   /** For {@link Kind#MULTIMAP_SINGLE_ENTRY} kinds: the key in the multimap to fetch or delete. */
   @Nullable
@@ -76,6 +80,11 @@ public abstract class StateTag<RequestPositionT> {
   abstract Boolean getOmitValues();
 
   public abstract Builder<RequestPositionT> toBuilder();
+
+  /** Returns a copy of this tag preserving all optional fields with an updated request position. */
+  StateTag<RequestPositionT> withRequestPosition(@Nullable RequestPositionT requestPosition) {
+    return toBuilder().setRequestPosition(requestPosition).build();
+  }
 
   public enum Kind {
     VALUE,
@@ -98,7 +107,8 @@ public abstract class StateTag<RequestPositionT> {
     abstract Builder<RequestPositionT> setRequestPosition(
         @Nullable RequestPositionT requestPosition);
 
-    abstract Builder<RequestPositionT> setSortedListRange(@Nullable Range<Long> sortedListRange);
+    abstract Builder<RequestPositionT> setSortedListRanges(
+        @Nullable ImmutableList<Range<Long>> sortedListRanges);
 
     abstract Builder<RequestPositionT> setMultimapKey(@Nullable ByteString encodedMultimapKey);
 
