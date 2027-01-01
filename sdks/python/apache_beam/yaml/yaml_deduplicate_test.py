@@ -342,7 +342,7 @@ class YamlDeduplicateTest(unittest.TestCase):
     def counter(name):
       counters = result.metrics().query(
           MetricsFilter().with_name(name))['counters']
-      return sum(c.committed for c in counters)
+      return sum(c.result for c in counters)
 
     self.assertEqual(counter('deduplicate_kept'), 3)
     self.assertEqual(counter('deduplicate_dropped'), 2)
