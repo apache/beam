@@ -28,7 +28,6 @@ import pytest
 from hamcrest.core.core.allof import all_of
 
 from apache_beam.examples import wordcount
-from apache_beam.internal.gcp import auth
 from apache_beam.io.filesystems import FileSystems
 from apache_beam.options.pipeline_options import PipelineOptions
 from apache_beam.testing.load_tests.load_test_metrics_utils import InfluxDBMetricsPublisherOptions
@@ -71,23 +70,10 @@ class WordCountIT(unittest.TestCase):
     """
     # Register cleanup before _run_wordcount_it so LIFO doCleanups() runs
     # delete_files() while impersonated FileSystems options are still active,
-    # then restores FileSystems._pipeline_options and clears cached credentials
-    # for subsequent tests in the same worker process.
+    # then restores FileSystems._pipeline_options for subsequent tests in the
+    # same worker process.
     prev_fs_options = FileSystems._pipeline_options
-
-    def _reset_auth_and_fs():
-      FileSystems.set_options(prev_fs_options)
-      with auth._Credentials._credentials_lock:
-        auth._Credentials._credentials_init = False
-        auth._Credentials._credentials = None
-
-    self.addCleanup(_reset_auth_and_fs)
-
-    # Credentials need to be reset or this test will fail and credentials
-    # from a previous test will be used.
-    with auth._Credentials._credentials_lock:
-      auth._Credentials._credentials_init = False
-      auth._Credentials._credentials = None
+    self.addCleanup(FileSystems.set_options, prev_fs_options)
 
     ACCOUNT_TO_IMPERSONATE = (
         'beam-impersonation-test@apache-'

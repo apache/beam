@@ -19,9 +19,11 @@
 
 # pytype: skip-file
 
+import copy
 import json
 import logging
 import os
+import pickle
 import sys
 import unittest
 
@@ -29,6 +31,8 @@ import hamcrest as hc
 import mock
 from parameterized import parameterized
 
+from apache_beam.internal import pickler
+from apache_beam.internal.cloudpickle import cloudpickle
 from apache_beam.options.pipeline_options import AwsOptions
 from apache_beam.options.pipeline_options import BigQueryOptions
 from apache_beam.options.pipeline_options import CrossLanguageOptions
@@ -1089,6 +1093,66 @@ class PipelineOptionsTest(unittest.TestCase):
     with self.assertLogs('apache_beam.options.pipeline_options',
                          level='WARNING'):
       options._warn_if_soft_delete_policy_enabled('temp_location')
+
+  def test_impersonate_service_account_preserved_on_copy_and_pipeline_init(
+      self):
+    import apache_beam as beam
+    from apache_beam.io.filesystems import FileSystems
+
+    account = 'impersonated@myproject.iam.gserviceaccount.com'
+    options = PipelineOptions([f'--impersonate_service_account={account}'])
+
+    shallow_copied = copy.copy(options)
+    self.assertEqual(
+        shallow_copied.view_as(GoogleCloudOptions).impersonate_service_account,
+        account)
+
+    deep_copied = copy.deepcopy(options)
+    self.assertEqual(
+        deep_copied.view_as(GoogleCloudOptions).impersonate_service_account,
+        account)
+    deep_copied.view_as(GoogleCloudOptions).project = 'other-project'
+    self.assertIsNone(options.view_as(GoogleCloudOptions).project)
+
+    # Also test deep-copying a subclass view directly.
+    gcp_view = options.view_as(GoogleCloudOptions)
+    deep_copied_view = copy.deepcopy(gcp_view)
+    self.assertIsInstance(deep_copied_view, GoogleCloudOptions)
+    self.assertEqual(deep_copied_view.impersonate_service_account, account)
+
+    prev_fs_options = FileSystems._pipeline_options
+    self.addCleanup(FileSystems.set_options, prev_fs_options)
+
+    pipeline = beam.Pipeline(options=options)
+    self.assertEqual(
+        pipeline._options.view_as(
+            GoogleCloudOptions).impersonate_service_account,
+        account)
+    self.assertEqual(
+        FileSystems._pipeline_options.view_as(
+            GoogleCloudOptions).impersonate_service_account,
+        account)
+
+  def test_impersonate_service_account_stripped_on_pickle(self):
+    account = 'impersonated@myproject.iam.gserviceaccount.com'
+    cli_options = PipelineOptions([f'--impersonate_service_account={account}'])
+    gcp_view = cli_options.view_as(GoogleCloudOptions)
+    kwarg_options = PipelineOptions(impersonate_service_account=account)
+
+    serializers = (
+        (pickle.dumps, pickle.loads),
+        (cloudpickle.dumps, cloudpickle.loads),
+        (pickler.dumps, pickler.loads),
+    )
+    for options in (cli_options, gcp_view, kwarg_options):
+      for dumps, loads in serializers:
+        unpickled = loads(dumps(options))
+        self.assertIsNone(
+            unpickled.view_as(GoogleCloudOptions).impersonate_service_account)
+      # Original options remain intact after serialization.
+      self.assertEqual(
+          options.view_as(GoogleCloudOptions).impersonate_service_account,
+          account)
 
   def test_validation_good_stg_good_temp(self):
     runner = MockRunners.DataflowRunner()

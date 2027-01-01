@@ -19,9 +19,12 @@
 
 # pytype: skip-file
 
+import collections
+import collections.abc
 import logging
 import socket
 import threading
+from typing import Any
 from typing import Optional
 
 from apache_beam.options.pipeline_options import GoogleCloudOptions
@@ -119,27 +122,139 @@ if _GOOGLE_AUTH_AVAILABLE:
 class _Credentials(object):
   _credentials_lock = threading.Lock()
   _credentials_init = False
-  _credentials = None
+  _UNSET = object()
+  _credentials: Optional['_ApitoolsCredentialsAdapter'] = None
+  _last_cached_credentials: Any = _UNSET
+  _cache_generation = 0
+  _credentials_cache: collections.OrderedDict[
+      Any, Optional['_ApitoolsCredentialsAdapter']] = collections.OrderedDict()
+  _in_flight: dict[tuple[int, Any], threading.Event] = {}
+  _MAX_CACHE_SIZE = 64
+  _INVALID_OPTIONS_KEY = object()
+  _UNCACHEABLE_KEY = object()
+
+  @classmethod
+  def _reset_cache_state_locked(cls):
+    cls._credentials_cache.clear()
+    cls._last_cached_credentials = cls._UNSET
+    cls._cache_generation += 1
+    for event in cls._in_flight.values():
+      event.set()
+    cls._in_flight.clear()
+
+  @classmethod
+  def _clear_cache(cls):
+    with cls._credentials_lock:
+      cls._credentials = None
+      cls._credentials_init = False
+      cls._reset_cache_state_locked()
+
+  @classmethod
+  def _cache_key(cls, pipeline_options):
+    if pipeline_options is None or not hasattr(pipeline_options, 'view_as'):
+      return cls._INVALID_OPTIONS_KEY
+    try:
+      gcs_options = pipeline_options.view_as(GoogleCloudOptions)
+      impersonate_service_account = (
+          gcs_options.impersonate_service_account or None)
+      scopes = gcs_options.gcp_oauth_scopes
+      if scopes is None:
+        normalized_scopes = None
+      elif isinstance(scopes, (str, bytes)):
+        normalized_scopes = scopes
+      elif isinstance(scopes, collections.abc.Iterator):
+        # Do not exhaust single-pass iterators before google.auth reads them.
+        return cls._UNCACHEABLE_KEY
+      else:
+        normalized_scopes = tuple(scopes)
+      key = (impersonate_service_account, normalized_scopes)
+      hash(key)
+      return key
+    except Exception:  # pylint: disable=broad-except
+      return cls._UNCACHEABLE_KEY
 
   @classmethod
   def get_service_credentials(cls, pipeline_options):
     # type: (PipelineOptions) -> Optional[_ApitoolsCredentialsAdapter]
-    with cls._credentials_lock:
-      if cls._credentials_init:
-        return cls._credentials
+    cache_key = cls._cache_key(pipeline_options)
+    while True:
+      in_flight_key = None
+      in_flight_event = None
+      wait_event = None
+      with cls._credentials_lock:
+        if not cls._credentials_init:
+          if (cls._credentials_cache or
+              cls._last_cached_credentials is not cls._UNSET):
+            cls._reset_cache_state_locked()
+        elif (not cls._credentials_cache or
+              cls._credentials is not cls._last_cached_credentials):
+          # Preserve backwards compatibility with callers/tests that inject
+          # `_credentials` and set `_credentials_init = True` directly.
+          # Note: forcing `None` after an earlier cached `None` miss requires
+          # calling `_clear_cache()` first.
+          return cls._credentials
 
-      # apitools use urllib with the global timeout. Set it to 60 seconds
-      # to prevent network related stuckness issues.
-      if not socket.getdefaulttimeout():
-        _LOGGER.debug("Setting socket default timeout to 60 seconds.")
-        socket.setdefaulttimeout(60)
-      _LOGGER.debug(
-          "socket default timeout is %s seconds.", socket.getdefaulttimeout())
+        if cache_key is not cls._UNCACHEABLE_KEY:
+          if cache_key in cls._credentials_cache:
+            cls._credentials_cache.move_to_end(cache_key)
+            return cls._credentials_cache[cache_key]
 
-      cls._credentials = cls._get_service_credentials(pipeline_options)
-      cls._credentials_init = True
+          in_flight_key = (cls._cache_generation, cache_key)
+          wait_event = cls._in_flight.get(in_flight_key)
+          if wait_event is None:
+            in_flight_event = threading.Event()
+            cls._in_flight[in_flight_key] = in_flight_event
 
-    return cls._credentials
+        if wait_event is None:
+          # apitools use urllib with the global timeout. Set it to 60 seconds
+          # to prevent network related stuckness issues.
+          if not socket.getdefaulttimeout():
+            _LOGGER.debug("Setting socket default timeout to 60 seconds.")
+            socket.setdefaulttimeout(60)
+          _LOGGER.debug(
+              "socket default timeout is %s seconds.",
+              socket.getdefaulttimeout())
+
+          generation = cls._cache_generation
+          saw_init = cls._credentials_init
+
+      if wait_event is not None:
+        wait_event.wait()
+        continue
+
+      try:
+        credentials = cls._get_service_credentials(pipeline_options)
+
+        if cache_key is not cls._UNCACHEABLE_KEY:
+          with cls._credentials_lock:
+            # Do not repopulate if the cache was reset or legacy credentials
+            # were directly injected while the fetch was in flight.
+            if cls._cache_generation != generation:
+              return credentials
+            if not cls._credentials_init and (
+                saw_init or cls._credentials_cache or
+                cls._last_cached_credentials is not cls._UNSET):
+              cls._reset_cache_state_locked()
+              return credentials
+            if (cls._credentials_init and
+                (not cls._credentials_cache or
+                 cls._credentials is not cls._last_cached_credentials)):
+              return cls._credentials
+
+            if len(cls._credentials_cache) >= cls._MAX_CACHE_SIZE:
+              cls._credentials_cache.popitem(last=False)
+            cls._credentials_cache[cache_key] = credentials
+            cls._credentials = credentials
+            cls._last_cached_credentials = credentials
+            cls._credentials_init = True
+
+        return credentials
+      finally:
+        if in_flight_event is not None and in_flight_key is not None:
+          with cls._credentials_lock:
+            if cls._in_flight.get(in_flight_key) is in_flight_event:
+              del cls._in_flight[in_flight_key]
+            in_flight_event.set()
 
   @staticmethod
   def _get_service_credentials(pipeline_options):

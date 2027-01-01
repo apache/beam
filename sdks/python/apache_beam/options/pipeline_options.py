@@ -20,6 +20,7 @@
 # pytype: skip-file
 
 import argparse
+import copy
 import difflib
 import json
 import logging
@@ -465,6 +466,25 @@ class PipelineOptions(HasDisplayData):
       return dict_copy
     else:
       return self.__dict__
+
+  def __copy__(self):
+    # Bypass __getstate__(), which strips impersonate_service_account for
+    # serialization, so in-process copies retain submission-time options.
+    cls = self.__class__
+    result = cls.__new__(cls)
+    result.__dict__.update(self.__dict__)
+    return result
+
+  def __deepcopy__(self, memo):
+    # Bypass __getstate__(), which strips impersonate_service_account for
+    # serialization, so in-process copies (e.g. Pipeline.__init__) retain
+    # submission-time options.
+    cls = self.__class__
+    result = cls.__new__(cls)
+    memo[id(self)] = result
+    for k, v in self.__dict__.items():
+      result.__dict__[k] = copy.deepcopy(v, memo)
+    return result
 
   @classmethod
   def _add_argparse_args(cls, parser: _BeamArgumentParser) -> None:

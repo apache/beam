@@ -179,9 +179,11 @@ class JobServiceHandle(object):
       return v
 
     # TODO: Define URNs for options.
+    # Don't pass impersonate_service_account through to remote/external workers.
     p_options = {
         'beam:option:' + k + ':v1': convert_pipeline_option_value(v)
-        for k, v in all_options.items() if v is not None
+        for k, v in all_options.items()
+        if v is not None and k != 'impersonate_service_account'
     }
     return job_utils.dict_to_struct(p_options)
 

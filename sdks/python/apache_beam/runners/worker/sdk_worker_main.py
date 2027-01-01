@@ -282,15 +282,18 @@ def _load_pipeline_options(options_json):
   options = json.loads(options_json)
   # Check the options field first for backward compatibility.
   if 'options' in options:
-    return options.get('options')
+    loaded = dict(options.get('options') or {})
   else:
     # Remove extra urn part from the key.
     portable_option_regex = r'^beam:option:(?P<key>.*):v1$'
-    return {
+    loaded = {
         re.match(portable_option_regex, k).group('key') if re.match(
             portable_option_regex, k) else k: v
         for k, v in options.items()
     }
+  # Submission-only option; never allow remote SDK workers to impersonate.
+  loaded.pop('impersonate_service_account', None)
+  return loaded
 
 
 def _parse_pipeline_options(options_json):
