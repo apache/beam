@@ -621,6 +621,37 @@ class LocalFileSystemTest(unittest.TestCase):
     self.assertEqual(
         list(error.exception.exception_details.keys()), [(path1, path2)])
 
+  def test_rename_overwrites_existing_file(self):
+    path1 = os.path.join(self.tmpdir, 'f1')
+    path2 = os.path.join(self.tmpdir, 'f2')
+    with open(path1, 'w') as f:
+      f.write('new')
+    with open(path2, 'w') as f:
+      f.write('old')
+
+    self.fs.rename([path1], [path2])
+    with open(path2) as f:
+      self.assertEqual(f.read(), 'new')
+    self.assertFalse(self.fs.exists(path1))
+
+  def test_rename_error_keeps_files(self):
+    source = os.path.join(self.tmpdir, 'f1')
+    destination = os.path.join(self.tmpdir, 'd1')
+    existing = os.path.join(destination, 'f2')
+    self.fs.mkdirs(destination)
+    with open(source, 'w') as f:
+      f.write('new')
+    with open(existing, 'w') as f:
+      f.write('old')
+
+    # A file can't replace a directory.
+    with self.assertRaisesRegex(BeamIOError, r'^Rename operation failed'):
+      self.fs.rename([source], [destination])
+    with open(source) as f:
+      self.assertEqual(f.read(), 'new')
+    with open(existing) as f:
+      self.assertEqual(f.read(), 'old')
+
   def test_rename_directory(self):
     path_t1 = os.path.join(self.tmpdir, 't1')
     path_t2 = os.path.join(self.tmpdir, 't2')

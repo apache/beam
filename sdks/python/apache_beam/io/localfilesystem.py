@@ -273,6 +273,7 @@ class LocalFileSystem(FileSystem):
   def rename(self, source_file_names, destination_file_names):
     """Rename the files at the source list to the destination list.
     Source and destination lists should be of the same size.
+    Existing destination files are overwritten.
 
     Args:
       source_file_names: List of file paths that need to be moved
@@ -289,7 +290,8 @@ class LocalFileSystem(FileSystem):
     def _rename_file(source, destination):
       """Rename a single file object"""
       try:
-        os.rename(source, destination)
+        # Unlike os.rename, this overwrites existing files on Windows too.
+        os.replace(source, destination)
       except OSError as err:
         raise IOError(err)
 
