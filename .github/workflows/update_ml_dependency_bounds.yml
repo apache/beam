@@ -28,11 +28,11 @@
 # Example PR body the script generates:
 #
 #   This PR was created by automation and has not been reviewed by a human yet.
-#   The workflow dispatches the Python PostCommit workflows on this branch, but
-#   GitHub Actions does not run the pull_request PreCommit checks (for example
-#   PreCommit Python and PreCommit Python ML) by default.
-#   To review: (1) check the bound changes look right, (2) close and reopen the
-#   PR so the PreCommit checks run, (3) approve/merge only if the PostCommit and
+#   The workflow updates the Python PostCommit trigger files so those suites
+#   run on this pull request and appear on the Checks tab. GitHub may require
+#   a maintainer to approve workflow runs for bot-created pull requests.
+#   To review: (1) check the bound changes look right, (2) approve workflow
+#   runs if GitHub asks, (3) approve/merge only if the PostCommit and
 #   PreCommit checks pass.
 #
 #   How this bot edits requirements:
@@ -115,6 +115,30 @@ jobs:
             cat "$RUNNER_TEMP/report.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Touch Python PostCommit trigger files
+        if: steps.existing_pr.outputs.number == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Only touch trigger files when the updater already changed
+          # dependency files. A trigger-only pull request is not useful.
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No dependency changes; skipping trigger files"
+            exit 0
+          fi
+          # Same selection as the previous dispatch loop: active workflows
+          # whose name mentions Python and PostCommit, excluding With RC.
+          # gh api --paginate is used because gh workflow list stops at 50.
+          workflows_out=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" \
+            --jq '.workflows[] | select(.state=="active") | select(.name | test("(?i)python")) | select(.name | test("(?i)post\\s*commit")) | select(.name | test("(?i)with\\s*rc") | not) | .path')
+          if [ -z "$workflows_out" ]; then
+            echo "::error::No matching Python PostCommit workflows found"
+            exit 1
+          fi
+          mapfile -t workflows <<< "$workflows_out"
+          python scripts/tools/update_ml_dependency_bounds.py \
+            --touch-triggers "${workflows[@]}"
       - name: Commit changes and create PR
         id: create_pr
         if: steps.existing_pr.outputs.number == ''
@@ -137,27 +161,17 @@ jobs:
           GITHUB_PR_URL=$(gh pr create --title "Update ML dependency bounds" --label "python" --body-file "$RUNNER_TEMP/pr_body.md" --base master)
           echo "Link of the new PR  $GITHUB_PR_URL"
           echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "branch=$branchName" >> "$GITHUB_OUTPUT"
-      - name: Trigger Python PostCommit workflows on the new branch
+          echo "pr_number=${GITHUB_PR_URL##*/}" >> "$GITHUB_OUTPUT"
+      - name: Trigger Gemini review on the new PR
         if: steps.create_pr.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_BRANCH: ${{ steps.create_pr.outputs.branch }}
+          PR_NUMBER: ${{ steps.create_pr.outputs.pr_number }}
         run: |
-          # Pick up current and future PostCommit workflows whose name mentions
-          # Python, so this list does not need hand updates. The With RC job
-          # tests pre-release dependencies, not the bounds changed here.
-          # gh api --paginate is used because gh workflow list stops at 50.
-          workflows_out=$(gh api --paginate \
-            "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" \
-            --jq '.workflows[] | select(.state=="active") | select(.name | test("(?i)python")) | select(.name | test("(?i)post\\s*commit")) | select(.name | test("(?i)with\\s*rc") | not) | .path')
-          if [ -z "$workflows_out" ]; then
-            echo "::error::No matching Python PostCommit workflows found"
-            exit 1
+          # GITHUB_TOKEN may delay pull_request workflows on bot-authored PRs,
+          # so dispatch Gemini immediately. Keep actions: write for this call.
+          if gh workflow run gemini_code_review.yml -F "pr_number=$PR_NUMBER"; then
+            echo "Dispatched Gemini Enterprise Code Review for #$PR_NUMBER"
+          else
+            echo "::warning::Failed to dispatch Gemini review for #$PR_NUMBER"
           fi
-          mapfile -t workflows <<< "$workflows_out"
-          for wf in "${workflows[@]}"; do
-            echo "Triggering $wf on $PR_BRANCH"
-            gh workflow run "$wf" --ref "$PR_BRANCH" || \
-              echo "Failed to trigger $wf (may lack workflow_dispatch)"
-          done
