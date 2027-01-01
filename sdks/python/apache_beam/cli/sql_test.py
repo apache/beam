@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,7 @@ import threading
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 from apache_beam.cli import sql
@@ -48,6 +50,190 @@ class SqlShellTest(unittest.TestCase):
     self.tmp = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
     self.beam_home = os.path.join(self.tmp, '.beam')
+
+  def test_cache_tracks_connector_dependency_versions(self):
+    for connector, env_var, artifact, versions in [
+        ('iceberg', 'ICEBERG_VERSION', 'iceberg-aws',
+         ['1.12.0', '1.11.0', '1.12.1']),
+        ('delta', 'BIGDATAOSS_GCS_CONNECTOR_VERSION', 'gcs-connector',
+         ['4.0.4', '4.0.3', '4.0.5']),
+    ]:
+      with self.subTest(connector=connector):
+        beam_home = os.path.join(self.beam_home, connector)
+        # A legacy entry has no record of the dependency versions it contains.
+        legacy = os.path.join(
+            beam_home,
+            'cache',
+            f'beam-2.79.0_runner-direct_ios-{connector}.jar')
+        _write_dummy_jar(legacy)
+        with zipfile.ZipFile(legacy, 'a') as jar:
+          jar.writestr('dependency-version.txt', 'legacy')
+        builds, launched = [], []
+
+        def fake_maven(cmd, **_kw):
+          pom_path = cmd[cmd.index('-f') + 1]
+          root = ET.parse(pom_path).getroot()
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          version = next(
+              dep.findtext('m:version', namespaces=ns)
+              for dep in root.findall('m:dependencies/m:dependency', ns)
+              if dep.findtext('m:artifactId', namespaces=ns) == artifact)
+          builds.append(version)
+          jar_path = os.path.join(
+              os.path.dirname(pom_path),
+              'target',
+              'beam-sql-shell-runner-1.0.jar')
+          _write_dummy_jar(jar_path)
+          with zipfile.ZipFile(jar_path, 'a') as jar:
+            jar.writestr('dependency-version.txt', version)
+          return _proc()
+
+        def fake_popen(cmd, **_kw):
+          with zipfile.ZipFile(cmd[2]) as jar:
+            launched.append(jar.read('dependency-version.txt').decode())
+          proc = mock.MagicMock()
+          proc.__enter__.return_value = proc
+          proc.wait.return_value = 0
+          return proc
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(sql,
+                              '_find_java',
+                              return_value=('/jdk/bin/java', '/jdk')),
+            mock.patch.object(sql,
+                              '_ensure_maven_wrapper',
+                              return_value=os.path.join(self.tmp,
+                                                        'wrapper.jar')),
+            mock.patch('subprocess.run', side_effect=fake_maven),
+            mock.patch('subprocess.Popen', side_effect=fake_popen),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+          for version in [None,
+                          versions[1],
+                          versions[2],
+                          versions[1],
+                          None,
+                          f' {versions[0]} ']:
+            if version is None:
+              os.environ.pop(env_var, None)
+            else:
+              os.environ[env_var] = version
+            self.assertEqual(
+                sql.run(version='2.79.0', ios=[connector], beam_home=beam_home),
+                0)
+        self.assertEqual(
+            launched,
+            [
+                versions[0],
+                versions[1],
+                versions[2],
+                versions[1],
+                versions[0],
+                versions[0]
+            ])
+        self.assertEqual(builds, versions)
+
+  def test_invalid_dependency_override_is_rejected_before_cache_lookup(self):
+    for connector, env_var in [
+        ('iceberg', 'ICEBERG_VERSION'),
+        ('delta', 'BIGDATAOSS_GCS_CONNECTOR_VERSION'),
+    ]:
+      legacy = os.path.join(
+          self.beam_home,
+          'cache',
+          f'beam-2.79.0_runner-direct_ios-{connector}.jar')
+      _write_dummy_jar(legacy)
+      for version in ['../bad', '1+2', '   ']:
+        with self.subTest(connector=connector, version=version), \
+             mock.patch.dict(os.environ, {env_var: version}, clear=True), \
+             mock.patch.object(sql, '_find_java',
+                               return_value=('/jdk/bin/java', '/jdk')), \
+             mock.patch.object(sql, '_ensure_maven_wrapper') as wrapper, \
+             mock.patch('subprocess.Popen') as popen:
+          with self.assertRaisesRegex(SqlError, f'invalid {env_var}'):
+            sql.run(version='2.79.0', ios=[connector], beam_home=self.beam_home)
+          wrapper.assert_not_called()
+          popen.assert_not_called()
+
+  @unittest.skipUnless(
+      os.name != 'nt' and shutil.which('bash'), 'requires bash')
+  def test_script_and_python_share_dependency_cache_keys(self):
+    script = Path(__file__).resolve().parents[4] / 'scripts' / 'beam-sql.sh'
+    if not script.is_file():
+      self.skipTest('requires the source checkout')
+    home = Path(self.tmp) / 'home with spaces'
+    wrapper = home / '.beam' / 'maven-wrapper'
+    wrapper_files = wrapper / '.mvn' / 'wrapper'
+    wrapper_files.mkdir(parents=True)
+    (wrapper_files / 'maven-wrapper.jar').touch()
+    (wrapper_files / 'maven-wrapper.properties').touch()
+    tools = home / 'bin'
+    tools.mkdir()
+    for path, body in [
+        (wrapper / 'mvnw', 'exit 99\n'),
+        (tools / 'curl', 'exit 99\n'),
+        (tools / 'java', 'cat "${1#@}" > "$SQL_TEST_JAVA_ARGS"\n'),
+    ]:
+      path.write_text('#!/bin/bash\n' + body, encoding='utf-8')
+      path.chmod(0o700)
+    args_file = home / 'java-args'
+    cache = home / '.beam' / 'cache'
+    cache.mkdir()
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        SQL_TEST_JAVA_ARGS=str(args_file),
+        PATH=str(tools) + os.pathsep + os.defpath)
+    for ios in [['iceberg'], ['delta'], ['delta', 'iceberg']]:
+      for uber_jar in [False, True]:
+        for iceberg, gcs in [('', ''), ('1.12.0', '4.0.4'),
+                             ('1.11.0', '4.0.3'), ('1.12.0', '4.0.4'),
+                             (' 1.12.0 ', ' 4.0.4 ')]:
+          with self.subTest(ios=ios,
+                            uber_jar=uber_jar,
+                            iceberg=iceberg,
+                            gcs=gcs):
+            env.update(
+                ICEBERG_VERSION=iceberg, BIGDATAOSS_GCS_CONNECTOR_VERSION=gcs)
+            with mock.patch.dict(os.environ, env, clear=True):
+              filename = sql._cache_filename('2.79.0', 'direct', ios)
+            jar = cache / filename
+            classpath = jar.with_suffix('.classpath')
+            legacy = cache / f"beam-2.79.0_runner-direct_ios-{'-'.join(ios)}.jar"
+            _write_dummy_jar(legacy)
+            if uber_jar:
+              _write_dummy_jar(jar)
+              expected_cp = str(jar)
+            else:
+              jar.unlink(missing_ok=True)
+              dependency = cache / ('dependency-' + filename)
+              _write_dummy_jar(dependency)
+              classpath.write_text(str(dependency) + '\n', encoding='utf-8')
+              expected_cp = str(dependency)
+            cmd = ['bash', str(script), '--version', '2.79.0']
+            for io_name in ios:
+              cmd.extend(['--io', io_name])
+            if uber_jar:
+              cmd.append('--uber-jar')
+            result = subprocess.run(
+                cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                shlex.split(args_file.read_text(encoding='utf-8')),
+                ['-cp', expected_cp])
+    for env_var in ['ICEBERG_VERSION', 'BIGDATAOSS_GCS_CONNECTOR_VERSION']:
+      for version in ['../bad', '1+2', '   ']:
+        with self.subTest(env_var=env_var, version=version):
+          invalid_env = dict(env, **{env_var: version})
+          result = subprocess.run(
+              ['bash', str(script), '--io', 'iceberg', '--io', 'delta'],
+              env=invalid_env,
+              capture_output=True,
+              text=True)
+          self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+          self.assertIn(f'invalid {env_var}', result.stderr)
 
   def test_cache_hit_miss_and_corrupt_jar_rebuild(self):
     cache_dir = os.path.join(self.beam_home, 'cache')
