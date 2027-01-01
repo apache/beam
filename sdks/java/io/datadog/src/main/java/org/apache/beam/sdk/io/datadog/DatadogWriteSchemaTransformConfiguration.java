@@ -92,6 +92,27 @@ public abstract class DatadogWriteSchemaTransformConfiguration {
   @SchemaFieldDescription("Specifies how to handle errors.")
   public abstract @Nullable ErrorHandling getErrorHandling();
 
+  @SchemaFieldDescription(
+      "Optional static ddsource value to set on every event, overriding any per-row ddsource field.")
+  public abstract @Nullable String getDdsource();
+
+  @SchemaFieldDescription(
+      "Optional static ddtags value to set on every event, overriding any per-row ddtags field.")
+  public abstract @Nullable String getDdtags();
+
+  @SchemaFieldDescription(
+      "Optional static hostname value to set on every event, overriding any per-row hostname field.")
+  public abstract @Nullable String getHostname();
+
+  @SchemaFieldDescription(
+      "Optional static service value to set on every event, overriding any per-row service field.")
+  public abstract @Nullable String getService();
+
+  @SchemaFieldDescription(
+      "Whether to read optional metadata fields (ddsource, ddtags, hostname, service) from input"
+          + " rows when no static override is set. Defaults to true.")
+  public abstract @Nullable Boolean getAllowRowMetadata();
+
   @AutoValue.Builder
   public abstract static class Builder {
     public abstract Builder setUrl(String url);
@@ -107,6 +128,16 @@ public abstract class DatadogWriteSchemaTransformConfiguration {
     public abstract Builder setParallelism(Integer parallelism);
 
     public abstract Builder setErrorHandling(@Nullable ErrorHandling errorHandling);
+
+    public abstract Builder setDdsource(@Nullable String ddsource);
+
+    public abstract Builder setDdtags(@Nullable String ddtags);
+
+    public abstract Builder setHostname(@Nullable String hostname);
+
+    public abstract Builder setService(@Nullable String service);
+
+    public abstract Builder setAllowRowMetadata(@Nullable Boolean allowRowMetadata);
 
     /** Builds the {@link DatadogWriteSchemaTransformConfiguration} configuration. */
     public abstract DatadogWriteSchemaTransformConfiguration build();

@@ -26,6 +26,11 @@
   destinations:
     python: apache_beam/io
   fields:
+  - description: Whether to read optional metadata fields (ddsource, ddtags, hostname,
+      service) from input rows when no static override is set. Defaults to true.
+    name: allow_row_metadata
+    nullable: true
+    type: boolean
   - description: The Datadog API key.
     name: api_key
     nullable: false
@@ -34,10 +39,25 @@
     name: batch_count
     nullable: true
     type: int32
+  - description: Optional static ddsource value to set on every event, overriding
+      any per-row ddsource field.
+    name: ddsource
+    nullable: true
+    type: str
+  - description: Optional static ddtags value to set on every event, overriding any
+      per-row ddtags field.
+    name: ddtags
+    nullable: true
+    type: str
   - description: Specifies how to handle errors.
     name: error_handling
     nullable: true
     type: Row(output=<class 'str'>)
+  - description: Optional static hostname value to set on every event, overriding
+      any per-row hostname field.
+    name: hostname
+    nullable: true
+    type: str
   - description: The maximum buffer size in bytes.
     name: max_buffer_size
     nullable: true
@@ -50,6 +70,11 @@
     name: parallelism
     nullable: true
     type: int32
+  - description: Optional static service value to set on every event, overriding any
+      per-row service field.
+    name: service
+    nullable: true
+    type: str
   - description: The Datadog API URL.
     name: url
     nullable: false
