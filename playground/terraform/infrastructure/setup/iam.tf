@@ -27,20 +27,58 @@ resource "google_service_account" "playground_service_account_cf" {
   display_name = "${google_service_account.playground_service_account.account_id}-cf"
 }
 
+module "sa_roles" {
+  source     = "../../../../infra/iam/sa_roles"
+  project_id = var.project_id
+
+  service_accounts = {
+    playground = {
+      account_id = var.service_account_id
+      default_roles = [
+        "roles/artifactregistry.reader",
+        "roles/container.defaultNodeServiceAccount",
+        "roles/datastore.viewer",
+      ]
+    }
+    playground_cf = {
+      account_id = "${var.service_account_id}-cf"
+      default_roles = [
+        "roles/datastore.user",
+      ]
+    }
+  }
+
+  # Permit both current users.yml roles and tightened replacements on
+  # apache-beam-testing so applying before or after users.yml cleanup stays
+  # in sync without leaking legacy roles to external projects.
+  canonical_allowed_roles = {
+    playground = [
+      "roles/artifactregistry.reader",
+      "roles/container.defaultNodeServiceAccount",
+      "roles/container.nodeServiceAccount",
+      "roles/datastore.viewer",
+      "roles/logging.logWriter",
+      "roles/monitoring.metricWriter",
+      "roles/stackdriver.resourceMetadata.writer",
+    ]
+    playground_cf = [
+      "roles/cloudfunctions.invoker",
+      "roles/datastore.user",
+      "roles/storage.objectViewer",
+    ]
+  }
+}
+
 resource "google_project_iam_member" "terraform_service_account_roles" {
-  for_each = toset([
-     "roles/container.nodeServiceAccount", "roles/datastore.viewer", "roles/artifactregistry.reader", "roles/logging.logWriter", "roles/monitoring.metricWriter", "roles/stackdriver.resourceMetadata.writer", "roles/bigquery.readSessionUser", "roles/bigquery.dataViewer", "roles/bigquery.jobUser", 
-  ])
-  role    = each.value
-  member  = "serviceAccount:${google_service_account.playground_service_account.email}"
-  project = var.project_id
+  for_each = module.sa_roles.roles["playground"]
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.playground_service_account.email}"
+  project  = var.project_id
 }
 
 resource "google_project_iam_member" "cloudfunction" {
-   for_each = toset([
-     "roles/storage.objectViewer","roles/cloudfunctions.invoker","roles/datastore.user",
-   ])
-   role    = each.key
-   member  = "serviceAccount:${google_service_account.playground_service_account_cf.email}"
-   project = var.project_id
+  for_each = module.sa_roles.roles["playground_cf"]
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.playground_service_account_cf.email}"
+  project  = var.project_id
 }

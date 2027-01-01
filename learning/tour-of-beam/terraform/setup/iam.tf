@@ -21,14 +21,38 @@ resource "google_service_account" "cloud_function_sa" {
   display_name = "Tour of Beam CF Service Account-${var.environment}"
 }
 
+module "sa_roles" {
+  source     = "../../../../infra/iam/sa_roles"
+  project_id = var.project_id
+
+  service_accounts = {
+    cloud_function = {
+      account_id = local.cloudfunctions_service_account
+      default_roles = [
+        "roles/datastore.user",
+        "roles/firebaseauth.viewer",
+      ]
+    }
+  }
+
+  # Permit both current users.yml roles and tightened replacements on
+  # apache-beam-testing during migration while external projects use only
+  # default_roles.
+  canonical_allowed_roles = {
+    cloud_function = [
+      "roles/cloudfunctions.admin",
+      "roles/datastore.user",
+      "roles/firebaseauth.viewer",
+      "roles/iam.serviceAccountUser",
+      "roles/storage.objectViewer",
+    ]
+  }
+}
+
 # IAM roles for Cloud Functions service account
 resource "google_project_iam_member" "terraform_service_account_roles" {
-  for_each = toset([
-    "roles/cloudfunctions.admin", "roles/storage.objectViewer",
-    "roles/iam.serviceAccountUser", "roles/datastore.user",
-    "roles/firebaseauth.viewer"
-  ])
-  role    = each.key
-  member  = "serviceAccount:${google_service_account.cloud_function_sa.email}"
-  project = var.project_id
+  for_each = module.sa_roles.roles["cloud_function"]
+  role     = each.key
+  member   = "serviceAccount:${google_service_account.cloud_function_sa.email}"
+  project  = var.project_id
 }
