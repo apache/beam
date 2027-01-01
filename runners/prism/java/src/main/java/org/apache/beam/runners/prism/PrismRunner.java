@@ -26,6 +26,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.Arrays;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.apache.beam.model.jobmanagement.v1.JobApi.GetJobsRequest;
 import org.apache.beam.model.jobmanagement.v1.JobServiceGrpc;
@@ -57,6 +58,13 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
 
   private static final Logger LOG = LoggerFactory.getLogger(PrismRunner.class);
   private static final int MAX_START_ATTEMPTS = 3;
+  private static final int MAX_PORT_RESERVATION_ATTEMPTS = 16;
+
+  // Tracks ports currently reserved by Prism instances in this JVM so concurrent PrismRunner
+  // startups cannot pick the same ephemeral port during the window between findAvailablePort()
+  // closing its probe ServerSocket and the child Prism process binding the port.
+  private static final ConcurrentHashMap<Integer, Object> RESERVED_PORTS =
+      new ConcurrentHashMap<>();
 
   private final PrismPipelineOptions prismPipelineOptions;
 
@@ -95,8 +103,17 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
 
     try {
       PrismExecutor executor = startPrism();
-      PortableRunner delegate = PortableRunner.fromOptions(prismPipelineOptions);
-      return new PrismPipelineResult(delegate.run(pipeline), executor::stop);
+      try {
+        PortableRunner delegate = PortableRunner.fromOptions(prismPipelineOptions);
+        return new PrismPipelineResult(delegate.run(pipeline), executor::stop);
+      } catch (RuntimeException | Error e) {
+        try {
+          executor.stop();
+        } catch (Throwable stopError) {
+          e.addSuppressed(stopError);
+        }
+        throw e;
+      }
     } catch (IOException e) {
       throw new RuntimeException(e);
     }
@@ -117,31 +134,41 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
             PrismExecutor.LOG_LEVEL_FLAG_TEMPLATE, prismPipelineOptions.getPrismLogLevel());
     for (int attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
       checkInterrupted();
-      int port = findAvailablePort();
+      Object reservationToken = new Object();
+      int port = reserveAvailablePort(reservationToken);
+      Runnable releasePort = () -> RESERVED_PORTS.remove(port, reservationToken);
       String endpoint = "localhost:" + port;
-      prismPipelineOptions.setJobEndpoint(endpoint);
-      PrismExecutor executor =
-          PrismExecutor.builder()
-              .setCommand(command)
-              .setArguments(
-                  Arrays.asList(
-                      String.format(PrismExecutor.JOB_PORT_FLAG_TEMPLATE, port),
-                      serveHttpFlag,
-                      idleShutdownTimeoutFlag,
-                      logLevelFlag))
-              .build();
-      boolean ready = false;
+      PrismExecutor executor = null;
       try {
+        prismPipelineOptions.setJobEndpoint(endpoint);
+        executor =
+            PrismExecutor.builder()
+                .setCommand(command)
+                .setArguments(
+                    Arrays.asList(
+                        String.format(PrismExecutor.JOB_PORT_FLAG_TEMPLATE, port),
+                        serveHttpFlag,
+                        idleShutdownTimeoutFlag,
+                        logLevelFlag))
+                .setOnStop(releasePort)
+                .build();
         executor.execute();
-        ready = waitForJobService(executor, port, endpoint);
-        if (ready) {
+        if (waitForJobService(executor, port, endpoint)) {
           return executor;
         }
-      } finally {
-        if (!ready) {
-          executor.stop();
+      } catch (IOException | RuntimeException | Error t) {
+        try {
+          if (executor != null) {
+            executor.stop();
+          } else {
+            releasePort.run();
+          }
+        } catch (Throwable cleanupError) {
+          t.addSuppressed(cleanupError);
         }
+        throw t;
       }
+      executor.stop();
       LOG.warn("Prism did not start its JobService at {} (attempt {})", endpoint, attempt);
     }
     throw new IOException(
@@ -207,6 +234,24 @@ public class PrismRunner extends PipelineRunner<PipelineResult> {
     if (Strings.isNullOrEmpty(prismPipelineOptions.getDefaultEnvironmentType())) {
       prismPipelineOptions.setDefaultEnvironmentType(Environments.ENVIRONMENT_LOOPBACK);
     }
+  }
+
+  private int reserveAvailablePort(Object reservationToken) throws IOException {
+    for (int attempt = 1; attempt <= MAX_PORT_RESERVATION_ATTEMPTS; attempt++) {
+      checkInterrupted();
+      int port = findAvailablePort();
+      if (RESERVED_PORTS.putIfAbsent(port, reservationToken) == null) {
+        return port;
+      }
+    }
+    throw new IOException(
+        "Failed to reserve an unused local port for Prism after "
+            + MAX_PORT_RESERVATION_ATTEMPTS
+            + " attempts");
+  }
+
+  static boolean isPortReserved(int port) {
+    return RESERVED_PORTS.containsKey(port);
   }
 
   int findAvailablePort() throws IOException {
