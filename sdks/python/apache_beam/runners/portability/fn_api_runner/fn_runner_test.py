@@ -109,12 +109,25 @@ class FnApiRunnerTest(unittest.TestCase):
   def create_pipeline(self, is_drain=False):
     return beam.Pipeline(runner=fn_api_runner.FnApiRunner(is_drain=is_drain))
 
-  def test_assert_that(self):
+  # The gRPC SDK worker also prints the traceback directly to stderr.
+  @mock.patch('apache_beam.runners.worker.sdk_worker.print', create=True)
+  def test_assert_that(self, worker_print):
     # TODO: figure out a way for fn_api_runner to parse and raise the
     # underlying exception.
-    with self.assertRaisesRegex(Exception, 'Failed assert'):
-      with self.create_pipeline() as p:
-        assert_that(p | beam.Create(['a', 'b']), equal_to(['a']))
+    # Portable runners relay remote job errors through the root logger.
+    with self.assertLogs(level='ERROR') as logs:
+      with self.assertRaisesRegex(Exception, 'Failed assert'):
+        with self.create_pipeline() as p:
+          assert_that(p | beam.Create(['a', 'b']), equal_to(['a']))
+    # Worker teardown can also emit unrelated errors.
+    self.assertTrue(
+        any('Failed assert' in message for message in logs.output), logs.output)
+    if worker_print.called:
+      self.assertTrue(
+          any(
+              'Failed assert' in ' '.join(map(str, call.args))
+              for call in worker_print.call_args_list),
+          worker_print.call_args_list)
 
   def test_create(self):
     with self.create_pipeline() as p:
