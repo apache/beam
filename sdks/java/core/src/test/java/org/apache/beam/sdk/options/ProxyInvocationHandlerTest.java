@@ -1438,4 +1438,157 @@ public class ProxyInvocationHandlerTest {
       assertEquals("test-" + i, methodNode.asText());
     }
   }
+
+  public interface QualifiedDbOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  public interface QualifiedNetOptions extends PipelineOptions {
+    int getTimeout();
+
+    void setTimeout(int timeout);
+  }
+
+  @Test
+  public void testQualifiedOptionsJacksonSerializationRoundTrip() throws Exception {
+    PipelineOptionsFactory.register(QualifiedDbOptions.class);
+    PipelineOptionsFactory.register(QualifiedNetOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--QualifiedDbOptions.timeout=100", "--QualifiedNetOptions.timeout=200")
+            .as(PipelineOptions.class);
+
+    PipelineOptions deserialized = serializeDeserialize(PipelineOptions.class, options);
+
+    assertEquals(100, deserialized.as(QualifiedDbOptions.class).getTimeout());
+    assertEquals(200, deserialized.as(QualifiedNetOptions.class).getTimeout());
+  }
+
+  public interface DefaultConflictA extends PipelineOptions {
+    @Default.Integer(10)
+    int getConflictOption();
+
+    void setConflictOption(int val);
+  }
+
+  public interface DefaultConflictB extends PipelineOptions {
+    @Default.Integer(20)
+    int getConflictOption();
+
+    void setConflictOption(int val);
+  }
+
+  @Test
+  public void testLazyDefaultsIsolatedAcrossOptions() {
+    PipelineOptions optA = PipelineOptionsFactory.create();
+    PipelineOptions optB = PipelineOptionsFactory.create();
+    assertEquals(10, optA.as(DefaultConflictA.class).getConflictOption());
+    assertEquals(20, optB.as(DefaultConflictB.class).getConflictOption());
+  }
+
+  public interface StringValOptions extends PipelineOptions {
+    String getTypedVal();
+
+    void setTypedVal(String val);
+  }
+
+  public interface IntValOptions extends PipelineOptions {
+    Integer getTypedVal();
+
+    void setTypedVal(Integer val);
+  }
+
+  @Test
+  public void testSetterTypeIncompatibilityWithNull() {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    options.as(StringValOptions.class).setTypedVal("non-null-string");
+    // Setting null on incompatible Integer interface must not overwrite the String value
+    options.as(IntValOptions.class).setTypedVal(null);
+    assertEquals("non-null-string", options.as(StringValOptions.class).getTypedVal());
+    assertNull(options.as(IntValOptions.class).getTypedVal());
+  }
+
+  @Test
+  public void testSnakeCaseCandidateKeysAndDisjointIsolation() {
+    PipelineOptionsFactory.register(QualifiedDbOptions.class);
+    PipelineOptionsFactory.register(QualifiedNetOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs("--qualified_db_options.timeout=55")
+            .as(PipelineOptions.class);
+    assertEquals(55, options.as(QualifiedDbOptions.class).getTimeout());
+    assertEquals(0, options.as(QualifiedNetOptions.class).getTimeout());
+  }
+
+  @Test
+  public void testQualifiedOptionsDisplayDataUniqueNamespaces() {
+    PipelineOptionsFactory.register(QualifiedDbOptions.class);
+    PipelineOptionsFactory.register(QualifiedNetOptions.class);
+    PipelineOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--QualifiedDbOptions.timeout=100", "--QualifiedNetOptions.timeout=200")
+            .as(PipelineOptions.class);
+    DisplayData displayData = DisplayData.from(options);
+    assertThat(
+        displayData,
+        hasDisplayItem(
+            allOf(hasKey("QualifiedDbOptions.timeout"), hasNamespace(QualifiedDbOptions.class))));
+    assertThat(
+        displayData,
+        hasDisplayItem(
+            allOf(hasKey("QualifiedNetOptions.timeout"), hasNamespace(QualifiedNetOptions.class))));
+  }
+
+  public static class CountingFactory implements DefaultValueFactory<Object> {
+    @Override
+    public Object create(PipelineOptions options) {
+      return new Object();
+    }
+  }
+
+  public interface InstanceFactoryOptions extends PipelineOptions {
+    @Default.InstanceFactory(CountingFactory.class)
+    @JsonIgnore
+    Object getInstance();
+
+    void setInstance(Object value);
+  }
+
+  @Test
+  public void testInstanceFactoryDefaultCachedAcrossCalls() {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    Object first = options.as(InstanceFactoryOptions.class).getInstance();
+    Object second = options.as(InstanceFactoryOptions.class).getInstance();
+    assertTrue(first == second);
+  }
+
+  public static class UnserializableDummy {}
+
+  public interface ConflictingStringIgnoredOptions extends PipelineOptions {
+    @JsonIgnore
+    String getNonSerializableIgnored();
+
+    void setNonSerializableIgnored(String value);
+  }
+
+  @Hidden
+  public interface HiddenJsonIgnoreOptions extends PipelineOptions {
+    @JsonIgnore
+    UnserializableDummy getNonSerializableIgnored();
+
+    void setNonSerializableIgnored(UnserializableDummy value);
+  }
+
+  @Test
+  public void testHiddenInterfaceQualifiedJsonIgnoreOptionRemovedBeforeSerialization()
+      throws Exception {
+    PipelineOptions options = PipelineOptionsFactory.create();
+    // Bind unqualified key to a String first so HiddenJsonIgnoreOptions uses its qualified key.
+    options.as(ConflictingStringIgnoredOptions.class).setNonSerializableIgnored("conflict");
+    options.as(HiddenJsonIgnoreOptions.class).setNonSerializableIgnored(new UnserializableDummy());
+
+    PipelineOptions deserialized = serializeDeserialize(PipelineOptions.class, options);
+    assertNotNull(deserialized);
+  }
 }

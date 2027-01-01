@@ -67,11 +67,18 @@ public class PipelineOptionsTranslation {
       Map<String, TreeNode> optionsUsingUrns = new HashMap<>();
       while (optionsEntries.hasNext()) {
         Map.Entry<String, JsonNode> entry = optionsEntries.next();
+        String key = entry.getKey();
+        String urnName;
+        int lastDot = key.lastIndexOf('.');
+        if (lastDot >= 0) {
+          String prefix = key.substring(0, lastDot);
+          String prop = key.substring(lastDot + 1);
+          urnName = prefix + "." + CaseFormat.LOWER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, prop);
+        } else {
+          urnName = CaseFormat.LOWER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, key);
+        }
         optionsUsingUrns.put(
-            PIPELINE_OPTIONS_URN_PREFIX
-                + CaseFormat.LOWER_CAMEL.to(CaseFormat.LOWER_UNDERSCORE, entry.getKey())
-                + PIPELINE_OPTIONS_URN_SUFFIX,
-            entry.getValue());
+            PIPELINE_OPTIONS_URN_PREFIX + urnName + PIPELINE_OPTIONS_URN_SUFFIX, entry.getValue());
       }
 
       // The JSON format of a Protobuf Struct is the JSON object that is equivalent to that struct
@@ -92,13 +99,20 @@ public class PipelineOptionsTranslation {
       while (optionsKeys.hasNext()) {
         String optionKey = optionsKeys.next();
         TreeNode optionValue = rootOptions.get(optionKey);
-        mapWithoutUrns.put(
-            CaseFormat.LOWER_UNDERSCORE.to(
-                CaseFormat.LOWER_CAMEL,
-                optionKey.substring(
-                    PIPELINE_OPTIONS_URN_PREFIX.length(),
-                    optionKey.length() - PIPELINE_OPTIONS_URN_SUFFIX.length())),
-            optionValue);
+        String rawKey =
+            optionKey.substring(
+                PIPELINE_OPTIONS_URN_PREFIX.length(),
+                optionKey.length() - PIPELINE_OPTIONS_URN_SUFFIX.length());
+        String propKey;
+        int lastDot = rawKey.lastIndexOf('.');
+        if (lastDot >= 0) {
+          String prefix = rawKey.substring(0, lastDot);
+          String prop = rawKey.substring(lastDot + 1);
+          propKey = prefix + "." + CaseFormat.LOWER_UNDERSCORE.to(CaseFormat.LOWER_CAMEL, prop);
+        } else {
+          propKey = CaseFormat.LOWER_UNDERSCORE.to(CaseFormat.LOWER_CAMEL, rawKey);
+        }
+        mapWithoutUrns.put(propKey, optionValue);
       }
       return MAPPER.readValue(
           MAPPER.writeValueAsString(ImmutableMap.of("options", mapWithoutUrns)),
