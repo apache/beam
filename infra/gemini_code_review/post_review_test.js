@@ -46,7 +46,14 @@ function withTempWorkspace(files, fn) {
   }
 }
 
-function makeHarness({ removeNotFound = false, removeError = null } = {}) {
+function makeHarness({
+  removeNotFound = false,
+  removeError = null,
+  pull = undefined,
+  pullError = null,
+  prBotState = undefined,
+  prBotStateError = null,
+} = {}) {
   const reviews = [];
   const comments = [];
   const addedLabels = [];
@@ -54,14 +61,47 @@ function makeHarness({ removeNotFound = false, removeError = null } = {}) {
   const calls = [];
   const logs = [];
   const warnings = [];
+  const pullsApi = {
+    createReview: async (payload) => {
+      calls.push('createReview');
+      reviews.push(payload);
+    },
+  };
+  if (pull !== undefined || pullError) {
+    pullsApi.get = async () => {
+      calls.push('pulls.get');
+      if (pullError) {
+        throw pullError;
+      }
+      return { data: pull };
+    };
+  }
+  const reposApi = {};
+  if (prBotState !== undefined || prBotStateError) {
+    reposApi.getContent = async ({ path: contentPath, ref }) => {
+      calls.push(`repos.getContent:${ref}:${contentPath}`);
+      if (prBotStateError) {
+        throw prBotStateError;
+      }
+      if (prBotState === null) {
+        const err = new Error('Not Found');
+        err.status = 404;
+        throw err;
+      }
+      return {
+        data: {
+          encoding: 'base64',
+          content: Buffer.from(JSON.stringify(prBotState), 'utf8').toString(
+            'base64'
+          ),
+        },
+      };
+    };
+  }
   const github = {
     rest: {
-      pulls: {
-        createReview: async (payload) => {
-          calls.push('createReview');
-          reviews.push(payload);
-        },
-      },
+      pulls: pullsApi,
+      repos: reposApi,
       issues: {
         createComment: async ({ issue_number, body }) => {
           calls.push('createComment');
@@ -702,6 +742,316 @@ test('postReview: turn-limited sentinel removes ready-for-human before commentin
         drySummary2,
         /\*\*Would set `Next Action: Author` and comment waiting on author:\*\* true/
       );
+    }
+  );
+});
+
+test('postReview: restores Next Action: Reviewers when clean review clears a Gemini-blocked assigned PR', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'All blocking findings are now resolved.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': '1111111111111111111111111111111111111111',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h = makeHarness({
+        pull: {
+          state: 'open',
+          draft: false,
+          labels: [
+            { name: 'python' },
+            { name: 'reviewed-by-gemini' },
+            { name: 'Next Action: Author' },
+          ],
+          requested_reviewers: [{ login: 'tvalentyn', type: 'User' }],
+        },
+      });
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '41763', DRY_RUN: 'false' },
+      });
+      assert.deepEqual(h.addedLabels, [
+        {
+          issue_number: 41763,
+          labels: ['reviewed-by-gemini', 'ready-for-human'],
+        },
+        {
+          issue_number: 41763,
+          labels: ['Next Action: Reviewers'],
+        },
+      ]);
+      assert.deepEqual(h.removedLabels, [
+        { issue_number: 41763, name: 'Next Action: Author' },
+      ]);
+      assert.deepEqual(h.calls, [
+        'pulls.get',
+        'createReview',
+        'addLabels:reviewed-by-gemini,ready-for-human',
+        'removeLabel:Next Action: Author',
+        'addLabels:Next Action: Reviewers',
+      ]);
+      assert.deepEqual(h.comments, []);
+    }
+  );
+});
+
+test('postReview: restores Next Action: Reviewers via pr-bot-state when assigned reviewer already reviewed', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Clean.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': '2222222222222222222222222222222222222222',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const h = makeHarness({
+        pull: {
+          state: 'open',
+          draft: false,
+          labels: [
+            { name: 'reviewed-by-gemini' },
+            { name: 'Next Action: Author' },
+          ],
+          requested_reviewers: [],
+        },
+        prBotState: {
+          reviewersAssignedForLabels: { python: 'damccorm' },
+        },
+      });
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '41764', DRY_RUN: 'false' },
+      });
+      assert.deepEqual(h.removedLabels, [
+        { issue_number: 41764, name: 'Next Action: Author' },
+      ]);
+      assert.deepEqual(h.addedLabels, [
+        {
+          issue_number: 41764,
+          labels: ['reviewed-by-gemini', 'ready-for-human'],
+        },
+        {
+          issue_number: 41764,
+          labels: ['Next Action: Reviewers'],
+        },
+      ]);
+    }
+  );
+});
+
+test('postReview: does not restore Next Action: Reviewers on draft, unassigned, already ready-for-human, or never-blocked PRs', async () => {
+  const cases = [
+    {
+      name: 'draft PR',
+      pull: {
+        state: 'open',
+        draft: true,
+        labels: [
+          { name: 'reviewed-by-gemini' },
+          { name: 'Next Action: Author' },
+        ],
+        requested_reviewers: [{ login: 'alice', type: 'User' }],
+      },
+      prBotState: null,
+    },
+    {
+      name: 'no human reviewer assigned',
+      pull: {
+        state: 'open',
+        draft: false,
+        labels: [
+          { name: 'reviewed-by-gemini' },
+          { name: 'Next Action: Author' },
+        ],
+        requested_reviewers: [{ login: 'dependabot[bot]', type: 'Bot' }],
+      },
+      prBotState: null,
+    },
+    {
+      name: 'already had ready-for-human (human waiting on author)',
+      pull: {
+        state: 'open',
+        draft: false,
+        labels: [
+          { name: 'reviewed-by-gemini' },
+          { name: 'ready-for-human' },
+          { name: 'Next Action: Author' },
+        ],
+        requested_reviewers: [{ login: 'alice', type: 'User' }],
+      },
+      prBotState: { reviewersAssignedForLabels: { python: 'alice' } },
+    },
+    {
+      name: 'never reviewed by gemini before (human waiting on author)',
+      pull: {
+        state: 'open',
+        draft: false,
+        labels: [{ name: 'Next Action: Author' }],
+        requested_reviewers: [{ login: 'alice', type: 'User' }],
+      },
+      prBotState: { reviewersAssignedForLabels: { python: 'alice' } },
+    },
+    {
+      name: 'not Next Action: Author',
+      pull: {
+        state: 'open',
+        draft: false,
+        labels: [
+          { name: 'reviewed-by-gemini' },
+          { name: 'Next Action: Reviewers' },
+        ],
+        requested_reviewers: [{ login: 'alice', type: 'User' }],
+      },
+      prBotState: { reviewersAssignedForLabels: { python: 'alice' } },
+    },
+  ];
+
+  for (const tc of cases) {
+    await withTempWorkspace(
+      {
+        'gemini_response.txt': JSON.stringify({
+          summary: 'Clean.',
+          comments: [],
+        }),
+        'pr_context/head_sha.txt': '3333333333333333333333333333333333333333',
+        'pr_context/valid_lines.json': '{}',
+      },
+      async () => {
+        const h = makeHarness({
+          pull: tc.pull,
+          prBotState: tc.prBotState,
+        });
+        await postReview({
+          github: h.github,
+          context: h.context,
+          core: h.core,
+          env: { PR_NUMBER: '41765', DRY_RUN: 'false' },
+        });
+        assert.deepEqual(
+          h.removedLabels,
+          [],
+          `expected no label removals for ${tc.name}`
+        );
+        assert.deepEqual(
+          h.addedLabels,
+          [
+            {
+              issue_number: 41765,
+              labels: ['reviewed-by-gemini', 'ready-for-human'],
+            },
+          ],
+          `expected only review labels for ${tc.name}`
+        );
+      }
+    );
+  }
+});
+
+test('postReview: turn-limited sentinel with 0 prior blocking threads restores Next Action: Reviewers when previously blocked and assigned', async () => {
+  await withTempWorkspace(
+    {
+      'pr_context/gemini_turn_limited.txt':
+        '## 📋 Review Summary\n\nAutomated Gemini code review reached the session turn limit.',
+      'pr_context/threads.json': JSON.stringify({ inline_comments: [] }),
+    },
+    async (dir) => {
+      const pull = {
+        state: 'open',
+        draft: false,
+        labels: [
+          { name: 'reviewed-by-gemini' },
+          { name: 'Next Action: Author' },
+        ],
+        requested_reviewers: [{ login: 'alice', type: 'User' }],
+      };
+      const h1 = makeHarness({ pull });
+      await postReview({
+        github: h1.github,
+        context: h1.context,
+        core: h1.core,
+        env: { PR_NUMBER: '41766', DRY_RUN: 'false' },
+      });
+      assert.deepEqual(h1.addedLabels, [
+        { issue_number: 41766, labels: ['ready-for-human'] },
+        { issue_number: 41766, labels: ['Next Action: Reviewers'] },
+      ]);
+      assert.deepEqual(h1.removedLabels, [
+        { issue_number: 41766, name: 'Next Action: Author' },
+      ]);
+
+      const summaryPath = path.join(dir, 'step_summary.md');
+      const h2 = makeHarness({ pull });
+      await postReview({
+        github: h2.github,
+        context: h2.context,
+        core: h2.core,
+        env: {
+          PR_NUMBER: '41766',
+          DRY_RUN: 'true',
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
+      });
+      assert.deepEqual(h2.addedLabels, []);
+      assert.deepEqual(h2.removedLabels, []);
+      const drySummary = fs.readFileSync(summaryPath, 'utf8');
+      assert.match(
+        drySummary,
+        /\*\*Would restore `Next Action: Reviewers`:\*\* true/
+      );
+    }
+  );
+});
+
+test('postReview: warns and still posts review if pr-bot-state lookup fails', async () => {
+  await withTempWorkspace(
+    {
+      'gemini_response.txt': JSON.stringify({
+        summary: 'Clean.',
+        comments: [],
+      }),
+      'pr_context/head_sha.txt': '4444444444444444444444444444444444444444',
+      'pr_context/valid_lines.json': '{}',
+    },
+    async () => {
+      const err = new Error('Internal Server Error');
+      err.status = 500;
+      const h = makeHarness({
+        pull: {
+          state: 'open',
+          draft: false,
+          labels: [
+            { name: 'reviewed-by-gemini' },
+            { name: 'Next Action: Author' },
+          ],
+          requested_reviewers: [],
+        },
+        prBotStateError: err,
+      });
+      await postReview({
+        github: h.github,
+        context: h.context,
+        core: h.core,
+        env: { PR_NUMBER: '41767', DRY_RUN: 'false' },
+      });
+      assert.equal(h.reviews.length, 1);
+      assert.deepEqual(h.addedLabels, [
+        {
+          issue_number: 41767,
+          labels: ['reviewed-by-gemini', 'ready-for-human'],
+        },
+      ]);
+      assert.deepEqual(h.removedLabels, []);
+      assert.equal(h.warnings.length, 1);
+      assert.match(h.warnings[0], /Unable to read pr-bot-state/);
     }
   );
 });

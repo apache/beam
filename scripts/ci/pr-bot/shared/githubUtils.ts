@@ -262,3 +262,32 @@ export function hasLabel(pull: any, labelName: string): boolean {
       labelName.toLowerCase()
   );
 }
+
+export async function getLatestLabelAppliedAtMs(
+  pullNumber: number,
+  labelName: string,
+  githubClient?: any
+): Promise<number | null> {
+  const client = githubClient || getGitHubClient();
+  const target = labelName.toLowerCase();
+  const events = await client.paginate(client.rest.issues.listEvents, {
+    owner: REPO_OWNER,
+    repo: REPO,
+    issue_number: pullNumber,
+    per_page: 100,
+  });
+  let latestMs: number | null = null;
+  for (const ev of events) {
+    if (
+      ev?.event === "labeled" &&
+      ev?.label?.name?.toLowerCase() === target &&
+      ev?.created_at
+    ) {
+      const ts = Date.parse(ev.created_at);
+      if (!Number.isNaN(ts) && (latestMs === null || ts > latestMs)) {
+        latestMs = ts;
+      }
+    }
+  }
+  return latestMs;
+}

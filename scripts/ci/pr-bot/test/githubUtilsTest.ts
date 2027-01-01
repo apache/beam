@@ -19,6 +19,7 @@
 var assert = require("assert");
 const {
   hasLabel,
+  getLatestLabelAppliedAtMs,
   isBotLogin,
   isBotUser,
   isCommitterOrTrustedContributor,
@@ -65,6 +66,63 @@ describe("githubUtils", function () {
       assert.equal(hasLabel({}, "awaiting triage"), false);
       assert.equal(hasLabel({ labels: [] }, "awaiting triage"), false);
       assert.equal(hasLabel(null, "awaiting triage"), false);
+    });
+  });
+
+  describe("getLatestLabelAppliedAtMs()", function () {
+    it("returns the latest labeled timestamp case-insensitively and ignores unrelated events", async function () {
+      const mockClient = {
+        rest: { issues: { listEvents: "listEvents" } },
+        paginate: async () => [
+          {
+            event: "labeled",
+            label: { name: "Next Action: Author" },
+            created_at: "2026-12-21T11:29:24Z",
+          },
+          {
+            event: "unlabeled",
+            label: { name: "Next Action: Author" },
+            created_at: "2026-12-23T10:27:29Z",
+          },
+          {
+            event: "labeled",
+            label: { name: "next action: author" },
+            created_at: "2026-12-23T10:41:44Z",
+          },
+          {
+            event: "labeled",
+            label: { name: "Next Action: Reviewers" },
+            created_at: "2026-12-23T10:56:40Z",
+          },
+        ],
+      };
+
+      const latest = await getLatestLabelAppliedAtMs(
+        41763,
+        "Next Action: Author",
+        mockClient
+      );
+      assert.equal(latest, Date.parse("2026-12-23T10:41:44Z"));
+    });
+
+    it("returns null when the label was never applied", async function () {
+      const mockClient = {
+        rest: { issues: { listEvents: "listEvents" } },
+        paginate: async () => [
+          {
+            event: "labeled",
+            label: { name: "python" },
+            created_at: "2026-12-23T10:00:00Z",
+          },
+        ],
+      };
+
+      const latest = await getLatestLabelAppliedAtMs(
+        41763,
+        "Next Action: Author",
+        mockClient
+      );
+      assert.equal(latest, null);
     });
   });
 
@@ -176,11 +234,15 @@ describe("githubUtils", function () {
       );
       await assert.rejects(
         () =>
-          isCommitterOrTrustedContributor("committer1", fakeConfig, async () => {
-            const err: any = new Error("Internal Server Error");
-            err.status = 500;
-            throw err;
-          }),
+          isCommitterOrTrustedContributor(
+            "committer1",
+            fakeConfig,
+            async () => {
+              const err: any = new Error("Internal Server Error");
+              err.status = 500;
+              throw err;
+            }
+          ),
         /Internal Server Error/
       );
     });
