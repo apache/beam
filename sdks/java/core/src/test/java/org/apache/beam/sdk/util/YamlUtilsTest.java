@@ -20,9 +20,11 @@ package org.apache.beam.sdk.util;
 import static org.junit.Assert.assertEquals;
 
 import com.google.common.base.CaseFormat;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.io.BaseEncoding;
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -319,5 +321,100 @@ public class YamlUtilsTest {
     Row row = YamlUtils.toBeamRow(map, schema, true);
     assertEquals("{\"key\":\"value\"}", row.getString("mapField"));
     assertEquals("[\"a\",\"b\"]", row.getString("listField"));
+  }
+
+  @Test
+  public void testMapValuesAreConvertedToSchemaType() {
+    Schema schema =
+        Schema.builder()
+            .addMapField("string_map", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .addMapField("int64_map", Schema.FieldType.STRING, Schema.FieldType.INT64)
+            .build();
+
+    String yaml =
+        "string_map:\n"
+            + "  type: hadoop\n"
+            + "  cache-enabled: false\n"
+            + "  cache.expiration-interval-ms: 60000\n"
+            + "int64_map:\n"
+            + "  a: 1\n";
+
+    Row expectedRow =
+        Row.withSchema(schema)
+            .withFieldValue(
+                "string_map",
+                ImmutableMap.of(
+                    "type", "hadoop",
+                    "cache-enabled", "false",
+                    "cache.expiration-interval-ms", "60000"))
+            .withFieldValue("int64_map", ImmutableMap.of("a", 1L))
+            .build();
+
+    assertEquals(expectedRow, YamlUtils.toBeamRow(yaml, schema));
+  }
+
+  @Test
+  public void testMapKeysAreConvertedToSchemaType() {
+    Schema schema =
+        Schema.builder()
+            .addMapField("string_map", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .addMapField("int32_map", Schema.FieldType.INT32, Schema.FieldType.STRING)
+            .build();
+
+    String yaml = "string_map:\n  1: a\n  true: b\nint32_map:\n  \"2\": c\n";
+
+    Row expectedRow =
+        Row.withSchema(schema)
+            .withFieldValue("string_map", ImmutableMap.of("1", "a", "true", "b"))
+            .withFieldValue("int32_map", ImmutableMap.of(2, "c"))
+            .build();
+
+    assertEquals(expectedRow, YamlUtils.toBeamRow(yaml, schema));
+  }
+
+  @Test
+  public void testMapWithNullableKeyAndValue() {
+    Schema schema =
+        Schema.builder()
+            .addMapField(
+                "string_map",
+                Schema.FieldType.STRING.withNullable(true),
+                Schema.FieldType.STRING.withNullable(true))
+            .build();
+
+    Map<String, String> expectedMap = new HashMap<>();
+    expectedMap.put(null, "a");
+    expectedMap.put("b", null);
+
+    Row row = YamlUtils.toBeamRow("string_map:\n  null: a\n  b: null\n", schema);
+
+    assertEquals(expectedMap, row.getMap("string_map"));
+  }
+
+  @Test
+  public void testMapWithListOfNullableElements() {
+    Schema schema =
+        Schema.builder()
+            .addMapField(
+                "list_map",
+                Schema.FieldType.STRING,
+                Schema.FieldType.array(Schema.FieldType.STRING.withNullable(true)))
+            .build();
+
+    Row row = YamlUtils.toBeamRow("list_map:\n  a:\n    - 1\n    - null\n", schema);
+
+    assertEquals(ImmutableMap.of("a", Arrays.asList("1", null)), row.getMap("list_map"));
+  }
+
+  @Test
+  public void testMapKeysEqualAfterConversionAreRejected() {
+    Schema schema =
+        Schema.builder()
+            .addMapField("string_map", Schema.FieldType.STRING, Schema.FieldType.STRING)
+            .build();
+
+    thrown.expect(IllegalArgumentException.class);
+    thrown.expectMessage("Received duplicate key \"1\" for map field \"string_map\"");
+    YamlUtils.toBeamRow("string_map:\n  1: a\n  \"1\": b\n", schema);
   }
 }
