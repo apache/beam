@@ -605,6 +605,9 @@ public class StreamingModeExecutionContext
 
   /** Invalidate the state and reader caches for this computation and key. */
   public void invalidateCache() {
+    for (StepContext stepContext : getAllStepContexts()) {
+      stepContext.cleanupStateAfterAbort();
+    }
     if (budgetHandle != null) {
       for (Work w : budgetHandle.getWorkBatch()) {
         WindmillComputationKey compKey =
@@ -1300,6 +1303,15 @@ public class StreamingModeExecutionContext
       }
       if (userTimerInternals != null) {
         userTimerInternals.poison();
+      }
+    }
+
+    /**
+     * Releases per-work-item references from bound state when aborting before {@code flushState}.
+     */
+    private void cleanupStateAfterAbort() {
+      if (stateInternals != null) {
+        stateInternals.cleanupAfterAbort();
       }
     }
 

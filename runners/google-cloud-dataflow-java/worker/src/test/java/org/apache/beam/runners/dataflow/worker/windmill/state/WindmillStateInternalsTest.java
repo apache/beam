@@ -35,6 +35,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
 import java.io.Closeable;
@@ -88,6 +89,7 @@ import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.state.WatermarkHoldState;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.CoderUtils;
@@ -2538,6 +2540,147 @@ public class WindmillStateInternalsTest {
     assertEquals(1, idsAvailableUpdates.size());
     assertEquals(0, idsAvailableUpdates.get(0).getValue().getData().size());
     assertBuildable(commitBuilder);
+  }
+
+  @Test
+  public void testOrderedListClearRangeFromTimestampMinValueSkipsUnmodifiedIdTrackerWrites()
+      throws Exception {
+    SettableFuture<Map<Range<Instant>, RangeSet<Long>>> orderedListFuture = SettableFuture.create();
+    orderedListFuture.set(null);
+    SettableFuture<Map<Range<Instant>, RangeSet<Instant>>> deletionsFuture =
+        SettableFuture.create();
+    deletionsFuture.set(null);
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.IDS_AVAILABLE_STR),
+            STATE_FAMILY,
+            IdTracker.IDS_AVAILABLE_CODER))
+        .thenReturn(orderedListFuture);
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.DELETIONS_STR),
+            STATE_FAMILY,
+            IdTracker.SUBRANGE_DELETIONS_CODER))
+        .thenReturn(deletionsFuture);
+
+    StateTag<OrderedListState<String>> addr =
+        StateTags.orderedList("orderedList", StringUtf8Coder.of());
+    OrderedListState<String> orderedListState = underTest.state(NAMESPACE, addr);
+    // Add an element in bucket [10m, 15m).
+    orderedListState.add(TimestampedValue.of("future", Instant.ofEpochSecond(600)));
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+    assertBuildable(commitBuilder);
+
+    // Wide prefix clear [TIMESTAMP_MIN_VALUE, 5m) does not overlap tracked bucket [10m, 15m):
+    // must return immediately without hanging AND skip writing IdTracker ValueStates.
+    resetUnderTest();
+    orderedListState = underTest.state(NAMESPACE, addr);
+    orderedListState.clearRange(BoundedWindow.TIMESTAMP_MIN_VALUE, Instant.ofEpochSecond(300));
+
+    commitBuilder = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+    assertEquals(0, commitBuilder.getValueUpdatesCount());
+    assertBuildable(commitBuilder);
+
+    // Wide prefix clear [TIMESTAMP_MIN_VALUE, 15m) DOES cover [10m, 15m) and clears idsAvailable.
+    resetUnderTest();
+    orderedListState = underTest.state(NAMESPACE, addr);
+    orderedListState.clearRange(BoundedWindow.TIMESTAMP_MIN_VALUE, Instant.ofEpochSecond(900));
+
+    commitBuilder = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+    ByteString idsAvailableKey = systemKey(NAMESPACE, "orderedList" + IdTracker.IDS_AVAILABLE_STR);
+    List<TagValue> idsAvailableUpdates =
+        commitBuilder.getValueUpdatesList().stream()
+            .filter(tv -> tv.getTag().equals(idsAvailableKey))
+            .collect(Collectors.toList());
+    assertEquals(1, idsAvailableUpdates.size());
+    assertEquals(0, idsAvailableUpdates.get(0).getValue().getData().size());
+    assertBuildable(commitBuilder);
+  }
+
+  @Test
+  public void testIdTrackerAddCoalescesRunsAcrossBucketsAndDisjointFreeIdRanges() {
+    Range<Instant> bucket0 = Range.closedOpen(Instant.EPOCH, Instant.ofEpochSecond(300));
+    Map<Range<Instant>, RangeSet<Long>> initialIds = IdTracker.newSortedRangeMap();
+    RangeSet<Long> fragmented = TreeRangeSet.create();
+    fragmented.add(Range.closedOpen(0L, 2L));
+    fragmented.add(Range.closedOpen(5L, Long.MAX_VALUE));
+    initialIds.put(bucket0, fragmented);
+
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.IDS_AVAILABLE_STR),
+            STATE_FAMILY,
+            IdTracker.IDS_AVAILABLE_CODER))
+        .thenReturn(Futures.immediateFuture(initialIds));
+    when(mockReader.valueFuture(
+            systemKey(NAMESPACE, "orderedList" + IdTracker.DELETIONS_STR),
+            STATE_FAMILY,
+            IdTracker.SUBRANGE_DELETIONS_CODER))
+        .thenReturn(Futures.immediateFuture(null));
+
+    StateTag<OrderedListState<String>> addr =
+        StateTags.orderedList("orderedList", StringUtf8Coder.of());
+    OrderedListState<String> orderedListState = underTest.state(NAMESPACE, addr);
+    // 4 elements in bucket0 exhaust [0, 2) and continue into [5, MAX), plus 2 elements in bucket1.
+    orderedListState.add(TimestampedValue.of("a", Instant.ofEpochSecond(1)));
+    orderedListState.add(TimestampedValue.of("b", Instant.ofEpochSecond(2)));
+    orderedListState.add(TimestampedValue.of("c", Instant.ofEpochSecond(3)));
+    orderedListState.add(TimestampedValue.of("d", Instant.ofEpochSecond(4)));
+    orderedListState.add(TimestampedValue.of("e", Instant.ofEpochSecond(301)));
+    orderedListState.add(TimestampedValue.of("f", Instant.ofEpochSecond(302)));
+
+    Windmill.WorkItemCommitRequest.Builder commitBuilder =
+        Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    TagSortedListUpdateRequest updates = commitBuilder.getSortedListUpdates(0);
+    List<Long> assignedIds =
+        updates.getInserts(0).getEntriesList().stream()
+            .map(Windmill.SortedListEntry::getId)
+            .collect(Collectors.toList());
+    assertEquals(ImmutableList.of(0L, 1L, 5L, 6L, 0L, 1L), assignedIds);
+
+    // Next work item in both buckets continues at id=7 (bucket0) and id=2 (bucket1).
+    resetUnderTest();
+    orderedListState = underTest.state(NAMESPACE, addr);
+    orderedListState.add(TimestampedValue.of("g", Instant.ofEpochSecond(5)));
+    orderedListState.add(TimestampedValue.of("h", Instant.ofEpochSecond(305)));
+    commitBuilder = Windmill.WorkItemCommitRequest.newBuilder();
+    underTest.persist(commitBuilder);
+
+    List<Long> nextIds =
+        commitBuilder.getSortedListUpdates(0).getInserts(0).getEntriesList().stream()
+            .map(Windmill.SortedListEntry::getId)
+            .collect(Collectors.toList());
+    assertEquals(ImmutableList.of(7L, 2L), nextIds);
+  }
+
+  @Test
+  public void testCleanupAfterAbortReleasesReaderAndPoisonsInternals() {
+    StateTag<ValueState<String>> addr = StateTags.value("abortVal", StringUtf8Coder.of());
+    WindmillValue<String> valueState = (WindmillValue<String>) underTest.state(NAMESPACE, addr);
+    StateTag<ValueState<String>> derivedAddr =
+        StateTags.value("abortDerivedVal", StringUtf8Coder.of());
+    WindmillValue<String> derivedState =
+        (WindmillValue<String>)
+            underTest.workItemDerivedState.get(
+                NAMESPACE, derivedAddr, org.apache.beam.sdk.state.StateContexts.nullContext());
+    assertNotNull(valueState.reader);
+    assertNotNull(valueState.scopedReadStateSupplier);
+    assertNotNull(derivedState.reader);
+    assertNotNull(derivedState.scopedReadStateSupplier);
+
+    underTest.cleanupAfterAbort();
+
+    assertNull(valueState.reader);
+    assertNull(valueState.scopedReadStateSupplier);
+    assertNull(derivedState.reader);
+    assertNull(derivedState.scopedReadStateSupplier);
+    IllegalStateException ex =
+        assertThrows(IllegalStateException.class, () -> underTest.state(NAMESPACE, addr));
+    assertThat(ex.getMessage(), Matchers.containsString("cleanupAfterAbort()"));
   }
 
   @Test

@@ -160,11 +160,7 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
     complete = true;
     pendingAdds.clear();
     pendingDeletes.clear();
-    try {
-      idTracker.clear();
-    } catch (ExecutionException | InterruptedException e) {
-      throw new RuntimeException(e);
-    }
+    idTracker.clear();
   }
 
   @Override
@@ -226,57 +222,52 @@ public class WindmillOrderedList<T> extends SimpleWindmillState implements Order
             .addSortedListUpdatesBuilder()
             .setStateFamily(cache.getStateFamily())
             .setTag(stateKey.byteString());
-    try {
-      if (cleared) {
-        // Default range.
-        updatesBuilder.addDeletesBuilder().build();
-        cleared = false;
-      }
+    if (cleared) {
+      // Default range.
+      updatesBuilder.addDeletesBuilder().build();
+      cleared = false;
+    }
 
-      if (!pendingDeletes.isEmpty()) {
-        for (Range<Instant> range : pendingDeletes.asRanges()) {
-          Windmill.TagSortedListDeleteRequest.Builder deletesBuilder =
-              updatesBuilder.addDeletesBuilder();
-          deletesBuilder.setRange(
-              Windmill.SortedListRange.newBuilder()
-                  .setStart(WindmillTimeUtils.harnessToWindmillTimestamp(range.lowerEndpoint()))
-                  .setLimit(WindmillTimeUtils.harnessToWindmillTimestamp(range.upperEndpoint())));
-          deletesBuilder.build();
-          idTracker.remove(range);
-        }
-        pendingDeletes.clear();
+    if (!pendingDeletes.isEmpty()) {
+      for (Range<Instant> range : pendingDeletes.asRanges()) {
+        Windmill.TagSortedListDeleteRequest.Builder deletesBuilder =
+            updatesBuilder.addDeletesBuilder();
+        deletesBuilder.setRange(
+            Windmill.SortedListRange.newBuilder()
+                .setStart(WindmillTimeUtils.harnessToWindmillTimestamp(range.lowerEndpoint()))
+                .setLimit(WindmillTimeUtils.harnessToWindmillTimestamp(range.upperEndpoint())));
+        deletesBuilder.build();
+        idTracker.remove(range);
       }
+      pendingDeletes.clear();
+    }
 
-      if (!pendingAdds.isEmpty()) {
-        // TODO(reuvenlax): Once we start caching data, we should remove this line. We have it
-        // here now
-        // because once we persist
-        // added data we forget about it from the cache, so the object is no longer complete.
-        complete = false;
+    if (!pendingAdds.isEmpty()) {
+      // TODO(reuvenlax): Once we start caching data, we should remove this line. We have it
+      // here now
+      // because once we persist
+      // added data we forget about it from the cache, so the object is no longer complete.
+      complete = false;
 
-        Windmill.TagSortedListInsertRequest.Builder insertBuilder =
-            updatesBuilder.addInsertsBuilder();
-        idTracker.add(
-            pendingAdds,
-            (elem, id) -> {
-              try {
-                ByteStringOutputStream elementStream = new ByteStringOutputStream();
-                elemCoder.encode(elem.getValue(), elementStream, Coder.Context.OUTER);
-                insertBuilder.addEntries(
-                    Windmill.SortedListEntry.newBuilder()
-                        .setValue(elementStream.toByteString())
-                        .setSortKey(
-                            WindmillTimeUtils.harnessToWindmillTimestamp(elem.getTimestamp()))
-                        .setId(id));
-              } catch (IOException e) {
-                throw new RuntimeException(e);
-              }
-            });
-        pendingAdds.clear();
-        insertBuilder.build();
-      }
-    } catch (ExecutionException | InterruptedException e) {
-      throw new RuntimeException(e);
+      Windmill.TagSortedListInsertRequest.Builder insertBuilder =
+          updatesBuilder.addInsertsBuilder();
+      idTracker.add(
+          Iterables.transform(pendingAdds, TimestampedValueWithId::getValue),
+          (elem, id) -> {
+            try {
+              ByteStringOutputStream elementStream = new ByteStringOutputStream();
+              elemCoder.encode(elem.getValue(), elementStream, Coder.Context.OUTER);
+              insertBuilder.addEntries(
+                  Windmill.SortedListEntry.newBuilder()
+                      .setValue(elementStream.toByteString())
+                      .setSortKey(WindmillTimeUtils.harnessToWindmillTimestamp(elem.getTimestamp()))
+                      .setId(id));
+            } catch (IOException e) {
+              throw new RuntimeException(e);
+            }
+          });
+      pendingAdds.clear();
+      insertBuilder.build();
     }
     return commitBuilder.buildPartial();
   }
