@@ -111,6 +111,11 @@ class RowModel {
         rowGroups
             ? warehouse.writeRowGroups(name, table.schema(), table.spec(), partition, records, true)
             : warehouse.writeRecords(name, table.schema(), table.spec(), partition, records);
+    return append(file, records);
+  }
+
+  /** Appends {@code file}, which holds {@code records}. */
+  DataFile append(DataFile file, List<Record> records) {
     table.newFastAppend().appendFile(file).commit();
     sequenceNumber++;
     for (int i = 0; i < records.size(); i++) {

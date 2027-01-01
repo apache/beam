@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.Serializable;
 import java.lang.ref.Cleaner;
+import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -53,6 +54,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptedKey;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.io.StorageCredential;
@@ -431,6 +433,7 @@ public abstract class SerializableTableSpec implements Serializable {
     /** Sets the {@link FileIO} JSON and any storage credentials the {@link FileIO} holds. */
     @SchemaIgnore
     public Builder setFileIO(FileIO fileIO) {
+      fileIO = withoutEncryption(fileIO);
       List<StorageCredential> credentials =
           fileIO instanceof SupportsStorageCredentials
               ? ((SupportsStorageCredentials) fileIO).credentials()
@@ -517,6 +520,26 @@ public abstract class SerializableTableSpec implements Serializable {
     return restoredFileIoJson.equals(fileIoJson)
         ? spec
         : spec.toBuilder().setFileIoJson(restoredFileIoJson).build();
+  }
+
+  /**
+   * Returns the {@link FileIO} inside an encrypted table's {@link EncryptingFileIO}, or any other
+   * {@link FileIO} as is. Workers create the {@link FileIO} from its class name and properties, and
+   * {@link EncryptingFileIO} has no constructor for that. {@link SideInputTable} sets up the
+   * encryption itself.
+   */
+  private static FileIO withoutEncryption(FileIO fileIO) {
+    if (!(fileIO instanceof EncryptingFileIO)) {
+      return fileIO;
+    }
+    try {
+      // Iceberg 1.12 has no accessor for it
+      Field wrapped = EncryptingFileIO.class.getDeclaredField("io");
+      wrapped.setAccessible(true);
+      return (FileIO) checkStateNotNull(wrapped.get(fileIO));
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException("Can't get the FileIO that EncryptingFileIO wraps", e);
+    }
   }
 
   /** Returns the cached {@link SchemaCoder} for {@link SerializableTableSpec}. */
