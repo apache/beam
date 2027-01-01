@@ -563,6 +563,8 @@ public class TableSetupTest {
     assertThat(error.getMessage(), containsString("spec id " + resolvedSpecId));
     assertThat(error.getMessage(), containsString("spec id " + evolvedSpecId));
     assertThat(error.getMessage(), containsString("Cancel the pipeline"));
+    assertThat(error.getMessage(), containsString("last snapshot from before the change"));
+    assertThat(error.getMessage(), containsString("rewrite_data_files with rewrite-all"));
   }
 
   // -------------------------------------------------------------------------------------------

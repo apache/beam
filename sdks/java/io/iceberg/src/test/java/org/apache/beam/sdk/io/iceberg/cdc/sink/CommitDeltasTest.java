@@ -2140,7 +2140,8 @@ public class CommitDeltasTest {
     assertThat(snapshotsOf(t), hasSize(1));
     assertThat(readRows(t), contains("1:a:x", "2:b:y"));
     assertThat(counter(result, "specMismatchedWindows"), equalTo(1L));
-    expectedLogs.verifyWarn("rewrite_data_files");
+    expectedLogs.verifyWarn("roll the table back");
+    expectedLogs.verifyWarn("rewrite_data_files with rewrite-all");
   }
 
   /** Mixed spec ids WITHOUT an equality delete are harmless: counter and WARN stay silent. */

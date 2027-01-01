@@ -207,6 +207,27 @@
  * everything through the table's own write path. Give the procedure an age threshold much longer
  * than your longest in-flight bundle to avoid deleting files a live pipeline is about to reference.
  *
+ * <h3>Compacting while the pipeline runs</h3>
+ *
+ * <p>Compacting a table while the sink writes to it can bring deleted rows back. If the sink
+ * commits an equality delete in the middle of a compaction, Iceberg may drop that delete when the
+ * compaction commits. You won't get an error. This is a bug in Iceberg, and there's an open fix for
+ * it (<a href="https://github.com/apache/iceberg/pull/19586">Iceberg PR #19586</a>).
+ *
+ * <p>Iceberg only drops the delete if the table has no older data file left. So give the compaction
+ * a filter that skips at least one partition with data already in it. Until the compaction is done,
+ * don't let anything remove or replace that partition's files. And run only one compaction at a
+ * time, because two at once can each replace the files that the other one skipped.
+ *
+ * <p>If you want to compact the whole table, or it isn't partitioned, stop the pipeline first. Or
+ * you could set the compaction's {@code use-starting-sequence-number} option to {@code false}.
+ * Iceberg then refuses to commit the compaction if a new delete could apply to a file it's
+ * replacing. That's safe, but expect more compactions to fail while the sink is committing.
+ *
+ * <p>After a compaction, the table may still have equality deletes that don't apply to any data
+ * file anymore. You can clean them up with the {@code remove-dangling-deletes} option, though that
+ * step can fail if the sink commits while it's running.
+ *
  * <h3>Partition-spec evolution mid-run</h3>
  *
  * <p>Iceberg matches an equality delete to its data files by {@code (spec id, partition)}, so if a
@@ -215,8 +236,35 @@
  * corruption. If a window happens to still mix specs while carrying equality deletes, it commits
  * anyway, WARNs, and increments the {@code specMismatchedWindows} counter.
  *
- * <p>If you update a table's spec, run {@code rewrite_data_files} first so old-spec rows are
- * rewritten under the new spec. A relaunched pipeline or in-place update will adopt the new spec.
+ * <p>To change a table's spec:
+ *
+ * <ol>
+ *   <li>Stop the pipeline. An in-place update won't do, because the sink would still be committing
+ *       during the rewrite. Its deletes use the old spec, and they can miss rows that have already
+ *       moved to the new one.
+ *   <li>Change the spec.
+ *   <li>Rewrite every data file into the new spec. You could use Iceberg's {@code
+ *       rewrite_data_files}, but turn on its {@code rewrite-all} option. Without it, files that are
+ *       already close to the target size stay in the old spec, and the new pipeline's deletes can
+ *       miss their rows.
+ *   <li>Relaunch from the last change that the sink committed. Its sequence number is in the
+ *       summary of the sink's latest snapshot, under {@code beam.cdc.max-committed-seq.<sink_id>}.
+ * </ol>
+ *
+ * <p>If the sink has already logged a WARN about mixed specs, some deletes may have missed their
+ * rows. The sink won't replay them, because it counts their window as committed. So stop the
+ * pipeline and roll the table back to the last snapshot whose files all use the old spec. To find
+ * it, query Iceberg's {@code files} metadata table as of each snapshot, newest first, and check the
+ * {@code spec_id} column. Rolling back also undoes anything other writers have committed since.
+ *
+ * <p>Then do steps 3 and 4. For step 4, use the sink's latest snapshot at or before the one you
+ * rolled back to. If the sink hadn't committed anything by then, relaunch from where the pipeline
+ * first started. And if the table was still empty, there's nothing to roll back to, so recreate it.
+ *
+ * <p>With {@code shards_per_partition} set, the sink fails when it notices the new spec. By then it
+ * may have split one key's changes between two writers, which leaves stale rows even if every file
+ * uses the old spec. So recover the same way, but roll back to the last snapshot from before the
+ * spec change.
  *
  * <h2>Partitioning</h2>
  *

@@ -283,9 +283,12 @@ final class TableSetup implements Serializable {
               + dest.spec().specId()
               + ", now spec id "
               + currentSpecId
-              + ") while the CDC sink was running with shards_per_partition set. Cancel the "
-              + "pipeline, run rewrite_data_files on the table, then restart from the last "
-              + "committed change (snapshot summary key "
+              + ") while the CDC sink was running with shards_per_partition set, so the sink's "
+              + "later commits may have left stale rows behind. Cancel the pipeline and roll the "
+              + "table back to the last snapshot from before the change, which also undoes other "
+              + "writers' commits since then. Then run rewrite_data_files with rewrite-all, and "
+              + "restart from the sink's last committed change at or before that snapshot (summary "
+              + "key "
               + CommitToken.MAX_COMMITTED_SEQ_PREFIX
               + sinkId
               + ").");

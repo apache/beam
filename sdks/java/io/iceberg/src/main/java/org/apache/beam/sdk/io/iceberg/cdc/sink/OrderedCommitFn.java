@@ -378,9 +378,11 @@ class OrderedCommitFn extends DoFn<KV<String, WindowedCommit>, KV<String, Snapsh
         metrics.specMismatchedWindows.inc();
         LOG.warn(
             "CDC sink '{}' committed window-end {} ms for table '{}' with files from partition "
-                + "specs {} and {}, so some equality deletes may miss rows. Cancel the pipeline, "
-                + "run rewrite_data_files on the table, then restart from the last committed "
-                + "change (snapshot summary key {}).",
+                + "specs {} and {}, so some equality deletes may have missed their rows. To "
+                + "recover, cancel the pipeline and roll the table back to the last snapshot whose "
+                + "files all use the old spec, which also undoes other writers' commits since "
+                + "then. Then run rewrite_data_files with rewrite-all, and restart from the "
+                + "sink's last committed change at or before that snapshot (summary key {}).",
             sinkId,
             wc.getWindowEndMs(),
             dest,
