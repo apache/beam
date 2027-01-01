@@ -41,6 +41,16 @@ public final class NeverStateMachine extends TriggerStateMachine {
   }
 
   @Override
+  public boolean canElideFinishedBits() {
+    return true;
+  }
+
+  @Override
+  public boolean isOnceStyle() {
+    return true;
+  }
+
+  @Override
   public void prefetchOnElement(PrefetchContext c) {}
 
   @Override

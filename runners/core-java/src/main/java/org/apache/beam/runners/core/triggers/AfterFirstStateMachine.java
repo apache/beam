@@ -35,6 +35,11 @@ public class AfterFirstStateMachine extends TriggerStateMachine {
     checkArgument(subTriggers.size() > 1);
   }
 
+  @Override
+  public boolean isOnceStyle() {
+    return subTriggers().stream().allMatch(TriggerStateMachine::isOnceStyle);
+  }
+
   /** Returns an {@code AfterFirst} {@code Trigger} with the given subtriggers. */
   @SafeVarargs
   public static TriggerStateMachine of(TriggerStateMachine... triggers) {
