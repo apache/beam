@@ -273,6 +273,8 @@ class TrivialInferenceTest(unittest.TestCase):
                     optional_int,
                     typehints.Optional[int],
                     typing.Optional[np.int64],
+                    typehints.Union[int, np.int64],
+                    typehints.Union[int, optional_int],
                     np.bool_,
                     np.int8,
                     np.int16,
@@ -300,8 +302,11 @@ class TrivialInferenceTest(unittest.TestCase):
     options = PipelineOptions(['--update_compatibility_version=2.79.0'])
     with scoped_pipeline_options(options):
       self.assertReturnType(float, lambda a, b: a / b, [int, int])
-      self.assertReturnType(
-          optional_int, lambda a, b: a / b, [optional_int] * 2)
+      self.assertReturnType(int, lambda a, b: a / b, [bool, int])
+      for integer in (optional_int, np.int64):
+        self.assertReturnType(integer, lambda a, b: a / b, [integer, integer])
+        self.assertReturnType(
+            typehints.Any, lambda a, b: a * b, [float, integer])
 
   def testFloatWithInteger(self):
     for integer in (typing.Optional[int], np.int64):

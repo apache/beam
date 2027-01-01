@@ -194,7 +194,7 @@ _INTEGER_TYPES = (
 
 
 def _is_integer(operand):
-  """Whether operand is bool or an integer type, which may be Optional."""
+  """Whether operand is bool, an integer type, or a union of these and None."""
   if operand is int:
     return True
   options = get_pipeline_options()
@@ -202,8 +202,8 @@ def _is_integer(operand):
     # Infer the same types, and so the same coders, as before.
     return False
   operand = typehints.normalize(operand)
-  if typehints.is_nullable(operand):
-    operand = typehints.get_concrete_type_from_nullable(operand)
+  if isinstance(operand, typehints.UnionConstraint):
+    return all(t is type(None) or _is_integer(t) for t in operand.inner_types())
   return operand in _INTEGER_TYPES
 
 
