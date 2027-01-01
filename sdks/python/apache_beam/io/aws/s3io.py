@@ -619,6 +619,9 @@ class S3Uploader(Uploader):
       raise e
 
   def put(self, data):
+    # The stream writes its buffered data again when it is closed after an error.
+    if self.last_error is not None:
+      raise self.last_error  # pylint: disable=raising-bad-type
 
     MIN_WRITE_SIZE = 5 * 1024 * 1024
     MAX_WRITE_SIZE = 5 * 1024 * 1024 * 1024
@@ -646,23 +649,32 @@ class S3Uploader(Uploader):
     except messages.S3ClientError as e:
       self.last_error = e
       if e.code == 404:
-        raise IOError(errno.ENOENT, 'Not found: %s' % self._path)
+        self.last_error = IOError(errno.ENOENT, 'Not found: %s' % self._path)
+        raise self.last_error
       else:
         logging.error('HTTP error while requesting file %s: %s', self._path, 3)
         raise
+    except BaseException as e:  # For example KeyboardInterrupt.
+      self.last_error = e
+      raise
 
   def finish(self):
-    if len(self.buffer) > 0:
-      # writes with zero length or mid size files between
-      # MIN_WRITE_SIZE = 5 * 1024 * 1024
-      # MAX_WRITE_SIZE = 5 * 1024 * 1024 * 1024
-      # as we will reach this finish() with len(self.buffer) == 0
-      # which will fail
-      self._write_to_s3(self.buffer)
-
+    # After an error the stream stays open, so it may be closed again. Don't
+    # repeat the failed upload then.
     if self.last_error is not None:
       raise self.last_error  # pylint: disable=raising-bad-type
 
+    # The buffer is empty if put() has already uploaded all data, or if the file
+    # is empty. S3 can't complete an upload that has no parts, so an empty file
+    # needs one empty part.
+    if self.buffer or not self.parts:
+      self._write_to_s3(self.buffer)
+      self.buffer = b''
+
     request = messages.CompleteMultipartUploadRequest(
         self._bucket, self._name, self.upload_id, self.parts)
-    self._client.complete_multipart_upload(request)
+    try:
+      self._client.complete_multipart_upload(request)
+    except BaseException as e:
+      self.last_error = e
+      raise

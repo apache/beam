@@ -23,6 +23,7 @@ import os
 import random
 import time
 import unittest
+from unittest import mock
 
 from apache_beam.io.aws import s3io
 from apache_beam.io.aws.clients.s3 import fake_client
@@ -800,19 +801,57 @@ class TestS3IO(unittest.TestCase):
 
   def test_midsize_file(self):
     file_name = self.TEST_DATA_PATH + 'midsized'
-    file_size = 6 * 1024 * 1024
-    self._insert_random_file(self.aws.client, file_name, file_size)
+    contents = os.urandom(6 * 1024 * 1024)
+    with self.aws.open(file_name, 'w') as f:
+      f.write(contents)
+
     with self.aws.open(file_name, 'r') as f:
-      self.assertEqual(len(f.read()), file_size)
+      self.assertEqual(f.read(), contents)
+    # All data fits in one part. No empty part may follow it.
+    self.assertTrue(self.aws.checksum(file_name).endswith('-1"'))
+
+    # Clean up
     self.aws.delete(file_name)
 
   def test_zerosize_file(self):
     file_name = self.TEST_DATA_PATH + 'zerosized'
-    file_size = 0
-    self._insert_random_file(self.aws.client, file_name, file_size)
+    with self.aws.open(file_name, 'w'):
+      pass
+
+    self.assertEqual(self.aws.size(file_name), 0)
     with self.aws.open(file_name, 'r') as f:
-      self.assertEqual(len(f.read()), file_size)
+      self.assertEqual(f.read(), b'')
+
+    # Clean up
     self.aws.delete(file_name)
+
+  def test_failed_upload_is_not_repeated(self):
+    file_name = self.TEST_DATA_PATH + 'failed'
+    server_error = messages.S3ClientError('Error', 500)
+    not_found = messages.S3ClientError('Error', 404)
+    failures = (
+        ('upload_part', server_error, messages.S3ClientError),
+        ('upload_part', not_found, FileNotFoundError),
+        ('upload_part', KeyboardInterrupt(), KeyboardInterrupt),
+        ('complete_multipart_upload', server_error, messages.S3ClientError),
+        ('complete_multipart_upload', KeyboardInterrupt(), KeyboardInterrupt),
+    )
+    # The stream buffers small writes, and writes its buffer again on close.
+    writes = ((0, 0), (1024, 1), (6 * 1024 * 1024, 1), (64 * 1024, 96))
+    for method, error, expected_error in failures:
+      for size, count in writes:
+        with self.subTest(method=method, error=error, size=size, count=count):
+          with mock.patch.object(self.client, method,
+                                 side_effect=error) as failing_method:
+            f = self.aws.open(file_name, 'w')
+            with self.assertRaises(expected_error):
+              with f:
+                for _ in range(count):
+                  f.write(b'x' * size)
+            # The stream is still open, so this calls finish() again.
+            with self.assertRaises(expected_error):
+              f.close()
+            failing_method.assert_called_once()
 
 
 if __name__ == '__main__':

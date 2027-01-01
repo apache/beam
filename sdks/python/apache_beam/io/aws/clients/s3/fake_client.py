@@ -203,6 +203,10 @@ class FakeS3Client(object):
   def complete_multipart_upload(self, request):
     MIN_PART_SIZE = 5 * 2**10  # 5 KiB
 
+    # S3 can't complete an upload that has no parts
+    if not request.parts:
+      raise messages.S3ClientError('You must specify at least one part', 400)
+
     parts_received = self.multipart_uploads[request.upload_id]
 
     # Check that we got all the parts that they intended to send
