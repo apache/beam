@@ -32,6 +32,7 @@ import org.apache.beam.sdk.schemas.FieldAccessDescriptor;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.SchemaUtils;
 import org.apache.beam.sdk.schemas.utils.RowSelector;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers;
 import org.apache.beam.sdk.schemas.utils.SelectHelpers.RowSelectorContainer;
@@ -125,23 +126,47 @@ public class Select {
         .build();
   }
 
-  private static class SelectDoFn<T> extends DoFn<T, Row> {
-    RowSelector rowSelector;
+  private static <T> @Nullable SerializableFunction<T, Row> nonIdentityToRowFunction(
+      PCollection<T> input) {
+    SerializableFunction<T, Row> fn = input.getToRowFunction();
+    return SchemaUtils.isIdentityFunction(fn) ? null : fn;
+  }
 
-    // TODO: This should be the same as resolved so that Beam knows which fields
-    // are being accessed. Currently Beam only supports wildcard descriptors.
-    // Once https://github.com/apache/beam/issues/18903 is fixed, fix this.
-    @SuppressWarnings("unused")
-    @FieldAccess("selectFields")
-    final FieldAccessDescriptor fieldAccess = FieldAccessDescriptor.withAllFields();
+  /**
+   * Projects selected fields using {@code @Element T} plus explicit {@code toRowFunction} (rather
+   * than {@code @Element Row}) to avoid {@code DoFnSchemaInformation.ConversionFunction} full-row
+   * materialization overhead. {@code toRowFunction == null} iff {@code T} is already {@link Row}.
+   */
+  private static final class SelectDoFn<T> extends DoFn<T, Row> {
+    private final RowSelectorContainer rowSelectorContainer;
+    private final @Nullable SerializableFunction<T, Row> toRowFunction;
+    private transient @Nullable RowSelector rowSelector;
 
-    public SelectDoFn(FieldAccessDescriptor fieldAccessDescriptor, Schema inputSchema) {
-      this.rowSelector = new RowSelectorContainer(inputSchema, fieldAccessDescriptor, true);
+    SelectDoFn(
+        FieldAccessDescriptor fieldAccessDescriptor,
+        Schema inputSchema,
+        Schema outputSchema,
+        @Nullable SerializableFunction<T, Row> toRowFunction) {
+      this.rowSelectorContainer =
+          new RowSelectorContainer(inputSchema, fieldAccessDescriptor, outputSchema, true);
+      this.toRowFunction = toRowFunction;
+    }
+
+    @Setup
+    public void setup() {
+      this.rowSelector = rowSelectorContainer.getOrCreateSelector();
     }
 
     @ProcessElement
-    public void process(@FieldAccess("selectFields") @Element Row row, OutputReceiver<Row> r) {
-      r.output(rowSelector.select(row));
+    public void process(@Element T element, OutputReceiver<Row> r) {
+      RowSelector selector = this.rowSelector;
+      // Defensive lazy fallback if process() is invoked directly outside a runner @Setup lifecycle.
+      if (selector == null) {
+        selector = rowSelectorContainer.getOrCreateSelector();
+        this.rowSelector = selector;
+      }
+      Row row = toRowFunction != null ? toRowFunction.apply(element) : (Row) element;
+      r.output(selector.select(row));
     }
   }
 
@@ -191,8 +216,7 @@ public class Select {
       if (outputSchema == null) {
         outputSchema = SelectHelpers.getOutputSchema(inputSchema, resolved);
       } else {
-        inputSchema = uniquifyNames(inputSchema);
-        Schema inferredSchema = SelectHelpers.getOutputSchema(inputSchema, resolved);
+        Schema inferredSchema = SelectHelpers.getOutputSchema(uniquifyNames(inputSchema), resolved);
         Preconditions.checkArgument(
             outputSchema.typesEqual(inferredSchema),
             "Types not equal. provided output schema: "
@@ -202,8 +226,11 @@ public class Select {
                 + " from input type: "
                 + input.getSchema());
       }
+      @Nullable SerializableFunction<T, Row> toRowFunction = nonIdentityToRowFunction(input);
+      // Always emit a fresh PCollection (even for Select.fieldNames("*")) so callers can safely
+      // chain .setRowSchema(...)/.setCoder(...)/.setName(...) on the output.
       return input
-          .apply(ParDo.of(new SelectDoFn<>(resolved, inputSchema)))
+          .apply(ParDo.of(new SelectDoFn<>(resolved, inputSchema, outputSchema, toRowFunction)))
           .setRowSchema(outputSchema);
     }
   }
@@ -315,8 +342,12 @@ public class Select {
       } else {
         outputSchema = inferredOutputSchema;
       }
+      @Nullable SerializableFunction<T, Row> toRowFunction = nonIdentityToRowFunction(input);
       return input
-          .apply(ParDo.of(new SelectDoFn<>(fieldAccessDescriptor, inputSchema)))
+          .apply(
+              ParDo.of(
+                  new SelectDoFn<>(
+                      fieldAccessDescriptor, inputSchema, outputSchema, toRowFunction)))
           .setRowSchema(outputSchema);
     }
   }

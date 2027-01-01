@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.schemas.transforms;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
@@ -25,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
@@ -885,6 +887,67 @@ public class SelectTest {
             .build();
     PAssert.that(unnested).containsInAnyOrder(expectedUnnestedRow);
 
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testSelectAllOnRowPCollectionReturnsFreshUnfinalizedOutput() {
+    Schema schema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    Schema renamed = Schema.builder().addStringField("x").addInt32Field("y").build();
+    Row inputRow = Row.withSchema(schema).addValues("hello", 42).build();
+
+    PCollection<Row> input = pipeline.apply(Create.of(inputRow).withRowSchema(schema));
+    PCollection<Row> selected = input.apply("selectAll", Select.fieldNames("*"));
+    assertNotSame(input, selected);
+    // Downstream callers must be able to mutate metadata/schema on the returned PCollection.
+    selected.setName("renamedSelectAllOutput");
+    selected.setRowSchema(renamed);
+
+    PAssert.that(selected)
+        .containsInAnyOrder(Row.withSchema(renamed).addValues("hello", 42).build());
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testSelectWithOutputSchemaAndSyntheticFieldNameOverride() {
+    Schema inputSchema = Schema.builder().addStringField("a").addStringField("b").build();
+    Schema outSchema = Schema.builder().addStringField("x").addStringField("y").build();
+    UUID outUuid = UUID.randomUUID();
+    outSchema.setUUID(outUuid);
+    Row row = Row.withSchema(inputSchema).addValues("va", "vb").build();
+
+    // Regression test: withFieldNameAs(..., "_f1") must not collide with uniquifyNames().
+    PCollection<Row> selected =
+        pipeline
+            .apply(Create.of(row).withRowSchema(inputSchema))
+            .apply(
+                Select.<Row>fieldNames("b")
+                    .withFieldNameAs("a", "_f1")
+                    .withOutputSchema(outSchema));
+
+    assertEquals(outSchema, selected.getSchema());
+    assertEquals(outUuid, selected.getSchema().getUUID());
+    PAssert.that(selected)
+        .containsInAnyOrder(Row.withSchema(outSchema).addValues("vb", "va").build());
+    pipeline.run();
+  }
+
+  @Test
+  @Category(NeedsRunner.class)
+  public void testSelectExplicitAllFieldsAndFlattenedFlatRow() {
+    Schema schema = Schema.builder().addStringField("a").addInt32Field("b").build();
+    Row row = Row.withSchema(schema).addValues("v", 9).build();
+    PCollection<Row> input = pipeline.apply(Create.of(row).withRowSchema(schema));
+
+    PCollection<Row> explicit = input.apply("explicitAll", Select.fieldNames("a", "b"));
+    PCollection<Row> flattened = input.apply("flatAll", Select.flattenedSchema());
+
+    PAssert.that(explicit)
+        .containsInAnyOrder(Row.withSchema(explicit.getSchema()).addValues("v", 9).build());
+    PAssert.that(flattened)
+        .containsInAnyOrder(Row.withSchema(flattened.getSchema()).addValues("v", 9).build());
     pipeline.run();
   }
 }
