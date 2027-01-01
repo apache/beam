@@ -24,6 +24,7 @@ import unittest
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
+from unittest import mock
 
 from parameterized import parameterized_class
 
@@ -207,6 +208,64 @@ class AsyncTest(unittest.TestCase):
     self.check_output(result, [msg])
     self.assertTrue(dofn.getProcessed() == 1)
     self.assertEqual(fake_bag_state.items, [])
+
+  def test_timer_does_not_modify_global_random_state(self):
+    async_dofn = async_lib.AsyncWrapper(
+        BasicDofn(), use_asyncio=self.use_asyncio)
+    async_dofn.setup()
+    fake_timer = FakeTimer(0)
+    random_state = random.getstate()
+
+    async_dofn.process(('key1', 1),
+                       to_process=FakeBagState([]),
+                       timer=fake_timer)
+    self.assertNotEqual(fake_timer.time, 0)
+    self.assertEqual(random.getstate(), random_state)
+
+    # An item missing from local state is rescheduled, which sets the timer
+    # again.
+    fake_timer.set(0)
+    async_dofn.commit_finished_items(FakeBagState([('key2', 2)]), fake_timer)
+    self.assertNotEqual(fake_timer.time, 0)
+    self.assertEqual(random.getstate(), random_state)
+
+  def test_structured_key(self):
+    async_dofn = async_lib.AsyncWrapper(
+        BasicDofn(), use_asyncio=self.use_asyncio)
+    async_dofn.setup()
+    fake_bag_state = FakeBagState([])
+    fake_timer = FakeTimer(0)
+    msg = (('tenant', 1), 'value')
+
+    self.assertEqual(
+        async_dofn.process(msg, to_process=fake_bag_state, timer=fake_timer),
+        [])
+    self.assertNotEqual(fake_timer.time, 0)
+    self.wait_for_empty(async_dofn)
+    self.check_output(
+        async_dofn.commit_finished_items(fake_bag_state, fake_timer), [msg])
+    self.assertEqual(fake_bag_state.items, [])
+
+  def test_timer_offset_is_stable_per_key(self):
+    async_dofn = async_lib.AsyncWrapper(
+        BasicDofn(), callback_frequency=10, use_asyncio=self.use_asyncio)
+    key_coder = async_dofn.TO_PROCESS.coder.key_coder()
+    keys = ['key1', 'key2', b'key', 7, 1.5, float('nan'), None, ('a', 1)]
+    fire_times = []
+    for key in keys:
+      with mock.patch.object(async_lib, 'time', return_value=1000):
+        fire_time = async_dofn.next_time_to_fire(key)
+      # Later in the same period, and after the key has been read from state.
+      with mock.patch.object(async_lib, 'time', return_value=1009):
+        self.assertEqual(
+            async_dofn.next_time_to_fire(
+                key_coder.decode(key_coder.encode(key))),
+            fire_time)
+      self.assertGreaterEqual(fire_time, 1010)
+      self.assertLess(fire_time, 1020)
+      fire_times.append(fire_time)
+    # Keys may share an offset, but they should not all fire together.
+    self.assertGreater(len(set(fire_times)), 1)
 
   def test_multi_key(self):
     # Send in two messages with different keys.
