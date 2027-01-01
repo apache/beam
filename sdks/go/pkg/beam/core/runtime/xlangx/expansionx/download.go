@@ -43,7 +43,11 @@ type jarGetter struct {
 	jarCache   string
 }
 
-var defaultJarGetter = newJarGetter()
+var (
+	defaultJarGetter = newJarGetter()
+	userHomeDir      = os.UserHomeDir
+	currentUser      = user.Current
+)
 
 const (
 	apacheRepository = url("https://repo.maven.apache.org/maven2")
@@ -53,9 +57,36 @@ const (
 )
 
 func newJarGetter() *jarGetter {
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
-	return &jarGetter{repository: apacheRepository, groupID: beamGroupID, jarCache: cacheDir}
+	return &jarGetter{repository: apacheRepository, groupID: beamGroupID}
+}
+
+func defaultJarCacheDir() (string, error) {
+	homeDir, homeErr := userHomeDir()
+	if homeErr != nil || homeDir == "" {
+		usr, userErr := currentUser()
+		if userErr != nil || usr == nil || usr.HomeDir == "" {
+			if userErr == nil {
+				userErr = errors.New("current user has empty home directory")
+			}
+			if homeErr != nil {
+				return "", fmt.Errorf("unable to determine user home directory: %w; %w", homeErr, userErr)
+			}
+			return "", fmt.Errorf("unable to determine user home directory: %w", userErr)
+		}
+		homeDir = usr.HomeDir
+	}
+	dir, err := filepath.Abs(filepath.Join(homeDir, jarCache[2:]))
+	if err != nil {
+		return "", fmt.Errorf("unable to resolve jar cache directory: %w", err)
+	}
+	return dir, nil
+}
+
+func (j *jarGetter) getCacheDir() (string, error) {
+	if j.jarCache != "" {
+		return j.jarCache, nil
+	}
+	return defaultJarCacheDir()
 }
 
 // GetDefaultRepositoryURL returns the current target URL for the defaultJarGetter,
@@ -99,8 +130,10 @@ func expandJar(jar string) string {
 
 func getLocalJar(url string) (string, error) {
 	jarName := path.Base(url)
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
+	cacheDir, err := defaultJarCacheDir()
+	if err != nil {
+		return "", err
+	}
 	jarPath := filepath.Join(cacheDir, jarName)
 
 	if jarExists(jarPath) {
@@ -160,6 +193,7 @@ func extractJar(source, dest string) error {
 	if err != nil {
 		return fmt.Errorf("error opening jar for extractJar(%s,%s): %w", source, dest, err)
 	}
+	defer reader.Close()
 
 	if err := os.MkdirAll(dest, 0700); err != nil {
 		return fmt.Errorf("error creating directory %s in extractJar(%s,%s): %w", dest, source, dest, err)
@@ -257,9 +291,11 @@ func packJar(source, dest string) error {
 
 // MakeJar fetches additional classpath JARs and adds it to the classpath of
 // main JAR file and compiles a fresh JAR.
-func MakeJar(mainJar string, classpath string) (string, error) {
-	usr, _ := user.Current()
-	cacheDir := filepath.Join(usr.HomeDir, jarCache[2:])
+func MakeJar(mainJar string, classpath string) (jarPath string, err error) {
+	cacheDir, err := defaultJarCacheDir()
+	if err != nil {
+		return "", err
+	}
 
 	// fetch jars required in classpath
 	classpaths := strings.Split(classpath, " ")
@@ -311,14 +347,21 @@ func MakeJar(mainJar string, classpath string) (string, error) {
 	if err = os.Chdir(tmpDir); err != nil {
 		return "", fmt.Errorf("can't change to temp directory %s for creating JAR: %w", tmpDir, err)
 	}
+	defer func() {
+		if chdirErr := os.Chdir(path); chdirErr != nil {
+			restoreErr := fmt.Errorf("can't change to old working directory %s: %w", path, chdirErr)
+			if err == nil {
+				jarPath = ""
+				err = restoreErr
+			} else {
+				err = fmt.Errorf("%w; %w", err, restoreErr)
+			}
+		}
+	}()
 
 	tmpJar := filepath.Join(cacheDir, "tmp.jar")
-	if err = packJar(".", tmpJar); err != nil {
-		return "", fmt.Errorf("error in packJar(): %w", err)
-	}
-
-	if err = os.Chdir(path); err != nil {
-		return "", fmt.Errorf("can't change to old working directory %s: %w", path, err)
+	if packErr := packJar(".", tmpJar); packErr != nil {
+		return "", fmt.Errorf("error in packJar(): %w", packErr)
 	}
 
 	return tmpJar, nil
@@ -347,12 +390,17 @@ func (j *jarGetter) getJar(gradleTarget, version string) (string, error) {
 	strippedTarget := dropEndOfGradleTarget(gradleTarget)
 	fullURL, jarName := j.getURLForBeamJar(strippedTarget, version)
 
-	err := os.MkdirAll(j.jarCache, 0700)
+	cacheDir, err := j.getCacheDir()
 	if err != nil {
 		return "", err
 	}
 
-	jarPath := filepath.Join(j.jarCache, jarName)
+	err = os.MkdirAll(cacheDir, 0700)
+	if err != nil {
+		return "", err
+	}
+
+	jarPath := filepath.Join(cacheDir, jarName)
 
 	if jarExists(jarPath) {
 		return jarPath, nil
