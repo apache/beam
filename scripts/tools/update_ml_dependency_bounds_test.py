@@ -55,7 +55,7 @@ extras = {
     'ml_cpu': [
         'tensorflow>=2.12.0',
         'torch==2.8.0+cpu',
-        'transformers>=4.28.0,<4.56.0',
+        'transformers>=4.41.0,!=4.56.*,<5.21.0',
     ],
     'onnx': [
         'onnx>=1.16.0,<2',
@@ -214,6 +214,17 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
         "'transformers>=4.41.0,!=4.56.*,<5.24.0'",
         self.read('sdks/python/setup.py'))
 
+  def test_transformers_ml_cpu_updates_without_touching_torch(self):
+    self.run_updates(['setup_transformers_ml_cpu'],
+                     {'transformers': ['5.23.1']})
+    setup_py = self.read('sdks/python/setup.py')
+    self.assertIn(
+        "'ml_cpu': [\n"
+        "        'tensorflow>=2.12.0',\n"
+        "        'torch==2.8.0+cpu',\n"
+        "        'transformers>=4.41.0,!=4.56.*,<5.24.0',",
+        setup_py)
+
   def test_transformers_base_core_holds_across_major(self):
     report = self.run_updates(['setup_transformers_ml_base_core'],
                               {'transformers': ['4.57.0', '5.23.1']})
@@ -227,9 +238,8 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
   def test_transformers_extra_holds_across_major_by_default(self):
     report = self.run_updates(['setup_transformers_extra'],
                               {'transformers': ['5.23.1', '6.0.0']})
-    self.assertIn(
-        "'transformers>=4.41.0,!=4.56.*,<5.21.0'",
-        self.read('sdks/python/setup.py'))
+    self.assertEqual(self.read('sdks/python/setup.py'), SETUP_PY)
+    self.assertEqual(report.changes, [])
     self.assertEqual([h.site for h in report.holds],
                      ['setup_transformers_extra'])
     self.assertIn('crosses major', report.holds[0].reason)
@@ -388,6 +398,7 @@ class UpdateMlDependencyBoundsTest(unittest.TestCase):
         'tox_tf_keras_high',
         'setup_transformers_ml_base_core',
         'setup_transformers_extra',
+        'setup_transformers_ml_cpu',
         'tox_transformers_latest',
         'setup_tokenizers_cap',
         'setup_tokenizers_range',
