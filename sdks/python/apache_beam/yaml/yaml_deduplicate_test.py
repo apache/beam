@@ -29,6 +29,7 @@ from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.transforms import window
+from apache_beam.typehints import schemas
 from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.typehints.schemas import ParameterizedTimestamp
 from apache_beam.typehints.schemas import named_fields_from_element_type
@@ -227,7 +228,7 @@ class YamlDeduplicateTest(unittest.TestCase):
           self._kept_timestamps_after_watermark_advances(p, 'processing_time'),
           equal_to([0]))
 
-  def _assert_num_kept(self, elements, element_type, key, expected):
+  def _assert_kept(self, elements, element_type, key, expected):
     with beam.Pipeline(options=_options()) as p:
       result = (
           p
@@ -239,33 +240,92 @@ class YamlDeduplicateTest(unittest.TestCase):
                 keys: {key}
                 duration: 10m
               '''))
-      assert_that(
-          result | beam.combiners.Count.Globally(), equal_to([expected]))
+      assert_that(result, equal_to(expected))
+
+  def _named_tuple_for(self, field):
+    schema = schema_pb2.Schema(
+        id=f'yaml_deduplicate_test_{self._testMethodName}', fields=[field])
+    self.addCleanup(schemas.SCHEMA_REGISTRY.by_id.pop, schema.id, None)
+    return named_tuple_from_schema(schema)
 
   def test_nanosecond_timestamp_key(self):
-    row_type = named_tuple_from_schema(
-        schema_pb2.Schema(
-            id='yaml_deduplicate_test_nanos',
-            fields=[schema_field('key', ParameterizedTimestamp(9))]))
-    first, second = (Timestamp(1, n, precision=9) for n in (1, 2))
-    rows = [row_type(first), row_type(first), row_type(second)]
-    self._assert_num_kept(rows, row_type, 'key', 2)
+    row_type = self._named_tuple_for(
+        schema_field('key', ParameterizedTimestamp(9)))
+    first, second = (row_type(Timestamp(1, n, precision=9)) for n in (1, 2))
+    self._assert_kept([first, first, second], row_type, 'key', [first, second])
 
   def test_key_named_self(self):
-    row_type = named_tuple_from_schema(
-        schema_pb2.Schema(
-            id='yaml_deduplicate_test_self', fields=[schema_field('self',
-                                                                  str)]))
-    rows = [row_type('a'), row_type('a'), row_type('b')]
-    self._assert_num_kept(rows, row_type, 'self', 2)
+    row_type = self._named_tuple_for(schema_field('self', str))
+    first, second = row_type('a'), row_type('b')
+    self._assert_kept([first, first, second], row_type, 'self', [first, second])
 
   def test_map_key(self):
-    keys = [dict(a=1, b=2), dict(b=2, a=1), dict(a=1)]
-    self._assert_num_kept([MapKeyRow(k) for k in keys], MapKeyRow, 'key', 2)
+    rows = [MapKeyRow(k) for k in (dict(a=1, b=2), dict(b=2, a=1), dict(a=1))]
+    self._assert_kept(rows, MapKeyRow, 'key', rows[1:])
 
   def test_untyped_key(self):
-    keys = ['a', 'a', dict(a=1, b=2), dict(b=2, a=1)]
-    self._assert_num_kept([AnyKeyRow(k) for k in keys], AnyKeyRow, 'key', 2)
+    rows = [AnyKeyRow(k) for k in ('a', 'a', dict(a=1, b=2), dict(b=2, a=1))]
+    self._assert_kept(rows, AnyKeyRow, 'key', rows[1:3])
+
+  def test_rows_in_untyped_key(self):
+    # The first input has rows of a known type, which the others don't.
+    with beam.Pipeline(options=_options()) as p:
+      result = p | YamlTransform(
+          '''
+          type: composite
+          transforms:
+            - type: Create
+              name: Rows
+              config:
+                elements:
+                  - key: {a: 1}
+                  - key: {a: 1}
+            - type: Create
+              name: Mixed
+              config:
+                elements:
+                  - key: {a: 1}
+                  - key: {a: 1, b: null}
+                  - key: 2
+            - type: Create
+              name: Nested
+              config:
+                elements:
+                  - key: [{a: 1}, 2]
+                  - key: [{a: 1}, 2]
+            - type: Flatten
+              input: [Rows, Mixed, Nested]
+            - type: Deduplicate
+              input: Flatten
+              config:
+                keys: key
+                duration: 10m
+          output: Deduplicate
+          ''')
+      assert_that(result | beam.combiners.Count.Globally(), equal_to([4]))
+
+  def test_rows_in_partly_untyped_key(self):
+    # These keys have a known type that is untyped further down.
+    for key, other in (('[{a: 1}, 2]', '[{a: 1}, 3]'),
+                       ('{x: {a: 1}}', '{x: 2}')):
+      with self.subTest(key=key):
+        with beam.Pipeline(options=_options()) as p:
+          result = p | YamlTransform(
+              f'''
+              type: chain
+              transforms:
+                - type: Create
+                  config:
+                    elements:
+                      - key: {key}
+                      - key: {key}
+                      - key: {other}
+                - type: Deduplicate
+                  config:
+                    keys: key
+                    duration: 10m
+              ''')
+          assert_that(result | beam.combiners.Count.Globally(), equal_to([2]))
 
   def test_counters(self):
     p = beam.Pipeline(options=_options())
@@ -330,7 +390,17 @@ class YamlDeduplicateTest(unittest.TestCase):
           YamlProviders.Deduplicate(keys=keys, duration='10m')
 
   def test_invalid_duration(self):
-    for duration in ('10x', 's', 0, '-5s', '1e309s', '1e-7s', '0.0004ms'):
+    for duration in ('10x',
+                     's',
+                     '1.2.3s',
+                     'abc10s',
+                     '10\n20s',
+                     0,
+                     '-5s',
+                     '1e18s',
+                     '1e309s',
+                     '1e-7s',
+                     '0.0004ms'):
       with self.subTest(duration=duration):
         with self.assertRaisesRegex(ValueError, 'Deduplicate duration'):
           YamlProviders.Deduplicate(keys='tenant', duration=duration)

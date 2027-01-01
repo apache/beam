@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import urllib.parse
 import warnings
 from collections.abc import Callable
@@ -64,6 +65,7 @@ from apache_beam.typehints.schemas import named_tuple_to_schema
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import python_callable
 from apache_beam.utils import subprocess_server
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import Duration
 from apache_beam.version import __version__ as beam_version
 from apache_beam.yaml import json_utils
@@ -782,6 +784,45 @@ def to_dict(value):
     return value
 
 
+def _rows_to_dicts(value):
+  """Recursively converts rows to dicts, keeping fields with None values."""
+  if hasattr(value, '_asdict'):
+    value = value._asdict()
+  if isinstance(value, Mapping):
+    return {k: _rows_to_dicts(v) for k, v in value.items()}
+  elif isinstance(value, (list, tuple)):
+    return [_rows_to_dicts(v) for v in value]
+  else:
+    return value
+
+
+def _untyped_rows_to_dicts(value, field_type):
+  """Converts rows to dicts wherever field_type leaves their type unknown.
+
+  The deterministic coder for untyped values does not support beam.Row, and
+  equal rows are not always instances of the same class there.
+  """
+  if value is None:
+    return None
+  type_info = field_type.WhichOneof('type_info')
+  if type_info == 'logical_type':
+    if field_type.logical_type.urn == schemas.PYTHON_ANY_URN:
+      return _rows_to_dicts(value)
+  elif type_info in ('array_type', 'iterable_type'):
+    element_type = getattr(field_type, type_info).element_type
+    return [_untyped_rows_to_dicts(v, element_type) for v in value]
+  elif type_info == 'map_type':
+    value_type = field_type.map_type.value_type
+    return {k: _untyped_rows_to_dicts(v, value_type) for k, v in value.items()}
+  elif type_info == 'row_type':
+    return types.SimpleNamespace(
+        **{
+            f.name: _untyped_rows_to_dicts(getattr(value, f.name), f.type)
+            for f in field_type.row_type.schema.fields
+        })
+  return value
+
+
 class _KeyByEncodedFields(beam.DoFn):
   """Keys each row by the deterministic encoding of the fields in key_schema.
 
@@ -797,7 +838,11 @@ class _KeyByEncodedFields(beam.DoFn):
     self._key_coder = self._key_coder.as_deterministic_coder('Deduplicate')
 
   def process(self, row):
-    yield self._key_coder.encode(row), row
+    key = _untyped_rows_to_dicts(
+        row,
+        schema_pb2.FieldType(
+            row_type=schema_pb2.RowType(schema=self._key_coder.schema)))
+    yield self._key_coder.encode(key), row
 
 
 def _unify_element_with_schema(element, target_schema):
@@ -1184,7 +1229,8 @@ class YamlProviders:
       time_units = {
           'ms': 0.001, 's': 1, 'm': 60, 'h': 60 * 60, 'd': 60 * 60 * 24
       }
-      value, suffix = re.match(r'^(.*?)([^\d]*)$', str(value)).groups()
+      value, suffix = re.match(
+          r'^(.*?)([^\d]*)$', str(value), flags=re.DOTALL).groups()
       # Default to seconds if time unit suffix is not defined
       if not suffix:
         suffix = 's'
@@ -1197,7 +1243,12 @@ class YamlProviders:
         raise ValueError(
             f"Invalid {context} {name} time unit '{suffix}'. "
             f"Valid time units are {', '.join(map(repr, time_units))}.")
-      return float(value) * time_units[suffix]
+      try:
+        return float(value) * time_units[suffix]
+      except ValueError:
+        raise ValueError(
+            f"Invalid {context} {name} value '{value}'. "
+            "Must provide numeric value.") from None
 
     @staticmethod
     def _parse_window_spec(spec):
@@ -1320,6 +1371,10 @@ class YamlProviders:
     there `event_time` drops all duplicates in a window, however far apart
     their timestamps are.
 
+    Key fields whose type is not known may hold strings, numbers, booleans,
+    dates, lists, mappings and rows. Other values in such fields, e.g. decimals
+    or timestamps, may raise an error.
+
     The number of kept and dropped records are reported in the
     `deduplicate_kept` and `deduplicate_dropped` counters.
 
@@ -1348,11 +1403,13 @@ class YamlProviders:
       self._keys = list(dict.fromkeys(keys))
       seconds = YamlProviders.WindowInto._parse_duration(
           duration, 'duration', 'Deduplicate')
-      # A positive duration can still round down to zero microseconds.
-      if not math.isfinite(seconds) or Duration.of(seconds).micros <= 0:
+      # Timers can't be set past the maximum timestamp, and a positive duration
+      # can still round down to zero microseconds.
+      if (not math.isfinite(seconds) or
+          not 0 < Duration.of(seconds).micros <= MAX_TIMESTAMP.micros):
         raise ValueError(
-            'Deduplicate duration must be finite and at least 1 microsecond, '
-            f'got {duration!r}.')
+            'Deduplicate duration must be at least 1 microsecond and at most '
+            f'{MAX_TIMESTAMP.micros // 10**6}s, got {duration!r}.')
       if time_domain is None or time_domain == 'processing_time':
         self._durations = {'processing_time_duration': seconds}
       elif time_domain == 'event_time':
