@@ -676,6 +676,50 @@ class SchemaTransformPayloadBuilderTest(unittest.TestCase):
     self.assertEqual('{"foo": "bar"}', config.str_field)
     self.assertEqual('[1, 2, "baz"]', config.list_field)
 
+  def test_explicit_schema_transform_payload_builder_bytes_fields(self):
+    key_range_schema = schema_pb2.Schema(
+        fields=[
+            schema_pb2.Field(
+                name='start_key',
+                type=schema_pb2.FieldType(
+                    atomic_type=schema_pb2.BYTES, nullable=True)),
+            schema_pb2.Field(
+                name='end_key',
+                type=schema_pb2.FieldType(
+                    atomic_type=schema_pb2.BYTES, nullable=True)),
+        ])
+    schema = schema_pb2.Schema(
+        fields=[
+            schema_pb2.Field(
+                name='key_ranges',
+                type=schema_pb2.FieldType(
+                    array_type=schema_pb2.ArrayType(
+                        element_type=schema_pb2.FieldType(
+                            row_type=schema_pb2.RowType(
+                                schema=key_range_schema))),
+                    nullable=True)),
+        ])
+
+    payload_builder = ExplicitSchemaTransformPayloadBuilder(
+        identifier='dummy_id',
+        schema_proto=schema,
+        key_ranges=[
+            {
+                'start_key': b'\x00\x80\xff', 'end_key': b'\xff\xfe'
+            },
+            {
+                'start_key': 'row-a', 'end_key': 'row-z'
+            },
+        ])
+    payload = payload_builder.build()
+    config = RowCoder(payload.configuration_schema).decode(
+        payload.configuration_row)
+
+    self.assertEqual(config.key_ranges[0].start_key, b'\x00\x80\xff')
+    self.assertEqual(config.key_ranges[0].end_key, b'\xff\xfe')
+    self.assertEqual(config.key_ranges[1].start_key, b'row-a')
+    self.assertEqual(config.key_ranges[1].end_key, b'row-z')
+
 
 class SchemaAwareExternalTransformTest(unittest.TestCase):
   class MockDiscoveryService:

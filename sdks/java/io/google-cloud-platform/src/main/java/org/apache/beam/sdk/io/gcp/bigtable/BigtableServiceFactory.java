@@ -216,6 +216,17 @@ class BigtableServiceFactory implements Serializable {
     }
   }
 
+  @VisibleForTesting
+  static void closeAll() {
+    synchronized (lock) {
+      for (BigtableServiceEntry entry : entries.values()) {
+        entry.getService().close();
+      }
+      entries.clear();
+      refCounts.clear();
+    }
+  }
+
   synchronized ConfigId newId() {
     return ConfigId.create();
   }

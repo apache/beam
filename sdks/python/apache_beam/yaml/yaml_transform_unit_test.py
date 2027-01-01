@@ -1128,6 +1128,38 @@ class ExpandPipelineTest(unittest.TestCase):
       with self.assertRaises(jsonschema.ValidationError):
         expand_pipeline(p, spec, validate_schema='generic')
 
+  def test_expand_pipeline_with_binary_bytes_config(self):
+    spec = '''
+      pipeline:
+        type: chain
+        transforms:
+          - type: BinaryConfigTransform
+            config:
+              key_ranges:
+                - start_key: !!binary AID/
+                  end_key: !!binary //4=
+    '''
+    captured = {}
+
+    def binary_transform(key_ranges):
+      captured['key_ranges'] = key_ranges
+      return beam.Create([])
+
+    with new_pipeline() as p:
+      expand_pipeline(
+          p,
+          spec,
+          providers=[
+              yaml_provider.InlineProvider(
+                  {'BinaryConfigTransform': binary_transform},
+                  no_input_transforms=['BinaryConfigTransform'])
+          ],
+          validate_schema=None)
+    self.assertEqual(
+        captured['key_ranges'], [{
+            'start_key': b'\x00\x80\xff', 'end_key': b'\xff\xfe'
+        }])
+
 
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
