@@ -134,21 +134,28 @@ func Execute(ctx context.Context, raw *pipepb.Pipeline, opts *JobOptions, worker
 	}
 	log.Infof(ctx, "Logs: https://console.cloud.google.com/logs/viewer?project=%v&resource=dataflow_step%%2Fjob_id%%2F%v", opts.Project, upd.Id)
 
-	presult.jobID = upd.Id
-
 	if async {
+		presult.jobID = upd.Id
 		return presult, nil
 	}
 
-	// (4) Wait for completion.
-	err = WaitForCompletion(ctx, client, opts.Project, opts.Region, upd.Id)
+	// (4) Wait for completion and fetch final metrics.
+	return waitForJobResult(ctx, client, raw, opts.Project, opts.Region, upd.Id)
+}
 
-	res, presultErr := newDataflowPipelineResult(ctx, client, raw, opts.Project, opts.Region, upd.Id)
+func waitForJobResult(ctx context.Context, client *df.Service, raw *pipepb.Pipeline, project, region, jobID string) (*dataflowPipelineResult, error) {
+	err := WaitForCompletion(ctx, client, project, region, jobID)
+	// A polling error leaves the job state unknown. Only terminal jobs have final metrics.
+	if _, failed := err.(*jobFailedError); err != nil && !failed {
+		return &dataflowPipelineResult{jobID: jobID}, err
+	}
+
+	res, presultErr := newDataflowPipelineResult(ctx, client, raw, project, region, jobID)
 	if presultErr != nil {
 		if err != nil {
-			return presult, errors.Wrap(err, presultErr.Error())
+			return res, errors.Wrap(err, presultErr.Error())
 		}
-		return presult, presultErr
+		return res, presultErr
 	}
 	return res, err
 }

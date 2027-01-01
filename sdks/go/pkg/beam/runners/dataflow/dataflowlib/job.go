@@ -17,11 +17,14 @@ package dataflowlib
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/core/runtime/graphx"
@@ -29,7 +32,10 @@ import (
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/log"
 	pipepb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/pipeline_v1"
 	"github.com/apache/beam/sdks/v2/go/pkg/beam/util/gcpx"
+	"github.com/avast/retry-go/v4"
+	"golang.org/x/oauth2"
 	df "google.golang.org/api/dataflow/v1b3"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	"google.golang.org/protobuf/proto"
 
@@ -276,10 +282,53 @@ func Submit(ctx context.Context, client *df.Service, project, region string, job
 // WaitForCompletion monitors the given job until completion. It logs any messages
 // and state changes received.
 func WaitForCompletion(ctx context.Context, client *df.Service, project, region, jobID string) error {
+	return waitForCompletion(ctx, client, project, region, jobID, time.After)
+}
+
+// Use the same clock for retry backoff and the interval between status polls.
+type pollTimer func(time.Duration) <-chan time.Time
+
+func (after pollTimer) After(d time.Duration) <-chan time.Time { return after(d) }
+
+func retryPollError(err error) bool {
+	var apiErr *googleapi.Error
+	var oauthErr *oauth2.RetrieveError
+	var authErr *auth.Error
+	var status int
+	switch {
+	case stderrors.As(err, &apiErr):
+		status = apiErr.Code
+	case stderrors.As(err, &oauthErr):
+		if oauthErr.Response == nil {
+			return false
+		}
+		status = oauthErr.Response.StatusCode
+	case stderrors.As(err, &authErr):
+		if authErr.Response == nil {
+			return false
+		}
+		status = authErr.Response.StatusCode
+	default:
+		// Transport failures can occur before a response is available.
+		return !stderrors.Is(err, context.Canceled)
+	}
+	return status == http.StatusTooManyRequests || (status >= 500 && status < 600)
+}
+
+func waitForCompletion(ctx context.Context, client *df.Service, project, region, jobID string, after pollTimer) error {
+	const attempts = 5
 	for {
-		j, err := client.Projects.Locations.Jobs.Get(project, region, jobID).Do()
+		j, err := retry.DoWithData(func() (*df.Job, error) {
+			return client.Projects.Locations.Jobs.Get(project, region, jobID).Context(ctx).Do()
+		}, retry.Attempts(attempts), retry.Delay(time.Second), retry.WithTimer(after),
+			retry.Context(ctx), retry.LastErrorOnly(true), retry.RetryIf(retryPollError),
+			retry.OnRetry(func(n uint, err error) {
+				if n+1 < attempts && ctx.Err() == nil {
+					log.Warnf(ctx, "Status request for job %s failed: %v, retrying (attempt %d of %d)", jobID, err, n+2, attempts)
+				}
+			}))
 		if err != nil {
-			return errors.Wrap(err, "failed to get job")
+			return errors.Wrapf(err, "failed to poll job %s; the job may still be running", jobID)
 		}
 
 		terminal, msg, err := currentStateMessage(j.CurrentState, jobID)
@@ -291,8 +340,21 @@ func WaitForCompletion(ctx context.Context, client *df.Service, project, region,
 			return nil
 		}
 
-		time.Sleep(30 * time.Second)
+		select {
+		case <-ctx.Done():
+			return errors.Wrapf(ctx.Err(), "failed to poll job %s; the job may still be running", jobID)
+		case <-after(30 * time.Second):
+		}
 	}
+}
+
+// jobFailedError means the job reached a terminal state and has final metrics.
+type jobFailedError struct {
+	jobID string
+}
+
+func (e *jobFailedError) Error() string {
+	return fmt.Sprintf("Job %s failed", e.jobID)
 }
 
 // currentStateMessage indicates if the state is terminal, and provides a message to log, or an error.
@@ -314,7 +376,7 @@ func currentStateMessage(currentState, jobID string) (bool, string, error) {
 		}
 		return true, fmt.Sprintf("Job %v %v", jobID, state), nil
 	case "JOB_STATE_FAILED":
-		return true, "", errors.Errorf("Job %s failed", jobID)
+		return true, "", &jobFailedError{jobID: jobID}
 	case "JOB_STATE_RUNNING":
 		return false, "Job still running ...", nil
 	default:
@@ -384,7 +446,7 @@ func GetRunningJobByName(client *df.Service, project, region string, name string
 // GetMetrics returns a collection of metrics describing the progress of a
 // job by making a call to Cloud Monitoring service.
 func GetMetrics(ctx context.Context, client *df.Service, project, region, jobID string) (*df.JobMetrics, error) {
-	return client.Projects.Locations.Jobs.GetMetrics(project, region, jobID).Do()
+	return client.Projects.Locations.Jobs.GetMetrics(project, region, jobID).Context(ctx).Do()
 }
 
 // dataflowOptions provides Dataflow with non Go-specific pipeline options in

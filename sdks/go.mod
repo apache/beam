@@ -25,6 +25,7 @@ go 1.26.0
 toolchain go1.26.10
 
 require (
+	cloud.google.com/go/auth v0.24.7
 	cloud.google.com/go/bigquery v1.87.0
 	cloud.google.com/go/bigtable v1.60.1
 	cloud.google.com/go/datastore v1.29.0
@@ -80,7 +81,6 @@ require (
 
 require (
 	cel.dev/expr v0.25.3 // indirect
-	cloud.google.com/go/auth v0.24.7 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/monitoring v1.32.1 // indirect
 	cloud.google.com/go/pubsub/v2 v2.10.0
