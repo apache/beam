@@ -887,7 +887,7 @@ class AfterAny(_ParallelTriggerFn):
   def on_fire(self, watermark, window, context):
     for ix, trigger in enumerate(self.triggers):
       nested_context = self._sub_context(context, ix)
-      if trigger.should_fire(TimeDomain.WATERMARK,
+      if trigger.should_fire(self._time_domain,
                              watermark,
                              window,
                              nested_context):
@@ -908,7 +908,7 @@ class AfterAll(_ParallelTriggerFn):
   def on_fire(self, watermark, window, context):
     for ix, trigger in enumerate(self.triggers):
       nested_context = self._sub_context(context, ix)
-      if trigger.should_fire(TimeDomain.WATERMARK,
+      if trigger.should_fire(self._time_domain,
                              watermark,
                              window,
                              nested_context):
@@ -1020,7 +1020,7 @@ class OrFinally(_ParallelTriggerFn):
     finished = []
     for ix, trigger in enumerate(self.triggers):
       nested_context = self._sub_context(context, ix)
-      if trigger.should_fire(TimeDomain.WATERMARK,
+      if trigger.should_fire(self._time_domain,
                              watermark,
                              window,
                              nested_context):
