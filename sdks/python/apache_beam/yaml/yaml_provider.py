@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -63,6 +64,7 @@ from apache_beam.typehints.schemas import named_tuple_to_schema
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import python_callable
 from apache_beam.utils import subprocess_server
+from apache_beam.utils.timestamp import Duration
 from apache_beam.version import __version__ as beam_version
 from apache_beam.yaml import json_utils
 from apache_beam.yaml import yaml_utils
@@ -780,6 +782,24 @@ def to_dict(value):
     return value
 
 
+class _KeyByEncodedFields(beam.DoFn):
+  """Keys each row by the deterministic encoding of the fields in key_schema.
+
+  Stateful transforms need equal keys to encode to the same bytes, which is not
+  the case for a Row with e.g. a map or untyped field.
+  """
+  def __init__(self, key_schema):
+    self._key_coder = beam.coders.RowCoder(key_schema)
+
+  def setup(self):
+    # This can't be done in __init__ as RowCoder is always pickled as a
+    # non-deterministic coder.
+    self._key_coder = self._key_coder.as_deterministic_coder('Deduplicate')
+
+  def process(self, row):
+    yield self._key_coder.encode(row), row
+
+
 def _unify_element_with_schema(element, target_schema):
   """Convert an element to match the target schema, preserving existing
     fields only."""
@@ -1160,7 +1180,7 @@ class YamlProviders:
       return pcoll | self._window_transform
 
     @staticmethod
-    def _parse_duration(value, name):
+    def _parse_duration(value, name, context='windowing'):
       time_units = {
           'ms': 0.001, 's': 1, 'm': 60, 'h': 60 * 60, 'd': 60 * 60 * 24
       }
@@ -1170,16 +1190,13 @@ class YamlProviders:
         suffix = 's'
       if not value:
         raise ValueError(
-            f"Invalid windowing {name} value "
+            f"Invalid {context} {name} value "
             f"'{suffix if not value else value}'. "
             f"Must provide numeric value.")
       if suffix not in time_units:
-        raise ValueError((
-            "Invalid windowing {} time unit '{}'. " +
-            "Valid time units are {}.").format(
-                name,
-                suffix,
-                ', '.join("'{}'".format(k) for k in time_units.keys())))
+        raise ValueError(
+            f"Invalid {context} {name} time unit '{suffix}'. "
+            f"Valid time units are {', '.join(map(repr, time_units))}.")
       return float(value) * time_units[suffix]
 
     @staticmethod
@@ -1277,10 +1294,12 @@ class YamlProviders:
   class Deduplicate(beam.PTransform):
     """Drops records whose key fields have already been seen recently.
 
-    Only the first record with a given set of key field values is kept, and
-    any other record with the same values that arrives within `duration` of it
-    is dropped. Records in different windows are never considered duplicates
-    of each other. The output has the same schema and timestamps as the input.
+    One record with a given set of key field values is kept, and any other
+    record with the same values that is processed before `duration` has passed
+    is dropped. Input order is not guaranteed, so the record that is kept is
+    not necessarily the earliest one. Records in different windows are never
+    considered duplicates of each other. The output has the same schema and
+    timestamps as the input.
 
     For example::
 
@@ -1294,30 +1313,47 @@ class YamlProviders:
     or 'd' for milliseconds, seconds, minutes, hours or days, respectively.
     If a time unit is not specified, it will default to 's'.
 
+    With `processing_time`, `duration` is measured from when the kept record
+    is processed. With `event_time`, a key is remembered until the watermark
+    reaches the timestamp of the kept record plus `duration`. A batch pipeline
+    typically processes all of its input before the watermark advances, so
+    there `event_time` drops all duplicates in a window, however far apart
+    their timestamps are.
+
     The number of kept and dropped records are reported in the
     `deduplicate_kept` and `deduplicate_dropped` counters.
 
     Args:
       keys: The field(s) whose values identify duplicate records.
-      duration: How long a key is remembered after the first record with it.
+      duration: How long a key is remembered after a record with it is kept.
       time_domain: The time domain `duration` is measured in, either
         `processing_time` (the default) or `event_time`.
     """
     def __init__(
         self,
-        keys: Iterable[str],
-        duration: str,
+        keys: Union[str, Iterable[str]],
+        duration: Union[str, int, float],
         time_domain: Optional[str] = 'processing_time'):
       if isinstance(keys, str):
         keys = [keys]
-      self._keys = list(dict.fromkeys(keys))
-      if not self._keys:
-        raise ValueError('Deduplicate requires at least one key field.')
-      seconds = YamlProviders.WindowInto._parse_duration(duration, 'duration')
-      if seconds <= 0:
+      elif isinstance(keys, Mapping) or not isinstance(keys, Iterable):
         raise ValueError(
-            f'Deduplicate duration must be positive, got {duration!r}.')
-      if time_domain == 'processing_time':
+            'Deduplicate keys must be a field name or a list of field names, '
+            f'got {keys!r}.')
+      keys = list(keys)
+      if not keys:
+        raise ValueError('Deduplicate requires at least one key field.')
+      if not all(isinstance(k, str) for k in keys):
+        raise ValueError(f'Deduplicate keys must be strings, got {keys!r}.')
+      self._keys = list(dict.fromkeys(keys))
+      seconds = YamlProviders.WindowInto._parse_duration(
+          duration, 'duration', 'Deduplicate')
+      # A positive duration can still round down to zero microseconds.
+      if not math.isfinite(seconds) or Duration.of(seconds).micros <= 0:
+        raise ValueError(
+            'Deduplicate duration must be finite and at least 1 microsecond, '
+            f'got {duration!r}.')
+      if time_domain is None or time_domain == 'processing_time':
         self._durations = {'processing_time_duration': seconds}
       elif time_domain == 'event_time':
         self._durations = {'event_time_duration': seconds}
@@ -1328,26 +1364,20 @@ class YamlProviders:
 
     def expand(self, pcoll):
       from apache_beam.transforms.deduplicate import DeduplicatePerKey
-      from apache_beam.typehints.row_type import RowTypeConstraint
-      from apache_beam.typehints.schemas import named_fields_from_element_type
 
-      input_types = dict(named_fields_from_element_type(pcoll.element_type))
-      unknown_keys = set(self._keys) - set(input_types)
+      fields = {
+          f.name: f
+          for f in schemas.schema_from_element_type(pcoll.element_type).fields
+      }
+      unknown_keys = set(self._keys) - set(fields)
       if unknown_keys:
         raise ValueError(f'Unknown key fields: {sorted(unknown_keys)}')
-      keys = self._keys
-      # Keying by a schema'd Row gives a deterministic key coder, which the
-      # stateful deduplication requires.
-      key_type = RowTypeConstraint.from_fields([(k, input_types[k])
-                                                for k in keys])
-
-      def key_by_fields(row):
-        return beam.Row(**{k: getattr(row, k) for k in keys}), row
+      key_schema = schema_pb2.Schema(fields=[fields[k] for k in self._keys])
 
       return (
           pcoll
-          | 'KeyByFields' >> beam.Map(key_by_fields).with_output_types(
-              tuple[key_type, pcoll.element_type])
+          | 'KeyByFields' >> beam.ParDo(_KeyByEncodedFields(
+              key_schema)).with_output_types(tuple[bytes, pcoll.element_type])
           | 'DeduplicatePerKey' >> DeduplicatePerKey(**self._durations)
           | 'DropKeys' >> beam.Values().with_output_types(pcoll.element_type))
 
