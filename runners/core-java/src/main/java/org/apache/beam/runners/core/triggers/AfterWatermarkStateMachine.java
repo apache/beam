@@ -177,6 +177,17 @@ public class AfterWatermarkStateMachine {
     }
 
     @Override
+    public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+      if (domain == TimeDomain.EVENT_TIME && endOfWindowReached) {
+        return true;
+      }
+      if (!endOfWindowReached) {
+        return earlyTrigger.isLikelyToFireOnTimer(domain, false);
+      }
+      return lateTrigger != null && lateTrigger.isLikelyToFireOnTimer(domain, true);
+    }
+
+    @Override
     public boolean shouldFire(TriggerStateMachine.TriggerContext context) throws Exception {
       if (!context.trigger().isFinished(EARLY_INDEX)) {
         // We have not yet transitioned to late firings.
@@ -338,6 +349,11 @@ public class AfterWatermarkStateMachine {
 
     @Override
     public void prefetchShouldFire(PrefetchContext c) {}
+
+    @Override
+    public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+      return domain == TimeDomain.EVENT_TIME && endOfWindowReached;
+    }
 
     @Override
     public boolean shouldFire(TriggerStateMachine.TriggerContext context) throws Exception {

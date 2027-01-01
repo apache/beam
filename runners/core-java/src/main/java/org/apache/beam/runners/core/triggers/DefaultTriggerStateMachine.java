@@ -72,6 +72,11 @@ public class DefaultTriggerStateMachine extends TriggerStateMachine {
   }
 
   @Override
+  public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+    return domain == TimeDomain.EVENT_TIME && endOfWindowReached;
+  }
+
+  @Override
   public boolean shouldFire(TriggerStateMachine.TriggerContext context) throws Exception {
     return endOfWindowReached(context);
   }

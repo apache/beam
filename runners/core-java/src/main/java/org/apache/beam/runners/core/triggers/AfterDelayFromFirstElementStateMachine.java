@@ -95,6 +95,11 @@ public abstract class AfterDelayFromFirstElementStateMachine extends TriggerStat
     return timeDomain;
   }
 
+  @Override
+  public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+    return domain == timeDomain;
+  }
+
   /**
    * The mapping functions applied to the arrival time of an element to determine when to set a
    * wake-up timer for triggering.

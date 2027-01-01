@@ -321,6 +321,15 @@ public abstract class TriggerStateMachine implements Serializable {
   public abstract void prefetchShouldFire(PrefetchContext c);
 
   /**
+   * Returns {@code true} if a timer in {@code domain} is guaranteed or overwhelmingly likely to
+   * cause this trigger to fire given whether the input watermark has passed the end of the window.
+   * Used only to speculatively prefetch emit-time state; returning {@code false} is always safe.
+   */
+  public boolean isLikelyToFireOnTimer(TimeDomain domain, boolean endOfWindowReached) {
+    return false;
+  }
+
+  /**
    * Returns {@code true} if the current state of the trigger indicates that its condition is
    * satisfied and it is ready to fire.
    */

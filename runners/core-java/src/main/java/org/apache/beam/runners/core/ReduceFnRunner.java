@@ -719,6 +719,7 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
     // end-of-window time to be a signal to garbage collect.
     public final boolean isGarbageCollection;
     public final CombinedMetadata combinedMetadata;
+    public boolean prefetchedTriggerOrEmit;
 
     WindowActivation(
         ReduceFn<K, InputT, OutputT, W>.Context directContext,
@@ -771,6 +772,8 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
     // Create a reusable context for each window and begin prefetching necessary
     // state.
     Map<BoundedWindow, WindowActivation> windowActivations = new HashMap();
+    boolean nonMerging = !windowingStrategy.needsMerge();
+    Instant inputWatermark = timerInternals.currentInputWatermarkTime();
 
     for (TimerData timer : timers) {
       checkArgument(
@@ -801,25 +804,39 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
       // of the timer. This makes us robust to large leaps in processing time and watermark
       // time, where both EOW and GC timers come in together and we need to GC and emit
       // the final pane.
-      if (windowActivations.containsKey(window)) {
-        continue;
+      WindowActivation windowActivation = windowActivations.get(window);
+      if (windowActivation == null) {
+        // pass draining bit
+        ReduceFn<K, InputT, OutputT, W>.Context directContext =
+            contextFactory.base(window, StateStyle.DIRECT);
+        ReduceFn<K, InputT, OutputT, W>.Context renamedContext =
+            contextFactory.base(window, StateStyle.RENAMED);
+        windowActivation =
+            new WindowActivation(
+                directContext, renamedContext, CombinedMetadata.create(timer.causedByDrain()));
+        windowActivations.put(window, windowActivation);
+
+        // Perform prefetching of state to determine if the trigger should fire.
+        if (windowActivation.isGarbageCollection) {
+          triggerRunner.prefetchFinishedSet(directContext.state());
+          if (nonMerging) {
+            prefetchOnTrigger(directContext, renamedContext, true);
+            windowActivation.prefetchedTriggerOrEmit = true;
+          }
+        } else {
+          triggerRunner.prefetchShouldFire(directContext.window(), directContext.state());
+        }
       }
 
-      // pass draining bit
-      ReduceFn<K, InputT, OutputT, W>.Context directContext =
-          contextFactory.base(window, StateStyle.DIRECT);
-      ReduceFn<K, InputT, OutputT, W>.Context renamedContext =
-          contextFactory.base(window, StateStyle.RENAMED);
-      WindowActivation windowActivation =
-          new WindowActivation(
-              directContext, renamedContext, CombinedMetadata.create(timer.causedByDrain()));
-      windowActivations.put(window, windowActivation);
-
-      // Perform prefetching of state to determine if the trigger should fire.
-      if (windowActivation.isGarbageCollection) {
-        triggerRunner.prefetchFinishedSet(directContext.state());
-      } else {
-        triggerRunner.prefetchShouldFire(directContext.window(), directContext.state());
+      // For non-merging windows, speculatively register emit-time reads into the same round when
+      // the trigger is guaranteed or overwhelmingly likely to fire on this timer.
+      if (nonMerging
+          && !windowActivation.isGarbageCollection
+          && !windowActivation.prefetchedTriggerOrEmit
+          && triggerRunner.isLikelyToFireOnTimer(
+              timer.getDomain(), inputWatermark.isAfter(window.maxTimestamp()))) {
+        prefetchEmit(windowActivation.directContext, windowActivation.renamedContext);
+        windowActivation.prefetchedTriggerOrEmit = true;
       }
     }
 
@@ -828,10 +845,14 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
       if (timer.windowIsActiveAndOpen()) {
         ReduceFn<K, InputT, OutputT, W>.Context directContext = timer.directContext;
         if (timer.isGarbageCollection) {
-          prefetchOnTrigger(directContext, timer.renamedContext);
+          if (!timer.prefetchedTriggerOrEmit) {
+            prefetchOnTrigger(directContext, timer.renamedContext, true);
+          }
         } else if (triggerRunner.shouldFire(
             directContext.window(), directContext.timers(), directContext.state())) {
-          prefetchEmit(directContext, timer.renamedContext);
+          if (!timer.prefetchedTriggerOrEmit) {
+            prefetchEmit(directContext, timer.renamedContext);
+          }
         }
       }
     }
@@ -1062,12 +1083,25 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
     return false;
   }
 
+  private boolean skipEmptyPaneCheck(boolean isFinished) {
+    return isFinished && windowingStrategy.getClosingBehavior() == ClosingBehavior.FIRE_ALWAYS;
+  }
+
   private void prefetchOnTrigger(
       final ReduceFn<K, InputT, OutputT, W>.Context directContext,
       ReduceFn<K, InputT, OutputT, W>.Context renamedContext) {
+    prefetchOnTrigger(directContext, renamedContext, false);
+  }
+
+  private void prefetchOnTrigger(
+      final ReduceFn<K, InputT, OutputT, W>.Context directContext,
+      ReduceFn<K, InputT, OutputT, W>.Context renamedContext,
+      boolean isFinished) {
     paneInfoTracker.prefetchPaneInfo(directContext);
     watermarkHold.prefetchExtract(renamedContext);
-    nonEmptyPanes.isEmpty(renamedContext.state()).readLater();
+    if (!skipEmptyPaneCheck(isFinished)) {
+      nonEmptyPanes.isEmpty(renamedContext.state()).readLater();
+    }
     directContext.state().access(METADATA_TAG).readLater();
     reduceFn.prefetchOnTrigger(renamedContext.state());
   }
@@ -1103,7 +1137,8 @@ public class ReduceFnRunner<K, InputT, OutputT, W extends BoundedWindow> {
     final Instant outputTimestamp = pair.oldHold;
     @Nullable Instant newHold = pair.newHold;
 
-    final boolean isEmpty = nonEmptyPanes.isEmpty(renamedContext.state()).read();
+    final boolean isEmpty =
+        !skipEmptyPaneCheck(isFinished) && nonEmptyPanes.isEmpty(renamedContext.state()).read();
     if (isEmpty
         && windowingStrategy.getClosingBehavior() == ClosingBehavior.FIRE_IF_NON_EMPTY
         && windowingStrategy.getOnTimeBehavior() == Window.OnTimeBehavior.FIRE_IF_NON_EMPTY) {
