@@ -426,6 +426,20 @@ class EmbeddingFromStringTest(unittest.TestCase):
     self.assertEqual(results[1].index, 1)
     self.assertEqual(results[1].embedding, [0.2])
 
+  def test_missing_index_is_zero(self):
+    client = _make_mock_client()
+    # Out of order data, with the index of 0 left out
+    fake_resp = FakeEmbeddingResponse(
+        data=[
+            FakeEmbedding(embedding=[0.2], index=1),
+            FakeEmbedding(embedding=[0.1], index=None),
+        ])
+    client.embeddings.create.return_value = fake_resp
+
+    results = embedding_from_string(
+        _TEST_EMBEDDING_MODEL, ['first', 'second'], client, {})
+    self.assertEqual([r.embedding for r in results], [[0.1], [0.2]])
+
   def test_passes_inference_args(self):
     client = _make_mock_client()
     client.embeddings.create.return_value = _make_fake_embedding_response(['a'])

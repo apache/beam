@@ -314,7 +314,8 @@ def embedding_from_string(
   inf_args = dict(inference_args)
   response = client.embeddings.create(
       model=model_name, input=list(batch), **inf_args)
-  return sorted(response.data, key=lambda x: x.index)
+  # Some OpenAI-compatible servers, such as Gemini's, leave out an index of 0.
+  return sorted(response.data, key=lambda x: x.index or 0)
 
 
 # Unlike annotations, generic base class arguments are evaluated when the class
