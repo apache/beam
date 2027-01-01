@@ -48,6 +48,7 @@ jobs:
         )
       )
     runs-on: [self-hosted, ubuntu-24.04, small]
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read

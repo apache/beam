@@ -21,6 +21,10 @@ on:
   - cron: '0,30 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: pr-bot-new-prs
+  cancel-in-progress: false
+
 jobs:
   process-prs:
     permissions:
@@ -32,9 +36,11 @@ jobs:
     # Don't run on forks
     if: github.repository == 'apache/beam'
     runs-on: [self-hosted, ubuntu-24.04, small]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 'master'
           persist-credentials: true
       - name: Setup Node
         uses: actions/setup-node@v7
