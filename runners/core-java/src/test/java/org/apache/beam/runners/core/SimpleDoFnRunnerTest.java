@@ -53,6 +53,7 @@ import java.util.Map;
 import org.apache.beam.runners.core.TimerInternals.TimerData;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.InstantCoder;
+import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.SchemaCoder;
@@ -81,6 +82,7 @@ import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
@@ -1028,6 +1030,277 @@ public class SimpleDoFnRunnerTest {
     public <OtherT> WindowedValue<OtherT> withValue(OtherT newValue) {
       return new EmptyWindowedValue<>(newValue, timestamp);
     }
+  }
+
+  @Test
+  public void testFinishBundleOutputReceiverAndMultiOutputReceiver() {
+    TupleTag<String> mainTag = new TupleTag<String>("main") {};
+    TupleTag<String> sideTag = new TupleTag<String>("side") {};
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+    Instant mainTs = new Instant(42);
+    Instant sideTs = new Instant(77);
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+    PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          @SuppressWarnings("nullness")
+          public void finishBundle(
+              WindowedOutputReceiver<String> outputReceiver,
+              WindowedMultiOutputReceiver multiOutputReceiver) {
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    multiOutputReceiver
+                        .get(new TupleTag<String>("unknown"))
+                        .builder("bad", mainTs, Collections.singletonList(window), earlyPane)
+                        .output());
+            assertThrows(
+                IllegalStateException.class, () -> multiOutputReceiver.getRowReceiver(sideTag));
+            multiOutputReceiver
+                .get(mainTag)
+                .builder("explicit-main", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
+            outputReceiver
+                .builder("main-out", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
+            multiOutputReceiver
+                .<String>get(null)
+                .builder("null-tag", mainTs, Collections.singletonList(window), earlyPane)
+                .output();
+            multiOutputReceiver
+                .get(sideTag)
+                .builder("side-out", sideTs, Collections.singletonList(window), onTimePane)
+                .setRecordId("rec-1")
+                .setRecordOffset(9L)
+                .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
+                .setValueKind(ValueKind.DELETE)
+                .output();
+          }
+        };
+
+    ListOutputManager outputManager = new ListOutputManager();
+    DoFnRunner<String, String> runner =
+        new SimpleDoFnRunner<>(
+            null,
+            fn,
+            NullSideInputReader.empty(),
+            outputManager,
+            mainTag,
+            Collections.singletonList(sideTag),
+            mockStepContext,
+            null,
+            ImmutableMap.of(sideTag, StringUtf8Coder.of()),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+
+    runner.startBundle();
+    runner.finishBundle();
+
+    assertThat(
+        outputManager.outputs.get(mainTag),
+        contains(
+            WindowedValues.of("explicit-main", mainTs, window, earlyPane),
+            WindowedValues.of("main-out", mainTs, window, earlyPane),
+            WindowedValues.of("null-tag", mainTs, window, earlyPane)));
+    assertThat(
+        outputManager.outputs.get(sideTag),
+        contains(
+            WindowedValues.of(
+                "side-out",
+                sideTs,
+                Collections.singleton(window),
+                onTimePane,
+                "rec-1",
+                9L,
+                CausedByDrain.CAUSED_BY_DRAIN,
+                null,
+                ValueKind.DELETE)));
+  }
+
+  @Test
+  public void testFinishBundleOutputReceiverRejectsNullMetadata() {
+    TupleTag<String> mainTag = new TupleTag<String>("main") {};
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          @SuppressWarnings("nullness")
+          public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+            List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+            Instant ts = new Instant(42);
+            assertThrows(
+                NullPointerException.class,
+                () -> outputReceiver.builder("v", ts, null, PaneInfo.NO_FIRING));
+            assertThrows(
+                NullPointerException.class, () -> outputReceiver.builder("v", ts, windows, null));
+            outputReceiver.builder("v", null, windows, PaneInfo.NO_FIRING);
+          }
+        };
+
+    DoFnRunner<String, String> runner =
+        new SimpleDoFnRunner<>(
+            null,
+            fn,
+            NullSideInputReader.empty(),
+            new ListOutputManager(),
+            mainTag,
+            Collections.emptyList(),
+            mockStepContext,
+            null,
+            Collections.emptyMap(),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+
+    runner.startBundle();
+    UserCodeException exception = assertThrows(UserCodeException.class, runner::finishBundle);
+    assertThat(exception.getCause(), isA(NullPointerException.class));
+  }
+
+  @Test
+  public void testOutputReceiverRemainsFunctionalInterfaceAndSubtype() {
+    List<WindowedValue<String>> captured = new ArrayList<>();
+    DoFn.OutputReceiver<String> receiver =
+        value -> WindowedValues.<String>builder().setValue(value).setReceiver(captured::add);
+    DoFn.WindowedOutputReceiver<String> windowedReceiver = receiver;
+    Instant ts = new Instant(12);
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+    windowedReceiver
+        .builder("hello", ts, Collections.singletonList(GlobalWindow.INSTANCE), earlyPane)
+        .output();
+    assertThat(
+        captured, contains(WindowedValues.of("hello", ts, GlobalWindow.INSTANCE, earlyPane)));
+  }
+
+  @Test
+  @SuppressWarnings("nullness")
+  public void testFinishBundleSideRowWithNullMainTag() {
+    Schema schema = Schema.builder().addStringField("val").build();
+    Row row = Row.withSchema(schema).addValue("side").build();
+    TupleTag<Row> side = new TupleTag<>("side");
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(WindowedMultiOutputReceiver out) {
+            out.getRowReceiver(side)
+                .builder(
+                    row,
+                    Instant.EPOCH,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    PaneInfo.NO_FIRING)
+                .output();
+          }
+        };
+    ListOutputManager manager = new ListOutputManager();
+    DoFnRunner<String, String> runner =
+        new SimpleDoFnRunner<>(
+            null,
+            fn,
+            NullSideInputReader.empty(),
+            manager,
+            null,
+            Collections.singletonList(side),
+            mockStepContext,
+            null,
+            ImmutableMap.of(side, RowCoder.of(schema)),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+    runner.startBundle();
+    runner.finishBundle();
+    assertThat(
+        manager.outputs.get(side),
+        contains(WindowedValues.of(row, Instant.EPOCH, GlobalWindow.INSTANCE, PaneInfo.NO_FIRING)));
+  }
+
+  @Test
+  public void testFinishBundleRowOutputReceiver() {
+    Schema schema = Schema.builder().addStringField("val").build();
+    SchemaCoder<String> stringSchemaCoder =
+        SchemaCoder.of(
+            schema,
+            TypeDescriptor.of(String.class),
+            s -> Row.withSchema(schema).addValue(s).build(),
+            row -> row.getString("val"));
+    TupleTag<String> mainTag = new TupleTag<String>("main") {};
+    TupleTag<String> sideTag = new TupleTag<String>("side") {};
+    Instant ts = new Instant(55);
+    PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          @SuppressWarnings("nullness")
+          public void finishBundle(
+              WindowedOutputReceiver<Row> mainRowReceiver,
+              WindowedMultiOutputReceiver multiOutputReceiver) {
+            mainRowReceiver
+                .builder(
+                    Row.withSchema(schema).addValue("main-row").build(),
+                    ts,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    earlyPane)
+                .output();
+            multiOutputReceiver
+                .getRowReceiver(null)
+                .builder(
+                    Row.withSchema(schema).addValue("null-tag-row").build(),
+                    ts,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    earlyPane)
+                .output();
+            multiOutputReceiver
+                .getRowReceiver(sideTag)
+                .builder(
+                    Row.withSchema(schema).addValue("side-row").build(),
+                    ts,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    earlyPane)
+                .output();
+          }
+        };
+
+    ListOutputManager outputManager = new ListOutputManager();
+    DoFnRunner<String, String> runner =
+        new SimpleDoFnRunner<>(
+            null,
+            fn,
+            NullSideInputReader.empty(),
+            outputManager,
+            mainTag,
+            Collections.singletonList(sideTag),
+            mockStepContext,
+            null,
+            ImmutableMap.of(mainTag, stringSchemaCoder, sideTag, stringSchemaCoder),
+            WindowingStrategy.of(new GlobalWindows()),
+            DoFnSchemaInformation.create(),
+            Collections.emptyMap());
+
+    runner.startBundle();
+    runner.finishBundle();
+
+    assertThat(
+        outputManager.outputs.get(mainTag),
+        contains(
+            WindowedValues.of("main-row", ts, GlobalWindow.INSTANCE, earlyPane),
+            WindowedValues.of("null-tag-row", ts, GlobalWindow.INSTANCE, earlyPane)));
+    assertThat(
+        outputManager.outputs.get(sideTag),
+        contains(WindowedValues.of("side-row", ts, GlobalWindow.INSTANCE, earlyPane)));
   }
 
   static class ThrowingDoFn extends DoFn<String, String> {

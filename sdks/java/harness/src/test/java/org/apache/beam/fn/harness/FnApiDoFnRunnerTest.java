@@ -129,12 +129,15 @@ import org.apache.beam.sdk.util.construction.graph.ProtoOverrides;
 import org.apache.beam.sdk.util.construction.graph.SplittableParDoExpander;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.OutputBuilder;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TupleTagList;
+import org.apache.beam.sdk.values.TypeDescriptor;
+import org.apache.beam.sdk.values.ValueKind;
 import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
@@ -1685,6 +1688,24 @@ public class FnApiDoFnRunnerTest implements Serializable {
       fail("Expected registrar not found.");
     }
 
+    private static class FinishBundleSplittableDoFn extends WindowObservingTestSplittableDoFn {
+      FinishBundleSplittableDoFn(PCollectionView<String> view) {
+        super(view);
+      }
+
+      @FinishBundle
+      public void finishBundle(FinishBundleContext context, BundleFinalizer finalizer) {
+        TupleTag<String> side = new TupleTag<>("side");
+        GlobalWindow window = GlobalWindow.INSTANCE;
+        assertThrows(
+            UnsupportedOperationException.class, () -> context.output("x", Instant.EPOCH, window));
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> context.output(side, "x", Instant.EPOCH, window));
+        finalizer.afterBundleCommit(Instant.now().plus(Duration.standardMinutes(1)), () -> {});
+      }
+    }
+
     @Test
     public void testProcessElementForSizedElementAndRestriction() throws Exception {
       Pipeline p = Pipeline.create();
@@ -1694,7 +1715,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       PCollection<String> valuePCollection = p.apply(Create.of("unused"));
       PCollectionView<String> singletonSideInputView = valuePCollection.apply(View.asSingleton());
       WindowObservingTestSplittableDoFn doFn =
-          new WindowObservingTestSplittableDoFn(singletonSideInputView);
+          new FinishBundleSplittableDoFn(singletonSideInputView);
       valuePCollection.apply(
           TEST_TRANSFORM_ID, ParDo.of(doFn).withSideInputs(singletonSideInputView));
 
@@ -1754,8 +1775,10 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       BundleSplitListener.InMemory splitListener = BundleSplitListener.InMemory.create();
 
+      List<DoFn.BundleFinalizer.Callback> callbacks = new ArrayList<>();
       PTransformRunnerFactoryTestContext context =
           PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+              .bundleFinalizer((expiry, callback) -> callbacks.add(callback))
               .beamFnStateClient(fakeClient)
               .processBundleInstructionId("57")
               .components(
@@ -1967,6 +1990,7 @@ public class FnApiDoFnRunnerTest implements Serializable {
       }
 
       Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      assertThat(callbacks, hasSize(1));
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -3039,6 +3063,294 @@ public class FnApiDoFnRunnerTest implements Serializable {
           context.getPCollectionConsumer(inputPCollectionId);
       mainInput.accept(valueInGlobalWindow("0"));
       mainInput.accept(timestampedValueInGlobalWindow("3", new Instant(0L)));
+    }
+
+    private static class TestFinishBundleOutputReceiverDoFn extends DoFn<String, String> {
+      private final TupleTag<String> additionalOutput;
+
+      private TestFinishBundleOutputReceiverDoFn(TupleTag<String> additionalOutput) {
+        this.additionalOutput = additionalOutput;
+      }
+
+      @ProcessElement
+      public void processElement() {}
+
+      @FinishBundle
+      @SuppressWarnings("nullness")
+      public void finishBundle(
+          WindowedOutputReceiver<String> outputReceiver,
+          WindowedMultiOutputReceiver multiOutputReceiver) {
+        OutputBuilder<String> unknown =
+            multiOutputReceiver
+                .get(new TupleTag<String>("unknown"))
+                .builder(
+                    "bad",
+                    Instant.EPOCH,
+                    Collections.singletonList(GlobalWindow.INSTANCE),
+                    PaneInfo.NO_FIRING);
+        assertThrows(IllegalArgumentException.class, unknown::output);
+        assertThrows(
+            IllegalStateException.class,
+            () -> multiOutputReceiver.getRowReceiver(additionalOutput));
+        assertThat(
+            multiOutputReceiver.get(new TupleTag<String>("main")),
+            org.hamcrest.Matchers.sameInstance(outputReceiver));
+        IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+        PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+        PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+        outputReceiver
+            .builder("main-out", new Instant(42), Collections.singletonList(window), earlyPane)
+            .output();
+        multiOutputReceiver
+            .<String>get(null)
+            .builder("null-tag", new Instant(42), Collections.singletonList(window), earlyPane)
+            .output();
+        multiOutputReceiver
+            .get(additionalOutput)
+            .builder("side-out", new Instant(77), Collections.singletonList(window), onTimePane)
+            .setRecordId("rec-1")
+            .setRecordOffset(9L)
+            .setCausedByDrain(CausedByDrain.CAUSED_BY_DRAIN)
+            .setValueKind(ValueKind.DELETE)
+            .output();
+      }
+    }
+
+    @Test
+    public void testFinishBundleOutputReceiverAndMultiOutputReceiver() throws Exception {
+      IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(100));
+      Instant mainTs = new Instant(42);
+      Instant sideTs = new Instant(77);
+      PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+      PaneInfo onTimePane = PaneInfo.createPane(false, true, PaneInfo.Timing.ON_TIME, 1, 0);
+
+      Pipeline p = Pipeline.create();
+      PCollection<String> valuePCollection =
+          p.apply(Create.of("unused")).apply(Window.into(FixedWindows.of(Duration.millis(100))));
+      TupleTag<String> mainOutput = new TupleTag<String>("main") {};
+      TupleTag<String> additionalOutput = new TupleTag<String>("additional") {};
+      PCollectionTuple outputPCollection =
+          valuePCollection.apply(
+              TEST_TRANSFORM_ID,
+              ParDo.of(new TestFinishBundleOutputReceiverDoFn(additionalOutput))
+                  .withOutputTags(mainOutput, TupleTagList.of(additionalOutput)));
+
+      SdkComponents sdkComponents = SdkComponents.create(p.getOptions());
+      RunnerApi.Pipeline pProto = PipelineTranslation.toProto(p, sdkComponents, true);
+      String outputPCollectionId =
+          sdkComponents.registerPCollection(outputPCollection.get(mainOutput));
+      String additionalPCollectionId =
+          sdkComponents.registerPCollection(outputPCollection.get(additionalOutput));
+      RunnerApi.PTransform pTransform =
+          pProto.getComponents().getTransformsOrThrow(TEST_TRANSFORM_ID);
+
+      List<WindowedValue<String>> mainOutputValues = new ArrayList<>();
+      List<WindowedValue<String>> additionalOutputValues = new ArrayList<>();
+      PTransformRunnerFactoryTestContext context =
+          PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+              .processBundleInstructionId("57")
+              .components(
+                  RunnerApi.Components.newBuilder()
+                      .putAllCoders(pProto.getComponents().getCodersMap())
+                      .putAllEnvironments(Collections.emptyMap())
+                      .putAllWindowingStrategies(pProto.getComponents().getWindowingStrategiesMap())
+                      .putAllPcollections(pProto.getComponentsOrBuilder().getPcollectionsMap())
+                      .build())
+              .build();
+      context.addPCollectionConsumer(
+          outputPCollectionId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) mainOutputValues::add);
+      context.addPCollectionConsumer(
+          additionalPCollectionId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) additionalOutputValues::add);
+
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
+
+      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+
+      assertThat(
+          mainOutputValues,
+          contains(
+              WindowedValues.of("main-out", mainTs, window, earlyPane),
+              WindowedValues.of("null-tag", mainTs, window, earlyPane)));
+      assertThat(
+          additionalOutputValues,
+          contains(
+              WindowedValues.of(
+                  "side-out",
+                  sideTs,
+                  Collections.singleton(window),
+                  onTimePane,
+                  "rec-1",
+                  9L,
+                  CausedByDrain.CAUSED_BY_DRAIN,
+                  null,
+                  ValueKind.DELETE)));
+
+      Iterables.getOnlyElement(context.getTearDownFunctions()).run();
+    }
+
+    private static class TestFinishBundleNullMetadataDoFn extends DoFn<String, String> {
+      @ProcessElement
+      public void processElement() {}
+
+      @FinishBundle
+      @SuppressWarnings("nullness")
+      public void finishBundle(WindowedOutputReceiver<String> outputReceiver) {
+        List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        assertThrows(
+            NullPointerException.class,
+            () -> outputReceiver.builder("null-windows", Instant.EPOCH, null, PaneInfo.NO_FIRING));
+        assertThrows(
+            NullPointerException.class,
+            () -> outputReceiver.builder("null-pane", Instant.EPOCH, windows, null));
+        outputReceiver.builder("null-timestamp", null, windows, PaneInfo.NO_FIRING).output();
+      }
+    }
+
+    @Test
+    public void testFinishBundleOutputReceiverRejectsNullMetadata() throws Exception {
+      Pipeline p = Pipeline.create();
+      PCollection<String> valuePCollection = p.apply(Create.of("unused"));
+      PCollection<String> outputPCollection =
+          valuePCollection.apply(
+              TEST_TRANSFORM_ID, ParDo.of(new TestFinishBundleNullMetadataDoFn()));
+
+      SdkComponents sdkComponents = SdkComponents.create(p.getOptions());
+      RunnerApi.Pipeline pProto = PipelineTranslation.toProto(p, sdkComponents);
+      String outputPCollectionId = sdkComponents.registerPCollection(outputPCollection);
+      RunnerApi.PTransform pTransform =
+          pProto
+              .getComponents()
+              .getTransformsOrThrow(
+                  pProto
+                      .getComponents()
+                      .getTransformsOrThrow(TEST_TRANSFORM_ID)
+                      .getSubtransforms(0));
+
+      List<WindowedValue<String>> mainOutputValues = new ArrayList<>();
+      PTransformRunnerFactoryTestContext context =
+          PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+              .processBundleInstructionId("57")
+              .components(
+                  RunnerApi.Components.newBuilder()
+                      .putAllCoders(pProto.getComponents().getCodersMap())
+                      .putAllEnvironments(Collections.emptyMap())
+                      .putAllWindowingStrategies(pProto.getComponents().getWindowingStrategiesMap())
+                      .putAllPcollections(pProto.getComponentsOrBuilder().getPcollectionsMap())
+                      .build())
+              .build();
+      context.addPCollectionConsumer(
+          outputPCollectionId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) mainOutputValues::add);
+
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
+
+      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      UserCodeException exception =
+          assertThrows(
+              UserCodeException.class,
+              () -> Iterables.getOnlyElement(context.getFinishBundleFunctions()).run());
+      assertThat(exception.getCause(), instanceOf(NullPointerException.class));
+    }
+
+    private static class TestFinishBundleRowOutputDoFn extends DoFn<String, String> {
+      private final TupleTag<Row> additionalOutput;
+
+      private TestFinishBundleRowOutputDoFn(TupleTag<Row> additionalOutput) {
+        this.additionalOutput = additionalOutput;
+      }
+
+      @ProcessElement
+      public void processElement() {}
+
+      @FinishBundle
+      @SuppressWarnings("nullness")
+      public void finishBundle(
+          WindowedOutputReceiver<Row> mainRowReceiver,
+          WindowedMultiOutputReceiver multiOutputReceiver) {
+        Instant ts = new Instant(55);
+        PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+        List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+        mainRowReceiver.builder(row("mainRow"), ts, windows, earlyPane).output();
+        multiOutputReceiver
+            .getRowReceiver(null)
+            .builder(row("nullTagRow"), ts, windows, earlyPane)
+            .output();
+        multiOutputReceiver
+            .getRowReceiver(additionalOutput)
+            .builder(row("taggedRow"), ts, windows, earlyPane)
+            .output();
+      }
+    }
+
+    @Test
+    public void testFinishBundleRowOutputReceivers() throws Exception {
+      Pipeline p = Pipeline.create();
+      PCollection<String> valuePCollection = p.apply(Create.of("unused"));
+      TupleTag<String> mainOutput = new TupleTag<String>("main") {};
+      TupleTag<Row> additionalOutput = new TupleTag<Row>("additional") {};
+      PCollectionTuple outputPCollection =
+          valuePCollection.apply(
+              TEST_TRANSFORM_ID,
+              ParDo.of(new TestFinishBundleRowOutputDoFn(additionalOutput))
+                  .withOutputTags(mainOutput, TupleTagList.of(additionalOutput)));
+      outputPCollection
+          .get(mainOutput)
+          .setSchema(
+              ROW_SCHEMA,
+              TypeDescriptor.of(String.class),
+              ExecutionTest::row,
+              r -> r.getString("field"));
+      outputPCollection.get(additionalOutput).setRowSchema(ROW_SCHEMA);
+
+      SdkComponents sdkComponents = SdkComponents.create(p.getOptions());
+      RunnerApi.Pipeline pProto = PipelineTranslation.toProto(p, sdkComponents, true);
+      String outputPCollectionId =
+          sdkComponents.registerPCollection(outputPCollection.get(mainOutput));
+      String additionalPCollectionId =
+          sdkComponents.registerPCollection(outputPCollection.get(additionalOutput));
+      RunnerApi.PTransform pTransform =
+          pProto.getComponents().getTransformsOrThrow(TEST_TRANSFORM_ID);
+
+      List<WindowedValue<String>> mainOutputValues = new ArrayList<>();
+      List<WindowedValue<Row>> additionalOutputValues = new ArrayList<>();
+      PTransformRunnerFactoryTestContext context =
+          PTransformRunnerFactoryTestContext.builder(TEST_TRANSFORM_ID, pTransform)
+              .processBundleInstructionId("57")
+              .components(
+                  RunnerApi.Components.newBuilder()
+                      .putAllCoders(pProto.getComponents().getCodersMap())
+                      .putAllEnvironments(Collections.emptyMap())
+                      .putAllWindowingStrategies(pProto.getComponents().getWindowingStrategiesMap())
+                      .putAllPcollections(pProto.getComponentsOrBuilder().getPcollectionsMap())
+                      .build())
+              .build();
+      context.addPCollectionConsumer(
+          outputPCollectionId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) mainOutputValues::add);
+      context.addPCollectionConsumer(
+          additionalPCollectionId,
+          (FnDataReceiver) (FnDataReceiver<WindowedValue<Row>>) additionalOutputValues::add);
+
+      new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
+
+      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+
+      Instant ts = new Instant(55);
+      PaneInfo earlyPane = PaneInfo.createPane(true, false, PaneInfo.Timing.EARLY, 0, 0);
+      assertThat(
+          mainOutputValues,
+          contains(
+              WindowedValues.of("mainRow", ts, GlobalWindow.INSTANCE, earlyPane),
+              WindowedValues.of("nullTagRow", ts, GlobalWindow.INSTANCE, earlyPane)));
+      assertThat(
+          additionalOutputValues,
+          contains(WindowedValues.of(row("taggedRow"), ts, GlobalWindow.INSTANCE, earlyPane)));
+
+      Iterables.getOnlyElement(context.getTearDownFunctions()).run();
     }
   }
 

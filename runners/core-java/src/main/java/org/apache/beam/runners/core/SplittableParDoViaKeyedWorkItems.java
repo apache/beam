@@ -364,7 +364,11 @@ public class SplittableParDoViaKeyedWorkItems {
 
     @FinishBundle
     public void finishBundle(FinishBundleContext c) throws Exception {
-      invoker.invokeFinishBundle(wrapContextAsFinishBundle(c));
+      invoker.invokeFinishBundle(
+          SplittableParDo.finishBundleArguments(
+              c,
+              "SplittableParDoViaKeyedWorkItems/FinishBundle",
+              "KWI Splittable DoFn can only output from @ProcessElement"));
     }
 
     /**
@@ -742,50 +746,6 @@ public class SplittableParDoViaKeyedWorkItems {
         @Override
         public String getErrorContext() {
           return "SplittableParDoViaKeyedWorkItems/StartBundle";
-        }
-      };
-    }
-
-    private DoFnInvoker.ArgumentProvider<InputT, OutputT> wrapContextAsFinishBundle(
-        final FinishBundleContext baseContext) {
-      return new BaseArgumentProvider<InputT, OutputT>() {
-        @Override
-        public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
-            DoFn<InputT, OutputT> doFn) {
-          return fn.new FinishBundleContext() {
-            @Override
-            public void output(OutputT output, Instant timestamp, BoundedWindow window) {
-              throwUnsupportedOutput();
-            }
-
-            @Override
-            public <T> void output(
-                TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
-              throwUnsupportedOutput();
-            }
-
-            @Override
-            public PipelineOptions getPipelineOptions() {
-              return baseContext.getPipelineOptions();
-            }
-
-            private void throwUnsupportedOutput() {
-              throw new UnsupportedOperationException(
-                  String.format(
-                      "KWI Splittable DoFn can only output from @%s",
-                      ProcessElement.class.getSimpleName()));
-            }
-          };
-        }
-
-        @Override
-        public PipelineOptions pipelineOptions() {
-          return baseContext.getPipelineOptions();
-        }
-
-        @Override
-        public String getErrorContext() {
-          return "SplittableParDoViaKeyedWorkItems/FinishBundle";
         }
       };
     }

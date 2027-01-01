@@ -19,10 +19,17 @@ package org.apache.beam.sdk.transforms;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
+import static org.junit.Assert.assertThrows;
 
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.List;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
+import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.values.WindowedValues;
+import org.joda.time.Instant;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
@@ -36,6 +43,22 @@ public class DoFnTest implements Serializable {
   @Rule public final transient TestPipeline pipeline = TestPipeline.create();
 
   @Rule public transient ExpectedException thrown = ExpectedException.none();
+
+  @Test
+  @SuppressWarnings("nullness")
+  public void testDefaultOutputReceiverBuilderRejectsNullMetadata() {
+    DoFn.OutputReceiver<String> receiver =
+        value -> WindowedValues.<String>builder().setValue(value);
+    List<GlobalWindow> windows = Collections.singletonList(GlobalWindow.INSTANCE);
+    Instant timestamp = new Instant(42);
+
+    assertThrows(
+        NullPointerException.class, () -> receiver.builder("v", null, windows, PaneInfo.NO_FIRING));
+    assertThrows(
+        NullPointerException.class,
+        () -> receiver.builder("v", timestamp, null, PaneInfo.NO_FIRING));
+    assertThrows(NullPointerException.class, () -> receiver.builder("v", timestamp, windows, null));
+  }
 
   @Test
   public void testDefaultPopulateDisplayDataImplementation() {

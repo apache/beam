@@ -86,6 +86,8 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFn.MultiOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFn.OutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedMultiOutputReceiver;
+import org.apache.beam.sdk.transforms.DoFn.WindowedOutputReceiver;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvoker;
@@ -107,9 +109,11 @@ import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.UserCodeException;
+import org.apache.beam.sdk.util.WindowedValueReceiver;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
 import org.apache.beam.sdk.util.construction.RehydratedComponents;
+import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.util.construction.Timer;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.KV;
@@ -236,7 +240,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
   private final ProcessBundleContextBase processContext;
   private final OnTimerContext<?> onTimerContext;
   private final OnWindowExpirationContext<?> onWindowExpirationContext;
-  private final FinishBundleArgumentProvider finishBundleArgumentProvider;
+  private final DoFnInvoker.ArgumentProvider<InputT, OutputT> finishBundleArgumentProvider;
   private final Duration allowedLateness;
   private final String workCompletedShortId;
   private final String workRemainingShortId;
@@ -458,6 +462,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     final FnDataReceiver<WindowedValue> mainInputConsumer;
     switch (pTransform.getSpec().getUrn()) {
       case PTransformTranslation.PAR_DO_TRANSFORM_URN:
+        this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
         if (doFnSignature.processElement().observesWindow() || !sideInputMapping.isEmpty()) {
           mainInputConsumer = this::processElementForWindowObservingParDo;
           this.processContext = new WindowObservingProcessBundleContext();
@@ -467,6 +472,12 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
         }
         break;
       case PTransformTranslation.SPLITTABLE_PROCESS_SIZED_ELEMENTS_AND_RESTRICTIONS_URN:
+        this.finishBundleArgumentProvider =
+            SplittableParDo.finishBundleArguments(
+                pipelineOptions,
+                bundleFinalizer,
+                "FnApiDoFnRunner/FinishBundle",
+                "Splittable DoFn can only output from @ProcessElement");
         // TODO(BEAM-10303): Create a variant which is optimized to not observe the windows when
         // neither the DoFn nor its side inputs observe them.
         mainInputConsumer =
@@ -483,7 +494,6 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     }
     addPCollectionConsumer.accept(pTransform.getInputsOrThrow(mainInput), mainInputConsumer);
 
-    this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
     addFinishFunction.accept(this::finishBundle);
     addTearDownFunction.accept(this::tearDown);
 
@@ -1660,10 +1670,109 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     private final FinishBundleArgumentProvider.Context context =
         new FinishBundleArgumentProvider.Context();
 
+    private <T> WindowedOutputReceiver<T> receiver(WindowedValueReceiver<T> output) {
+      return (value, timestamp, windows, paneInfo) ->
+          WindowedValues.<T>builder()
+              .setValue(value)
+              .setTimestamp(checkNotNull(timestamp, "Timestamp must not be null"))
+              .setWindows(checkNotNull(windows, "Windows must not be null"))
+              .setPaneInfo(checkNotNull(paneInfo, "PaneInfo must not be null"))
+              .setReceiver(output);
+    }
+
+    private <T> WindowedOutputReceiver<Row> rowReceiver(
+        SchemaCoder<T> coder, FnDataReceiver<WindowedValue<T>> consumer) {
+      SerializableFunction<Row, T> fromRow = coder.getFromRowFunction();
+      return receiver(row -> outputTo(consumer, row.withValue(fromRow.apply(row.getValue()))));
+    }
+
+    private final WindowedOutputReceiver<OutputT> mainOutputReceiver =
+        receiver(value -> outputTo(mainOutputConsumer, value));
+    private final WindowedOutputReceiver<Row> mainRowOutputReceiver =
+        mainOutputSchemaCoder == null
+            ? null
+            : rowReceiver(mainOutputSchemaCoder, mainOutputConsumer);
+
+    private final WindowedMultiOutputReceiver taggedOutputReceiver =
+        new WindowedMultiOutputReceiver() {
+          private final Map<TupleTag<?>, WindowedOutputReceiver<?>> taggedOutputReceivers =
+              new HashMap<>();
+          private final Map<TupleTag<?>, WindowedOutputReceiver<Row>> taggedRowReceivers =
+              new HashMap<>();
+
+          private <T> @Nullable FnDataReceiver<WindowedValue<T>> consumerFor(TupleTag<T> tag) {
+            return (FnDataReceiver) localNameToConsumer.get(tag.getId());
+          }
+
+          private <T> @Nullable WindowedOutputReceiver<T> createTaggedOutputReceiver(
+              TupleTag<T> tag) {
+            if (tag == null || mainOutputTag.equals(tag)) {
+              return (WindowedOutputReceiver<T>) mainOutputReceiver;
+            }
+            FnDataReceiver<WindowedValue<T>> consumer = consumerFor(tag);
+            // computeIfAbsent skips null results, so unknown tags never enter the cache.
+            return consumer == null ? null : receiver(value -> outputTo(consumer, value));
+          }
+
+          private <T> WindowedOutputReceiver<Row> createTaggedRowReceiver(TupleTag<T> tag) {
+            if (tag == null || mainOutputTag.equals(tag)) {
+              return windowedOutputRowReceiver(doFn);
+            }
+            Coder<T> outputCoder = (Coder<T>) outputCoders.get(tag);
+            checkState(outputCoder != null, "No output tag for %s", tag);
+            checkState(
+                outputCoder instanceof SchemaCoder,
+                "Output with tag %s must have a schema in order to call getRowReceiver",
+                tag);
+            FnDataReceiver<WindowedValue<T>> consumer = consumerFor(tag);
+            checkArgument(consumer != null, "Unknown output tag %s", tag);
+            return rowReceiver((SchemaCoder<T>) outputCoder, consumer);
+          }
+
+          @Override
+          public <T> WindowedOutputReceiver<T> get(TupleTag<T> tag) {
+            WindowedOutputReceiver<T> cached =
+                (WindowedOutputReceiver<T>)
+                    taggedOutputReceivers.computeIfAbsent(tag, this::createTaggedOutputReceiver);
+            if (cached != null) {
+              return cached;
+            }
+            // Match @ProcessElement: reject an unknown tag only when it is used to emit.
+            return receiver(
+                value -> {
+                  throw new IllegalArgumentException(String.format("Unknown output tag %s", tag));
+                });
+          }
+
+          @Override
+          public <T> WindowedOutputReceiver<Row> getRowReceiver(TupleTag<T> tag) {
+            return taggedRowReceivers.computeIfAbsent(tag, this::createTaggedRowReceiver);
+          }
+        };
+
     @Override
     public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
         DoFn<InputT, OutputT> doFn) {
       return context;
+    }
+
+    @Override
+    public WindowedOutputReceiver<OutputT> windowedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return mainOutputReceiver;
+    }
+
+    @Override
+    public WindowedOutputReceiver<Row> windowedOutputRowReceiver(DoFn<InputT, OutputT> doFn) {
+      checkState(
+          mainRowOutputReceiver != null,
+          "Output with tag %s must have a schema in order to call getRowReceiver",
+          mainOutputTag);
+      return mainRowOutputReceiver;
+    }
+
+    @Override
+    public WindowedMultiOutputReceiver windowedTaggedOutputReceiver(DoFn<InputT, OutputT> doFn) {
+      return taggedOutputReceiver;
     }
 
     @Override

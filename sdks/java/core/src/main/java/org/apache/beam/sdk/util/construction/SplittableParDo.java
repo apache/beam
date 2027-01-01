@@ -33,6 +33,7 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.ParDoPayload;
 import org.apache.beam.model.pipeline.v1.RunnerApi.SideInput;
 import org.apache.beam.model.pipeline.v1.RunnerApi.StateSpec;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.annotations.Internal;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
@@ -46,6 +47,7 @@ import org.apache.beam.sdk.runners.AppliedPTransform;
 import org.apache.beam.sdk.runners.PTransformOverride;
 import org.apache.beam.sdk.runners.PTransformOverrideFactory;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.DoFn.BundleFinalizer;
 import org.apache.beam.sdk.transforms.DoFnSchemaInformation;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -107,6 +109,60 @@ import org.joda.time.Instant;
 })
 public class SplittableParDo<InputT, OutputT, RestrictionT, WatermarkEstimatorStateT>
     extends PTransform<PCollection<InputT>, PCollectionTuple> {
+  /** Binds finish-bundle parameters but prohibits output outside SDF processing. */
+  @Internal
+  public static <InputT, OutputT> ArgumentProvider<InputT, OutputT> finishBundleArguments(
+      DoFn<?, OutputT>.FinishBundleContext context, String errorContext, String outputError) {
+    return finishBundleArguments(context.getPipelineOptions(), null, errorContext, outputError);
+  }
+
+  /** Allows runners that support bundle finalization to provide their finalizer. */
+  @Internal
+  public static <InputT, OutputT> ArgumentProvider<InputT, OutputT> finishBundleArguments(
+      PipelineOptions options,
+      @Nullable BundleFinalizer finalizer,
+      String errorContext,
+      String outputError) {
+    return new BaseArgumentProvider<InputT, OutputT>() {
+      @Override
+      public DoFn<InputT, OutputT>.FinishBundleContext finishBundleContext(
+          DoFn<InputT, OutputT> doFn) {
+        return doFn.new FinishBundleContext() {
+          @Override
+          public PipelineOptions getPipelineOptions() {
+            return options;
+          }
+
+          @Override
+          public void output(OutputT output, Instant timestamp, BoundedWindow window) {
+            throw new UnsupportedOperationException(outputError);
+          }
+
+          @Override
+          public <T> void output(
+              TupleTag<T> tag, T output, Instant timestamp, BoundedWindow window) {
+            throw new UnsupportedOperationException(outputError);
+          }
+        };
+      }
+
+      @Override
+      public PipelineOptions pipelineOptions() {
+        return options;
+      }
+
+      @Override
+      public BundleFinalizer bundleFinalizer() {
+        return finalizer != null ? finalizer : super.bundleFinalizer();
+      }
+
+      @Override
+      public String getErrorContext() {
+        return errorContext;
+      }
+    };
+  }
+
   /**
    * A {@link PTransformOverrideFactory} that overrides a <a
    * href="https://s.apache.org/splittable-do-fn">Splittable DoFn</a> with {@link SplittableParDo}.
