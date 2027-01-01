@@ -223,10 +223,8 @@ class TriggerFn(metaclass=ABCMeta):
     Args:
       time_domain: WATERMARK for event-time timers and REAL_TIME for
           processing-time timers.
-      timestamp: for time_domain WATERMARK, it represents the
-          watermark: (a lower bound on) the watermark of the system
-          and for time_domain REAL_TIME, it represents the
-          trigger: timestamp of the processing-time timer.
+      timestamp: (a lower bound on) the watermark of the system, for both
+          time domains.
       window: the window whose trigger is being considered
       context: a context (e.g. a TriggerContext instance) for managing state
           and setting timers
@@ -401,9 +399,9 @@ class AfterProcessingTime(TriggerFn):
 
   def on_element(self, element, window, context):
     if not context.get_state(self.STATE_TAG):
-      context.set_timer(
-          '', TimeDomain.REAL_TIME, context.get_current_time() + self.delay)
-    context.add_state(self.STATE_TAG, True)
+      fire_at = context.get_current_time() + self.delay
+      context.set_timer('', TimeDomain.REAL_TIME, fire_at)
+      context.add_state(self.STATE_TAG, fire_at)
 
   def on_merge(self, to_be_merged, merge_result, context):
     # timers will be kept through merging
@@ -412,6 +410,9 @@ class AfterProcessingTime(TriggerFn):
   def should_fire(self, time_domain, timestamp, window, context):
     if time_domain == TimeDomain.REAL_TIME:
       return True
+    # AfterAll and AfterAny also ask on watermark timers.
+    fire_at = context.get_state(self.STATE_TAG)
+    return bool(fire_at) and context.get_current_time() >= min(fire_at)
 
   def on_fire(self, timestamp, window, context):
     return True
@@ -1549,8 +1550,11 @@ class GeneralTriggerDriver(TriggerDriver):
       timestamp,
       state,
       input_watermark=None):
-    if input_watermark is None:
-      input_watermark = timestamp
+    if time_domain == TimeDomain.REAL_TIME:
+      # A real time timer carries a processing time, but the trigger and the
+      # pane timing below both expect the watermark.
+      timestamp = (
+          MIN_TIMESTAMP if input_watermark is None else input_watermark)
 
     if self.is_merging:
       state = MergeableStateAdapter(state)
