@@ -100,6 +100,8 @@
 
 [comment]: # "generic improvements if not covered in following sections."
 
+* (Go) Updated the Go toolchain used to build Prism and the SDK container `boot` binaries to `go1.27.5`. The minimum Go version for Go SDK users remains `1.26.0` ([#42409](https://github.com/apache/beam/pull/42409)).
+
 ### New Feature
 
 * (Python) Added `bigquery_job_labels` to `WriteToBigQuery` for load, copy, and schema update jobs created by `FILE_LOADS` ([#22531](https://github.com/apache/beam/issues/22531)).
