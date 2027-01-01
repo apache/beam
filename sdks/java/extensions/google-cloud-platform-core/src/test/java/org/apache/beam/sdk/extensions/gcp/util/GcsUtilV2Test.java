@@ -58,6 +58,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -74,9 +75,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import org.apache.beam.repackaged.core.org.apache.commons.compress.utils.SeekableInMemoryByteChannel;
 import org.apache.beam.runners.core.metrics.CounterCell;
 import org.apache.beam.runners.core.metrics.GcpResourceIdentifiers;
@@ -1253,6 +1259,128 @@ public class GcsUtilV2Test {
     verify(retryStorage).delete(BlobId.of("testbucket", "transient"));
   }
 
+  private static List<GcsPath> testPaths(int count) {
+    List<GcsPath> paths = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      paths.add(GcsPath.fromComponents("testbucket", "object" + i));
+    }
+    return paths;
+  }
+
+  /**
+   * A java-storage client that returns a new batch per call, whose requests all succeed. {@code
+   * onSubmit} runs in place of sending a batch and is given the names of the batch's objects.
+   */
+  private static Storage storageWithBatches(Consumer<List<String>> onSubmit) {
+    Storage storage = Mockito.mock(Storage.class);
+    StorageBatchResult<Boolean> deleted = batchResult(true, null);
+    when(storage.batch())
+        .thenAnswer(
+            unused -> {
+              List<String> objects = new ArrayList<>();
+              StorageBatch batch = Mockito.mock(StorageBatch.class);
+              when(batch.delete(anyString(), anyString()))
+                  .thenAnswer(
+                      invocation -> {
+                        objects.add(invocation.getArgument(1));
+                        return deleted;
+                      });
+              when(batch.get(anyString(), anyString()))
+                  .thenAnswer(
+                      invocation -> {
+                        String object = invocation.getArgument(1);
+                        objects.add(object);
+                        return batchResult(mockBlob("testbucket", object, 1L), null);
+                      });
+              Mockito.doAnswer(
+                      invocation -> {
+                        onSubmit.accept(objects);
+                        return null;
+                      })
+                  .when(batch)
+                  .submit();
+              return batch;
+            });
+    return storage;
+  }
+
+  /** Waits for {@code latch} to reach zero, which takes other batches running at the same time. */
+  private static void awaitOtherBatches(CountDownLatch latch) {
+    assertTrue(
+        "batches did not overlap",
+        Uninterruptibles.awaitUninterruptibly(latch, 30, TimeUnit.SECONDS));
+  }
+
+  /** Both batches block until the other has been submitted, so this only passes if they overlap. */
+  @Test
+  public void testV2RemoveSubmitsBatchesConcurrently() throws IOException {
+    MetricsContainerImpl container = new MetricsContainerImpl("step");
+    MetricsEnvironment.setCurrentContainer(container);
+    CountDownLatch allSubmitted = new CountDownLatch(2);
+    Set<String> removed = ConcurrentHashMap.newKeySet();
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              allSubmitted.countDown();
+              awaitOtherBatches(allSubmitted);
+              removed.addAll(objects);
+              // The batches report to the caller's container even though they run on other threads.
+              assertSame(container, MetricsEnvironment.getCurrentContainer());
+            });
+    List<GcsPath> paths = testPaths(150);
+
+    gcsUtilWithV2Storage(storage).remove(paths, GcsUtilV2.MissingStrategy.FAIL_IF_MISSING);
+
+    assertEquals(paths.stream().map(GcsPath::getObject).collect(Collectors.toSet()), removed);
+  }
+
+  /** The second batch finishes first here, but the results must follow the paths. */
+  @Test
+  public void testV2GetObjectsSubmitsBatchesConcurrentlyInOrder() throws IOException {
+    CountDownLatch secondDone = new CountDownLatch(1);
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              if (objects.contains("object0")) {
+                awaitOtherBatches(secondDone);
+              } else {
+                secondDone.countDown();
+              }
+            });
+    List<GcsPath> paths = testPaths(150);
+
+    List<StorageObjectOrIOException> results = gcsUtilWithV2Storage(storage).getObjects(paths);
+
+    assertEquals(
+        paths.stream().map(GcsPath::getObject).collect(Collectors.toList()),
+        results.stream().map(r -> r.storageObject().getName()).collect(Collectors.toList()));
+  }
+
+  /**
+   * A transient failure of the whole batch request is retried per object, unless a missing object
+   * must be reported: the failed request may itself have deleted it.
+   */
+  @Test
+  public void testV2RemoveHandlesBatchSubmitFailure() throws IOException {
+    Storage storage =
+        storageWithBatches(
+            objects -> {
+              throw new StorageException(503, "Service Unavailable");
+            });
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storage);
+
+    gcsUtil.remove(testPaths(2), GcsUtilV2.MissingStrategy.SKIP_IF_MISSING);
+    verify(storage).delete(BlobId.of("testbucket", "object0"));
+    verify(storage).delete(BlobId.of("testbucket", "object1"));
+
+    IOException thrown =
+        assertThrows(
+            IOException.class,
+            () -> gcsUtil.remove(testPaths(2), GcsUtilV2.MissingStrategy.FAIL_IF_MISSING));
+    assertTrue(thrown.getCause() instanceof StorageException);
+    verify(storage, Mockito.times(2)).delete(any(BlobId.class));
+  }
+
   /**
    * java-storage cannot batch rewrites, so V2 issues the files of a rename concurrently. Every
    * rewrite here blocks until all of them have started, which only happens if they overlap.
@@ -1319,5 +1447,37 @@ public class GcsUtilV2Test {
                 ImmutableList.of("gs://testbucket/ok", "gs://testbucket/forbidden"),
                 ImmutableList.of("gs://testbucket/ok.bak", "gs://testbucket/forbidden.bak"),
                 StandardMoveOptions.IGNORE_MISSING_FILES));
+  }
+
+  /**
+   * When a file fails, the ones that have not started are cancelled, and the ones in flight finish
+   * before the call returns. Batches of gets and deletes run through the same code.
+   */
+  @Test
+  public void testV2RenameStopsAtFirstFailure() {
+    AtomicInteger started = new AtomicInteger();
+    AtomicInteger finished = new AtomicInteger();
+    Storage storage = Mockito.mock(Storage.class);
+    when(storage.copy(any(CopyRequest.class)))
+        .thenAnswer(
+            invocation -> {
+              started.incrementAndGet();
+              if (invocation.<CopyRequest>getArgument(0).getSource().getName().equals("object0")) {
+                throw new StorageException(403, "Forbidden");
+              }
+              Thread.sleep(50);
+              finished.incrementAndGet();
+              return Mockito.mock(CopyWriter.class);
+            });
+    GcsOptions options = gcsOptions();
+    options.setGcsMaxConcurrentRewrites(2);
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(options, storage);
+    List<String> srcs = testPaths(100).stream().map(GcsPath::toString).collect(Collectors.toList());
+    List<String> dsts = srcs.stream().map(src -> src + ".bak").collect(Collectors.toList());
+
+    assertThrows(AccessDeniedException.class, () -> gcsUtil.rename(srcs, dsts));
+
+    assertTrue("all files were started", started.get() < srcs.size());
+    assertEquals(started.get() - 1, finished.get());
   }
 }
