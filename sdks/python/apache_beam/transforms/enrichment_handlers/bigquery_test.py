@@ -428,6 +428,12 @@ class TestBigQueryEnrichment(unittest.TestCase):
     self.assertEqual(raw_handler(req), (req, beam.Row(id=1, name='ok')))
     with self.assertRaises(ValueError):
       raw_handler.create_row_key(req)
+    with self.assertRaises(NotImplementedError):
+      raw_handler.get_cache_key(req)
+    with self.assertRaises(NotImplementedError):
+      raw_handler.get_cache_key([req])
+    with self.assertRaises(NotImplementedError):
+      raw_handler.get_cache_key([])
 
     raw_handler.client.query.return_value.result.return_value = []
     with self.assertRaisesRegex(ValueError, 'no matching row found'):
@@ -459,13 +465,47 @@ class TestBigQueryEnrichment(unittest.TestCase):
     with self.assertRaises(KeyError):
       _ = handler([beam.Row(other=1)])
 
-    self.assertEqual(handler.get_cache_key(beam.Row(id=7)), '7')
+    self.assertEqual(handler.get_cache_key(beam.Row(id=7)), '(7,)')
     self.assertEqual(
-        handler.get_cache_key([beam.Row(id=7), beam.Row(id=8)]), ['7', '8'])
+        handler.get_cache_key([beam.Row(id=7), beam.Row(id=8)]),
+        ['(7,)', '(8,)'])
     with self.assertRaises(KeyError):
       _ = handler.get_cache_key(beam.Row(other=7))
     with self.assertRaises(KeyError):
       _ = handler.get_cache_key([beam.Row(other=7)])
+
+  def test_get_cache_key_is_unambiguous(self):
+    handler = BigQueryEnrichmentHandler(
+        project=self.project,
+        table_name='project.dataset.table',
+        row_restriction_template='a = ? AND b = ?',
+        fields=['a', 'b'],
+    )
+    rows = [
+        beam.Row(a='a;b', b='c'),
+        beam.Row(a='a', b='b;c'),
+        beam.Row(a="a', 'b", b='c'),
+        beam.Row(a='a', b="b', 'c"),
+        beam.Row(a='1', b='2'),
+        beam.Row(a=1, b=2),
+        beam.Row(a=True, b=2),
+        beam.Row(a=None, b='x'),
+        beam.Row(a='None', b='x'),
+        beam.Row(a='', b='x'),
+    ]
+    keys = [handler.get_cache_key(r) for r in rows]
+    self.assertEqual(len(set(keys)), len(keys))
+    self.assertEqual(handler.get_cache_key(rows), keys)
+
+    fn_handler = BigQueryEnrichmentHandler(
+        project=self.project,
+        table_name='project.dataset.table',
+        row_restriction_template='a = ? AND b = ?',
+        condition_value_fn=lambda r: [r.a, r.b],
+    )
+    fn_keys = [fn_handler.get_cache_key(r) for r in rows]
+    self.assertEqual(fn_keys, keys)
+    self.assertEqual(fn_handler.get_cache_key(rows), fn_keys)
 
   def test_handler_is_picklable(self):
     handler = BigQueryEnrichmentHandler(

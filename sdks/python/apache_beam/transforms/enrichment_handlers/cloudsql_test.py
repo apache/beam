@@ -748,9 +748,51 @@ class TestCloudSQLEnrichment(unittest.TestCase):
     single_key2 = handler.get_cache_key(req2)
     batch_keys = handler.get_cache_key([req1, req2])
 
-    self.assertEqual(single_key1, "1;Alice")
-    self.assertEqual(single_key2, "2;Bob")
+    self.assertEqual(single_key1, "(1, 'Alice')")
+    self.assertEqual(single_key2, "(2, 'Bob')")
     self.assertEqual(batch_keys, [single_key1, single_key2])
+
+  def test_get_cache_key_is_unambiguous(self):
+    """Test get_cache_key does not collide on delimiters or types."""
+    connection_config = ExternalSQLDBConnectionConfig(
+        db_adapter=DatabaseTypeAdapter.POSTGRESQL,
+        host='localhost',
+        port=5432,
+        user='user',
+        password='password',
+        db_id='db')
+    config = TableFieldsQueryConfig(
+        table_id='users',
+        where_clause_template='a = :a AND b = :b',
+        where_clause_fields=['a', 'b'])
+    handler = CloudSQLEnrichmentHandler(
+        connection_config=connection_config, query_config=config)
+
+    rows = [
+        beam.Row(a='a;b', b='c'),
+        beam.Row(a='a', b='b;c'),
+        beam.Row(a="a', 'b", b='c'),
+        beam.Row(a='a', b="b', 'c"),
+        beam.Row(a='1', b='2'),
+        beam.Row(a=1, b=2),
+        beam.Row(a=True, b=2),
+        beam.Row(a=None, b='x'),
+        beam.Row(a='None', b='x'),
+        beam.Row(a='', b='x'),
+    ]
+    keys = [handler.get_cache_key(r) for r in rows]
+    self.assertEqual(len(set(keys)), len(keys))
+    self.assertEqual(handler.get_cache_key(rows), keys)
+
+    fn_config = TableFunctionQueryConfig(
+        table_id='users',
+        where_clause_template='a = :a AND b = :b',
+        where_clause_value_fn=lambda r: [r.a, r.b])
+    fn_handler = CloudSQLEnrichmentHandler(
+        connection_config=connection_config, query_config=fn_config)
+    fn_keys = [fn_handler.get_cache_key(r) for r in rows]
+    self.assertEqual(fn_keys, keys)
+    self.assertEqual(fn_handler.get_cache_key(rows), fn_keys)
 
   def test_create_row_key_missing_field_raises_key_error(self):
     """Test that create_row_key raises KeyError if row lacks join fields."""

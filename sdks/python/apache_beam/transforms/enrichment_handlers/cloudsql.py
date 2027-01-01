@@ -631,8 +631,9 @@ class CloudSQLEnrichmentHandler(EnrichmentSourceHandler[beam.Row, beam.Row]):
         current_values = [
             req_dict[field] for field in self._query_config.where_clause_fields
         ]
-      key = ";".join(["%s"] * len(current_values))
-      return key % tuple(current_values)
+      # Use repr() on a tuple so values containing delimiters (e.g. ';') or
+      # differing only in type (e.g. 1 vs '1') cannot collide.
+      return repr(tuple(current_values))
     except KeyError as e:
       raise KeyError(
           "Make sure the values passed in `where_clause_fields` are the "

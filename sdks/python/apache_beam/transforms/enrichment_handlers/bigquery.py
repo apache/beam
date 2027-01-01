@@ -372,6 +372,10 @@ class BigQueryEnrichmentHandler(EnrichmentSourceHandler[Union[Row, list[Row]],
     self.client.close()
 
   def get_cache_key(self, request: Union[beam.Row, list[beam.Row]]):
+    if self.query_fn:
+      raise NotImplementedError(
+          "Caching is not supported when using `query_fn`. "
+          "Consider using `fields` or `condition_value_fn` instead.")
     if isinstance(request, list):
       return [self.get_cache_key(req) for req in request]
     req_dict = request._asdict()
@@ -379,8 +383,9 @@ class BigQueryEnrichmentHandler(EnrichmentSourceHandler[Union[Row, list[Row]],
       current_values = (
           self.condition_value_fn(request) if self.condition_value_fn else
           [req_dict[field] for field in self.fields])
-      key = ";".join(["%s"] * len(current_values))
-      return key % tuple(current_values)
+      # Use repr() on a tuple so values containing delimiters (e.g. ';') or
+      # differing only in type (e.g. 1 vs '1') cannot collide.
+      return repr(tuple(current_values))
     except KeyError as e:
       raise KeyError(
           "Make sure the values passed in `fields` are the "
