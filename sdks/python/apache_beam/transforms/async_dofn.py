@@ -377,11 +377,14 @@ class AsyncWrapper(beam.DoFn):
         sleep(sleep_time)
 
   def next_time_to_fire(self, key):
-    random.seed(key)
+    # Use a private generator: seeding the random module would reset the state
+    # shared by the whole process. Seed it with the encoded key because not
+    # every valid key, such as a tuple, can be used as a seed.
+    rng = random.Random(self.TO_PROCESS.coder.key_coder().encode(key))
     return (
         floor((time() + self._timer_frequency) / self._timer_frequency) *
         self._timer_frequency) + (
-            random.random() * self._timer_frequency)
+            rng.random() * self._timer_frequency)
 
   def accepting_items(self):
     with AsyncWrapper._lock:
