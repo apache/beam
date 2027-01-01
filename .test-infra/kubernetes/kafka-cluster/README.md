@@ -24,7 +24,8 @@ expose themselves using 3 LoadBalancer services. To deploy the cluster, simply r
 
     sh setup-cluster.sh
 
-Before executing the script, ensure that your account has cluster-admin
-privileges, as setting RBAC cluster roles requires that.
+Before executing the script, ensure that your account has sufficient
+privileges to create the cluster-scoped `StorageClass` manifests in
+`01-configure/`.
 
 The scripts are based on [Yolean kubernetes-kafka](https://github.com/Yolean/kubernetes-kafka)
