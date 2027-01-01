@@ -21,9 +21,13 @@ Util/helper functions used in apache_beam.ml.inference.
 """
 import os
 import re
+from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from typing import Optional
+from typing import TypeVar
 from typing import Union
 
 import apache_beam as beam
@@ -45,6 +49,39 @@ from apache_beam.utils.timestamp import Timestamp
 # path a fresh timestamp and never compares models with each other, so every
 # watched file is keyed the same way.
 _GLOBAL_MODEL_KEY = 'WatchFilePattern'
+
+# Upper bound on the number of in-flight requests issued concurrently for a
+# single batch by request functions that send one request per input. Bounds
+# thread usage when adaptive batching produces large batches; use
+# max_batch_size to further limit per-batch concurrency. Also the default
+# max_batch_size for those functions: a failed request retries the whole batch,
+# so a larger batch only adds work to repeat.
+_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
+
+_InputT = TypeVar('_InputT')
+_OutputT = TypeVar('_OutputT')
+
+
+def _fan_out(
+    fn: Callable[[_InputT], _OutputT],
+    items: Sequence[_InputT],
+    thread_name_prefix: str) -> list[_OutputT]:
+  """Applies fn to each item concurrently and returns results in input order.
+
+  The items are dispatched on a bounded thread pool, so a client used by fn has
+  to be safe to share across threads. If any request raises,
+  pending requests are cancelled and the first exception (in input order) is
+  propagated so Beam's retry logic can handle the batch.
+  """
+  if len(items) <= 1:
+    return [fn(item) for item in items]
+  executor = ThreadPoolExecutor(
+      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
+      thread_name_prefix=thread_name_prefix)
+  try:
+    return list(executor.map(fn, items))
+  finally:
+    executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _convert_to_result(

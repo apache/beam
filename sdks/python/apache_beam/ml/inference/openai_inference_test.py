@@ -298,7 +298,7 @@ class ChatCompletionFromStringTest(unittest.TestCase):
 
     client = _make_mock_client()
     client.chat.completions.create.side_effect = slow_create
-    with mock.patch('apache_beam.ml.inference.openai_inference.'
+    with mock.patch('apache_beam.ml.inference.utils.'
                     '_MAX_CONCURRENT_REQUESTS_PER_BATCH',
                     2):
       results = chat_completion_from_string(

@@ -19,10 +19,8 @@ import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from typing import Optional
-from typing import TypeVar
 from typing import Union
 from typing import cast
 
@@ -38,17 +36,6 @@ from apache_beam.ml.inference.base import RemoteModelHandler
 from apache_beam.ml.inference.base import _validate_batching_args
 
 LOGGER = logging.getLogger("GeminiModelHandler")
-
-# Upper bound on the number of in-flight requests issued concurrently for a
-# single batch by the request functions in this module, which send one
-# generate_content request per input. Bounds thread usage when adaptive
-# batching produces large batches; use max_batch_size to further limit
-# per-batch concurrency. Also the default max_batch_size: a failed request
-# retries the whole batch, so a larger batch only adds work to repeat.
-_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
-
-_InputT = TypeVar('_InputT')
-_OutputT = TypeVar('_OutputT')
 
 
 def _retry_on_appropriate_service_error(exception: Exception) -> bool:
@@ -70,27 +57,6 @@ def _retry_on_appropriate_service_error(exception: Exception) -> bool:
   return exception.code == 429 or exception.code >= 500
 
 
-def _fan_out(fn: Callable[[_InputT], _OutputT],
-             items: Sequence[_InputT]) -> list[_OutputT]:
-  """Applies fn to each item concurrently and returns results in input order.
-
-  The google-genai client can be shared across threads (its HTTP connection
-  pool is thread-safe and credential refreshes are guarded by a lock), so
-  per-item requests are dispatched on a bounded thread pool. If any request
-  raises, pending requests are cancelled and the first exception (in input
-  order) is propagated so Beam's retry logic can handle the batch.
-  """
-  if len(items) <= 1:
-    return [fn(item) for item in items]
-  executor = ThreadPoolExecutor(
-      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
-      thread_name_prefix='GeminiModelHandler')
-  try:
-    return list(executor.map(fn, items))
-  finally:
-    executor.shutdown(wait=True, cancel_futures=True)
-
-
 def generate_from_string(
     model_name: str,
     batch: Sequence[str],
@@ -98,9 +64,9 @@ def generate_from_string(
     inference_args: dict[str, Any]):
   """ Request function that expects inputs to be composed of strings, then
   sends requests to Gemini to generate text responses based on the text
-  prompts. Each prompt is sent as its own generate_content request (up to
-  _MAX_CONCURRENT_REQUESTS_PER_BATCH at a time), because Gemini treats a list
-  of strings in a single request as one message and returns one response.
+  prompts. Each prompt is sent as its own generate_content request (up to 32
+  at a time), because Gemini treats a list of strings in a single request as
+  one message and returns one response.
 
   Args:
     model_name: the Gemini model to use for the request. This model should be
@@ -113,10 +79,11 @@ def generate_from_string(
   Returns:
     A list with one response per prompt, in the same order as the batch.
   """
-  return _fan_out(
+  return utils._fan_out(
       lambda prompt: model.models.generate_content(
           model=model_name, contents=prompt, **inference_args),
-      batch)
+      batch,
+      'GeminiModelHandler')
 
 
 def generate_image_from_strings_and_images(
@@ -128,9 +95,8 @@ def generate_image_from_strings_and_images(
   and PIL Image instances, then sends requests to Gemini to generate images
   based on the text prompts and contextual images. This is currently intended
   to be used with the gemini-2.5-flash-image model (AKA Nano Banana.) Each
-  element of the batch is sent as its own generate_content request (up to
-  _MAX_CONCURRENT_REQUESTS_PER_BATCH at a time), so every element gets its own
-  response.
+  element of the batch is sent as its own generate_content request (up to 32
+  at a time), so every element gets its own response.
 
   Args:
     model_name: the Gemini model to use for the request. This model should be
@@ -144,10 +110,11 @@ def generate_image_from_strings_and_images(
   Returns:
     A list with one response per element, in the same order as the batch.
   """
-  return _fan_out(
+  return utils._fan_out(
       lambda element: model.models.generate_content(
           model=model_name, contents=cast(Any, element), **inference_args),
-      batch)
+      batch,
+      'GeminiModelHandler')
 
 
 class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
@@ -242,7 +209,7 @@ class GeminiModelHandler(RemoteModelHandler[Any, PredictionResult,
     skip_default = sized_by_element_size_fn or custom_request_fn
     if max_batch_size is None and not skip_default:
       max_batch_size = max(
-          min_batch_size or 0, _MAX_CONCURRENT_REQUESTS_PER_BATCH)
+          min_batch_size or 0, utils._MAX_CONCURRENT_REQUESTS_PER_BATCH)
     if max_batch_size is not None:
       self._batching_kwargs["max_batch_size"] = max_batch_size
     if max_batch_duration_secs is not None:
