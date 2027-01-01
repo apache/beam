@@ -41,27 +41,6 @@
   - role: roles/biglake.admin
   - role: roles/editor
   - role: roles/owner
-- username: allows-impersonation
-  email: allows-impersonation@apache-beam-testing.iam.gserviceaccount.com
-  member_type: serviceAccount
-  permissions:
-  - role: organizations/433637338589/roles/GceStorageAdmin
-  - role: organizations/433637338589/roles/GcsBucketOwner
-  - role: roles/editor
-  - role: roles/file.editor
-  - role: roles/iam.serviceAccountTokenCreator
-  - role: roles/iam.serviceAccountUser
-  - role: roles/iam.workloadIdentityUser
-  - role: roles/storage.objectAdmin
-  - role: roles/viewer
-- username: allows-impersonation-new
-  email: allows-impersonation-new@apache-beam-testing.iam.gserviceaccount.com
-  member_type: serviceAccount
-  permissions:
-  - role: organizations/433637338589/roles/GcsBucketOwner
-  - role: roles/dataflow.admin
-  - role: roles/iam.serviceAccountTokenCreator
-  - role: roles/iam.serviceAccountUser
 - username: altay
   email: altay@google.com
   member_type: user
@@ -371,13 +350,6 @@
   - role: roles/cloudfunctions.invoker
   - role: roles/iam.serviceAccountTokenCreator
   - role: roles/storage.objectViewer
-- username: impersonation-dataflow-worker
-  email: impersonation-dataflow-worker@apache-beam-testing.iam.gserviceaccount.com
-  member_type: serviceAccount
-  permissions:
-  - role: organizations/433637338589/roles/GcsBucketOwner
-  - role: roles/dataflow.admin
-  - role: roles/dataflow.worker
 - username: infra-pipelines-worker
   email: infra-pipelines-worker@apache-beam-testing.iam.gserviceaccount.com
   member_type: serviceAccount
