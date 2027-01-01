@@ -36,6 +36,9 @@ import sys
 import types
 from functools import reduce
 
+import numpy as np
+
+from apache_beam.options.pipeline_options_context import get_pipeline_options
 from apache_beam.typehints import row_type
 from apache_beam.typehints import typehints
 from apache_beam.typehints.trivial_inference import BoundMethod
@@ -62,8 +65,13 @@ if sys.version_info >= (3, 11):
       ix for (ix, (argname, _)) in enumerate(opcode._nb_ops)
       if 'TRUE_DIVIDE' in argname
   ])
+  _power_binop_args = frozenset([
+      ix for (ix, (argname, _)) in enumerate(opcode._nb_ops)
+      if 'POWER' in argname
+  ])
 else:
   _div_binop_args = frozenset()
+  _power_binop_args = frozenset()
 
 if sys.version_info >= (3, 14):
   _NB_SUBSCR_OPCODE = [op[0] for op in opcode._nb_ops].index('NB_SUBSCR')
@@ -171,6 +179,34 @@ def get_iter(state, unused_arg):
 
 
 _NUMERIC_PROMOTION_LADDER = [bool, int, float, complex]
+_INTEGER_TYPES = (
+    bool,
+    int,
+    np.bool_,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64)
+
+
+def _is_integer(operand):
+  """Whether operand is bool, an integer type, or a union of these and None."""
+  if operand is int:
+    return True
+  options = get_pipeline_options()
+  if options and options.is_compat_version_prior_to('2.80.0'):
+    # Infer the same types, and so the same coders, as before.
+    return False
+  operand = typehints.normalize(operand)
+  if isinstance(operand, typehints.UnionConstraint):
+    # An empty union is the type of a value that Beam knows nothing about.
+    members = set(operand.inner_types()) - {type(None)}
+    return bool(members) and all(map(_is_integer, members))
+  return operand in _INTEGER_TYPES
 
 
 def symmetric_binary_op(state, arg, is_true_div=None):
@@ -179,11 +215,12 @@ def symmetric_binary_op(state, arg, is_true_div=None):
   if arg == _NB_SUBSCR_OPCODE:
     return binary_subscr(state, arg)
   b, a = Const.unwrap(state.stack.pop()), Const.unwrap(state.stack.pop())
-  if a == b:
-    if a is int and b is int and (arg in _div_binop_args or is_true_div):
-      state.stack.append(float)
-    else:
-      state.stack.append(a)
+  is_true_div = is_true_div or arg in _div_binop_args
+  if is_true_div and _is_integer(a) and _is_integer(b):
+    # A np.float64, the result for NumPy integers, is a float too.
+    state.stack.append(float)
+  elif a == b:
+    state.stack.append(a)
   elif type(a) == type(b) and isinstance(a, typehints.SequenceTypeConstraint):
     state.stack.append(type(a)(union(element_type(a), element_type(b))))
   # Technically these next two will be errors for anything but multiplication,
@@ -199,6 +236,11 @@ def symmetric_binary_op(state, arg, is_true_div=None):
         _NUMERIC_PROMOTION_LADDER[max(
             _NUMERIC_PROMOTION_LADDER.index(a),
             _NUMERIC_PROMOTION_LADDER.index(b))])
+  elif (a is float and _is_integer(b)) or (b is float and _is_integer(a) and
+                                           arg not in _power_binop_args):
+    # For example a / b * c. An integer raised to a float is left out because it
+    # can be complex, although int ** float still gives float above.
+    state.stack.append(float)
   else:
     state.stack.append(Any)
 
