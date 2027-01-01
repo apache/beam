@@ -37,6 +37,10 @@ public abstract class IcebergDestination {
   @Pure
   public abstract FileFormat getFileFormat();
 
+  /** Whether writes must fail rather than create a missing table. */
+  @Pure
+  public abstract boolean getRequireExistingTable();
+
   /**
    * Metadata and constraints for creating a new table, if it must be done dynamically.
    *
@@ -48,7 +52,7 @@ public abstract class IcebergDestination {
 
   @Pure
   public static Builder builder() {
-    return new AutoValue_IcebergDestination.Builder();
+    return new AutoValue_IcebergDestination.Builder().setRequireExistingTable(false);
   }
 
   @AutoValue.Builder
@@ -56,6 +60,8 @@ public abstract class IcebergDestination {
     public abstract Builder setTableIdentifier(TableIdentifier tableId);
 
     public abstract Builder setFileFormat(FileFormat fileFormat);
+
+    public abstract Builder setRequireExistingTable(boolean requireExistingTable);
 
     public abstract Builder setTableCreateConfig(@Nullable IcebergTableCreateConfig createConfig);
 

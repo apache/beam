@@ -177,6 +177,11 @@ final class IcebergTable extends SchemaBaseBeamTable {
   public BeamSqlTable forWrite(Map<String, Object> options) {
     Map<String, Object> checked =
         ManagedOptions.check(options, WRITE_CONFIG_SCHEMA, WRITE_OWNED_OPTIONS, "an Iceberg write");
+    if ("overwrite-by-filter".equalsIgnoreCase((String) checked.get("mode"))) {
+      throw new UnsupportedOperationException(
+          "Iceberg overwrite-by-filter mode is not supported in Beam SQL yet. Use Java IcebergIO"
+              + " or ManagedIO instead.");
+    }
     Schema schema = getSchema();
     if ("merge-on-read".equalsIgnoreCase((String) checked.get("mode"))) {
       @Nullable String changeTypeColumn = (String) checked.get("change_type_column");

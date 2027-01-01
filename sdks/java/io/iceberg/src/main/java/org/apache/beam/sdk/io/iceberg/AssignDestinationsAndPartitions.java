@@ -172,8 +172,9 @@ class AssignDestinationsAndPartitions
         PartitionSpec spec = PartitionSpec.unpartitioned();
         Schema schema = IcebergUtils.beamSchemaToIcebergSchema(data.getSchema());
 
-        @Nullable IcebergTableCreateConfig createConfig =
-            dynamicDestinations.instantiateDestination(tableIdentifier).getTableCreateConfig();
+        IcebergDestination destination =
+            dynamicDestinations.instantiateDestination(tableIdentifier);
+        @Nullable IcebergTableCreateConfig createConfig = destination.getTableCreateConfig();
 
         if (tableSpec != null) {
           spec = tableSpec.getPartitionSpec();
@@ -181,7 +182,9 @@ class AssignDestinationsAndPartitions
             schema = tableSpec.getSchema();
           }
           checkStateNotNull(cachedSpecIds).put(tableIdentifier, tableSpec.getSpecId());
-        } else if (createConfig != null && createConfig.getPartitionFields() != null) {
+        } else if (!destination.getRequireExistingTable()
+            && createConfig != null
+            && createConfig.getPartitionFields() != null) {
           spec =
               PartitionUtils.toPartitionSpec(createConfig.getPartitionFields(), data.getSchema());
         } else {
@@ -194,7 +197,10 @@ class AssignDestinationsAndPartitions
             if (data.getSchema().getFieldCount() == table.schema().columns().size()) {
               schema = table.schema();
             }
-          } catch (NoSuchTableException ignored) {
+          } catch (NoSuchTableException missingTable) {
+            if (destination.getRequireExistingTable()) {
+              throw missingTable;
+            }
             // no partition to apply
           }
         }

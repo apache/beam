@@ -50,21 +50,8 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
   private final boolean autoSharding;
   private final @Nullable Map<String, String> writeProperties;
   private final @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView;
-
-  WriteToPartitions(
-      IcebergCatalogConfig catalogConfig,
-      DynamicDestinations dynamicDestinations,
-      @Nullable Duration triggeringFrequency,
-      boolean autoSharding,
-      @Nullable Map<String, String> writeProperties) {
-    this(
-        catalogConfig,
-        dynamicDestinations,
-        triggeringFrequency,
-        autoSharding,
-        writeProperties,
-        null);
-  }
+  private final PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>>
+      committer;
 
   WriteToPartitions(
       IcebergCatalogConfig catalogConfig,
@@ -72,7 +59,8 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
       @Nullable Duration triggeringFrequency,
       boolean autoSharding,
       @Nullable Map<String, String> writeProperties,
-      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView) {
+      @Nullable PCollectionView<Map<String, SerializableTableSpec>> metadataView,
+      PTransform<PCollection<FileWriteResult>, PCollection<KV<String, SnapshotInfo>>> committer) {
     this.dynamicDestinations = dynamicDestinations;
     this.catalogConfig = catalogConfig;
     this.triggeringFrequency = triggeringFrequency;
@@ -81,6 +69,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     this.autoSharding = autoSharding;
     this.writeProperties = writeProperties;
     this.metadataView = metadataView;
+    this.committer = committer;
   }
 
   private PCollection<KV<Row, Iterable<Row>>> groupByPartition(PCollection<KV<Row, Row>> input) {
@@ -134,8 +123,7 @@ class WriteToPartitions extends PTransform<PCollection<KV<Row, Row>>, IcebergWri
     }
 
     // Commit files to tables
-    PCollection<KV<String, SnapshotInfo>> snapshots =
-        writtenFiles.apply(new AppendFilesToTables(catalogConfig, filePrefix));
+    PCollection<KV<String, SnapshotInfo>> snapshots = writtenFiles.apply(committer);
 
     return new IcebergWriteResult(input.getPipeline(), snapshots);
   }
