@@ -396,38 +396,41 @@ class _VLLMModelServer():
         self._num_loaded_models_publisher.start()
 
   def get_server_port(self) -> int:
-    if not self._server_started:
-      self.start_server()
-    return self._server_port
+    with self._server_process_lock:
+      if not self._server_started:
+        self.start_server()
+      return self._server_port
 
   def check_connectivity(self, retries=3, timeout_secs=600):
-    start_time = time.time()
-    with getVLLMClient(self._server_port) as client:
-      while (time.time() - start_time < timeout_secs and
-             self._server_process.poll() is None and
-             (self._dynamo_process is None or
-              self._dynamo_process.poll() is None) and
-             (self._etcd_process is None or self._etcd_process.poll() is None)):
-        try:
-          models = client.models.list().data
-          logging.info('models: %s' % models)
-          if len(models) > 0:
-            self._server_started = True
-            return
-        except:  # pylint: disable=bare-except
-          pass
-        # Sleep while bringing up the process
-        time.sleep(5)
+    with self._server_process_lock:
+      if self._server_process is not None:
+        start_time = time.time()
+        with getVLLMClient(self._server_port) as client:
+          while (time.time() - start_time < timeout_secs and
+                 self._server_process.poll() is None and
+                 (self._dynamo_process is None or
+                  self._dynamo_process.poll() is None) and
+                 (self._etcd_process is None or
+                  self._etcd_process.poll() is None)):
+            try:
+              models = client.models.list().data
+              logging.info('models: %s' % models)
+              if len(models) > 0:
+                self._server_started = True
+                return
+            except:  # pylint: disable=bare-except
+              pass
+            # Sleep while bringing up the process
+            time.sleep(5)
 
       process_status = self._process_status()
       self._stop_processes()
-      if retries == 0:
+      if retries <= 0:
         raise Exception(
             "Failed to start vLLM server. Process status: "
             f"{process_status}. Next time a request is tried, the server "
             "will be restarted")
-      else:
-        self.start_server(retries - 1)
+      self.start_server(retries - 1)
 
 
 class VLLMCompletionsModelHandler(ModelHandler[str,
