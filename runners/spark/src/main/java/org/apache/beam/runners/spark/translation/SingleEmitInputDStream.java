@@ -17,12 +17,17 @@
  */
 package org.apache.beam.runners.spark.translation;
 
+import com.google.common.annotations.VisibleForTesting;
+import java.util.concurrent.TimeUnit;
+import org.apache.beam.runners.spark.util.GlobalWatermarkHolder;
 import org.apache.spark.api.java.JavaSparkContext$;
 import org.apache.spark.rdd.RDD;
 import org.apache.spark.streaming.StreamingContext;
 import org.apache.spark.streaming.Time;
 import org.apache.spark.streaming.dstream.ConstantInputDStream;
 import org.apache.spark.streaming.dstream.QueueInputDStream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import scala.Option;
 
 /**
@@ -41,20 +46,108 @@ import scala.Option;
  */
 public class SingleEmitInputDStream<T> extends ConstantInputDStream<T> {
 
+  // Matches the pre-existing default serialVersionUID so Spark checkpoints written prior to
+  // adding forceWatermarkSync deserialize cleanly (defaulting to false).
+  private static final long serialVersionUID = -5142818036475991641L;
+
+  private static final Logger LOG = LoggerFactory.getLogger(SingleEmitInputDStream.class);
+  private static final long DEFAULT_WATERMARK_SYNC_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(60);
+
   private boolean emitted = false;
+  private final boolean forceWatermarkSync;
+  private final long watermarkSyncTimeoutMs;
+  private transient boolean pendingWatermarkSync = false;
+  private transient long emittedBatchTimeMs = 0L;
+  private transient volatile boolean stopped = false;
 
   public SingleEmitInputDStream(StreamingContext ssc, RDD<T> rdd) {
+    this(ssc, rdd, false);
+  }
+
+  /**
+   * Creates a {@link SingleEmitInputDStream}. When {@code forceWatermarkSync} is {@code true}, the
+   * batch following the initial emission waits for {@link
+   * GlobalWatermarkHolder#getLastWatermarkedBatchTime()} to reach the initial batch time (up to 60
+   * seconds) before returning an empty RDD.
+   */
+  public SingleEmitInputDStream(StreamingContext ssc, RDD<T> rdd, boolean forceWatermarkSync) {
+    this(ssc, rdd, forceWatermarkSync, DEFAULT_WATERMARK_SYNC_TIMEOUT_MS);
+  }
+
+  @VisibleForTesting
+  SingleEmitInputDStream(
+      StreamingContext ssc, RDD<T> rdd, boolean forceWatermarkSync, long watermarkSyncTimeoutMs) {
     super(ssc, rdd, JavaSparkContext$.MODULE$.fakeClassTag());
+    this.forceWatermarkSync = forceWatermarkSync;
+    this.watermarkSyncTimeoutMs = watermarkSyncTimeoutMs;
+  }
+
+  @Override
+  public void stop() {
+    this.stopped = true;
+    super.stop();
   }
 
   @Override
   public Option<RDD<T>> compute(Time validTime) {
     if (this.emitted) {
-      return Option.apply(this.emptyRDD());
+      if (pendingWatermarkSync
+          && validTime != null
+          && validTime.milliseconds() > emittedBatchTimeMs) {
+        waitForEmittedBatch(validTime);
+        pendingWatermarkSync = false;
+      }
+      if (isContextStopped()) {
+        return Option.empty();
+      }
+      try {
+        return Option.apply(this.emptyRDD());
+      } catch (IllegalStateException e) {
+        if (isContextStopped()) {
+          return Option.empty();
+        }
+        throw e;
+      }
     } else {
       this.emitted = true;
+      if (forceWatermarkSync && validTime != null && validTime.milliseconds() > 0) {
+        emittedBatchTimeMs = validTime.milliseconds();
+        pendingWatermarkSync = true;
+      }
       return super.compute(validTime);
     }
+  }
+
+  private void waitForEmittedBatch(Time validTime) {
+    long timeoutMs =
+        watermarkSyncTimeoutMs > 0 ? watermarkSyncTimeoutMs : DEFAULT_WATERMARK_SYNC_TIMEOUT_MS;
+    long startNanos = System.nanoTime();
+    long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    while (!stopped
+        && !isContextStopped()
+        && GlobalWatermarkHolder.getLastWatermarkedBatchTime() < emittedBatchTimeMs) {
+      if (System.nanoTime() - startNanos >= timeoutNanos) {
+        LOG.warn(
+            "Timed out after {} ms waiting for watermark to advance to emitted batch time {} "
+                + "(lastWatermarkedBatchTime={}); continuing batch {}.",
+            timeoutMs,
+            emittedBatchTimeMs,
+            GlobalWatermarkHolder.getLastWatermarkedBatchTime(),
+            validTime.milliseconds());
+        break;
+      }
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+  }
+
+  private boolean isContextStopped() {
+    StreamingContext ssc = this.context();
+    return ssc != null && ssc.sparkContext() != null && ssc.sparkContext().isStopped();
   }
 
   private RDD<T> emptyRDD() {

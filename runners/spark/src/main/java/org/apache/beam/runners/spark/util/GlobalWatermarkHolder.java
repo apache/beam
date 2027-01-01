@@ -308,7 +308,6 @@ public class GlobalWatermarkHolder {
     }
   }
 
-  @VisibleForTesting
   public static synchronized void clear() {
     sourceTimes.clear();
     lastWatermarkedBatchTime = 0;
