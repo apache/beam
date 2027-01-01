@@ -467,20 +467,30 @@ public class AvroCoder<T> extends CustomCoder<T> {
     return datumFactory instanceof AvroDatumFactory.ReflectDatumFactory;
   }
 
+  @SuppressWarnings("nullness") // EncoderFactory accepts a null reuse but is unannotated
+  private static BinaryEncoder getEncoder(OutputStream outStream, @Nullable BinaryEncoder encoder) {
+    return ENCODER_FACTORY.directBinaryEncoder(outStream, encoder);
+  }
+
   @Override
   public void encode(T value, OutputStream outStream) throws IOException {
     // Get a BinaryEncoder instance from the ThreadLocal cache and attempt to reuse it.
-    BinaryEncoder encoderInstance = ENCODER_FACTORY.directBinaryEncoder(outStream, encoder.get());
+    BinaryEncoder encoderInstance = getEncoder(outStream, encoder.get());
     // Save the potentially-new instance for reuse later.
     encoder.set(encoderInstance);
     datumWriter.write(value, encoderInstance);
     // Direct binary encoder does not buffer any data and need not be flushed.
   }
 
+  @SuppressWarnings("nullness") // DecoderFactory accepts a null reuse but is unannotated
+  private static BinaryDecoder getDecoder(InputStream inStream, @Nullable BinaryDecoder decoder) {
+    return DECODER_FACTORY.directBinaryDecoder(inStream, decoder);
+  }
+
   @Override
   public T decode(InputStream inStream) throws IOException {
     // Get a BinaryDecoder instance from the ThreadLocal cache and attempt to reuse it.
-    BinaryDecoder decoderInstance = DECODER_FACTORY.directBinaryDecoder(inStream, decoder.get());
+    BinaryDecoder decoderInstance = getDecoder(inStream, decoder.get());
     // Save the potentially-new instance for later.
     decoder.set(decoderInstance);
     return readWithoutReuse(decoderInstance);
