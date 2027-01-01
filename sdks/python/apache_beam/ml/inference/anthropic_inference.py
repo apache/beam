@@ -70,10 +70,8 @@ import logging
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from typing import Optional
-from typing import TypeVar
 from typing import Union
 
 from anthropic import Anthropic
@@ -86,18 +84,6 @@ from apache_beam.ml.inference.base import RemoteModelHandler
 from apache_beam.ml.inference.base import _validate_batching_args
 
 LOGGER = logging.getLogger("AnthropicModelHandler")
-
-# Upper bound on the number of in-flight HTTP requests issued concurrently for
-# a single batch. The Messages API takes one conversation per request, so the
-# request functions send one request per element. Bounds thread usage when
-# adaptive batching produces large batches; use max_batch_size to further
-# limit per-batch concurrency. Also the default max_batch_size for those
-# functions: a failed request retries the whole batch, so a larger batch only
-# adds work to repeat.
-_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
-
-_InputT = TypeVar('_InputT')
-_OutputT = TypeVar('_OutputT')
 
 
 def _retry_on_appropriate_error(exception: Exception) -> bool:
@@ -116,28 +102,6 @@ def _retry_on_appropriate_error(exception: Exception) -> bool:
   if not isinstance(exception, APIStatusError):
     return False
   return exception.status_code == 429 or exception.status_code >= 500
-
-
-def _fan_out(fn: Callable[[_InputT], _OutputT],
-             items: Sequence[_InputT]) -> list[_OutputT]:
-  """Applies fn to each item concurrently and returns results in input order.
-
-  The synchronous Anthropic client is safe to share across threads (its
-  underlying httpx connection pool is guarded by thread locks), so per-item
-  requests are dispatched on a bounded thread pool while reusing the client's
-  pooled connections. If any request raises, pending requests are cancelled
-  and the first exception (in input order) is propagated so Beam's retry logic
-  can handle the batch.
-  """
-  if len(items) <= 1:
-    return [fn(item) for item in items]
-  executor = ThreadPoolExecutor(
-      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
-      thread_name_prefix='AnthropicModelHandler')
-  try:
-    return list(executor.map(fn, items))
-  finally:
-    executor.shutdown(wait=True, cancel_futures=True)
 
 
 def message_from_string(
@@ -167,7 +131,7 @@ def message_from_string(
         }],
         **inference_args)
 
-  return _fan_out(_request, batch)
+  return utils._fan_out(_request, batch, 'AnthropicModelHandler')
 
 
 def message_from_conversation(
@@ -191,7 +155,7 @@ def message_from_conversation(
     return client.messages.create(
         model=model_name, messages=messages, **inference_args)
 
-  return _fan_out(_request, batch)
+  return utils._fan_out(_request, batch, 'AnthropicModelHandler')
 
 
 class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
@@ -285,7 +249,7 @@ class AnthropicModelHandler(RemoteModelHandler[Any, PredictionResult,
     skip_default = sized_by_element_size_fn or custom_request_fn
     if max_batch_size is None and not skip_default:
       max_batch_size = max(
-          min_batch_size or 0, _MAX_CONCURRENT_REQUESTS_PER_BATCH)
+          min_batch_size or 0, utils._MAX_CONCURRENT_REQUESTS_PER_BATCH)
     if max_batch_size is not None:
       self._batching_kwargs["max_batch_size"] = max_batch_size
     if max_batch_duration_secs is not None:

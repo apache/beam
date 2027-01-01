@@ -21,9 +21,13 @@ Util/helper functions used in apache_beam.ml.inference.
 """
 import os
 import re
+from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from typing import Optional
+from typing import TypeVar
 from typing import Union
 
 import apache_beam as beam
@@ -31,6 +35,7 @@ from apache_beam.coders import FloatCoder
 from apache_beam.io.fileio import EmptyMatchTreatment
 from apache_beam.io.fileio import MatchContinuously
 from apache_beam.io.filesystem import FileMetadata
+from apache_beam.metrics.metric import Metrics
 from apache_beam.ml.inference.base import ModelMetadata
 from apache_beam.ml.inference.base import PredictionResult
 from apache_beam.transforms import trigger
@@ -45,6 +50,91 @@ from apache_beam.utils.timestamp import Timestamp
 # path a fresh timestamp and never compares models with each other, so every
 # watched file is keyed the same way.
 _GLOBAL_MODEL_KEY = 'WatchFilePattern'
+
+# Upper bound on the number of in-flight requests issued concurrently for a
+# single batch by request functions that send one request per input. Bounds
+# thread usage when adaptive batching produces large batches; use
+# max_batch_size to further limit per-batch concurrency. Also the default
+# max_batch_size for those functions: a failed request retries the whole batch,
+# so a larger batch only adds work to repeat.
+_MAX_CONCURRENT_REQUESTS_PER_BATCH = 32
+
+_InputT = TypeVar('_InputT')
+_OutputT = TypeVar('_OutputT')
+
+
+def _fan_out(
+    fn: Callable[[_InputT], _OutputT],
+    items: Sequence[_InputT],
+    thread_name_prefix: str) -> list[_OutputT]:
+  """Applies fn to each item concurrently and returns results in input order.
+
+  The items are dispatched on a bounded thread pool, so a client used by fn has
+  to be safe to share across threads. The synchronous OpenAI, Anthropic and
+  google-genai clients are: their HTTP connection pools are thread-safe, and
+  google-genai guards credential refreshes with a lock. If any request raises,
+  pending requests are cancelled and the first exception (in input order) is
+  propagated so Beam's retry logic can handle the batch.
+  """
+  if len(items) <= 1:
+    return [fn(item) for item in items]
+  executor = ThreadPoolExecutor(
+      max_workers=min(len(items), _MAX_CONCURRENT_REQUESTS_PER_BATCH),
+      thread_name_prefix=thread_name_prefix)
+  try:
+    return list(executor.map(fn, items))
+  finally:
+    executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _read_token_count(usage: Any, name: str) -> int:
+  """Returns a token count from the usage of a response, or 0 if it is unknown.
+
+  APIs can leave out the usage or parts of it, and the clients don't always
+  reject invalid values.
+  """
+  value = getattr(usage, name, None)
+  return value if isinstance(value, int) and value > 0 else 0
+
+
+def _count_tokens(
+    namespace: str, input_tokens: int, output_tokens: int) -> None:
+  """Adds the tokens of a response to the counters of the step.
+
+  Must be called on the thread that processes the bundle. Counter updates from
+  other threads are ignored.
+  """
+  # Skip unknown counts instead of reporting 0, and numbers that don't fit into
+  # a signed 64-bit counter.
+  if 0 < input_tokens < 2**63:
+    Metrics.counter(namespace, 'num_input_tokens').inc(input_tokens)
+  if 0 < output_tokens < 2**63:
+    Metrics.counter(namespace, 'num_output_tokens').inc(output_tokens)
+
+
+def _fan_out_and_count_tokens(
+    fn: Callable[[_InputT], _OutputT],
+    items: Sequence[_InputT],
+    namespace: str,
+    get_tokens: Callable[[_OutputT], tuple[int, int]]) -> list[_OutputT]:
+  """Calls _fan_out and counts the tokens of every response.
+
+  This includes the responses of a batch in which another request failed. They
+  are dropped here, so RemoteModelHandler never sees them, but their tokens were
+  used. get_tokens returns the number of input and output tokens of a response.
+  """
+  tokens: list[tuple[int, int]] = []
+
+  def _call(item: _InputT) -> _OutputT:
+    response = fn(item)
+    tokens.append(get_tokens(response))
+    return response
+
+  try:
+    return _fan_out(_call, items, thread_name_prefix=namespace)
+  finally:
+    for input_tokens, output_tokens in tokens:
+      _count_tokens(namespace, input_tokens, output_tokens)
 
 
 def _convert_to_result(

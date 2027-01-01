@@ -17,7 +17,10 @@
 # pytype: skip-file
 
 import pickle
+import threading
+import time
 import unittest
+from unittest import mock
 
 import numpy
 
@@ -58,6 +61,61 @@ def _emit():
 
 def _model_ids(pcoll, label='ModelIds'):
   return pcoll | label >> beam.Map(lambda model: model.model_id)
+
+
+class FanOutTest(unittest.TestCase):
+  def test_uses_no_threads_for_fewer_than_two_items(self):
+    self.assertEqual(utils._fan_out(str, [], 'Test'), [])
+    self.assertEqual(
+        utils._fan_out(lambda _: threading.current_thread(), ['a'], 'Test'),
+        [threading.current_thread()])
+
+  def test_names_the_threads(self):
+    names = utils._fan_out(
+        lambda _: threading.current_thread().name, ['a', 'b'], 'TestHandler')
+    self.assertTrue(all(name.startswith('TestHandler') for name in names))
+
+  def test_raises_the_first_error_in_input_order(self):
+    second_failed = threading.Event()
+
+    def fail(item):
+      if item == 'first':
+        second_failed.wait(30)
+      else:
+        second_failed.set()
+      raise ValueError(item)
+
+    with self.assertRaisesRegex(ValueError, 'first'):
+      utils._fan_out(fail, ['first', 'second'], 'Test')
+
+  @mock.patch.object(utils, '_MAX_CONCURRENT_REQUESTS_PER_BATCH', 2)
+  def test_error_cancels_pending_items_and_waits_for_running_ones(self):
+    second_started = threading.Event()
+    started, finished = [], []
+
+    def run(item):
+      started.append(item)
+      if item == 0:
+        second_started.wait(30)
+        raise ValueError()
+      second_started.set()
+      time.sleep(0.1)
+      finished.append(item)
+
+    with self.assertRaises(ValueError):
+      utils._fan_out(run, range(10), 'Test')
+    self.assertLess(len(started), 10)
+    self.assertEqual(sorted(finished), sorted(started)[1:])
+
+
+class CountTokensTest(unittest.TestCase):
+  @mock.patch.object(utils.Metrics, 'counter')
+  def test_skips_numbers_that_a_counter_cannot_hold(self, counter):
+    utils._count_tokens('TestHandler', 2**63, 5)
+    counter.assert_called_once_with('TestHandler', 'num_output_tokens')
+    counter.reset_mock()
+    utils._count_tokens('TestHandler', 5, 2**63)
+    counter.assert_called_once_with('TestHandler', 'num_input_tokens')
 
 
 class WatchFilePatternTest(unittest.TestCase):
