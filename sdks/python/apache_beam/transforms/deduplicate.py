@@ -92,9 +92,12 @@ class DeduplicatePerKey(ptransform.PTransform):
 
         if processing_time_duration is not None:
           processing_timer.set(
-              timestamp.Timestamp.now() + processing_time_duration)
+              min(
+                  timestamp.Timestamp.now() + processing_time_duration,
+                  timestamp.MAX_TIMESTAMP))
         if event_time_duration is not None:
-          event_timer.set(ts + event_time_duration)
+          event_timer.set(
+              min(ts + event_time_duration, timestamp.MAX_TIMESTAMP))
         seen_state.add(True)
         self.kept_counter.inc()
         yield kv

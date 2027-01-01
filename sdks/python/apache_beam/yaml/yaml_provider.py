@@ -26,7 +26,6 @@ import hashlib
 import inspect
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -66,7 +65,6 @@ from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import python_callable
 from apache_beam.utils import subprocess_server
 from apache_beam.utils.timestamp import MAX_TIMESTAMP
-from apache_beam.utils.timestamp import Duration
 from apache_beam.version import __version__ as beam_version
 from apache_beam.yaml import json_utils
 from apache_beam.yaml import yaml_utils
@@ -790,8 +788,10 @@ def _rows_to_dicts(value):
     value = value._asdict()
   if isinstance(value, Mapping):
     return {k: _rows_to_dicts(v) for k, v in value.items()}
-  elif isinstance(value, (list, tuple)):
+  elif isinstance(value, list):
     return [_rows_to_dicts(v) for v in value]
+  elif isinstance(value, tuple):
+    return tuple(_rows_to_dicts(v) for v in value)
   else:
     return value
 
@@ -806,8 +806,18 @@ def _untyped_rows_to_dicts(value, field_type):
     return None
   type_info = field_type.WhichOneof('type_info')
   if type_info == 'logical_type':
-    if field_type.logical_type.urn == schemas.PYTHON_ANY_URN:
+    urn = field_type.logical_type.urn
+    representation = field_type.logical_type.representation
+    if urn == schemas.PYTHON_ANY_URN:
       return _rows_to_dicts(value)
+    elif urn == schemas.FIXED_TUPLE_URN:
+      fields = representation.row_type.schema.fields
+      return tuple(
+          _untyped_rows_to_dicts(v, f.type)
+          for v, f in zip(value, fields, strict=True))
+    elif urn == schemas.VAR_TUPLE_URN:
+      element_type = representation.array_type.element_type
+      return tuple(_untyped_rows_to_dicts(v, element_type) for v in value)
   elif type_info in ('array_type', 'iterable_type'):
     element_type = getattr(field_type, type_info).element_type
     return [_untyped_rows_to_dicts(v, element_type) for v in value]
@@ -836,12 +846,11 @@ class _KeyByEncodedFields(beam.DoFn):
     # This can't be done in __init__ as RowCoder is always pickled as a
     # non-deterministic coder.
     self._key_coder = self._key_coder.as_deterministic_coder('Deduplicate')
+    self._key_type = schema_pb2.FieldType(
+        row_type=schema_pb2.RowType(schema=self._key_coder.schema))
 
   def process(self, row):
-    key = _untyped_rows_to_dicts(
-        row,
-        schema_pb2.FieldType(
-            row_type=schema_pb2.RowType(schema=self._key_coder.schema)))
+    key = _untyped_rows_to_dicts(row, self._key_type)
     yield self._key_coder.encode(key), row
 
 
@@ -1403,10 +1412,9 @@ class YamlProviders:
       self._keys = list(dict.fromkeys(keys))
       seconds = YamlProviders.WindowInto._parse_duration(
           duration, 'duration', 'Deduplicate')
-      # Timers can't be set past the maximum timestamp, and a positive duration
-      # can still round down to zero microseconds.
-      if (not math.isfinite(seconds) or
-          not 0 < Duration.of(seconds).micros <= MAX_TIMESTAMP.micros):
+      # Durations have microsecond precision, and a longer one than the maximum
+      # timestamp is most likely a mistake. This also rejects nan and inf.
+      if not 1e-6 <= seconds <= MAX_TIMESTAMP.micros // 10**6:
         raise ValueError(
             'Deduplicate duration must be at least 1 microsecond and at most '
             f'{MAX_TIMESTAMP.micros // 10**6}s, got {duration!r}.')

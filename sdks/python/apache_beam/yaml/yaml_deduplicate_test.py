@@ -38,6 +38,7 @@ from apache_beam.typehints.schemas import schema_field
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.yaml import json_utils
 from apache_beam.yaml.yaml_provider import YamlProviders
+from apache_beam.yaml.yaml_provider import _rows_to_dicts
 from apache_beam.yaml.yaml_transform import YamlTransform
 
 try:
@@ -58,6 +59,8 @@ DATA_TYPE = RowTypeConstraint.from_fields([('tenant', str), ('event_id', int),
 
 MapKeyRow = NamedTuple('MapKeyRow', [('key', Mapping[str, int])])
 AnyKeyRow = NamedTuple('AnyKeyRow', [('key', Any)])
+FixedTupleKeyRow = NamedTuple('FixedTupleKeyRow', [('key', tuple[int, Any])])
+VarTupleKeyRow = NamedTuple('VarTupleKeyRow', [('key', tuple[Any, ...])])
 
 
 def _options():
@@ -267,6 +270,16 @@ class YamlDeduplicateTest(unittest.TestCase):
     rows = [AnyKeyRow(k) for k in ('a', 'a', dict(a=1, b=2), dict(b=2, a=1))]
     self._assert_kept(rows, AnyKeyRow, 'key', rows[1:3])
 
+  def test_list_and_tuple_in_untyped_key(self):
+    rows = [AnyKeyRow(k) for k in ([1, 2], (1, 2), (1, 2))]
+    self._assert_kept(rows, AnyKeyRow, 'key', rows[:2])
+
+  def test_rows_in_tuple_key(self):
+    for row_type in (FixedTupleKeyRow, VarTupleKeyRow):
+      with self.subTest(row_type=row_type):
+        rows = [row_type((1, beam.Row(a=a))) for a in (1, 1, 2)]
+        self._assert_kept(rows, row_type, 'key', rows[1:])
+
   def test_rows_in_untyped_key(self):
     # The first input has rows of a known type, which the others don't.
     with beam.Pipeline(options=_options()) as p:
@@ -302,12 +315,20 @@ class YamlDeduplicateTest(unittest.TestCase):
                 duration: 10m
           output: Deduplicate
           ''')
-      assert_that(result | beam.combiners.Count.Globally(), equal_to([4]))
+      assert_that(
+          result | beam.Map(lambda x: _rows_to_dicts(x.key)),
+          equal_to([{
+              'a': 1
+          }, {
+              'a': 1, 'b': None
+          }, 2, [{
+              'a': 1
+          }, 2]]))
 
   def test_rows_in_partly_untyped_key(self):
     # These keys have a known type that is untyped further down.
-    for key, other in (('[{a: 1}, 2]', '[{a: 1}, 3]'),
-                       ('{x: {a: 1}}', '{x: 2}')):
+    for key, other in (([{'a': 1}, 2], [{'a': 1}, 3]),
+                       ({'x': {'a': 1}}, {'x': 2})):
       with self.subTest(key=key):
         with beam.Pipeline(options=_options()) as p:
           result = p | YamlTransform(
@@ -325,7 +346,9 @@ class YamlDeduplicateTest(unittest.TestCase):
                     keys: key
                     duration: 10m
               ''')
-          assert_that(result | beam.combiners.Count.Globally(), equal_to([2]))
+          assert_that(
+              result | beam.Map(lambda x: _rows_to_dicts(x.key)),
+              equal_to([key, other]))
 
   def test_counters(self):
     p = beam.Pipeline(options=_options())
@@ -398,7 +421,9 @@ class YamlDeduplicateTest(unittest.TestCase):
                      0,
                      '-5s',
                      '1e18s',
+                     '1e305s',
                      '1e309s',
+                     float('nan'),
                      '1e-7s',
                      '0.0004ms'):
       with self.subTest(duration=duration):

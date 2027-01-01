@@ -20,6 +20,7 @@
 """Unit tests for deduplicate transform by using TestStream."""
 
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -33,6 +34,7 @@ from apache_beam.testing.util import equal_to
 from apache_beam.testing.util import equal_to_per_window
 from apache_beam.transforms import deduplicate
 from apache_beam.transforms import window
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import Duration
 from apache_beam.utils.timestamp import Timestamp
 
@@ -179,6 +181,22 @@ class DeduplicateTest(unittest.TestCase):
 
     self.assertEqual(counter('deduplicate_kept'), 2)
     self.assertEqual(counter('deduplicate_dropped'), 2)
+
+  def test_timers_are_not_set_past_max_timestamp(self):
+    duration = Duration(micros=MAX_TIMESTAMP.micros)
+    dofn = deduplicate.DeduplicatePerKey(
+        processing_time_duration=duration,
+        event_time_duration=duration)._create_deduplicate_fn()
+    seen_state = mock.Mock(read=lambda: [])
+    processing_timer, event_timer = mock.Mock(), mock.Mock()
+    list(
+        dofn.process(('k', 'v'),
+                     Timestamp(1),
+                     seen_state,
+                     processing_timer,
+                     event_timer))
+    processing_timer.set.assert_called_once_with(MAX_TIMESTAMP)
+    event_timer.set.assert_called_once_with(MAX_TIMESTAMP)
 
 
 if __name__ == '__main__':
