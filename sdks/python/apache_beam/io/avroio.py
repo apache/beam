@@ -43,7 +43,10 @@ that can be used to write a given ``PCollection`` of Python objects to an
 Avro file.
 """
 # pytype: skip-file
+import datetime
+import decimal
 import os
+import uuid
 from functools import partial
 from typing import Any
 from typing import Callable
@@ -64,6 +67,8 @@ from apache_beam.io.iobase import Read
 from apache_beam.portability.api import schema_pb2
 from apache_beam.transforms import PTransform
 from apache_beam.typehints import schemas
+from apache_beam.utils.timestamp import DateTime
+from apache_beam.utils.timestamp import Timestamp
 
 __all__ = [
     'ReadFromAvro',
@@ -575,6 +580,20 @@ BEAM_PRIMITIVES_TO_AVRO_PRIMITIVES = {
 
 _AvroSchemaType = Union[str, list, dict]
 
+# fastavro decodes these logical types to Python objects, so the Beam field
+# must use the matching Python type rather than the underlying primitive.
+# Keyed like fastavro.read.LOGICAL_READERS, on f'{type}-{logicalType}'.
+AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES = {
+    'long-timestamp-millis': Timestamp,
+    'long-timestamp-micros': Timestamp,
+    'long-local-timestamp-millis': DateTime,
+    'long-local-timestamp-micros': DateTime,
+    'int-date': datetime.date,
+    'bytes-decimal': decimal.Decimal,
+    'fixed-decimal': decimal.Decimal,
+    'string-uuid': str,
+}
+
 
 def avro_union_type_to_beam_type(union_type: list) -> schema_pb2.FieldType:
   """convert an avro union type to a beam type
@@ -605,7 +624,15 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     # Union type
     return avro_union_type_to_beam_type(avro_type)
   type_name = avro_type['type']
-  if type_name in AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES:
+  logical_key = f"{type_name}-{avro_type.get('logicalType')}"
+  # Logical types this fastavro version does not decode, and mismatched ones,
+  # stay raw and keep their primitive type.
+  if logical_key in fastavro.read.LOGICAL_READERS:
+    # Any is for the types that have no matching Beam type (time-*,
+    # fixed-duration).
+    return schemas.typing_to_runner_api(
+        AVRO_LOGICAL_TYPES_TO_PYTHON_TYPES.get(logical_key, Any))
+  elif type_name in AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES:
     return schema_pb2.FieldType(
         atomic_type=AVRO_PRIMITIVES_TO_BEAM_PRIMITIVES[type_name])
   elif type_name in ('fixed', 'enum'):
@@ -632,10 +659,18 @@ def avro_type_to_beam_type(avro_type: _AvroSchemaType) -> schema_pb2.FieldType:
     raise ValueError(f'Unable to convert {avro_type} to a Beam schema.')
 
 
+def _is_record_schema(avro_schema: _AvroSchemaType) -> bool:
+  # A record with its own logical type reader is decoded to any Python object.
+  return (
+      isinstance(avro_schema, dict) and avro_schema['type'] == 'record' and
+      f"record-{avro_schema.get('logicalType')}"
+      not in fastavro.read.LOGICAL_READERS)
+
+
 def avro_schema_to_beam_schema(
     avro_schema: _AvroSchemaType) -> schema_pb2.Schema:
   beam_type = avro_type_to_beam_type(avro_schema)
-  if isinstance(avro_schema, dict) and avro_schema['type'] == 'record':
+  if _is_record_schema(avro_schema):
     return beam_type.row_type.schema
   else:
     return schema_pb2.Schema(fields=[schemas.schema_field('record', beam_type)])
@@ -644,15 +679,14 @@ def avro_schema_to_beam_schema(
 def avro_dict_to_beam_row(
     avro_schema: _AvroSchemaType,
     beam_schema: schema_pb2.Schema) -> Callable[[Any], Any]:
-  if isinstance(avro_schema, str):
-    return avro_dict_to_beam_row({'type': avro_schema})
-  if avro_schema['type'] == 'record':
+  if _is_record_schema(avro_schema):
     to_row = avro_value_to_beam_value(
         schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=beam_schema)))
   else:
+    convert = avro_value_to_beam_value(beam_schema.fields[0].type)
 
     def to_row(record):
-      return beam.Row(record=record)
+      return beam.Row(record=convert(record))
 
   return beam.typehints.with_output_types(
       schemas.named_tuple_from_schema(beam_schema))(
@@ -661,8 +695,19 @@ def avro_dict_to_beam_row(
 
 def avro_value_to_beam_value(
     beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
+  convert = _avro_value_to_beam_value(beam_type)
+  if beam_type.nullable and beam_type.WhichOneof("type_info") != "atomic_type":
+    return lambda value: None if value is None else convert(value)
+  return convert
+
+
+def _avro_value_to_beam_value(
+    beam_type: schema_pb2.FieldType) -> Callable[[Any], Any]:
   type_info = beam_type.WhichOneof("type_info")
   if type_info == "atomic_type":
+    if beam_type.atomic_type == schema_pb2.STRING:
+      # fastavro decodes the uuid logical type to uuid.UUID.
+      return lambda value: str(value) if isinstance(value, uuid.UUID) else value
     return lambda value: value
   elif type_info == "array_type":
     element_converter = avro_value_to_beam_value(
@@ -689,6 +734,13 @@ def avro_value_to_beam_value(
         {name: convert(value[name])
          for (name, convert) in converters.items()})
   elif type_info == "logical_type":
+    # typing_to_runner_api(Timestamp) can give any of these timestamp types.
+    if beam_type.logical_type.urn in (schemas.MicrosInstant.urn(),
+                                      schemas.MillisInstant.urn(),
+                                      schemas.ParameterizedTimestamp.urn()):
+      return Timestamp.from_utc_datetime
+    if beam_type.logical_type.urn == schemas.DateTimeLogicalType.urn():
+      return DateTime.from_datetime
     return lambda value: value
   else:
     raise ValueError(f"Unrecognized type_info: {type_info!r}")
