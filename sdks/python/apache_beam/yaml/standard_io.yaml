@@ -766,6 +766,11 @@
         'max_buffer_size': 'max_buffer_size'
         'parallelism': 'parallelism'
         'error_handling': 'error_handling'
+        'ddsource': 'ddsource'
+        'ddtags': 'ddtags'
+        'hostname': 'hostname'
+        'service': 'service'
+        'allow_per_row_metadata': 'allow_per_row_metadata'
     underlying_provider:
       type: beamJar
       transforms:

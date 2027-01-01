@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.auto.service.AutoService;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
@@ -109,10 +110,20 @@ public class DatadogWriteSchemaTransformProvider
               .addNullableField("statusMessage", Schema.FieldType.STRING)
               .build();
 
+      boolean allowPerRowMetadata = Boolean.TRUE.equals(configuration.getAllowPerRowMetadata());
       PCollectionTuple convertResult =
           inputRows.apply(
               "Convert to DatadogEvent",
-              ParDo.of(new RowToEventFn(handleErrors, ERROR_TAG, dynamicErrorSchema))
+              ParDo.of(
+                      new RowToEventFn(
+                          handleErrors,
+                          ERROR_TAG,
+                          dynamicErrorSchema,
+                          configuration.getDdsource(),
+                          configuration.getDdtags(),
+                          configuration.getHostname(),
+                          configuration.getService(),
+                          allowPerRowMetadata))
                   .withOutputTags(EVENT_TAG, TupleTagList.of(ERROR_TAG)));
 
       PCollection<DatadogEvent> datadogEvents =
@@ -209,26 +220,53 @@ public class DatadogWriteSchemaTransformProvider
         .build();
   }
 
+  private static @Nullable String resolveMetadataField(
+      Schema schema,
+      Row row,
+      String fieldName,
+      @Nullable String staticValue,
+      boolean allowPerRowMetadata) {
+    if (staticValue != null) {
+      return staticValue;
+    }
+    if (allowPerRowMetadata && schema.hasField(fieldName)) {
+      return row.getString(fieldName);
+    }
+    return null;
+  }
+
   static DatadogEvent rowToEvent(Row row) {
+    return rowToEvent(row, null, null, null, null, false);
+  }
+
+  static DatadogEvent rowToEvent(
+      Row row,
+      @Nullable String staticDdsource,
+      @Nullable String staticDdtags,
+      @Nullable String staticHostname,
+      @Nullable String staticService,
+      boolean allowPerRowMetadata) {
     DatadogEvent.Builder builder = DatadogEvent.newBuilder();
     Schema schema = row.getSchema();
 
     String ddsource =
-        schema.hasField(DatadogEvent.SOURCE) ? row.getString(DatadogEvent.SOURCE) : null;
+        resolveMetadataField(schema, row, DatadogEvent.SOURCE, staticDdsource, allowPerRowMetadata);
     if (ddsource != null) {
       builder.withSource(ddsource);
     }
-    String ddtags = schema.hasField(DatadogEvent.TAGS) ? row.getString(DatadogEvent.TAGS) : null;
+    String ddtags =
+        resolveMetadataField(schema, row, DatadogEvent.TAGS, staticDdtags, allowPerRowMetadata);
     if (ddtags != null) {
       builder.withTags(ddtags);
     }
     String hostname =
-        schema.hasField(DatadogEvent.HOSTNAME) ? row.getString(DatadogEvent.HOSTNAME) : null;
+        resolveMetadataField(
+            schema, row, DatadogEvent.HOSTNAME, staticHostname, allowPerRowMetadata);
     if (hostname != null) {
       builder.withHostname(hostname);
     }
     String service =
-        schema.hasField(DatadogEvent.SERVICE) ? row.getString(DatadogEvent.SERVICE) : null;
+        resolveMetadataField(schema, row, DatadogEvent.SERVICE, staticService, allowPerRowMetadata);
     if (service != null) {
       builder.withService(service);
     }
@@ -243,17 +281,42 @@ public class DatadogWriteSchemaTransformProvider
     private final boolean handleErrors;
     private final TupleTag<Row> errorOutputTag;
     private final Schema errorSchema;
+    private final @Nullable String staticDdsource;
+    private final @Nullable String staticDdtags;
+    private final @Nullable String staticHostname;
+    private final @Nullable String staticService;
+    private final boolean allowPerRowMetadata;
 
-    RowToEventFn(boolean handleErrors, TupleTag<Row> errorOutputTag, Schema errorSchema) {
+    RowToEventFn(
+        boolean handleErrors,
+        TupleTag<Row> errorOutputTag,
+        Schema errorSchema,
+        @Nullable String staticDdsource,
+        @Nullable String staticDdtags,
+        @Nullable String staticHostname,
+        @Nullable String staticService,
+        boolean allowPerRowMetadata) {
       this.handleErrors = handleErrors;
       this.errorOutputTag = errorOutputTag;
       this.errorSchema = errorSchema;
+      this.staticDdsource = staticDdsource;
+      this.staticDdtags = staticDdtags;
+      this.staticHostname = staticHostname;
+      this.staticService = staticService;
+      this.allowPerRowMetadata = allowPerRowMetadata;
     }
 
     @ProcessElement
     public void processElement(ProcessContext c) {
       try {
-        c.output(rowToEvent(c.element()));
+        c.output(
+            rowToEvent(
+                c.element(),
+                staticDdsource,
+                staticDdtags,
+                staticHostname,
+                staticService,
+                allowPerRowMetadata));
       } catch (Exception e) {
         if (handleErrors) {
           String rowString = c.element().toString();

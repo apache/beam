@@ -24,6 +24,18 @@ fixtures:
         - { ddsource: "apache-beam2", ddtags: "test-tags2", hostname: "test-host", service: "test-service", message: "Event for label 37a" }
         - { ddsource: "apache-beam3", ddtags: "test-tags3", hostname: "test-host", service: "test-service", message: "Event for label 389a" }
         - { ddsource: "apache-beam4", ddtags: "test-tags4", hostname: "test-host", service: "test-service", message: "Event for label 3821b" }
+  - name: FAKE_DATADOG_SERVER_DEFAULT
+    type: "apache_beam.yaml.test_utils.datadog_test_utils.temp_fake_datadog_server"
+    config:
+      expected_records:
+        - { message: "Default omission event 1" }
+        - { message: "Default omission event 2" }
+  - name: FAKE_DATADOG_SERVER_STATIC
+    type: "apache_beam.yaml.test_utils.datadog_test_utils.temp_fake_datadog_server"
+    config:
+      expected_records:
+        - { ddsource: "static-source", ddtags: "static:tag", hostname: "static-host", service: "static-service", message: "Static override event 1" }
+        - { ddsource: "static-source", ddtags: "static:tag", hostname: "static-host", service: "static-service", message: "Static override event 2" }
 
 pipelines:
   - pipeline:
@@ -46,6 +58,7 @@ pipelines:
             batch_count: 2
             max_buffer_size: 1000
             parallelism: 1
+            allow_per_row_metadata: true
             error_handling:
               output: error_output
         - type: MapToFields
@@ -60,4 +73,45 @@ pipelines:
             elements:
               - { failed_source: "apache-beam-broken" }
         # Asserting good records is taken care of by the fixture
+  - pipeline:
+      type: composite
+      transforms:
+        - type: Create
+          config:
+            elements:
+              - { ddsource: "row-source-1", ddtags: "row:tag1", hostname: "row-host-1", service: "row-service-1", message: "Default omission event 1" }
+              - { ddsource: "row-source-2", ddtags: "row:tag2", hostname: "row-host-2", service: "row-service-2", message: "Default omission event 2" }
+        - type: WriteToDatadog
+          input: Create
+          config:
+            url: "{FAKE_DATADOG_SERVER_DEFAULT.url}"
+            api_key: "{FAKE_DATADOG_SERVER_DEFAULT.api_key}"
+            min_batch_count: 1
+            batch_count: 2
+            max_buffer_size: 1000
+            parallelism: 1
+        # Asserting only message is received when allow_per_row_metadata is omitted
+  - pipeline:
+      type: composite
+      transforms:
+        - type: Create
+          config:
+            elements:
+              - { ddsource: "row-source-1", ddtags: "row:tag1", hostname: "row-host-1", service: "row-service-1", message: "Static override event 1" }
+              - { ddsource: "row-source-2", ddtags: "row:tag2", hostname: "row-host-2", service: "row-service-2", message: "Static override event 2" }
+        - type: WriteToDatadog
+          input: Create
+          config:
+            url: "{FAKE_DATADOG_SERVER_STATIC.url}"
+            api_key: "{FAKE_DATADOG_SERVER_STATIC.api_key}"
+            min_batch_count: 1
+            batch_count: 2
+            max_buffer_size: 1000
+            parallelism: 1
+            ddsource: "static-source"
+            ddtags: "static:tag"
+            hostname: "static-host"
+            service: "static-service"
+            allow_per_row_metadata: true
+        # Asserting static metadata overrides per-row values even when allow_per_row_metadata is true
 

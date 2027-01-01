@@ -23,14 +23,28 @@ import static org.apache.beam.sdk.io.datadog.DatadogWriteSchemaTransformProvider
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockserver.integration.ClientAndServer.startClientAndServer;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
+import java.util.zip.GZIPInputStream;
+import javax.annotation.Nullable;
 import org.apache.beam.sdk.Pipeline.PipelineExecutionException;
 import org.apache.beam.sdk.schemas.AutoValueSchema;
 import org.apache.beam.sdk.schemas.NoSuchSchemaException;
@@ -49,6 +63,10 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockserver.configuration.ConfigurationProperties;
+import org.mockserver.integration.ClientAndServer;
+import org.mockserver.model.HttpRequest;
+import org.mockserver.model.HttpResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -183,7 +201,12 @@ public class DatadogWriteSchemaTransformProviderTest {
             "batch_count",
             "max_buffer_size",
             "parallelism",
-            "error_handling"),
+            "error_handling",
+            "ddsource",
+            "ddtags",
+            "hostname",
+            "service",
+            "allow_per_row_metadata"),
         datadogProvider.configurationSchema().getFields().stream()
             .map(field -> field.getName())
             .collect(Collectors.toSet()));
@@ -192,9 +215,53 @@ public class DatadogWriteSchemaTransformProviderTest {
   @Test
   public void testRowToDatadogEvent() {
     for (int i = 0; i < ROWS.size(); i++) {
-      DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(i));
+      DatadogEvent actual =
+          DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(i), null, null, null, null, true);
       assertEquals(events.get(i), actual);
     }
+  }
+
+  @Test
+  public void testRowToDatadogEventOmitsPerRowMetadataByDefault() {
+    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(ROWS.get(0));
+    DatadogEvent expected = DatadogEvent.newBuilder().withMessage("Hello World 1").build();
+    assertEquals(expected, actual);
+  }
+
+  @Test
+  public void testRowToDatadogEventAppliesStaticOverrides() {
+    Row row = ROWS.get(0);
+
+    DatadogEvent allStatic =
+        DatadogWriteSchemaTransformProvider.rowToEvent(
+            row, "static-source", "static:tag", "static-host", "static-service", true);
+    assertEquals(
+        DatadogEvent.newBuilder()
+            .withSource("static-source")
+            .withTags("static:tag")
+            .withHostname("static-host")
+            .withService("static-service")
+            .withMessage("Hello World 1")
+            .build(),
+        allStatic);
+
+    DatadogEvent partialStaticOptIn =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, "static-svc", true);
+    assertEquals(
+        DatadogEvent.newBuilder()
+            .withSource("my-source")
+            .withTags("tag1:value1,tag2")
+            .withHostname("my-host")
+            .withService("static-svc")
+            .withMessage("Hello World 1")
+            .build(),
+        partialStaticOptIn);
+
+    DatadogEvent partialStaticDefault =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, "static-svc", false);
+    assertEquals(
+        DatadogEvent.newBuilder().withService("static-svc").withMessage("Hello World 1").build(),
+        partialStaticDefault);
   }
 
   @Test
@@ -220,7 +287,8 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withMessage("Hello World 1")
             .build();
 
-    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
     assertEquals(expectedEvent, actual);
   }
 
@@ -255,7 +323,8 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withMessage("Hello World 1")
             .build();
 
-    DatadogEvent actual = DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogEvent actual =
+        DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
     assertEquals(expectedEvent, actual);
   }
 
@@ -292,6 +361,11 @@ public class DatadogWriteSchemaTransformProviderTest {
             .setBatchCount(10)
             .setMaxBufferSize(100L)
             .setParallelism(2)
+            .setDdsource("static-source")
+            .setDdtags("static:tag")
+            .setHostname("static-host")
+            .setService("static-service")
+            .setAllowPerRowMetadata(true)
             .build();
 
     SchemaTransform transform = provider.from(configuration);
@@ -396,7 +470,7 @@ public class DatadogWriteSchemaTransformProviderTest {
             .withFieldValue("message", "Hello World 1")
             .build();
 
-    DatadogWriteSchemaTransformProvider.rowToEvent(row);
+    DatadogWriteSchemaTransformProvider.rowToEvent(row, null, null, null, null, true);
   }
 
   @Test
@@ -510,7 +584,7 @@ public class DatadogWriteSchemaTransformProviderTest {
 
     LOG.info("Schema fields: {}", schema.getFieldNames());
 
-    assertEquals(7, schema.getFieldCount());
+    assertEquals(12, schema.getFieldCount());
     assertTrue(schema.hasField("url"));
     assertTrue(schema.hasField("apiKey"));
     assertTrue(schema.hasField("minBatchCount"));
@@ -518,6 +592,11 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertTrue(schema.hasField("maxBufferSize"));
     assertTrue(schema.hasField("parallelism"));
     assertTrue(schema.hasField("errorHandling"));
+    assertTrue(schema.hasField("ddsource"));
+    assertTrue(schema.hasField("ddtags"));
+    assertTrue(schema.hasField("hostname"));
+    assertTrue(schema.hasField("service"));
+    assertTrue(schema.hasField("allowPerRowMetadata"));
 
     LOG.info("URL field type: {}", schema.getField("url").getType().getTypeName());
     assertEquals(Schema.FieldType.STRING.withNullable(false), schema.getField("url").getType());
@@ -531,5 +610,165 @@ public class DatadogWriteSchemaTransformProviderTest {
     assertEquals(
         Schema.FieldType.row(errorHandlingSchema).withNullable(true),
         schema.getField("errorHandling").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddsource").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("ddtags").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("hostname").getType());
+    assertEquals(Schema.FieldType.STRING.withNullable(true), schema.getField("service").getType());
+    assertEquals(
+        Schema.FieldType.BOOLEAN.withNullable(true),
+        schema.getField("allowPerRowMetadata").getType());
+  }
+
+  private static JsonObject buildExpectedEventJson(
+      @Nullable String ddsource,
+      @Nullable String ddtags,
+      @Nullable String hostname,
+      @Nullable String service,
+      String message) {
+    JsonObject obj = new JsonObject();
+    if (ddsource != null) {
+      obj.addProperty("ddsource", ddsource);
+    }
+    if (ddtags != null) {
+      obj.addProperty("ddtags", ddtags);
+    }
+    if (hostname != null) {
+      obj.addProperty("hostname", hostname);
+    }
+    if (service != null) {
+      obj.addProperty("service", service);
+    }
+    obj.addProperty("message", message);
+    return obj;
+  }
+
+  private static Set<JsonObject> extractRecordedEvents(ClientAndServer mockServer)
+      throws IOException {
+    String expectedPath = "/" + DatadogEventPublisher.DD_URL_PATH;
+    HttpRequest[] requests = mockServer.retrieveRecordedRequests(HttpRequest.request(expectedPath));
+    Set<JsonObject> recorded = new HashSet<>();
+    for (HttpRequest request : requests) {
+      byte[] rawBytes = request.getBodyAsRawBytes();
+      String body;
+      if (rawBytes != null
+          && rawBytes.length >= 2
+          && (rawBytes[0] & 0xff) == 0x1f
+          && (rawBytes[1] & 0xff) == 0x8b) {
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(rawBytes));
+            Reader reader = new InputStreamReader(gis, StandardCharsets.UTF_8)) {
+          StringBuilder sb = new StringBuilder();
+          char[] buf = new char[1024];
+          int len;
+          while ((len = reader.read(buf)) != -1) {
+            sb.append(buf, 0, len);
+          }
+          body = sb.toString();
+        }
+      } else {
+        body = request.getBodyAsString();
+      }
+      JsonArray array = JsonParser.parseString(body).getAsJsonArray();
+      for (JsonElement elem : array) {
+        recorded.add(elem.getAsJsonObject());
+      }
+    }
+    return recorded;
+  }
+
+  private Set<JsonObject> runTransformFromRowConfig(
+      @Nullable String ddsource,
+      @Nullable String ddtags,
+      @Nullable String hostname,
+      @Nullable String service,
+      @Nullable Boolean allowPerRowMetadata)
+      throws IOException {
+    ConfigurationProperties.disableSystemOut(true);
+    String expectedPath = "/" + DatadogEventPublisher.DD_URL_PATH;
+    try (ClientAndServer mockServer = startClientAndServer()) {
+      mockServer
+          .when(HttpRequest.request(expectedPath))
+          .respond(HttpResponse.response().withStatusCode(200));
+
+      DatadogWriteSchemaTransformProvider provider = new DatadogWriteSchemaTransformProvider();
+      Schema configSchema = provider.configurationSchema();
+      Row configRow =
+          Row.withSchema(configSchema)
+              .withFieldValue("url", "http://localhost:" + mockServer.getPort())
+              .withFieldValue("api_key", "test-api-key")
+              .withFieldValue("min_batch_count", 1)
+              .withFieldValue("batch_count", 2)
+              .withFieldValue("parallelism", 1)
+              .withFieldValue("ddsource", ddsource)
+              .withFieldValue("ddtags", ddtags)
+              .withFieldValue("hostname", hostname)
+              .withFieldValue("service", service)
+              .withFieldValue("allow_per_row_metadata", allowPerRowMetadata)
+              .build();
+
+      SchemaTransform transform = provider.from(configRow);
+      PCollection<Row> input = p.apply("Create", Create.of(ROWS).withRowSchema(SCHEMA));
+      PCollectionRowTuple output = transform.expand(PCollectionRowTuple.of(INPUT, input));
+      PAssert.that(output.get(ERROR)).empty();
+
+      p.run().waitUntilFinish();
+      return extractRecordedEvents(mockServer);
+    }
+  }
+
+  @Test
+  public void testEndToEndOmitsPerRowMetadataByDefault() throws IOException {
+    Set<JsonObject> recorded = runTransformFromRowConfig(null, null, null, null, null);
+    Set<JsonObject> expected =
+        Sets.newHashSet(
+            buildExpectedEventJson(null, null, null, null, "Hello World 1"),
+            buildExpectedEventJson(null, null, null, null, "Hello World 2"));
+    assertEquals(expected, recorded);
+  }
+
+  @Test
+  public void testEndToEndAllowPerRowMetadata() throws IOException {
+    Set<JsonObject> recorded = runTransformFromRowConfig(null, null, null, null, true);
+    Set<JsonObject> expected =
+        Sets.newHashSet(
+            buildExpectedEventJson(
+                "my-source", "tag1:value1,tag2", "my-host", "my-service", "Hello World 1"),
+            buildExpectedEventJson("my-source-2", null, "my-host-2", null, "Hello World 2"));
+    assertEquals(expected, recorded);
+  }
+
+  @Test
+  public void testEndToEndStaticMetadataOverridesPerRowMetadata() throws IOException {
+    Set<JsonObject> recorded =
+        runTransformFromRowConfig(
+            "static-source", "static:tag", "static-host", "static-service", true);
+    Set<JsonObject> expected =
+        Sets.newHashSet(
+            buildExpectedEventJson(
+                "static-source", "static:tag", "static-host", "static-service", "Hello World 1"),
+            buildExpectedEventJson(
+                "static-source", "static:tag", "static-host", "static-service", "Hello World 2"));
+    assertEquals(expected, recorded);
+  }
+
+  @Test
+  public void testEndToEndPartialStaticMetadataWithPerRowOptIn() throws IOException {
+    Set<JsonObject> recorded = runTransformFromRowConfig(null, null, null, "static-service", true);
+    Set<JsonObject> expected =
+        Sets.newHashSet(
+            buildExpectedEventJson(
+                "my-source", "tag1:value1,tag2", "my-host", "static-service", "Hello World 1"),
+            buildExpectedEventJson(
+                "my-source-2", null, "my-host-2", "static-service", "Hello World 2"));
+    assertEquals(expected, recorded);
+  }
+
+  @Test
+  public void testEndToEndPartialStaticMetadataWithoutPerRowOptIn() throws IOException {
+    Set<JsonObject> recorded = runTransformFromRowConfig(null, null, null, "static-service", false);
+    Set<JsonObject> expected =
+        Sets.newHashSet(
+            buildExpectedEventJson(null, null, null, "static-service", "Hello World 1"),
+            buildExpectedEventJson(null, null, null, "static-service", "Hello World 2"));
+    assertEquals(expected, recorded);
   }
 }
