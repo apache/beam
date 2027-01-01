@@ -39,7 +39,11 @@ from apache_beam import pvalue
 from apache_beam.coders import coders
 from apache_beam.io.components.adaptive_throttler import AdaptiveThrottler
 from apache_beam.metrics import Metrics
+from apache_beam.options.pipeline_options import TypeOptions
+from apache_beam.transforms.core import DeadLetter
 from apache_beam.transforms.util import BatchElements
+from apache_beam.typehints import typehints
+from apache_beam.typehints.decorators import TypeCheckError
 from apache_beam.utils import retry
 
 try:
@@ -328,12 +332,26 @@ class _Call(beam.PTransform[beam.PCollection[RequestT],
     self._should_backoff = should_backoff
     self._repeater = repeater
     self._throttler = throttler
+    self._exception_handling_args: Optional[tuple] = None
+
+  def with_exception_handling(self, *args, **kwargs):
+    """Enable dead-letter outputs for failed calls.
+
+    Arguments are forwarded to
+    :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
+    """
+    self._exception_handling_args = (args, kwargs)
+    return self
 
   def expand(
       self,
       requests: beam.PCollection[RequestT]) -> beam.PCollection[ResponseT]:
-    return requests | beam.ParDo(
+    pardo = beam.ParDo(
         _CallDoFn(self._caller, self._timeout, self._repeater, self._throttler))
+    if self._exception_handling_args is not None:
+      eh_args, eh_kwargs = self._exception_handling_args
+      return requests | pardo.with_exception_handling(*eh_args, **eh_kwargs)
+    return requests | pardo
 
 
 class _CallDoFn(beam.DoFn):
@@ -744,6 +762,67 @@ class FlattenBatch(beam.DoFn):
       yield element
 
 
+def _build_do_outputs_tuple(
+    pipeline,
+    main_tag: Optional[str],
+    dead_letter_tag: str,
+    main_pcoll: beam.PCollection,
+    error_pcoll: beam.PCollection,
+    transform: Optional[beam.PTransform] = None,
+    input_element_type: Any = None) -> pvalue.DoOutputsTuple:
+  """Wrap main and dead-letter PCollections in a DoOutputsTuple."""
+  if transform is not None:
+    type_options = pipeline._options.view_as(TypeOptions)
+    type_hints = transform.get_type_hints()
+    if (type_options is not None and type_options.pipeline_type_check and
+        type_hints._has_output_types()):
+      bindings: dict[Any, Any] = {}
+      if input_element_type is not None:
+        input_types = type_hints.input_types
+        if input_types and input_types[0]:
+          bindings = typehints.match_type_variables(
+              input_types[0][0], input_element_type)
+
+      def _bind(hint):
+        bound = (
+            typehints.bind_type_variables(hint, bindings) if bindings else hint)
+        return typehints.bind_type_variables(bound, {'*': typehints.Any})
+
+      def _apply_hint(pcoll: beam.PCollection, hint: Any, tag_name: str):
+        bound = _bind(hint)
+        if bound is None or bound == typehints.Any:
+          return
+        if (pcoll.element_type is not None and
+            pcoll.element_type != typehints.Any):
+          if not typehints.is_consistent_with(pcoll.element_type, bound):
+            raise TypeCheckError(
+                f'Output type hint violation at {transform.label} '
+                f'(output {tag_name!r}): expected {bound}, '
+                f'got {pcoll.element_type}')
+          return
+        pcoll.element_type = bound
+
+      if type_hints.has_simple_output_type():
+        _apply_hint(
+            main_pcoll,
+            type_hints.simple_output_type(transform.label),
+            main_tag or 'main')
+      tagged_types = type_hints.tagged_output_types()
+      if main_tag is not None and main_tag in tagged_types:
+        _apply_hint(main_pcoll, tagged_types[main_tag], main_tag)
+      if dead_letter_tag in tagged_types:
+        _apply_hint(error_pcoll, tagged_types[dead_letter_tag], dead_letter_tag)
+  result = pvalue.DoOutputsTuple(
+      pipeline,
+      None,  # type: ignore[arg-type]
+      [dead_letter_tag],
+      main_tag,
+      allow_unknown_tags=False)
+  result._pcolls[None] = main_pcoll
+  result._pcolls[dead_letter_tag] = error_pcoll
+  return result
+
+
 class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
                                         beam.PCollection[ResponseT]]):
   """A :class:`RequestResponseIO` transform to read and write to APIs.
@@ -790,6 +869,42 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     self._cache = cache
     self._throttler = throttler
     self._batching_kwargs = self._caller.batch_elements_kwargs()
+    self._exception_handling_args: Optional[tuple] = None
+
+  def with_exception_handling(self, *args, **kwargs):
+    """Enable dead-letter outputs for failed requests.
+
+    Arguments are forwarded to
+    :meth:`apache_beam.transforms.core.ParDo.with_exception_handling`.
+    See that method for accepted parameters such as ``main_tag``,
+    ``dead_letter_tag``, ``exc_class``, ``threshold``,
+    ``threshold_windowing``, and ``error_handler``.
+
+    When enabled, ``expand`` returns a
+    :class:`~apache_beam.pvalue.DoOutputsTuple` of the main and dead-letter
+    :class:`~apache_beam.pvalue.PCollection` outputs (supporting tuple
+    unpacking ``good, bad = ...``, tag indexing ``result[tag]``, and attribute
+    access ``result.good``), unless ``error_handler`` is provided, in which
+    case failed elements are registered with ``error_handler`` and the main
+    ``PCollection`` is returned directly.
+
+    Notes:
+      - ``threshold`` and ``threshold_windowing`` are forwarded directly to the
+        underlying ``_Call`` ``ParDo``, so the failure ratio is evaluated
+        against cache misses (when caching is enabled) and per batch (when
+        batching is enabled).
+      - Prefer ``RequestResponseIO(..., timeout=...)`` for per-RPC timeouts;
+        passing ``timeout`` to ``with_exception_handling`` wraps the ``DoFn``
+        with built-in ``TimeoutError``, bypassing ``Repeater`` retries and
+        ``timeout_requests`` metrics.
+      - ``on_failure_callback`` runs inside ``_Call`` before
+        ``FlattenBatchErrors``, so batched calls receive ``list[RequestT]``.
+      - Cache read/write operations (including ``get_cache_key``) execute
+        outside ``with_exception_handling`` and are not routed to the
+        dead-letter output.
+    """
+    self._exception_handling_args = (args, kwargs)
+    return self
 
   def expand(
       self,
@@ -806,10 +921,14 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
       outputs = inputs | self._cache.get_read()
       # filter responses that are None and send them to the Call transform
       # to fetch a value from external service.
-      cached_responses, inputs = (outputs
-                                  | beam.ParDo(_FilterCacheReadFn()
-                                               ).with_outputs(
-                                    'cache_misses', main='cached_responses'))
+      filter_cache_pardo = beam.ParDo(_FilterCacheReadFn())
+      if not requests.pipeline.options.is_compat_version_prior_to('2.80.0'):
+        filter_cache_pardo = filter_cache_pardo.with_output_types(
+            typehints.Any, cache_misses=requests.element_type or typehints.Any)
+      cached_responses, inputs = (
+          outputs
+          | filter_cache_pardo.with_outputs(
+              'cache_misses', main='cached_responses'))
 
     # Batch elements if batching is enabled.
     if self._batching_kwargs:
@@ -818,24 +937,49 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     if isinstance(self._throttler, DefaultThrottler):
       # DefaultThrottler applies throttling in the DoFn of
       # Call PTransform.
-      responses = (
-          inputs
-          | _Call(
-              caller=self._caller,
-              timeout=self._timeout,
-              should_backoff=self._should_backoff,
-              repeater=self._repeater,
-              throttler=self._throttler))
+      call_transform = _Call(
+          caller=self._caller,
+          timeout=self._timeout,
+          should_backoff=self._should_backoff,
+          repeater=self._repeater,
+          throttler=self._throttler)
     else:
       # No throttling mechanism. The requests are made to the external source
       # as they come.
-      responses = (
-          inputs
-          | _Call(
-              caller=self._caller,
-              timeout=self._timeout,
-              should_backoff=self._should_backoff,
-              repeater=self._repeater))
+      call_transform = _Call(
+          caller=self._caller,
+          timeout=self._timeout,
+          should_backoff=self._should_backoff,
+          repeater=self._repeater)
+
+    errors = None
+    error_handler = None
+    if self._exception_handling_args is not None:
+      eh_args, eh_kwargs = self._exception_handling_args
+      eh_kwargs = dict(eh_kwargs)
+      error_handler = eh_kwargs.pop('error_handler', None)
+      main_tag = eh_kwargs.get(
+          'main_tag', eh_args[0] if len(eh_args) > 0 else 'good')
+      dead_letter_tag = eh_kwargs.get(
+          'dead_letter_tag', eh_args[1] if len(eh_args) > 1 else 'bad')
+      if main_tag == dead_letter_tag:
+        raise ValueError(
+            f'main_tag and dead_letter_tag must be distinct, got {main_tag!r}.')
+      call_result = inputs | call_transform.with_exception_handling(
+          *eh_args, **eh_kwargs)
+      responses = call_result[main_tag]
+      errors = call_result[dead_letter_tag]
+      if self._batching_kwargs:
+        # BatchElements feeds lists into _CallDoFn, so failed records from
+        # ParDo.with_exception_handling are shaped (batch_list, error). Expand
+        # to per-element (request, error) to match the non-batched DLQ shape.
+        errors = (
+            errors
+            | "FlattenBatchErrors" >> beam.FlatMap(
+                lambda x: [(r, x[1]) for r in x[0]] if isinstance(x[0], list)
+                else [x]).with_output_types(DeadLetter[requests.element_type]))
+    else:
+      responses = inputs | call_transform
 
     # if batching is enabled then handle accordingly.
     if self._batching_kwargs:
@@ -844,6 +988,19 @@ class RequestResponseIO(beam.PTransform[beam.PCollection[RequestT],
     if self._cache:
       # write to cache.
       _ = responses | self._cache.get_write()
-      return (cached_responses, responses) | beam.Flatten()
+      responses = (cached_responses, responses) | beam.Flatten()
+
+    if errors is not None:
+      if error_handler is not None:
+        error_handler.add_error_pcollection(errors)
+        return responses
+      return _build_do_outputs_tuple(
+          requests.pipeline,
+          main_tag,
+          dead_letter_tag,
+          responses,
+          errors,
+          transform=self,
+          input_element_type=requests.element_type)  # type: ignore[return-value]
 
     return responses
