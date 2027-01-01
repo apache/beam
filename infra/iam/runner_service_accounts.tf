@@ -212,6 +212,17 @@ resource "google_project_iam_member" "test_runner_project_roles" {
   member  = google_service_account.beam_test_runner.member
 }
 
+# Scoped BigQuery connection delegation for BigLake / BigQuery managed Iceberg
+# integration tests without granting delete or setIamPolicy on the shared
+# `-nodelete` connection (or access to any other BigQuery connections).
+resource "google_bigquery_connection_iam_member" "test_runner_biglake_connection_delegator" {
+  project       = var.project_id
+  location      = "us"
+  connection_id = "apache-beam-testing-storageapi-biglake-nodelete"
+  role          = module.beam_roles.role_names["beam_bq_connection_delegator"]
+  member        = google_service_account.beam_test_runner.member
+}
+
 # secretmanager.secrets.create is evaluated against the parent project and
 # cannot be scoped with resource.name.startsWith; value access and mutations
 # are restricted strictly to test_secret_prefixes below.
