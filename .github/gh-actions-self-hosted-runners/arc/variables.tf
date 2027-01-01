@@ -79,6 +79,12 @@ variable "runner_group" {
   description = "value for the runner group label"
   default = ""
 }
+variable "enable_network_policy" {
+  description = "Enable Calico NetworkPolicy enforcement on the GKE cluster and apply runner/controller isolation policies."
+  type        = bool
+  default     = false
+  nullable    = false
+}
 
 variable "system_pool" {
     description = "Dedicated untainted GKE node pool for cluster system, cert-manager, and ARC controller/webhook pods"
@@ -120,6 +126,8 @@ variable "main_runner" {
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
       enable_selector = optional(bool, false)
       enable_taint = optional(bool, false)
+      # Kubernetes namespace for this pool's RunnerDeployment and HorizontalRunnerAutoscaler.
+      namespace = optional(string, "arc")
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
       # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
@@ -151,6 +159,15 @@ variable "main_runner" {
       condition = var.main_runner.service_account == null ? true : can(regex("^[[:graph:]]+$", var.main_runner.service_account))
       error_message = "main_runner.service_account must be null or a non-empty service account identifier without whitespace."
     }
+
+    validation {
+      condition = var.main_runner.namespace != null ? (
+        length(var.main_runner.namespace) <= 63 &&
+        can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.main_runner.namespace)) &&
+        !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], var.main_runner.namespace)
+      ) : false
+      error_message = "main_runner.namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."
+    }
 }
 variable "additional_runner_pools" {
     nullable = false
@@ -175,6 +192,8 @@ variable "additional_runner_pools" {
       enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
+      # Kubernetes namespace for this pool's RunnerDeployment and HorizontalRunnerAutoscaler.
+      namespace = optional(string, "arc")
       # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
       service_account = optional(string, null)
       # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
@@ -231,5 +250,19 @@ variable "additional_runner_pools" {
         )
       ])
       error_message = "additional_runner_pools[*].service_account must be null or a non-empty service account identifier without whitespace."
+    }
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        pool == null ? false : (
+          pool.namespace != null ? (
+            length(pool.namespace) <= 63 &&
+            can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", pool.namespace)) &&
+            !contains(["default", "kube-system", "kube-public", "kube-node-lease", "cert-manager"], pool.namespace)
+          ) : false
+        )
+      ])
+      error_message = "additional_runner_pools[*].namespace must be a valid non-reserved Kubernetes DNS label (lowercase alphanumeric and '-', up to 63 chars; cannot be default, kube-system, kube-public, kube-node-lease, or cert-manager)."
     }
 }

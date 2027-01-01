@@ -17,14 +17,29 @@
 # under the License.
 #
 resource "google_container_cluster" "actions-runner-gke" {
-  name                       = "${var.environment}-actions-runner-gke"
-  project                    = var.project_id
-  location                   = var.zone
-  initial_node_count         = 1
-  network                    = data.google_compute_network.actions-runner-network.id
-  subnetwork                 = google_compute_subnetwork.actions-runner-subnetwork.id
-  remove_default_node_pool   = true
+  name                     = "${var.environment}-actions-runner-gke"
+  project                  = var.project_id
+  location                 = var.zone
+  initial_node_count       = 1
+  network                  = data.google_compute_network.actions-runner-network.id
+  subnetwork               = google_compute_subnetwork.actions-runner-subnetwork.id
+  remove_default_node_pool = true
 
+  # Toggling Calico network_policy on an existing GKE cluster triggers a
+  # GKE-managed rolling recreation of nodes across all pools (including
+  # system_pool), and moving RunnerDeployment/HorizontalRunnerAutoscaler
+  # manifests to new namespaces performs a ForceNew replacement (-/+). Schedule
+  # a maintenance window before flipping enable_network_policy or pool namespaces.
+  addons_config {
+    network_policy_config {
+      disabled = !var.enable_network_policy
+    }
+  }
+
+  network_policy {
+    enabled  = var.enable_network_policy
+    provider = var.enable_network_policy ? "CALICO" : "PROVIDER_UNSPECIFIED"
+  }
 }
 
 resource "google_container_node_pool" "system_pool" {
