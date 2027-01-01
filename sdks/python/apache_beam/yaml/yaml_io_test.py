@@ -601,7 +601,7 @@ class YamlPubSubTest(unittest.TestCase):
             type: WriteToPubSub
             config:
               topic: my_topic
-              format: JSON
+              format: Json
               attributes: [label]
               attributes_map: other
             '''))

@@ -276,8 +276,7 @@ def _create_formatter(
     format, schema: Any,
     beam_schema: schema_pb2.Schema) -> Callable[[beam.Row], bytes]:
 
-  if format.islower():
-    format = format.upper()
+  format = format.upper()
 
   if format == 'RAW':
     if schema:
