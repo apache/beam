@@ -23,6 +23,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
 import org.apache.beam.examples.CombineWithContextExample.SumAboveThresholdFn;
+import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.CombineWithContext.Context;
@@ -53,23 +54,44 @@ public class CombineWithContextExampleTest {
   @Test
   public void testThresholdAndMerge() {
     PCollectionView<Integer> threshold =
-        pipeline.apply("Threshold", Create.of(300)).apply(View.asSingleton());
+        pipeline.apply("Threshold", Create.of(500)).apply(View.asSingleton());
     Context context = mock(Context.class);
-    when(context.sideInput(threshold)).thenReturn(300);
+    when(context.sideInput(threshold)).thenReturn(500);
     SumAboveThresholdFn fn = new SumAboveThresholdFn(threshold);
 
-    Integer first = fn.addInput(fn.createAccumulator(context), 299, context);
-    first = fn.addInput(first, 300, context);
-    Integer second = fn.addInput(fn.createAccumulator(context), 500, context);
+    Integer first = fn.addInput(fn.createAccumulator(context), 499, context);
+    first = fn.addInput(first, 500, context);
+    Integer second = fn.addInput(fn.createAccumulator(context), 700, context);
 
-    assertEquals(Integer.valueOf(300), first);
+    assertEquals(Integer.valueOf(500), first);
     assertEquals(
-        Integer.valueOf(800),
+        Integer.valueOf(1200),
         fn.extractOutput(fn.mergeAccumulators(Arrays.asList(first, second), context), context));
     PAssert.thatSingleton(
             CombineWithContextExample.sumAboveThreshold(
-                pipeline.apply("Numbers", Create.of(299, 300, 500)), threshold))
-        .isEqualTo(800);
+                pipeline.apply("Numbers", Create.of(499, 500, 700)), threshold))
+        .isEqualTo(1200);
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testEmptyInput() {
+    PCollection<Integer> numbers = pipeline.apply("Numbers", Create.empty(VarIntCoder.of()));
+    PCollectionView<Integer> threshold =
+        pipeline.apply("Threshold", Create.of(300)).apply(View.asSingleton());
+
+    PAssert.that(CombineWithContextExample.sumAboveThreshold(numbers, threshold)).empty();
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testAllBelowThreshold() {
+    PCollection<Integer> numbers = pipeline.apply("Numbers", Create.of(100, 200, 299));
+    PCollectionView<Integer> threshold =
+        pipeline.apply("Threshold", Create.of(300)).apply(View.asSingleton());
+
+    PAssert.thatSingleton(CombineWithContextExample.sumAboveThreshold(numbers, threshold))
+        .isEqualTo(0);
     pipeline.run().waitUntilFinish();
   }
 }
