@@ -51,10 +51,11 @@ runs:
     shell: bash
     id: replace_namespace
     env:
+      ACTION_PATH: ${{ github.action_path }}
       K8S_NAMESPACE: ${{ inputs.k8s_namespace }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
     run: |
-      TEST_NAMESPACE=$(printf '%s' "${K8S_NAMESPACE}" | tr -d '\r\n' | tr '_' '-' | tr '[:upper:]' '[:lower:]')
-      echo "TEST_NAMESPACE=${TEST_NAMESPACE}" >> "$GITHUB_OUTPUT"
+      bash "${ACTION_PATH}/format_namespace.sh" "${K8S_NAMESPACE}" "${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
   - name: Get the kubeconfig using gcloud
     shell: bash
     env:
@@ -66,7 +67,23 @@ runs:
     shell: bash
     env:
       TEST_NAMESPACE: ${{ steps.replace_namespace.outputs.TEST_NAMESPACE }}
+      PREV_NAMESPACES: ${{ steps.replace_namespace.outputs.PREV_NAMESPACES }}
+      REMOVE_FINALIZER: ${{ inputs.remove_finalizer }}
     run: |
+      if [ -n "${PREV_NAMESPACES}" ]; then
+        # Best-effort async cleanup of any orphaned namespaces left by earlier
+        # aborted attempts of this workflow run (whose post-cleanup never ran).
+        read -r -a prev_array <<< "${PREV_NAMESPACES}"
+        for prev_ns in "${prev_array[@]}"; do
+          if kubectl get namespace "${prev_ns}" >/dev/null 2>&1; then
+            echo "Cleaning up leftover namespace from previous attempt: ${prev_ns}"
+            if [ -n "${REMOVE_FINALIZER}" ]; then
+              kubectl -n "${prev_ns}" patch "${REMOVE_FINALIZER}" -p '[{"op": "remove", "path": "/metadata/finalizers"}]' --type=json || true
+            fi
+            kubectl delete namespace "${prev_ns}" --ignore-not-found --wait=false || true
+          fi
+        done
+      fi
       kubectl create namespace "${TEST_NAMESPACE}"
   - name: Set default namespace
     shell: bash
