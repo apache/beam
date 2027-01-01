@@ -468,15 +468,14 @@ public class AvroCoder<T> extends CustomCoder<T> {
   }
 
   @SuppressWarnings("nullness") // EncoderFactory accepts a null reuse but is unannotated
-  private static BinaryEncoder getEncoder(
-      OutputStream outStream, EmptyOnDeserializationThreadLocal<BinaryEncoder> encoder) {
-    return ENCODER_FACTORY.directBinaryEncoder(outStream, encoder.get());
+  private static BinaryEncoder getEncoder(OutputStream outStream, @Nullable BinaryEncoder encoder) {
+    return ENCODER_FACTORY.directBinaryEncoder(outStream, encoder);
   }
 
   @Override
   public void encode(T value, OutputStream outStream) throws IOException {
     // Get a BinaryEncoder instance from the ThreadLocal cache and attempt to reuse it.
-    BinaryEncoder encoderInstance = getEncoder(outStream, encoder);
+    BinaryEncoder encoderInstance = getEncoder(outStream, encoder.get());
     // Save the potentially-new instance for reuse later.
     encoder.set(encoderInstance);
     datumWriter.write(value, encoderInstance);
@@ -484,15 +483,14 @@ public class AvroCoder<T> extends CustomCoder<T> {
   }
 
   @SuppressWarnings("nullness") // DecoderFactory accepts a null reuse but is unannotated
-  private static BinaryDecoder getDecoder(
-      InputStream inStream, EmptyOnDeserializationThreadLocal<BinaryDecoder> decoder) {
-    return DECODER_FACTORY.directBinaryDecoder(inStream, decoder.get());
+  private static BinaryDecoder getDecoder(InputStream inStream, @Nullable BinaryDecoder decoder) {
+    return DECODER_FACTORY.directBinaryDecoder(inStream, decoder);
   }
 
   @Override
   public T decode(InputStream inStream) throws IOException {
     // Get a BinaryDecoder instance from the ThreadLocal cache and attempt to reuse it.
-    BinaryDecoder decoderInstance = getDecoder(inStream, decoder);
+    BinaryDecoder decoderInstance = getDecoder(inStream, decoder.get());
     // Save the potentially-new instance for later.
     decoder.set(decoderInstance);
     return readWithoutReuse(decoderInstance);
