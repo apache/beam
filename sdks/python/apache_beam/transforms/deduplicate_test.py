@@ -25,6 +25,7 @@ import pytest
 
 import apache_beam as beam
 from apache_beam.coders import coders
+from apache_beam.metrics.metric import MetricsFilter
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.util import assert_that
@@ -161,6 +162,23 @@ class DeduplicateTest(unittest.TestCase):
           res,
           equal_to([('k1', Timestamp(0)), ('k2', Timestamp(20)),
                     ('k3', Timestamp(30)), ('k1', Timestamp(70))]))
+
+  def test_counters(self):
+    p = self.create_pipeline()
+    _ = (
+        p
+        | beam.Create(['k1', 'k1', 'k2', 'k1'])
+        | deduplicate.Deduplicate(processing_time_duration=10 * 60))
+    result = p.run()
+    result.wait_until_finish()
+
+    def counter(name):
+      counters = result.metrics().query(
+          MetricsFilter().with_name(name))['counters']
+      return sum(c.committed for c in counters)
+
+    self.assertEqual(counter('deduplicate_kept'), 2)
+    self.assertEqual(counter('deduplicate_dropped'), 2)
 
 
 if __name__ == '__main__':

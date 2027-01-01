@@ -22,8 +22,10 @@ from typing import Any
 from typing import NamedTuple
 
 import apache_beam as beam
+from apache_beam.coders import coders
 from apache_beam.metrics.metric import MetricsFilter
 from apache_beam.portability.api import schema_pb2
+from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
 from apache_beam.transforms import window
@@ -151,7 +153,7 @@ class YamlDeduplicateTest(unittest.TestCase):
     with beam.Pipeline(options=_options()) as p:
       elements = (
           p
-          | beam.Create([(row, i) for i, row in enumerate(DATA)])
+          | beam.Create(list(zip(DATA, [0, 0, 2, 3, 3])))
           | beam.MapTuple(window.TimestampedValue).with_output_types(DATA_TYPE))
       result = elements | YamlTransform(
           '''
@@ -189,6 +191,41 @@ class YamlDeduplicateTest(unittest.TestCase):
       assert_that(
           result | beam.Map(lambda x: (x.tenant, x.event_id)),
           equal_to([('a', 1), ('a', 2), ('b', 1), ('b', 1)]))
+
+  def _kept_timestamps_after_watermark_advances(self, pipeline, time_domain):
+    return (
+        pipeline
+        | TestStream(
+            coder=coders.StrUtf8Coder()).advance_watermark_to(0).add_elements([
+                window.TimestampedValue('a', 0)
+            ]).advance_watermark_to(1800).add_elements([
+                window.TimestampedValue('a', 1800)
+            ]).advance_watermark_to(7200).add_elements([
+                window.TimestampedValue('a', 7200)
+            ]).advance_watermark_to_infinity()
+        | beam.Map(lambda x: beam.Row(key=x)).with_output_types(
+            RowTypeConstraint.from_fields([('key', str)]))
+        | YamlTransform(
+            f'''
+            type: Deduplicate
+            config:
+              keys: key
+              duration: 1h
+              time_domain: {time_domain}
+            ''')
+        | beam.Map(lambda x, ts=beam.DoFn.TimestampParam: ts))
+
+  def test_event_time_expires_with_watermark(self):
+    with beam.Pipeline(options=_options()) as p:
+      assert_that(
+          self._kept_timestamps_after_watermark_advances(p, 'event_time'),
+          equal_to([0, 7200]))
+
+  def test_processing_time_ignores_watermark(self):
+    with beam.Pipeline(options=_options()) as p:
+      assert_that(
+          self._kept_timestamps_after_watermark_advances(p, 'processing_time'),
+          equal_to([0]))
 
   def _assert_num_kept(self, elements, element_type, key, expected):
     with beam.Pipeline(options=_options()) as p:
