@@ -4020,7 +4020,7 @@ class WindowInto(ParDo):
       trigger=None,  # type: typing.Optional[TriggerFn]
       accumulation_mode=None,
       timestamp_combiner=None,
-      allowed_lateness=0):
+      allowed_lateness=None):
     """Initializes a WindowInto transform.
 
     Args:
@@ -4040,6 +4040,11 @@ class WindowInto(ParDo):
       trigger = trigger or windowing.triggerfn
       accumulation_mode = accumulation_mode or windowing.accumulation_mode
       timestamp_combiner = timestamp_combiner or windowing.timestamp_combiner
+      if allowed_lateness is None:
+        allowed_lateness = windowing.allowed_lateness
+
+    if allowed_lateness is None:
+      allowed_lateness = 0
 
     self.windowing = Windowing(
         windowfn,
@@ -4079,7 +4084,8 @@ class WindowInto(ParDo):
         windowing.windowfn,
         trigger=windowing.triggerfn,
         accumulation_mode=windowing.accumulation_mode,
-        timestamp_combiner=windowing.timestamp_combiner)
+        timestamp_combiner=windowing.timestamp_combiner,
+        allowed_lateness=windowing.allowed_lateness)
 
 
 PTransform.register_urn(
