@@ -238,9 +238,20 @@ public class InfluxDbIO {
   /** A InfluxDb {@link BoundedSource} reading {@link String} from a given instance. */
   static class InfluxDBSource extends BoundedSource<String> {
     private final Read spec;
+    // Time range of the shard this source reads, or null if it was not split by shard. It is kept
+    // separate from the user's fromDateTime/toDateTime so that both ranges are applied.
+    private final @Nullable String shardStartTime;
+    private final @Nullable String shardEndTime;
 
     InfluxDBSource(Read read) {
+      this(read, null, null);
+    }
+
+    private InfluxDBSource(
+        Read read, @Nullable String shardStartTime, @Nullable String shardEndTime) {
       this.spec = read;
+      this.shardStartTime = shardStartTime;
+      this.shardEndTime = shardEndTime;
     }
 
     @Override
@@ -289,6 +300,10 @@ public class InfluxDbIO {
     @Override
     public List<? extends BoundedSource<String>> split(
         long desiredElementsInABundle, PipelineOptions options) {
+      if (shardStartTime != null || shardEndTime != null) {
+        // Already restricted to a single shard.
+        return Collections.singletonList(this);
+      }
       List<ShardInformation> shardInfo =
           getDBShardedInformation(
               spec.database(), spec.dataSourceConfiguration(), spec.disableCertificateValidation());
@@ -298,10 +313,9 @@ public class InfluxDbIO {
         for (ShardInformation sInfo : shardInfo) {
           sources.add(
               new InfluxDBSource(
-                  spec.withMetric(metric)
-                      .withRetentionPolicy(sInfo.getRetentionPolicy())
-                      .withToDateTime(sInfo.getStartTime())
-                      .withFromDateTime(sInfo.getEndTime())));
+                  spec.withMetric(metric).withRetentionPolicy(sInfo.getRetentionPolicy()),
+                  sInfo.getStartTime(),
+                  sInfo.getEndTime()));
         }
       } else {
         sources.add(this);
@@ -330,21 +344,28 @@ public class InfluxDbIO {
     }
   }
 
-  private static String getQueryToRun(Read spec) {
+  @VisibleForTesting
+  static String getQueryToRun(
+      Read spec, @Nullable String shardStartTime, @Nullable String shardEndTime) {
     String query = spec.query();
-    if (query == null) {
-      if (spec.toDateTime() != null && spec.fromDateTime() != null) {
-        String retVal =
-            String.format(
-                "SELECT * FROM %s.%s WHERE time >= '%s' and time <= '%s'",
-                spec.retentionPolicy(), spec.metric(), spec.toDateTime(), spec.fromDateTime());
-        return retVal;
-      } else {
-        return String.format("SELECT * FROM %s.%s", spec.retentionPolicy(), spec.metric());
-      }
-    } else {
+    if (query != null) {
       return query;
     }
+    List<String> conditions = new ArrayList<>();
+    if (spec.fromDateTime() != null) {
+      conditions.add(String.format("time >= '%s'", spec.fromDateTime()));
+    }
+    if (spec.toDateTime() != null) {
+      conditions.add(String.format("time <= '%s'", spec.toDateTime()));
+    }
+    if (shardStartTime != null) {
+      conditions.add(String.format("time >= '%s'", shardStartTime));
+    }
+    if (shardEndTime != null) {
+      conditions.add(String.format("time <= '%s'", shardEndTime));
+    }
+    String select = String.format("SELECT * FROM %s.%s", spec.retentionPolicy(), spec.metric());
+    return conditions.isEmpty() ? select : select + " WHERE " + String.join(" AND ", conditions);
   }
 
   private static class BoundedInfluxDbReader extends BoundedSource.BoundedReader<String> {
@@ -370,7 +391,7 @@ public class InfluxDbIO {
         final String db = spec.database();
         influxDB.setDatabase(spec.database());
         influxDB.setRetentionPolicy(spec.retentionPolicy());
-        String query = getQueryToRun(spec);
+        String query = getQueryToRun(spec, source.shardStartTime, source.shardEndTime);
         final QueryResult queryResult = influxDB.query(new Query(query, db));
         resultIterator = queryResult.getResults().iterator();
         if (resultIterator.hasNext()) {
