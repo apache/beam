@@ -96,6 +96,10 @@ pub(super) fn counting_reader(
     })
 }
 
+pub(super) const fn beam_timestamp(millis: i64) -> [u8; 8] {
+    ((millis as u64) ^ (1u64 << 63)).to_be_bytes()
+}
+
 pub(super) fn varints(values: &[i64]) -> Vec<u8> {
     let mut out = Vec::new();
     for v in values {

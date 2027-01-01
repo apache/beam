@@ -49,6 +49,20 @@ pub(super) fn read_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], s
     Ok(buf)
 }
 
+/// Encodes big-endian milliseconds with the sign bit flipped, so byte order matches time order.
+pub(super) const fn encode_timestamp(millis: i64) -> [u8; 8] {
+    ((millis as u64) ^ (1 << 63)).to_be_bytes()
+}
+
+fn decode_timestamp(bytes: [u8; 8]) -> i64 {
+    (u64::from_be_bytes(bytes) ^ (1 << 63)) as i64
+}
+
+/// Reads a timestamp written by [`encode_timestamp`].
+pub(super) fn read_timestamp(input: &mut &[u8]) -> Result<i64, std::io::Error> {
+    read_array(input).map(decode_timestamp)
+}
+
 /// Reads `len` bytes into a new buffer. The length is checked against the input first, so a
 /// corrupt length cannot allocate more than the input holds.
 pub(super) fn read_exact_vec(input: &mut &[u8], len: usize) -> Result<Vec<u8>, std::io::Error> {
