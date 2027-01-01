@@ -23,9 +23,11 @@ import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.extensions.avro.io.AvroSource;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.ExportCompression;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.display.DisplayData;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /** A {@link BigQuerySourceBase} for querying BigQuery tables. */
 @VisibleForTesting
@@ -37,9 +39,16 @@ class BigQueryQuerySource<T> extends BigQuerySourceBase<T> {
       BigQueryServices bqServices,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes) {
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression) {
     return new BigQueryQuerySource<>(
-        stepUuid, queryDef, bqServices, coder, readerFactory, useAvroLogicalTypes);
+        stepUuid,
+        queryDef,
+        bqServices,
+        coder,
+        readerFactory,
+        useAvroLogicalTypes,
+        exportCompression);
   }
 
   private final BigQueryQuerySourceDef queryDef;
@@ -50,8 +59,9 @@ class BigQueryQuerySource<T> extends BigQuerySourceBase<T> {
       BigQueryServices bqServices,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes) {
-    super(stepUuid, bqServices, coder, readerFactory, useAvroLogicalTypes);
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression) {
+    super(stepUuid, bqServices, coder, readerFactory, useAvroLogicalTypes, exportCompression);
     this.queryDef = queryDef;
   }
 

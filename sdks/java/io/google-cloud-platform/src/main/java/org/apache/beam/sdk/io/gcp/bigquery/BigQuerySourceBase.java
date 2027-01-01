@@ -40,6 +40,7 @@ import org.apache.beam.sdk.io.BoundedSource;
 import org.apache.beam.sdk.io.fs.MatchResult;
 import org.apache.beam.sdk.io.fs.ResourceId;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryHelpers.Status;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.ExportCompression;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryResourceNaming.JobType;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.JobService;
 import org.apache.beam.sdk.metrics.Lineage;
@@ -76,18 +77,21 @@ abstract class BigQuerySourceBase<T> extends BoundedSource<T> {
   private SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory;
   private Coder<T> coder;
   private final boolean useAvroLogicalTypes;
+  private final @Nullable ExportCompression exportCompression;
 
   BigQuerySourceBase(
       String stepUuid,
       BigQueryServices bqServices,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes) {
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression) {
     this.stepUuid = checkArgumentNotNull(stepUuid, "stepUuid");
     this.bqServices = checkArgumentNotNull(bqServices, "bqServices");
     this.coder = checkArgumentNotNull(coder, "coder");
     this.readerFactory = checkArgumentNotNull(readerFactory, "readerFactory");
     this.useAvroLogicalTypes = useAvroLogicalTypes;
+    this.exportCompression = exportCompression;
   }
 
   protected static class ExtractResult {
@@ -219,6 +223,9 @@ abstract class BigQuerySourceBase<T> extends BoundedSource<T> {
             .setDestinationFormat("AVRO")
             .setUseAvroLogicalTypes(useAvroLogicalTypes)
             .setDestinationUris(ImmutableList.of(destinationUri));
+    if (exportCompression != null) {
+      extract.setCompression(exportCompression.name());
+    }
 
     Job extractJob;
     try {

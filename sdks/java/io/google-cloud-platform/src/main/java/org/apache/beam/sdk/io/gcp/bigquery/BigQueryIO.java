@@ -1423,6 +1423,18 @@ public class BigQueryIO {
       DIRECT_READ,
     }
 
+    /**
+     * The compression BigQuery applies to the Avro files it exports for {@link Method#EXPORT}.
+     *
+     * @see <a
+     *     href="https://cloud.google.com/bigquery/docs/exporting-data#export_formats_and_compression_types">
+     *     Export formats and compression types in the BigQuery documentation</a>
+     */
+    public enum ExportCompression {
+      DEFLATE,
+      SNAPPY,
+    }
+
     interface ToBeamRowFunction<T>
         extends SerializableFunction<Schema, SerializableFunction<T, Row>> {}
 
@@ -1494,6 +1506,8 @@ public class BigQueryIO {
       abstract Builder<T> setProjectionPushdownApplied(boolean projectionPushdownApplied);
 
       abstract Builder<T> setDirectReadPicosTimestampPrecision(TimestampPrecision precision);
+
+      abstract Builder<T> setExportCompression(ExportCompression exportCompression);
     }
 
     abstract @Nullable ValueProvider<String> getJsonTableRef();
@@ -1550,6 +1564,8 @@ public class BigQueryIO {
     abstract boolean getProjectionPushdownApplied();
 
     abstract @Nullable TimestampPrecision getDirectReadPicosTimestampPrecision();
+
+    abstract @Nullable ExportCompression getExportCompression();
 
     /**
      * An enumeration type for the priority of a query.
@@ -1826,7 +1842,8 @@ public class BigQueryIO {
                         coder,
                         checkStateNotNull(
                             getDatumReaderFactory(), "A readerDatumFactory is required"),
-                        getUseAvroLogicalTypes())));
+                        getUseAvroLogicalTypes(),
+                        getExportCompression())));
       } else {
         // Create a singleton job ID token at execution time.
         jobIdTokenCollection =
@@ -1859,7 +1876,8 @@ public class BigQueryIO {
                                     checkStateNotNull(
                                         getDatumReaderFactory(),
                                         "A readerDatumFactory is required"),
-                                    getUseAvroLogicalTypes());
+                                    getUseAvroLogicalTypes(),
+                                    getExportCompression());
                             BigQueryOptions options =
                                 c.getPipelineOptions().as(BigQueryOptions.class);
                             ExtractResult res = source.extractFiles(options);
@@ -1897,7 +1915,8 @@ public class BigQueryIO {
                                         checkStateNotNull(
                                             getDatumReaderFactory(),
                                             "A readerDatumFactory is required"),
-                                        getUseAvroLogicalTypes());
+                                        getUseAvroLogicalTypes(),
+                                        getExportCompression());
                                 List<BoundedSource<T>> sources =
                                     source.createSources(
                                         ImmutableList.of(
@@ -2613,6 +2632,18 @@ public class BigQueryIO {
     /** See {@link Method}. */
     public TypedRead<T> withMethod(TypedRead.Method method) {
       return toBuilder().setMethod(method).build();
+    }
+
+    /**
+     * Compresses the Avro files that BigQuery exports for {@link Method#EXPORT}. The files are not
+     * compressed by default.
+     *
+     * <p>Compressed files are smaller to store and to read, which matters most when the workers run
+     * in a different region from the export bucket. This option has no effect with {@link
+     * Method#DIRECT_READ}.
+     */
+    public TypedRead<T> withExportCompression(ExportCompression exportCompression) {
+      return toBuilder().setExportCompression(exportCompression).build();
     }
 
     /**

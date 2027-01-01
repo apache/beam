@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.extensions.avro.io.AvroSource;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.TypedRead.ExportCompression;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryServices.DatasetService;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.transforms.SerializableFunction;
@@ -41,9 +42,16 @@ class BigQueryTableSource<T> extends BigQuerySourceBase<T> {
       BigQueryServices bqServices,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes) {
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression) {
     return new BigQueryTableSource<>(
-        stepUuid, tableDef, bqServices, coder, readerFactory, useAvroLogicalTypes);
+        stepUuid,
+        tableDef,
+        bqServices,
+        coder,
+        readerFactory,
+        useAvroLogicalTypes,
+        exportCompression);
   }
 
   private final BigQueryTableSourceDef tableDef;
@@ -55,8 +63,9 @@ class BigQueryTableSource<T> extends BigQuerySourceBase<T> {
       BigQueryServices bqServices,
       Coder<T> coder,
       SerializableFunction<TableSchema, AvroSource.DatumReaderFactory<T>> readerFactory,
-      boolean useAvroLogicalTypes) {
-    super(stepUuid, bqServices, coder, readerFactory, useAvroLogicalTypes);
+      boolean useAvroLogicalTypes,
+      @Nullable ExportCompression exportCompression) {
+    super(stepUuid, bqServices, coder, readerFactory, useAvroLogicalTypes, exportCompression);
     this.tableDef = tableDef;
     this.tableSizeBytes = new AtomicReference<>();
   }
