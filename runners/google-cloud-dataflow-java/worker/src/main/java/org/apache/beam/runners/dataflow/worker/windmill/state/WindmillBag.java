@@ -48,6 +48,9 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   private final Coder<T> elemCoder;
 
   private boolean cleared = false;
+  // Whether clear() was explicitly invoked by the user since the last persist (distinct from
+  // WindmillCombiningState's internal compaction, which would not run on a cache miss).
+  private boolean clearedByUser = false;
 
   /**
    * If non-{@literal null}, this contains the complete contents of the bag, except for any local
@@ -59,6 +62,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
   private List<T> localAdditions = new ArrayList<>();
   private long encodedSize = 0;
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
 
   WindmillBag(
       StateNamespace namespace,
@@ -76,7 +80,34 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   }
 
   @Override
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
+  }
+
+  /**
+   * Returns whether the user explicitly cleared this bag since the last persist, and resets the
+   * flag. Used by {@link TieredWindmillStateCache} to distinguish a user {@code clear() + add()}
+   * overwrite (which re-caches full contents even after eviction) from a blind append.
+   */
+  boolean consumeClearedByUser() {
+    boolean wasCleared = clearedByUser;
+    clearedByUser = false;
+    return wasCleared;
+  }
+
+  @Override
   public void clear() {
+    clearedByUser = true;
+    clearForCompaction();
+  }
+
+  /**
+   * Clears cached and local contents on behalf of {@link WindmillCombiningState}'s internal
+   * compaction without marking the bag as explicitly cleared by the user.
+   */
+  void clearForCompaction() {
     cleared = true;
     cachedValues = new ConcatIterables<>();
     localAdditions = new ArrayList<>();
@@ -86,8 +117,13 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   /**
    * Return iterable over all bag values in Windmill which should contribute to overall bag
    * contents.
+   *
+   * @param userRead whether the read is on behalf of the user rather than internal compaction
    */
-  private Iterable<T> fetchData(Future<Iterable<T>> persistedData) {
+  private Iterable<T> fetchData(Future<Iterable<T>> persistedData, boolean userRead) {
+    if (userRead && !cleared) {
+      readSinceLastPersist = readSinceLastPersist.strongest(ReadIndication.READ);
+    }
     try (Closeable scope = scopedReadState()) {
       if (cachedValues != null) {
         return cachedValues.snapshot();
@@ -98,9 +134,15 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
         cachedValues = new ConcatIterables<>();
         cachedValues.extendWith(data);
         encodedSize = ((Weighted) data).getWeight();
+        if (userRead && !cleared && encodedSize > 0) {
+          readSinceLastPersist = ReadIndication.READ_FETCHED;
+        }
         return cachedValues.snapshot();
       } else {
         // This is an iterable that may not fit in memory at once; don't cache it.
+        if (userRead && !cleared) {
+          readSinceLastPersist = ReadIndication.READ_FETCHED;
+        }
         return data;
       }
     } catch (InterruptedException | ExecutionException | IOException e) {
@@ -125,7 +167,17 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
   @Override
   public Iterable<T> read() {
     return Iterables.concat(
-        fetchData(getFuture()), Iterables.limit(localAdditions, localAdditions.size()));
+        fetchData(getFuture(), true), Iterables.limit(localAdditions, localAdditions.size()));
+  }
+
+  /**
+   * Reads the bag on behalf of {@link WindmillCombiningState}'s compaction of accumulators at
+   * persist, which is not a read by the user and so is not reported by {@link
+   * #consumeReadIndication()}.
+   */
+  Iterable<T> readForCompaction() {
+    return Iterables.concat(
+        fetchData(getFuture(), false), Iterables.limit(localAdditions, localAdditions.size()));
   }
 
   @Override
@@ -139,7 +191,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
 
       @Override
       public Boolean read() {
-        return Iterables.isEmpty(fetchData(getFuture())) && localAdditions.isEmpty();
+        return Iterables.isEmpty(fetchData(getFuture(), true)) && localAdditions.isEmpty();
       }
     };
   }
@@ -199,6 +251,7 @@ public class WindmillBag<T> extends SimpleWindmillState implements BagState<T> {
       // cached value, so cache it for future reads.
       cache.put(namespace, stateKey, this, encodedSize + stateKey.byteString().size());
     }
+    clearedByUser = false;
 
     // Don't reuse the localAdditions object; we don't want future changes to it to
     // modify the value of cachedValues.

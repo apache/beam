@@ -49,7 +49,9 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   private final String stateFamily;
 
   private boolean cleared = false;
+  private boolean clearedLocally = false;
   private boolean knownEmpty = false;
+  private ReadIndication readSinceLastPersist = ReadIndication.NOT_READ;
 
   /**
    * If non-{@literal null}, the known current hold value, or absent if we know there are no output
@@ -76,8 +78,16 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
   }
 
   @Override
+  ReadIndication consumeReadIndication() {
+    ReadIndication read = readSinceLastPersist;
+    readSinceLastPersist = ReadIndication.NOT_READ;
+    return read;
+  }
+
+  @Override
   public void clear() {
     localAdditions = null;
+    clearedLocally = true;
     if (cachedValue != null && !cachedValue.isPresent()) {
       // No need to clear the backend as it is known empty.
       return;
@@ -106,6 +116,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
 
   @Override
   public Instant read() {
+    boolean fetched = cachedValue == null;
     try (Closeable scope = scopedReadState()) {
       Instant persistedHold = getFuture().get();
       if (persistedHold == null) {
@@ -118,6 +129,14 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
         Thread.currentThread().interrupt();
       }
       throw new RuntimeException("Unable to read state", e);
+    }
+
+    if (!clearedLocally && !knownEmpty) {
+      readSinceLastPersist =
+          readSinceLastPersist.strongest(
+              fetched && cachedValue.isPresent()
+                  ? ReadIndication.READ_FETCHED
+                  : ReadIndication.READ);
     }
 
     if (localAdditions == null) {
@@ -202,8 +221,14 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
     } else if (localAdditions != null) {
       // 5. Otherwise, we need to combine the local additions with the already persisted data
       result = combineWithPersisted();
+    } else if (cachedValue != null && readSinceLastPersist != ReadIndication.NOT_READ) {
+      // Read-only access whose value is known: no Windmill write needed, but report the read to
+      // the state cache so read indications are observed and fetched holds are cached.
+      result = Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
     } else {
-      // No changes, so no need to update Windmill and no need to cache any value.
+      // No changes and not read, so no need to update Windmill or cache.
+      clearedLocally = false;
+      readSinceLastPersist = ReadIndication.NOT_READ;
       return Futures.immediateFuture(Windmill.WorkItemCommitRequest.newBuilder().buildPartial());
     }
 
@@ -213,6 +238,7 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
         result,
         result1 -> {
           cleared = false;
+          clearedLocally = false;
           knownEmpty = false;
           localAdditions = null;
           if (cachedValue != null) {
@@ -268,11 +294,17 @@ public class WindmillWatermarkHold extends WindmillState implements WatermarkHol
       return Futures.immediateFuture(commitBuilder.buildPartial());
     } else {
       // The non-fast path does a read-modify-write
+      final boolean fetched = cachedValue == null;
       return Futures.lazyTransform(
           (cachedValue != null)
               ? Futures.immediateFuture(cachedValue.orNull())
               : reader.watermarkFuture(stateKey.byteString(), stateFamily),
           priorHold -> {
+            readSinceLastPersist =
+                readSinceLastPersist.strongest(
+                    fetched && priorHold != null
+                        ? ReadIndication.READ_FETCHED
+                        : ReadIndication.READ);
             cachedValue =
                 Optional.of(
                     (priorHold != null)
