@@ -79,6 +79,7 @@ import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.CausedByDrain;
 import org.apache.beam.sdk.values.OutputBuilder;
+import org.apache.beam.sdk.values.Row;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -149,6 +150,33 @@ public class DoFnInvokersTest {
   private void invokeOnTimer(String timerId, DoFn<String, String> fn) {
     DoFnInvokers.invokerFor(fn)
         .invokeOnTimer(TimerDeclaration.PREFIX + timerId, "", mockArgumentProvider);
+  }
+
+  @Test
+  public void testFinishBundleWindowedReceiverDispatch() {
+    DoFn<String, String> fn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(
+              WindowedOutputReceiver<String> main, WindowedMultiOutputReceiver tagged) {}
+        };
+    DoFnInvokers.invokerFor(fn).invokeFinishBundle(mockArgumentProvider);
+    verify(mockArgumentProvider).windowedOutputReceiver(fn);
+    verify(mockArgumentProvider).windowedTaggedOutputReceiver(fn);
+
+    DoFn<String, String> schemaFn =
+        new DoFn<String, String>() {
+          @ProcessElement
+          public void processElement() {}
+
+          @FinishBundle
+          public void finishBundle(WindowedOutputReceiver<Row> row) {}
+        };
+    DoFnInvokers.invokerFor(schemaFn).invokeFinishBundle(mockArgumentProvider);
+    verify(mockArgumentProvider).windowedOutputRowReceiver(schemaFn);
   }
 
   @Test

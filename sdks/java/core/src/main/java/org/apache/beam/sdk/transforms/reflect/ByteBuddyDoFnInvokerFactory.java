@@ -106,6 +106,8 @@ import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.ValueKindP
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WatermarkEstimatorParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WatermarkEstimatorStateParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowParameter;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowedOutputReceiverParameter;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.WindowedTaggedOutputReceiverParameter;
 import org.apache.beam.sdk.transforms.splittabledofn.HasDefaultTracker;
 import org.apache.beam.sdk.transforms.splittabledofn.HasDefaultWatermarkEstimator;
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
@@ -143,6 +145,10 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
   public static final String TIME_DOMAIN_PARAMETER_METHOD = "timeDomain";
   public static final String OUTPUT_PARAMETER_METHOD = "outputReceiver";
   public static final String TAGGED_OUTPUT_PARAMETER_METHOD = "taggedOutputReceiver";
+  public static final String WINDOWED_OUTPUT_ROW_RECEIVER_METHOD = "windowedOutputRowReceiver";
+  public static final String WINDOWED_OUTPUT_PARAMETER_METHOD = "windowedOutputReceiver";
+  public static final String WINDOWED_TAGGED_OUTPUT_PARAMETER_METHOD =
+      "windowedTaggedOutputReceiver";
   public static final String ON_TIMER_CONTEXT_PARAMETER_METHOD = "onTimerContext";
   public static final String ON_WINDOW_EXPIRATION_CONTEXT_PARAMETER_METHOD =
       "onWindowExpirationContext";
@@ -1187,6 +1193,27 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         TAGGED_OUTPUT_PARAMETER_METHOD, DoFn.class)));
+          }
+
+          @Override
+          public StackManipulation dispatch(WindowedOutputReceiverParameter p) {
+            String method =
+                p.isRowReceiver()
+                    ? WINDOWED_OUTPUT_ROW_RECEIVER_METHOD
+                    : WINDOWED_OUTPUT_PARAMETER_METHOD;
+            return new StackManipulation.Compound(
+                pushDelegate,
+                MethodInvocation.invoke(
+                    getExtraContextFactoryMethodDescription(method, DoFn.class)));
+          }
+
+          @Override
+          public StackManipulation dispatch(WindowedTaggedOutputReceiverParameter p) {
+            return new StackManipulation.Compound(
+                pushDelegate,
+                MethodInvocation.invoke(
+                    getExtraContextFactoryMethodDescription(
+                        WINDOWED_TAGGED_OUTPUT_PARAMETER_METHOD, DoFn.class)));
           }
 
           @Override
