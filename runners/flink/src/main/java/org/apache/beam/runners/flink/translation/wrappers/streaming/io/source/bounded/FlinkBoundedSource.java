@@ -39,6 +39,7 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
  */
 public class FlinkBoundedSource<T> extends FlinkSource<T, WindowedValue<T>> {
   protected final @Nullable TimestampExtractor<WindowedValue<T>> timestampExtractor;
+  private final @Nullable Long idleTimeoutMsOverride;
 
   public FlinkBoundedSource(
       String stepName,
@@ -46,7 +47,7 @@ public class FlinkBoundedSource<T> extends FlinkSource<T, WindowedValue<T>> {
       SerializablePipelineOptions serializablePipelineOptions,
       Boundedness boundedness,
       int numSplits) {
-    this(stepName, beamSource, serializablePipelineOptions, boundedness, numSplits, null);
+    this(stepName, beamSource, serializablePipelineOptions, boundedness, numSplits, null, null);
   }
 
   public FlinkBoundedSource(
@@ -56,14 +57,41 @@ public class FlinkBoundedSource<T> extends FlinkSource<T, WindowedValue<T>> {
       Boundedness boundedness,
       int numSplits,
       @Nullable TimestampExtractor<WindowedValue<T>> timestampExtractor) {
+    this(
+        stepName,
+        beamSource,
+        serializablePipelineOptions,
+        boundedness,
+        numSplits,
+        timestampExtractor,
+        null);
+  }
+
+  public FlinkBoundedSource(
+      String stepName,
+      BoundedSource<T> beamSource,
+      SerializablePipelineOptions serializablePipelineOptions,
+      Boundedness boundedness,
+      int numSplits,
+      @Nullable TimestampExtractor<WindowedValue<T>> timestampExtractor,
+      @Nullable Long idleTimeoutMsOverride) {
 
     super(stepName, beamSource, serializablePipelineOptions, boundedness, numSplits);
     this.timestampExtractor = timestampExtractor;
+    this.idleTimeoutMsOverride = idleTimeoutMsOverride;
   }
 
   @Override
   public SourceReader<WindowedValue<T>, FlinkSourceSplit<T>> createReader(
       SourceReaderContext readerContext) throws Exception {
+    if (idleTimeoutMsOverride != null) {
+      return new FlinkBoundedSourceReader<>(
+          stepName,
+          readerContext,
+          serializablePipelineOptions.get(),
+          timestampExtractor,
+          idleTimeoutMsOverride);
+    }
     return new FlinkBoundedSourceReader<>(
         stepName, readerContext, serializablePipelineOptions.get(), timestampExtractor);
   }

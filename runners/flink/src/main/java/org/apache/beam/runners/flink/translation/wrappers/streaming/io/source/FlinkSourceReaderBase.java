@@ -100,11 +100,26 @@ public abstract class FlinkSourceReaderBase<T, OutputT>
       @Nullable Function<OutputT, Long> timestampExtractor) {
     this(
         stepName,
+        context,
+        pipelineOptions,
+        timestampExtractor,
+        pipelineOptions.as(FlinkPipelineOptions.class).getShutdownSourcesAfterIdleMs());
+  }
+
+  protected FlinkSourceReaderBase(
+      String stepName,
+      SourceReaderContext context,
+      PipelineOptions pipelineOptions,
+      @Nullable Function<OutputT, Long> timestampExtractor,
+      long idleTimeoutMs) {
+    this(
+        stepName,
         Executors.newSingleThreadScheduledExecutor(
             r -> new Thread(r, "FlinkSource-Executor-Thread-" + context.getIndexOfSubtask())),
         context,
         pipelineOptions,
-        timestampExtractor);
+        timestampExtractor,
+        idleTimeoutMs);
   }
 
   protected FlinkSourceReaderBase(
@@ -113,14 +128,29 @@ public abstract class FlinkSourceReaderBase<T, OutputT>
       SourceReaderContext context,
       PipelineOptions pipelineOptions,
       @Nullable Function<OutputT, Long> timestampExtractor) {
+    this(
+        stepName,
+        executor,
+        context,
+        pipelineOptions,
+        timestampExtractor,
+        pipelineOptions.as(FlinkPipelineOptions.class).getShutdownSourcesAfterIdleMs());
+  }
+
+  protected FlinkSourceReaderBase(
+      String stepName,
+      ScheduledExecutorService executor,
+      SourceReaderContext context,
+      PipelineOptions pipelineOptions,
+      @Nullable Function<OutputT, Long> timestampExtractor,
+      long idleTimeoutMs) {
     this.context = context;
     this.pipelineOptions = pipelineOptions;
     this.timestampExtractor = timestampExtractor;
     this.beamSourceReaders = new ConcurrentHashMap<>();
     this.exception = new AtomicReference<>();
     this.executor = executor;
-    this.idleTimeoutMs =
-        pipelineOptions.as(FlinkPipelineOptions.class).getShutdownSourcesAfterIdleMs();
+    this.idleTimeoutMs = idleTimeoutMs;
     this.idleTimeoutFuture = new CompletableFuture<>();
     this.idleTimeoutCountingDown = false;
     this.numRecordsInCounter = context.metricGroup().getIOMetricGroup().getNumRecordsInCounter();

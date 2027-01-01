@@ -18,19 +18,26 @@
 package org.apache.beam.runners.flink;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.FlinkSource;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.FlinkSourceEnumeratorState;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.FlinkSourceSplit;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.SourceTestMetrics;
 import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.bounded.FlinkBoundedSource;
+import org.apache.beam.runners.flink.translation.wrappers.streaming.io.source.impulse.BeamImpulseSource;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.BoundedSource;
@@ -39,15 +46,23 @@ import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.runners.AppliedPTransform;
+import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.PTransform;
 import org.apache.beam.sdk.transforms.resourcehints.ResourceHints;
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.PCollection;
-import org.apache.beam.sdk.values.PValue;
 import org.apache.beam.sdk.values.PValues;
 import org.apache.beam.sdk.values.TupleTag;
+import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowingStrategy;
+import org.apache.flink.api.connector.source.ReaderOutput;
+import org.apache.flink.api.connector.source.SourceReader;
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.api.connector.source.SplitEnumerator;
+import org.apache.flink.connector.testutils.source.reader.TestingSplitEnumeratorContext;
+import org.apache.flink.core.io.InputStatus;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
@@ -147,30 +162,148 @@ public class FlinkStreamingTransformTranslatorsTest {
     assertEquals(parallelism, source.getNumSplits());
   }
 
+  @Test
+  public void impulseTranslatorBatchPropagatesPipelineOptions() {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setJobName("batch-impulse-options-test");
+
+    Object sourceTransform =
+        applyTransform(
+            PTransformTranslation.IMPULSE_TRANSFORM_URN,
+            Impulse.create(),
+            ByteArrayCoder.of(),
+            PCollection.IsBounded.BOUNDED,
+            StreamExecutionEnvironment.getExecutionEnvironment(),
+            options,
+            false);
+
+    FlinkBoundedSource<?> source =
+        (FlinkBoundedSource<?>) ((SourceTransformation<?, ?, ?>) sourceTransform).getSource();
+    PipelineOptions deserialized = SerializableUtils.clone(source).getPipelineOptions();
+
+    assertEquals(options.getOptionsId(), deserialized.getOptionsId());
+    assertEquals("batch-impulse-options-test", deserialized.getJobName());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void impulseTranslatorBatchIgnoresShutdownSourcesAfterIdleMs() throws Exception {
+    FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+    options.setShutdownSourcesAfterIdleMs(Long.MAX_VALUE);
+
+    Object sourceTransform =
+        applyTransform(
+            PTransformTranslation.IMPULSE_TRANSFORM_URN,
+            Impulse.create(),
+            ByteArrayCoder.of(),
+            PCollection.IsBounded.BOUNDED,
+            StreamExecutionEnvironment.getExecutionEnvironment(),
+            options,
+            false);
+
+    FlinkBoundedSource<byte[]> source =
+        SerializableUtils.clone(
+            (FlinkBoundedSource<byte[]>)
+                ((SourceTransformation<?, ?, ?>) sourceTransform).getSource());
+
+    SourceReaderContext readerContext = mock(SourceReaderContext.class);
+    when(readerContext.metricGroup()).thenReturn(new SourceTestMetrics.TestMetricGroup());
+    ReaderOutput<WindowedValue<byte[]>> output = mock(ReaderOutput.class);
+
+    try (SourceReader<WindowedValue<byte[]>, FlinkSourceSplit<byte[]>> reader =
+        source.createReader(readerContext)) {
+      reader.addSplits(
+          Collections.singletonList(new FlinkSourceSplit<>(0, new BeamImpulseSource())));
+      reader.notifyNoMoreSplits();
+
+      assertEquals(InputStatus.MORE_AVAILABLE, reader.pollNext(output));
+      verify(output).collect(any(), anyLong());
+      assertEquals(InputStatus.END_OF_INPUT, reader.pollNext(output));
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void impulseTranslatorBatchEnumeratesSingleSplitAcrossAssignmentModes() throws Exception {
+    for (long thresholdMb : new long[] {-1L, 0L, 64L}) {
+      FlinkPipelineOptions options = FlinkPipelineOptions.defaults();
+      options.setSourceStaticSplitThresholdMb(thresholdMb);
+
+      Object sourceTransform =
+          applyTransform(
+              PTransformTranslation.IMPULSE_TRANSFORM_URN,
+              Impulse.create(),
+              ByteArrayCoder.of(),
+              PCollection.IsBounded.BOUNDED,
+              StreamExecutionEnvironment.getExecutionEnvironment(),
+              options,
+              false);
+
+      FlinkBoundedSource<byte[]> source =
+          (FlinkBoundedSource<byte[]>)
+              ((SourceTransformation<?, ?, ?>) sourceTransform).getSource();
+      TestingSplitEnumeratorContext<FlinkSourceSplit<byte[]>> enumContext =
+          new TestingSplitEnumeratorContext<>(2);
+
+      try (SplitEnumerator<FlinkSourceSplit<byte[]>, FlinkSourceEnumeratorState<byte[]>>
+          enumerator = source.createEnumerator(enumContext)) {
+        enumerator.start();
+        enumContext.getExecutorService().triggerAll();
+        enumContext.registerReader(0, "reader-0");
+        enumContext.registerReader(1, "reader-1");
+        enumerator.addReader(0);
+        enumerator.addReader(1);
+        enumerator.handleSplitRequest(0, "reader-0");
+        enumerator.handleSplitRequest(0, "reader-0");
+        enumerator.handleSplitRequest(1, "reader-1");
+
+        assertEquals(1, enumContext.getSplitAssignments().get(0).getAssignedSplits().size());
+        assertTrue(enumContext.getSplitAssignments().get(0).hasReceivedNoMoreSplitsSignal());
+        assertEquals(0, enumContext.getSplitAssignments().get(1).getAssignedSplits().size());
+        assertTrue(enumContext.getSplitAssignments().get(1).hasReceivedNoMoreSplitsSignal());
+      }
+    }
+  }
+
   private Object applyReadSourceTransform(
       PTransform<?, ?> transform, PCollection.IsBounded isBounded, StreamExecutionEnvironment env) {
+    return applyTransform(
+        PTransformTranslation.READ_TRANSFORM_URN,
+        transform,
+        StringUtf8Coder.of(),
+        isBounded,
+        env,
+        PipelineOptionsFactory.create(),
+        true);
+  }
 
+  private <T> Object applyTransform(
+      String urn,
+      PTransform<?, ?> transform,
+      Coder<T> outputCoder,
+      PCollection.IsBounded isBounded,
+      StreamExecutionEnvironment env,
+      PipelineOptions options,
+      boolean streaming) {
     FlinkStreamingPipelineTranslator.StreamTransformTranslator<PTransform<?, ?>> translator =
-        getReadSourceTranslator();
+        getTranslator(urn);
     FlinkStreamingTranslationContext ctx =
-        new FlinkStreamingTranslationContext(env, PipelineOptionsFactory.create(), true);
+        new FlinkStreamingTranslationContext(env, options, streaming);
 
     Pipeline pipeline = Pipeline.create();
-    PCollection<String> pc =
+    PCollection<T> pc =
         PCollection.createPrimitiveOutputInternal(
-            pipeline, WindowingStrategy.globalDefault(), isBounded, StringUtf8Coder.of());
+            pipeline, WindowingStrategy.globalDefault(), isBounded, outputCoder);
     pc.setName("output");
 
-    Map<TupleTag<?>, PValue> outputs = new HashMap<>();
-    outputs.put(new TupleTag<>(), pc);
     AppliedPTransform<?, ?, ?> appliedTransform =
         AppliedPTransform.of(
             "test-transform",
             Collections.emptyMap(),
-            PValues.fullyExpand(outputs),
+            PValues.fullyExpand(Collections.singletonMap(new TupleTag<>(), pc)),
             transform,
             ResourceHints.create(),
-            Pipeline.create());
+            pipeline);
 
     ctx.setCurrentTransform(appliedTransform);
     translator.translateNode(transform, ctx);
@@ -180,9 +313,9 @@ public class FlinkStreamingTransformTranslatorsTest {
 
   @SuppressWarnings("unchecked")
   private FlinkStreamingPipelineTranslator.StreamTransformTranslator<PTransform<?, ?>>
-      getReadSourceTranslator() {
+      getTranslator(String urn) {
     PTransformTranslation.RawPTransform<?, ?> t = mock(PTransformTranslation.RawPTransform.class);
-    when(t.getUrn()).thenReturn(PTransformTranslation.READ_TRANSFORM_URN);
+    when(t.getUrn()).thenReturn(urn);
     return (FlinkStreamingPipelineTranslator.StreamTransformTranslator<PTransform<?, ?>>)
         FlinkStreamingTransformTranslators.getTranslator(t);
   }
