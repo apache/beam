@@ -20,6 +20,7 @@
 # pytype: skip-file
 
 import dataclasses
+import decimal
 import types
 import typing
 import unittest
@@ -273,6 +274,7 @@ class TrivialInferenceTest(unittest.TestCase):
                     optional_int,
                     typehints.Optional[int],
                     typing.Optional[np.int64],
+                    int | None,
                     typehints.Union[int, np.int64],
                     typehints.Union[int, optional_int],
                     np.bool_,
@@ -299,6 +301,12 @@ class TrivialInferenceTest(unittest.TestCase):
     self.assertReturnType(complex, lambda a, b: a / b, [int, complex])
     self.assertReturnType(complex, lambda a, b: a / b, [complex, int])
 
+    def divide_by_default(a, b=decimal.Decimal(3)):
+      return a / b
+
+    # The type of an argument that is left out is unknown.
+    self.assertReturnType(typehints.Any, divide_by_default, [int])
+
     options = PipelineOptions(['--update_compatibility_version=2.79.0'])
     with scoped_pipeline_options(options):
       self.assertReturnType(float, lambda a, b: a / b, [int, int])
@@ -309,15 +317,20 @@ class TrivialInferenceTest(unittest.TestCase):
             typehints.Any, lambda a, b: a * b, [float, integer])
 
   def testFloatWithInteger(self):
+    def power_in_place(a, b):
+      a **= b
+      return a
+
     for integer in (typing.Optional[int], np.int64):
       self.assertReturnType(float, lambda a, b, c: a / b * c, [integer] * 3)
       self.assertReturnType(float, lambda a, b, c: c - a / b, [integer] * 3)
       self.assertReturnType(float, lambda a, b, c: (a / b)**c, [integer] * 3)
       # An integer raised to a float can be complex.
       self.assertReturnType(typehints.Any, lambda a, b: a**b, [integer, float])
-    # timedelta64 is a subclass of np.integer.
-    self.assertReturnType(
-        typehints.Any, lambda a, b: a * b, [float, np.timedelta64])
+      self.assertReturnType(typehints.Any, power_in_place, [integer, float])
+    # timedelta64 is a subclass of np.integer. An empty union is an unknown type.
+    for other in (np.timedelta64, typehints.Union[()]):
+      self.assertReturnType(typehints.Any, lambda a, b: a * b, [float, other])
 
   def testCall(self):
     f = lambda x, *args: x

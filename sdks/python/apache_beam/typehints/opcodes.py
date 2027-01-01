@@ -203,7 +203,9 @@ def _is_integer(operand):
     return False
   operand = typehints.normalize(operand)
   if isinstance(operand, typehints.UnionConstraint):
-    return all(t is type(None) or _is_integer(t) for t in operand.inner_types())
+    # An empty union is the type of a value that Beam knows nothing about.
+    members = set(operand.inner_types()) - {type(None)}
+    return bool(members) and all(map(_is_integer, members))
   return operand in _INTEGER_TYPES
 
 
