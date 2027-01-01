@@ -27,6 +27,7 @@ import time
 import pytest
 
 from apache_beam.options import pipeline_options
+from apache_beam.testing import test_utils
 from apache_beam.testing.test_pipeline import TestPipeline
 
 MAX_SUPPORTED_PYTHON_VERSION = (3, 14)
@@ -162,9 +163,10 @@ def _configure_testcontainers_timeouts():
   from testcontainers.core.config import testcontainers_config
 
   sleep_time = float(
-      os.getenv("TC_SLEEP_TIME") or os.getenv("TC_POOLING_INTERVAL") or "1")
-  timeout = float(os.getenv("TC_TIMEOUT", "120"))
-  max_tries = int(os.getenv("TC_MAX_TRIES", "0"))
+      (os.getenv("TC_SLEEP_TIME") or "").strip() or
+      (os.getenv("TC_POOLING_INTERVAL") or "").strip() or "1")
+  timeout = float((os.getenv("TC_TIMEOUT") or "").strip() or "120")
+  max_tries = int((os.getenv("TC_MAX_TRIES") or "").strip() or "0")
 
   testcontainers_config.sleep_time = sleep_time
   testcontainers_config.max_tries = max(
@@ -188,6 +190,11 @@ def pytest_configure(config):
     _configure_testcontainers_timeouts()
   except ImportError:
     print("The testcontainers library is not installed.")
+  try:
+    docker_timeout = test_utils.configure_docker_client_timeout()
+    print("Set docker-py DEFAULT_TIMEOUT_SECONDS=%d" % docker_timeout)
+  except ImportError:
+    print("The docker library is not installed.")
 
   TestPipeline.pytest_test_pipeline_options = config.getoption(
       'test_pipeline_options', default='')

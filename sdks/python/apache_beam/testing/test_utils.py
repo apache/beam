@@ -23,9 +23,12 @@ For internal use only; no backwards-compatibility guarantees.
 # pytype: skip-file
 
 import contextlib
+import functools
 import hashlib
 import importlib
 import importlib.abc
+import inspect
+import math
 import os
 import shutil
 import struct
@@ -186,6 +189,84 @@ def block_imports(*packages):
   finally:
     sys.meta_path.remove(blocker)
     sys.modules.update(hidden_modules)
+
+
+def configure_docker_client_timeout(default_timeout=None):
+  """Configures docker-py's default HTTP socket timeout for tests.
+
+  ``docker-py`` hardcodes ``DEFAULT_TIMEOUT_SECONDS = 60`` in
+  ``docker.client.DockerClient.from_env()`` / ``from_context()`` and binds it
+  as the default argument on ``docker.api.client.APIClient.__init__``, ignoring
+  both ``TC_TIMEOUT`` and ``DOCKER_CLIENT_TIMEOUT``. Under concurrent CI load,
+  Docker daemon API calls (such as creating ``testcontainers-ryuk`` or
+  force-removing containers during teardown) can exceed 60s and raise
+  ``UnixHTTPConnectionPool`` ``ReadTimeout``.
+
+  Imports ``docker`` first so callers without ``docker`` installed receive
+  ``ImportError`` before any environment variables are parsed. Uses
+  ``DOCKER_CLIENT_TIMEOUT`` if set and non-blank; otherwise falls back to at
+  least 60s or ``default_timeout`` (or ``TC_TIMEOUT`` / 120s when
+  ``default_timeout`` is ``None``). Updates ``DEFAULT_TIMEOUT_SECONDS`` on
+  ``docker.constants``, ``docker.client``, and ``docker.api.client``, and
+  idempotently wraps ``APIClient.__init__`` so direct ``DockerClient(...)`` /
+  ``APIClient(...)`` calls without an explicit ``timeout`` also observe it.
+
+  Returns:
+    The configured timeout in seconds.
+  """
+  import docker.api.client
+  import docker.client
+  import docker.constants
+
+  raw_timeout = os.getenv('DOCKER_CLIENT_TIMEOUT')
+  if raw_timeout and raw_timeout.strip():
+    parsed = float(raw_timeout)
+    if not math.isfinite(parsed) or parsed <= 0:
+      raise ValueError(
+          'DOCKER_CLIENT_TIMEOUT must be a positive finite number, '
+          f'got {raw_timeout!r}')
+    docker_timeout = max(1, math.ceil(parsed))
+  else:
+    if default_timeout is None:
+      raw_tc = os.getenv('TC_TIMEOUT')
+      source_name = 'TC_TIMEOUT'
+      raw_value = raw_tc
+      effective_default = float(raw_tc) if raw_tc and raw_tc.strip() else 120.0
+    else:
+      source_name = 'default_timeout'
+      raw_value = default_timeout
+      effective_default = float(default_timeout)
+    if not math.isfinite(effective_default) or effective_default <= 0:
+      raise ValueError(
+          f'{source_name} must be a positive finite number, '
+          f'got {raw_value!r}')
+    docker_timeout = max(60, math.ceil(effective_default))
+
+  docker.constants.DEFAULT_TIMEOUT_SECONDS = docker_timeout
+  docker.client.DEFAULT_TIMEOUT_SECONDS = docker_timeout
+  docker.api.client.DEFAULT_TIMEOUT_SECONDS = docker_timeout
+
+  api_client_cls = getattr(docker.api.client, 'APIClient', None)
+  if isinstance(api_client_cls, type) and not getattr(
+      api_client_cls.__init__, '_beam_timeout_wrapped', False):
+    orig_init = api_client_cls.__init__
+    sig = inspect.signature(orig_init)
+    if 'timeout' in sig.parameters:
+
+      @functools.wraps(orig_init)
+      def _wrapped_api_client_init(self, *args, **kwargs):
+        try:
+          bound = sig.bind_partial(self, *args, **kwargs)
+        except TypeError:
+          bound = None
+        if bound is not None and 'timeout' not in bound.arguments:
+          kwargs['timeout'] = docker.api.client.DEFAULT_TIMEOUT_SECONDS
+        return orig_init(self, *args, **kwargs)
+
+      _wrapped_api_client_init._beam_timeout_wrapped = True
+      api_client_cls.__init__ = _wrapped_api_client_init
+
+  return docker_timeout
 
 
 def require_linux_docker():
