@@ -18,17 +18,22 @@
 package org.apache.beam.sdk.testing;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,11 +51,16 @@ import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.CoderException;
+import org.apache.beam.sdk.coders.KvCoder;
+import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.SerializableCoder;
+import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VarLongCoder;
 import org.apache.beam.sdk.io.GenerateSequence;
+import org.apache.beam.sdk.runners.TransformHierarchy;
 import org.apache.beam.sdk.testing.PAssert.MatcherCheckerFn;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -58,6 +68,7 @@ import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.View;
 import org.apache.beam.sdk.transforms.WithKeys;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
@@ -661,6 +672,145 @@ public class PAssertTest implements Serializable {
     }
     fail("assertion should have failed");
     throw new RuntimeException("unreachable");
+  }
+
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMap() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 2));
+    pipeline.run();
+  }
+
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMapNotEqualFails() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 3));
+    runExpectingAssertionFailure(pipeline);
+  }
+
+  @Test
+  @Category({ValidatesRunner.class, UsesFailureMessage.class})
+  public void testThatMapDuplicateKeysFails() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("a", 2)));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1));
+    Throwable thrown = runExpectingAssertionFailure(pipeline);
+    assertThat(thrown.getMessage(), containsString("Duplicate values for a"));
+  }
+
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMultimap() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(Create.of(KV.of("a", 1), KV.of("b", 2), KV.of("a", 3)));
+
+    PAssert.thatMultimap(pcollection)
+        .satisfies(
+            multimap -> {
+              assertThat(multimap.keySet(), containsInAnyOrder("a", "b"));
+              assertThat(multimap.get("a"), containsInAnyOrder(1, 3));
+              assertThat(multimap.get("b"), containsInAnyOrder(2));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** Keys are matched by their encoded form, like {@link View#asMap()}, not by {@code equals}. */
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMapAndMultimapWithByteArrayKeys() {
+    PCollection<KV<byte[], Integer>> pcollection =
+        pipeline.apply(
+            Create.of(KV.of(new byte[] {1}, 1), KV.of(new byte[] {2}, 2))
+                .withCoder(KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())));
+    PCollection<KV<byte[], Integer>> repeatedKeys =
+        pipeline.apply(
+            "CreateRepeatedKeys",
+            Create.of(KV.of(new byte[] {1}, 1), KV.of(new byte[] {1}, 3))
+                .withCoder(KvCoder.of(ByteArrayCoder.of(), VarIntCoder.of())));
+
+    PAssert.thatMap(pcollection)
+        .satisfies(
+            map -> {
+              assertEquals(Integer.valueOf(1), map.get(new byte[] {1}));
+              assertEquals(Integer.valueOf(2), map.get(new byte[] {2}));
+              assertNull(map.get(new byte[] {3}));
+              return null;
+            });
+    PAssert.thatMultimap(repeatedKeys)
+        .satisfies(
+            multimap -> {
+              assertEquals(1, multimap.size());
+              assertThat(multimap.get(new byte[] {1}), containsInAnyOrder(1, 3));
+              assertNull(multimap.get(new byte[] {3}));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** Maps keyed by a coder that is not consistent with equals still compare by their entries. */
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMapWithKeysNotConsistentWithEquals() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(
+            Create.of(KV.of("a", 1), KV.of("b", 2))
+                .withCoder(KvCoder.of(SerializableCoder.of(String.class), VarIntCoder.of())));
+
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1, "b", 2));
+    PAssert.thatMap(pcollection).notEqualTo(ImmutableMap.of("a", 1, "b", 3));
+    pipeline.run();
+  }
+
+  @Test
+  @Category(ValidatesRunner.class)
+  public void testThatMultimapWithNullKeysAndValues() {
+    PCollection<KV<String, Integer>> pcollection =
+        pipeline.apply(
+            Create.of(
+                    KV.<String, Integer>of(null, 1),
+                    KV.<String, Integer>of(null, null),
+                    KV.<String, Integer>of("a", null))
+                .withCoder(
+                    KvCoder.of(
+                        NullableCoder.of(StringUtf8Coder.of()),
+                        NullableCoder.of(VarIntCoder.of()))));
+
+    PAssert.thatMultimap(pcollection)
+        .satisfies(
+            multimap -> {
+              assertThat(multimap.get(null), containsInAnyOrder(1, null));
+              assertThat(multimap.get("a"), containsInAnyOrder((Integer) null));
+              return null;
+            });
+    pipeline.run();
+  }
+
+  /** {@code thatMap} and {@code thatMultimap} group the contents instead of using side inputs. */
+  @Test
+  public void testThatMapDoesNotUseSideInputs() {
+    PCollection<KV<String, Integer>> pcollection = pipeline.apply(Create.of(KV.of("a", 1)));
+    PAssert.thatMap(pcollection).isEqualTo(ImmutableMap.of("a", 1));
+    PAssert.thatMultimap(pcollection).satisfies(multimap -> null);
+
+    pipeline.traverseTopologically(
+        new Pipeline.PipelineVisitor.Defaults() {
+          @Override
+          public void visitPrimitiveTransform(TransformHierarchy.Node node) {
+            assertThat(
+                node.getFullName(),
+                node.getTransform(),
+                not(instanceOf(View.CreatePCollectionView.class)));
+          }
+        });
+    pipeline.enableAbandonedNodeEnforcement(false);
   }
 
   @Test
