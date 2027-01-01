@@ -18,6 +18,8 @@
 package org.apache.beam.examples;
 
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.options.PipelineOptions;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.CombineWithContext.CombineFnWithContext;
 import org.apache.beam.sdk.transforms.CombineWithContext.Context;
@@ -35,7 +37,7 @@ import org.slf4j.LoggerFactory;
 //   description: Sum numbers meeting a minimum threshold supplied as a side input.
 //   multifile: false
 //   default_example: false
-//   context_line: 52
+//   context_line: 53
 //   categories:
 //     - Core Transforms
 //     - Combiners
@@ -45,11 +47,12 @@ import org.slf4j.LoggerFactory;
 //     - numbers
 
 public class CombineWithContextExample {
+  // [START main_section]
   private static final Logger LOG = LoggerFactory.getLogger(CombineWithContextExample.class);
 
-  // [START main_section]
   public static void main(String[] args) {
-    Pipeline pipeline = Pipeline.create();
+    PipelineOptions options = PipelineOptionsFactory.fromArgs(args).create();
+    Pipeline pipeline = Pipeline.create(options);
     PCollection<Integer> numbers = pipeline.apply("Numbers", Create.of(100, 500, 800, 200));
     PCollectionView<Integer> threshold =
         pipeline.apply("Minimum threshold", Create.of(300)).apply(View.asSingleton());
