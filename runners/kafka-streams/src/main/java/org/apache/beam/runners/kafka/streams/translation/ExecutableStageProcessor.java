@@ -62,9 +62,9 @@ import org.slf4j.LoggerFactory;
  * across the upstream partitions advances. Until every partition has reported the watermark is
  * held, though data is still processed meanwhile.
  *
- * <p>A bundle is also bounded by {@code --maxBundleSize}, checked as elements arrive; without it a
- * bundle would stay open until the next watermark and grow without limit on a steady stream. The
- * time bound {@code --maxBundleTimeMs} is not applied yet, see that option's documentation.
+ * <p>A bundle is also bounded by {@code --maxBundleSize}, checked as elements arrive, and by {@code
+ * --maxBundleTimeMs} via data-driven {@link KStreamsPayload#isFlush() flush} markers emitted by
+ * unbounded sources, avoiding wall-clock punctuators on downstream stage processors.
  *
  * <p>Closing a bundle asks Kafka Streams to commit, so the elements consumed and the records
  * produced commit together and a restart replays all of a bundle or none. This aligns commits to
@@ -186,6 +186,14 @@ class ExecutableStageProcessor
         lastForwardedWatermark = advanced;
         forwardWatermark(record, advanced.getMillis());
       }
+      return;
+    }
+    if (payload.isFlush()) {
+      // Flush any open bundle inside process() and pass the marker downstream immediately.
+      // Unlike watermarks, a bundle boundary is not a correctness boundary and does not wait for
+      // every upstream partition.
+      closeBundleAndFlush(record);
+      checkInitialized(context).forward(record);
       return;
     }
     try {

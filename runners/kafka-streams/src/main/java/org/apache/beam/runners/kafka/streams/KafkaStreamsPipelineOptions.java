@@ -88,11 +88,10 @@ public interface KafkaStreamsPipelineOptions extends PortablePipelineOptions {
   void setSessionTimeoutMs(int sessionTimeoutMs);
 
   @Description(
-      "Intended cap on how long a bundle may stay open, in milliseconds. NOT APPLIED YET: closing a"
-          + " bundle from a wall-clock punctuator made a pipeline with two chained GroupByKeys"
-          + " across several partitions emit its groups repeatedly against a real broker, so only"
-          + " the element-count bound is enforced for now. See"
-          + " https://github.com/apache/beam/issues/18479.")
+      "Interval in milliseconds at which an active unbounded source emits a flush marker to"
+          + " close open bundles downstream (avoiding wall-clock punctuators on downstream"
+          + " stages). Set to 0 or a negative value to disable. See"
+          + " https://github.com/apache/beam/issues/39633.")
   @Default.Integer(1000)
   int getMaxBundleTimeMs();
 

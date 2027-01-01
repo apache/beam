@@ -96,7 +96,7 @@ class FlattenProcessor
     }
     ProcessorContext<byte[], KStreamsPayload<?>> ctx = checkInitialized(context);
     if (!payload.isWatermark()) {
-      // Data: the union of the parents' data streams is the flatten — forward unchanged.
+      // Data and flush markers: forward unchanged.
       ctx.forward(record);
       return;
     }

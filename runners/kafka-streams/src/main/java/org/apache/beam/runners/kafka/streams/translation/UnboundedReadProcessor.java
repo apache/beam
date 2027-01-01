@@ -17,8 +17,10 @@
  */
 package org.apache.beam.runners.kafka.streams.translation;
 
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Set;
 import org.apache.beam.runners.core.construction.SerializablePipelineOptions;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderException;
@@ -77,6 +79,15 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   /** Elements read between two checks of whether the turn is out of time. */
   private static final int ELEMENTS_BETWEEN_DEADLINE_CHECKS = 64;
 
+  /** Sentinel indicating the periodic flush timer has not yet been anchored to a poll timestamp. */
+  private static final long UNINITIALIZED_FLUSH_TIME = Long.MIN_VALUE;
+
+  /**
+   * Placeholder target set for in-process flush markers; {@link ShuffleByKeyProcessor} replaces it
+   * with the real downstream targets before a repartition topic.
+   */
+  private static final Set<Integer> SINGLE_FLUSH_TARGET = ImmutableSet.of(0);
+
   private final UnboundedSource<T, CheckpointT> source;
   private final SerializablePipelineOptions options;
   // See ReadProcessor: a source produces decoded objects, but the downstream stage's harness input
@@ -89,12 +100,15 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
   private final int maxElementsPerPoll;
   private final int checkpointEveryNPolls;
   private final int maxPollTimeMs;
+  private final int maxBundleTimeMs;
 
   private @Nullable ProcessorContext<byte[], KStreamsPayload<?>> context;
   private @Nullable KeyValueStore<String, byte[]> checkpointStore;
   private @Nullable UnboundedReader<T> reader;
   private boolean readerStarted;
+  private long nextFlushAtMs = UNINITIALIZED_FLUSH_TIME;
   private Instant lastForwardedWatermark = BoundedWindow.TIMESTAMP_MIN_VALUE;
+
   /** Set once the source's watermark reaches the end of time; it will produce nothing more. */
   private boolean exhausted;
 
@@ -115,6 +129,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
       int maxElementsPerPoll,
       int checkpointEveryNPolls,
       int maxPollTimeMs,
+      int maxBundleTimeMs,
       TerminationTracker terminationTracker) {
     this.terminationReporter = new TerminationReporter(terminationTracker, transformId);
     this.source = source;
@@ -127,6 +142,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
     this.maxElementsPerPoll = maxElementsPerPoll;
     this.checkpointEveryNPolls = checkpointEveryNPolls;
     this.maxPollTimeMs = maxPollTimeMs;
+    this.maxBundleTimeMs = maxBundleTimeMs;
   }
 
   @Override
@@ -189,6 +205,7 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         if (emitted > 0) {
           storeCheckpoint(currentReader);
         }
+        maybeEmitFlush(ctx);
         return;
       }
       if (System.currentTimeMillis() >= deadline) {
@@ -196,11 +213,39 @@ class UnboundedReadProcessor<T, CheckpointT extends CheckpointMark>
         // punctuation carries on rather than this one running the thread out from under the rest
         // of the topology.
         storeCheckpoint(currentReader);
+        maybeEmitFlush(ctx);
         return;
       }
     }
     // Yielded on the batch bound rather than on an empty source, so record the position reached.
     storeCheckpoint(currentReader);
+    maybeEmitFlush(ctx);
+  }
+
+  /**
+   * Emits a periodic data-driven flush marker while the source is active, avoiding wall-clock
+   * punctuators on downstream stage processors.
+   *
+   * <p>Emitting periodically rather than gating on a source-local open flag ensures downstream
+   * stages still flush when a {@link WindowedGroupByKeyProcessor} or {@link FlattenProcessor} holds
+   * back its watermark, or when multi-partition shuffles deliver flush markers out of order.
+   */
+  private void maybeEmitFlush(ProcessorContext<byte[], KStreamsPayload<?>> ctx) {
+    if (maxBundleTimeMs <= 0) {
+      return;
+    }
+    long nowMs = ctx.currentSystemTimeMs();
+    if (nextFlushAtMs == UNINITIALIZED_FLUSH_TIME) {
+      nextFlushAtMs = nowMs + maxBundleTimeMs;
+      return;
+    }
+    if (nowMs < nextFlushAtMs) {
+      return;
+    }
+    ctx.forward(
+        new Record<byte[], KStreamsPayload<?>>(
+            new byte[0], KStreamsPayload.flush(SINGLE_FLUSH_TARGET), 0L));
+    nextFlushAtMs = nowMs + maxBundleTimeMs;
   }
 
   /**

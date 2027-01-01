@@ -21,8 +21,11 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
 import com.google.common.collect.Iterables;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -30,19 +33,26 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.AtomicCoder;
+import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
+import org.apache.beam.sdk.io.Read;
+import org.apache.beam.sdk.io.UnboundedSource;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricQueryResults;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.PortablePipelineOptions;
 import org.apache.beam.sdk.testing.CrashingRunner;
@@ -50,12 +60,19 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.Impulse;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.windowing.AfterPane;
+import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.FixedWindows;
+import org.apache.beam.sdk.transforms.windowing.Repeatedly;
+import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.KV;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
+import org.joda.time.Instant;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -339,6 +356,213 @@ public class KafkaStreamsRunnerBrokerIT {
     assertThat(groups, is(1L));
   }
 
+  private static final AtomicBoolean RELEASE_TERMINAL = new AtomicBoolean();
+  private static final AtomicInteger PRE_TERMINAL_GROUPS = new AtomicInteger();
+  private static final AtomicInteger PRE_TERMINAL_TOTAL = new AtomicInteger();
+  private static final AtomicInteger PRE_TERMINAL_FINISHED_BUNDLES = new AtomicInteger();
+
+  /**
+   * Emits three keyed elements spaced further apart than {@code maxBundleTimeMs} while holding the
+   * watermark at {@link BoundedWindow#TIMESTAMP_MIN_VALUE}, so {@code forwardWatermarkIfAdvanced}
+   * emits no watermark at all until {@link #RELEASE_TERMINAL} is set. Every stage's open bundle
+   * must therefore close and commit on a flush marker (#39633).
+   */
+  private static class SparseUnboundedSource
+      extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark> {
+
+    private static final List<KV<String, Integer>> ELEMENTS =
+        Arrays.asList(KV.of("a", 1), KV.of("a", 2), KV.of("b", 3));
+    private static final long ELEMENT_SPACING_MILLIS = 350L;
+
+    @Override
+    public List<? extends UnboundedSource<KV<String, Integer>, UnboundedSource.CheckpointMark>>
+        split(int desiredNumSplits, PipelineOptions options) {
+      return Collections.singletonList(this);
+    }
+
+    @Override
+    public UnboundedReader<KV<String, Integer>> createReader(
+        PipelineOptions options, UnboundedSource.@Nullable CheckpointMark checkpointMark) {
+      return new UnboundedReader<KV<String, Integer>>() {
+        private int index = -1;
+        private long nextEmitAtMs;
+
+        @Override
+        public boolean start() {
+          index = 0;
+          nextEmitAtMs = System.currentTimeMillis() + ELEMENT_SPACING_MILLIS;
+          return true;
+        }
+
+        @Override
+        public boolean advance() {
+          if (index + 1 >= ELEMENTS.size() || System.currentTimeMillis() < nextEmitAtMs) {
+            return false;
+          }
+          index++;
+          nextEmitAtMs = System.currentTimeMillis() + ELEMENT_SPACING_MILLIS;
+          return true;
+        }
+
+        @Override
+        public KV<String, Integer> getCurrent() {
+          return ELEMENTS.get(index);
+        }
+
+        @Override
+        public Instant getCurrentTimestamp() {
+          return new Instant(100L);
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public Instant getWatermark() {
+          // Return TIMESTAMP_MIN_VALUE until the test has already observed all flush-closed
+          // outputs downstream; only then release TIMESTAMP_MAX_VALUE so the runner exits.
+          return RELEASE_TERMINAL.get()
+              ? BoundedWindow.TIMESTAMP_MAX_VALUE
+              : BoundedWindow.TIMESTAMP_MIN_VALUE;
+        }
+
+        @Override
+        public UnboundedSource.CheckpointMark getCheckpointMark() {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+
+        @Override
+        public UnboundedSource<KV<String, Integer>, ?> getCurrentSource() {
+          return SparseUnboundedSource.this;
+        }
+      };
+    }
+
+    @Override
+    public Coder<UnboundedSource.CheckpointMark> getCheckpointMarkCoder() {
+      return new AtomicCoder<UnboundedSource.CheckpointMark>() {
+        @Override
+        public void encode(UnboundedSource.CheckpointMark value, OutputStream outStream) {}
+
+        @Override
+        public UnboundedSource.CheckpointMark decode(InputStream inStream) {
+          return UnboundedSource.CheckpointMark.NOOP_CHECKPOINT_MARK;
+        }
+      };
+    }
+
+    @Override
+    public Coder<KV<String, Integer>> getOutputCoder() {
+      return KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of());
+    }
+  }
+
+  private static class NonEmptyToSingleKeyFn
+      extends DoFn<KV<String, Iterable<Integer>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<Integer>> group, OutputReceiver<KV<String, Integer>> out) {
+      int sum = 0;
+      int count = 0;
+      for (int value : group.getValue()) {
+        sum += value;
+        count++;
+      }
+      // Ignore empty closing panes emitted when the fixed window closes at TIMESTAMP_MAX_VALUE.
+      if (count > 0) {
+        out.output(KV.of("all", sum));
+      }
+    }
+  }
+
+  private static class CountNonEmptyGroupsFn extends DoFn<KV<String, Iterable<Integer>>, Void> {
+    private final Counter groups = Metrics.counter(NAMESPACE, GROUPS_COUNTER);
+    private final Counter total = Metrics.counter(NAMESPACE, "total");
+
+    @ProcessElement
+    public void processElement(@Element KV<String, Iterable<Integer>> group) {
+      int count = 0;
+      int sum = 0;
+      for (int value : group.getValue()) {
+        sum += value;
+        count++;
+      }
+      // Ignore the empty closing pane emitted when the fixed window closes at TIMESTAMP_MAX_VALUE.
+      if (count > 0) {
+        groups.inc();
+        total.inc(sum);
+        PRE_TERMINAL_GROUPS.incrementAndGet();
+        PRE_TERMINAL_TOTAL.addAndGet(sum);
+      }
+    }
+
+    @FinishBundle
+    public void finishBundle() {
+      PRE_TERMINAL_FINISHED_BUNDLES.incrementAndGet();
+    }
+  }
+
+  @Test
+  public void chainedGroupByKeysWithUnboundedSourceAndMaxBundleTimeMs() throws Exception {
+    // Exercises #39633's failure shape against a real broker: three elements emitted 350ms apart
+    // (> maxBundleTimeMs=200) while the watermark stays at TIMESTAMP_MIN_VALUE, so zero watermarks
+    // are forwarded until RELEASE_TERMINAL is set. Asserting all 3 groups (sum 6) finish closing
+    // downstream before releasing TIMESTAMP_MAX_VALUE proves this fails if maxBundleTimeMs=0 or if
+    // flush markers are dropped at any stage across the four partitions under exactly_once_v2.
+    RELEASE_TERMINAL.set(false);
+    PRE_TERMINAL_GROUPS.set(0);
+    PRE_TERMINAL_TOTAL.set(0);
+    PRE_TERMINAL_FINISHED_BUNDLES.set(0);
+
+    KafkaStreamsPipelineOptions options = options(4);
+    options.setMaxBundleTimeMs(200);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply("read", Read.from(new SparseUnboundedSource()))
+        .apply(
+            "window",
+            Window.<KV<String, Integer>>into(FixedWindows.of(Duration.millis(500)))
+                .triggering(Repeatedly.forever(AfterPane.elementCountAtLeast(1)))
+                .withAllowedLateness(Duration.ZERO)
+                .discardingFiredPanes())
+        .apply("groupPerKey", GroupByKey.create())
+        .apply("toSingleKey", ParDo.of(new NonEmptyToSingleKeyFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+        .apply("groupAll", GroupByKey.create())
+        .apply("countGroups", ParDo.of(new CountNonEmptyGroupsFn()));
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<PipelineResult> running = executor.submit(() -> runPipeline(pipeline, options));
+
+      // Wait until all 3 elements have traversed both GroupByKeys and at least one downstream
+      // bundle has closed while the watermark is still held at TIMESTAMP_MIN_VALUE.
+      long deadline = System.currentTimeMillis() + TIMEOUT.getMillis();
+      while (System.currentTimeMillis() < deadline
+          && (PRE_TERMINAL_GROUPS.get() < 3 || PRE_TERMINAL_FINISHED_BUNDLES.get() < 1)) {
+        Thread.sleep(100L);
+      }
+      assertThat(PRE_TERMINAL_GROUPS.get(), is(3));
+      assertThat(PRE_TERMINAL_TOTAL.get(), is(6));
+      assertThat(PRE_TERMINAL_FINISHED_BUNDLES.get() >= 1, is(true));
+
+      // Keep running for 2 seconds of additional flush ticks with watermark still held to catch
+      // duplicate emissions under exactly_once_v2.
+      Thread.sleep(2_000L);
+      assertThat(PRE_TERMINAL_GROUPS.get(), is(3));
+      assertThat(PRE_TERMINAL_TOTAL.get(), is(6));
+
+      RELEASE_TERMINAL.set(true);
+      PipelineResult result = running.get(TIMEOUT.getMillis(), TimeUnit.MILLISECONDS);
+      assertThat(result.getState(), is(PipelineResult.State.DONE));
+      assertThat(counterValue(result), is(3L));
+      assertThat(counterValue(result, "total"), is(6L));
+    } finally {
+      RELEASE_TERMINAL.set(true);
+      executor.shutdownNow();
+    }
+  }
+
   /**
    * Polls the pipeline's metrics until the counter reaches {@code expected} or the timeout hits.
    */
@@ -356,12 +580,16 @@ public class KafkaStreamsRunnerBrokerIT {
   }
 
   private static long counterValue(PipelineResult result) {
+    return counterValue(result, GROUPS_COUNTER);
+  }
+
+  private static long counterValue(PipelineResult result, String name) {
     MetricQueryResults query =
         result
             .metrics()
             .queryMetrics(
                 MetricsFilter.builder()
-                    .addNameFilter(MetricNameFilter.named(NAMESPACE, GROUPS_COUNTER))
+                    .addNameFilter(MetricNameFilter.named(NAMESPACE, name))
                     .build());
     if (Iterables.isEmpty(query.getCounters())) {
       return 0L;

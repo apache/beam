@@ -21,6 +21,7 @@ import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
+import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -37,6 +38,8 @@ import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionList;
+import org.apache.kafka.streams.processor.api.MockProcessorContext;
+import org.apache.kafka.streams.processor.api.Record;
 import org.junit.Test;
 
 /**
@@ -208,5 +211,23 @@ public class FlattenTest {
       assertThat(recorded.stream().filter(v -> v == 1).count(), is(2L));
       assertThat(recorded.stream().filter(v -> v == 2).count(), is(2L));
     }
+  }
+
+  @Test
+  public void flushMarkerIsForwardedUnchanged() {
+    MockProcessorContext<byte[], KStreamsPayload<?>> ctx = new MockProcessorContext<>();
+    FlattenProcessor processor =
+        new FlattenProcessor(
+            "flatten", ImmutableSet.of("branchA", "branchB"), new TerminationTracker());
+    processor.init(ctx);
+
+    KStreamsPayload<?> flush = KStreamsPayload.flush(ImmutableSet.of(0));
+    processor.process(new Record<>(new byte[0], flush, 0L));
+
+    assertThat(ctx.forwarded().size(), is(1));
+    assertThat(ctx.forwarded().get(0).record().value().isFlush(), is(true));
+    assertThat(
+        ctx.forwarded().get(0).record().value().asFlush().getTargetPartitions(),
+        is(ImmutableSet.of(0)));
   }
 }
