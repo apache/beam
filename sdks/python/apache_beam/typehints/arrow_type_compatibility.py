@@ -328,11 +328,14 @@ class PyarrowBatchConverter(BatchConverter):
 
   def explode_batch(self, batch: pa.Table):
     """Convert an instance of B to Generator[E]."""
+    names = self._arrow_schema.names
+    if batch.column_names != names:
+      batch = batch.select(names)
     for row_values in zip(*batch.columns):
       yield self._element_type.user_type(
           **{
               name: val.as_py()
-              for name, val in zip(self._arrow_schema.names, row_values)
+              for name, val in zip(names, row_values)
           })
 
   def combine_batches(self, batches: List[pa.Table]):

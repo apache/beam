@@ -192,11 +192,16 @@ class _RowDictionariesToArrowTable(DoFn):
 
 
 class _ArrowTableToBeamRows(DoFn):
-  def __init__(self, beam_type):
-    self._beam_type = beam_type
+  def __init__(self, schema):
+    self._beam_type = schemas.named_tuple_from_schema(schema)
+    self._column_names = [field.name for field in schema.fields]
 
   @DoFn.yields_batches
   def process(self, element) -> Iterator[paTable]:
+    # Batch consumers such as WriteToParquet can receive this table directly,
+    # bypassing the row converter. Match the inferred schema before yielding.
+    if element.column_names != self._column_names:
+      element = element.select(self._column_names)
     yield element
 
   def infer_output_type(self, input_type):
@@ -356,8 +361,7 @@ class ReadFromParquet(PTransform):
     if self._schema is None:
       return arrow_batches | ParDo(_ArrowTableToRowDictionaries())
     else:
-      return arrow_batches | ParDo(
-          _ArrowTableToBeamRows(schemas.named_tuple_from_schema(self._schema)))
+      return arrow_batches | ParDo(_ArrowTableToBeamRows(self._schema))
 
   def display_data(self):
     return {'source_dd': self._source}
