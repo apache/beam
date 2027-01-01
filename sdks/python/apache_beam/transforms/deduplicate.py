@@ -27,6 +27,7 @@ from apache_beam.metrics import Metrics
 from apache_beam.transforms import core
 from apache_beam.transforms import ptransform
 from apache_beam.transforms import userstate
+from apache_beam.transforms import window
 from apache_beam.transforms.timeutil import TimeDomain
 from apache_beam.utils import timestamp
 
@@ -71,6 +72,8 @@ class DeduplicatePerKey(ptransform.PTransform):
     state_spec = userstate.BagStateSpec('seen', BooleanCoder())
     processing_time_duration = self.processing_time_duration
     event_time_duration = self.event_time_duration
+    # Runners reserve timestamp.MAX_TIMESTAMP for an infinite watermark.
+    max_timer_timestamp = window.GlobalWindow().max_timestamp()
 
     class DeduplicationFn(core.DoFn):
       def __init__(self):
@@ -94,10 +97,9 @@ class DeduplicatePerKey(ptransform.PTransform):
           processing_timer.set(
               min(
                   timestamp.Timestamp.now() + processing_time_duration,
-                  timestamp.MAX_TIMESTAMP))
+                  max_timer_timestamp))
         if event_time_duration is not None:
-          event_timer.set(
-              min(ts + event_time_duration, timestamp.MAX_TIMESTAMP))
+          event_timer.set(min(ts + event_time_duration, max_timer_timestamp))
         seen_state.add(True)
         self.kept_counter.inc()
         yield kv

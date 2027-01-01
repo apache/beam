@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import dataclasses
 import logging
 import unittest
 from collections.abc import Mapping
@@ -61,6 +62,16 @@ MapKeyRow = NamedTuple('MapKeyRow', [('key', Mapping[str, int])])
 AnyKeyRow = NamedTuple('AnyKeyRow', [('key', Any)])
 FixedTupleKeyRow = NamedTuple('FixedTupleKeyRow', [('key', tuple[int, Any])])
 VarTupleKeyRow = NamedTuple('VarTupleKeyRow', [('key', tuple[Any, ...])])
+
+
+@dataclasses.dataclass
+class DataclassRow:
+  a: int
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenDataclassRow:
+  a: int
 
 
 def _options():
@@ -273,6 +284,28 @@ class YamlDeduplicateTest(unittest.TestCase):
   def test_list_and_tuple_in_untyped_key(self):
     rows = [AnyKeyRow(k) for k in ([1, 2], (1, 2), (1, 2))]
     self._assert_kept(rows, AnyKeyRow, 'key', rows[:2])
+
+  def test_unusual_rows_in_untyped_key(self):
+    dataclass_keys = [beam.Row(a=1), DataclassRow(1), FrozenDataclassRow(1)]
+    asdict_keys = [beam.Row(_asdict=1), beam.Row(_asdict=1)]
+    for keys, expected in ((dataclass_keys, {'a': 1}),
+                           (asdict_keys, {'_asdict': 1})):
+      with self.subTest(expected=expected):
+        rows = [AnyKeyRow(k) for k in keys]
+        with beam.Pipeline(options=_options()) as p:
+          result = (
+              p
+              | beam.Create(rows).with_output_types(AnyKeyRow)
+              | YamlTransform(
+                  '''
+                  type: Deduplicate
+                  config:
+                    keys: key
+                    duration: 10m
+                  '''))
+          assert_that(
+              result | beam.Map(lambda x: _rows_to_dicts(x.key)),
+              equal_to([expected]))
 
   def test_rows_in_tuple_key(self):
     for row_type in (FixedTupleKeyRow, VarTupleKeyRow):

@@ -21,6 +21,7 @@ various PTransforms."""
 
 import abc
 import collections
+import dataclasses
 import functools
 import hashlib
 import inspect
@@ -784,7 +785,12 @@ def to_dict(value):
 
 def _rows_to_dicts(value):
   """Recursively converts rows to dicts, keeping fields with None values."""
-  if hasattr(value, '_asdict'):
+  if isinstance(value, beam.Row):
+    # A field could be named _asdict.
+    value = value.__dict__
+  elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+    value = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+  elif hasattr(value, '_asdict'):
     value = value._asdict()
   if isinstance(value, Mapping):
     return {k: _rows_to_dicts(v) for k, v in value.items()}

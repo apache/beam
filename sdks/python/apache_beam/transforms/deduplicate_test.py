@@ -195,8 +195,9 @@ class DeduplicateTest(unittest.TestCase):
                      seen_state,
                      processing_timer,
                      event_timer))
-    processing_timer.set.assert_called_once_with(MAX_TIMESTAMP)
-    event_timer.set.assert_called_once_with(MAX_TIMESTAMP)
+    max_timer_timestamp = window.GlobalWindow().max_timestamp()
+    processing_timer.set.assert_called_once_with(max_timer_timestamp)
+    event_timer.set.assert_called_once_with(max_timer_timestamp)
 
 
 if __name__ == '__main__':
