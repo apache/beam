@@ -82,7 +82,7 @@ description: Guides the contribution workflow for Apache Beam, including creatin
   - Contributors without write access are capped at **3 open non-draft PRs** at a time.
 - Link to the issue in PR description
 - Pre-commit tests run automatically (or after maintainer approval for external forks)
-- If tests fail unrelated to your change, comment: `retest this please`
+- If tests fail unrelated to your change, re-run the suite by creating or modifying its trigger file in `.github/trigger_files/`
 - Never check `Beam User Impact` checkboxes in the PR template unless explicitly confirmed by the human author
 
 ### 6. Code Review
@@ -114,8 +114,8 @@ Run automatically on PRs. To run locally:
 ```
 
 ### Post-commit Tests
-Run after merge. Trigger phrases in PR comments start specific test suites.
-See [trigger phrase catalog](https://github.com/apache/beam/blob/master/.test-infra/jenkins/README.md).
+Run on a schedule against master. To run a specific suite on a PR, create or modify its trigger file in `.github/trigger_files/`.
+See the [workflows README](https://github.com/apache/beam/blob/master/.github/workflows/README.md) for the list of trigger files.
 
 ## Formatting
 
