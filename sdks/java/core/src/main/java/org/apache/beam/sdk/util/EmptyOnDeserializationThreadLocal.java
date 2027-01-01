@@ -25,7 +25,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A {@link Serializable} {@link ThreadLocal} which discards any "stored" objects. This allows for
- * Kryo to serialize a {@link Coder} as a final field.
+ * Kryo to serialize a {@link Coder} as a final field. Now {@link get()} returns {@link Nullable} T,
+ * null at first and after deserialization, unless {@link initialValue()} or {@link get()} is
+ * overridden.
  */
 public class EmptyOnDeserializationThreadLocal<T> extends ThreadLocal<@Nullable T>
     implements Serializable {
