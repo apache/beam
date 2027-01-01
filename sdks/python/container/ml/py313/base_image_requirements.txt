@@ -214,7 +214,6 @@ sqlparse==0.6.1
 sympy==1.14.0
 tenacity==9.1.4
 tensorflow==2.22.1
-tensorflow-cpu-aws==2.22.1;platform_machine=="aarch64"
 termcolor==3.4.0
 testcontainers==4.16.0
 textual==8.2.8
