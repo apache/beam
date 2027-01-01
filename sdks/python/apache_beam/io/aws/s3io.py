@@ -281,16 +281,12 @@ class S3IO(object):
   @retry.with_exponential_backoff(
       retry_filter=retry.retry_on_server_errors_and_timeout_filter)
   def delete(self, path):
-    """Deletes a single S3 file object from src to dest.
+    """Deletes a single S3 file object.
+
+    Missing objects are ignored; any other client error is logged and raised.
 
     Args:
-      src: S3 file path pattern in the form s3://<bucket>/<name>/.
-      dest: S3 file path pattern in the form s3://<bucket>/<name>/.
-
-    Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      path: S3 file path in the form s3://<bucket>/<name>.
     """
     bucket, object_path = parse_s3_path(path)
     request = messages.DeleteRequest(bucket, object_path)
@@ -301,24 +297,23 @@ class S3IO(object):
       if e.code == 404:
         return  # Same behavior as GCS - don't surface a 404 error
       else:
-        logging.error('HTTP error while deleting file %s: %s', path, 3)
+        logging.error('HTTP error while deleting file %s: %s', path, e)
         raise e
 
   # We intentionally do not decorate this method with a retry, since the
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_paths(self, paths):
-    """Deletes the given S3 objects from src to dest. This can handle directory
-    or file paths.
+    """Deletes the given S3 objects. This can handle directory or file paths.
 
     Args:
-      src: S3 file path pattern in the form s3://<bucket>/<name>/.
-      dest: S3 file path pattern in the form s3://<bucket>/<name>/.
+      paths: List of S3 paths in the form s3://<bucket>/<name>. Paths ending
+        with a "/" are treated as directories and deleted recursively.
 
     Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      Dict mapping each deleted object path to its exception, where the
+      exception is None if the operation succeeded or the relevant exception
+      if the operation failed.
     """
     directories, not_directories = [], []
     for path in paths:
@@ -340,7 +335,7 @@ class S3IO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_files(self, paths, max_batch_size=1000):
-    """Deletes the given S3 file object from src to dest.
+    """Deletes the given S3 file objects.
 
     Args:
       paths: List of S3 file paths in the form s3://<bucket>/<name>
@@ -408,7 +403,7 @@ class S3IO(object):
     """Deletes all objects under the given S3 directory.
 
     Args:
-      path: S3 root path in the form s3://<bucket>/<name>/ (ending with a "/")
+      root: S3 root path in the form s3://<bucket>/<name>/ (ending with a "/")
 
     Returns: List of tuples of (path, exception), where each path is an object
             under the given root. exception is None if the operation succeeded
@@ -563,7 +558,7 @@ class S3Downloader(Downloader):
       if e.code == 404:
         raise IOError(errno.ENOENT, 'Not found: %s' % self._path)
       else:
-        logging.error('HTTP error while requesting file %s: %s', self._path, 3)
+        logging.error('HTTP error while requesting file %s: %s', self._path, e)
         raise
 
     self._size = metadata.size
@@ -648,7 +643,7 @@ class S3Uploader(Uploader):
       if e.code == 404:
         raise IOError(errno.ENOENT, 'Not found: %s' % self._path)
       else:
-        logging.error('HTTP error while requesting file %s: %s', self._path, 3)
+        logging.error('HTTP error while requesting file %s: %s', self._path, e)
         raise
 
   def finish(self):

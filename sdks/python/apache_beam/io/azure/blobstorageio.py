@@ -450,7 +450,7 @@ class BlobStorageIO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_paths(self, paths):
-    """Deletes the given Azure Blob Storage blobs from src to dest.
+    """Deletes the given Azure Blob Storage blobs.
     This can handle directory or file paths.
 
     Args:
@@ -459,9 +459,9 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      Dict mapping each deleted path to its error status, which is None if
+      the operation succeeded or the HTTP status code (int) if the blob was
+      not found. Other errors are raised.
     """
     directories, blobs = [], []
 
@@ -491,14 +491,15 @@ class BlobStorageIO(object):
     directory.
 
     Args:
-      path: Azure Blob Storage file path pattern in the form
+      root: Azure Blob Storage file path pattern in the form
             azfs://<storage-account>/<container>/[name]
             (ending with a "/").
 
     Returns:
-      List of tuples of (path, exception), where each path is a blob
-      under the given root. exception is None if the operation succeeded
-      or the relevant exception if the operation failed.
+      List of tuples of (path, error status), where each path is a blob
+      under the given root. The error status is None if the operation
+      succeeded or the HTTP status code (int) if the blob was not found.
+      Other errors are raised.
     """
     assert root.endswith('/')
 
@@ -511,7 +512,7 @@ class BlobStorageIO(object):
   # underlying copy and delete operations are already idempotent operations
   # protected by retry decorators.
   def delete_files(self, paths):
-    """Deletes the given Azure Blob Storage blobs from src to dest.
+    """Deletes the given Azure Blob Storage blobs.
 
     Args:
       paths: list of Azure Blob Storage paths in the form
@@ -519,9 +520,10 @@ class BlobStorageIO(object):
              file blobs to be deleted.
 
     Returns:
-      List of tuples of (src, dest, exception) in the same order as the
-      src_dest_pairs argument, where exception is None if the operation
-      succeeded or the relevant exception if the operation failed.
+      List of tuples of (path, error status) in the same order as the paths
+      argument, where the error status is None if the operation succeeded or
+      the HTTP status code (int) if the blob was not found. Other errors are
+      raised.
     """
     if not paths:
       return []

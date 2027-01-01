@@ -23,6 +23,7 @@ import os
 import random
 import time
 import unittest
+from unittest import mock
 
 from apache_beam.io.aws import s3io
 from apache_beam.io.aws.clients.s3 import fake_client
@@ -451,6 +452,44 @@ class TestS3IO(unittest.TestCase):
     # Delete the file and check that it was deleted
     self.aws.delete(file_name)
     self.assertFalse(self.aws.exists(file_name))
+
+  def test_delete_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'delete_error_file'
+    # 403 is not retried, so the test does not wait on backoff sleeps.
+    # Keyword arguments check that str(error) still carries the message.
+    error = messages.S3ClientError(message='Access denied', code=403)
+
+    with mock.patch.object(self.aws.client, 'delete', side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          self.aws.delete(file_name)
+
+    self.assertIn('Access denied', logs.output[0])
+
+  def test_downloader_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'download_error_file'
+    error = messages.S3ClientError('Access denied', 403)
+
+    with mock.patch.object(self.client,
+                           'get_object_metadata',
+                           side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          s3io.S3Downloader(self.client, file_name, buffer_size=1024)
+
+    self.assertIn('Access denied', logs.output[0])
+
+  def test_uploader_logs_client_error(self):
+    file_name = self.TEST_DATA_PATH + 'upload_error_file'
+    uploader = s3io.S3Uploader(self.client, file_name)
+    error = messages.S3ClientError('Access denied', 403)
+
+    with mock.patch.object(self.client, 'upload_part', side_effect=error):
+      with self.assertLogs(level='ERROR') as logs:
+        with self.assertRaises(messages.S3ClientError):
+          uploader._write_to_s3(b'data')
+
+    self.assertIn('Access denied', logs.output[0])
 
   def test_delete_files(self, *unused_args):
     file_name_pattern = self.TEST_DATA_PATH + 'delete_batch/%d'
