@@ -117,6 +117,9 @@ class ShortIdCache(object):
     not assigned already.
     """
     key = monitoring_infos.to_key(monitoring_info)
+    short_id = self._info_key_to_short_id.get(key)
+    if short_id is not None:
+      return short_id
     with self._lock:
       try:
         return self._info_key_to_short_id[key]
@@ -130,8 +133,8 @@ class ShortIdCache(object):
         payload_cleared.CopyFrom(monitoring_info)
         payload_cleared.ClearField('payload')
 
-        self._info_key_to_short_id[key] = shortId
         self._short_id_to_info[shortId] = payload_cleared
+        self._info_key_to_short_id[key] = shortId
         return shortId
 
   def get_infos(self, short_ids):
@@ -514,16 +517,21 @@ class BundleProcessorCache(object):
     # Reduce risks of concurrent modifications of the same protos
     # captured in bundle descriptor when the same bundle descriptor is used
     # in different instructions.
-    pbd = beam_fn_api_pb2.ProcessBundleDescriptor()
-    pbd.MergeFrom(self.fns[bundle_descriptor_id])
+    try:
+      pbd = beam_fn_api_pb2.ProcessBundleDescriptor()
+      pbd.MergeFrom(self.fns[bundle_descriptor_id])
 
-    processor = bundle_processor.BundleProcessor(
-        self.runner_capabilities,
-        pbd,
-        self.state_handler_factory.create_state_handler(
-            pbd.state_api_service_descriptor),
-        self.data_channel_factory,
-        self.data_sampler)
+      processor = bundle_processor.BundleProcessor(
+          self.runner_capabilities,
+          pbd,
+          self.state_handler_factory.create_state_handler(
+              pbd.state_api_service_descriptor),
+          self.data_channel_factory,
+          self.data_sampler)
+    except:
+      with self._lock:
+        self.processors_being_created.pop(instruction_id, None)
+      raise
     with self._lock:
       self.active_bundle_processors[
         instruction_id] = bundle_descriptor_id, processor
@@ -579,6 +587,7 @@ class BundleProcessorCache(object):
       self.failed_instruction_ids[instruction_id] = clean_exception
       while len(self.failed_instruction_ids) > MAX_FAILED_INSTRUCTIONS:
         self.failed_instruction_ids.popitem(last=False)
+      self.processors_being_created.pop(instruction_id, None)
       if instruction_id in self.active_bundle_processors:
         processor = self.active_bundle_processors.pop(instruction_id)[1]
 

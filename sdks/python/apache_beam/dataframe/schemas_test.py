@@ -31,11 +31,15 @@ from apache_beam.coders import RowCoder
 from apache_beam.coders.typecoders import registry as coders_registry
 from apache_beam.dataframe import schemas
 from apache_beam.dataframe import transforms
+from apache_beam.portability.api import schema_pb2
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.util import assert_that
 from apache_beam.testing.util import equal_to
+from apache_beam.typehints import pandas_type_compatibility
 from apache_beam.typehints import row_type
+from apache_beam.typehints import schemas as typehints_schemas
 from apache_beam.typehints import typehints
+from apache_beam.typehints.batch import BatchConverter
 from apache_beam.typehints.native_type_compatibility import match_is_named_tuple
 
 Simple = typing.NamedTuple(
@@ -191,6 +195,55 @@ class SchemasTest(unittest.TestCase):
     roundtripped = schemas.generate_proxy(
         schemas.element_type_from_dataframe(NICE_TYPES_PROXY))
     self.assertTrue(roundtripped.equals(NICE_TYPES_PROXY))
+
+  def test_index_option_encoded_as_boolean_for_portable_schema(self):
+    proxy = pd.DataFrame({
+        'a': pd.Series(dtype=np.int64),
+        'b': pd.Series(dtype=np.int64),
+    }).set_index('a')
+    element_typehint = schemas.element_typehint_from_dataframe_proxy(
+        proxy, include_indexes=True)
+    schema_proto = typehints_schemas.schema_from_element_type(element_typehint)
+    index_field = schema_proto.fields[0]
+    self.assertEqual(index_field.name, 'a')
+    self.assertEqual(len(index_field.options), 1)
+    opt = index_field.options[0]
+    self.assertEqual(opt.name, 'beam:dataframe:index')
+    self.assertEqual(opt.type.WhichOneof('type_info'), 'atomic_type')
+    self.assertEqual(opt.type.atomic_type, schema_pb2.BOOLEAN)
+    self.assertTrue(opt.value.atomic_value.boolean)
+    non_index_field = schema_proto.fields[1]
+    self.assertEqual(non_index_field.name, 'b')
+    self.assertEqual(len(non_index_field.options), 0)
+
+    multi_proxy = pd.DataFrame({
+        'a': pd.Series(dtype=np.int64),
+        'b': pd.Series(dtype=np.int64),
+        'c': pd.Series(dtype=np.int64),
+    }).set_index(['a', 'b'])
+    multi_typehint = schemas.element_typehint_from_dataframe_proxy(
+        multi_proxy, include_indexes=True)
+    multi_schema = typehints_schemas.schema_from_element_type(multi_typehint)
+    for idx, expected_name in enumerate(('a', 'b')):
+      field = multi_schema.fields[idx]
+      self.assertEqual(field.name, expected_name)
+      self.assertEqual(len(field.options), 1)
+      opt = field.options[0]
+      self.assertEqual(opt.name, 'beam:dataframe:index')
+      self.assertEqual(opt.type.WhichOneof('type_info'), 'atomic_type')
+      self.assertEqual(opt.type.atomic_type, schema_pb2.BOOLEAN)
+      self.assertTrue(opt.value.atomic_value.boolean)
+    self.assertEqual(multi_schema.fields[2].name, 'c')
+    self.assertEqual(len(multi_schema.fields[2].options), 0)
+
+    decoded_typehint = typehints_schemas.typing_from_runner_api(
+        schema_pb2.FieldType(row_type=schema_pb2.RowType(schema=multi_schema)),
+        schema_registry=typehints_schemas.SchemaTypeRegistry())
+    converter = BatchConverter.from_typehints(
+        element_type=decoded_typehint, batch_type=pd.DataFrame)
+    self.assertIsInstance(
+        converter, pandas_type_compatibility.DataFrameBatchConverterKeepIndex)
+    self.assertEqual(converter._index_columns, ['a', 'b'])
 
   @unittest.skipIf(
       PD_VERSION == (1, 2, 1),

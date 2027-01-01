@@ -1432,6 +1432,9 @@ class LogicalTypeTest(unittest.TestCase):
     schemas.LogicalType._known_logical_types = self._logical_types
 
   def test_timestamp_nanos_logical_type(self):
+    # For pickling.
+    global Event  # pylint: disable=global-variable-not-assigned
+
     # [START schema_logical_type]
     import typing
 

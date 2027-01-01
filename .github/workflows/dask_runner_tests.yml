@@ -24,7 +24,6 @@ on:
     - cron: '3 7 * * *'
   pull_request:
     branches: ['master', 'release-*']
-    tags: 'v*'
     paths: ['sdks/python/apache_beam/runners/dask/**']
   workflow_dispatch:
 

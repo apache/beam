@@ -54,7 +54,7 @@ jobs:
           github.event.workflow_run.conclusion == 'success'
         )
       )
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ubuntu-24.04, small]
     permissions:
       actions: read
       contents: read
@@ -108,7 +108,7 @@ jobs:
       checks: read
       issues: read
       statuses: read
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ubuntu-24.04, small]
 
     steps:
       # Pin to master so users can't do anything malicious on their own branch and run it here.

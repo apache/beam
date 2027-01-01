@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.apache.beam.sdk.io.iceberg.IcebergCatalogConfig;
+import org.apache.beam.sdk.io.iceberg.SerializableTableSpec;
 import org.apache.beam.sdk.io.iceberg.TestDataWarehouse;
 import org.apache.beam.sdk.io.iceberg.TestFixtures;
 import org.apache.beam.sdk.testing.ExpectedLogs;
@@ -58,6 +59,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.RewriteDataFiles;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.io.FileIOParser;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.ClassRule;
 import org.junit.Rule;
@@ -82,7 +84,8 @@ public class PlanRewriteFnTest {
   private static final Map<String, String> REWRITE_ALL =
       ImmutableMap.of(SizeBasedFileRewritePlanner.REWRITE_ALL, "true");
   private static final Schema ID_SCHEMA = SCHEMA.select("id");
-  private static final String UNSUPPORTED = "this version of RewriteDataFiles doesn't support ";
+  private static final String UNSUPPORTED =
+      "this version of RewriteDataFilesAction doesn't support ";
   private static final String FILTER_HINT =
       "Leave this file's partition out with a filter to rewrite the rest.";
 
@@ -91,7 +94,12 @@ public class PlanRewriteFnTest {
         .setCatalogName("name")
         .setCatalogProperties(
             ImmutableMap.of(
-                "type", CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP, "warehouse", warehouse.location))
+                "catalog-impl",
+                TestCatalog.class.getName(),
+                "warehouse",
+                warehouse.location,
+                TestCatalog.REFUSE_SCANS,
+                "true"))
         .build();
   }
 
@@ -363,6 +371,22 @@ public class PlanRewriteFnTest {
                   table.updateSchema().deleteColumn("metadata").commit();
                   return ImmutableList.of(deletes.location(), "field id " + source, FILTER_HINT);
                 }),
+            // Core can apply equality deletes on a nested field to the wrong rows
+            new Refusal(
+                "nested_field",
+                IllegalStateException.class,
+                name -> {
+                  Table table =
+                      warehouse.createTable(
+                          TableIdentifier.of("default", name), TestFixtures.NESTED_SCHEMA);
+                  append(table, file(name + ".parquet"));
+                  int source = table.schema().findField("metadata.source").fieldId();
+                  DeleteFile deletes =
+                      deleteFile(table.spec(), null, name + "-deletes.parquet", 10, source);
+                  table.newRowDelta().addDeletes(deletes).commit();
+                  return ImmutableList.of(
+                      deletes.location(), "field id " + source, "nested field", FILTER_HINT);
+                }),
             new Refusal(
                     "bad_filter",
                     IllegalArgumentException.class,
@@ -420,7 +444,7 @@ public class PlanRewriteFnTest {
             tableTarget));
 
     // M30. The three leaf columns get stats by default, and the struct holding one of them doesn't
-    // count. A 64 GiB heap adds a quarter.
+    // count. From -Xmx32g, where maxMemory() returns 8/9 of it, the estimate is a quarter larger.
     Table table =
         warehouse.createTable(
             TableIdentifier.of("default", "estimate"), TestFixtures.NESTED_SCHEMA);
@@ -429,9 +453,13 @@ public class PlanRewriteFnTest {
         10 * (1300 + 3 * 500) + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
     assertEquals(
         (10 * (1300 + 3 * 500) + 20 * 1600) * 5 / 4,
-        PlanRewriteFn.commitHeapEstimate(table, 10, 20, 64 * gib));
+        PlanRewriteFn.commitHeapEstimate(table, 10, 20, 32 * gib / 9 * 8));
     table.updateProperties().set(TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
     assertEquals(10 * 1300 + 20 * 1600, PlanRewriteFn.commitHeapEstimate(table, 10, 20, gib));
+
+    assertEquals("1 GiB", PlanRewriteFn.minRam(1));
+    assertEquals("10 GiB", PlanRewriteFn.minRam(6 * gib));
+    assertEquals("59 GiB", PlanRewriteFn.minRam(35 * gib));
   }
 
   @Test
@@ -625,5 +653,35 @@ public class PlanRewriteFnTest {
     assertEquals(2, hugeChunks.size());
     assertEquals(512 * MIB + 5 * 1024, hugeChunks.get(0).getTasks().get(0).length());
     assertEquals(512 * MIB - 5 * 1024, hugeChunks.get(1).getTasks().get(0).length());
+  }
+
+  @Test
+  public void testSpecKeepsSecretPlaceholders() {
+    append(createTable("secrets", 2), file("secrets.parquet"));
+    String placeholder = "${type:UpperCaseTestSecret;secret:plan-token}";
+    IcebergCatalogConfig catalogConfig =
+        IcebergCatalogConfig.builder()
+            .setCatalogName("name")
+            .setCatalogProperties(
+                ImmutableMap.of(
+                    "type",
+                    CatalogUtil.ICEBERG_CATALOG_TYPE_HADOOP,
+                    "warehouse",
+                    warehouse.location,
+                    "custom.token",
+                    placeholder))
+            .build();
+
+    PlanRewriteFn.Planned planned =
+        new PlanRewriteFn(catalogConfig, ImmutableList.of(), ImmutableList.of(), REWRITE_ALL)
+            .plan("default.secrets", REWRITE_ALL);
+
+    // The spec is output to a PCollection, so its FileIO JSON has the placeholder, not the
+    // secret. Its FileIO gets the resolved value.
+    SerializableTableSpec spec = checkStateNotNull(planned.spec);
+    String fileIoJson = spec.getFileIoJson();
+    assertEquals(placeholder, FileIOParser.fromJson(fileIoJson).properties().get("custom.token"));
+    assertFalse(fileIoJson, fileIoJson.contains("PLAN-TOKEN"));
+    assertEquals("PLAN-TOKEN", spec.getFileIO().properties().get("custom.token"));
   }
 }

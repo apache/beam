@@ -65,6 +65,8 @@ import org.apache.beam.sdk.schemas.logicaltypes.PassThroughLogicalType;
 import org.apache.beam.sdk.schemas.logicaltypes.Time;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.logicaltypes.UuidLogicalType;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
+import org.apache.beam.sdk.schemas.variant.Variant;
 import org.apache.beam.sdk.util.VarInt;
 import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -239,6 +241,35 @@ class SchemaCoderHelpers {
         throw new CoderException("cannot encode a null UUID");
       }
       return RowWireCodec.sizeOfUuid(value);
+    }
+  }
+
+  /**
+   * Direct zero-Row-alloc coder for {@link VariantLogicalType} matching {@code beam:coder:row:v1}.
+   */
+  private static final class VariantLogicalTypeCoder extends DirectLogicalTypeCoder<Variant> {
+    static final VariantLogicalTypeCoder INSTANCE = new VariantLogicalTypeCoder();
+
+    @Override
+    public void encode(Variant value, OutputStream outStream) throws IOException {
+      RowWireCodec.writeVariant(value, outStream);
+    }
+
+    @Override
+    public Variant decode(InputStream inStream) throws IOException {
+      return RowWireCodec.readVariant(inStream);
+    }
+
+    @Override
+    protected long getEncodedElementByteSize(Variant value) throws Exception {
+      if (value == null) {
+        throw new CoderException("cannot encode a null Variant");
+      }
+      try {
+        return RowWireCodec.sizeOfVariant(value);
+      } catch (IllegalArgumentException e) {
+        throw new CoderException("Failed to encode Variant", e);
+      }
     }
   }
 
@@ -475,6 +506,10 @@ class SchemaCoderHelpers {
     }
     if (clazz == UuidLogicalType.class && canUseDirectRowEncoding(UuidLogicalType.UUID_SCHEMA)) {
       return UuidLogicalTypeCoder.INSTANCE;
+    }
+    if (clazz == VariantLogicalType.class
+        && canUseDirectRowEncoding(VariantLogicalType.BASE_SCHEMA)) {
+      return VariantLogicalTypeCoder.INSTANCE;
     }
     if (clazz == Timestamp.class) {
       Schema baseSchema = logicalType.getBaseType().getRowSchema();

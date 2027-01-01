@@ -52,6 +52,11 @@ runs:
             ./gradlew --version --no-daemon && break || sleep 5
           done
         fi
+        # Raise Testcontainers image-pull timeouts from defaults (30s pause / 120s total)
+        # to match examples/java/src/test/resources/testcontainers.properties and avoid
+        # transient 2m RemoteDockerImage timeouts under concurrent CI I/O contention.
+        export TESTCONTAINERS_PULL_PAUSE_TIMEOUT="${TESTCONTAINERS_PULL_PAUSE_TIMEOUT:-300}"
+        export TESTCONTAINERS_PULL_TIMEOUT="${TESTCONTAINERS_PULL_TIMEOUT:-900}"
         ./gradlew ${{ inputs.gradle-command }} --max-workers=${{ inputs.max-workers }} --continue --no-daemon \
          -Dorg.gradle.jvmargs=-Xms2g -Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.vfs.watch=false \
         ${{ inputs.arguments }}

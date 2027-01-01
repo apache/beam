@@ -27,7 +27,12 @@ ext {
   cluster = 'metrics'
   zone='us-central1-a'
   projectName='apache-beam-testing'
-  kubeConfigPath = project.properties['KUBE_CONFIG_PATH'] ?: '/home/jenkins/.kube/config'
+  // Pinned ghcr.io/yannh/kubeconform:v0.8.0 image digest, Kubernetes version
+  // matching `metrics`, and immutable yannh/kubernetes-json-schema commit SHA.
+  kubeconformImage = 'ghcr.io/yannh/kubeconform@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e'
+  kubernetesVersion = '1.35.0'
+  kubeconformSchemaCommit = 'd1c4696e4196b30341bd6831f1eaead0585ce936'
+  kubeconformSchemaLocation = "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${kubeconformSchemaCommit}/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 }
 
 applyGroovyNature()
@@ -65,19 +70,23 @@ task getClusterCredentials(type: Exec) {
   commandLine 'sh', '-c', "gcloud container clusters get-credentials ${cluster} --zone ${zone} --project ${projectName}"
 }
 
-task removeKubeConfig(type: Exec) {
-  commandLine 'sh', '-c', "rm ${kubeConfigPath}"
-}
-
-
 task validateK8sConfiguration(type: Exec) {
-  commandLine 'sh', '-c', 'kubectl --namespace default apply --dry-run=client -Rf kubernetes'
+  // Validate manifests strictly against Kubernetes JSON schemas via kubeconform
+  // without contacting any cluster (unlike `kubectl apply/create -f --dry-run=client`,
+  // which still queries a kube-apiserver for discovery).
+  dependsOn "createEmptyConfig"
+  environment 'DOCKER_CONFIG', project.rootProject.buildDir
+  commandLine 'docker', 'run', '--rm',
+    '-v', "${projectDir}/kubernetes:/manifests:ro",
+    kubeconformImage,
+    '-strict', '-summary',
+    '-kubernetes-version', kubernetesVersion,
+    '-schema-location', kubeconformSchemaLocation,
+    '/manifests'
 }
 
 task validateConfiguration {
-  dependsOn getClusterCredentials
   dependsOn validateK8sConfiguration
-  finalizedBy removeKubeConfig
 }
 
 task preCommit {

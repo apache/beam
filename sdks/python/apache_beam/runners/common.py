@@ -965,11 +965,14 @@ class PerWindowInvoker(DoFnInvoker):
         self.watermark_estimator_state)
     with self.splitting_lock:
       if window_index is not None:
-        self.current_window_index = window_index
         if window_index == 0:
           self.stop_window_index = len(windowed_value.windows)
-        if window_index == self.stop_window_index:
+        if (self.stop_window_index is not None and
+            window_index >= self.stop_window_index):
+          self.threadsafe_restriction_tracker = None
+          self.threadsafe_watermark_estimator = None
           return False
+        self.current_window_index = window_index
       self.threadsafe_restriction_tracker = ThreadsafeRestrictionTracker(
           restriction_tracker)
       self.threadsafe_watermark_estimator = (

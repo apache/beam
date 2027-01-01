@@ -54,7 +54,7 @@ dependencies {
   testImplementation library.java.google_api_services_bigquery
   testImplementation "org.apache.iceberg:iceberg-api:1.12.0"
   testImplementation "org.apache.iceberg:iceberg-core:1.12.0"
-  testRuntimeOnly library.java.bigdataoss_util_hadoop
+  testRuntimeOnly "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
   testImplementation project(":sdks:java:io:google-cloud-platform")
   testImplementation project(":sdks:java:extensions:google-cloud-platform-core")
 }
@@ -87,4 +87,9 @@ task integrationTest(type: Test) {
 configurations.all {
   // iceberg-core needs avro:1.12.0
   resolutionStrategy.force 'org.apache.avro:avro:1.12.0'
+  // Align bigdataoss 4.x (Java 17+) with Hadoop 3.4+ to avoid VectoredReadUtils mismatches.
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcs-connector:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util-hadoop:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:gcsio:$google_cloud_bigdataoss_java17_version"
+  resolutionStrategy.force "com.google.cloud.bigdataoss:util:$google_cloud_bigdataoss_java17_version"
 }

@@ -80,7 +80,32 @@ variable "runner_group" {
   default = ""
 }
 
+variable "system_pool" {
+    description = "Dedicated untainted GKE node pool for cluster system, cert-manager, and ARC controller/webhook pods"
+    type = object({
+      name = optional(string, "system-pool")
+      machine_type = optional(string, "e2-standard-4")
+      min_node_count = optional(number, 2)
+      max_node_count = optional(number, 4)
+      disk_size_gb = optional(number, 100)
+      disk_type = optional(string, "pd-balanced")
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
+      block_project_ssh_keys = optional(bool, false)
+    })
+    default = null
+
+    validation {
+      condition = var.system_pool == null ? true : (
+        var.system_pool.service_account == null ? true : can(regex("^[[:graph:]]+$", var.system_pool.service_account))
+      )
+      error_message = "system_pool.service_account must be null or a non-empty service account identifier without whitespace."
+    }
+}
+
 variable "main_runner" {
+    nullable = false
     type = object({
       name = string
       machine_type = optional(string, "e2-standard-2")
@@ -90,10 +115,15 @@ variable "main_runner" {
       max_replicas = optional(number, 1)
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
-      runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
+      scale_up_adjustment = optional(number, 0)
+      runner_image = string
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","main"])
       enable_selector = optional(bool, false)
       enable_taint = optional(bool, false)
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
+      block_project_ssh_keys = optional(bool, false)
       requests = optional(object({
         cpu = string
         memory = string
@@ -108,8 +138,22 @@ variable "main_runner" {
             memory = ""
         })
     })
+
+    validation {
+      condition = var.main_runner.runner_image != null ? (
+        can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", var.main_runner.runner_image)) &&
+        !can(regex(":[^/@]*@sha256:", var.main_runner.runner_image))
+      ) : false
+      error_message = "main_runner.runner_image must be pinned to an immutable @sha256 digest without surrounding whitespace, :latest, or mutable tags."
+    }
+
+    validation {
+      condition = var.main_runner.service_account == null ? true : can(regex("^[[:graph:]]+$", var.main_runner.service_account))
+      error_message = "main_runner.service_account must be null or a non-empty service account identifier without whitespace."
+    }
 }
 variable "additional_runner_pools" {
+    nullable = false
     type = list(object({
       name = string
       machine_type = optional(string, "e2-standard-2")
@@ -119,10 +163,22 @@ variable "additional_runner_pools" {
       max_replicas = optional(number, 1)
       disk_size_gb = optional(number, 100)
       webhook_scaling = optional(bool, false)
-      runner_image = optional(string, "ghcr.io/actions-runner-controller/actions-runner-controller/actions-runner:ubuntu-24.04")
+      scale_up_adjustment = optional(number, 0)
+      runner_image = string
       labels = optional(list(string), ["self-hosted", "ubuntu-24.04","changeme"])
+      # Injects BEAM_ENABLE_RELEASE_JOB_GUARD="true" for ARC's
+      # /etc/arc/hooks/job-started.d/00-beam-release-job-guard drop-in hook.
+      # Only enable when runner_image is a beam-arc-runner image that bakes in
+      # /etc/arc/hooks/job-started.d/00-beam-release-job-guard and
+      # /opt/beam/release-job-guard.sh; images without the drop-in hook will
+      # ignore BEAM_ENABLE_RELEASE_JOB_GUARD.
+      enable_release_job_guard = optional(bool, false)
       enable_selector = optional(bool, true)
       enable_taint = optional(bool, true)
+      # Optional GCP service account (ID, email, or resource name) overriding var.service_account_id.
+      service_account = optional(string, null)
+      # Always manages GKE node metadata with disable-legacy-endpoints = "true" (which may force node-pool replacement if existing pools carry other metadata); when true, also sets block-project-ssh-keys = "true".
+      block_project_ssh_keys = optional(bool, false)
       requests = optional(object({
         cpu = string
         memory = string
@@ -138,4 +194,42 @@ variable "additional_runner_pools" {
         })
     }))
     default = []
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        pool == null ? false : (
+          pool.runner_image != null ? (
+            can(regex("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]@sha256:[0-9a-f]{64}$", pool.runner_image)) &&
+            !can(regex(":[^/@]*@sha256:", pool.runner_image))
+          ) : false
+        )
+      ])
+      error_message = "additional_runner_pools[*].runner_image must be pinned to an immutable @sha256 digest without surrounding whitespace, :latest, or mutable tags."
+    }
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        pool == null ? false : (
+          pool.enable_release_job_guard != true ? true : (
+            pool.runner_image != null ? (
+              trimspace(pool.runner_image) != "" &&
+              !startswith(lower(trimspace(pool.runner_image)), "ghcr.io/actions-runner-controller/")
+            ) : false
+          )
+        )
+      ])
+      error_message = "enable_release_job_guard requires a custom beam-arc-runner image containing /etc/arc/hooks/job-started.d/00-beam-release-job-guard and /opt/beam/release-job-guard.sh (cannot be used with an empty image or an upstream ghcr.io/actions-runner-controller/ image)."
+    }
+
+    validation {
+      condition = alltrue([
+        for pool in var.additional_runner_pools :
+        pool == null ? false : (
+          pool.service_account == null ? true : can(regex("^[[:graph:]]+$", pool.service_account))
+        )
+      ])
+      error_message = "additional_runner_pools[*].service_account must be null or a non-empty service account identifier without whitespace."
+    }
 }

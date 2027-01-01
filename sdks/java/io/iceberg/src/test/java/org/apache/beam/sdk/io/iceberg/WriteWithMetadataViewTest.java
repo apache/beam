@@ -104,7 +104,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteUngroupedRowsToFilesWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_ungrouped");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -148,7 +148,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteGroupedRowsToFilesWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_grouped");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -192,7 +192,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteDirectRowsToFilesWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_direct");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -231,7 +231,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWritePartitionedRowsToFilesWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_partitioned");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -277,7 +277,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteToDestinationsUntriggeredWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_destinations_end_to_end");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -315,7 +315,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteToPartitionsWithMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_partitions_end_to_end");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     DynamicDestinations dynamicDestinations = DynamicDestinations.singleTable(tableId, BEAM_SCHEMA);
@@ -353,7 +353,7 @@ public class WriteWithMetadataViewTest implements Serializable {
   public void testWriteUngroupedRowsBypassesCatalogWhenUsingMetadataView() {
     TableIdentifier tableId = TableIdentifier.of("default", "test_bypasses_catalog");
     Table realTable = getCatalog().createTable(tableId, ICEBERG_SCHEMA, PARTITION_SPEC);
-    SerializableTableSpec spec = SerializableTableSpec.fromTable(tableId, realTable);
+    SerializableTableSpec spec = TestFixtures.tableSpec(tableId, realTable);
     String tableIdString = IcebergUtils.tableIdentifierToString(tableId);
 
     // Drop table from catalog and invalidate cache so catalog.loadTable() would fail if invoked

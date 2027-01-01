@@ -227,6 +227,11 @@ public class BigQueryHelpers {
         this.started = false;
         executeJob.apply(currentJobId);
       } catch (RuntimeException e) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
         LOG.warn("Job {} failed.", currentJobId.getJobId(), e);
         // It's possible that the job actually made it to BQ even though we got a failure here.
         // For example, the response from BQ may have timed out returning. getRetryJobId will
@@ -371,6 +376,11 @@ public class BigQueryHelpers {
         // or can be used to generate a retry job.
         LOG.info("job {} is failed. Checking the next job id", jobId);
       } catch (RuntimeException e) {
+        if (Thread.currentThread().isInterrupted()
+            || e.getCause() instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
         LOG.info("caught exception while querying job {}", jobId);
         return new RetryJobIdResult(jobId, true);
       }
@@ -682,6 +692,9 @@ public class BigQueryHelpers {
     try {
       datasetService.getDataset(table.getProjectId(), table.getDatasetId());
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException) && errorExtractor.itemNotFound((IOException) e)) {
         throw new IllegalArgumentException(
@@ -753,6 +766,9 @@ public class BigQueryHelpers {
         throw new IOException("Table does not exist.");
       }
     } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
       ApiErrorExtractor errorExtractor = new ApiErrorExtractor();
       if ((e instanceof IOException)
           && ("Table does not exist.".equals(e.getMessage())
