@@ -59,6 +59,7 @@ import org.apache.beam.sdk.io.FileBasedSink.WriteOperation;
 import org.apache.beam.sdk.io.FileBasedSink.Writer;
 import org.apache.beam.sdk.io.fs.ResolveOptions.StandardResolveOptions;
 import org.apache.beam.sdk.io.fs.ResourceId;
+import org.apache.beam.sdk.testing.ExpectedLogs;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
 import org.apache.beam.sdk.values.KV;
@@ -78,6 +79,7 @@ import org.junit.runners.JUnit4;
 })
 public class FileBasedSinkTest {
   @Rule public TemporaryFolder tmpFolder = new TemporaryFolder();
+  @Rule public ExpectedLogs expectedLogs = ExpectedLogs.none(FileBasedSink.class);
 
   private final String tempDirectoryName = "temp";
 
@@ -167,6 +169,21 @@ public class FileBasedSinkTest {
   @Test
   public void testRemoveWithTempFilename() throws Exception {
     testRemoveTemporaryFiles(3, getBaseTempDirectory());
+  }
+
+  /**
+   * An empty temporary directory is the normal state after all temporary files have been renamed,
+   * so cleaning it up must not log a warning.
+   */
+  @Test
+  public void testRemoveEmptyTempDirectoryDoesNotWarn() throws Exception {
+    File tempDirectory = tmpFolder.newFolder(tempDirectoryName);
+
+    buildWriteOperationWithTempDir(getBaseTempDirectory())
+        .removeTemporaryFiles(Collections.emptySet(), true);
+
+    assertFalse(tempDirectory.exists());
+    expectedLogs.verifyNotLogged("Failed to match temporary files");
   }
 
   /** Finalize copies temporary files to output files and removes any temporary files. */
