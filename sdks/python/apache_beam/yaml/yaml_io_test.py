@@ -16,6 +16,7 @@
 #
 
 import datetime
+import inspect
 import io
 import json
 import logging
@@ -35,6 +36,8 @@ from apache_beam.testing.util import equal_to
 from apache_beam.typehints import schemas as schema_utils
 from apache_beam.utils import subprocess_server
 from apache_beam.utils.timestamp import Timestamp
+from apache_beam.yaml import yaml_io
+from apache_beam.yaml import yaml_provider
 from apache_beam.yaml.yaml_transform import YamlTransform
 from apache_beam.yaml.yaml_transform import expand_pipeline
 
@@ -1058,6 +1061,31 @@ class YamlKafkaTest(unittest.TestCase):
               - name: bool
                 type: boolean
         ''')
+
+
+class YamlIoDocsTest(unittest.TestCase):
+  # io_providers is not a transform. write_to_bigquery is not registered in
+  # standard_io.yaml (see #28162) and its docstring is an f-string, so it has
+  # no __doc__ to check.
+  SKIPPED = {'io_providers', 'write_to_bigquery'}
+
+  def test_docstrings_document_exactly_the_parameters(self):
+    # The YAML reference docs take each parameter's description from these
+    # docstrings by name, so a missing or misnamed entry silently drops it.
+    for name, fn in inspect.getmembers(yaml_io, inspect.isfunction):
+      if (fn.__module__ != yaml_io.__name__ or name.startswith('_') or
+          name in self.SKIPPED):
+        continue
+      with self.subTest(function=name):
+        self.assertIsNotNone(fn.__doc__)
+        # ptransform_fn hides the input pcoll from the signature, and
+        # error_handling is documented on some transforms but not others.
+        documented = {
+            param.arg_name
+            for param in yaml_provider.InlineProvider.get_docs(fn).params
+        } - {'pcoll', 'error_handling'}
+        parameters = set(inspect.signature(fn).parameters) - {'error_handling'}
+        self.assertEqual(documented, parameters)
 
 
 if __name__ == '__main__':
