@@ -2788,6 +2788,10 @@ class DeadLettersTest(unittest.TestCase):
     else:
       return x, bound
 
+  @classmethod
+  def die_if_less_than_sum(cls, x, values):
+    return cls.die_if_less(x, sum(values))
+
   def test_error_messages(self):
     with TestPipeline() as p:
       good, bad = (
@@ -2854,6 +2858,22 @@ class DeadLettersTest(unittest.TestCase):
               use_subprocess=self.use_subprocess)).good,
                   equal_to([(100, 30)]),
                   label='KeySideInput')
+
+  def test_iterable_side_input(self):
+    # Lazy, state-backed side inputs must be readable when the element is sent
+    # to the subprocess (https://github.com/apache/beam/issues/25374).
+    with TestPipeline() as p:
+      side = p | 'Side' >> beam.Create([5, 15])
+      good, bad = (
+          p
+          | beam.Create([-1, 10, 100])
+          | beam.Map(self.die_if_less_than_sum, beam.pvalue.AsIter(side))
+          .with_exception_handling(use_subprocess=self.use_subprocess))
+      assert_that(good, equal_to([(100, 20)]), label='CheckGood')
+      assert_that(
+          bad | beam.MapTuple(lambda e, _: e),
+          equal_to([-1, 10]),
+          label='CheckBad')
 
   def test_multiple_outputs(self):
     die = type(self).die
