@@ -561,6 +561,158 @@ class OpenAIModelHandlerProvider(ModelHandlerProvider):
     return self._output_type
 
 
+def _gemini_response_text(result) -> Optional[str]:
+  """Returns the text of a Gemini generate_content result.
+
+  The text is None if the response has no text content, e.g. for safety blocks
+  or responses containing only non-text parts.
+  """
+  return result.inference.text
+
+
+@ModelHandlerProvider.register_handler_type('GeminiModelHandler')
+class GeminiModelHandlerProvider(ModelHandlerProvider):
+  def __init__(
+      self,
+      model_name: str,
+      preprocess: dict[str, str],
+      postprocess: Optional[dict[str, str]] = None,
+      project: Optional[str] = None,
+      location: Optional[str] = None,
+      api_key_secret: Optional[str] = None,
+      use_vertex_flex_api: bool = False,
+      min_batch_size: Optional[int] = None,
+      max_batch_size: Optional[int] = None,
+      max_batch_duration_secs: Optional[int] = None):
+    """
+    ModelHandler for Google Gemini models.
+
+    This Model Handler can be used with RunInference to send text generation
+    requests to Gemini models through either the Vertex AI API (using
+    `project` and `location` with Application Default Credentials) or the
+    Gemini Developer API (using `api_key_secret` from Google Cloud Secret
+    Manager).
+
+    The required `preprocess` function maps each input row to the prompt
+    string to send. Without a `postprocess` function, the inference is the
+    text of the Gemini response (`Optional[str]`), so that later transforms
+    and sinks can use it directly.
+
+    For example, using Vertex AI: ::
+
+        - type: RunInference
+          config:
+            inference_args:
+              config:
+                system_instruction: 'Answer in one sentence.'
+            model_handler:
+              type: GeminiModelHandler
+              config:
+                model_name: gemini-2.5-flash
+                project: my-project
+                location: us-central1
+                preprocess:
+                  callable: 'lambda row: row.prompt'
+
+    Or using the Gemini Developer API with a Secret Manager secret: ::
+
+        - type: RunInference
+          config:
+            model_handler:
+              type: GeminiModelHandler
+              config:
+                model_name: gemini-2.5-flash
+                api_key_secret: projects/my-project/secrets/gemini-key
+                preprocess:
+                  callable: 'lambda row: row.prompt'
+
+    When `api_key_secret` is set, the API key is read from Google Cloud Secret
+    Manager by the workers when the pipeline is executed, so it is not
+    included in the pipeline. The service account of the workers needs access
+    to the secret, e.g. through the Secret Manager Secret Accessor role
+    (roles/secretmanager.secretAccessor).
+
+    The `inference_args` of RunInference are passed as keyword arguments to
+    `client.models.generate_content`, e.g. `config` with fields such as
+    `system_instruction` or `temperature`.
+
+    The `google-genai` package needs to be installed on the workers (for
+    example, using the `requirements_file` pipeline option), but it is not
+    needed for constructing and submitting the pipeline.
+
+    Args:
+      model_name: The Gemini model to send requests to, e.g.
+        `gemini-2.5-flash`.
+      preprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the input row to return the prompt text (a string)
+        to send to the model.
+      postprocess: A python callable, defined either inline, or using a file,
+        that is invoked on the PredictionResult output by the ModelHandler
+        before parsing into the output Beam Row under the field name defined
+        by the inference_tag. The `inference` of the PredictionResult is the
+        Gemini `GenerateContentResponse` object. If not set, the inference is
+        `response.text` (an `Optional[str]`, which is null if the response has
+        no text content).
+      project: The GCP project ID to use for Vertex AI requests. Must be
+        provided together with `location`, and cannot be combined with
+        `api_key_secret`.
+      location: The GCP region to use for Vertex AI requests, e.g.
+        `us-central1`. Must be provided together with `project`, and cannot be
+        combined with `api_key_secret`.
+      api_key_secret: The Google Cloud Secret Manager secret version that
+        contains the Gemini Developer API key, e.g.
+        `projects/<project>/secrets/<secret>/versions/<version>`. For a secret
+        without a version, e.g. `projects/<project>/secrets/<secret>`, the
+        latest version is used. Cannot be combined with `project`, `location`,
+        or `use_vertex_flex_api`.
+      use_vertex_flex_api: If true, use the Vertex AI Flex API for
+        cost-effective, higher-latency batch workloads. Only applies to Vertex
+        AI requests (`project` and `location`).
+      min_batch_size: The minimum batch size to use when batching inputs.
+      max_batch_size: The maximum batch size to use when batching inputs.
+        Defaults to 32 requests sent concurrently per batch.
+      max_batch_duration_secs: The maximum amount of time to buffer a batch
+        before emitting; used in streaming contexts.
+    """
+    # gemini_inference does not import google.genai, which is only needed by
+    # the workers.
+    from apache_beam.ml.inference import gemini_inference
+
+    if use_vertex_flex_api and api_key_secret is not None:
+      raise ValueError(
+          'use_vertex_flex_api cannot be combined with api_key_secret; '
+          'it only applies to Vertex AI requests.')
+
+    # Matches ModelHandlerProvider.__init__(), which uses the default
+    # postprocess function if postprocess is not set or empty.
+    self._output_type = Optional[str] if not postprocess else Any
+
+    _handler = gemini_inference.GeminiModelHandler(
+        model_name=model_name,
+        request_fn=gemini_inference.generate_from_string,
+        project=project,
+        location=location,
+        use_vertex_flex_api=use_vertex_flex_api,
+        api_key_secret=api_key_secret,
+        min_batch_size=min_batch_size,
+        max_batch_size=max_batch_size,
+        max_batch_duration_secs=max_batch_duration_secs)
+
+    super().__init__(_handler, preprocess, postprocess)
+
+  @staticmethod
+  def validate(model_handler_spec):
+    pass
+
+  def default_postprocess_fn(self):
+    # Returns plain text, rather than GenerateContentResponse objects, that
+    # later transforms and sinks can use.
+    return _gemini_response_text
+
+  def inference_output_type(self):
+    return self._output_type
+
+
 @beam.ptransform.ptransform_fn
 def run_inference(
     pcoll,
@@ -724,6 +876,7 @@ def run_inference(
             - [VertexAIModelHandlerJSON](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.VertexAIModelHandlerJSONProvider) # pylint: disable=line-too-long
             - [HuggingFacePipelineModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.HuggingFacePipelineModelHandlerProvider) # pylint: disable=line-too-long
             - [OpenAIModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.OpenAIModelHandlerProvider) # pylint: disable=line-too-long
+            - [GeminiModelHandler](https://beam.apache.org/releases/pydoc/current/apache_beam.yaml.yaml_ml.GeminiModelHandlerProvider) # pylint: disable=line-too-long
     inference_tag: The tag to use for the returned inference. Default is
       'inference'.
     inference_args: Extra arguments for models whose inference call requires

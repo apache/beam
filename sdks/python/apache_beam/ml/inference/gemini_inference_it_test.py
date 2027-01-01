@@ -29,6 +29,8 @@ from apache_beam.testing.test_pipeline import TestPipeline
 
 # pylint: disable=ungrouped-imports
 try:
+  import google.genai  # noqa: F401  # pylint: disable=unused-import
+
   from apache_beam.examples.inference import gemini_image_generation
   from apache_beam.examples.inference import gemini_text_classification
 except ImportError as e:
@@ -63,7 +65,7 @@ class GeminiInference(unittest.TestCase):
   @pytest.mark.gemini_postcommit
   def test_gemini_image_generation(self):
     output_dir = '/'.join([_OUTPUT_DIR, str(uuid.uuid4())])
-    test_pipeline = TestPipeline(is_integration_test=False)
+    test_pipeline = TestPipeline(is_integration_test=True)
     extra_opts = {
         'output': output_dir,
         'cloud_project': _TEST_PROJECT,
