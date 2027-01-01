@@ -1225,6 +1225,10 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby(level=0, observed=False).A.describe(),
         df,
         nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=False).ngroups,
+        df,
+        nonparallel=True)
 
   def test_categorical_groupby_column(self):
     df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
@@ -1235,6 +1239,16 @@ class DeferredFrameTest(_AbstractFrameTest):
         lambda df: df.groupby('B', observed=False).mean(), df, nonparallel=True)
     self._run_test(
         lambda df: df.groupby('B', observed=False).A.median(),
+        df,
+        nonparallel=True)
+    self._run_test(
+        lambda df: df.groupby('B', observed=False).ngroups,
+        df,
+        nonparallel=True)
+    # 'A' first so the categorical key sits at level 1: a check that only
+    # looked at level 0 would pass otherwise.
+    self._run_test(
+        lambda df: df.groupby(['A', 'B'], observed=False).ngroups,
         df,
         nonparallel=True)
 
@@ -1248,6 +1262,10 @@ class DeferredFrameTest(_AbstractFrameTest):
     self._run_test(lambda df: df.groupby('B', observed=True).A.median(), df)
     self._run_test(
         lambda df: df.groupby(level=0, observed=True).sum(), df.set_index('B'))
+    self._run_test(lambda df: df.groupby('B', observed=True).ngroups, df)
+    self._run_test(
+        lambda df: df.groupby(level=0, observed=True).ngroups,
+        df.set_index('B'))
 
   def test_astype_categorical(self):
     df = pd.DataFrame({'A': np.arange(6), 'B': list('aabbca')})
@@ -2019,6 +2037,55 @@ class GroupByTest(_AbstractFrameTest):
         (**kwargs),
         GROUPBY_DF,
         check_proxy=False)
+
+  def test_groupby_ngroups(self):
+    self._run_test(lambda df: df.groupby('group').ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_series_key(self):
+    self._run_test(lambda df: df.groupby(df.group).ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_multiple_keys(self):
+    self._run_test(lambda df: df.groupby(['group', 'bool']).ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_level(self):
+    self._run_test(
+        lambda df: df.groupby(level=0).ngroups, GROUPBY_DF.set_index('group'))
+
+  def test_groupby_ngroups_dropna_false(self):
+    self._run_test(
+        lambda df: df.groupby('foo', dropna=False).ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_projected(self):
+    self._run_test(lambda df: df.groupby('group')['foo'].ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_series(self):
+    self._run_test(lambda df: df.foo.groupby(df.group).ngroups, GROUPBY_DF)
+
+  def test_groupby_len_wont_implement(self):
+    with self.assertRaisesRegex(frame_base.WontImplementError,
+                                r"groupby\.ngroups"):
+      len(
+          frame_base.DeferredFrame.wrap(
+              expressions.ConstantExpression(GROUPBY_DF)).groupby('group'))
+
+  def test_groupby_ngroups_arithmetic(self):
+    # ngroups is a deferred scalar, so it has to survive binary ops against
+    # floats, other deferred scalars and deferred series.
+    self._run_test(lambda df: df.groupby('group').ngroups + 1.5, GROUPBY_DF)
+    self._run_test(lambda df: df.groupby('group').ngroups / df.size, GROUPBY_DF)
+    self._run_test(
+        lambda df: df.groupby('group').ngroups / df.groupby('bool').ngroups,
+        GROUPBY_DF)
+    self._run_test(lambda df: df.foo / df.groupby('group').ngroups, GROUPBY_DF)
+
+  def test_groupby_ngroups_empty(self):
+    self._run_test(lambda df: df.groupby('group').ngroups, GROUPBY_DF.iloc[:0])
+
+  def test_groupby_ngroups_all_nan_key(self):
+    df = GROUPBY_DF.copy()
+    df['group'] = np.nan
+    self._run_test(lambda df: df.groupby('group').ngroups, df)
+    self._run_test(lambda df: df.groupby('group', dropna=False).ngroups, df)
 
   def test_groupby_user_guide(self):
     # Example from https://pandas.pydata.org/docs/user_guide/groupby.html

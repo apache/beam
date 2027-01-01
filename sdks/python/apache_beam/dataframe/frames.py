@@ -4381,6 +4381,52 @@ class DeferredGroupBy(frame_base.DeferredFrame):
         self._group_keys,
         projection=name)
 
+  @property  # type: ignore
+  @frame_base.with_docs_from(DataFrameGroupBy)
+  def ngroups(self):
+    """The number of groups, as a deferred scalar.
+
+    Grouping on a categorical key with ``observed=False`` is not currently
+    parallelizable (https://github.com/apache/beam/issues/21827), because every
+    partition reports every category, including ones it holds no rows for.
+    """
+    to_group = self._ungrouped.proxy().index
+    # With observed=True a partition reports only the categories it holds, so
+    # counting groups per-partition and summing is safe. Otherwise every
+    # partition reports every category and the sum over-counts.
+    only_observed_categories = self._kwargs.get('observed') is True
+    is_categorical_grouping = not only_observed_categories and any(
+        isinstance(to_group.get_level_values(i).dtype, pd.CategoricalDtype)
+        for i in range(to_group.nlevels))
+    group_keys = self._group_keys
+    groupby_kwargs = self._kwargs
+
+    counts = expressions.ComputedExpression(
+        'get_group_counts',
+        # Wrap scalar results in a Series for easier concatenation later
+        lambda df: pd.Series(
+            df.groupby(
+                level=list(range(df.index.nlevels)),
+                group_keys=group_keys,
+                **groupby_kwargs).ngroups),
+        [self._ungrouped],
+        requires_partition_by=(
+            partitionings.Singleton(
+                reason=(
+                    "ngroups grouped by a categorical column is not "
+                    "currently parallelizable "
+                    "(https://github.com/apache/beam/issues/21827)."))
+            if is_categorical_grouping else partitionings.Index()),
+        preserves_partition_by=partitionings.Singleton())
+
+    with expressions.allow_non_parallel_operations(True):
+      return frame_base.DeferredFrame.wrap(
+          expressions.ComputedExpression(
+              'sum_group_counts',
+              lambda counts: counts.sum(), [counts],
+              requires_partition_by=partitionings.Singleton(),
+              preserves_partition_by=partitionings.Singleton()))
+
   @frame_base.with_docs_from(DataFrameGroupBy)
   def agg(self, fn=None, *args, **kwargs):
     if fn is None:
@@ -4693,8 +4739,12 @@ class DeferredGroupBy(frame_base.DeferredFrame):
 
   # TODO(https://github.com/apache/beam/issues/20958): Consider allowing this
   # for categorical keys.
-  __len__ = frame_base.wont_implement_method(
-      DataFrameGroupBy, '__len__', reason="non-deferred-result")
+  def __len__(self):
+    raise frame_base.WontImplementError(
+        "len(groupby) is not currently supported because it produces a "
+        "non-deferred result. Consider using groupby.ngroups instead.",
+        reason="non-deferred-result")
+
   groups = property(frame_base.wont_implement_method(
       DataFrameGroupBy, 'groups', reason="non-deferred-result"))
   indices = property(frame_base.wont_implement_method(
