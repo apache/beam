@@ -88,9 +88,6 @@ class GroupByKeyTranslator implements PTransformTranslator {
     // runs one task per partition of it.
     int partitionCount = context.getPipelineOptions().getInternalParallelism();
 
-    String shuffleName = transformId + SHUFFLE_SUFFIX;
-    String sinkName = transformId + SINK_SUFFIX;
-    String sourceName = transformId + SOURCE_SUFFIX;
     String stateStoreName =
         KafkaStreamsTranslationContext.getStoreName(transformId, STATE_STORE_SUFFIX);
     String holdsIndexStoreName =
@@ -99,41 +96,10 @@ class GroupByKeyTranslator implements PTransformTranslator {
         KafkaStreamsTranslationContext.getStoreName(transformId, TIMER_STORE_SUFFIX);
     String timerIndexStoreName =
         KafkaStreamsTranslationContext.getStoreName(transformId, TIMER_INDEX_STORE_SUFFIX);
-    String repartitionTopic =
-        repartitionTopic(transformId, context.getPipelineOptions().getApplicationId());
-
-    KStreamsPayloadSerde<KV<Object, Object>> payloadSerde = new KStreamsPayloadSerde<>(inputCoder);
 
     Topology topology = context.getTopology();
 
-    // Re-key data records by the encoded Beam key; pass watermark reports through.
-    // The shuffle runs in the upstream transform's task, so it relabels each report with that
-    // transform's instance identity before the sink broadcasts it to every partition.
-    int upstreamPartitionCount = context.getPartitionCount(inputPCollectionId);
-    topology.addProcessor(
-        shuffleName,
-        () ->
-            new ShuffleByKeyProcessor(
-                keyCoder,
-                upstreamPartitionCount,
-                partitionCount,
-                shuffleName,
-                context.getTerminationTracker()),
-        parentProcessor);
-
-    // Shuffle through the repartition topic: data by key, watermarks broadcast, flushes targeted.
-    topology.addSink(
-        sinkName,
-        repartitionTopic,
-        Serdes.ByteArray().serializer(),
-        payloadSerde.serializer(),
-        new KStreamsPayloadPartitioner<>(partitionCount),
-        shuffleName);
-    topology.addSource(
-        sourceName,
-        Serdes.ByteArray().deserializer(),
-        payloadSerde.deserializer(),
-        repartitionTopic);
+    String sourceName = addShuffle(transformId, inputPCollectionId, inputCoder, context);
 
     // Group by key and window through Beam's ReduceFnRunner, backed by the state and timer stores.
     // Watermark reports cross the repartition topic unchanged, so they still carry the id of the
@@ -202,7 +168,60 @@ class GroupByKeyTranslator implements PTransformTranslator {
   }
 
   /**
-   * The internal repartition topic name for a GroupByKey transform.
+   * Shuffles a keyed PCollection through a repartition topic, so that one task downstream sees
+   * every element of a key. Returns the name of the source node to read the shuffled elements from.
+   *
+   * @param name names the nodes and the topic, so it must be unique in the pipeline
+   */
+  static String addShuffle(
+      String name,
+      String inputPCollectionId,
+      WindowedValues.WindowedValueCoder<KV<Object, Object>> inputCoder,
+      KafkaStreamsTranslationContext context) {
+    Coder<Object> keyCoder = ((KvCoder<Object, Object>) inputCoder.getValueCoder()).getKeyCoder();
+    int partitionCount = context.getPipelineOptions().getInternalParallelism();
+    String parentProcessor = context.getProcessorNameForPCollection(inputPCollectionId);
+    String shuffleName = name + SHUFFLE_SUFFIX;
+    String sinkName = name + SINK_SUFFIX;
+    String sourceName = name + SOURCE_SUFFIX;
+    String repartitionTopic =
+        repartitionTopic(name, context.getPipelineOptions().getApplicationId());
+    KStreamsPayloadSerde<KV<Object, Object>> payloadSerde = new KStreamsPayloadSerde<>(inputCoder);
+    Topology topology = context.getTopology();
+
+    // Re-key data records by the encoded Beam key; pass watermark reports through.
+    // The shuffle runs in the upstream transform's task, so it relabels each report with that
+    // transform's instance identity before the sink broadcasts it to every partition.
+    int upstreamPartitionCount = context.getPartitionCount(inputPCollectionId);
+    topology.addProcessor(
+        shuffleName,
+        () ->
+            new ShuffleByKeyProcessor(
+                keyCoder,
+                upstreamPartitionCount,
+                partitionCount,
+                shuffleName,
+                context.getTerminationTracker()),
+        parentProcessor);
+
+    // Shuffle through the repartition topic: data by key, watermarks broadcast, flushes targeted.
+    topology.addSink(
+        sinkName,
+        repartitionTopic,
+        Serdes.ByteArray().serializer(),
+        payloadSerde.serializer(),
+        new KStreamsPayloadPartitioner<>(partitionCount),
+        shuffleName);
+    topology.addSource(
+        sourceName,
+        Serdes.ByteArray().deserializer(),
+        payloadSerde.deserializer(),
+        repartitionTopic);
+    return sourceName;
+  }
+
+  /**
+   * The internal repartition topic name for a shuffle.
    *
    * <p>Namespaced by application id, as the Impulse and Read bootstrap topics already are.
    * Transform ids come from the pipeline's structure, so two jobs running the same pipeline would

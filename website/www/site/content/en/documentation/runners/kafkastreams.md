@@ -176,16 +176,18 @@ Named as Java spells them below; from Python the same options are in snake case,
 ### Topics the runner creates
 
 The runner shuffles through topics it names itself and creates before starting: a bootstrap topic
-per `Impulse` and per source, and a repartition topic per `GroupByKey`. They carry a `__beam_`
-prefix. Bootstrap topics always have one partition; repartition topics get `internalParallelism`,
-which is what sets how many instances the parts of the pipeline behind a shuffle run across.
+per `Impulse` and per source, and a repartition topic per `GroupByKey` and per stateful `ParDo`.
+They carry a `__beam_` prefix. Bootstrap topics always have one partition; repartition topics get
+`internalParallelism`, which is what sets how many instances the parts of the pipeline behind a
+shuffle run across.
 
 Topics the pipeline itself reads or writes are never created implicitly.
 
 ## What is supported
 
 * **Reading** — bounded and unbounded sources, through the primitive `Read`.
-* **ParDo** — stateless, including multiple outputs.
+* **ParDo** — including multiple outputs, and user state of the value, bag and combining kinds. State
+  is deleted once its window has expired.
 * **GroupByKey**, and `Combine` through its GroupByKey expansion.
 * **Windowing** — global, fixed, sliding and session windows, with the default trigger, allowed
   lateness, and timestamp combiners. Windowing and triggering run through Beam's own
@@ -205,9 +207,10 @@ These are core parts of the Beam model that the runner does not implement. Each 
 than a decision, and each is tracked:
 
 * **Side inputs** ([#39628](https://github.com/apache/beam/issues/39628)).
-* **Stateful `ParDo` and user timers** ([#39629](https://github.com/apache/beam/issues/39629)) —
-  including timer families, looping timers
-  and processing-time timers.
+* **User timers** ([#39629](https://github.com/apache/beam/issues/39629)) — including timer families,
+  looping timers and processing-time timers. Map, set, multimap and ordered list state and
+  `@RequiresTimeSortedInput` are not supported either.
+* **User state in unmerged session windows** — put a `GroupByKey` before the stateful `ParDo`.
 * **Custom `WindowFn`s** ([#39630](https://github.com/apache/beam/issues/39630)). The standard
   windows travel as URNs the runner interprets directly; one the user wrote themselves would have to
   run in the SDK harness, which is not wired up.

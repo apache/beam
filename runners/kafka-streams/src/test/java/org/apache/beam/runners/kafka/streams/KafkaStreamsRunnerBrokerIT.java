@@ -19,6 +19,7 @@ package org.apache.beam.runners.kafka.streams;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.Iterables;
 import java.nio.file.Files;
@@ -30,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.sdk.Pipeline;
@@ -45,6 +47,9 @@ import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.PortablePipelineOptions;
+import org.apache.beam.sdk.state.StateSpec;
+import org.apache.beam.sdk.state.StateSpecs;
+import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.testing.CrashingRunner;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupByKey;
@@ -55,6 +60,7 @@ import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.beam.sdk.util.construction.PipelineTranslation;
 import org.apache.beam.sdk.util.construction.SplittableParDo;
 import org.apache.beam.sdk.values.KV;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Duration;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -337,6 +343,91 @@ public class KafkaStreamsRunnerBrokerIT {
       groups += counterValue(result);
     }
     assertThat(groups, is(1L));
+  }
+
+  private static final int STATEFUL_KEYS = 10;
+  private static final int ELEMENTS_PER_KEY = 20;
+
+  /** Elements {@link CountPerKeyFn} has been given, and the element it fails on. */
+  private static final AtomicInteger COUNTED = new AtomicInteger();
+
+  private static volatile int failAtElement;
+
+  private static class EmitPerKeyFn extends DoFn<byte[], KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(OutputReceiver<KV<String, Integer>> out) {
+      for (int i = 0; i < ELEMENTS_PER_KEY; i++) {
+        for (int key = 0; key < STATEFUL_KEYS; key++) {
+          out.output(KV.of("key" + key, i));
+        }
+      }
+    }
+  }
+
+  /** Counts the elements of each key in state, and the keys that reach the full count. */
+  private static class CountPerKeyFn extends DoFn<KV<String, Integer>, Void> {
+    private final Counter groups = Metrics.counter(NAMESPACE, GROUPS_COUNTER);
+
+    @StateId("count")
+    private final StateSpec<ValueState<Integer>> countSpec = StateSpecs.value(VarIntCoder.of());
+
+    @ProcessElement
+    public void processElement(@StateId("count") ValueState<Integer> count) {
+      if (COUNTED.incrementAndGet() == failAtElement) {
+        throw new IllegalStateException("failing on purpose");
+      }
+      @Nullable Integer previous = count.read();
+      int updated = (previous == null ? 0 : previous) + 1;
+      count.write(updated);
+      if (updated > ELEMENTS_PER_KEY) {
+        throw new IllegalStateException("counted an element twice: " + updated);
+      }
+      if (updated == ELEMENTS_PER_KEY) {
+        groups.inc();
+      }
+    }
+  }
+
+  private PipelineResult runCountPerKey(
+      String applicationId, int topicPartitions, int maxBundleSize) {
+    COUNTED.set(0);
+    KafkaStreamsPipelineOptions options = options(topicPartitions, applicationId);
+    options.setMaxBundleSize(maxBundleSize);
+    Pipeline pipeline = Pipeline.create(options);
+    pipeline
+        .apply(Impulse.create())
+        .apply("emit", ParDo.of(new EmitPerKeyFn()))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+        .apply("countPerKey", ParDo.of(new CountPerKeyFn()));
+    return runPipeline(pipeline, options);
+  }
+
+  @Test
+  public void userStateIsKeptPerKeyAcrossPartitions() {
+    failAtElement = 0;
+
+    PipelineResult result = runCountPerKey("ks-broker-it-" + UUID.randomUUID(), 4, 7);
+
+    assertThat(counterValue(result), is((long) STATEFUL_KEYS));
+  }
+
+  @Test
+  public void userStateIsRestoredAfterAFailure() {
+    String applicationId = "ks-broker-it-" + UUID.randomUUID();
+    int elements = STATEFUL_KEYS * ELEMENTS_PER_KEY;
+    // With one partition the keys arrive interleaved, so every key is part-way when this fails. One
+    // element per bundle leaves no open bundle for an interval commit to split.
+    failAtElement = elements / 2;
+    assertThrows(RuntimeException.class, () -> runCountPerKey(applicationId, 1, 1));
+
+    // The second run has its own, empty state directory, so the state can only come from the
+    // changelog.
+    failAtElement = 0;
+    PipelineResult result = runCountPerKey(applicationId, 1, 1);
+
+    // It continued from the first run rather than starting over, and no count was lost or doubled.
+    assertThat(COUNTED.get() < elements, is(true));
+    assertThat(counterValue(result), is((long) STATEFUL_KEYS));
   }
 
   /**
