@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.io.aws2.options;
 
 import java.net.URI;
+import org.apache.beam.sdk.io.aws2.auth.SecretCredentialsProvider;
 import org.apache.beam.sdk.io.aws2.auth.StsAssumeRoleForFederatedCredentialsProvider;
 import org.apache.beam.sdk.io.aws2.auth.WebIdTokenProvider;
 import org.apache.beam.sdk.io.aws2.common.ClientBuilderFactory;
@@ -43,15 +44,46 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCred
 
 /**
  * Options used to configure Amazon Web Services specific options such as credentials and region.
+ *
+ * <p>The options {@code --awsRegionName}, {@code --awsEndpointUrl}, {@code --awsAccessKeyId},
+ * {@code --awsSecretAccessKey}, {@code --awsSessionToken} and {@code --awsCredentialsSecretManager}
+ * have the same names as the {@code --aws_*} options of the Python SDK, so they are shared in
+ * cross-language pipelines.
  */
 public interface AwsOptions extends PipelineOptions {
 
-  /** Region used to configure AWS service clients. */
-  @Description("Region used by AWS service clients")
+  /**
+   * Region used to configure AWS service clients.
+   *
+   * @deprecated Use {@code --awsRegionName} ({@link #setAwsRegionName(String)}) to configure the
+   *     region, and {@link AwsOptionsResolver#region(AwsOptions)} to read the effective region. If
+   *     both are set, {@code --awsRegionName} takes precedence.
+   */
+  @Deprecated
+  @Description("Deprecated, use --awsRegionName instead. Region used by AWS service clients")
   @Default.InstanceFactory(AwsRegionFactory.class)
   Region getAwsRegion();
 
+  /**
+   * @deprecated Use {@link #setAwsRegionName(String)} instead.
+   */
+  @Deprecated
   void setAwsRegion(Region region);
+
+  /**
+   * Name of the region used to configure AWS service clients, e.g. {@code us-east-1}.
+   *
+   * <p>Takes precedence over the deprecated {@link #getAwsRegion()} ({@code --awsRegion}). If
+   * neither is set, the AWS default region provider chain is used. Use {@link
+   * AwsOptionsResolver#region(AwsOptions)} to read the effective region.
+   */
+  @Description(
+      "The name of the region used by AWS service clients, e.g. us-east-1. Takes precedence over "
+          + "the deprecated --awsRegion. If neither is set, the AWS default region provider chain "
+          + "is used.")
+  @Nullable String getAwsRegionName();
+
+  void setAwsRegionName(@Nullable String regionName);
 
   /** Attempt to load default region. */
   class AwsRegionFactory implements DefaultValueFactory<@Nullable Region> {
@@ -66,11 +98,103 @@ public interface AwsOptions extends PipelineOptions {
     }
   }
 
-  /** Endpoint used to configure AWS service clients. */
-  @Description("Endpoint used by AWS service clients")
+  /**
+   * Endpoint used to configure AWS service clients.
+   *
+   * @deprecated Use {@code --awsEndpointUrl} ({@link #setAwsEndpointUrl(String)}) to configure the
+   *     endpoint, and {@link AwsOptionsResolver#endpoint(AwsOptions)} to read the effective
+   *     endpoint. If both are set, {@code --awsEndpointUrl} takes precedence.
+   */
+  @Deprecated
+  @Description("Deprecated, use --awsEndpointUrl instead. Endpoint used by AWS service clients")
   URI getEndpoint();
 
+  /**
+   * @deprecated Use {@link #setAwsEndpointUrl(String)} instead.
+   */
+  @Deprecated
   void setEndpoint(URI uri);
+
+  /**
+   * The complete URL used by AWS service clients, e.g. {@code https://localhost:4566}.
+   *
+   * <p>Takes precedence over the deprecated {@link #getEndpoint()} ({@code --endpoint}). Use {@link
+   * AwsOptionsResolver#endpoint(AwsOptions)} to read the effective endpoint.
+   */
+  @Description(
+      "The complete URL used by AWS service clients, e.g. https://localhost:4566. Takes precedence "
+          + "over the deprecated --endpoint.")
+  @Nullable String getAwsEndpointUrl();
+
+  void setAwsEndpointUrl(@Nullable String endpointUrl);
+
+  /**
+   * The AWS access key ID used to configure AWS service clients.
+   *
+   * <p>Must be set together with {@link #getAwsSecretAccessKey()}. If {@link
+   * #getAwsCredentialsSecretManager()} is set, this is a secret spec parsed by that secret manager
+   * (see {@link SecretCredentialsProvider}). Otherwise, it is the raw access key ID.
+   *
+   * <p>Takes precedence over {@link #getAwsCredentialsProvider()}.
+   */
+  @Description(
+      "The access key ID used by AWS service clients. If --awsCredentialsSecretManager is set, "
+          + "this is a secret spec parsed by that secret manager. Takes precedence over "
+          + "--awsCredentialsProvider.")
+  @Nullable String getAwsAccessKeyId();
+
+  void setAwsAccessKeyId(@Nullable String value);
+
+  /**
+   * The AWS secret access key used to configure AWS service clients.
+   *
+   * <p>See {@link #getAwsAccessKeyId()}.
+   */
+  @Description(
+      "The secret access key used by AWS service clients. If --awsCredentialsSecretManager is set, "
+          + "this is a secret spec parsed by that secret manager. Takes precedence over "
+          + "--awsCredentialsProvider.")
+  @Nullable String getAwsSecretAccessKey();
+
+  void setAwsSecretAccessKey(@Nullable String value);
+
+  /**
+   * The optional AWS session token used to configure AWS service clients.
+   *
+   * <p>See {@link #getAwsAccessKeyId()}.
+   */
+  @Description(
+      "The session token used by AWS service clients. If --awsCredentialsSecretManager is set, "
+          + "this is a secret spec parsed by that secret manager. Takes precedence over "
+          + "--awsCredentialsProvider.")
+  @Nullable String getAwsSessionToken();
+
+  void setAwsSessionToken(@Nullable String value);
+
+  /**
+   * The secret manager used to parse {@link #getAwsAccessKeyId()}, {@link #getAwsSecretAccessKey()}
+   * and {@link #getAwsSessionToken()} as secret specs, e.g. {@code GoogleCloudSecretManager}.
+   *
+   * <p>Example:
+   *
+   * <pre>{@code --awsCredentialsSecretManager=GoogleCloudSecretManager
+   * --awsAccessKeyId='{"name": "my-aws-key-id", "project": "my-project"}'
+   * --awsSecretAccessKey='{"name": "my-aws-secret-key", "project": "my-project"}'
+   * }</pre>
+   *
+   * <p>The credentials are fetched when they are first needed, typically on the workers, so only
+   * the secret specs are part of the pipeline options. AWS Secrets Manager cannot be used here,
+   * because the AWS credentials are needed to access it.
+   */
+  @Description(
+      "Secret manager used to parse --awsAccessKeyId, --awsSecretAccessKey and --awsSessionToken "
+          + "as secret specs (a JSON string or plain text), e.g. GoogleCloudSecretManager. For "
+          + "example: --awsCredentialsSecretManager=GoogleCloudSecretManager "
+          + "--awsSecretAccessKey='{\"name\": \"my-key\", \"project\": \"p\"}'. If not set, these "
+          + "options are used as raw credentials.")
+  @Nullable String getAwsCredentialsSecretManager();
+
+  void setAwsCredentialsSecretManager(@Nullable String value);
 
   /**
    * {@link AwsCredentialsProvider} used to configure AWS service clients.
@@ -162,6 +286,21 @@ public interface AwsOptions extends PipelineOptions {
    *   "webIdTokenProviderFQCN": "fully_qualified_class_name",
    *   "durationSeconds": 3600
    * }}</pre>
+   *
+   * <li>{@link SecretCredentialsProvider}
+   *
+   *     <p>Resolves static credentials through a secret manager. Only the secret specs are
+   *     serialized. Usually configured with {@link #getAwsCredentialsSecretManager()} instead.
+   *
+   *     <pre>{@code --awsCredentialsProvider={
+   *   "@type": "SecretCredentialsProvider",
+   *   "secretManager": "GoogleCloudSecretManager",
+   *   "accessKeyId": {"name": "my-aws-key-id", "project": "my-project"},
+   *   "secretAccessKey": {"name": "my-aws-secret-key", "project": "my-project"}
+   * }}</pre>
+   *
+   *     <p>If {@link #getAwsAccessKeyId()} and {@link #getAwsSecretAccessKey()} are set, those
+   *     options take precedence over this one.
    *
    * @see DefaultCredentialsProvider
    */

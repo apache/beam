@@ -21,7 +21,9 @@ import static org.apache.beam.sdk.testing.TestPipeline.testingPipelineOptions;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.S3;
 
 import com.google.common.collect.ImmutableList;
+import java.net.URI;
 import org.apache.beam.sdk.io.aws2.options.AwsOptions;
+import org.apache.beam.sdk.io.aws2.options.AwsOptionsResolver;
 import org.apache.beam.sdk.options.Default;
 import org.apache.beam.sdk.options.Description;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
@@ -37,7 +39,6 @@ import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
-import software.amazon.awssdk.regions.Region;
 
 /**
  * JUnit rule providing an integration testing environment for AWS as {@link ExternalResource}.
@@ -51,7 +52,7 @@ import software.amazon.awssdk.regions.Region;
  * ./gradlew :sdks:java:io:amazon-web-services2:integrationTest \
  *   --info \
  *   --tests "org.apache.beam.sdk.io.aws2.s3.testing.S3FileSystemIT" \
- *   -DintegrationTestPipelineOptions='["--awsRegion=eu-central-1","--useLocalstack=false"]'
+ *   -DintegrationTestPipelineOptions='["--awsRegionName=eu-central-1","--useLocalstack=false"]'
  * }</pre>
  *
  * @param <OptionsT> The options type to use for the integration test.
@@ -111,12 +112,13 @@ public class ITEnvironment<OptionsT extends ITEnvironment.ITOptions> extends Ext
 
   public <BuilderT extends AwsClientBuilder<BuilderT, ClientT>, ClientT> ClientT buildClient(
       BuilderT builder) {
-    if (options.getEndpoint() != null) {
-      builder.endpointOverride(options.getEndpoint());
+    URI endpoint = AwsOptionsResolver.endpoint(options);
+    if (endpoint != null) {
+      builder.endpointOverride(endpoint);
     }
     return builder
-        .credentialsProvider(options.getAwsCredentialsProvider())
-        .region(options.getAwsRegion())
+        .credentialsProvider(AwsOptionsResolver.credentialsProvider(options))
+        .region(AwsOptionsResolver.region(options))
         .build();
   }
 
@@ -139,8 +141,8 @@ public class ITEnvironment<OptionsT extends ITEnvironment.ITOptions> extends Ext
   /** Necessary setup for localstack environment. */
   private void startLocalstack() {
     localstack.start();
-    options.setEndpoint(localstack.getEndpointOverride(S3)); // service irrelevant
-    options.setAwsRegion(Region.of(localstack.getRegion()));
+    options.setAwsEndpointUrl(localstack.getEndpointOverride(S3).toString()); // service irrelevant
+    options.setAwsRegionName(localstack.getRegion());
     options.setAwsCredentialsProvider(
         StaticCredentialsProvider.create(
             AwsBasicCredentials.create(localstack.getAccessKey(), localstack.getSecretKey())));
