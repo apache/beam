@@ -56,6 +56,14 @@ class ZScoreTest(unittest.TestCase):
             0.932910509720565
         ])
 
+  def test_score_after_spike_leaves_window(self):
+    detector = ZScore(
+        sub_stat_tracker=IncSlidingMeanTracker(2),
+        stdev_tracker=IncSlidingStdevTracker(2))
+    for value in [0.1, 20.1, 0.1, 0.1]:
+      detector.learn_one(beam.Row(x=value))
+    self.assertEqual(detector.score_one(beam.Row(x=0.1)), 0.0)
+
   def test_non_univariate_input_error_message(self):
     detector = ZScore()
     row = beam.Row(x=1, y=2)

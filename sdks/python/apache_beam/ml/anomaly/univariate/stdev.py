@@ -119,6 +119,9 @@ class IncStdevTracker(WindowedTracker, StdevTracker):
         self._m2 += delta1 * (x - self._mean)
       if delta2 != 0:
         self._m2 += delta2 * (old_x - self._mean)
+      # Rounding after eviction must not bias the next window.
+      if self._m2 < 0 and math.isfinite(self._m2):
+        self._m2 = 0.0
     else:
       self._mean = 0
       self._m2 = 0
@@ -134,7 +137,11 @@ class IncStdevTracker(WindowedTracker, StdevTracker):
       # keep it consistent with numpy
       return float("nan")
     dof = self._n - 1
-    return math.sqrt(self._m2 / dof)
+    # Overflow is not zero variance. Older checkpoints can also contain
+    # finite negative roundoff. Preserve NaN in either case.
+    if self._m2 == -math.inf:
+      return math.inf
+    return math.sqrt((0.0 if self._m2 <= 0 else self._m2) / dof)
 
 
 @specifiable
