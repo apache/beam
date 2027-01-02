@@ -268,6 +268,11 @@ public class SdkHarnessClient implements AutoCloseable {
 
       CompletionStage<BeamFnApi.ProcessBundleResponse> specificResponse =
           genericResponse.thenApply(InstructionResponse::getProcessBundle);
+
+      // Wait before registering the receiver, which would hold on to a thread until a client
+      // connects.
+      fnApiDataService.awaitClient(genericResponse);
+
       Optional<BeamFnDataInboundObserver> beamFnDataInboundObserver;
       if (outputReceivers.isEmpty() && timerReceivers.isEmpty()) {
         beamFnDataInboundObserver = Optional.empty();
@@ -293,19 +298,6 @@ public class SdkHarnessClient implements AutoCloseable {
         beamFnDataInboundObserver =
             Optional.of(BeamFnDataInboundObserver.forConsumers(dataEndpoints, timerEndpoints));
         fnApiDataService.registerReceiver(bundleId, beamFnDataInboundObserver.get());
-      }
-
-      try {
-        fnApiDataService.awaitClient(genericResponse);
-      } catch (RuntimeException e) {
-        try {
-          if (beamFnDataInboundObserver.isPresent()) {
-            beamFnDataInboundObserver.get().close();
-          }
-        } catch (Exception closeException) {
-          e.addSuppressed(closeException);
-        }
-        throw e;
       }
 
       ImmutableMap.Builder<LogicalEndpoint, FnDataReceiver<?>> receiverBuilder =

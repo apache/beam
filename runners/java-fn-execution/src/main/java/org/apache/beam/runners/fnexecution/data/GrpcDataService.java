@@ -180,12 +180,17 @@ public class GrpcDataService extends BeamFnDataGrpc.BeamFnDataImplBase
 
   @Override
   public void awaitClient(CompletionStage<?> bundleResponse) {
-    if (connectedClient.isDone()) {
-      return;
-    }
     CompletableFuture<Void> connectedOrFailed = new CompletableFuture<>();
     connectedClient.addListener(
-        () -> connectedOrFailed.complete(null), MoreExecutors.directExecutor());
+        () -> {
+          // Closing this service cancels the future.
+          if (connectedClient.isCancelled()) {
+            connectedOrFailed.cancel(false);
+          } else {
+            connectedOrFailed.complete(null);
+          }
+        },
+        MoreExecutors.directExecutor());
     bundleResponse.whenComplete(
         (response, failure) -> {
           if (failure != null) {

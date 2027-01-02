@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +52,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.BundleApplication;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.DelayedBundleApplication;
@@ -689,66 +692,77 @@ public class SdkHarnessClientTest {
     }
   }
 
-  @Test
-  public void testBundleFailureBeforeDataStreamConnectsIsReported() throws Exception {
-    RuntimeException testException = new RuntimeException("test error in start bundle");
-    CompletableFuture<InstructionResponse> processBundleResponseFuture = new CompletableFuture<>();
-    when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
-        .thenReturn(processBundleResponseFuture);
+  /**
+   * A bundle's response that runs {@code onAwait} once the data service has started to wait for
+   * either a client or this response.
+   */
+  private static CompletableFuture<InstructionResponse> responseRunningOnAwait(
+      Consumer<CompletableFuture<InstructionResponse>> onAwait) {
+    return new CompletableFuture<InstructionResponse>() {
+      @Override
+      public CompletableFuture<InstructionResponse> whenComplete(
+          BiConsumer<? super InstructionResponse, ? super Throwable> action) {
+        CompletableFuture<InstructionResponse> result = super.whenComplete(action);
+        onAwait.accept(this);
+        return result;
+      }
+    };
+  }
 
-    ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+  private void assertBundleFailureBeforeDataStreamConnectsIsReported(
+      Map<String, RemoteOutputReceiver<?>> outputReceivers) throws Exception {
+    RuntimeException testException = new RuntimeException("test error in start bundle");
+    when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
+        .thenReturn(
+            responseRunningOnAwait(response -> response.completeExceptionally(testException)));
+
+    ExecutorService executor = Executors.newCachedThreadPool();
     // No SDK harness ever connects to this data service.
-    try (GrpcDataService unconnectedDataService = spy(createDataService())) {
+    try (GrpcDataService unconnectedDataService = spy(createDataService(executor))) {
       BundleProcessor processor = createProcessor(unconnectedDataService);
-      Future<?> bundleFailure =
-          executor.schedule(
-              () -> processBundleResponseFuture.completeExceptionally(testException),
-              100,
-              TimeUnit.MILLISECONDS);
 
       RuntimeException thrownException =
-          assertThrows(RuntimeException.class, () -> newBundle(processor));
-      assertSame(testException, thrownException.getCause());
-      bundleFailure.get();
+          assertThrows(RuntimeException.class, () -> newBundle(processor, outputReceivers));
 
-      verify(unconnectedDataService).registerReceiver(any(), outputReceiverCaptor.capture());
-      assertThrows(
-          "Inbound observer closed.",
-          Exception.class,
-          () -> outputReceiverCaptor.getValue().accept(Elements.getDefaultInstance()));
+      assertSame(testException, thrownException.getCause());
+      // A receiver registered before the client connects would hold on to a thread.
+      verify(unconnectedDataService, never()).registerReceiver(any(), any());
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  public void testBundleFailureBeforeDataStreamConnectsIsReported() throws Exception {
+    assertBundleFailureBeforeDataStreamConnectsIsReported(testOutputReceivers());
+  }
+
+  @Test
+  public void testBundleFailureBeforeDataStreamConnectsIsReportedWithoutOutputs() throws Exception {
+    assertBundleFailureBeforeDataStreamConnectsIsReported(Collections.emptyMap());
   }
 
   @Test
   public void testNewBundleWaitsForDataStreamThatConnectsLate() throws Exception {
-    when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
-        .thenReturn(new CompletableFuture<>());
-
-    ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
-    try (GrpcDataService lateDataService = createDataService()) {
+    ExecutorService executor = Executors.newCachedThreadPool();
+    try (GrpcDataService lateDataService = createDataService(executor)) {
+      when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
+          .thenReturn(
+              responseRunningOnAwait(
+                  response -> lateDataService.data(mock(CallStreamObserver.class))));
       BundleProcessor processor = createProcessor(lateDataService);
-      Future<?> connection =
-          executor.schedule(
-              () -> lateDataService.data(mock(CallStreamObserver.class)),
-              100,
-              TimeUnit.MILLISECONDS);
 
       assertEquals(
           Collections.singleton(SDK_GRPC_READ_TRANSFORM),
-          newBundle(processor).getInputReceivers().keySet());
-      connection.get();
+          newBundle(processor, testOutputReceivers()).getInputReceivers().keySet());
     } finally {
       executor.shutdownNow();
     }
   }
 
-  private static GrpcDataService createDataService() {
+  private static GrpcDataService createDataService(ExecutorService executor) {
     return GrpcDataService.create(
-        PipelineOptionsFactory.create(),
-        Executors.newCachedThreadPool(),
-        OutboundObserverFactory.serverDirect());
+        PipelineOptionsFactory.create(), executor, OutboundObserverFactory.serverDirect());
   }
 
   private BundleProcessor createProcessor(FnDataService fnDataService) {
@@ -762,12 +776,15 @@ public class SdkHarnessClientTest {
                     SDK_GRPC_READ_TRANSFORM)));
   }
 
-  private static ActiveBundle newBundle(BundleProcessor processor) {
-    return processor.newBundle(
-        ImmutableMap.of(
-            SDK_GRPC_WRITE_TRANSFORM,
-            RemoteOutputReceiver.of(ByteArrayCoder.of(), mock(FnDataReceiver.class))),
-        BundleProgressHandler.ignored());
+  private static Map<String, RemoteOutputReceiver<?>> testOutputReceivers() {
+    return ImmutableMap.of(
+        SDK_GRPC_WRITE_TRANSFORM,
+        RemoteOutputReceiver.of(ByteArrayCoder.of(), mock(FnDataReceiver.class)));
+  }
+
+  private static ActiveBundle newBundle(
+      BundleProcessor processor, Map<String, RemoteOutputReceiver<?>> outputReceivers) {
+    return processor.newBundle(outputReceivers, BundleProgressHandler.ignored());
   }
 
   @Test

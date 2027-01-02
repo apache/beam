@@ -22,17 +22,23 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.junit.Assert.assertThrows;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.model.fnexecution.v1.BeamFnDataGrpc;
@@ -181,6 +187,29 @@ public class GrpcDataServiceTest {
                 WindowedValues.valueInGlobalWindow("C" + i)));
       }
       assertThat(clientInboundElements, empty());
+    }
+  }
+
+  @Test
+  public void testAwaitClientFailsOnceTheServiceIsClosed() throws Exception {
+    ExecutorService executorService = Executors.newCachedThreadPool();
+    try {
+      GrpcDataService service =
+          GrpcDataService.create(
+              PipelineOptionsFactory.create(),
+              executorService,
+              OutboundObserverFactory.serverDirect());
+      Future<?> waiting =
+          executorService.submit(() -> service.awaitClient(new CompletableFuture<>()));
+      service.close();
+
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> waiting.get(1, TimeUnit.MINUTES));
+      assertThat(failure.getCause(), instanceOf(CancellationException.class));
+      assertThrows(
+          CancellationException.class, () -> service.awaitClient(new CompletableFuture<>()));
+    } finally {
+      executorService.shutdownNow();
     }
   }
 

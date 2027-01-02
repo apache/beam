@@ -60,8 +60,10 @@ public interface FnDataService {
    * <p>A bundle that fails early, for example in {@code @Setup}, may never connect. If {@code
    * bundleResponse} fails before a client connects, this method throws that failure instead of
    * waiting any longer.
+   *
+   * <p>The default implementation does not wait.
    */
-  void awaitClient(CompletionStage<?> bundleResponse);
+  default void awaitClient(CompletionStage<?> bundleResponse) {}
 
   /**
    * Creates a {@link BeamFnDataOutboundAggregator} for buffering and sending outbound data and
