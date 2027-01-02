@@ -19,10 +19,15 @@ package org.apache.beam.sdk.io.jdbc;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
@@ -30,6 +35,7 @@ import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.sql.Array;
 import java.sql.JDBCType;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -47,10 +53,62 @@ import org.joda.time.chrono.ISOChronology;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.InOrder;
 
 /** Test SchemaUtils. */
 @RunWith(JUnit4.class)
 public class SchemaUtilTest {
+  @Test
+  public void testStatementMetadataAvoidsQueryExecution() throws SQLException {
+    PreparedStatement statement = mock(PreparedStatement.class);
+    ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+    when(statement.getMetaData()).thenReturn(metadata);
+
+    assertEquals(Schema.of(), SchemaUtil.toBeamSchema(statement));
+    verify(statement).getMetaData();
+    verifyNoMoreInteractions(statement);
+  }
+
+  @Test
+  public void testNullStatementMetadataExecutesLimitedQuery() throws SQLException {
+    PreparedStatement statement = mock(PreparedStatement.class);
+    ResultSet result = mock(ResultSet.class);
+    when(statement.executeQuery()).thenReturn(result);
+    ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+    when(result.getMetaData()).thenReturn(metadata);
+
+    assertEquals(Schema.of(), SchemaUtil.toBeamSchema(statement));
+    InOrder order = inOrder(statement, result);
+    order.verify(statement).getMetaData();
+    order.verify(statement).setMaxRows(1);
+    order.verify(statement).executeQuery();
+    order.verify(result).getMetaData();
+    order.verify(result).close();
+  }
+
+  @Test
+  public void testStatementMetadataErrorPropagates() throws SQLException {
+    PreparedStatement statement = mock(PreparedStatement.class);
+    SQLException failure = new SQLException("Connection lost");
+    when(statement.getMetaData()).thenThrow(failure);
+
+    assertSame(failure, assertThrows(SQLException.class, () -> SchemaUtil.toBeamSchema(statement)));
+    verify(statement).getMetaData();
+    verifyNoMoreInteractions(statement);
+  }
+
+  @Test
+  public void testMissingResultSetMetadataClosesResult() throws SQLException {
+    PreparedStatement statement = mock(PreparedStatement.class);
+    ResultSet result = mock(ResultSet.class);
+    when(statement.executeQuery()).thenReturn(result);
+
+    SQLException failure =
+        assertThrows(SQLException.class, () -> SchemaUtil.toBeamSchema(statement));
+    assertEquals("Could not get result set metadata", failure.getMessage());
+    verify(result).close();
+  }
+
   @Test
   public void testToBeamSchema() throws SQLException {
     ResultSetMetaData mockResultSetMetaData = mock(ResultSetMetaData.class);
