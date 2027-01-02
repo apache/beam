@@ -18,7 +18,9 @@
 package org.apache.beam.sdk.transforms.windowing;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
+import org.apache.beam.sdk.util.SerializableUtils;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -37,5 +39,18 @@ public class NeverTest {
   @Test
   public void testContinuation() throws Exception {
     assertEquals(Never.ever(), Never.ever().getContinuationTrigger());
+  }
+
+  @Test
+  public void testSubTriggersAndSerialization() {
+    Never.NeverTrigger trigger = Never.ever();
+    assertTrue(trigger.subTriggers().isEmpty());
+    assertTrue(trigger.isCompatible(Never.ever()));
+    assertEquals("Never.NeverTrigger", trigger.toString());
+
+    Never.NeverTrigger cloned = SerializableUtils.clone(trigger);
+    assertEquals(trigger, cloned);
+    assertEquals(trigger.hashCode(), cloned.hashCode());
+    assertTrue(trigger.isCompatible(cloned));
   }
 }
