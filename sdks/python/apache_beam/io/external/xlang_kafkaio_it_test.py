@@ -87,7 +87,8 @@ class CrossLanguageKafkaIO(object):
             topic=self.topic,
             expansion_service=self.expansion_service))
 
-  def build_read_pipeline(self, pipeline, max_num_records=None):
+  def build_read_pipeline(
+      self, pipeline, max_num_records=None, with_metadata=False):
     kafka_records = (
         pipeline
         | 'ReadFromKafka' >> ReadFromKafka(
@@ -97,6 +98,7 @@ class CrossLanguageKafkaIO(object):
             },
             topics=[self.topic],
             max_num_records=max_num_records,
+            with_metadata=with_metadata,
             expansion_service=self.expansion_service))
 
     if max_num_records:
@@ -162,6 +164,15 @@ class CrossLanguageKafkaIOTest(unittest.TestCase):
 
     self.run_kafka_write(pipeline_creator)
     self.run_kafka_read(pipeline_creator, b'key')
+
+    with TestPipeline() as pipeline:
+      pipeline.not_use_test_runner_api = True
+      records = pipeline_creator.build_read_pipeline(
+          pipeline, NUM_RECORDS, with_metadata=True)
+      assert_that(
+          records | beam.Map(lambda row: (row.topic, row.key, row.value)),
+          equal_to([(kafka_topic, b'key', str(i).encode())
+                    for i in range(NUM_RECORDS)]))
 
   @pytest.mark.uses_io_java_expansion_service
   @unittest.skipUnless(
