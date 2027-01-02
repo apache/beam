@@ -1246,14 +1246,13 @@ class YamlProviders:
       }
       value, suffix = re.match(
           r'^(.*?)([^\d]*)$', str(value), flags=re.DOTALL).groups()
+      if not value:
+        raise ValueError(
+            f"Invalid {context} {name} value '{suffix}'. "
+            f"Must provide numeric value.")
       # Default to seconds if time unit suffix is not defined
       if not suffix:
         suffix = 's'
-      if not value:
-        raise ValueError(
-            f"Invalid {context} {name} value "
-            f"'{suffix if not value else value}'. "
-            f"Must provide numeric value.")
       if suffix not in time_units:
         raise ValueError(
             f"Invalid {context} {name} time unit '{suffix}'. "
@@ -1387,8 +1386,9 @@ class YamlProviders:
     their timestamps are.
 
     Key fields whose type is not known may hold strings, numbers, booleans,
-    dates, lists, mappings and rows. Other values in such fields, e.g. decimals
-    or timestamps, may raise an error.
+    dates, lists, mappings and rows. A row and a mapping with the same names and
+    values are duplicates there. Other values in such fields, e.g. decimals or
+    timestamps, may raise an error.
 
     The number of kept and dropped records are reported in the
     `deduplicate_kept` and `deduplicate_dropped` counters.
@@ -1443,7 +1443,10 @@ class YamlProviders:
       unknown_keys = set(self._keys) - set(fields)
       if unknown_keys:
         raise ValueError(f'Unknown key fields: {sorted(unknown_keys)}')
-      key_schema = schema_pb2.Schema(fields=[fields[k] for k in self._keys])
+      # Without an id, each decoding of the schema would register a new type.
+      key_schema = schema_pb2.Schema(
+          id=schemas.SCHEMA_REGISTRY.generate_new_id(),
+          fields=[fields[k] for k in self._keys])
 
       return (
           pcoll

@@ -21,6 +21,7 @@ import unittest
 from collections.abc import Mapping
 from typing import Any
 from typing import NamedTuple
+from unittest import mock
 
 import apache_beam as beam
 from apache_beam.coders import coders
@@ -38,6 +39,7 @@ from apache_beam.typehints.schemas import named_tuple_from_schema
 from apache_beam.typehints.schemas import schema_field
 from apache_beam.utils.timestamp import Timestamp
 from apache_beam.yaml import json_utils
+from apache_beam.yaml import yaml_provider
 from apache_beam.yaml.yaml_provider import YamlProviders
 from apache_beam.yaml.yaml_provider import _rows_to_dicts
 from apache_beam.yaml.yaml_transform import YamlTransform
@@ -284,6 +286,23 @@ class YamlDeduplicateTest(unittest.TestCase):
   def test_list_and_tuple_in_untyped_key(self):
     rows = [AnyKeyRow(k) for k in ([1, 2], (1, 2), (1, 2))]
     self._assert_kept(rows, AnyKeyRow, 'key', rows[:2])
+
+  def test_row_and_mapping_in_untyped_key(self):
+    rows = [AnyKeyRow(k) for k in (beam.Row(a=1), {'a': 1})]
+    self._assert_kept(rows, AnyKeyRow, 'key', rows[:1])
+
+  def test_key_type_is_registered_once(self):
+    with mock.patch.object(yaml_provider,
+                           '_KeyByEncodedFields',
+                           wraps=yaml_provider._KeyByEncodedFields) as key_by:
+      _ = (
+          beam.Pipeline(options=_options())
+          | beam.Create([AnyKeyRow('a')]).with_output_types(AnyKeyRow)
+          | YamlProviders.Deduplicate(keys='key', duration='10m'))
+    key_schema, = key_by.call_args.args
+    self.assertIs(
+        named_tuple_from_schema(key_schema),
+        named_tuple_from_schema(key_schema))
 
   def test_unusual_rows_in_untyped_key(self):
     dataclass_keys = [beam.Row(a=1), DataclassRow(1), FrozenDataclassRow(1)]
