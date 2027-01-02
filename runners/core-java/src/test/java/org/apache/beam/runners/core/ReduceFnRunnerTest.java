@@ -86,6 +86,7 @@ import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
 import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.values.TimestampedValue;
 import org.apache.beam.sdk.values.WindowedValue;
+import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowingStrategy;
 import org.apache.beam.sdk.values.WindowingStrategy.AccumulationMode;
 import org.joda.time.Duration;
@@ -2400,5 +2401,73 @@ public class ReduceFnRunnerTest {
     List<WindowedValue<Iterable<Integer>>> output = tester.extractOutput();
     // 2 elements fired at end of window.
     assertThat(output, contains(isSingleWindowedValue(containsInAnyOrder(1, 2), 9, 0, 10)));
+  }
+
+  /**
+   * Verifies that {@link TimestampCombiner#END_OF_WINDOW} accepts an element with a timestamp after
+   * {@link BoundedWindow#maxTimestamp()} (e.g. {@link BoundedWindow#TIMESTAMP_MAX_VALUE} in {@link
+   * GlobalWindow}), places the watermark hold at {@code GlobalWindow.INSTANCE.maxTimestamp()},
+   * combines with in-window elements, and emits the pane at the end of the window instead of
+   * throwing.
+   */
+  @Test
+  public void testEndOfWindowWithTimestampMaxValueInGlobalWindow() throws Exception {
+    WindowingStrategy<?, GlobalWindow> strategy =
+        WindowingStrategy.of(new GlobalWindows())
+            .withTimestampCombiner(TimestampCombiner.END_OF_WINDOW);
+    ReduceFnTester<Integer, Integer, GlobalWindow> tester =
+        ReduceFnTester.combining(strategy, Sum.ofIntegers(), VarIntCoder.of());
+
+    tester.injectElements(TimestampedValue.of(1, BoundedWindow.TIMESTAMP_MAX_VALUE));
+    assertThat(tester.getWatermarkHold(), equalTo(GlobalWindow.INSTANCE.maxTimestamp()));
+
+    tester.injectElements(TimestampedValue.of(2, new Instant(100)));
+    assertThat(tester.getWatermarkHold(), equalTo(GlobalWindow.INSTANCE.maxTimestamp()));
+
+    tester.advanceInputWatermark(BoundedWindow.TIMESTAMP_MAX_VALUE);
+
+    List<WindowedValue<Integer>> output = tester.extractOutput();
+    assertThat(
+        output,
+        contains(
+            isSingleWindowedValue(
+                3,
+                GlobalWindow.INSTANCE.maxTimestamp(),
+                GlobalWindow.INSTANCE,
+                PaneInfo.createPane(true, true, Timing.ON_TIME))));
+  }
+
+  /**
+   * Verifies that under {@link TimestampCombiner#END_OF_WINDOW}, when an element whose timestamp is
+   * past {@link BoundedWindow#maxTimestamp()} arrives after the input watermark has already passed
+   * {@code window.maxTimestamp()}, the hold falls back to the garbage collection time instead of
+   * regressing to {@code window.maxTimestamp()}.
+   */
+  @Test
+  public void testEndOfWindowLateFallbackWhenTimestampAfterWindowMax() throws Exception {
+    Duration allowedLateness = Duration.millis(100);
+    WindowingStrategy<?, IntervalWindow> strategy =
+        WindowingStrategy.of(FixedWindows.of(Duration.millis(10)))
+            .withTimestampCombiner(TimestampCombiner.END_OF_WINDOW)
+            .withAllowedLateness(allowedLateness)
+            .withTrigger(Repeatedly.forever(AfterPane.elementCountAtLeast(2)))
+            .withMode(AccumulationMode.DISCARDING_FIRED_PANES);
+    ReduceFnTester<Integer, Integer, IntervalWindow> tester =
+        ReduceFnTester.combining(strategy, Sum.ofIntegers(), VarIntCoder.of());
+
+    IntervalWindow window = new IntervalWindow(new Instant(0), new Instant(10));
+    Instant gcTime = window.maxTimestamp().plus(allowedLateness);
+    // Keep output watermark from auto-advancing so we specifically exercise the inputWM-only
+    // fallback branch in WatermarkHold.addElementHold.
+    tester.setAutoAdvanceOutputWatermark(false);
+    tester.advanceInputWatermark(new Instant(15));
+
+    ReduceFnRunner<String, Integer, Integer, IntervalWindow> runner = tester.createRunner();
+    runner.processElements(
+        Collections.singletonList(
+            WindowedValues.of(1, new Instant(15), window, PaneInfo.NO_FIRING)));
+    runner.persist();
+
+    assertThat(tester.getWatermarkHold(), equalTo(gcTime));
   }
 }

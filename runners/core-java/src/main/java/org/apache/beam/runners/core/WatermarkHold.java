@@ -109,13 +109,15 @@ class WatermarkHold<W extends BoundedWindow> implements Serializable {
   }
 
   /**
-   * Return {@code timestamp}, possibly shifted forward in time according to the window strategy's
-   * output time function.
+   * Return {@code timestamp}, possibly adjusted according to the window strategy's {@link
+   * TimestampCombiner}. This typically shifts timestamps forward, though {@link
+   * TimestampCombiner#END_OF_WINDOW} may clamp timestamps after {@code window.maxTimestamp()} back
+   * to {@code window.maxTimestamp()}.
    */
   private Instant shift(Instant timestamp, W window) {
     Instant shifted = windowingStrategy.getTimestampCombiner().assign(window, timestamp);
     // Don't call checkState(), to avoid calling BoundedWindow.formatTimestamp() every time
-    if (shifted.isBefore(timestamp)) {
+    if (shifted.isBefore(timestamp) && !timestamp.isAfter(window.maxTimestamp())) {
       throw new IllegalStateException(
           String.format(
               "TimestampCombiner moved element from %s to earlier time %s for window %s",
@@ -135,9 +137,8 @@ class WatermarkHold<W extends BoundedWindow> implements Serializable {
 
   /**
    * Attempt to add an 'element hold'. Return the {@link Instant} at which the hold was added (ie
-   * the element timestamp plus any forward shift requested by the {@link
-   * WindowingStrategy#getTimestampCombiner}), or {@literal null} if no hold was added. The hold is
-   * only added if both:
+   * the element timestamp adjusted by the {@link WindowingStrategy#getTimestampCombiner}), or
+   * {@literal null} if no hold was added. The hold is only added if both:
    *
    * <ol>
    *   <li>The backend will be able to respect it. In other words the output watermark cannot be
