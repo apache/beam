@@ -210,6 +210,7 @@ than a decision, and each is tracked:
 * **User timers** ([#39629](https://github.com/apache/beam/issues/39629)) — including timer families,
   looping timers and processing-time timers. Map, set, multimap and ordered list state and
   `@RequiresTimeSortedInput` are not supported either.
+* **User state in unmerged session windows** — put a `GroupByKey` before the stateful `ParDo`.
 * **Custom `WindowFn`s** ([#39630](https://github.com/apache/beam/issues/39630)). The standard
   windows travel as URNs the runner interprets directly; one the user wrote themselves would have to
   run in the SDK harness, which is not wired up.

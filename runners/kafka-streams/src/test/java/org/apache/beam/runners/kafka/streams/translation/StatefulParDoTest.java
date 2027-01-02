@@ -27,6 +27,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.Iterables;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.apache.beam.runners.core.StatefulDoFnRunner;
 import org.apache.beam.runners.core.metrics.MetricsContainerStepMap;
@@ -40,17 +41,20 @@ import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.state.BagState;
 import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.ValueState;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.GroupByKey;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.PaneInfo;
+import org.apache.beam.sdk.transforms.windowing.Sessions;
 import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -181,13 +185,15 @@ public class StatefulParDoTest {
       topic.pipeInput(new byte[0], KStreamsPayload.watermark(millis, upstreamId, 0, 1));
     }
 
+    /** The number of cells in a store, which leaves out the watermark kept in the cleanup store. */
     int entries(String storeName) {
       int count = 0;
       try (KeyValueIterator<byte[], byte[]> it =
           driver.<byte[], byte[]>getKeyValueStore(storeName).all()) {
         while (it.hasNext()) {
-          it.next();
-          count++;
+          if (!Arrays.equals(it.next().key, UserStateStore.WATERMARK_KEY)) {
+            count++;
+          }
         }
       }
       return count;
@@ -296,6 +302,65 @@ public class StatefulParDoTest {
     }
   }
 
+  /** Adds to a bag, except that zero clears it first, and records how many values it holds. */
+  private static class BagFn extends DoFn<KV<String, Integer>, String> {
+    private final SharedTestCollector<String> sizes;
+
+    @StateId("bag")
+    private final StateSpec<BagState<Integer>> bagSpec = StateSpecs.bag(VarIntCoder.of());
+
+    BagFn(SharedTestCollector<String> sizes) {
+      this.sizes = sizes;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Integer> element, @StateId("bag") BagState<Integer> bag) {
+      if (element.getValue() == 0) {
+        bag.clear();
+      }
+      bag.add(element.getValue());
+      bag.add(element.getValue());
+      sizes.record(element.getKey() + "=" + Iterables.size(bag.read()));
+    }
+  }
+
+  private static void assertBagSizes(int maxBundleSize) {
+    try (SharedTestCollector<String> sizes = SharedTestCollector.create()) {
+      Pipeline pipeline = pipeline(maxBundleSize);
+      pipeline
+          .apply(Create.of(KV.of("a", 1)))
+          .apply("expand", ParDo.of(new ExpandFn()))
+          .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+          .apply("bag", ParDo.of(new BagFn(sizes)));
+
+      KafkaStreamsTestRunner.run(pipeline);
+
+      assertThat(sizes.recorded(), contains("a=2", "a=4", "a=2", "a=4"));
+    }
+  }
+
+  /** Emits 1, 2, 0, 3 in that order, which a Create does not promise. */
+  private static class ExpandFn extends DoFn<KV<String, Integer>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Integer> element, OutputReceiver<KV<String, Integer>> out) {
+      for (int value : new int[] {1, 2, 0, 3}) {
+        out.output(KV.of(element.getKey(), value));
+      }
+    }
+  }
+
+  @Test
+  public void bagIsAppendedToAndClearedInOneBundle() {
+    assertBagSizes(1000);
+  }
+
+  @Test
+  public void bagIsAppendedToAndClearedAcrossBundles() {
+    assertBagSizes(1);
+  }
+
   private static class MapStateFn extends DoFn<KV<String, Integer>, String> {
     @StateId("map")
     private final StateSpec<MapState<String, Integer>> mapSpec =
@@ -318,9 +383,19 @@ public class StatefulParDoTest {
     }
   }
 
+  private static class StatelessTimeSortedFn extends DoFn<KV<String, Integer>, String> {
+    @RequiresTimeSortedInput
+    @ProcessElement
+    public void processElement() {}
+  }
+
   private static String translationError(DoFn<KV<String, Integer>, String> fn) {
     Pipeline pipeline = pipeline(1);
     pipeline.apply(Create.of(KV.of("a", 1))).apply("stateful", ParDo.of(fn));
+    return translationError(pipeline);
+  }
+
+  private static String translationError(Pipeline pipeline) {
     return String.valueOf(
         assertThrows(
                 UnsupportedOperationException.class,
@@ -336,5 +411,54 @@ public class StatefulParDoTest {
   @Test
   public void timeSortedInputIsRejectedAtTranslation() {
     assertThat(translationError(new TimeSortedFn()), containsString("requires time-sorted input"));
+  }
+
+  @Test
+  public void timeSortedInputWithoutStateIsRejectedAtTranslation() {
+    assertThat(
+        translationError(new StatelessTimeSortedFn()),
+        containsString("requires time-sorted input"));
+  }
+
+  @Test
+  public void stateInUnmergedWindowsIsRejectedAtTranslation() {
+    try (SharedTestCollector<String> sums = SharedTestCollector.create()) {
+      Pipeline pipeline = pipeline(1);
+      pipeline
+          .apply(Create.of(KV.of("a", 1)))
+          .apply(Window.into(Sessions.withGapDuration(WINDOW)))
+          .apply("sum", ParDo.of(new RunningSumFn(sums)));
+      assertThat(translationError(pipeline), containsString("merging windows"));
+    }
+  }
+
+  @Test
+  public void stateIsAllowedOnceWindowsAreMerged() {
+    try (SharedTestCollector<String> sums = SharedTestCollector.create()) {
+      Pipeline pipeline = pipeline(1);
+      pipeline
+          .apply(Create.of(KV.of("a", 1), KV.of("a", 2)))
+          .apply(Window.into(Sessions.withGapDuration(WINDOW)))
+          .apply(GroupByKey.create())
+          .apply("total", ParDo.of(new TotalFn()))
+          .setCoder(KvCoder.of(StringUtf8Coder.of(), VarIntCoder.of()))
+          .apply("sum", ParDo.of(new RunningSumFn(sums)));
+
+      KafkaStreamsTestRunner.run(pipeline);
+
+      assertThat(sums.recorded(), contains("a=3"));
+    }
+  }
+
+  private static class TotalFn extends DoFn<KV<String, Iterable<Integer>>, KV<String, Integer>> {
+    @ProcessElement
+    public void processElement(
+        @Element KV<String, Iterable<Integer>> group, OutputReceiver<KV<String, Integer>> out) {
+      int total = 0;
+      for (int value : group.getValue()) {
+        total += value;
+      }
+      out.output(KV.of(group.getKey(), total));
+    }
   }
 }

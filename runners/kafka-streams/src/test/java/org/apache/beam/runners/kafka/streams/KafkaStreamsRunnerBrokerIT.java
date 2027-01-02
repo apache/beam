@@ -379,6 +379,9 @@ public class KafkaStreamsRunnerBrokerIT {
       @Nullable Integer previous = count.read();
       int updated = (previous == null ? 0 : previous) + 1;
       count.write(updated);
+      if (updated > ELEMENTS_PER_KEY) {
+        throw new IllegalStateException("counted an element twice: " + updated);
+      }
       if (updated == ELEMENTS_PER_KEY) {
         groups.inc();
       }

@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
+import org.apache.beam.sdk.util.construction.PTransformTranslation;
 import org.apache.beam.sdk.util.construction.ParDoTranslation;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.WindowedValues;
@@ -80,12 +81,26 @@ class ExecutableStageTranslator implements PTransformTranslator {
               + transformId
               + " uses timers; timers are not yet supported by the Kafka Streams runner.");
     }
-    if (stagePayload.getUserStatesCount() > 0) {
-      checkUserStateSupported(transformId, stagePayload);
-    }
     // The payload distinguishes the main input from side inputs, so reading it from the payload
     // is unambiguous even before we add side-input support.
     String inputPCollectionId = stagePayload.getInput();
+    RunnerApi.WindowingStrategy windowingStrategy =
+        pipeline
+            .getComponents()
+            .getWindowingStrategiesOrThrow(
+                pipeline
+                    .getComponents()
+                    .getPcollectionsOrThrow(inputPCollectionId)
+                    .getWindowingStrategyId());
+    checkParDosSupported(transformId, stagePayload);
+    if (stagePayload.getUserStatesCount() > 0
+        && windowingStrategy.getMergeStatus() == RunnerApi.MergeStatus.Enum.NEEDS_MERGE) {
+      throw new UnsupportedOperationException(
+          "ExecutableStage "
+              + transformId
+              + " uses state in merging windows that have not been merged by a GroupByKey, which is"
+              + " not supported by the Kafka Streams runner.");
+    }
     String parentProcessor = context.getProcessorNameForPCollection(inputPCollectionId);
     String inputNode;
     int partitionCount;
@@ -111,16 +126,7 @@ class ExecutableStageTranslator implements PTransformTranslator {
       partitionCount = context.getPartitionCount(inputPCollectionId);
       userStateStoreName = null;
     }
-    Duration allowedLateness =
-        Duration.millis(
-            pipeline
-                .getComponents()
-                .getWindowingStrategiesOrThrow(
-                    pipeline
-                        .getComponents()
-                        .getPcollectionsOrThrow(inputPCollectionId)
-                        .getWindowingStrategyId())
-                .getAllowedLateness());
+    Duration allowedLateness = Duration.millis(windowingStrategy.getAllowedLateness());
 
     // A multi-output stage (a DoFn with side outputs, or a Read whose SDF wrapper produces several
     // outputs) needs each output routed to the right downstream. Since downstream transforms are
@@ -193,33 +199,18 @@ class ExecutableStageTranslator implements PTransformTranslator {
   }
 
   /** Rejects the kinds of state, and the input ordering, that the runner cannot provide yet. */
-  private static void checkUserStateSupported(
+  private static void checkParDosSupported(
       String transformId, RunnerApi.ExecutableStagePayload stagePayload) {
-    for (RunnerApi.ExecutableStagePayload.UserStateId userState :
-        stagePayload.getUserStatesList()) {
+    for (String id : stagePayload.getTransformsList()) {
+      RunnerApi.FunctionSpec spec = stagePayload.getComponents().getTransformsOrThrow(id).getSpec();
+      if (!PTransformTranslation.PAR_DO_TRANSFORM_URN.equals(spec.getUrn())) {
+        continue;
+      }
       RunnerApi.ParDoPayload parDo;
       try {
-        parDo =
-            RunnerApi.ParDoPayload.parseFrom(
-                stagePayload
-                    .getComponents()
-                    .getTransformsOrThrow(userState.getTransformId())
-                    .getSpec()
-                    .getPayload());
+        parDo = RunnerApi.ParDoPayload.parseFrom(spec.getPayload());
       } catch (IOException e) {
-        throw new IllegalArgumentException(
-            "Failed to parse ParDoPayload for transform " + userState.getTransformId(), e);
-      }
-      String protocol = parDo.getStateSpecsOrThrow(userState.getLocalName()).getProtocol().getUrn();
-      if (!ParDoTranslation.BAG_USER_STATE.equals(protocol)) {
-        throw new UnsupportedOperationException(
-            "ExecutableStage "
-                + transformId
-                + " uses state "
-                + userState.getLocalName()
-                + " of a kind ("
-                + protocol
-                + ") that is not yet supported by the Kafka Streams runner.");
+        throw new IllegalArgumentException("Failed to parse ParDoPayload for transform " + id, e);
       }
       if (parDo.getRequiresTimeSortedInput()) {
         throw new UnsupportedOperationException(
@@ -228,6 +219,22 @@ class ExecutableStageTranslator implements PTransformTranslator {
                 + " requires time-sorted input, which is not yet supported by the Kafka Streams"
                 + " runner.");
       }
+      parDo
+          .getStateSpecsMap()
+          .forEach(
+              (name, state) -> {
+                String protocol = state.getProtocol().getUrn();
+                if (!ParDoTranslation.BAG_USER_STATE.equals(protocol)) {
+                  throw new UnsupportedOperationException(
+                      "ExecutableStage "
+                          + transformId
+                          + " uses state "
+                          + name
+                          + " of a kind ("
+                          + protocol
+                          + ") that is not yet supported by the Kafka Streams runner.");
+                }
+              });
     }
   }
 }

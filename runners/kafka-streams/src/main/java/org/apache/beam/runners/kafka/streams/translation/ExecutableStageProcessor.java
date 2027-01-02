@@ -72,8 +72,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Closing a bundle asks Kafka Streams to commit, so the elements consumed and the records
  * produced commit together and a restart replays all of a bundle or none. This aligns commits to
- * bundle boundaries but does not stop Kafka Streams committing on its own interval mid-bundle;
- * ruling that out needs a pre-commit hook.
+ * bundle boundaries but does not stop Kafka Streams committing mid-bundle, on its own interval or
+ * before it closes a task in a rebalance. The elements of that bundle are then lost, from user
+ * state as well as from the output, if the bundle does not complete. It cannot be completed in
+ * {@link #close}, which runs after the commit; ruling this out needs a pre-commit hook.
  *
  * <p>The analogue of Flink's {@code ExecutableStageDoFnOperator} and Spark's {@code
  * SparkExecutableStageFunction}. User state is served from a {@link UserStateStore}. Timers and
@@ -223,7 +225,7 @@ class ExecutableStageProcessor
       if (advanced.isAfter(lastForwardedWatermark)) {
         lastForwardedWatermark = advanced;
         if (userState != null) {
-          userState.deleteExpired(advanced);
+          userState.advanceWatermark(advanced);
         }
         forwardWatermark(record, advanced.getMillis());
       }
@@ -256,8 +258,7 @@ class ExecutableStageProcessor
    */
   private void feedUnexpired(WindowedValue<?> element, UserStateStore state) throws Exception {
     for (WindowedValue<?> inWindow : element.explodeWindows()) {
-      if (state.isExpired(
-          Iterables.getOnlyElement(inWindow.getWindows()), lastForwardedWatermark)) {
+      if (state.isExpired(Iterables.getOnlyElement(inWindow.getWindows()))) {
         metricsContainer.getCounter(DROPPED_DUE_TO_LATENESS).inc();
       } else {
         feed(inWindow);

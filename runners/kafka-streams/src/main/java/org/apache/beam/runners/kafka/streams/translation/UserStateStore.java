@@ -48,7 +48,9 @@ import org.joda.time.Instant;
  *
  * <p>Each cell is one entry, keyed by {@code len|key len|window len|stateId}. Its value is the
  * encoded contents exactly as the harness sent them. The cleanup store holds {@code expiry|cell}
- * for every cell in a window that can expire, so that expired cells are found with a range scan.
+ * for every cell in a window that can expire, so that expired cells are found with a range scan. It
+ * also holds the watermark those cells were deleted at, because a restarted task has to know which
+ * windows are gone before its upstream reports a watermark again.
  */
 class UserStateStore
     implements StateRequestHandlers.BagUserStateHandlerFactory<
@@ -57,9 +59,13 @@ class UserStateStore
   /** The cleanup store is a set; only its keys carry information. */
   private static final byte[] EMPTY_VALUE = new byte[0];
 
+  /** The cleanup store's entry for the watermark. Too short to be a cleanup key. */
+  static final byte[] WATERMARK_KEY = new byte[1];
+
   private final KeyValueStore<byte[], byte[]> store;
   private final KeyValueStore<byte[], byte[]> cleanupStore;
   private final Duration allowedLateness;
+  private Instant watermark;
 
   /** The open bundle's writes, by cell key. Guarded by {@code this}. */
   private final Map<ByteString, PendingWrite> pendingWrites = new HashMap<>();
@@ -71,6 +77,11 @@ class UserStateStore
     this.store = store;
     this.cleanupStore = cleanupStore;
     this.allowedLateness = allowedLateness;
+    byte @Nullable [] stored = cleanupStore.get(WATERMARK_KEY);
+    this.watermark =
+        stored == null
+            ? BoundedWindow.TIMESTAMP_MIN_VALUE
+            : new Instant(StoreKeys.readTimestamp(stored, 0));
   }
 
   /** What the open bundle did to one cell. */
@@ -85,7 +96,7 @@ class UserStateStore
   }
 
   /** Whether the watermark has passed the point where {@code window} still accepts elements. */
-  boolean isExpired(BoundedWindow window, Instant watermark) {
+  boolean isExpired(BoundedWindow window) {
     return expiry(window).isBefore(watermark);
   }
 
@@ -193,14 +204,20 @@ class UserStateStore
   }
 
   /**
-   * Deletes the state of every window that has expired at {@code watermark}. Must be called on the
-   * processing thread, with no bundle open.
+   * Moves the watermark up to {@code advanced} and deletes the state of every window that has now
+   * expired. Must be called on the processing thread, with no bundle open.
    */
-  void deleteExpired(Instant watermark) {
+  void advanceWatermark(Instant advanced) {
+    if (!advanced.isAfter(watermark)) {
+      // After a restart the upstream can report less than what was stored.
+      return;
+    }
+    watermark = advanced;
     // A bare timestamp sorts before every entry that has that timestamp, so this range holds
     // exactly the entries that expire before the watermark.
     byte[] end = new byte[StoreKeys.TIMESTAMP_BYTES];
     StoreKeys.writeTimestamp(end, 0, watermark.getMillis());
+    cleanupStore.put(WATERMARK_KEY, end);
     List<byte[]> expired = new ArrayList<>();
     try (KeyValueIterator<byte[], byte[]> it =
         cleanupStore.range(new byte[StoreKeys.TIMESTAMP_BYTES], end)) {
