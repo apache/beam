@@ -969,6 +969,36 @@ class StagerTest(unittest.TestCase):
     self.assertFalse(
         os.path.isfile(os.path.join(staging_dir, 'another_old.tar.gz')))
 
+  def test_required_packages_staged_in_sorted_order(self):
+    """Test that required cache packages are staged in sorted order."""
+    staging_dir = self.make_temp_dir()
+    requirements_cache_dir = self.make_temp_dir()
+    source_dir = self.make_temp_dir()
+
+    options = PipelineOptions()
+    self.update_options(options)
+    options.view_as(SetupOptions).requirements_cache = requirements_cache_dir
+    options.view_as(SetupOptions).requirements_file = os.path.join(
+        source_dir, stager.REQUIREMENTS_FILE)
+    expected = [f'pkg_{i:02d}.whl' for i in range(10)]
+    self.create_temp_file(
+        os.path.join(source_dir, stager.REQUIREMENTS_FILE),
+        '\n'.join(f'pkg_{i:02d}' for i in reversed(range(10))))
+
+    def populate_multiple(
+        requirements_file, cache_dir, populate_cache_with_sdists=False):
+      for pkg in reversed(expected):
+        self.create_temp_file(os.path.join(cache_dir, pkg), pkg)
+      return set(reversed(expected))
+
+    resources = self.stager.create_and_stage_job_resources(
+        options,
+        populate_requirements_cache=populate_multiple,
+        staging_location=staging_dir)[1]
+
+    staged_wheels = [name for name in resources if name.endswith('.whl')]
+    self.assertEqual(staged_wheels, expected)
+
   def test_populate_requirements_cache_uses_find_links(self):
     """Test that _populate_requirements_cache uses --find-links to reuse cache.
 

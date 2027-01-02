@@ -172,8 +172,8 @@ class Stager(object):
       temp_dir: str,
       build_setup_args: Optional[list[str]] = None,
       pypi_requirements: Optional[list[str]] = None,
-      populate_requirements_cache: Optional[Callable[[str, str, bool],
-                                                     None]] = None,
+      populate_requirements_cache: Optional[Callable[
+          [str, str, bool], Optional[set[str]]]] = None,
       skip_prestaged_dependencies: Optional[bool] = False,
       log_submission_env_dependencies: Optional[bool] = True,
   ):
@@ -286,7 +286,7 @@ class Stager(object):
 
       if (setup_options.requirements_cache != SKIP_REQUIREMENTS_CACHE) and (
           setup_options.requirements_file is not None or pypi_requirements):
-        for pkg in packages_to_stage:
+        for pkg in sorted(packages_to_stage):
           pkg_path = os.path.join(requirements_cache_path, pkg)
           if os.path.exists(pkg_path):
             resources.append(
@@ -448,8 +448,8 @@ class Stager(object):
       build_setup_args: Optional[list[str]] = None,
       temp_dir: Optional[str] = None,
       pypi_requirements: Optional[list[str]] = None,
-      populate_requirements_cache: Optional[Callable[[str, str, bool],
-                                                     None]] = None,
+      populate_requirements_cache: Optional[Callable[
+          [str, str, bool], Optional[set[str]]]] = None,
       staging_location: Optional[str] = None):
     """For internal use only; no backwards-compatibility guarantees.
 
@@ -732,10 +732,11 @@ class Stager(object):
       num_retries=4, retry_filter=retry_on_non_zero_exit)
   def _populate_requirements_cache(
       requirements_file, cache_dir, populate_cache_with_sdists=False):
-    # The 'pip download' command will not download again if it finds the
-    # tarball with the proper version already present.
-    # It will get the packages downloaded in the order they are presented in
-    # the requirements file and will download package dependencies.
+    # The 'pip download' command avoids re-downloading from PyPI when a
+    # matching package (wheel or sdist) is already in cache_dir (--find-links).
+    # It downloads the packages listed in the requirements file into a
+    # temporary directory with --no-deps before copying any new files into the
+    # cache directory, and returns the set of package filenames for this run.
 
     # The apache-beam dependency  is excluded from requirements cache population
     # because we stage the SDK separately.
