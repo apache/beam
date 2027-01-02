@@ -1203,6 +1203,29 @@ public class JdbcIOTest implements Serializable {
   }
 
   @Test
+  public void testPartitionedReadWithoutStatementMetadata() {
+    PCollection<Row> rows =
+        pipeline.apply(
+            JdbcIO.<Row>readWithPartitions()
+                .withDataSourceProviderFn(ignored -> DATA_SOURCE_WITHOUT_STATEMENT_METADATA)
+                .withTable("(select id, name from " + READ_TABLE_NAME + " where id = 1) as subq")
+                .withPartitionColumn("id")
+                .withLowerBound(0L)
+                .withUpperBound(2L)
+                .withNumPartitions(2)
+                .withRowOutput());
+
+    Schema schema =
+        Schema.of(
+            Schema.Field.nullable("ID", Schema.FieldType.INT32),
+            Schema.Field.nullable(
+                "NAME", LogicalTypes.variableLengthString(JDBCType.VARCHAR, 500)));
+    assertEquals(schema, rows.getSchema());
+    PAssert.that(rows).containsInAnyOrder(Row.withSchema(schema).addValues(1, "Testval1").build());
+    pipeline.run();
+  }
+
+  @Test
   public void testWriteWithoutPreparedStatementWithoutStatementMetadata() throws Exception {
     SerializableFunction<Void, DataSource> dataSourceProvider =
         ignored -> DATA_SOURCE_WITHOUT_STATEMENT_METADATA;
@@ -1226,7 +1249,18 @@ public class JdbcIOTest implements Serializable {
                   .withBatchSize(10L)
                   .withTable(tableName));
       pipeline.run();
-      assertRowCount(DATA_SOURCE, tableName, 2);
+      try (Connection connection = DATA_SOURCE.getConnection();
+          Statement statement = connection.createStatement();
+          ResultSet result =
+              statement.executeQuery("select id, name from " + tableName + " order by id")) {
+        assertTrue(result.next());
+        assertEquals(1, result.getInt(1));
+        assertEquals("a", result.getString(2));
+        assertTrue(result.next());
+        assertEquals(2, result.getInt(1));
+        assertEquals("b", result.getString(2));
+        assertFalse(result.next());
+      }
     } finally {
       DatabaseTestHelper.deleteTable(DATA_SOURCE, tableName);
     }

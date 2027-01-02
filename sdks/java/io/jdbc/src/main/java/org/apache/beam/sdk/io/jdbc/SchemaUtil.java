@@ -176,7 +176,6 @@ public class SchemaUtil {
     }
   }
 
-  /** Infers the Beam {@link Schema} from {@link ResultSetMetaData}. */
   /**
    * Infers the Beam {@link Schema} of the results of a prepared statement.
    *
@@ -204,6 +203,7 @@ public class SchemaUtil {
     }
   }
 
+  /** Infers the Beam {@link Schema} from {@link ResultSetMetaData}. */
   public static Schema toBeamSchema(ResultSetMetaData md) throws SQLException {
     Schema.Builder schemaBuilder = Schema.builder();
 

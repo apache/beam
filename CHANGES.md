@@ -136,7 +136,7 @@
 ## Bugfixes
 
 * (Python) Fixed DataFrame `var()`, `std()` and covariance diagonal entries returning zero for constant positive or negative infinity instead of NaN ([#42053](https://github.com/apache/beam/issues/42053)).
-* (Java) Fixed `JdbcIO.readRows()`, `readWithPartitions()` with row output, and `write()` with a table and no statement failing with JDBC drivers that don't support `PreparedStatement.getMetaData()`, such as the Hive driver ([#26536](https://github.com/apache/beam/issues/26536)).
+* (Java) JDBC schema inference now falls back to result set metadata when a driver cannot describe a prepared statement. This fixes schema inference for unparameterized Hive JDBC reads, including partitioned reads with row output. Parameterized queries on such drivers still require an explicit schema. ([#26536](https://github.com/apache/beam/issues/26536)).
 * (Java) Improved the error message when decoding with a ProtoCoder for the raw `com.google.protobuf.Message` type (for example inferred from a generic `T extends Message`): it now explains how to fix it instead of surfacing a `NoSuchMethodException` ([#19713](https://github.com/apache/beam/issues/19713)).
 * (Java) Invalid field access expressions, for example in `Select.fieldNames(...)` or `FieldAccessDescriptor.withFieldNames(...)`, now throw an `IllegalArgumentException` describing the syntax error instead of a `NullPointerException` ([#21284](https://github.com/apache/beam/issues/21284)).
 * (Java) Fixed the experimental Kafka Streams runner losing elements when session windows merged ([#39630](https://github.com/apache/beam/issues/39630)).

@@ -903,6 +903,10 @@ public class JdbcIO {
       return toBuilder().setQuery(query).build();
     }
 
+    /**
+     * Sets parameters when reading rows. For parameterized queries on drivers that cannot describe
+     * a prepared statement before execution, supply the result schema with {@link #withSchema}.
+     */
     public ReadRows withStatementPreparator(StatementPreparator statementPreparator) {
       checkArgument(statementPreparator != null, "statementPreparator can not be null");
       return toBuilder().setStatementPreparator(statementPreparator).build();
@@ -1746,7 +1750,7 @@ public class JdbcIO {
                 ? getSchema()
                 : ReadRows.inferBeamSchema(
                     dataSourceProviderFn.apply(null),
-                    String.format("SELECT * FROM %s", getTable()));
+                    String.format("SELECT * FROM %s WHERE 1 = 0", getTable()));
         rowMapper = (RowMapper<T>) SchemaUtil.BeamRowMapper.of(schema);
       } else {
         rowMapper = getRowMapper();
@@ -2601,7 +2605,8 @@ public class JdbcIO {
       try (Connection connection =
               checkStateNotNull(getDataSourceProviderFn()).apply(null).getConnection();
           PreparedStatement statement =
-              connection.prepareStatement(String.format("SELECT * FROM %s", getTable()))) {
+              connection.prepareStatement(
+                  String.format("SELECT * FROM %s WHERE 1 = 0", getTable()))) {
         tableSchema = SchemaUtil.toBeamSchema(statement);
       } catch (SQLException e) {
         throw new RuntimeException("Error while determining columns from table: " + getTable(), e);
