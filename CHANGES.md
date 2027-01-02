@@ -149,6 +149,7 @@
 ## Deprecations
 
 * X behavior is deprecated and will be removed in X versions ([#X](https://github.com/apache/beam/issues/X)).
+* (Java) `--awsRegion` and `--endpoint` in `AwsOptions` (`amazon-web-services2`) are deprecated in favor of `--awsRegionName` and `--awsEndpointUrl`. If both are set, the newer option takes precedence ([#40528](https://github.com/apache/beam/issues/40528)).
 
 ## Bugfixes
 

@@ -43,15 +43,45 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCred
 
 /**
  * Options used to configure Amazon Web Services specific options such as credentials and region.
+ *
+ * <p>The options {@code --awsRegionName} and {@code --awsEndpointUrl} have the same names as the
+ * {@code --aws_region_name} and {@code --aws_endpoint_url} options of the Python SDK, so they are
+ * shared in cross-language pipelines.
  */
 public interface AwsOptions extends PipelineOptions {
 
-  /** Region used to configure AWS service clients. */
-  @Description("Region used by AWS service clients")
+  /**
+   * Region used to configure AWS service clients.
+   *
+   * @deprecated Use {@code --awsRegionName} ({@link #setAwsRegionName(String)}) to configure the
+   *     region, and {@link AwsOptionsResolver#region(AwsOptions)} to read the effective region. If
+   *     both are set, {@code --awsRegionName} takes precedence.
+   */
+  @Deprecated
+  @Description("Deprecated, use --awsRegionName instead. Region used by AWS service clients")
   @Default.InstanceFactory(AwsRegionFactory.class)
   Region getAwsRegion();
 
+  /**
+   * @deprecated Use {@link #setAwsRegionName(String)} instead.
+   */
+  @Deprecated
   void setAwsRegion(Region region);
+
+  /**
+   * Name of the region used to configure AWS service clients, e.g. {@code us-east-1}.
+   *
+   * <p>Takes precedence over the deprecated {@link #getAwsRegion()} ({@code --awsRegion}). If
+   * neither is set, the AWS default region provider chain is used. Use {@link
+   * AwsOptionsResolver#region(AwsOptions)} to read the effective region.
+   */
+  @Description(
+      "The name of the region used by AWS service clients, e.g. us-east-1. Takes precedence over "
+          + "the deprecated --awsRegion. If neither is set, the AWS default region provider chain "
+          + "is used.")
+  @Nullable String getAwsRegionName();
+
+  void setAwsRegionName(@Nullable String regionName);
 
   /** Attempt to load default region. */
   class AwsRegionFactory implements DefaultValueFactory<@Nullable Region> {
@@ -66,11 +96,35 @@ public interface AwsOptions extends PipelineOptions {
     }
   }
 
-  /** Endpoint used to configure AWS service clients. */
-  @Description("Endpoint used by AWS service clients")
+  /**
+   * Endpoint used to configure AWS service clients.
+   *
+   * @deprecated Use {@code --awsEndpointUrl} ({@link #setAwsEndpointUrl(String)}) to configure the
+   *     endpoint, and {@link AwsOptionsResolver#endpoint(AwsOptions)} to read the effective
+   *     endpoint. If both are set, {@code --awsEndpointUrl} takes precedence.
+   */
+  @Deprecated
+  @Description("Deprecated, use --awsEndpointUrl instead. Endpoint used by AWS service clients")
   URI getEndpoint();
 
+  /**
+   * @deprecated Use {@link #setAwsEndpointUrl(String)} instead.
+   */
+  @Deprecated
   void setEndpoint(URI uri);
+
+  /**
+   * The complete URL used by AWS service clients, e.g. {@code https://localhost:4566}.
+   *
+   * <p>Takes precedence over the deprecated {@link #getEndpoint()} ({@code --endpoint}). Use {@link
+   * AwsOptionsResolver#endpoint(AwsOptions)} to read the effective endpoint.
+   */
+  @Description(
+      "The complete URL used by AWS service clients, e.g. https://localhost:4566. Takes precedence "
+          + "over the deprecated --endpoint.")
+  @Nullable String getAwsEndpointUrl();
+
+  void setAwsEndpointUrl(@Nullable String endpointUrl);
 
   /**
    * {@link AwsCredentialsProvider} used to configure AWS service clients.

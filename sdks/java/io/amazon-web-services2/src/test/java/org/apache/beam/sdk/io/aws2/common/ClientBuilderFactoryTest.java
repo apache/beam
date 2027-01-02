@@ -37,6 +37,7 @@ import java.net.URI;
 import java.util.function.Consumer;
 import org.apache.beam.sdk.io.aws2.common.ClientBuilderFactory.DefaultClientBuilder;
 import org.apache.beam.sdk.io.aws2.options.AwsOptions;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -151,6 +152,53 @@ public class ClientBuilderFactoryTest {
     verify(builder).region(config.region());
     verify(builder).credentialsProvider(config.credentialsProvider());
     verifyNoMoreInteractions(builder);
+  }
+
+  @Test
+  public void testRegionAndEndpointFromNewOptions() {
+    AwsOptions options =
+        PipelineOptionsFactory.fromArgs(
+                "--awsRegion=eu-west-2",
+                "--awsRegionName=us-west-1",
+                "--endpoint=https://localhost:8080",
+                "--awsEndpointUrl=https://localhost:4566")
+            .as(AwsOptions.class);
+
+    defaultFactory().create(builder, ClientConfiguration.builder().build(), options);
+
+    verify(builder).region(US_WEST_1);
+    verify(builder).endpointOverride(URI.create("https://localhost:4566"));
+  }
+
+  @Test
+  public void testCheckConfigurationFailsOnInvalidEndpointUrl() {
+    AwsBasicCredentials credentials = AwsBasicCredentials.create("key", "secret");
+    ClientConfiguration config =
+        ClientConfiguration.builder()
+            .region(US_WEST_1)
+            .credentialsProvider(StaticCredentialsProvider.create(credentials))
+            .build();
+
+    AwsOptions invalid =
+        PipelineOptionsFactory.fromArgs("--awsEndpointUrl=http://bad host").as(AwsOptions.class);
+    assertThatThrownBy(() -> defaultFactory().checkConfiguration(config, invalid))
+        .hasMessageContaining("Invalid --awsEndpointUrl");
+
+    // An endpoint in the ClientConfiguration takes precedence over --awsEndpointUrl.
+    ClientConfiguration withEndpoint =
+        config.toBuilder().endpoint(URI.create("https://localhost:9000")).build();
+    defaultFactory().checkConfiguration(withEndpoint, invalid);
+  }
+
+  @Test
+  public void testCheckConfigurationUsesAwsRegionName() {
+    AwsCredentialsProvider mockProvider = mock(AwsCredentialsProvider.class);
+    when(mockProvider.resolveCredentials()).thenReturn(mock(AwsCredentials.class));
+    when(awsOptions.getAwsRegion()).thenReturn(null);
+    when(awsOptions.getAwsRegionName()).thenReturn("us-west-1");
+    when(awsOptions.getAwsCredentialsProvider()).thenReturn(mockProvider);
+
+    defaultFactory().checkConfiguration(ClientConfiguration.builder().build(), awsOptions);
   }
 
   @Test
