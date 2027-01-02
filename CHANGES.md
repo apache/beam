@@ -108,6 +108,7 @@
 * X feature added (Java/Python) ([#X](https://github.com/apache/beam/issues/X)).
 * (Java/Python) Added Geometry and Geography as new portable logical types (`geometry:v1`, `geography:v1`). A value is ISO WKB bytes. A geometry's argument is its CRS, and a geography's is its CRS and edge algorithm ([#42048](https://github.com/apache/beam/pull/42048)).
 * (Java) Added `Secret.resolvePlaceholders(String, boolean)`, which can fetch each secret once per JVM and share it between callers ([#42297](https://github.com/apache/beam/pull/42297)).
+* (Python) Added a `Deduplicate` transform to Beam YAML that drops records with the same key fields within a `duration`, in processing or event time. `DeduplicatePerKey` now reports `deduplicate_kept` and `deduplicate_dropped` counters ([#41370](https://github.com/apache/beam/pull/41370)).
 
 ### Performance
 

@@ -21,6 +21,7 @@ various PTransforms."""
 
 import abc
 import collections
+import dataclasses
 import functools
 import hashlib
 import inspect
@@ -32,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import urllib.parse
 import warnings
 from collections.abc import Callable
@@ -63,6 +65,7 @@ from apache_beam.typehints.schemas import named_tuple_to_schema
 from apache_beam.typehints.schemas import typing_to_runner_api
 from apache_beam.utils import python_callable
 from apache_beam.utils import subprocess_server
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.version import __version__ as beam_version
 from apache_beam.yaml import json_utils
 from apache_beam.yaml import yaml_utils
@@ -780,6 +783,83 @@ def to_dict(value):
     return value
 
 
+def _rows_to_dicts(value):
+  """Recursively converts rows to dicts, keeping fields with None values."""
+  if isinstance(value, beam.Row):
+    # A field could be named _asdict.
+    value = value.__dict__
+  elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+    value = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+  elif hasattr(value, '_asdict'):
+    value = value._asdict()
+  if isinstance(value, Mapping):
+    return {k: _rows_to_dicts(v) for k, v in value.items()}
+  elif isinstance(value, list):
+    return [_rows_to_dicts(v) for v in value]
+  elif isinstance(value, tuple):
+    return tuple(_rows_to_dicts(v) for v in value)
+  else:
+    return value
+
+
+def _untyped_rows_to_dicts(value, field_type):
+  """Converts rows to dicts wherever field_type leaves their type unknown.
+
+  The deterministic coder for untyped values does not support beam.Row, and
+  equal rows are not always instances of the same class there.
+  """
+  if value is None:
+    return None
+  type_info = field_type.WhichOneof('type_info')
+  if type_info == 'logical_type':
+    urn = field_type.logical_type.urn
+    representation = field_type.logical_type.representation
+    if urn == schemas.PYTHON_ANY_URN:
+      return _rows_to_dicts(value)
+    elif urn == schemas.FIXED_TUPLE_URN:
+      fields = representation.row_type.schema.fields
+      return tuple(
+          _untyped_rows_to_dicts(v, f.type)
+          for v, f in zip(value, fields, strict=True))
+    elif urn == schemas.VAR_TUPLE_URN:
+      element_type = representation.array_type.element_type
+      return tuple(_untyped_rows_to_dicts(v, element_type) for v in value)
+  elif type_info in ('array_type', 'iterable_type'):
+    element_type = getattr(field_type, type_info).element_type
+    return [_untyped_rows_to_dicts(v, element_type) for v in value]
+  elif type_info == 'map_type':
+    value_type = field_type.map_type.value_type
+    return {k: _untyped_rows_to_dicts(v, value_type) for k, v in value.items()}
+  elif type_info == 'row_type':
+    return types.SimpleNamespace(
+        **{
+            f.name: _untyped_rows_to_dicts(getattr(value, f.name), f.type)
+            for f in field_type.row_type.schema.fields
+        })
+  return value
+
+
+class _KeyByEncodedFields(beam.DoFn):
+  """Keys each row by the deterministic encoding of the fields in key_schema.
+
+  Stateful transforms need equal keys to encode to the same bytes, which is not
+  the case for a Row with e.g. a map or untyped field.
+  """
+  def __init__(self, key_schema):
+    self._key_coder = beam.coders.RowCoder(key_schema)
+
+  def setup(self):
+    # This can't be done in __init__ as RowCoder is always pickled as a
+    # non-deterministic coder.
+    self._key_coder = self._key_coder.as_deterministic_coder('Deduplicate')
+    self._key_type = schema_pb2.FieldType(
+        row_type=schema_pb2.RowType(schema=self._key_coder.schema))
+
+  def process(self, row):
+    key = _untyped_rows_to_dicts(row, self._key_type)
+    yield self._key_coder.encode(key), row
+
+
 def _unify_element_with_schema(element, target_schema):
   """Convert an element to match the target schema, preserving existing
     fields only."""
@@ -1160,27 +1240,29 @@ class YamlProviders:
       return pcoll | self._window_transform
 
     @staticmethod
-    def _parse_duration(value, name):
+    def _parse_duration(value, name, context='windowing'):
       time_units = {
           'ms': 0.001, 's': 1, 'm': 60, 'h': 60 * 60, 'd': 60 * 60 * 24
       }
-      value, suffix = re.match(r'^(.*?)([^\d]*)$', str(value)).groups()
+      value, suffix = re.match(
+          r'^(.*?)([^\d]*)$', str(value), flags=re.DOTALL).groups()
+      if not value:
+        raise ValueError(
+            f"Invalid {context} {name} value '{suffix}'. "
+            f"Must provide numeric value.")
       # Default to seconds if time unit suffix is not defined
       if not suffix:
         suffix = 's'
-      if not value:
-        raise ValueError(
-            f"Invalid windowing {name} value "
-            f"'{suffix if not value else value}'. "
-            f"Must provide numeric value.")
       if suffix not in time_units:
-        raise ValueError((
-            "Invalid windowing {} time unit '{}'. " +
-            "Valid time units are {}.").format(
-                name,
-                suffix,
-                ', '.join("'{}'".format(k) for k in time_units.keys())))
-      return float(value) * time_units[suffix]
+        raise ValueError(
+            f"Invalid {context} {name} time unit '{suffix}'. "
+            f"Valid time units are {', '.join(map(repr, time_units))}.")
+      try:
+        return float(value) * time_units[suffix]
+      except ValueError:
+        raise ValueError(
+            f"Invalid {context} {name} value '{value}'. "
+            "Must provide numeric value.") from None
 
     @staticmethod
     def _parse_window_spec(spec):
@@ -1274,6 +1356,105 @@ class YamlProviders:
     def expand(self, pcoll):
       return pcoll | beam.Reshuffle(num_buckets=self.num_buckets)
 
+  class Deduplicate(beam.PTransform):
+    """Drops records whose key fields have already been seen recently.
+
+    One record with a given set of key field values is kept, and any other
+    record with the same values that is processed before `duration` has passed
+    is dropped. Input order is not guaranteed, so the record that is kept is
+    not necessarily the earliest one. Records in different windows are never
+    considered duplicates of each other. The output has the same schema and
+    timestamps as the input.
+
+    For example::
+
+        type: Deduplicate
+        config:
+          keys: [tenant_id, event_id]
+          duration: 10m
+          time_domain: processing_time
+
+    The duration must be defined using a time unit suffix 'ms', 's', 'm', 'h'
+    or 'd' for milliseconds, seconds, minutes, hours or days, respectively.
+    If a time unit is not specified, it will default to 's'.
+
+    With `processing_time`, `duration` is measured from when the kept record
+    is processed. With `event_time`, a key is remembered until the watermark
+    reaches the timestamp of the kept record plus `duration`. A batch pipeline
+    typically processes all of its input before the watermark advances, so
+    there `event_time` drops all duplicates in a window, however far apart
+    their timestamps are.
+
+    Key fields whose type is not known may hold strings, numbers, booleans,
+    dates, lists, mappings and rows. A row and a mapping with the same names and
+    values are duplicates there. Other values in such fields, e.g. decimals or
+    timestamps, may raise an error.
+
+    The number of kept and dropped records are reported in the
+    `deduplicate_kept` and `deduplicate_dropped` counters.
+
+    Args:
+      keys: The field(s) whose values identify duplicate records.
+      duration: How long a key is remembered after a record with it is kept.
+      time_domain: The time domain `duration` is measured in, either
+        `processing_time` (the default) or `event_time`.
+    """
+    def __init__(
+        self,
+        keys: Union[str, Iterable[str]],
+        duration: Union[str, int, float],
+        time_domain: Optional[str] = 'processing_time'):
+      if isinstance(keys, str):
+        keys = [keys]
+      elif isinstance(keys, Mapping) or not isinstance(keys, Iterable):
+        raise ValueError(
+            'Deduplicate keys must be a field name or a list of field names, '
+            f'got {keys!r}.')
+      keys = list(keys)
+      if not keys:
+        raise ValueError('Deduplicate requires at least one key field.')
+      if not all(isinstance(k, str) for k in keys):
+        raise ValueError(f'Deduplicate keys must be strings, got {keys!r}.')
+      self._keys = list(dict.fromkeys(keys))
+      seconds = YamlProviders.WindowInto._parse_duration(
+          duration, 'duration', 'Deduplicate')
+      # Durations have microsecond precision, and a longer one than the maximum
+      # timestamp is most likely a mistake. This also rejects nan and inf.
+      if not 1e-6 <= seconds <= MAX_TIMESTAMP.micros // 10**6:
+        raise ValueError(
+            'Deduplicate duration must be at least 1 microsecond and at most '
+            f'{MAX_TIMESTAMP.micros // 10**6}s, got {duration!r}.')
+      if time_domain is None or time_domain == 'processing_time':
+        self._durations = {'processing_time_duration': seconds}
+      elif time_domain == 'event_time':
+        self._durations = {'event_time_duration': seconds}
+      else:
+        raise ValueError(
+            f'Unknown time_domain {time_domain!r}, '
+            'must be one of processing_time or event_time.')
+
+    def expand(self, pcoll):
+      from apache_beam.transforms.deduplicate import DeduplicatePerKey
+
+      fields = {
+          f.name: f
+          for f in schemas.schema_from_element_type(pcoll.element_type).fields
+      }
+      unknown_keys = set(self._keys) - set(fields)
+      if unknown_keys:
+        raise ValueError(f'Unknown key fields: {sorted(unknown_keys)}')
+      # Without an id, each decoding of the schema would register a new type.
+      key_schema = schema_pb2.Schema(
+          id=schemas.SCHEMA_REGISTRY.generate_new_id(),
+          fields=[fields[k] for k in self._keys])
+
+      return (
+          pcoll
+          | 'KeyByFields' >> beam.ParDo(_KeyByEncodedFields(
+              key_schema)).with_output_types(tuple[bytes, pcoll.element_type])
+          | 'DeduplicatePerKey' >> DeduplicatePerKey(**self._durations)
+          | 'DropKeys' >> beam.Values().with_output_types(pcoll.element_type))
+
   @staticmethod
   def create_builtin_provider():
     return InlineProvider({
@@ -1284,6 +1465,7 @@ class YamlProviders:
         'Flatten': YamlProviders.Flatten,
         'WindowInto': YamlProviders.WindowInto,
         'Reshuffle': YamlProviders.Reshuffle,
+        'Deduplicate': YamlProviders.Deduplicate,
     },
                           no_input_transforms=('Create', ))
 

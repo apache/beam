@@ -77,6 +77,16 @@ class WindowIntoTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       self.parse_duration('s', 'size')
 
+  def test_parse_duration_with_invalid_value(self):
+    for value in ('1.2.3s', 'abc10s', '10\n20s'):
+      with self.subTest(value=value):
+        with self.assertRaisesRegex(ValueError, 'Invalid windowing size value'):
+          self.parse_duration(value, 'size')
+
+  def test_parse_duration_with_empty_value(self):
+    with self.assertRaisesRegex(ValueError, "Invalid windowing size value ''"):
+      self.parse_duration('', 'size')
+
 
 class StandardProvidersTest(unittest.TestCase):
   def test_bigtable_cdc_provider_is_registered(self):

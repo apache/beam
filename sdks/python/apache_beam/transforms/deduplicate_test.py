@@ -20,11 +20,13 @@
 """Unit tests for deduplicate transform by using TestStream."""
 
 import unittest
+from unittest import mock
 
 import pytest
 
 import apache_beam as beam
 from apache_beam.coders import coders
+from apache_beam.metrics.metric import MetricsFilter
 from apache_beam.testing.test_pipeline import TestPipeline
 from apache_beam.testing.test_stream import TestStream
 from apache_beam.testing.util import assert_that
@@ -32,6 +34,7 @@ from apache_beam.testing.util import equal_to
 from apache_beam.testing.util import equal_to_per_window
 from apache_beam.transforms import deduplicate
 from apache_beam.transforms import window
+from apache_beam.utils.timestamp import MAX_TIMESTAMP
 from apache_beam.utils.timestamp import Duration
 from apache_beam.utils.timestamp import Timestamp
 
@@ -161,6 +164,40 @@ class DeduplicateTest(unittest.TestCase):
           res,
           equal_to([('k1', Timestamp(0)), ('k2', Timestamp(20)),
                     ('k3', Timestamp(30)), ('k1', Timestamp(70))]))
+
+  def test_counters(self):
+    p = self.create_pipeline()
+    _ = (
+        p
+        | beam.Create(['k1', 'k1', 'k2', 'k1'])
+        | deduplicate.Deduplicate(processing_time_duration=10 * 60))
+    result = p.run()
+    result.wait_until_finish()
+
+    def counter(name):
+      counters = result.metrics().query(
+          MetricsFilter().with_name(name))['counters']
+      return sum(c.result for c in counters)
+
+    self.assertEqual(counter('deduplicate_kept'), 2)
+    self.assertEqual(counter('deduplicate_dropped'), 2)
+
+  def test_timers_are_not_set_past_max_timestamp(self):
+    duration = Duration(micros=MAX_TIMESTAMP.micros)
+    dofn = deduplicate.DeduplicatePerKey(
+        processing_time_duration=duration,
+        event_time_duration=duration)._create_deduplicate_fn()
+    seen_state = mock.Mock(read=lambda: [])
+    processing_timer, event_timer = mock.Mock(), mock.Mock()
+    list(
+        dofn.process(('k', 'v'),
+                     Timestamp(1),
+                     seen_state,
+                     processing_timer,
+                     event_timer))
+    max_timer_timestamp = window.GlobalWindow().max_timestamp()
+    processing_timer.set.assert_called_once_with(max_timer_timestamp)
+    event_timer.set.assert_called_once_with(max_timer_timestamp)
 
 
 if __name__ == '__main__':

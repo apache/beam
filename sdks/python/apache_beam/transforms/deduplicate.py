@@ -23,9 +23,11 @@ import typing
 
 from apache_beam import typehints
 from apache_beam.coders.coders import BooleanCoder
+from apache_beam.metrics import Metrics
 from apache_beam.transforms import core
 from apache_beam.transforms import ptransform
 from apache_beam.transforms import userstate
+from apache_beam.transforms import window
 from apache_beam.transforms.timeutil import TimeDomain
 from apache_beam.utils import timestamp
 
@@ -70,8 +72,16 @@ class DeduplicatePerKey(ptransform.PTransform):
     state_spec = userstate.BagStateSpec('seen', BooleanCoder())
     processing_time_duration = self.processing_time_duration
     event_time_duration = self.event_time_duration
+    # Runners reserve timestamp.MAX_TIMESTAMP for an infinite watermark.
+    max_timer_timestamp = window.GlobalWindow().max_timestamp()
 
     class DeduplicationFn(core.DoFn):
+      def __init__(self):
+        self.kept_counter = Metrics.counter(
+            DeduplicatePerKey, 'deduplicate_kept')
+        self.dropped_counter = Metrics.counter(
+            DeduplicatePerKey, 'deduplicate_dropped')
+
       def process(
           self,
           kv,
@@ -80,14 +90,18 @@ class DeduplicatePerKey(ptransform.PTransform):
           processing_timer=core.DoFn.TimerParam(processing_timer_spec),
           event_timer=core.DoFn.TimerParam(event_timer_spec)):
         if True in seen_state.read():
+          self.dropped_counter.inc()
           return
 
         if processing_time_duration is not None:
           processing_timer.set(
-              timestamp.Timestamp.now() + processing_time_duration)
+              min(
+                  timestamp.Timestamp.now() + processing_time_duration,
+                  max_timer_timestamp))
         if event_time_duration is not None:
-          event_timer.set(ts + event_time_duration)
+          event_timer.set(min(ts + event_time_duration, max_timer_timestamp))
         seen_state.add(True)
+        self.kept_counter.inc()
         yield kv
 
       @userstate.on_timer(processing_timer_spec)
