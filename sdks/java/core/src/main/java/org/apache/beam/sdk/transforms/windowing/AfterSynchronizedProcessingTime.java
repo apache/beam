@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.transforms.windowing;
 
 import com.google.common.base.Objects;
+import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.transforms.windowing.Trigger.OnceTrigger;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -31,9 +32,6 @@ import org.joda.time.Instant;
  * triggers. In that use, this trigger is ready as soon as all upstream workers processing time
  * clocks have caught up to the moment that input arrived.
  */
-@SuppressWarnings({
-  "nullness" // TODO(https://github.com/apache/beam/issues/20497)
-})
 public class AfterSynchronizedProcessingTime extends OnceTrigger {
 
   public static AfterSynchronizedProcessingTime ofFirstElement() {
@@ -41,7 +39,7 @@ public class AfterSynchronizedProcessingTime extends OnceTrigger {
   }
 
   private AfterSynchronizedProcessingTime() {
-    super(null);
+    super(Collections.emptyList());
   }
 
   @Override
@@ -72,5 +70,9 @@ public class AfterSynchronizedProcessingTime extends OnceTrigger {
   @Override
   public int hashCode() {
     return Objects.hashCode(AfterSynchronizedProcessingTime.class);
+  }
+
+  private Object readResolve() {
+    return AfterSynchronizedProcessingTime.ofFirstElement();
   }
 }
