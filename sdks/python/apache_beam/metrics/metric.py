@@ -512,7 +512,7 @@ class Lineage:
             label: str,
             truncated_marker: str = '*') -> set[str]:
     if not label in Lineage._METRICS:
-      raise ValueError("Label {} does not exist for Lineage", label)
+      raise ValueError(f"Label {label} does not exist for Lineage")
     response = results.query(
         MetricsFilter().with_namespace(Lineage.LINEAGE_NAMESPACE).with_name(
             label))[MetricResults.BOUNDED_TRIES]

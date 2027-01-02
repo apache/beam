@@ -688,7 +688,7 @@ class RecordingManager:
           _LOGGER.error(
               'Blocking computation failed. State: %s', pipeline_result.state)
           raise RuntimeError(
-              'Blocking computation failed. State: %s', pipeline_result.state)
+              f'Blocking computation failed. State: {pipeline_result.state}')
       finally:
         self._env.unmark_pcollection_computing(pcolls_to_compute)
       return None

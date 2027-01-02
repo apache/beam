@@ -123,4 +123,4 @@ def get_renderer(option: Optional[str] = None) -> type[PipelineGraphRenderer]:
   elif len(renderer) == 1:
     return renderer[0]()
   else:
-    raise ValueError('Found more than one renderer for option: %s', option)
+    raise ValueError(f'Found more than one renderer for option: {option}')

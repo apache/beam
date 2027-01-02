@@ -281,7 +281,7 @@ def generate_protos_first():
         check=True)
     print(out.stdout)
   except subprocess.CalledProcessError as err:
-    raise RuntimeError('Could not generate protos due to error: %s', err.stderr)
+    raise RuntimeError(f'Could not generate protos due to error: {err.stderr}')
 
 
 def copy_tests_from_docs():

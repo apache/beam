@@ -4260,7 +4260,7 @@ class Create(PTransform):
       elif len(non_none_types) == 1 and len(field_types) == 2:
         final_type = typehints.Optional[non_none_types.pop()]
       else:
-        raise TypeError("No types found for field %s", field)
+        raise TypeError(f"No types found for field {field}")
 
       final_fields.append((field, final_type))
 

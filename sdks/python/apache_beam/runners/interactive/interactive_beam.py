@@ -431,8 +431,8 @@ class Clusters:
     cluster_metadata = self.cluster_metadata(cluster_identifier)
     if not cluster_metadata:
       raise ValueError(
-          'Unknown cluster identifier: %s. Cannot create or reuse'
-          'a Dataproc cluster.')
+          f'Unknown cluster identifier: {cluster_identifier}. Cannot create or '
+          'reuse a Dataproc cluster.')
     if not cluster_metadata.region:
       _LOGGER.info(
           'No region information was detected, defaulting Dataproc cluster '
@@ -593,8 +593,8 @@ class Clusters:
       else:
         raise TypeError(
             'A cluster_identifier should be Optional[Union[str, '
-            'beam.Pipeline, ClusterMetadata], instead %s was given.',
-            type(cluster_identifier))
+            'beam.Pipeline, ClusterMetadata]], instead '
+            f'{type(cluster_identifier)} was given.')
     return meta
 
   def _cleanup(self, dcm: DataprocClusterManager) -> None:

@@ -714,9 +714,7 @@ class InteractiveEnvironment(object):
       if chain.user_pipeline and chain.user_pipeline is not pipeline:
         raise ValueError(
             'The beam_sql magic tries to query PCollections from multiple '
-            'pipelines: %s and %s',
-            chain.user_pipeline,
-            pipeline)
+            f'pipelines: {chain.user_pipeline} and {pipeline}')
       chain.user_pipeline = pipeline
     return chain
 

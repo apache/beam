@@ -735,7 +735,7 @@ class _PubSubReadEvaluator(_TransformEvaluator):
         try:
           timestamp = Timestamp.from_utc_datetime(message.publish_time)
         except ValueError as e:
-          raise ValueError('Bad timestamp value for message %s: %s', message, e)
+          raise ValueError(f'Bad timestamp value for message {message}: {e}')
 
       return timestamp, parsed_message
 

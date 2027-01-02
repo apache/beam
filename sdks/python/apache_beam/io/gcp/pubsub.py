@@ -95,7 +95,7 @@ class PubsubMessage(object):
       ordering_key=""):
     if data is None and not attributes:
       raise ValueError(
-          'Either data (%r) or attributes (%r) must be set.', data, attributes)
+          f'Either data ({data!r}) or attributes ({attributes!r}) must be set.')
     self.data = data
     self.attributes = attributes
     self.message_id = message_id

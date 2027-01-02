@@ -137,8 +137,7 @@ class HadoopFileSystem(FileSystem):
     if hdfs_user is None:
       raise ValueError('hdfs_user is not set')
     if not isinstance(self._full_urls, bool):
-      raise ValueError(
-          'hdfs_full_urls should be bool, got: %s', self._full_urls)
+      raise ValueError(f'hdfs_full_urls should be bool, got: {self._full_urls}')
     self._hdfs_client = hdfs.InsecureClient(
         'http://%s:%s' % (hdfs_host, str(hdfs_port)), user=hdfs_user)
 

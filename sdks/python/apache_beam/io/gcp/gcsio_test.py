@@ -329,6 +329,11 @@ class TestGCSIO(unittest.TestCase):
     self.gcs = gcsio.GcsIO(self.client)
     self.client.create_bucket("gcsio-test")
 
+  def test_size_of_missing_file(self):
+    path = 'gs://gcsio-test/missing_file'
+    with self.assertRaisesRegex(NotFound, 'Object %s not found' % path):
+      self.gcs.size(path)
+
   def test_read_bucket_metric(self):
     sampler = statesampler.StateSampler('', counters.CounterFactory())
     statesampler.set_current_tracker(sampler)

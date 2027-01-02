@@ -793,8 +793,7 @@ class CreateInferOutputSchemaTest(unittest.TestCase):
                                                 ]))
 
   def test_none_type_for_field_raises_error(self):
-    with self.assertRaisesRegex(TypeError,
-                                "('No types found for field %s', 'a')"):
+    with self.assertRaisesRegex(TypeError, 'No types found for field a'):
       beam.Create([beam.Row(a=None), beam.Row(a=None)]).infer_output_type(None)
 
 
