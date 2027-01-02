@@ -424,6 +424,15 @@ class TestQdrantWriteFnBatching(unittest.TestCase):
     self.assertEqual(len(second), 1)
 
 
+class _FakeRpcError(grpc.RpcError):
+  def __init__(self, code):
+    super().__init__()
+    self._code = code
+
+  def code(self):
+    return self._code
+
+
 @unittest.skipIf(not QDRANT_AVAILABLE, "qdrant dependencies not installed.")
 class TestQdrantWriteFnRetries(unittest.TestCase):
   def setUp(self):
@@ -465,6 +474,63 @@ class TestQdrantWriteFnRetries(unittest.TestCase):
   def test_retry_on_grpc_error(self):
     self.fn._client.upsert.side_effect = [
         grpc.RpcError("error"),
+        None,
+    ]
+    with mock.patch("time.sleep") as mock_sleep:
+      self.fn._flush()
+    self.assertEqual(self.fn._client.upsert.call_count, 2)
+    mock_sleep.assert_called_once_with(2)
+
+  def test_no_retry_on_client_error(self):
+    for status_code in (400, 404):
+      with self.subTest(status_code=status_code):
+        self.setUp()
+        self.fn._client.upsert.side_effect = [
+            UnexpectedResponse(status_code, "error", b"", None),
+            None,
+        ]
+        with mock.patch("time.sleep") as mock_sleep:
+          with self.assertRaises(UnexpectedResponse):
+            self.fn._flush()
+        self.assertEqual(self.fn._client.upsert.call_count, 1)
+        mock_sleep.assert_not_called()
+
+  def test_retry_on_server_error_and_request_timeout(self):
+    for status_code in (None, 408, 500, 503):
+      with self.subTest(status_code=status_code):
+        self.setUp()
+        self.fn._client.upsert.side_effect = [
+            UnexpectedResponse(status_code, "error", b"", None),
+            None,
+        ]
+        with mock.patch("time.sleep") as mock_sleep:
+          self.fn._flush()
+        self.assertEqual(self.fn._client.upsert.call_count, 2)
+        mock_sleep.assert_called_once_with(2)
+
+  def test_no_retry_on_non_retryable_grpc_error(self):
+    for code in (
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.ALREADY_EXISTS,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.UNAUTHENTICATED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.UNIMPLEMENTED,
+    ):
+      with self.subTest(code=code):
+        self.setUp()
+        self.fn._client.upsert.side_effect = [_FakeRpcError(code), None]
+        with mock.patch("time.sleep") as mock_sleep:
+          with self.assertRaises(grpc.RpcError):
+            self.fn._flush()
+        self.assertEqual(self.fn._client.upsert.call_count, 1)
+        mock_sleep.assert_not_called()
+
+  def test_retry_on_retryable_grpc_error(self):
+    self.fn._client.upsert.side_effect = [
+        _FakeRpcError(grpc.StatusCode.UNAVAILABLE),
         None,
     ]
     with mock.patch("time.sleep") as mock_sleep:

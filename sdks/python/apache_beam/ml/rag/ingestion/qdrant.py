@@ -41,6 +41,33 @@ from apache_beam.ml.rag.types import EmbeddableItem
 DEFAULT_WRITE_BATCH_SIZE = 1000
 DEFAULT_MAX_BATCH_BYTE_SIZE = 4 << 20
 
+# gRPC errors that fail the same way on every attempt, so retrying them only
+# delays the failure.
+_NON_RETRYABLE_GRPC_CODES = frozenset([
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.NOT_FOUND,
+    grpc.StatusCode.ALREADY_EXISTS,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNAUTHENTICATED,
+    grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.OUT_OF_RANGE,
+    grpc.StatusCode.UNIMPLEMENTED,
+])
+
+
+def _is_retryable_write_error(error: Exception) -> bool:
+  """Returns False for client errors, such as a bad request or a missing
+  collection, which fail again if the same batch is sent again."""
+  if isinstance(error, UnexpectedResponse):
+    status_code = error.status_code
+    is_client_error = status_code is not None and 400 <= status_code < 500
+    return not is_client_error or status_code in (408, 429)
+  if isinstance(error, grpc.RpcError):
+    # A bare RpcError carries no status code, so it is retried as before.
+    code = getattr(error, 'code', None)
+    return not callable(code) or code() not in _NON_RETRYABLE_GRPC_CODES
+  return True
+
 
 @dataclass
 class QdrantConnectionParameters:
@@ -328,7 +355,7 @@ class _QdrantWriteFn(beam.DoFn):
         continue
       except (UnexpectedResponse, ResponseHandlingException,
               grpc.RpcError) as e:
-        if attempt > max_retries:
+        if attempt > max_retries or not _is_retryable_write_error(e):
           raise
         time.sleep(2**attempt)
         attempt += 1
