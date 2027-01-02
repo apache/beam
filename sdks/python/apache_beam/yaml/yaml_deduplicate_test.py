@@ -287,10 +287,6 @@ class YamlDeduplicateTest(unittest.TestCase):
     rows = [AnyKeyRow(k) for k in ([1, 2], (1, 2), (1, 2))]
     self._assert_kept(rows, AnyKeyRow, 'key', rows[:2])
 
-  def test_row_and_mapping_in_untyped_key(self):
-    rows = [AnyKeyRow(k) for k in (beam.Row(a=1), {'a': 1})]
-    self._assert_kept(rows, AnyKeyRow, 'key', rows[:1])
-
   def test_key_type_is_registered_once(self):
     with mock.patch.object(yaml_provider,
                            '_KeyByEncodedFields',
@@ -307,9 +303,11 @@ class YamlDeduplicateTest(unittest.TestCase):
   def test_unusual_rows_in_untyped_key(self):
     dataclass_keys = [beam.Row(a=1), DataclassRow(1), FrozenDataclassRow(1)]
     asdict_keys = [beam.Row(_asdict=1), beam.Row(_asdict=1)]
+    mapping_keys = [beam.Row(a=1), {'a': 1}]
     for keys, expected in ((dataclass_keys, {'a': 1}),
-                           (asdict_keys, {'_asdict': 1})):
-      with self.subTest(expected=expected):
+                           (asdict_keys, {'_asdict': 1}),
+                           (mapping_keys, {'a': 1})):
+      with self.subTest(keys=keys):
         rows = [AnyKeyRow(k) for k in keys]
         with beam.Pipeline(options=_options()) as p:
           result = (
