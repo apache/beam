@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.transformservice;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.io.Resources;
@@ -25,6 +26,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.apache.beam.model.expansion.v1.ExpansionApi.DiscoverSchemaTransformRequest;
 import org.apache.beam.model.expansion.v1.ExpansionApi.DiscoverSchemaTransformResponse;
@@ -37,6 +39,7 @@ import org.apache.beam.model.pipeline.v1.RunnerApi.FunctionSpec;
 import org.apache.beam.model.pipeline.v1.RunnerApi.PTransform;
 import org.apache.beam.sdk.util.construction.ExpansionServiceClient;
 import org.apache.beam.sdk.util.construction.ExpansionServiceClientFactory;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.junit.Before;
 import org.junit.Test;
@@ -141,6 +144,29 @@ public class ExpansionServiceTest {
     // Error response should contain errors from both expansion services.
     assertTrue(expansionResponseCapture.getValue().getError().contains("expansion error 1"));
     assertTrue(expansionResponseCapture.getValue().getError().contains("expansion error 2"));
+  }
+
+  @Test
+  public void testExpandWithoutEndpointsDoesNotPrintPayload() {
+    ExpansionService service = new ExpansionService(Collections.emptyList(), clientFactory);
+    ExpansionRequest request =
+        ExpansionRequest.newBuilder()
+            .setTransform(
+                PTransform.newBuilder()
+                    .setSpec(
+                        FunctionSpec.newBuilder()
+                            .setUrn("dummy_urn_1")
+                            .setPayload(ByteString.copyFromUtf8("secret-value"))))
+            .build();
+    StreamObserver<ExpansionResponse> responseObserver = Mockito.mock(StreamObserver.class);
+    service.expand(request, responseObserver);
+
+    ArgumentCaptor<ExpansionResponse> expansionResponseCapture =
+        ArgumentCaptor.forClass(ExpansionResponse.class);
+    Mockito.verify(responseObserver).onNext(expansionResponseCapture.capture());
+    String error = expansionResponseCapture.getValue().getError();
+    assertTrue(error.contains("dummy_urn_1"));
+    assertFalse(error.contains("secret-value"));
   }
 
   @Test

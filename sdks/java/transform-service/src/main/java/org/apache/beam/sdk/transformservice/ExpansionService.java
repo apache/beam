@@ -202,7 +202,9 @@ public class ExpansionService extends ExpansionServiceGrpc.ExpansionServiceImplB
     } else if (lastException != null) {
       throw new RuntimeException("Expansion request to transform service failed.", lastException);
     } else {
-      throw new RuntimeException("Could not process the expansion request: " + request);
+      throw new RuntimeException(
+          "Could not process the expansion request for URN: "
+              + request.getTransform().getSpec().getUrn());
     }
   }
 

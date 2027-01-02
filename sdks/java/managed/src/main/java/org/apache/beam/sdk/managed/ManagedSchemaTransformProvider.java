@@ -181,9 +181,9 @@ public class ManagedSchemaTransformProvider
     @Override
     public PCollectionRowTuple expand(PCollectionRowTuple input) {
       LOG.debug(
-          "Building transform \"{}\" with configuration: {}",
+          "Building transform \"{}\" with configuration fields: {}",
           underlyingTransformProvider.identifier(),
-          underlyingRowConfig);
+          underlyingRowConfig.getSchema().getFieldNames());
 
       return input.apply(underlyingTransformProvider.from(underlyingRowConfig));
     }

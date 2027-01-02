@@ -36,6 +36,8 @@ dependencies {
     implementation library.java.snake_yaml
     permitUnusedDeclared library.java.snake_yaml
 
+    testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
     testImplementation library.java.junit
+    testRuntimeOnly library.java.slf4j_jdk14
     testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
 }

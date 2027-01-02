@@ -35,8 +35,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.managed.testing.TestSchemaTransformProvider;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
+import org.apache.beam.sdk.testing.ExpectedLogs;
+import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionRowTuple;
 import org.apache.beam.sdk.values.Row;
 import org.junit.Rule;
 import org.junit.Test;
@@ -49,6 +55,10 @@ import org.junit.runners.JUnit4;
 public class ManagedSchemaTransformProviderTest {
   @Rule public transient ExpectedException thrown = ExpectedException.none();
   @Rule public transient TemporaryFolder tempFolder = new TemporaryFolder();
+
+  @Rule
+  public transient ExpectedLogs expectedLogs =
+      ExpectedLogs.none(ManagedSchemaTransformProvider.class);
 
   private static final List<String> MANAGED_JDBC_IDENTIFIERS =
       Arrays.asList(
@@ -150,6 +160,23 @@ public class ManagedSchemaTransformProviderTest {
             .build();
 
     new ManagedSchemaTransformProvider(null).from(config);
+  }
+
+  @Test
+  public void testExpandDoesNotLogConfigurationValues() {
+    ManagedConfig config =
+        ManagedConfig.builder()
+            .setTransformIdentifier(TestSchemaTransformProvider.IDENTIFIER)
+            .setConfig("extra_string: secret-value\nextra_integer: 123")
+            .build();
+
+    SchemaTransform transform = new ManagedSchemaTransformProvider(null).from(config);
+    PCollection<Row> input =
+        Pipeline.create().apply(Create.empty(Schema.builder().addStringField("str").build()));
+    transform.expand(PCollectionRowTuple.of("input", input));
+
+    expectedLogs.verifyDebug("extra_string");
+    expectedLogs.verifyNotLogged("secret-value");
   }
 
   @Test

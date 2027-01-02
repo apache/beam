@@ -474,6 +474,8 @@ final class JavaClassLookupTransformProvider<InputT extends PInput, OutputT exte
           "Expected to find a single mapping constructor method but found "
               + mappingConstructorMethods.size()
               + " for "
+              + payload.getClassName()
+              + "#"
               + payload.getConstructorMethod());
     }
     return mappingConstructorMethods.get(0);

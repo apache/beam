@@ -596,8 +596,9 @@ public class PTransformTranslation {
       if (underlyingIdentifier == null) {
         throw new IllegalStateException(
             String.format(
-                "Encountered a Managed Transform that has an empty \"transform_identifier\": %n%s",
-                configRow));
+                "Encountered a Managed Transform that has an empty \"transform_identifier\"."
+                    + " Configuration fields: %s",
+                configRow.getSchema().getFieldNames()));
       }
       transformBuilder.putAnnotations(
           BeamUrns.getConstant(Annotations.Enum.MANAGED_UNDERLYING_TRANSFORM_URN_KEY),
