@@ -53,6 +53,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
@@ -85,10 +86,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <pre>{@code
  * Variant v = Variant.parseJson("{\"event\": \"login\", \"device\": {\"os\": \"ios\"}}");
- * v.get("$.device.os").getString();                           // "ios"
- * String os = v.get("$.device.os", Schema.FieldType.STRING);  // "ios"
- * Long n = v.tryGet("$.device.os", Schema.FieldType.INT64);   // null: not a number
- * v.toJson();                                                 // {"device":{"os":"ios"},"event":"login"}
+ * v.get("$.device.os").getString();                          // "ios"
+ * String os = v.get("$.device.os", Schema.FieldType.STRING); // "ios"
+ * Long n = v.tryGet("$.device.os", Schema.FieldType.INT64);  // null: not a number
+ * v.toJson(); // {"device":{"os":"ios"},"event":"login"}
  * }</pre>
  *
  * <h3>Equality</h3>
@@ -884,7 +885,7 @@ public final class Variant implements Serializable {
       case INT64:
         return exactInteger().longValueExact();
       case FLOAT:
-        return getType() == VariantType.FLOAT ? getFloat() : (float) numericAsDouble();
+        return numericAsFloat();
       case DOUBLE:
         return numericAsDouble();
       case DECIMAL:
@@ -914,10 +915,24 @@ public final class Variant implements Serializable {
     } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
       return getTime();
     } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
-      return getTimestampNtz();
-    } else if (Timestamp.IDENTIFIER.equals(identifier)
-        || MicrosInstant.IDENTIFIER.equals(identifier)
-        || NanosInstant.IDENTIFIER.equals(identifier)) {
+      LocalDateTime dt = getTimestampNtz();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof DateTime) {
+        ((DateTime) logicalType).toBaseType(dt);
+      }
+      return dt;
+    } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+      Instant ts = getTimestamp();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof Timestamp) {
+        ((Timestamp) logicalType).toBaseType(ts);
+      }
+      return ts;
+    } else if (MicrosInstant.IDENTIFIER.equals(identifier)) {
+      Instant ts = getTimestamp();
+      Timestamp.MICROS.toBaseType(ts);
+      return ts;
+    } else if (NanosInstant.IDENTIFIER.equals(identifier)) {
       return getTimestamp();
     } else if (SqlTypes.UUID.getIdentifier().equals(identifier)) {
       return getUuid();
@@ -940,7 +955,14 @@ public final class Variant implements Serializable {
 
   private BigDecimal numericAsDecimal() {
     VariantType type = getType();
-    if (type == VariantType.FLOAT || type == VariantType.DOUBLE) {
+    if (type == VariantType.FLOAT) {
+      float f = getFloat();
+      if (!Float.isFinite(f)) {
+        throw new ArithmeticException("Cannot convert non-finite floating-point value to DECIMAL");
+      }
+      return new BigDecimal(Float.toString(f));
+    }
+    if (type == VariantType.DOUBLE) {
       double d = getDouble();
       if (!Double.isFinite(d)) {
         throw new ArithmeticException("Cannot convert non-finite floating-point value to DECIMAL");
@@ -948,6 +970,17 @@ public final class Variant implements Serializable {
       return BigDecimal.valueOf(d);
     }
     return getDecimal();
+  }
+
+  private float numericAsFloat() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT) {
+      return getFloat();
+    }
+    if (type == VariantType.DOUBLE) {
+      return (float) getDouble();
+    }
+    return getDecimal().floatValue();
   }
 
   private double numericAsDouble() {

@@ -33,11 +33,14 @@ import java.time.LocalTime;
 import java.util.UUID;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
 import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
 import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
 import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
+import org.apache.beam.sdk.schemas.logicaltypes.VariableString;
+import org.apache.beam.sdk.values.Row;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -49,6 +52,13 @@ public class VariantTypedGetTest {
 
   private static Variant vector(String name) {
     return Variant.of(ParquetTestingVectors.metadata(name), ParquetTestingVectors.value(name));
+  }
+
+  private static Variant floatVariant(float value) {
+    ByteBuffer buf = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN);
+    buf.put((byte) VariantEncoding.primitiveHeader(VariantEncoding.PRIMITIVE_FLOAT));
+    buf.putFloat(value);
+    return Variant.of(EMPTY_METADATA, buf.array());
   }
 
   private static Variant doubleVariant(double value) {
@@ -109,14 +119,33 @@ public class VariantTypedGetTest {
     assertNull(v.tryGet("$.dbl", FieldType.INT64));
     assertEquals(Long.valueOf(300), v.tryGet("$.big", FieldType.INT64));
 
-    // Non-finite doubles cannot convert to DECIMAL.
+    // Non-finite floats/doubles cannot convert to DECIMAL, finite floats keep shortest decimal.
     Variant nan = doubleVariant(Double.NaN);
     Variant inf = doubleVariant(Double.POSITIVE_INFINITY);
+    Variant floatNan = floatVariant(Float.NaN);
     assertThrows(IllegalArgumentException.class, () -> nan.get("$", FieldType.DECIMAL));
     assertThrows(IllegalArgumentException.class, () -> inf.get("$", FieldType.DECIMAL));
+    assertThrows(IllegalArgumentException.class, () -> floatNan.get("$", FieldType.DECIMAL));
     assertNull(nan.tryGet("$", FieldType.DECIMAL));
     assertNull(inf.tryGet("$", FieldType.DECIMAL));
+    assertNull(floatNan.tryGet("$", FieldType.DECIMAL));
     assertEquals(Double.POSITIVE_INFINITY, (Double) inf.get("$", FieldType.DOUBLE), 0.0);
+
+    Variant f123 = floatVariant(123.45f);
+    assertEquals(new BigDecimal("123.45"), f123.get("$", FieldType.DECIMAL));
+    assertEquals(
+        new BigDecimal("123.45"),
+        f123.get("$", FieldType.logicalType(FixedPrecisionNumeric.of(5, 2))));
+
+    // Single-rounding DECIMAL and INT64 -> FLOAT.
+    assertEquals(
+        1.0000001f,
+        (Float) Variant.parseJson("1.0000001788139343").get("$", FieldType.FLOAT),
+        0.0f);
+    assertEquals(
+        Math.scalb(1.0f, 54) + Math.scalb(1.0f, 31),
+        (Float) Variant.parseJson("18014401730707455").get("$", FieldType.FLOAT),
+        0.0f);
 
     // Malformed paths still throw even for tryGet.
     assertThrows(IllegalArgumentException.class, () -> v.tryGet("user", FieldType.STRING));
@@ -173,20 +202,78 @@ public class VariantTypedGetTest {
     assertNull(amount.tryGet("$.tooWide", dec5));
 
     assertNull(vector("primitive_date").tryGet("$", FieldType.logicalType(SqlTypes.UUID)));
+
+    // Nanosecond timestamps: accepted by NANOS / unspecified DateTime, rejected by coarser types.
+    Variant tsNanos = vector("primitive_timestamp_nanos");
+    Instant expectedNanos = Instant.parse("2024-11-07T12:33:54.123456789Z");
+    assertEquals(expectedNanos, tsNanos.get("$", FieldType.logicalType(new NanosInstant())));
+    assertEquals(expectedNanos, tsNanos.get("$", FieldType.logicalType(Timestamp.NANOS)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> tsNanos.get("$", FieldType.logicalType(Timestamp.MICROS)));
+    assertNull(tsNanos.tryGet("$", FieldType.logicalType(Timestamp.MICROS)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> tsNanos.get("$", FieldType.logicalType(new MicrosInstant())));
+    assertNull(tsNanos.tryGet("$", FieldType.logicalType(new MicrosInstant())));
+
+    Variant tsNtzNanos = vector("primitive_timestampntz_nanos");
+    LocalDateTime expectedNtzNanos = LocalDateTime.parse("2024-11-07T12:33:54.123456789");
+    assertEquals(expectedNtzNanos, tsNtzNanos.get("$", FieldType.logicalType(SqlTypes.DATETIME)));
+    assertEquals(expectedNtzNanos, tsNtzNanos.get("$", FieldType.logicalType(DateTime.NANOS)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> tsNtzNanos.get("$", FieldType.logicalType(DateTime.MICROS)));
+    assertNull(tsNtzNanos.tryGet("$", FieldType.logicalType(DateTime.MICROS)));
+
+    // Extracted logical type values are accepted by Row.Builder without error.
+    Schema rowSchema =
+        Schema.builder()
+            .addLogicalTypeField("ts_micros", Timestamp.MICROS)
+            .addLogicalTypeField("ts_nanos", Timestamp.NANOS)
+            .addLogicalTypeField("dt_nanos", DateTime.NANOS)
+            .addLogicalTypeField("dec", FixedPrecisionNumeric.of(5, 2))
+            .build();
+    Row built =
+        Row.withSchema(rowSchema)
+            .addValues(
+                vector("primitive_timestamp").get("$", FieldType.logicalType(Timestamp.MICROS)),
+                tsNanos.get("$", FieldType.logicalType(Timestamp.NANOS)),
+                tsNtzNanos.get("$", FieldType.logicalType(DateTime.NANOS)),
+                amount.get("$.ok", dec5))
+            .build();
+    assertEquals(expectedNanos, built.getLogicalTypeValue("ts_nanos", Instant.class));
   }
 
   @Test
-  public void testUnsupportedTargetTypesAndNullArguments() {
+  public void testUnsupportedTargetTypesMalformedAndNullArguments() {
     Variant v = Variant.parseJson("{\"a\": [1, 2]}");
     FieldType arrayType = FieldType.array(FieldType.INT64);
     FieldType mapType = FieldType.map(FieldType.STRING, FieldType.INT64);
     FieldType rowType = FieldType.row(Schema.builder().addInt64Field("x").build());
+    FieldType unsupportedLogical = FieldType.logicalType(VariableString.of(10));
 
     assertThrows(UnsupportedOperationException.class, () -> v.get("$.a", arrayType));
     assertThrows(UnsupportedOperationException.class, () -> v.tryGet("$.a", arrayType));
     assertThrows(UnsupportedOperationException.class, () -> v.get("$.missing", mapType));
     assertThrows(UnsupportedOperationException.class, () -> v.tryGet("$.missing", rowType));
+    assertThrows(UnsupportedOperationException.class, () -> v.get("$.a", unsupportedLogical));
+    assertThrows(UnsupportedOperationException.class, () -> v.tryGet("$.a", unsupportedLogical));
+    assertThrows(NullPointerException.class, () -> v.get(null, FieldType.INT64));
+    assertThrows(NullPointerException.class, () -> v.tryGet(null, FieldType.INT64));
     assertThrows(NullPointerException.class, () -> v.get("$", null));
     assertThrows(NullPointerException.class, () -> v.tryGet("$", null));
+
+    // Corrupt Variant bytes must throw MalformedVariantException even for tryGet.
+    ByteBuffer badTime = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN);
+    badTime.put((byte) VariantEncoding.primitiveHeader(VariantEncoding.PRIMITIVE_TIME));
+    badTime.putLong(-1L);
+    Variant corrupt = Variant.of(EMPTY_METADATA, badTime.array());
+    assertThrows(
+        MalformedVariantException.class,
+        () -> corrupt.get("$", FieldType.logicalType(SqlTypes.TIME)));
+    assertThrows(
+        MalformedVariantException.class,
+        () -> corrupt.tryGet("$", FieldType.logicalType(SqlTypes.TIME)));
   }
 }
