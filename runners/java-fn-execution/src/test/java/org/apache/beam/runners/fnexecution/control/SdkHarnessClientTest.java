@@ -33,6 +33,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -68,6 +69,7 @@ import org.apache.beam.runners.fnexecution.EmbeddedSdkHarness;
 import org.apache.beam.runners.fnexecution.control.SdkHarnessClient.BundleProcessor;
 import org.apache.beam.runners.fnexecution.control.SdkHarnessClient.BundleProcessor.ActiveBundle;
 import org.apache.beam.runners.fnexecution.data.FnDataService;
+import org.apache.beam.runners.fnexecution.data.GrpcDataService;
 import org.apache.beam.runners.fnexecution.data.RemoteInputDestination;
 import org.apache.beam.runners.fnexecution.state.StateDelegator;
 import org.apache.beam.runners.fnexecution.state.StateRequestHandler;
@@ -81,6 +83,8 @@ import org.apache.beam.sdk.fn.data.CloseableFnDataReceiver;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
 import org.apache.beam.sdk.fn.data.RemoteGrpcPortRead;
 import org.apache.beam.sdk.fn.data.RemoteGrpcPortWrite;
+import org.apache.beam.sdk.fn.stream.OutboundObserverFactory;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -94,6 +98,7 @@ import org.apache.beam.sdk.values.WindowedValue;
 import org.apache.beam.sdk.values.WindowedValues;
 import org.apache.beam.sdk.values.WindowedValues.FullWindowedValueCoder;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
+import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -682,6 +687,87 @@ public class SdkHarnessClientTest {
           Exception.class,
           () -> outputReceiverCaptor.getValue().accept(Elements.getDefaultInstance()));
     }
+  }
+
+  @Test
+  public void testBundleFailureBeforeDataStreamConnectsIsReported() throws Exception {
+    RuntimeException testException = new RuntimeException("test error in start bundle");
+    CompletableFuture<InstructionResponse> processBundleResponseFuture = new CompletableFuture<>();
+    when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
+        .thenReturn(processBundleResponseFuture);
+
+    ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+    // No SDK harness ever connects to this data service.
+    try (GrpcDataService unconnectedDataService = spy(createDataService())) {
+      BundleProcessor processor = createProcessor(unconnectedDataService);
+      Future<?> bundleFailure =
+          executor.schedule(
+              () -> processBundleResponseFuture.completeExceptionally(testException),
+              100,
+              TimeUnit.MILLISECONDS);
+
+      RuntimeException thrownException =
+          assertThrows(RuntimeException.class, () -> newBundle(processor));
+      assertSame(testException, thrownException.getCause());
+      bundleFailure.get();
+
+      verify(unconnectedDataService).registerReceiver(any(), outputReceiverCaptor.capture());
+      assertThrows(
+          "Inbound observer closed.",
+          Exception.class,
+          () -> outputReceiverCaptor.getValue().accept(Elements.getDefaultInstance()));
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testNewBundleWaitsForDataStreamThatConnectsLate() throws Exception {
+    when(fnApiControlClient.handle(any(BeamFnApi.InstructionRequest.class)))
+        .thenReturn(new CompletableFuture<>());
+
+    ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+    try (GrpcDataService lateDataService = createDataService()) {
+      BundleProcessor processor = createProcessor(lateDataService);
+      Future<?> connection =
+          executor.schedule(
+              () -> lateDataService.data(mock(CallStreamObserver.class)),
+              100,
+              TimeUnit.MILLISECONDS);
+
+      assertEquals(
+          Collections.singleton(SDK_GRPC_READ_TRANSFORM),
+          newBundle(processor).getInputReceivers().keySet());
+      connection.get();
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static GrpcDataService createDataService() {
+    return GrpcDataService.create(
+        PipelineOptionsFactory.create(),
+        Executors.newCachedThreadPool(),
+        OutboundObserverFactory.serverDirect());
+  }
+
+  private BundleProcessor createProcessor(FnDataService fnDataService) {
+    return SdkHarnessClient.usingFnApiClient(fnApiControlClient, fnDataService)
+        .getProcessor(
+            descriptor,
+            Collections.singletonList(
+                RemoteInputDestination.of(
+                    (FullWindowedValueCoder)
+                        FullWindowedValueCoder.of(StringUtf8Coder.of(), Coder.INSTANCE),
+                    SDK_GRPC_READ_TRANSFORM)));
+  }
+
+  private static ActiveBundle newBundle(BundleProcessor processor) {
+    return processor.newBundle(
+        ImmutableMap.of(
+            SDK_GRPC_WRITE_TRANSFORM,
+            RemoteOutputReceiver.of(ByteArrayCoder.of(), mock(FnDataReceiver.class))),
+        BundleProgressHandler.ignored());
   }
 
   @Test

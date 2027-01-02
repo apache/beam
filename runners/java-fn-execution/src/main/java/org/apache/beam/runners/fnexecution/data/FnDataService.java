@@ -17,6 +17,7 @@
  */
 package org.apache.beam.runners.fnexecution.data;
 
+import java.util.concurrent.CompletionStage;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.sdk.fn.data.BeamFnDataOutboundAggregator;
 import org.apache.beam.sdk.fn.data.CloseableFnDataReceiver;
@@ -52,6 +53,15 @@ public interface FnDataService {
    * to the {@link FnDataService} during a future {@link FnDataReceiver#accept} invocation.
    */
   void unregisterReceiver(String instructionId);
+
+  /**
+   * Blocks until a client is connected to this service.
+   *
+   * <p>A bundle that fails early, for example in {@code @Setup}, may never connect. If {@code
+   * bundleResponse} fails before a client connects, this method throws that failure instead of
+   * waiting any longer.
+   */
+  void awaitClient(CompletionStage<?> bundleResponse);
 
   /**
    * Creates a {@link BeamFnDataOutboundAggregator} for buffering and sending outbound data and

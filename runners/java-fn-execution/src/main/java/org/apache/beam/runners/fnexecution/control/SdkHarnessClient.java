@@ -295,6 +295,19 @@ public class SdkHarnessClient implements AutoCloseable {
         fnApiDataService.registerReceiver(bundleId, beamFnDataInboundObserver.get());
       }
 
+      try {
+        fnApiDataService.awaitClient(genericResponse);
+      } catch (RuntimeException e) {
+        try {
+          if (beamFnDataInboundObserver.isPresent()) {
+            beamFnDataInboundObserver.get().close();
+          }
+        } catch (Exception closeException) {
+          e.addSuppressed(closeException);
+        }
+        throw e;
+      }
+
       ImmutableMap.Builder<LogicalEndpoint, FnDataReceiver<?>> receiverBuilder =
           ImmutableMap.builder();
       BeamFnDataOutboundAggregator beamFnDataOutboundAggregator =

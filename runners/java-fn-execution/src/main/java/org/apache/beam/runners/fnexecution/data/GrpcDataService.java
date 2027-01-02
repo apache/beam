@@ -17,8 +17,11 @@
  */
 package org.apache.beam.runners.fnexecution.data;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.SettableFuture;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -170,6 +173,32 @@ public class GrpcDataService extends BeamFnDataGrpc.BeamFnDataImplBase
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RuntimeException(e);
+    } catch (ExecutionException e) {
+      throw new RuntimeException(e.getCause());
+    }
+  }
+
+  @Override
+  public void awaitClient(CompletionStage<?> bundleResponse) {
+    if (connectedClient.isDone()) {
+      return;
+    }
+    CompletableFuture<Void> connectedOrFailed = new CompletableFuture<>();
+    connectedClient.addListener(
+        () -> connectedOrFailed.complete(null), MoreExecutors.directExecutor());
+    bundleResponse.whenComplete(
+        (response, failure) -> {
+          if (failure != null) {
+            connectedOrFailed.completeExceptionally(failure);
+          }
+        });
+    try {
+      connectedOrFailed.get(3, TimeUnit.MINUTES);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException(e);
+    } catch (TimeoutException e) {
+      throw new RuntimeException("No client connected within timeout", e);
     } catch (ExecutionException e) {
       throw new RuntimeException(e.getCause());
     }
