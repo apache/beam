@@ -142,6 +142,38 @@ class SlidingStdevTest(unittest.TestCase):
       t.push(v)
     self.assertEqual(t.get(), 0.0)
 
+  def test_recovery_after_spike(self):
+    simple = SimpleSlidingStdevTracker(2)
+    incremental = IncSlidingStdevTracker(2)
+    # Push the next value without reading the intermediate zero variance.
+    for value in [0.1, 20.1, 0.1, 0.1, 0.1 + 1e-7]:
+      simple.push(value)
+      incremental.push(value)
+    self.assertTrue(math.isclose(incremental.get(), simple.get(), rel_tol=1e-6))
+
+  @parameterized.expand([
+      (IncSlidingStdevTracker, (2, )),
+      (IncLandmarkStdevTracker, ()),
+  ])
+  def test_overflow_and_infinite_input(self, tracker, args):
+    t = tracker(*args)
+    t.push(1e308)
+    t.push(-1e308)
+    self.assertEqual(t.get(), math.inf)
+
+    t = tracker(*args)
+    t.push(1.0)
+    t.push(math.inf)
+    self.assertTrue(math.isnan(t.get()))
+
+  def test_negative_roundoff_in_restored_state(self):
+    t = IncSlidingStdevTracker(2)
+    t.push(1.0)
+    t.push(1.0)
+    # Simulate a checkpoint created before push() corrected roundoff.
+    t._m2 = -1e-14
+    self.assertEqual(t.get(), 0.0)
+
   def test_accuracy_fuzz(self):
     seed = int(time.time())
     rng = random.Random(seed)
