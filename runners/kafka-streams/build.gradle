@@ -122,20 +122,6 @@ tasks.register("brokerIntegrationTest", Test) {
   timeout = Duration.ofMinutes(15)
 }
 
-// Known-failing @ValidatesRunner tests, excluded until the feature they need lands.
-def sickbayTests = [
-  // A DoFn whose @StartBundle throws never gets to report its error: SdkHarnessClient.newBundle
-  // sends the ProcessBundleRequest and then blocks in GrpcDataService.createOutboundAggregator
-  // waiting for the SDK harness to open its data stream, which a bundle that failed during setup
-  // never does — so the run blocks for the data service's three-minute timeout instead of
-  // surfacing the user's exception. This is shared java-fn-execution behaviour rather than
-  // anything specific to this runner; the Flink runner sickbays all of LifecycleTests and the
-  // Prism runner sickbays each of its three error tests. The @ProcessElement and @FinishBundle
-  // variants do pass here, because by then the data stream is established.
-  // Tracked by https://github.com/apache/beam/issues/39452.
-  'org.apache.beam.sdk.transforms.ParDoTest$LifecycleTests.testParDoWithErrorInStartBatch',
-]
-
 tasks.register("validatesRunner", Test) {
   group = "Verification"
   description = "Runs the subset of Beam's ValidatesRunner suite the Kafka Streams runner supports."
@@ -191,9 +177,6 @@ tasks.register("validatesRunner", Test) {
     includeTestsMatching 'org.apache.beam.sdk.transforms.GroupByKeyTest*'
     includeTestsMatching 'org.apache.beam.sdk.transforms.ParDoTest*'
     includeTestsMatching 'org.apache.beam.sdk.transforms.CombineTest*'
-    for (String test : sickbayTests) {
-      excludeTestsMatching test
-    }
     failOnNoMatchingTests = false
   }
 }

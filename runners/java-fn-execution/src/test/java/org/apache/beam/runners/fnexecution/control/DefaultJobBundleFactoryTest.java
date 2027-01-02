@@ -20,6 +20,8 @@ package org.apache.beam.runners.fnexecution.control;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -34,6 +36,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -496,6 +499,103 @@ public class DefaultJobBundleFactoryTest {
       b1.close();
 
       executor.shutdown();
+    }
+  }
+
+  @Test
+  public void loadBalancingReusesWorkerAfterBundleFailsToStart() throws Exception {
+    RuntimeException testException = new RuntimeException("bundle failed to start");
+    when(serverInfo.getDataServer().getService().createOutboundAggregator(any(), anyBoolean()))
+        .thenThrow(testException)
+        .thenReturn(mock(BeamFnDataOutboundAggregator.class));
+
+    try (DefaultJobBundleFactory bundleFactory = createLoadBalancingJobBundleFactory(1)) {
+      StageBundleFactory sbf = bundleFactory.forStage(getExecutableStage(environment));
+      assertSame(testException, assertThrows(RuntimeException.class, () -> getBundle(sbf)));
+
+      getBundleWithTimeout(sbf).close();
+      verify(envFactory, Mockito.times(1)).createEnvironment(eq(environment), any());
+    }
+  }
+
+  @Test
+  public void loadBalancingReusesWorkerAfterEnvironmentFailsToStart() throws Exception {
+    RuntimeException testException = new RuntimeException("environment failed to start");
+    when(envFactory.createEnvironment(eq(environment), any()))
+        .thenReturn(remoteEnvironment)
+        .thenThrow(testException)
+        .thenReturn(remoteEnvironment);
+
+    try (DefaultJobBundleFactory bundleFactory = createLoadBalancingJobBundleFactory(2)) {
+      StageBundleFactory sbf = bundleFactory.forStage(getExecutableStage(environment));
+      RemoteBundle b1 = getBundle(sbf);
+      assertSame(
+          testException, assertThrows(RuntimeException.class, () -> getBundle(sbf)).getCause());
+
+      getBundleWithTimeout(sbf).close();
+      b1.close();
+      verify(envFactory, Mockito.times(3)).createEnvironment(eq(environment), any());
+    }
+  }
+
+  @Test
+  public void closesExpiredEnvironmentAfterBundleFailsToStart() throws Exception {
+    RuntimeException testException = new RuntimeException("bundle failed to start");
+    when(serverInfo.getDataServer().getService().createOutboundAggregator(any(), anyBoolean()))
+        .thenThrow(testException)
+        .thenReturn(mock(BeamFnDataOutboundAggregator.class));
+    PortablePipelineOptions portableOptions =
+        PipelineOptionsFactory.as(PortablePipelineOptions.class);
+    portableOptions.setEnvironmentExpirationMillis(1);
+
+    try (DefaultJobBundleFactory bundleFactory =
+        new DefaultJobBundleFactory(
+            JobInfo.create(
+                "testJob", "testJob", "token", PipelineOptionsTranslation.toProto(portableOptions)),
+            envFactoryProviderMap,
+            stageIdGenerator,
+            serverInfo)) {
+      StageBundleFactory sbf = bundleFactory.forStage(getExecutableStage(environment));
+      Thread.sleep(10); // allow environment to expire
+      assertSame(testException, assertThrows(RuntimeException.class, () -> getBundle(sbf)));
+      Thread.sleep(10); // allow environment to expire
+
+      // The open bundle keeps the third environment alive. The first two have to be gone.
+      RemoteBundle bundle = getBundle(sbf);
+      verify(envFactory, Mockito.times(3)).createEnvironment(eq(environment), any());
+      verify(remoteEnvironment, Mockito.timeout(10000).times(2)).close();
+      bundle.close();
+    }
+  }
+
+  private DefaultJobBundleFactory createLoadBalancingJobBundleFactory(int sdkWorkerParallelism) {
+    PortablePipelineOptions portableOptions =
+        PipelineOptionsFactory.as(PortablePipelineOptions.class);
+    portableOptions.setSdkWorkerParallelism(sdkWorkerParallelism);
+    portableOptions.setLoadBalanceBundles(true);
+    return new DefaultJobBundleFactory(
+        JobInfo.create(
+            "testJob", "testJob", "token", PipelineOptionsTranslation.toProto(portableOptions)),
+        envFactoryProviderMap,
+        stageIdGenerator,
+        serverInfo);
+  }
+
+  private static RemoteBundle getBundle(StageBundleFactory stageBundleFactory) throws Exception {
+    StateRequestHandler stateRequestHandler = mock(StateRequestHandler.class);
+    when(stateRequestHandler.getCacheTokens()).thenReturn(Collections.emptyList());
+    return stageBundleFactory.getBundle(
+        mock(OutputReceiverFactory.class), stateRequestHandler, BundleProgressHandler.ignored());
+  }
+
+  /** Fails instead of blocking forever if no worker is available. */
+  private static RemoteBundle getBundleWithTimeout(StageBundleFactory stageBundleFactory)
+      throws Exception {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      return executor.submit(() -> getBundle(stageBundleFactory)).get(10, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
     }
   }
 

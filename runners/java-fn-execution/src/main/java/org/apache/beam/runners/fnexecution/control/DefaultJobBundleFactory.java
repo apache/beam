@@ -486,18 +486,12 @@ public final class DefaultJobBundleFactory implements JobBundleFactory {
         try {
           client = currentCache.cache.getUnchecked(executableStage.getEnvironment());
           client.ref();
+        } catch (Throwable t) {
+          releaseCache(currentCache);
+          throw t;
         } finally {
           currentCache.lock.unlock();
         }
-
-        currentClient = preparedClients.get(client);
-        if (currentClient == null) {
-          // we are using this client for the first time
-          preparedClients.put(client, currentClient = prepare(client, executableStage));
-          // cleanup any expired clients
-          preparedClients.keySet().removeIf(c -> c.bundleRefCount.get() == 0);
-        }
-
       } else {
         currentCache = environmentCaches.get(environmentIndex);
         // Lock because the environment expiration can remove the ref for the client which would
@@ -509,28 +503,44 @@ public final class DefaultJobBundleFactory implements JobBundleFactory {
         } finally {
           currentCache.lock.unlock();
         }
+      }
 
-        if (currentClient.wrappedClient != client) {
+      final RemoteBundle bundle;
+      try {
+        if (loadBalanceBundles) {
+          currentClient = preparedClients.get(client);
+          if (currentClient == null) {
+            // we are using this client for the first time
+            preparedClients.put(client, currentClient = prepare(client, executableStage));
+            // cleanup any expired clients
+            preparedClients.keySet().removeIf(c -> c.bundleRefCount.get() == 0);
+          }
+        } else if (currentClient.wrappedClient != client) {
           // reset after environment expired
           preparedClients.clear();
           currentClient = prepare(client, executableStage);
           preparedClients.put(client, currentClient);
         }
-      }
 
-      if (environmentExpirationMillis > 0) {
-        // Cleanup list of clients which were active during eviction but now do not hold references
-        evictedActiveClients.removeIf(c -> c.bundleRefCount.get() == 0);
-      }
+        if (environmentExpirationMillis > 0) {
+          // Cleanup list of clients which were active during eviction but now do not hold
+          // references
+          evictedActiveClients.removeIf(c -> c.bundleRefCount.get() == 0);
+        }
 
-      final RemoteBundle bundle =
-          currentClient.processor.newBundle(
-              getOutputReceivers(currentClient.processBundleDescriptor, outputReceiverFactory),
-              getTimerReceivers(currentClient.processBundleDescriptor, timerReceiverFactory),
-              stateRequestHandler,
-              progressHandler,
-              finalizationHandler,
-              checkpointHandler);
+        bundle =
+            currentClient.processor.newBundle(
+                getOutputReceivers(currentClient.processBundleDescriptor, outputReceiverFactory),
+                getTimerReceivers(currentClient.processBundleDescriptor, timerReceiverFactory),
+                stateRequestHandler,
+                progressHandler,
+                finalizationHandler,
+                checkpointHandler);
+      } catch (Throwable t) {
+        // There is no bundle to close, so release what closing it would have released.
+        releaseClient(client, currentCache);
+        throw t;
+      }
       return new RemoteBundle() {
         @Override
         public String getId() {
@@ -562,14 +572,22 @@ public final class DefaultJobBundleFactory implements JobBundleFactory {
           try {
             bundle.close();
           } finally {
-            client.unref();
-            if (loadBalanceBundles) {
-              availableCaches.offer(currentCache);
-              availableCachesSemaphore.release();
-            }
+            releaseClient(client, currentCache);
           }
         }
       };
+    }
+
+    private void releaseClient(WrappedSdkHarnessClient client, EnvironmentCacheAndLock cache) {
+      client.unref();
+      if (loadBalanceBundles) {
+        releaseCache(cache);
+      }
+    }
+
+    private void releaseCache(EnvironmentCacheAndLock cache) {
+      availableCaches.offer(cache);
+      availableCachesSemaphore.release();
     }
 
     @Override

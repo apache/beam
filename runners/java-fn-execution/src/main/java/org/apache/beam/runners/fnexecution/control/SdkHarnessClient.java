@@ -268,6 +268,11 @@ public class SdkHarnessClient implements AutoCloseable {
 
       CompletionStage<BeamFnApi.ProcessBundleResponse> specificResponse =
           genericResponse.thenApply(InstructionResponse::getProcessBundle);
+
+      // Wait before registering the receiver, which would hold on to a thread until a client
+      // connects.
+      fnApiDataService.awaitClient(genericResponse);
+
       Optional<BeamFnDataInboundObserver> beamFnDataInboundObserver;
       if (outputReceivers.isEmpty() && timerReceivers.isEmpty()) {
         beamFnDataInboundObserver = Optional.empty();
