@@ -26,8 +26,10 @@ import static org.apache.beam.sdk.schemas.variant.VariantEncoding.checkBounds;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readSigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.readUnsigned;
 import static org.apache.beam.sdk.schemas.variant.VariantEncoding.valueHeader;
+import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
@@ -48,7 +50,16 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import org.apache.beam.sdk.schemas.Schema;
+import org.apache.beam.sdk.schemas.logicaltypes.DateTime;
+import org.apache.beam.sdk.schemas.logicaltypes.FixedPrecisionNumeric;
+import org.apache.beam.sdk.schemas.logicaltypes.MicrosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
+import org.apache.beam.sdk.schemas.logicaltypes.VariantLogicalType;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -75,8 +86,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <pre>{@code
  * Variant v = Variant.parseJson("{\"event\": \"login\", \"device\": {\"os\": \"ios\"}}");
- * v.get("$.device.os").getString(); // "ios"
- * v.toJson();                       // {"device":{"os":"ios"},"event":"login"}
+ * v.get("$.device.os").getString();                          // "ios"
+ * String os = v.get("$.device.os", Schema.FieldType.STRING); // "ios"
+ * Long n = v.tryGet("$.device.os", Schema.FieldType.INT64);  // null: not a number
+ * v.toJson(); // {"device":{"os":"ios"},"event":"login"}
  * }</pre>
  *
  * <h3>Equality</h3>
@@ -758,6 +771,224 @@ public final class Variant implements Serializable {
       current = next;
     }
     return current;
+  }
+
+  private static final Set<String> SUPPORTED_LOGICAL_TYPE_IDENTIFIERS =
+      ImmutableSet.of(
+          VariantLogicalType.IDENTIFIER,
+          SqlTypes.DATE.getIdentifier(),
+          SqlTypes.TIME.getIdentifier(),
+          SqlTypes.DATETIME.getIdentifier(),
+          Timestamp.IDENTIFIER,
+          MicrosInstant.IDENTIFIER,
+          NanosInstant.IDENTIFIER,
+          SqlTypes.UUID.getIdentifier(),
+          FixedPrecisionNumeric.IDENTIFIER);
+
+  /**
+   * Extracts the value at {@code path} and converts it to a Beam schema type.
+   *
+   * <p>Supported target types: {@code BOOLEAN}, {@code BYTE}, {@code INT16}, {@code INT32}, {@code
+   * INT64}, {@code FLOAT}, {@code DOUBLE}, {@code DECIMAL}, {@code STRING}, {@code BYTES}, {@code
+   * DATETIME} (millisecond precision), and the logical types {@link SqlTypes#DATE}, {@link
+   * SqlTypes#TIME}, {@link SqlTypes#DATETIME}, {@link Timestamp}, {@link MicrosInstant}, {@link
+   * NanosInstant}, {@link SqlTypes#UUID}, {@link FixedPrecisionNumeric}, and {@link
+   * SqlTypes#VARIANT}.
+   *
+   * <p>Integer targets accept any exact numeric (integer or decimal) that has no fractional part
+   * and fits in the target range. {@code STRING} accepts any value; non-strings are returned as
+   * JSON text.
+   *
+   * @return the converted value (the logical type's input type for logical types), or {@code null}
+   *     if the path does not exist or holds Variant null.
+   * @throws IllegalArgumentException if the path is malformed or the value cannot be converted to
+   *     {@code type}.
+   * @throws UnsupportedOperationException if {@code type} is not a supported target type.
+   */
+  @SuppressWarnings("TypeParameterUnusedInFormals")
+  public <T> @Nullable T get(String path, Schema.FieldType type) {
+    return getTyped(path, type, true);
+  }
+
+  /**
+   * Like {@link #get(String, Schema.FieldType)}, but returns {@code null} instead of throwing when
+   * the value cannot be converted. A malformed path still throws {@link IllegalArgumentException},
+   * and an unsupported target type still throws {@link UnsupportedOperationException}.
+   */
+  @SuppressWarnings("TypeParameterUnusedInFormals")
+  public <T> @Nullable T tryGet(String path, Schema.FieldType type) {
+    return getTyped(path, type, false);
+  }
+
+  @SuppressWarnings("TypeParameterUnusedInFormals")
+  private <T> @Nullable T getTyped(String path, Schema.FieldType type, boolean throwOnCastFailure) {
+    Objects.requireNonNull(type, "type");
+    validateTargetType(type);
+    Variant value = get(path);
+    if (value == null || value.isVariantNull()) {
+      return null;
+    }
+    try {
+      @SuppressWarnings("unchecked")
+      T result = (T) value.convertTo(type);
+      return result;
+    } catch (MalformedVariantException e) {
+      throw e;
+    } catch (IllegalStateException | ArithmeticException | IllegalArgumentException e) {
+      if (!throwOnCastFailure) {
+        return null;
+      }
+      throw new IllegalArgumentException(
+          String.format("Cannot convert Variant %s at %s to %s", value.getType(), path, type), e);
+    }
+  }
+
+  private static void validateTargetType(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BOOLEAN:
+      case BYTE:
+      case INT16:
+      case INT32:
+      case INT64:
+      case FLOAT:
+      case DOUBLE:
+      case DECIMAL:
+      case STRING:
+      case BYTES:
+      case DATETIME:
+        return;
+      case LOGICAL_TYPE:
+        String identifier = checkArgumentNotNull(type.getLogicalType()).getIdentifier();
+        if (SUPPORTED_LOGICAL_TYPE_IDENTIFIERS.contains(identifier)) {
+          return;
+        }
+        throw new UnsupportedOperationException(
+            "Converting a Variant to " + type + " is not supported");
+      default:
+        throw new UnsupportedOperationException(
+            "Converting a Variant to "
+                + type
+                + " is not supported; extract it as SqlTypes.VARIANT instead");
+    }
+  }
+
+  private Object convertTo(Schema.FieldType type) {
+    switch (type.getTypeName()) {
+      case BOOLEAN:
+        return getBoolean();
+      case BYTE:
+        return exactInteger().byteValueExact();
+      case INT16:
+        return exactInteger().shortValueExact();
+      case INT32:
+        return exactInteger().intValueExact();
+      case INT64:
+        return exactInteger().longValueExact();
+      case FLOAT:
+        return numericAsFloat();
+      case DOUBLE:
+        return numericAsDouble();
+      case DECIMAL:
+        return numericAsDecimal();
+      case STRING:
+        return getType() == VariantType.STRING ? getString() : toJson();
+      case BYTES:
+        return getBinary();
+      case DATETIME:
+        return new org.joda.time.Instant(getTimestamp().toEpochMilli());
+      case LOGICAL_TYPE:
+        return convertToLogicalType(
+            checkArgumentNotNull(type.getLogicalType()).getIdentifier(), type);
+      default:
+        throw new UnsupportedOperationException(
+            "Converting a Variant to "
+                + type
+                + " is not supported; extract it as SqlTypes.VARIANT instead");
+    }
+  }
+
+  private Object convertToLogicalType(String identifier, Schema.FieldType type) {
+    if (VariantLogicalType.IDENTIFIER.equals(identifier)) {
+      return this;
+    } else if (SqlTypes.DATE.getIdentifier().equals(identifier)) {
+      return getDate();
+    } else if (SqlTypes.TIME.getIdentifier().equals(identifier)) {
+      return getTime();
+    } else if (SqlTypes.DATETIME.getIdentifier().equals(identifier)) {
+      LocalDateTime dt = getTimestampNtz();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof DateTime) {
+        ((DateTime) logicalType).toBaseType(dt);
+      }
+      return dt;
+    } else if (Timestamp.IDENTIFIER.equals(identifier)) {
+      Instant ts = getTimestamp();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof Timestamp) {
+        ((Timestamp) logicalType).toBaseType(ts);
+      }
+      return ts;
+    } else if (MicrosInstant.IDENTIFIER.equals(identifier)) {
+      Instant ts = getTimestamp();
+      Timestamp.MICROS.toBaseType(ts);
+      return ts;
+    } else if (NanosInstant.IDENTIFIER.equals(identifier)) {
+      return getTimestamp();
+    } else if (SqlTypes.UUID.getIdentifier().equals(identifier)) {
+      return getUuid();
+    } else if (FixedPrecisionNumeric.IDENTIFIER.equals(identifier)) {
+      BigDecimal decimal = numericAsDecimal();
+      Schema.LogicalType<?, ?> logicalType = checkArgumentNotNull(type.getLogicalType());
+      if (logicalType instanceof FixedPrecisionNumeric) {
+        return ((FixedPrecisionNumeric) logicalType).toInputType(decimal);
+      }
+      return decimal;
+    }
+    throw new UnsupportedOperationException(
+        "Converting a Variant to " + type + " is not supported");
+  }
+
+  /** Any exact numeric (integer or decimal) with no fractional part. */
+  private BigInteger exactInteger() {
+    return getDecimal().toBigIntegerExact();
+  }
+
+  private BigDecimal numericAsDecimal() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT) {
+      float f = getFloat();
+      if (!Float.isFinite(f)) {
+        throw new ArithmeticException("Cannot convert non-finite floating-point value to DECIMAL");
+      }
+      return new BigDecimal(Float.toString(f));
+    }
+    if (type == VariantType.DOUBLE) {
+      double d = getDouble();
+      if (!Double.isFinite(d)) {
+        throw new ArithmeticException("Cannot convert non-finite floating-point value to DECIMAL");
+      }
+      return BigDecimal.valueOf(d);
+    }
+    return getDecimal();
+  }
+
+  private float numericAsFloat() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT) {
+      return getFloat();
+    }
+    if (type == VariantType.DOUBLE) {
+      return (float) getDouble();
+    }
+    return getDecimal().floatValue();
+  }
+
+  private double numericAsDouble() {
+    VariantType type = getType();
+    if (type == VariantType.FLOAT || type == VariantType.DOUBLE) {
+      return getDouble();
+    }
+    return getDecimal().doubleValue();
   }
 
   // ---------------------------------------------------------------------------------------------
