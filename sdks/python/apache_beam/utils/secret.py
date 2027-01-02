@@ -97,6 +97,43 @@ class Secret(abc.ABC):
     """
     pass
 
+  def to_secret_option(self) -> str:
+    """Returns the secret option string that references this secret.
+
+    For example, ``GcpSecret('projects/p/secrets/s/versions/1')`` returns
+    ``'type:GcpSecret;version_name:projects/p/secrets/s/versions/1'``. The
+    string is accepted by :meth:`parse_secret_option`. It only references the
+    secret, and doesn't contain the secret value.
+
+    The Java SDK only resolves secret types with a registered Java
+    ``SecretRegistrar``, currently :class:`GcpSecret` and
+    :class:`GcpHsmGeneratedSecret`, but not :class:`AwsSecret`.
+
+    Raises:
+      NotImplementedError: If this secret can't be referenced by a secret
+        option, e.g. a :class:`RawSecret`.
+      ValueError: If a parameter is missing, not a string, empty, or contains
+        ';' or '}'.
+    """
+    raise NotImplementedError(
+        f'{type(self).__name__} cannot be converted to a secret option.')
+
+  def to_placeholder(self) -> str:
+    """Returns an inline secret placeholder: ``${<secret option>}``.
+
+    The Java SDK resolves placeholders in some string values, e.g. in the
+    ``catalog_properties`` and ``config_properties`` of Managed Iceberg
+    transforms, only when it needs the secret. A placeholder can also be part
+    of a value, e.g. ``f'Bearer {secret.to_placeholder()}'``.
+
+    Raises:
+      NotImplementedError: If this secret can't be referenced by a secret
+        option (see :meth:`to_secret_option`).
+      ValueError: If this secret can't be formatted as a secret option (see
+        :meth:`to_secret_option`).
+    """
+    return '${' + self.to_secret_option() + '}'
+
   @classmethod
   def parse_secret_option(
       cls, secret: str, options: Optional[Any] = None) -> 'Secret':
@@ -310,6 +347,10 @@ class GcpSecret(Secret):
           'Failed to retrieve secret bytes for secret '
           f'{self._version_name} with exception {e}')
 
+  def to_secret_option(self) -> str:
+    return _format_secret_option(
+        'GcpSecret', {'version_name': self._version_name})
+
   def __eq__(self, secret):
     return self._version_name == getattr(secret, '_version_name', None)
 
@@ -463,6 +504,44 @@ class AwsSecret(Secret):
         self._aws_options == other._aws_options and
         self._client_settings == other._client_settings)
 
+  # The only client settings that to_secret_option() writes. They match the
+  # parameters of the planned Java AwsSecret, which doesn't exist yet.
+  _SECRET_OPTION_CLIENT_SETTINGS = frozenset({'region_name', 'endpoint_url'})
+
+  def to_secret_option(self) -> str:
+    """Returns the secret option string that references this secret.
+
+    AWS credentials and settings from pipeline options are not part of the
+    secret option; they are applied where the secret option is parsed.
+
+    Note that the Java SDK can't resolve ``AwsSecret`` secret options or
+    placeholders yet, e.g. in Managed Iceberg transforms.
+
+    Raises:
+      ValueError: If the secret has client settings other than
+        ``region_name`` and ``endpoint_url``.
+    """
+    client_settings = {
+        k: v
+        for k, v in (self._client_settings or {}).items() if v is not None
+    }
+    unsupported = sorted(
+        set(client_settings) - self._SECRET_OPTION_CLIENT_SETTINGS)
+    if unsupported:
+      raise ValueError(
+          f"AwsSecret client setting(s) {', '.join(unsupported)} cannot be "
+          "written in a secret option: only region_name and endpoint_url are "
+          "supported.")
+    params = {'secret_id': self._secret_id}
+    # Unset optional values (None or empty) are left out, as in
+    # get_secret_bytes.
+    if self._version_id is not None and self._version_id != '':
+      params['version_id'] = self._version_id
+    if self._version_stage is not None and self._version_stage != '':
+      params['version_stage'] = self._version_stage
+    params.update(sorted(client_settings.items()))
+    return _format_secret_option('AwsSecret', params)
+
 
 class GcpHsmGeneratedSecret(Secret):
   """A secret manager implementation that generates a secret using a GCP HSM key
@@ -502,6 +581,17 @@ class GcpHsmGeneratedSecret(Secret):
         self._key_ring_id == other._key_ring_id and
         self._key_id == other._key_id and
         getattr(self, '_job_name', None) == getattr(other, '_job_name', None))
+
+  def to_secret_option(self) -> str:
+    return _format_secret_option(
+        'GcpHsmGeneratedSecret',
+        {
+            'project_id': self._project_id,
+            'location_id': self._location_id,
+            'key_ring_id': self._key_ring_id,
+            'key_id': self._key_id,
+            'job_name': self._job_name,
+        })
 
   @classmethod
   def from_dict(cls, spec_dict: dict[str, str]) -> 'GcpHsmGeneratedSecret':
@@ -646,6 +736,38 @@ class GcpHsmGeneratedSecret(Secret):
       return base64.urlsafe_b64encode(dek)
     except Exception as e:
       raise RuntimeError(f'Failed to generate DEK with exception {e}')
+
+
+def _format_secret_option(secret_type: str, params: dict[str, Any]) -> str:
+  """Formats 'type:<secret_type>;<param>:<value>;...'.
+
+  Every value in ``params`` is required; callers leave out unset optional
+  parameters.
+
+  Raises:
+    ValueError: If a value is missing (None), not a string, empty, or contains
+      ';' or '}', which secret options and placeholders cannot hold.
+  """
+  parts = [f'type:{secret_type}']
+  for name, value in params.items():
+    if value is None:
+      raise ValueError(
+          f"{secret_type} parameter '{name}' must be set to write a secret "
+          "option.")
+    if not isinstance(value, str):
+      raise ValueError(
+          f"{secret_type} parameter '{name}' must be a string in a secret "
+          f"option, got {type(value).__name__}.")
+    if not value:
+      raise ValueError(
+          f"{secret_type} parameter '{name}' cannot be empty in a secret "
+          "option.")
+    if ';' in value or '}' in value:
+      raise ValueError(
+          f"{secret_type} parameter '{name}' cannot be written in a secret "
+          f"option because its value contains ';' or '}}': {value!r}")
+    parts.append(f'{name}:{value}')
+  return ';'.join(parts)
 
 
 _SECRET_TYPE_TO_SECRET_MANAGER: dict[str, str] = {
