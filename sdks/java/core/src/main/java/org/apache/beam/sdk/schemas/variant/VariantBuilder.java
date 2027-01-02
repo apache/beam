@@ -83,6 +83,18 @@ final class VariantBuilder {
     }
   }
 
+  /**
+   * Reads the current JSON value from {@code parser} using the same rules as {@link #parseJson}.
+   */
+  static Variant parseCurrentValue(JsonParser parser) throws IOException {
+    JsonToken token = parser.currentToken();
+    if (token == null) {
+      throw new IllegalArgumentException("Parser is not positioned on a JSON value");
+    }
+    SortedSet<String> keys = new TreeSet<>(VariantEncoding::compareKeys);
+    return encode(readJson(parser, token, keys), keys);
+  }
+
   private static @Nullable Object readJson(
       JsonParser parser, JsonToken token, SortedSet<String> keys) throws IOException {
     switch (token) {

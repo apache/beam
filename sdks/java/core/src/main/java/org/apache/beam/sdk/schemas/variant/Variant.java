@@ -782,7 +782,7 @@ public final class Variant implements Serializable {
     return writer.toString();
   }
 
-  private void writeJson(JsonGenerator gen) throws IOException {
+  void writeJson(JsonGenerator gen) throws IOException {
     VariantType type = getType();
     switch (type) {
       case NULL:
