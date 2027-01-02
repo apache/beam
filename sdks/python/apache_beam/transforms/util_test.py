@@ -2782,6 +2782,27 @@ class GroupIntoBatchesTest(unittest.TestCase):
     self.assertEqual(window_timer.set.call_count, 3)
     self.assertEqual(buffering_timer.set.call_count, 3)
 
+  def test_window_timer_set_to_window_max_timestamp(self):
+    # The window's state can be cleared once the watermark passes its maximum
+    # timestamp, so the timer must fire no later than that.
+    dofn = util._pardo_group_into_batches(
+        coders.FastPrimitivesCoder(),
+        batch_size=3,
+        max_buffering_duration_secs=0)
+    window = IntervalWindow(0, 60)
+    count_state = mock.Mock()
+    count_state.read.return_value = 1
+    window_timer = mock.Mock()
+
+    dofn.process(('k', 0),
+                 window=window,
+                 element_state=mock.Mock(),
+                 count_state=count_state,
+                 window_timer=window_timer,
+                 buffering_timer=mock.Mock())
+
+    window_timer.set.assert_called_once_with(window.max_timestamp())
+
 
 class ToStringTest(unittest.TestCase):
   def test_tostring_elements(self):
