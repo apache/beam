@@ -30,6 +30,7 @@ import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.construction.PipelineOptionsTranslation;
 import org.apache.kafka.streams.processor.api.MockProcessorContext;
 import org.apache.kafka.streams.processor.api.Record;
+import org.joda.time.Duration;
 import org.junit.Test;
 
 /**
@@ -65,6 +66,9 @@ public class ExecutableStageProcessorWatermarkTest {
         ImmutableMap.of(),
         // The bundle size bound is irrelevant to the watermark path this test drives.
         1000,
+        // No user state.
+        null,
+        Duration.ZERO,
         new TerminationTracker());
   }
 

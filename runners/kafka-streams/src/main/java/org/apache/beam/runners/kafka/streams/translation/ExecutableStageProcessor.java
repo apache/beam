@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleProgressResponse;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.ProcessBundleResponse;
 import org.apache.beam.model.pipeline.v1.RunnerApi;
+import org.apache.beam.runners.core.StatefulDoFnRunner;
 import org.apache.beam.runners.core.metrics.MetricsContainerImpl;
 import org.apache.beam.runners.fnexecution.control.BundleProgressHandler;
 import org.apache.beam.runners.fnexecution.control.ExecutableStageContext;
@@ -34,7 +35,9 @@ import org.apache.beam.runners.fnexecution.control.RemoteBundle;
 import org.apache.beam.runners.fnexecution.control.StageBundleFactory;
 import org.apache.beam.runners.fnexecution.provisioning.JobInfo;
 import org.apache.beam.runners.fnexecution.state.StateRequestHandler;
+import org.apache.beam.runners.fnexecution.state.StateRequestHandlers;
 import org.apache.beam.sdk.fn.data.FnDataReceiver;
+import org.apache.beam.sdk.metrics.MetricName;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.util.construction.graph.ExecutableStage;
 import org.apache.beam.sdk.values.WindowedValue;
@@ -43,13 +46,14 @@ import org.apache.kafka.streams.processor.api.Processor;
 import org.apache.kafka.streams.processor.api.ProcessorContext;
 import org.apache.kafka.streams.processor.api.Record;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Kafka Streams {@link Processor} that executes a fused {@link ExecutableStage} — stateless user
- * code such as ParDo — in the Beam SDK harness over the Fn API.
+ * Kafka Streams {@link Processor} that executes a fused {@link ExecutableStage} — user code such as
+ * ParDo — in the Beam SDK harness over the Fn API.
  *
  * <p>Each {@link KStreamsPayload#isData() data} payload is unwrapped and fed to the harness through
  * the stage's main input {@link FnDataReceiver}. Harness outputs are collected on the harness
@@ -72,13 +76,21 @@ import org.slf4j.LoggerFactory;
  * ruling that out needs a pre-commit hook.
  *
  * <p>The analogue of Flink's {@code ExecutableStageDoFnOperator} and Spark's {@code
- * SparkExecutableStageFunction}. State, timers and side inputs are out of scope here: the stage
- * runs with {@link StateRequestHandler#unsupported()} and no timer receivers.
+ * SparkExecutableStageFunction}. User state is served from a {@link UserStateStore}. Timers and
+ * side inputs are out of scope here.
  */
 class ExecutableStageProcessor
     implements Processor<byte[], KStreamsPayload<?>, byte[], KStreamsPayload<?>> {
 
   private static final Logger LOG = LoggerFactory.getLogger(ExecutableStageProcessor.class);
+
+  /** Appended to the user state store's name to get the name of its cleanup store. */
+  static final String USER_STATE_CLEANUP_SUFFIX = "-cleanup";
+
+  /** The counter Beam's own stateful runner reports late elements under. */
+  private static final MetricName DROPPED_DUE_TO_LATENESS =
+      MetricName.named(
+          StatefulDoFnRunner.class, StatefulDoFnRunner.DROPPED_DUE_TO_LATENESS_COUNTER);
 
   private final RunnerApi.ExecutableStagePayload stagePayload;
   private final JobInfo jobInfo;
@@ -106,6 +118,13 @@ class ExecutableStageProcessor
   private @Nullable StageBundleFactory stageBundleFactory;
   private @Nullable RemoteBundle currentBundle;
 
+  /** Name of the store holding the stage's user state, or null if the stage is stateless. */
+  private final @Nullable String userStateStoreName;
+
+  private final Duration allowedLateness;
+  private @Nullable UserStateStore userState;
+  private StateRequestHandler stateRequestHandler = StateRequestHandler.unsupported();
+
   /** Bound on how many elements may be fed to one bundle. */
   private final int maxBundleSize;
 
@@ -118,6 +137,8 @@ class ExecutableStageProcessor
    *     graph), whose reports the {@link WatermarkAggregator} waits for
    * @param metricsContainer this stage's container in the job's metrics step map, updated with the
    *     harness's per-bundle MonitoringInfos
+   * @param userStateStoreName the store for the stage's user state, or null if it has none
+   * @param allowedLateness how long after the end of a window its user state is kept
    */
   ExecutableStageProcessor(
       RunnerApi.ExecutableStagePayload stagePayload,
@@ -127,6 +148,8 @@ class ExecutableStageProcessor
       MetricsContainerImpl metricsContainer,
       Map<String, String> outputChildByPCollectionId,
       int maxBundleSize,
+      @Nullable String userStateStoreName,
+      Duration allowedLateness,
       TerminationTracker terminationTracker) {
     this.stagePayload = stagePayload;
     this.jobInfo = jobInfo;
@@ -135,6 +158,8 @@ class ExecutableStageProcessor
     this.metricsContainer = metricsContainer;
     this.outputChildByPCollectionId = ImmutableMap.copyOf(outputChildByPCollectionId);
     this.maxBundleSize = maxBundleSize;
+    this.userStateStoreName = userStateStoreName;
+    this.allowedLateness = allowedLateness;
     this.terminationReporter = new TerminationReporter(terminationTracker, transformId);
   }
 
@@ -153,6 +178,13 @@ class ExecutableStageProcessor
   public void init(ProcessorContext<byte[], KStreamsPayload<?>> context) {
     this.context = context;
     terminationReporter.init(context);
+    if (userStateStoreName != null) {
+      userState =
+          new UserStateStore(
+              context.getStateStore(userStateStoreName),
+              context.getStateStore(userStateStoreName + USER_STATE_CLEANUP_SUFFIX),
+              allowedLateness);
+    }
     // Created lazily on the first data element, so a stage that only forwards watermarks never
     // spins up a harness. Spark's SparkExecutableStageFunction does the same.
   }
@@ -164,6 +196,12 @@ class ExecutableStageProcessor
     ExecutableStage executableStage = ExecutableStage.fromPayload(stagePayload);
     stageContext = KafkaStreamsExecutableStageContextFactory.getInstance().get(jobInfo);
     stageBundleFactory = stageContext.getStageBundleFactory(executableStage);
+    UserStateStore state = userState;
+    if (state != null) {
+      stateRequestHandler =
+          StateRequestHandlers.forBagUserStateHandlerFactory(
+              stageBundleFactory.getProcessBundleDescriptor(), state);
+    }
   }
 
   @Override
@@ -184,19 +222,46 @@ class ExecutableStageProcessor
       Instant advanced = watermarkAggregator.advance();
       if (advanced.isAfter(lastForwardedWatermark)) {
         lastForwardedWatermark = advanced;
+        if (userState != null) {
+          userState.deleteExpired(advanced);
+        }
         forwardWatermark(record, advanced.getMillis());
       }
       return;
     }
     try {
-      ensureBundleOpen();
-      mainInputReceiver().accept(payload.getData());
-      elementsInBundle++;
+      UserStateStore state = userState;
+      if (state == null) {
+        feed(payload.getData());
+      } else {
+        feedUnexpired(payload.getData(), state);
+      }
     } catch (Exception e) {
       throw new RuntimeException("Failed to process element through SDK harness", e);
     }
     if (elementsInBundle >= maxBundleSize) {
       closeBundleAndFlush(record);
+    }
+  }
+
+  private void feed(WindowedValue<?> element) throws Exception {
+    ensureBundleOpen();
+    mainInputReceiver().accept(element);
+    elementsInBundle++;
+  }
+
+  /**
+   * Feeds the element in each of its windows that has not expired. The state of an expired window
+   * is gone, so an element that arrives later than that has to be dropped instead of starting over.
+   */
+  private void feedUnexpired(WindowedValue<?> element, UserStateStore state) throws Exception {
+    for (WindowedValue<?> inWindow : element.explodeWindows()) {
+      if (state.isExpired(
+          Iterables.getOnlyElement(inWindow.getWindows()), lastForwardedWatermark)) {
+        metricsContainer.getCounter(DROPPED_DUE_TO_LATENESS).inc();
+      } else {
+        feed(inWindow);
+      }
     }
   }
 
@@ -247,9 +312,7 @@ class ExecutableStageProcessor
             metricsContainer.update(response.getMonitoringInfosList());
           }
         };
-    currentBundle =
-        factory.getBundle(
-            outputReceiverFactory, StateRequestHandler.unsupported(), progressHandler);
+    currentBundle = factory.getBundle(outputReceiverFactory, stateRequestHandler, progressHandler);
     elementsInBundle = 0;
   }
 
@@ -269,10 +332,10 @@ class ExecutableStageProcessor
    * and the records it produced are then committed together, so a restart either replays the whole
    * bundle or none of it.
    *
-   * <p>The outputs carry the key of the record that closed the bundle. An executable stage is
-   * unkeyed — it runs stateless, with no state or timers — so the Kafka record key means nothing to
-   * it and is only being carried along; where the key does matter, downstream sets it, as {@link
-   * ShuffleByKeyProcessor} does from the Beam key before a GroupByKey.
+   * <p>The outputs carry the key of the record that closed the bundle. The Kafka record key means
+   * nothing to an executable stage and is only being carried along: user state is addressed by the
+   * key the harness sends with each request. Where the key does matter, downstream sets it, as
+   * {@link ShuffleByKeyProcessor} does from the Beam key before a GroupByKey.
    */
   private void closeBundleAndFlush(Record<byte[], KStreamsPayload<?>> record) {
     RemoteBundle bundle = currentBundle;
@@ -288,6 +351,9 @@ class ExecutableStageProcessor
     } finally {
       currentBundle = null;
       elementsInBundle = 0;
+    }
+    if (userState != null) {
+      userState.flush();
     }
     ProcessorContext<byte[], KStreamsPayload<?>> ctx = checkInitialized(context);
     // The harness has finished the bundle (close() returned) so no further enqueues happen.
