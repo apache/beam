@@ -20,10 +20,12 @@
 import threading
 import unittest
 from collections import defaultdict
+from collections.abc import Iterator
 
 import hamcrest as hc
 
 import apache_beam as beam
+from apache_beam import pvalue
 from apache_beam.metrics.cells import DistributionData
 from apache_beam.metrics.cells import DistributionResult
 from apache_beam.metrics.execution import MetricKey
@@ -37,6 +39,7 @@ from apache_beam.runners import TestDirectRunner
 from apache_beam.runners import create_runner
 from apache_beam.runners.direct.evaluation_context import _ExecutionContext
 from apache_beam.runners.direct.transform_evaluator import _GroupByKeyOnlyEvaluator
+from apache_beam.runners.direct.transform_evaluator import _ParDoEvaluator
 from apache_beam.runners.direct.transform_evaluator import _TransformEvaluator
 from apache_beam.testing import test_pipeline
 from apache_beam.testing.test_stream import TestStream
@@ -193,6 +196,140 @@ class BundleBasedRunnerTest(unittest.TestCase):
         for m in result.metrics().query()['counters']
     }
     self.assertEqual(counters, {'seen': 2, 'second_bundle': 1})
+
+  def test_process_batch_only_dofn(self):
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(self, batch: list[int]):
+        yield from batch
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      assert_that(
+          p | beam.Create([3, 1, 2]) | beam.ParDo(BatchDoFn()),
+          equal_to([1, 2, 3]))
+
+  def test_process_batch_only_dofn_empty_input(self):
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(self, batch: list[int]):
+        raise AssertionError('process_batch called without elements')
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      assert_that(
+          p | beam.Create([]).with_output_types(int)
+          | beam.ParDo(BatchDoFn()),
+          equal_to([]))
+
+  def test_process_batch_only_dofn_caps_batch_size(self):
+    max_size = _ParDoEvaluator.MAX_BATCH_SIZE
+    count = 2 * max_size + 1
+
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(self, batch: list[int]) -> Iterator[tuple[int, int]]:
+        yield (len(batch), sum(batch))
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      result = (
+          p
+          | beam.Create([None])
+          | beam.FlatMap(lambda _: range(count)).with_output_types(int)
+          | beam.ParDo(BatchDoFn()))
+      assert_that(
+          result,
+          equal_to([(max_size, sum(range(max_size))),
+                    (max_size, sum(range(max_size,
+                                         2 * max_size))), (1, 2 * max_size)]))
+
+  def test_process_batch_yields_batches_dofn(self):
+    class BatchDoFn(beam.DoFn):
+      def process_batch(self, batch: list[int]) -> Iterator[list[int]]:
+        yield [element * 2 for element in batch]
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      assert_that(
+          p | beam.Create([1, 2, 3]) | beam.ParDo(BatchDoFn()),
+          equal_to([2, 4, 6]))
+
+  def test_process_yields_batches_preserves_window_and_timestamp(self):
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_batches
+      def process(self, element: int, *args, **kwargs) -> Iterator[list[int]]:
+        yield [element, element * 10]
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+    class WindowAndTimestampFn(beam.DoFn):
+      def process(
+          self,
+          element: int,
+          timestamp=beam.DoFn.TimestampParam,
+          window=beam.DoFn.WindowParam) -> Iterator[tuple[int, int, int]]:
+        yield (element, timestamp.micros, window.start.micros)
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      elements = [(1, 10), (2, 20), (3, 25)]
+      result = (
+          p
+          | beam.Create(elements)
+          | beam.FlatMap(
+              lambda pair: [beam.window.TimestampedValue(pair[0], pair[1])]).
+          with_output_types(int)
+          | beam.WindowInto(beam.window.FixedWindows(10))
+          | beam.ParDo(BatchDoFn())
+          | beam.ParDo(WindowAndTimestampFn()))
+      assert_that(
+          result,
+          equal_to([(1, 10_000_000, 10_000_000), (10, 10_000_000, 10_000_000),
+                    (2, 20_000_000, 20_000_000), (20, 20_000_000, 20_000_000),
+                    (3, 25_000_000, 20_000_000), (30, 25_000_000, 20_000_000)]))
+
+  def test_process_batch_only_groups_and_preserves_window_and_timestamp(self):
+    class BatchDoFn(beam.DoFn):
+      @beam.DoFn.yields_elements
+      def process_batch(
+          self,
+          batch: list[int],
+          timestamp=beam.DoFn.TimestampParam,
+          window=beam.DoFn.WindowParam) -> Iterator[tuple[int, int, int]]:
+        yield (len(batch), timestamp.micros, window.start.micros)
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      elements = [(1, 20), (2, 20), (3, 25), (4, 5)]
+      result = (
+          p
+          | beam.Create(elements)
+          | beam.FlatMap(
+              lambda pair: [beam.window.TimestampedValue(pair[0], pair[1])]).
+          with_output_types(int)
+          | beam.WindowInto(beam.window.FixedWindows(10))
+          | beam.ParDo(BatchDoFn()))
+      assert_that(
+          result,
+          equal_to([(2, 20_000_000, 20_000_000), (1, 25_000_000, 20_000_000),
+                    (1, 5_000_000, 0)]))
+
+  def test_process_batch_yields_tagged_batch_outputs(self):
+    class BatchDoFn(beam.DoFn):
+      def process_batch(self, batch: list[int]) -> Iterator[list[int]]:
+        yield pvalue.TaggedOutput('neg', [-element for element in batch])
+        yield pvalue.TaggedOutput('ignored', [0 for _ in batch])
+        yield [element * 2 for element in batch]
+
+      def infer_output_type(self, input_type):
+        return input_type
+
+    with test_pipeline.TestPipeline(runner='BundleBasedDirectRunner') as p:
+      outputs = (
+          p
+          | beam.Create([1, 2, 3])
+          | beam.ParDo(BatchDoFn()).with_outputs('neg', main='main'))
+      assert_that(outputs.main, equal_to([2, 4, 6]))
+      assert_that(outputs.neg, equal_to([-1, -2, -3]))
 
 
 class DirectRunnerRetryTests(unittest.TestCase):
