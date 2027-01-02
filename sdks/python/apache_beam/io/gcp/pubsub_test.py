@@ -76,9 +76,11 @@ class TestPubsubMessage(unittest.TestCase):
     _ = PubsubMessage(None, {'k': 'v'})
 
   def test_payload_invalid(self):
-    with self.assertRaisesRegex(ValueError, r'data.*attributes.*must be set'):
+    with self.assertRaisesRegex(
+        ValueError, r'data \(None\) or attributes \(None\) must be set'):
       _ = PubsubMessage(None, None)
-    with self.assertRaisesRegex(ValueError, r'data.*attributes.*must be set'):
+    with self.assertRaisesRegex(
+        ValueError, r'data \(None\) or attributes \(\{\}\) must be set'):
       _ = PubsubMessage(None, {})
 
   @unittest.skipIf(pubsub is None, 'GCP dependencies are not installed')

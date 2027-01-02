@@ -661,7 +661,8 @@ class HadoopFileSystemRuntimeValueProviderTest(unittest.TestCase):
         'hdfs_full_urls': 'invalid',
     }
 
-    with self.assertRaisesRegex(ValueError, r'hdfs_full_urls'):
+    with self.assertRaisesRegex(ValueError,
+                                r'hdfs_full_urls should be bool, got: invalid'):
       self.fs = hdfs.HadoopFileSystem(pipeline_options=pipeline_options)
 
     pipeline_options['hdfs_full_urls'] = True

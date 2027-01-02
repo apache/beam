@@ -109,7 +109,10 @@ class ManualWatermarkEstimatorTest(unittest.TestCase):
     self.assertEqual(watermark_estimator.current_watermark(), Timestamp(20))
     watermark_estimator.set_watermark(Timestamp(30))
     self.assertEqual(watermark_estimator.current_watermark(), Timestamp(30))
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Provided watermark Timestamp\(25\) is less than current '
+        r'watermark Timestamp\(30\)'):
       watermark_estimator.set_watermark(Timestamp(25))
 
 

@@ -593,7 +593,7 @@ class Clusters:
       else:
         raise TypeError(
             'A cluster_identifier should be Optional[Union[str, '
-            'beam.Pipeline, ClusterMetadata], instead '
+            'beam.Pipeline, ClusterMetadata]], instead '
             f'{type(cluster_identifier)} was given.')
     return meta
 
