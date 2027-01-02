@@ -205,6 +205,9 @@ public class PipelineOptionsFactory {
    * --help=PipelineOptionsClassName} will print out detailed usage information about the
    * specifically requested PipelineOptions by invoking {@link
    * PipelineOptionsFactory#printHelp(PrintStream, Class)}.
+   *
+   * <p>Logging verbosity for pipeline construction and submission can be raised with {@code
+   * --verbose} (DEBUG) or {@code --debug} (TRACE); see {@link LoggingOptions}.
    */
   public static Builder fromArgs(String... args) {
     return new Builder().fromArgs(args);
@@ -276,6 +279,9 @@ public class PipelineOptionsFactory {
      * --help=PipelineOptionsClassName} will print out detailed usage information about the
      * specifically requested PipelineOptions by invoking {@link
      * PipelineOptionsFactory#printHelp(PrintStream, Class)}.
+     *
+     * <p>Logging verbosity for pipeline construction and submission can be raised with {@code
+     * --verbose} (DEBUG) or {@code --debug} (TRACE); see {@link LoggingOptions}.
      */
     public Builder fromArgs(String... args) {
       checkArgumentNotNull(args, "Arguments should not be null.");
@@ -320,6 +326,7 @@ public class PipelineOptionsFactory {
      */
     public <T extends PipelineOptions> T as(Class<T> klass) {
       Map<String, Object> initialOptions = Maps.newHashMap();
+      boolean loggingRequested = false;
 
       // Attempt to parse the arguments into the set of initial options to use
       if (args != null) {
@@ -327,6 +334,7 @@ public class PipelineOptionsFactory {
         LOG.debug("Provided Arguments: {}", options);
         printHelpUsageAndExitIfNeeded(options, System.out, true /* exit */);
         initialOptions = parseObjects(klass, options, strictParsing);
+        loggingRequested = options.containsKey("verbose") || options.containsKey("debug");
       }
 
       // Create our proxy
@@ -343,6 +351,13 @@ public class PipelineOptionsFactory {
       // line
       // or by the default value factory.
       t.getOptionsId();
+
+      // Raise logging verbosity when --verbose or --debug was passed. The options are only
+      // resolved when one of the flags is present so that their defaults are not bound into the
+      // options, which would change the serialized form of every pipeline's options.
+      if (loggingRequested) {
+        LoggingOptions.configureLogging(t.as(LoggingOptions.class));
+      }
 
       if (validation) {
         if (isCli) {

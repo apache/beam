@@ -36,6 +36,7 @@ public class DefaultPipelineOptionsRegistrar implements PipelineOptionsRegistrar
         .add(ExperimentalOptions.class)
         .add(SdkHarnessOptions.class)
         .add(PortablePipelineOptions.class)
+        .add(LoggingOptions.class)
         .add(LineageOptions.class)
         .build();
   }
