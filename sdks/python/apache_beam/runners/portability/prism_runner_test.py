@@ -329,6 +329,21 @@ class PrismRunnerTest(portable_runner_test.PortableRunnerTest):
           | beam.Map(slow))
       assert_that(result, equal_to([6]))
 
+  def test_group_into_batches_partial_batches_in_fixed_windows(self):
+    # Every window ends with a partial batch, which is only emitted by the
+    # end of window timer.
+    with self.create_pipeline() as p:
+      result = (
+          p
+          | beam.Create([('a', 1), ('a', 2), ('b', 3), ('a', 12), ('b', 15)])
+          | beam.MapTuple(PrismRunnerTest.construct_timestamped)
+          | beam.WindowInto(window.FixedWindows(10))
+          | beam.GroupIntoBatches(2)
+          | beam.MapTuple(lambda k, vs: (k, sorted(vs))))
+      assert_that(
+          result,
+          equal_to([('a', [1, 2]), ('a', [12]), ('b', [3]), ('b', [15])]))
+
   def test_failing_dofn(self):
     # Prism interprets all bundle failures as RuntimeError
     with self.assertRaisesRegex(

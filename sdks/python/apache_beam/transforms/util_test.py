@@ -1491,6 +1491,59 @@ class BatchElementsTest(unittest.TestCase):
     batch_sizes = [len(wv.value) for wv in outputs]
     self.assertEqual(batch_sizes, [2, 1, 1])
 
+  def test_stateful_window_timer_set_to_window_max_timestamp(self):
+    # The window's state can be cleared once the watermark passes its maximum
+    # timestamp, so the timer must fire no later than that.
+    dofn = util._pardo_stateful_batch_elements(
+        coders.FastPrimitivesCoder(),
+        util._BatchSizeEstimator(min_batch_size=3, max_batch_size=3),
+        max_buffering_duration_secs=0)
+    window = IntervalWindow(0, 60)
+    count_state = mock.Mock()
+    count_state.read.return_value = 1
+    batch_size_state = mock.Mock()
+    batch_size_state.read.return_value = None
+    window_timer = mock.Mock()
+
+    dofn.process(('k', 0),
+                 window=window,
+                 element_state=mock.Mock(),
+                 count_state=count_state,
+                 batch_size_state=batch_size_state,
+                 batch_estimator_state=mock.Mock(),
+                 window_timer=window_timer,
+                 buffering_timer=mock.Mock())
+
+    window_timer.set.assert_called_once_with(window.max_timestamp())
+
+  def test_stateful_weighted_window_timer_set_to_window_max_timestamp(self):
+    dofn = util._pardo_stateful_weighted_batch_elements(
+        coders.FastPrimitivesCoder(),
+        util._BatchSizeEstimator(min_batch_size=3, max_batch_size=3),
+        max_buffering_duration_secs=0,
+        element_size_fn=lambda x: 1)
+    window = IntervalWindow(0, 60)
+    count_state = mock.Mock()
+    count_state.read.return_value = 0
+    weight_state = mock.Mock()
+    weight_state.read.return_value = 0
+    batch_size_state = mock.Mock()
+    batch_size_state.read.return_value = None
+    window_timer = mock.Mock()
+
+    list(
+        dofn.process(('k', 0),
+                     window=window,
+                     element_state=mock.Mock(),
+                     count_state=count_state,
+                     weight_state=weight_state,
+                     batch_size_state=batch_size_state,
+                     batch_estimator_state=mock.Mock(),
+                     window_timer=window_timer,
+                     buffering_timer=mock.Mock()))
+
+    window_timer.set.assert_called_once_with(window.max_timestamp())
+
 
 class SortAndBatchElementsTest(unittest.TestCase):
   """Tests for SortAndBatchElements transform."""
@@ -2781,6 +2834,27 @@ class GroupIntoBatchesTest(unittest.TestCase):
     # so window_timer.set and buffering_timer.set are called 3 times, not 7.
     self.assertEqual(window_timer.set.call_count, 3)
     self.assertEqual(buffering_timer.set.call_count, 3)
+
+  def test_window_timer_set_to_window_max_timestamp(self):
+    # The window's state can be cleared once the watermark passes its maximum
+    # timestamp, so the timer must fire no later than that.
+    dofn = util._pardo_group_into_batches(
+        coders.FastPrimitivesCoder(),
+        batch_size=3,
+        max_buffering_duration_secs=0)
+    window = IntervalWindow(0, 60)
+    count_state = mock.Mock()
+    count_state.read.return_value = 1
+    window_timer = mock.Mock()
+
+    dofn.process(('k', 0),
+                 window=window,
+                 element_state=mock.Mock(),
+                 count_state=count_state,
+                 window_timer=window_timer,
+                 buffering_timer=mock.Mock())
+
+    window_timer.set.assert_called_once_with(window.max_timestamp())
 
 
 class ToStringTest(unittest.TestCase):

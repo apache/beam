@@ -934,7 +934,9 @@ def _pardo_stateful_batch_elements(
             buffering_timer)
 
       if count == 1:
-        window_timer.set(window.end)
+        # Fire at the window's maximum timestamp: its state can be cleared once
+        # the watermark passes that point.
+        window_timer.set(window.max_timestamp())
         if max_buffering_duration_secs > 0:
           # First element in batch, start buffering timer
           buffering_timer.set(clock() + max_buffering_duration_secs)
@@ -1094,7 +1096,9 @@ def _pardo_stateful_weighted_batch_elements(
             batch_estimator_state,
             buffering_timer)
       elif count == 1:
-        window_timer.set(window.end)
+        # Fire at the window's maximum timestamp: its state can be cleared once
+        # the watermark passes that point.
+        window_timer.set(window.max_timestamp())
         if max_buffering_duration_secs > 0:
           # First element in batch, start buffering timer
           buffering_timer.set(clock() + max_buffering_duration_secs)
@@ -2261,7 +2265,9 @@ def _pardo_group_into_batches(
       if count >= batch_size:
         return self.flush_batch(element_state, count_state, buffering_timer)
       if count == 1:
-        window_timer.set(window.end)
+        # Fire at the window's maximum timestamp: its state can be cleared once
+        # the watermark passes that point.
+        window_timer.set(window.max_timestamp())
         if max_buffering_duration_secs > 0:
           # This is the first element in batch. Start counting buffering time if
           # a limit was set.
